@@ -18,6 +18,7 @@ shift 2
 [[ $mode == stock || $mode == external ]] || { echo "mode must be stock or external" >&2; exit 2; }
 N=${N:-8}
 FILE_TIMEOUT=${FILE_TIMEOUT:-5400}
+INFRA_ERRORS='too many clients already|the database system is (starting up|shutting down)|ConnectionNotEstablished'
 (( N >= 1 && N <= 14 )) || { echo "N must be 1..14" >&2; exit 2; }
 dir=rust/runs/$run
 mkdir -p "$dir"/{results,logs,traffic}
@@ -118,7 +119,12 @@ worker() {
       docker exec "canvas-spec-$n" pkill -f rspec >/dev/null 2>&1
       echo "worker $n: $f timed out after ${FILE_TIMEOUT}s" >>"$dir/logs/$slug.log"
     fi
-    if jq -e '.examples' "$json.tmp" >/dev/null 2>&1; then mv "$json.tmp" "$json"; else rm -f "$json.tmp"; fi
+    # a file that lost its database connection is an infra failure; leave it for the rerun
+    if jq -e '.examples' "$json.tmp" >/dev/null 2>&1 && ! grep -qE "$INFRA_ERRORS" "$dir/logs/$slug.log"; then
+      mv "$json.tmp" "$json"
+    else
+      rm -f "$json.tmp"
+    fi
     printf '%s\t%s\t%s\t%s\n' "$f" "$n" "$((SECONDS - t0))" "$rc" >>"$dir/times.tsv"
     [[ $mode == external ]] && slice_traffic "$n" "$f" "$from" "$dir/traffic/$slug.tsv"
   done <"$dir/queue"
@@ -138,6 +144,11 @@ psql -c "DROP DATABASE IF EXISTS canvas_test_tmpl WITH (FORCE)" -c "CREATE DATAB
 pids=()
 for n in $(seq 1 "$N"); do setup_worker "$n" & pids+=($!); done
 for p in "${pids[@]}"; do wait "$p" || { echo "worker setup failed" >&2; teardown; exit 1; }; done
+
+# selenium needs the production build (as in Canvas CI): the dev build's React
+# warnings fail examples through the browser console check
+docker exec canvas-spec-1 test -s public/dist/webpack-production/webpack-manifest.json ||
+  { echo "build assets first: docker compose run --rm web yarn webpack-production" >&2; teardown; exit 1; }
 
 start=$(date +%s)
 for n in $(seq 1 "$N"); do worker "$n" & done
