@@ -64,6 +64,7 @@ module CanvasTestMode
         forgery: header["FORGERY"]&.then { |v| v == "1" },
         domain_root_account_id: header["DOMAIN_ROOT_ACCOUNT"],
         host: header["HOST"],
+        rcs_host: header["RCS_HOST"],
         cdn_host: header["CDN_HOST"]
       }
       if (now = header["NOW"])
@@ -116,6 +117,26 @@ module CanvasTestMode
     end
   end
 
+  # stub_rcs_config: the rich content service host, and the services JWT
+  # secrets it signs with
+  module RichContentSettings
+    private
+
+    def service_settings
+      host = CanvasTestMode.current[:rcs_host]
+      host ? { RICH_CONTENT_APP_HOST: host } : super
+    end
+  end
+
+  module RcsCredentials
+    RCS_SECRETS = %i[signing_secret encryption_secret].freeze
+
+    def dig(*keys)
+      rcs = CanvasTestMode.current[:rcs_host] && keys.first == :canvas_security && RCS_SECRETS.include?(keys[1])
+      rcs ? "astringthatisactually32byteslong" : super
+    end
+  end
+
   # api_call(..., domain_root_account:)
   module DomainRootAccount
     def default_domain_root_account
@@ -136,5 +157,7 @@ Rails.application.config.to_prepare do
   PseudonymSession.prepend CanvasTestMode::PseudonymSessionRecord
   HostUrl.singleton_class.prepend CanvasTestMode::HostUrlOverrides
   LoadAccount.singleton_class.prepend CanvasTestMode::DomainRootAccount
+  Services::RichContent.singleton_class.prepend CanvasTestMode::RichContentSettings
+  Rails.application.credentials.singleton_class.prepend CanvasTestMode::RcsCredentials
   Account.time_zone_attribute_defaults[:default_time_zone] = "UTC"
 end

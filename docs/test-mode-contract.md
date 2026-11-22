@@ -28,6 +28,7 @@ put on an in-process app. A missing header means the server's normal behavior.
 | `X-Canvas-Test-Domain-Root-Account: <id>` | Use account `<id>` as the domain root account instead of `Account.default`. |
 | `X-Canvas-Test-Host: <host:port>` | Use this as the default host and file host when building absolute URLs. |
 | `X-Canvas-Test-Cdn-Host: <host>` | Use this as the CDN host for this request. |
+| `X-Canvas-Test-Rcs-Host: <url>` | Use this as the rich content service host (`RICH_CONTENT_APP_HOST`), and sign services JWTs with the fixed test secret `astringthatisactually32byteslong` for both signing and encryption. |
 | `X-Canvas-Test-Now: <iso8601, usec>` | The request's current time. The clock runs forward from it during the request. |
 | `X-Canvas-Test-Time-Frozen: 1` | With `Now`, the clock stays at `Now` for the whole request. |
 
