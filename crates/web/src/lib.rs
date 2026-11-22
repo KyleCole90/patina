@@ -1,8 +1,11 @@
 //! The axum app. Routes in `routes::table` are served here; every other
 //! request goes to Rails through `proxy`, unchanged.
 
+mod auth;
+pub mod ctx;
 pub mod proxy;
 mod routes;
+pub mod session;
 
 use std::sync::Arc;
 
@@ -10,6 +13,8 @@ use axum::Router;
 use canvas_core::cookie::CookieKey;
 use canvas_db::Shards;
 
+pub use auth::{Login, Real, Source};
+pub use ctx::{Clock, Ctx, CtxError};
 
 /// Boot-time state, fixed for the process's lifetime.
 pub struct App {

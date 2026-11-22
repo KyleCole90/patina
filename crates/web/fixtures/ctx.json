@@ -1,0 +1,30 @@
+{
+  "secret": "4890c25b987d30ea4957a28f0897f48d767a6f5164c6e346bbbbec84548018c5ae248477a20a334b9c2ab6a5d2b31b4332917c1fe0347b0ffd3819e399d57d53",
+  "encryption_key": "959b1dc789b7d88389d6581f50f329b8a3db8870",
+  "shard": 30,
+  "cookie_time": 1795362915,
+  "ids": {
+    "user": 101,
+    "pseudonym": 201,
+    "target_user": 102,
+    "target_pseudonym": 202
+  },
+  "persistence_token": "294e48238c42c5c4f3e26d5050daf00c21a8cf2bd1a31e2ab2a785a9f15860f7367676a41675e18e781fe5e7b060904bf9b60233e9f87fc925d1731ef37f6116",
+  "cookies": {
+    "login": "hQ3Z82QNa1p-3VWVu3i8hg+IPWjw04s5u0TAEG2qWSuL_DFZwiKFJ103O4jjzSMR5H6Mp-Pdn65s3JOeEX4kVTzQjQPXyFH93rGNOY8jhxJIPl5hE4g-HorxZfc7v53kBypGmfizZo8CUR2caq2LpHgQPGINb5x42sdGgt32D0lSRmDeIdA5PdThTDGP3XKlhYLNt2IxxOaJl03GoFHQnmsudiBu2OIKZULfvN9zvUCXuEwX-IwP6lsCD1cNsRjj0RqJYZN5xNe_GaCYfH0-24mfqJgRU7atiLTppc5LYBZNKpjtaqZZ3inO1_KNuJ0xfw.WTCHrebHXr7RbooFa0bFnxRYqZo.awMQYw",
+    "wrong_persistence_token": "lUhEvCFahPvfuZDvLVi9qA+5qmPLsrNVqztIcBdRfzGMGUz2NnXxsP55-Ss65Im4gJ_hyqAPElOWCxukfkJ5lBWkKG1XU0JzDOPF4E0Vz1Ph8gmt4_f1kfM7ZBeQk35zlcaDm559F77eIzYvk_9hbIyVEMaUY6KIKlmlLw-CaaRdjTJAGqPw-_mKylYZhJmr_pHIug6qSntEb_ND0KwMAxTyqFXiblmSuTttiSlHN3qw2YY35lhWYrkXgSK91gVbT32k8R6qfMMXaEWM7MfdRzmoaibYct1hP6hhPp9_LgxrI2fk_vtlXsUVXH-IRGqBE8.myenNVj4rHqS1ThWVkCXnWfodE8.awMQYw",
+    "masquerade_self": "NgI7RhiTaWfFZ47H1FZpjA+qOHPRD4_JU0djL7rRcodRvEjbt69MPl2gc-_ElT_uxoymWwc6TEyhmMsOlkuM_IiU8ijA1PqWs2Hp9y1n7wLLRdaDO2Q8r8ceUjyeKZ_VJ7z4_ADmHhGtDM57159ho7THIvrSXbKHmOstnwuDqaH_vUwVaQ151MtX8uDX5aScfpf1awHZIYIr-Qy-j-VBQ_GjTHGXO3ATjqBJSVxjH71zO1iKksiggNAPYs3bSyGYz6my54XMqiHHSM_XJUX3BvwWkScB4SiQ3V98J09yQyJK8oTQNj-61UDz_I8IH1fVGe8VR0ZRU6BVMC1EFD6f3AcqyKChbR5VKKXsNvUg07GUg.tWVnauuPFxIMgv4Rhoe5cPmGgfo.awMQYw",
+    "masquerade_other": "K83-ZqK9zM_UJNWlFAWyvw+abPCaYSfSwvgV6k69yRM_XrKjK88SBDf5yND7q5EiY9t77iURPDP_47-8lIJ4Le_NLuO1LoX_krxSgP6yAmDQpHRjIaMLDP6Yj-qadNJ2dZLHd4KHYJ7EaWgjkumCOykatitgBYpIlhdWYfc8rh1OjjUhEw9T7kuYB2-K0CsIBX-el0DLhsmr8hIXM19CYccnEUadnfndlJUXvQbeVRlcnu1zMryUFYoayVom3f4IJvawIcNX2rGESU-vsvo4V69FCur2oA9tr0QRTftM_ImqB0XFl6C1jy40j1YyIM9vz51TsI5x6nE0HLKEG30npmJfKVnX1Pxb0qoNWGBzvEI9Q.0qGvpgjuy3ErUK7cRImQiUvBMVA.awMQYw",
+    "anonymous": "HFPwWE_77F5Sxjs7c0is1Q.R8yZ5eh6D9Tq5Px2S4Wkmd6j1c9oaDpp8I24xu8_5lLafaugjIJ6a_WqXLjvubrB6oUjbUyJzWr4INULMcyg9Q.TLdqrfFMbu2hLnc1H7B2H5tc_vM.awMQYw",
+    "cas": "fqpLb6lTG96oAZSU-r7_UQ+mQE6GNxxZQrNXmt6LV4aFsb2g6sl6XVIxDdizgRoDM34e7AmaqhE5IPWkcOTvCbli4WZyArDQvFlp9Cla-SCaTY8iU01cKOI_gMsP4vmSzBrd_NEJZUiR7Vmre_qoX57AE1nNY4Y0LejGR6yJO-vHTCTUI96QjFZghEZ8uF4vR-OFLb9oniKjv-fbFiNzN4C7EfDeigg2KQlpu32eAzcZBB2otC9vRnsD6FtCpGP29tgDW72YJjlsnIdAtrW43J34LZfp5EO1m5ebk0iM9k25K9LfQYB7bMwYrdkM0GOKQSqi6ddHnrUo7Dtcy3MfDEEXDSp0UPLLBdwY1KNdoLdsQ.KEMtTNN6phW1K_aafpeBeYFNO40.awMQYw"
+  },
+  "csrf": {
+    "cookie": "xEZa3pRUHjdBFsM%2BfKDfrDMkZg1euQwFVVmjj2PLHTfyBW%2Fu7SNrQS95%2Bm5I9J6ff0sxZyzKW0MNKsbVTJp6VQ%3D%3D",
+    "submitted": "D+sLK14jU+NxRMcpYoHM7V7KBmjiYovyaTX4du0MBAc5qD4bJ1QmlR8r/nlW1Y3eEqVRApAR3LQxRp0swl1jZQ==",
+    "other": "rhjlFmZ8H1tZUdKblj4yrpgvzZysWERAuVAhze2y8izkdM5yEztzLhQnq/bjCwCYs2637eRhdQH/KlO5pYSbdA=="
+  },
+  "token": {
+    "value": "fLSJlWq6g9c8DM6iPKgQDn4r75fFVRFypvg6XXFnNSlwh6z25rTEVasYvYrAnqky",
+    "crypted": "34906edf1dda4c83d6fc41354a497e564ae76b60"
+  }
+}

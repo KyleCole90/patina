@@ -1,0 +1,62 @@
+//! The `_normandy_session` cookie, read the way `EncryptedCookieStore` reads
+//! it, then narrowed to the keys authentication uses.
+
+use canvas_core::cookie::{CookieKey, rack_unescape};
+use canvas_core::id::GlobalId;
+use canvas_core::marshal::{self, Value};
+
+pub const COOKIE: &str = "_normandy_session";
+/// `config[:expire_after] ||= 1.day` (`config/initializers/session_store.rb`).
+pub const EXPIRE_AFTER_SECS: i64 = 86_400;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Session {
+    /// When the store last wrote the cookie (`session_refreshed_at`).
+    pub refreshed_at: i64,
+    pub session_id: Option<String>,
+    /// `pseudonym_credentials_id` and `pseudonym_credentials` (the persistence token).
+    pub credentials: Option<(GlobalId, String)>,
+    /// `become_user_id`, an Integer or a String id in Rails.
+    pub become_user_id: Option<String>,
+    /// CAS or OIDC logins, whose expiry checks are not ported.
+    pub external_login: bool,
+}
+
+/// `None` wherever Rails would see no session: bad crypto, no timestamp,
+/// expired, or a payload that isn't a hash of supported values.
+pub fn read(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<Session> {
+    let opened = key.open(&rack_unescape(raw_cookie)?).ok()?;
+    let ts = i64::from(opened.timestamp?);
+    if now > ts + EXPIRE_AFTER_SECS {
+        return None;
+    }
+    let Value::Hash(hash) = marshal::decode(&opened.plain).ok()? else {
+        return None;
+    };
+    let get = |name: &str| {
+        hash.entries.iter().find_map(|(k, v)| match k {
+            Value::Str(s) if s.bytes == name.as_bytes() => Some(v),
+            _ => None,
+        })
+    };
+    let text = |v: &Value| match v {
+        Value::Str(s) => String::from_utf8(s.bytes.clone()).ok(),
+        _ => None,
+    };
+    let id_text = |v: &Value| v.as_i64().map(|n| n.to_string()).or_else(|| text(v));
+    let credentials = match (
+        get("pseudonym_credentials_id"),
+        get("pseudonym_credentials"),
+    ) {
+        (Some(id), Some(token)) => id.as_i64().map(GlobalId).zip(text(token)),
+        _ => None,
+    };
+    Some(Session {
+        refreshed_at: ts,
+        session_id: get("session_id").and_then(text),
+        credentials,
+        become_user_id: get("become_user_id").and_then(id_text),
+        external_login: get("cas_session").is_some_and(|v| *v != Value::Nil)
+            || get("oidc_id_token_iss").is_some_and(|v| *v != Value::Nil),
+    })
+}

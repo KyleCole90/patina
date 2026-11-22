@@ -1,0 +1,296 @@
+//! `AuthenticationMethods#load_user` (`lib/authentication_methods.rb`):
+//! access token first for API requests, then the session, then masquerading.
+//! JWT and InstAccess tokens are service-to-service and not ported.
+
+use canvas_core::id::GlobalId;
+use canvas_core::token;
+use canvas_db::PgPool;
+use canvas_db::access_tokens::{self, AccessToken};
+use canvas_db::accounts::{self, Account};
+use canvas_db::developer_keys::{self, DeveloperKey};
+use canvas_db::pseudonyms::{self, Pseudonym};
+use canvas_db::users::{self, User};
+use serde_json::json;
+
+use crate::App;
+use crate::ctx::{Clock, CtxError};
+use crate::session::Session;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Login {
+    /// `@current_user`: the masquerade target when masquerading.
+    pub user: User,
+    /// `@current_pseudonym`. A masquerade target may have none in this account.
+    pub pseudonym: Option<Pseudonym>,
+    pub source: Source,
+    /// The user acting, when it isn't `user`.
+    pub real: Option<Real>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// The session cookie, or `X-Canvas-Test-Pseudonym` in test mode.
+    Session,
+    Token(AccessToken),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Real {
+    pub user: User,
+    pub pseudonym: Option<Pseudonym>,
+}
+
+pub struct Request<'a> {
+    pub api: bool,
+    pub authorization: Option<&'a str>,
+    pub query: &'a str,
+    pub test_pseudonym: Option<i64>,
+}
+
+impl Request<'_> {
+    fn param(&self, name: &str) -> Option<String> {
+        form_urlencoded::parse(self.query.as_bytes())
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+            .filter(|v| !v.is_empty())
+    }
+
+    /// `AuthenticationMethods.access_token`. The form-body param is not read.
+    fn access_token(&self) -> Option<String> {
+        match self.authorization.and_then(|a| a.split_once(' ')) {
+            Some(("Bearer", tok)) => Some(tok.to_string()),
+            _ => self.param("access_token"),
+        }
+    }
+}
+
+fn unauthorized(message: &str) -> CtxError {
+    CtxError::Unauthorized {
+        body: json!({ "errors": [{ "message": message }] }),
+        www_authenticate: true,
+    }
+}
+
+pub async fn load_user(
+    app: &App,
+    clock: &Clock,
+    root: &Account,
+    session: Option<&Session>,
+    req: &Request<'_>,
+) -> Result<Option<Login>, CtxError> {
+    let pool = app.db.default_pool();
+    let mut login = match req.access_token().filter(|_| req.api) {
+        Some(tok) => Some(token_login(app, pool, clock, root, &tok).await?),
+        None => session_login(pool, clock, session, req.test_pseudonym).await?,
+    };
+    if login.as_ref().is_some_and(|l| l.user.unavailable()) {
+        login = None;
+    }
+    let target = req
+        .param("as_user_id")
+        .filter(|_| req.api)
+        .or_else(|| session.and_then(|s| s.become_user_id.clone()));
+    match target {
+        Some(target) => masquerade(app, pool, root, login, req.api, &target).await,
+        None => Ok(login),
+    }
+}
+
+async fn token_login(
+    app: &App,
+    pool: &PgPool,
+    clock: &Clock,
+    root: &Account,
+    tok: &str,
+) -> Result<Login, CtxError> {
+    let now = clock.now_naive();
+    let hashes: Vec<String> = app
+        .encryption_keys
+        .iter()
+        .map(|k| token::hashed(tok, k))
+        .collect();
+    let token = access_tokens::find_by_crypted(pool, &hashes)
+        .await?
+        .ok_or_else(|| unauthorized("Invalid access token."))?;
+    if token.permanent_expires_at.is_some_and(|t| t < now) {
+        return Err(CtxError::Unauthorized {
+            body: json!({ "errors": [{
+                "message": "Expired access token.",
+                "expired_at": token.permanent_expires_at.map(|t| t.and_utc().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+            }] }),
+            www_authenticate: true,
+        });
+    }
+    if token.workflow_state == "deleted" {
+        return Err(unauthorized("Revoked access token."));
+    }
+    // `AccessToken#usable?`; `developer_key_id` is NOT NULL, so the key must exist
+    let key = developer_keys::find(pool, token.developer_key_id).await?;
+    let Some(key) = key.filter(|k| {
+        token.workflow_state != "pending"
+            && k.workflow_state == "active"
+            && !(k.auto_expire_tokens && token.expires_at.is_some_and(|t| t < now))
+            && token.user_id.is_some()
+    }) else {
+        return Err(unauthorized("Invalid access token."));
+    };
+    if !authorized_for_account(pool, &key, root).await? {
+        return Err(unauthorized("Invalid access token."));
+    }
+    if key.require_scopes {
+        return Err(CtxError::Unsupported("scoped access tokens"));
+    }
+
+    let user = match token.user_id {
+        Some(id) => users::find(pool, id).await?,
+        None => None,
+    };
+    let real_user = match token.real_user_id {
+        Some(id) => users::find(pool, id).await?,
+        None => None,
+    };
+    let real = match real_user {
+        Some(user) => Some(Real {
+            pseudonym: pseudonyms::sis_for(pool, user.id, root.id).await?,
+            user,
+        }),
+        None => None,
+    };
+    let Some(user) = user else {
+        return Err(unauthorized("Invalid access token."));
+    };
+    // a suspended real pseudonym voids the login; otherwise the current one's own state counts
+    let pseudonym = pseudonyms::sis_for(pool, user.id, root.id)
+        .await?
+        .filter(|p| match real.as_ref().and_then(|r| r.pseudonym.as_ref()) {
+            Some(real) => !real.suspended(),
+            None => !p.suspended(),
+        });
+    if pseudonym.is_none() {
+        return Err(unauthorized("Invalid access token."));
+    }
+    access_tokens::touch(pool, &token, now).await?;
+    Ok(Login {
+        user,
+        pseudonym,
+        source: Source::Token(token),
+        real,
+    })
+}
+
+/// `DeveloperKey#authorized_for_account?` for the domain root account. Rails
+/// may use the request's context account for an account-owned key; with no
+/// route context here, the domain root account stands in.
+async fn authorized_for_account(
+    pool: &PgPool,
+    key: &DeveloperKey,
+    root: &Account,
+) -> Result<bool, CtxError> {
+    let site_admin = accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let binding = developer_keys::binding_state(pool, key, site_admin, &[root.id]).await?;
+    Ok(binding.as_deref() == Some("on")
+        && key.workflow_state == "active"
+        && key.account_id.is_none_or(|a| a == root.id))
+}
+
+async fn session_login(
+    pool: &PgPool,
+    clock: &Clock,
+    session: Option<&Session>,
+    test_pseudonym: Option<i64>,
+) -> Result<Option<Login>, CtxError> {
+    let pseudonym = match (test_pseudonym, session.and_then(|s| s.credentials.as_ref())) {
+        // the test header stands in for a logged-in session record
+        (Some(id), _) => pseudonyms::find(pool, id).await?,
+        (None, Some((id, persistence))) => pseudonyms::find(pool, id.local())
+            .await?
+            .filter(|p| p.persistence_token == *persistence),
+        (None, None) => None,
+    };
+    let Some(pseudonym) = pseudonym else {
+        return Ok(None);
+    };
+    let Some(user) = users::find(pool, pseudonym.user_id).await? else {
+        return Ok(None);
+    };
+    if let Some(session) = session {
+        if session.external_login {
+            return Err(CtxError::Unsupported("CAS and OIDC session expiry"));
+        }
+        // a session older than the user's last explicit logout is void; a
+        // logout time in the future is ignored
+        let logged_out = user.last_logged_out.map(|t| t.and_utc().timestamp());
+        if logged_out.is_some_and(|t| t <= clock.now().timestamp() && session.refreshed_at < t) {
+            return Ok(None);
+        }
+    }
+    if pseudonym.suspended() {
+        return Ok(None);
+    }
+    Ok(Some(Login {
+        user,
+        pseudonym: Some(pseudonym),
+        source: Source::Session,
+        real: None,
+    }))
+}
+
+/// `as_user_id` (API) or `session[:become_user_id]`.
+async fn masquerade(
+    app: &App,
+    pool: &PgPool,
+    root: &Account,
+    login: Option<Login>,
+    api: bool,
+    target: &str,
+) -> Result<Option<Login>, CtxError> {
+    let id = GlobalId::parse(target).ok_or(CtxError::Unsupported("non-numeric as_user_id"))?;
+    let target = match app.db.locate(id) {
+        Some(shard) => users::find(shard.pool, shard.local_id).await?,
+        None => None,
+    };
+    let invalid = || CtxError::Unauthorized {
+        body: json!({ "errors": "Invalid as_user_id" }),
+        www_authenticate: false,
+    };
+    let Some(target) = target else {
+        return if api { Err(invalid()) } else { Ok(login) };
+    };
+    if let Some(l) = login.as_ref().filter(|l| l.real.is_some()) {
+        return if l.user.id == target.id {
+            Ok(login)
+        } else {
+            Err(CtxError::Unauthorized {
+                body: json!({ "errors": "Cannot change masquerade" }),
+                www_authenticate: false,
+            })
+        };
+    }
+    // `User#can_masquerade?`: past these two cases it is a permission check
+    let allowed = match &login {
+        Some(l) if l.user.id == target.id => true,
+        _ if users::is_fake_student(pool, target.id).await? => true,
+        Some(_) => return Err(CtxError::Unsupported("masquerade permission check")),
+        None => false,
+    };
+    match (allowed, login) {
+        (true, Some(l)) if l.user.id == target.id => Ok(Some(l)),
+        (true, Some(l)) => Ok(Some(Login {
+            pseudonym: pseudonyms::sis_for(pool, target.id, root.id).await?,
+            user: target,
+            source: l.source,
+            real: Some(Real {
+                user: l.user,
+                pseudonym: l.pseudonym,
+            }),
+        })),
+        (true, None) => Ok(Some(Login {
+            pseudonym: pseudonyms::sis_for(pool, target.id, root.id).await?,
+            user: target,
+            source: Source::Session,
+            real: None,
+        })),
+        (false, login) if !api => Ok(login),
+        (false, _) => Err(invalid()),
+    }
+}

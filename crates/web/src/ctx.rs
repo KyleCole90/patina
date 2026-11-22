@@ -1,0 +1,251 @@
+//! The per-request context a Rust-handled route takes: clock, domain root
+//! account, session, login, and CSRF state. Built only when a handler asks for
+//! it, so proxied requests never pay for it.
+
+use axum::extract::FromRequestParts;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, Method, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_core::cookie::rack_unescape;
+use canvas_core::csrf;
+use canvas_db::accounts::{self, Account};
+use chrono::{DateTime, NaiveDateTime, Utc};
+
+use crate::AppState;
+use crate::auth::{self, Login, Source};
+use crate::session::{self, Session};
+
+pub struct Ctx {
+    pub app: AppState,
+    pub clock: Clock,
+    /// The path starts with `/api/` (`api_request?`).
+    pub api: bool,
+    pub domain_root_account: Account,
+    pub session: Option<Session>,
+    pub login: Option<Login>,
+    pub csrf: Csrf,
+}
+
+/// The request's clock. Real outside test mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Clock {
+    Real,
+    /// `X-Canvas-Test-Now`: runs forward from that instant.
+    Travel {
+        offset: chrono::TimeDelta,
+    },
+    /// `X-Canvas-Test-Now` with `X-Canvas-Test-Time-Frozen: 1`.
+    Frozen(DateTime<Utc>),
+}
+
+impl Clock {
+    pub fn now(&self) -> DateTime<Utc> {
+        match *self {
+            Clock::Real => Utc::now(),
+            Clock::Travel { offset } => Utc::now() + offset,
+            Clock::Frozen(t) => t,
+        }
+    }
+
+    /// For `timestamp without time zone` columns, which Canvas keeps in UTC.
+    pub fn now_naive(&self) -> NaiveDateTime {
+        self.now().naive_utc()
+    }
+}
+
+pub struct Csrf {
+    /// The unmasked `_csrf_token` cookie, or a fresh token when it is missing or bad.
+    pub token: csrf::Raw,
+    /// Whether this request must carry a matching token.
+    pub checked: bool,
+}
+
+impl Csrf {
+    /// `submitted` is the `authenticity_token` param or `X-CSRF-Token` header.
+    pub fn accepts(&self, submitted: Option<&str>) -> bool {
+        !self.checked || submitted.and_then(csrf::unmask) == Some(self.token)
+    }
+}
+
+#[derive(Debug)]
+pub enum CtxError {
+    /// A 401 Rails renders as JSON.
+    Unauthorized {
+        body: serde_json::Value,
+        www_authenticate: bool,
+    },
+    /// Rails would decide this with code the port doesn't have yet.
+    Unsupported(&'static str),
+    /// No `default_account_id` setting, or it names a missing account.
+    NoDomainRootAccount,
+    Db(canvas_db::Error),
+}
+
+impl From<canvas_db::Error> for CtxError {
+    fn from(e: canvas_db::Error) -> CtxError {
+        CtxError::Db(e)
+    }
+}
+
+impl IntoResponse for CtxError {
+    fn into_response(self) -> Response {
+        match self {
+            CtxError::Unauthorized {
+                body,
+                www_authenticate,
+            } => {
+                let mut res = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
+                if www_authenticate {
+                    res.headers_mut().insert(
+                        header::WWW_AUTHENTICATE,
+                        header::HeaderValue::from_static("Bearer realm=\"canvas-lms\""),
+                    );
+                }
+                res
+            }
+            CtxError::Unsupported(what) => {
+                (StatusCode::NOT_IMPLEMENTED, format!("not ported: {what}\n")).into_response()
+            }
+            CtxError::NoDomainRootAccount => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "no default account\n").into_response()
+            }
+            CtxError::Db(e) => {
+                tracing::error!("ctx: {e}");
+                StatusCode::INTERNAL_SERVER_ERROR.into_response()
+            }
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for Ctx {
+    type Rejection = CtxError;
+
+    async fn from_request_parts(parts: &mut Parts, app: &AppState) -> Result<Ctx, CtxError> {
+        Ctx::build(app, parts).await
+    }
+}
+
+/// The `X-Canvas-Test-*` headers, read only in test mode.
+#[derive(Default)]
+struct TestHeaders<'a> {
+    pseudonym: Option<i64>,
+    forgery: Option<bool>,
+    domain_root_account: Option<i64>,
+    now: Option<&'a str>,
+    frozen: bool,
+}
+
+impl<'a> TestHeaders<'a> {
+    fn read(headers: &'a HeaderMap) -> TestHeaders<'a> {
+        let h = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
+        TestHeaders {
+            pseudonym: h("x-canvas-test-pseudonym").and_then(|v| v.parse().ok()),
+            forgery: h("x-canvas-test-forgery").map(|v| v == "1"),
+            domain_root_account: h("x-canvas-test-domain-root-account")
+                .and_then(|v| v.parse().ok()),
+            now: h("x-canvas-test-now"),
+            frozen: h("x-canvas-test-time-frozen") == Some("1"),
+        }
+    }
+
+    fn clock(&self) -> Clock {
+        let Some(now) = self.now.and_then(|v| DateTime::parse_from_rfc3339(v).ok()) else {
+            return Clock::Real;
+        };
+        let now = now.with_timezone(&Utc);
+        if self.frozen {
+            Clock::Frozen(now)
+        } else {
+            Clock::Travel {
+                offset: now - Utc::now(),
+            }
+        }
+    }
+}
+
+impl Ctx {
+    pub async fn build(app: &AppState, parts: &Parts) -> Result<Ctx, CtxError> {
+        let test = if app.test_mode {
+            TestHeaders::read(&parts.headers)
+        } else {
+            TestHeaders::default()
+        };
+        let clock = test.clock();
+        let api = parts.uri.path().starts_with("/api/");
+        let pool = app.db.default_pool();
+
+        let domain_root_account = match test.domain_root_account {
+            Some(id) => accounts::find(pool, id).await?,
+            None => accounts::special(pool, "default").await?,
+        }
+        .ok_or(CtxError::NoDomainRootAccount)?;
+
+        let session = match (&app.cookie_key, cookie(&parts.headers, session::COOKIE)) {
+            (Some(key), Some(raw)) => session::read(key, raw, clock.now().timestamp()),
+            _ => None,
+        };
+
+        let request = auth::Request {
+            api,
+            authorization: parts
+                .headers
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            query: parts.uri.query().unwrap_or(""),
+            test_pseudonym: test.pseudonym,
+        };
+        let login = auth::load_user(
+            app,
+            &clock,
+            &domain_root_account,
+            session.as_ref(),
+            &request,
+        )
+        .await?;
+
+        let in_app = match &login {
+            Some(l) => matches!(l.source, Source::Session),
+            None => session.as_ref().is_some_and(|s| s.session_id.is_some()),
+        };
+        // the test env turns forgery protection off unless the spec turns it on
+        let forgery = test.forgery.unwrap_or(!app.test_mode);
+        let csrf = Csrf {
+            token: cookie(&parts.headers, "_csrf_token")
+                .and_then(rack_unescape)
+                .and_then(|c| csrf::unmask(&c))
+                .unwrap_or_else(|| csrf::fresh(random())),
+            checked: forgery
+                && !matches!(parts.method, Method::GET | Method::HEAD)
+                && !(api && !in_app),
+        };
+
+        Ok(Ctx {
+            app: app.clone(),
+            clock,
+            api,
+            domain_root_account,
+            session,
+            login,
+            csrf,
+        })
+    }
+}
+
+/// The raw (still Rack-escaped) value of the first cookie named `name`.
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|pair| {
+            let (k, v) = pair.trim().split_once('=')?;
+            (k == name).then_some(v)
+        })
+}
+
+fn random() -> [u8; csrf::TOKEN_LEN] {
+    let mut b = [0; csrf::TOKEN_LEN];
+    getrandom::fill(&mut b).expect("OS randomness");
+    b
+}
