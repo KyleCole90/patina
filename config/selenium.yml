@@ -1,0 +1,5 @@
+# Mounted over config/selenium.yml by rust/scripts/parallel-specs.sh so each
+# worker drives its own Chrome container.
+test:
+  remote_url_chrome: <%= ENV.fetch("SELENIUM_URL", "http://selenium-hub:4444/wd/hub") %>
+  browser: chrome

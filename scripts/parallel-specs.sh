@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+# Run spec files across N workers and record every example's status.
+# Worker n gets its own database (canvas_test_n, cloned from canvas_test),
+# redis db and file store (PARALLEL_INDEX=n+1; redis dbs 0 and 1 stay free
+# for other users of canvas_test), Chrome container, and in
+# external mode its own Rails test server. Workers pull files from one queue
+# and write RSpec JSON per file to rust/runs/<run>/results/. Rerunning a run
+# skips files that already have results and retries the rest.
+#
+# Usage: rust/scripts/parallel-specs.sh <run> <stock|external> [files/dirs]
+#   N=8          workers (at most 14, one redis db each)
+#   FILE_TIMEOUT=5400  seconds before a spec file is killed
+set -uo pipefail
+cd "$(dirname "$0")/../.." || exit
+run=${1:?usage: parallel-specs.sh <run> <stock|external> [files]}
+mode=${2:?usage: parallel-specs.sh <run> <stock|external> [files]}
+shift 2
+[[ $mode == stock || $mode == external ]] || { echo "mode must be stock or external" >&2; exit 2; }
+N=${N:-8}
+FILE_TIMEOUT=${FILE_TIMEOUT:-5400}
+(( N >= 1 && N <= 14 )) || { echo "N must be 1..14" >&2; exit 2; }
+dir=rust/runs/$run
+mkdir -p "$dir"/{results,logs,traffic}
+exec 9>"$dir/lock"
+flock -n 9 || { echo "$run is already running" >&2; exit 1; }
+if [[ -e $dir/mode && $(cat "$dir/mode") != "$mode" ]]; then
+  echo "$run was started in $(cat "$dir/mode") mode" >&2
+  exit 2
+fi
+echo "$mode" >"$dir/mode"
+rm -rf "$dir/claims" && mkdir "$dir/claims"
+
+# The queue is fixed on the first invocation. Files with a known wall time
+# from earlier runs go longest first; unknown ones go first, selenium ahead.
+if [[ ! -s $dir/queue ]]; then
+  targets=("$@")
+  ((${#targets[@]})) || targets=(spec/selenium spec/apis)
+  find "${targets[@]}" -name '*_spec.rb' | sort -u |
+    awk -v times="$(cat rust/runs/*/times.tsv 2>/dev/null)" '
+      BEGIN { n = split(times, lines, "\n"); for (i = 1; i <= n; i++) { split(lines[i], c, "\t"); if (c[3] > t[c[1]]) t[c[1]] = c[3] } }
+      { print ($0 in t ? t[$0] : ($0 ~ /^spec\/selenium/ ? 1e9 : 1e8)) "\t" $0 }' |
+    sort -t$'\t' -k1,1nr -k2 | cut -f2 >"$dir/queue"
+fi
+
+network=$(docker inspect canvas-lms-postgres-1 -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')
+psql() { docker exec -i canvas-lms-postgres-1 psql -U postgres -v ON_ERROR_STOP=1 -q "$@"; }
+mounts="-v $PWD/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro -v /usr/src/app/log"
+
+start_server() {
+  local n=$1
+  shift
+  env "CANVAS_TEST_SERVER_NAME=canvas-test-server-$n" "CANVAS_TEST_SERVER_LOG=$dir/server-$n.log" \
+    "CANVAS_TEST_SERVER_ARGS=-e PARALLEL_INDEX=$((n + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$n -e USE_OPTIMIZED_JS=true $mounts" \
+    rust/scripts/rails-test-server.sh "$@" >/dev/null
+}
+server_healthy() {
+  docker exec "canvas-test-server-$1" curl -fs -m 10 -o /dev/null http://localhost:3000/health_check 2>/dev/null
+}
+
+stop_worker() {
+  local n=$1
+  start_server "$n" --stop
+  docker rm -f "canvas-spec-$n" "canvas-selenium-$n" >/dev/null 2>&1 || true
+}
+
+# fresh database, Chrome, spec container (and server) for worker n
+setup_worker() {
+  local n=$1
+  stop_worker "$n"
+  psql -c "DROP DATABASE IF EXISTS canvas_test_$n WITH (FORCE)" -c "CREATE DATABASE canvas_test_$n TEMPLATE canvas_test_tmpl" || return 1
+  docker run -d --rm --init --name "canvas-selenium-$n" --network "$network" --shm-size 2g \
+    selenium/standalone-chromium:145.0 >/dev/null || return 1
+  local envs=(-e RAILS_ENV=test -e "PARALLEL_INDEX=$((n + 1))" -e "CANVAS_DATABASE_TEST=canvas_test_$n"
+    -e "SELENIUM_URL=http://canvas-selenium-$n:4444/wd/hub" -e SUPPRESS_OUTPUT=1 -e DISABLE_SPRING=1
+    -e SPEC_TIME_LIMIT_ABSOLUTE=180 -e USE_OPTIMIZED_JS=true)
+  [[ $mode == external ]] && envs+=(-e "CANVAS_EXTERNAL_SERVER=http://canvas-test-server-$n:3000")
+  # shellcheck disable=SC2086
+  docker compose run -d --rm --name "canvas-spec-$n" "${envs[@]}" $mounts \
+    -v "$PWD/rust/config/selenium.yml:/usr/src/app/config/selenium.yml:ro" \
+    web sleep infinity >/dev/null 2>&1 || return 1
+  for _ in $(seq 1 60); do
+    docker exec "canvas-spec-$n" curl -fs -m 2 -o /dev/null "http://canvas-selenium-$n:4444/status" && break
+    sleep 1
+  done
+  if [[ $mode == external ]]; then start_server "$n" || return 1; fi
+}
+
+# Puma's request log line: ip - - [time] "GET /path HTTP/1.1" 200 - 0.0123
+slice_traffic() {
+  local n=$1 f=$2 from=$3 out=$4
+  local log=$dir/server-$n.log
+  [[ -f $log ]] || return 0
+  tail -c +"$((from + 1))" "$log" |
+    awk -v f="$f" -v n="$n" -F'"' 'NF >= 3 && $2 ~ /^[A-Z]+ / {
+        split($2, r, " "); split($3, s, " ")
+        if (r[2] != "/health_check") print f "\t" n "\t" r[1] "\t" r[2] "\t" s[1] "\t" s[3] }' >"$out"
+}
+
+worker() {
+  local n=$1 f slug json from t0 rc
+  while IFS= read -r f; do
+    slug=${f//\//__}
+    slug=${slug%.rb}
+    json=$dir/results/$slug.json
+    [[ -s $json ]] && continue
+    mkdir "$dir/claims/$slug" 2>/dev/null || continue
+    if [[ $mode == external ]] && ! server_healthy "$n"; then
+      echo "worker $n: restarting dead server before $f" >&2
+      start_server "$n" --stop
+      start_server "$n" || { echo "worker $n: server won't start" >&2; return 1; }
+    fi
+    from=$(stat -c %s "$dir/server-$n.log" 2>/dev/null || echo 0)
+    t0=$SECONDS
+    timeout -k 30 "$FILE_TIMEOUT" docker exec "canvas-spec-$n" bin/rspec "$f" \
+      --format progress --format json --out "$json.tmp" >"$dir/logs/$slug.log" 2>&1
+    rc=$?
+    if ((rc == 124 || rc == 137)); then
+      docker exec "canvas-spec-$n" pkill -f rspec >/dev/null 2>&1
+      echo "worker $n: $f timed out after ${FILE_TIMEOUT}s" >>"$dir/logs/$slug.log"
+    fi
+    if jq -e '.examples' "$json.tmp" >/dev/null 2>&1; then mv "$json.tmp" "$json"; else rm -f "$json.tmp"; fi
+    printf '%s\t%s\t%s\t%s\n' "$f" "$n" "$((SECONDS - t0))" "$rc" >>"$dir/times.tsv"
+    [[ $mode == external ]] && slice_traffic "$n" "$f" "$from" "$dir/traffic/$slug.tsv"
+  done <"$dir/queue"
+}
+
+teardown() {
+  for n in $(seq 1 "$N"); do stop_worker "$n" & done
+  wait
+}
+trap 'teardown; exit 130' INT TERM
+
+# one template per invocation, so every worker starts from the same schema
+psql -c "DROP DATABASE IF EXISTS canvas_test_tmpl WITH (FORCE)" -c "CREATE DATABASE canvas_test_tmpl" &&
+  docker exec canvas-lms-postgres-1 sh -c 'pg_dump -U postgres canvas_test | psql -U postgres -q -v ON_ERROR_STOP=1 canvas_test_tmpl' >/dev/null ||
+  { echo "could not copy canvas_test" >&2; exit 1; }
+
+pids=()
+for n in $(seq 1 "$N"); do setup_worker "$n" & pids+=($!); done
+for p in "${pids[@]}"; do wait "$p" || { echo "worker setup failed" >&2; teardown; exit 1; }; done
+
+start=$(date +%s)
+for n in $(seq 1 "$N"); do worker "$n" & done
+wait
+end=$(date +%s)
+teardown
+printf '%s\t%s\t%s\t%s\n' "$start" "$end" "$N" "$(wc -l <"$dir/queue")" >>"$dir/wall.tsv"
+
+done_files=$(find "$dir/results" -name '*.json' | wc -l)
+echo "$run ($mode, N=$N): $((end - start))s, $done_files/$(wc -l <"$dir/queue") files with results"
+jq -r '.examples[].status' "$dir"/results/*.json 2>/dev/null | sort | uniq -c

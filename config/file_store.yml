@@ -1,0 +1,6 @@
+# Mounted over config/file_store.yml by rust/scripts/parallel-specs.sh so
+# workers with separate databases don't share attachment paths. A worker's
+# spec process and server use the same PARALLEL_INDEX, so they agree.
+test:
+  storage: local
+  path_prefix: tmp/files/test<%= ENV["PARALLEL_INDEX"] %>
