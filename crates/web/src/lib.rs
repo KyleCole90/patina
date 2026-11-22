@@ -1,0 +1,30 @@
+//! The axum app. Routes in `routes::table` are served here; every other
+//! request goes to Rails through `proxy`, unchanged.
+
+pub mod proxy;
+mod routes;
+
+use std::sync::Arc;
+
+use axum::Router;
+use canvas_core::cookie::CookieKey;
+use canvas_db::Shards;
+
+
+/// Boot-time state, fixed for the process's lifetime.
+pub struct App {
+    pub db: Shards,
+    /// From `settings.session_secret_key`. `None` means no session can be read.
+    pub cookie_key: Option<CookieKey>,
+    /// `security.yml` `encryption_key`, then any previous keys.
+    pub encryption_keys: Vec<String>,
+    /// Booted with `CANVAS_TEST_SERVER_MODE=1`: honor the `X-Canvas-Test-*` headers.
+    pub test_mode: bool,
+    pub upstream: proxy::Upstream,
+}
+
+pub type AppState = Arc<App>;
+
+pub fn app(state: AppState) -> Router {
+    routes::table().fallback(proxy::forward).with_state(state)
+}

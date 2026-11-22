@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+# Build the Rust server and run it as the out-of-process test server, in
+# front of the Rails test server (rails-test-server.sh), which serves every
+# route Rust doesn't. Safe to rerun: it restarts only when the binary
+# changed. Prints the value to export for spec runs. `--stop` removes it.
+# CANVAS_RUST_SERVER_NAME and CANVAS_RUST_UPSTREAM override the defaults.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+name=${CANVAS_RUST_SERVER_NAME:-canvas-rust-test-server}
+port=3000
+
+if [[ "${1:-}" == "--stop" ]]; then
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  exit 0
+fi
+
+# static, so it runs in any image; zlib comes from source, since the host has
+# no musl toolchain or static libz
+target=x86_64-unknown-linux-musl
+(cd rust && CC_x86_64_unknown_linux_musl=gcc LIBZ_SYS_STATIC=1 \
+  mise exec rust@stable -- cargo build --quiet --release --target $target -p canvas-server)
+bin=rust/target/$target/release/canvas-server
+sha=$(sha256sum "$bin" | cut -c1-16)
+
+upstream=${CANVAS_RUST_UPSTREAM:-$(rust/scripts/rails-test-server.sh | tail -1 | cut -d= -f2)}
+
+running=$(docker inspect -f '{{.State.Running}} {{index .Config.Labels "canvas.rust.sha"}} {{index .Config.Labels "canvas.rust.upstream"}}' "$name" 2>/dev/null || true)
+if [[ "$running" != "true $sha $upstream" ]]; then
+  docker rm -f "$name" >/dev/null 2>&1 || true
+  # the web service's env and network: same DB password, encryption key, and
+  # compose network as the Rails test server
+  docker compose run -d --rm --no-deps --name "$name" \
+    --label "canvas.rust.sha=$sha" --label "canvas.rust.upstream=$upstream" \
+    -v "$PWD/$bin:/usr/local/bin/canvas-server:ro" \
+    -e CANVAS_TEST_SERVER_MODE=1 -e CANVAS_UPSTREAM="$upstream" -e PORT=$port \
+    --entrypoint /usr/local/bin/canvas-server web >/dev/null
+fi
+
+for _ in $(seq 1 60); do
+  if docker exec "$name" curl -fs -m 5 -o /dev/null "http://localhost:$port/health_check"; then
+    echo "CANVAS_EXTERNAL_SERVER=http://$name:$port"
+    exit 0
+  fi
+  sleep 1
+done
+docker logs --tail 50 "$name" >&2
+exit 1
