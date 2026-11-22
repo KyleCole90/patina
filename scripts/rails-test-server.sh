@@ -2,6 +2,8 @@
 # Start Rails as the out-of-process test server (RAILS_ENV=test, Puma, the
 # canvas_test DB) and wait until it is healthy. Safe to rerun. Prints the
 # value to export for spec runs. `--stop` removes it.
+# CANVAS_TEST_SERVER_ARGS adds `docker compose run` args (env, mounts).
+# CANVAS_TEST_SERVER_LOG appends Puma's request log to that repo path.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 name=${CANVAS_TEST_SERVER_NAME:-canvas-test-server}
@@ -15,13 +17,18 @@ fi
 if ! docker ps --format '{{.Names}}' | grep -qx "$name"; then
   docker rm -f "$name" >/dev/null 2>&1 || true
   # one thread: the server applies each request's Timecop header process-wide
+  puma="bundle exec puma -t 1:1 -b tcp://0.0.0.0:$port"
+  if [[ -n "${CANVAS_TEST_SERVER_LOG:-}" ]]; then
+    puma="exec $puma --log-requests >>'$CANVAS_TEST_SERVER_LOG' 2>&1"
+  fi
+  # shellcheck disable=SC2086
   docker compose run -d --rm --name "$name" \
     -e RAILS_ENV=test -e CANVAS_TEST_SERVER_MODE=1 -e TEST_CACHE_CLASSES=1 \
-    web bundle exec puma -t 1:1 -b "tcp://0.0.0.0:$port" >/dev/null
+    ${CANVAS_TEST_SERVER_ARGS:-} web bash -c "$puma" >/dev/null
 fi
 
 for _ in $(seq 1 180); do
-  if docker exec "$name" curl -fs -o /dev/null "http://localhost:$port/health_check"; then
+  if docker exec "$name" curl -fs -m 5 -o /dev/null "http://localhost:$port/health_check"; then
     echo "CANVAS_EXTERNAL_SERVER=http://$name:$port"
     exit 0
   fi
