@@ -1,0 +1,18 @@
+[package]
+name = "canvas-core"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes = "0.8"
+base64 = "0.22"
+cbc = { version = "0.1", features = ["alloc"] }
+# The C zlib backend, the one Ruby links, so compressed cookies match Ruby's bytes.
+flate2 = { version = "1", default-features = false, features = ["zlib"] }
+hmac = "0.12"
+sha1 = "0.10"
+
+[dev-dependencies]
+base64 = "0.22"
+serde_json = "1"
