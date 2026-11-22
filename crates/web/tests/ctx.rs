@@ -49,7 +49,7 @@ async fn world(test_mode: bool) -> World {
          DELETE FROM public.settings; DELETE FROM public.accounts; DELETE FROM public.users;
          DELETE FROM public.pseudonyms; DELETE FROM public.developer_keys;
          DELETE FROM public.developer_key_account_bindings; DELETE FROM public.access_tokens;
-         DELETE FROM public.switchman_shards;
+         DELETE FROM public.switchman_shards; DELETE FROM public.enrollments;
          INSERT INTO public.switchman_shards (id, \"default\", created_at, updated_at) VALUES ({shard}, true, now(), now());
          INSERT INTO public.accounts (id, root_account_id, workflow_state, name, created_at, updated_at) VALUES
            (0, 0, 'active', 'Dummy', now(), now()), ({ROOT}, 0, 'active', 'Default', now(), now()),
@@ -452,5 +452,82 @@ async fn csrf_state() {
     assert!(
         session_api.unwrap().csrf.checked,
         "browser session on /api/ is checked"
+    );
+}
+
+#[tokio::test]
+async fn no_masquerade_without_a_permitted_actor() {
+    let w = world(true).await;
+    // the target is a fake student, the case Rails waves through on its own
+    w.sql(&format!(
+        "SET session_replication_role = replica;
+         INSERT INTO public.enrollments (user_id, course_id, course_section_id, root_account_id, role_id,
+           type, workflow_state, created_at, updated_at)
+           VALUES ({TARGET}, 1, 1, {ROOT}, 1, 'StudentViewEnrollment', 'active', now(), now());
+         RESET session_replication_role;"
+    ))
+    .await;
+
+    let anon = w
+        .ctx(
+            Method::GET,
+            "/",
+            &[("cookie", w.cookie("anonymous_become")), w.at(60)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        user_ids(&anon),
+        None,
+        "anonymous plus become_user_id logs nobody in"
+    );
+
+    let api = w
+        .ctx(
+            Method::GET,
+            &format!("/api/v1/courses?as_user_id={TARGET}"),
+            &[w.at(0)],
+        )
+        .await;
+    assert_eq!(rejection(api).await.0, StatusCode::UNAUTHORIZED);
+
+    let teacher = w
+        .ctx(
+            Method::GET,
+            "/",
+            &[("cookie", w.cookie("masquerade_other")), w.at(60)],
+        )
+        .await;
+    assert_eq!(
+        rejection(teacher).await.0,
+        StatusCode::NOT_IMPLEMENTED,
+        "never granted before the permission check exists"
+    );
+}
+
+#[tokio::test]
+async fn session_pseudonym_must_work_for_the_root_account() {
+    let w = world(true).await;
+    let headers = [("cookie", w.cookie("login")), w.at(60)];
+    let login = || w.ctx(Method::GET, "/", &headers);
+
+    w.sql(&format!(
+        "UPDATE public.pseudonyms SET account_id = {OTHER_ROOT} WHERE id = {PSEUDONYM}"
+    ))
+    .await;
+    assert_eq!(
+        user_ids(&login().await.unwrap()),
+        None,
+        "another tenant's pseudonym"
+    );
+
+    w.sql(&format!(
+        "UPDATE public.pseudonyms SET account_id = 1002 WHERE id = {PSEUDONYM}"
+    ))
+    .await;
+    assert_eq!(
+        user_ids(&login().await.unwrap()).map(|u| u.0),
+        Some(USER),
+        "site admin is trusted"
     );
 }

@@ -44,6 +44,7 @@ sessions = {
   masquerade_self: login.merge(become_user_id: gid(ids[:user]).to_s),
   masquerade_other: login.merge(become_user_id: gid(ids[:target_user]).to_s),
   anonymous: { session_id: SecureRandom.hex(16) },
+  anonymous_become: { session_id: SecureRandom.hex(16), become_user_id: gid(ids[:target_user]).to_s },
   cas: login.merge(cas_session: SecureRandom.hex(8)),
 }
 

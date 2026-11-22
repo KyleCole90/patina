@@ -24,15 +24,3 @@ pub async fn find(pool: &PgPool, id: i64) -> Result<Option<User>, sqlx::Error> {
     .fetch_optional(pool)
     .await
 }
-
-/// The enrollment half of `User#fake_student?`. Rails also checks
-/// `preferences[:fake_student]`, which only student view sets, alongside
-/// this enrollment.
-pub async fn is_fake_student(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM public.enrollments WHERE user_id = $1 AND type = 'StudentViewEnrollment')",
-    )
-    .bind(id)
-    .fetch_one(pool)
-    .await
-}

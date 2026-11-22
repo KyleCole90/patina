@@ -81,7 +81,7 @@ pub async fn load_user(
     let pool = app.db.default_pool();
     let mut login = match req.access_token().filter(|_| req.api) {
         Some(tok) => Some(token_login(app, pool, clock, root, &tok).await?),
-        None => session_login(pool, clock, session, req.test_pseudonym).await?,
+        None => session_login(pool, clock, root, session, req.test_pseudonym).await?,
     };
     if login.as_ref().is_some_and(|l| l.user.unavailable()) {
         login = None;
@@ -91,7 +91,7 @@ pub async fn load_user(
         .filter(|_| req.api)
         .or_else(|| session.and_then(|s| s.become_user_id.clone()));
     match target {
-        Some(target) => masquerade(app, pool, root, login, req.api, &target).await,
+        Some(target) => masquerade(app, login, req.api, &target).await,
         None => Ok(login),
     }
 }
@@ -196,15 +196,23 @@ async fn authorized_for_account(
 async fn session_login(
     pool: &PgPool,
     clock: &Clock,
+    root: &Account,
     session: Option<&Session>,
     test_pseudonym: Option<i64>,
 ) -> Result<Option<Login>, CtxError> {
     let pseudonym = match (test_pseudonym, session.and_then(|s| s.credentials.as_ref())) {
-        // the test header stands in for a logged-in session record
+        // the test header stands in for a logged-in session record, as the
+        // Rails test mode's PseudonymSession#record does, unchecked
         (Some(id), _) => pseudonyms::find(pool, id).await?,
-        (None, Some((id, persistence))) => pseudonyms::find(pool, id.local())
-            .await?
-            .filter(|p| p.persistence_token == *persistence),
+        (None, Some((id, persistence))) => match pseudonyms::find(pool, id.local()).await? {
+            Some(p)
+                if p.persistence_token == *persistence
+                    && works_for_account(pool, &p, root).await? =>
+            {
+                Some(p)
+            }
+            _ => None,
+        },
         (None, None) => None,
     };
     let Some(pseudonym) = pseudonym else {
@@ -235,11 +243,23 @@ async fn session_login(
     }))
 }
 
+/// Whether a session pseudonym may log in under this domain root account:
+/// its own account, or one the root trusts, which in open-source Canvas is
+/// only site admin (`Account#trusted_account_ids`). Stricter than OSS Rails,
+/// whose `Pseudonym#works_for_account?` is always true and which never asks
+/// for session logins, so a cookie can't cross tenants once sharding or a
+/// multi-tenant plugin makes that possible.
+async fn works_for_account(pool: &PgPool, p: &Pseudonym, root: &Account) -> Result<bool, CtxError> {
+    if p.account_id == root.id {
+        return Ok(true);
+    }
+    let site_admin = accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    Ok(site_admin == Some(p.account_id) && site_admin != Some(root.id))
+}
+
 /// `as_user_id` (API) or `session[:become_user_id]`.
 async fn masquerade(
     app: &App,
-    pool: &PgPool,
-    root: &Account,
     login: Option<Login>,
     api: bool,
     target: &str,
@@ -266,31 +286,14 @@ async fn masquerade(
             })
         };
     }
-    // `User#can_masquerade?`: past these two cases it is a permission check
-    let allowed = match &login {
-        Some(l) if l.user.id == target.id => true,
-        _ if users::is_fake_student(pool, target.id).await? => true,
-        Some(_) => return Err(CtxError::Unsupported("masquerade permission check")),
-        None => false,
+    // with nobody logged in there is nobody to masquerade as someone else
+    let Some(login) = login else {
+        return if api { Err(invalid()) } else { Ok(None) };
     };
-    match (allowed, login) {
-        (true, Some(l)) if l.user.id == target.id => Ok(Some(l)),
-        (true, Some(l)) => Ok(Some(Login {
-            pseudonym: pseudonyms::sis_for(pool, target.id, root.id).await?,
-            user: target,
-            source: l.source,
-            real: Some(Real {
-                user: l.user,
-                pseudonym: l.pseudonym,
-            }),
-        })),
-        (true, None) => Ok(Some(Login {
-            pseudonym: pseudonyms::sis_for(pool, target.id, root.id).await?,
-            user: target,
-            source: Source::Session,
-            real: None,
-        })),
-        (false, login) if !api => Ok(login),
-        (false, _) => Err(invalid()),
+    if login.user.id == target.id {
+        return Ok(Some(login));
     }
+    // `User#can_masquerade?` is a permission check, fake students included
+    // (student view rights on one of their courses), and is not ported yet
+    Err(CtxError::Unsupported("masquerade permission check"))
 }
