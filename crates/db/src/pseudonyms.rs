@@ -1,0 +1,52 @@
+use sqlx::{FromRow, PgPool};
+
+#[derive(Clone, Debug, FromRow, PartialEq, Eq)]
+pub struct Pseudonym {
+    pub id: i64,
+    pub user_id: i64,
+    pub account_id: i64,
+    pub workflow_state: String,
+    pub unique_id: String,
+    pub sis_user_id: Option<String>,
+    pub persistence_token: String,
+}
+
+impl Pseudonym {
+    pub fn suspended(&self) -> bool {
+        self.workflow_state == "suspended"
+    }
+}
+
+const COLUMNS: &str =
+    "id, user_id, account_id, workflow_state, unique_id, sis_user_id, persistence_token";
+
+pub async fn find(pool: &PgPool, id: i64) -> Result<Option<Pseudonym>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM public.pseudonyms WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `SisPseudonym.for(user, root_account, type: :implicit, require_sis: false)`
+/// for a request with no course context: the user's best non-deleted
+/// pseudonym in the root account, else in any account. Rails orders by
+/// `sis_user_id IS NULL`, an ICU collation of `unique_id`, then `position`;
+/// this uses the database collation for `unique_id`.
+pub async fn sis_for(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<Option<Pseudonym>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM public.pseudonyms
+         WHERE user_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY account_id = $2 DESC, sis_user_id IS NULL, unique_id, position
+         LIMIT 1"
+    ))
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_optional(pool)
+    .await
+}

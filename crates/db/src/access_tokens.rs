@@ -1,0 +1,58 @@
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgPool};
+
+#[derive(Clone, Debug, FromRow, PartialEq, Eq)]
+pub struct AccessToken {
+    pub id: i64,
+    pub developer_key_id: i64,
+    pub user_id: Option<i64>,
+    pub real_user_id: Option<i64>,
+    pub workflow_state: String,
+    pub expires_at: Option<NaiveDateTime>,
+    pub permanent_expires_at: Option<NaiveDateTime>,
+    pub last_used_at: Option<NaiveDateTime>,
+}
+
+/// `AccessToken.authenticate(..., load_pseudonym_from_access_token: true)`:
+/// any row whose `crypted_token` is one of `hashes`, active rows first.
+pub async fn find_by_crypted(
+    pool: &PgPool,
+    hashes: &[String],
+) -> Result<Option<AccessToken>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, developer_key_id, user_id, real_user_id, workflow_state, expires_at,
+                permanent_expires_at, last_used_at
+         FROM public.access_tokens WHERE crypted_token = ANY($1)
+         ORDER BY workflow_state = 'active' DESC, workflow_state LIMIT 1",
+    )
+    .bind(hashes)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `AccessToken#used!`: at most one write per 10 minutes, and none when
+/// another request already moved `last_used_at`.
+pub async fn touch(
+    pool: &PgPool,
+    token: &AccessToken,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if token
+        .last_used_at
+        .is_some_and(|t| t >= now - chrono::Duration::minutes(10))
+    {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE public.access_tokens SET last_used_at = $2, updated_at = $2
+         WHERE id IN (SELECT id FROM public.access_tokens
+                      WHERE id = $1 AND last_used_at IS NOT DISTINCT FROM $3
+                      FOR UPDATE SKIP LOCKED)",
+    )
+    .bind(token.id)
+    .bind(now)
+    .bind(token.last_used_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
