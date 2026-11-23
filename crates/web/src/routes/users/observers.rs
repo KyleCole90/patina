@@ -1,0 +1,1205 @@
+//! Observees, Observer Alerts, Observer Alert Thresholds, and Observer Pairing Codes:
+//! - `UserObserveesController` (`index`, `observers`, `create`, `show`, `show_observer`, `update`, `destroy`)
+//! - `ObserverAlertsApiController` (`alerts_by_student`, `alerts_count`, `update`)
+//! - `ObserverAlertThresholdsApiController` (`index`, `show`, `create`, `update`, `destroy`)
+//! - `ObserverPairingCodesApiController` (`create`)
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use base64::Engine as _;
+use canvas_db::users_rows as db;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::user::UserArgs;
+use canvas_serializers::{Need, Rows, View};
+use chrono::Duration;
+use serde_json::{Map, Value, json};
+
+use super::{
+    Outcome, Perm, fmt_time, parse_local_id, parse_user_param, require_user, ruby_array,
+    unauthorized,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+
+const ALERT_TYPES_WITH_THRESHOLD: &[&str] = &[
+    "assignment_grade_high",
+    "assignment_grade_low",
+    "course_grade_high",
+    "course_grade_low",
+];
+
+const ALERT_TYPES_WITHOUT_THRESHOLD: &[&str] = &[
+    "assignment_missing",
+    "course_announcement",
+    "institution_announcement",
+];
+
+// ============================================================================
+// Route entrypoints
+// ============================================================================
+
+pub async fn observees_index(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| observees_index_action(call, user_id)).await
+}
+
+pub async fn observers_index(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| observers_index_action(call, user_id)).await
+}
+
+pub async fn observees_create(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| observees_create_action(call, user_id)).await
+}
+
+pub async fn observees_show(
+    State(app): State<AppState>,
+    Path((user_id, observee_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| observees_show_action(call, user_id, observee_id)).await
+}
+
+pub async fn observers_show(
+    State(app): State<AppState>,
+    Path((user_id, observer_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| observers_show_action(call, user_id, observer_id)).await
+}
+
+pub async fn observees_update(
+    State(app): State<AppState>,
+    Path((user_id, observee_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| observees_update_action(call, user_id, observee_id)).await
+}
+
+pub async fn observees_destroy(
+    State(app): State<AppState>,
+    Path((user_id, observee_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| observees_destroy_action(call, user_id, observee_id)).await
+}
+
+pub async fn alerts_by_student(
+    State(app): State<AppState>,
+    Path((user_id, student_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| alerts_by_student_action(call, user_id, student_id)).await
+}
+
+pub async fn alerts_count(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| alerts_count_action(call, user_id)).await
+}
+
+pub async fn alerts_update(
+    State(app): State<AppState>,
+    Path((user_id, alert_id, workflow_state)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| {
+        alerts_update_action(call, user_id, alert_id, workflow_state)
+    })
+    .await
+}
+
+pub async fn thresholds_index(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| thresholds_index_action(call, user_id)).await
+}
+
+pub async fn thresholds_show(
+    State(app): State<AppState>,
+    Path((user_id, threshold_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| thresholds_show_action(call, user_id, threshold_id)).await
+}
+
+pub async fn thresholds_create(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| thresholds_create_action(call, user_id)).await
+}
+
+pub async fn thresholds_update(
+    State(app): State<AppState>,
+    Path((user_id, threshold_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| thresholds_update_action(call, user_id, threshold_id)).await
+}
+
+pub async fn thresholds_destroy(
+    State(app): State<AppState>,
+    Path((user_id, threshold_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| thresholds_destroy_action(call, user_id, threshold_id)).await
+}
+
+pub async fn pairing_codes_create(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| pairing_codes_create_action(call, user_id)).await
+}
+
+// ============================================================================
+// UserObserveesController helpers & actions
+// ============================================================================
+
+async fn common_root_accounts_with_perms(
+    call: &Call,
+    me: i64,
+    user_ids: &[i64],
+    filter_ra: Option<i64>,
+) -> Result<Option<Vec<i64>>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let matching = db::common_root_account_ids(pool, user_ids, filter_ra).await?;
+    if matching.is_empty() {
+        return Ok(None);
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: matching.iter().copied().map(AccountId).collect(),
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            matching
+                .iter()
+                .copied()
+                .filter(|&aid| p.grants(p.account(AccountId(aid)), Some(UserId(me)), "manage_user_observers"))
+                .collect::<Vec<_>>()
+        })
+        .await?;
+    Ok(Some(allowed))
+}
+
+async fn resolve_new_link_root_account(call: &Call) -> Result<Result<Option<i64>, Response>, Fallback> {
+    match call.params.get("root_account_id") {
+        Some("all") => Ok(Ok(None)),
+        None => Ok(Ok(Some(call.ctx.domain_root_account.id))),
+        Some(raw) => {
+            let aid = parse_local_id(raw)?;
+            let pool = call.ctx.app.db.default_pool();
+            if canvas_db::accounts::find(pool, aid).await?.is_none() {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            }
+            Ok(Ok(Some(aid)))
+        }
+    }
+}
+
+async fn self_or_admin_check(
+    call: &Call,
+    me: i64,
+    target_user_id: i64,
+) -> Result<Result<Option<Vec<i64>>, Response>, Fallback> {
+    if target_user_id == me {
+        return Ok(Ok(None));
+    }
+    match common_root_accounts_with_perms(call, me, &[target_user_id], None).await? {
+        None => Ok(Err(call.error(ApiError::NotFound))),
+        Some(v) if v.is_empty() => Ok(Err(unauthorized(call))),
+        Some(v) => Ok(Ok(Some(v))),
+    }
+}
+
+async fn render_observed_users_json(
+    call: &Call,
+    me: i64,
+    users_ids: &[i64],
+    includes: &[String],
+    for_observers_action: bool,
+    primary_user_id: i64,
+    admin_ra_filter: Option<&[i64]>,
+) -> Result<Vec<Value>, Fallback> {
+    if users_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = call.ctx.domain_root_account.id;
+    let need = Need {
+        users: users_ids.to_vec(),
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, root_id).await?;
+    let pscope = rows.policy_scope(Some(me), root_id);
+    let mut perm = Perm::load(call, &pscope).await?;
+    let links = if for_observers_action {
+        db::observation_links_for_student(pool, primary_user_id, users_ids, admin_ra_filter).await?
+    } else {
+        db::observation_links_for_observer(pool, primary_user_id, users_ids, admin_ra_filter).await?
+    };
+    let mut ra_map: HashMap<i64, Vec<Value>> = HashMap::new();
+    for (uid, ra_id) in links {
+        ra_map.entry(uid).or_default().push(ra_id.into());
+    }
+
+    let origin = call.origin.as_str();
+    let res: Result<Vec<Value>, canvas_serializers::Unported> = perm
+        .ask(|p| {
+            let view = View {
+                p,
+                rows: &rows,
+                viewer: Some(me),
+                domain_root: root_id,
+                origin,
+            };
+            let mut out = Vec::with_capacity(users_ids.len());
+            for &uid in users_ids {
+                let mut obj = if includes.is_empty() {
+                    view.user_json_in_account(uid, root_id, &[], &[])?
+                } else {
+                    view.user_json(&UserArgs {
+                        user: uid,
+                        includes,
+                        course: None,
+                        enrollments: None,
+                        excludes: &[],
+                    })?
+                };
+                let ra_ids = ra_map.get(&uid).cloned().unwrap_or_default();
+                obj.insert("observation_link_root_account_ids".into(), Value::Array(ra_ids));
+                out.push(Value::Object(obj));
+            }
+            Ok(out)
+        })
+        .await?;
+    Ok(res.map_err(|u| Fallback(u.0))?)
+}
+
+async fn observees_index_action(call: Call, user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let observer_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_active_user(pool, observer_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let admin_ras = match self_or_admin_check(&call, me, observer_id).await? {
+        Ok(v) => v,
+        Err(res) => return Ok(res),
+    };
+    let includes = ruby_array(&call.params, "include");
+    if includes.iter().any(|s| s == "uuid" || s == "lti_id") {
+        return Err(Fallback("observees index with uuid/lti_id"));
+    }
+    let mut ids = db::linked_student_ids(pool, observer_id).await?;
+    if ids.len() > 1 {
+        let need = Need { users: ids.clone(), ..Need::default() };
+        let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+        ids.sort_by(|a, b| {
+            let sa = rows.users.get(a).map(canvas_serializers::user::sortable_name).unwrap_or_default();
+            let sb = rows.users.get(b).map(canvas_serializers::user::sortable_name).unwrap_or_default();
+            sa.to_lowercase().cmp(&sb.to_lowercase()).then_with(|| a.cmp(b))
+        });
+    }
+    let Some(page) = Page::from_params(&call.params, ids.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let slice = page.slice(&ids);
+    let data = render_observed_users_json(
+        &call,
+        me,
+        slice,
+        &includes,
+        false,
+        observer_id,
+        admin_ras.as_deref(),
+    )
+    .await?;
+    let base = format!("{}/api/v1/users/{observer_id}/observees", call.origin);
+    let link = page.link_header(&base, &call.params);
+    Ok(api::with_link(call.json(Value::Array(data)), &link))
+}
+
+async fn observers_index_action(call: Call, user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let student_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_active_user(pool, student_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let admin_ras = match self_or_admin_check(&call, me, student_id).await? {
+        Ok(v) => v,
+        Err(res) => return Ok(res),
+    };
+    let includes = ruby_array(&call.params, "include");
+    if includes.iter().any(|s| s == "uuid" || s == "lti_id") {
+        return Err(Fallback("observers index with uuid/lti_id"));
+    }
+    let mut ids = db::linked_observer_ids(pool, student_id).await?;
+    if ids.len() > 1 {
+        let need = Need { users: ids.clone(), ..Need::default() };
+        let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+        ids.sort_by(|a, b| {
+            let sa = rows.users.get(a).map(canvas_serializers::user::sortable_name).unwrap_or_default();
+            let sb = rows.users.get(b).map(canvas_serializers::user::sortable_name).unwrap_or_default();
+            sa.to_lowercase().cmp(&sb.to_lowercase()).then_with(|| a.cmp(b))
+        });
+    }
+    let Some(page) = Page::from_params(&call.params, ids.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let slice = page.slice(&ids);
+    let data = render_observed_users_json(
+        &call,
+        me,
+        slice,
+        &includes,
+        true,
+        student_id,
+        admin_ras.as_deref(),
+    )
+    .await?;
+    let base = format!("{}/api/v1/users/{student_id}/observers", call.origin);
+    let link = page.link_header(&base, &call.params);
+    Ok(api::with_link(call.json(Value::Array(data)), &link))
+}
+
+async fn observees_show_action(call: Call, user_id_raw: String, observee_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let observer_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_active_user(pool, observer_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let admin_ras = match self_or_admin_check(&call, me, observer_id).await? {
+        Ok(v) => v,
+        Err(res) => return Ok(res),
+    };
+    let student_id = parse_user_param(&observee_id_raw, me)?;
+    if db::find_active_user(pool, student_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    if !db::has_observation_link(pool, observer_id, student_id, None).await? {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let mut data = render_observed_users_json(
+        &call,
+        me,
+        &[student_id],
+        &[],
+        false,
+        observer_id,
+        admin_ras.as_deref(),
+    )
+    .await?;
+    Ok(call.json(data.pop().unwrap()))
+}
+
+async fn observers_show_action(call: Call, user_id_raw: String, observer_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let student_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_active_user(pool, student_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let admin_ras = match self_or_admin_check(&call, me, student_id).await? {
+        Ok(v) => v,
+        Err(res) => return Ok(res),
+    };
+    let observer_id = parse_user_param(&observer_id_raw, me)?;
+    if db::find_active_user(pool, observer_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    if !db::has_observation_link(pool, observer_id, student_id, None).await? {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let mut data = render_observed_users_json(
+        &call,
+        me,
+        &[observer_id],
+        &[],
+        true,
+        student_id,
+        admin_ras.as_deref(),
+    )
+    .await?;
+    Ok(call.json(data.pop().unwrap()))
+}
+
+async fn observees_create_action(call: Call, user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let observer_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_active_user(pool, observer_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let admin_ras = match self_or_admin_check(&call, me, observer_id).await? {
+        Ok(v) => v,
+        Err(res) => return Ok(res),
+    };
+
+    // Port the `pairing_code` path cleanly; password/access_token/SAML auth goes to Rails.
+    let Some(code_str) = call.params.get("pairing_code") else {
+        return Err(Fallback("observees create via credentials or access_token"));
+    };
+    let now = call.ctx.clock.now_naive();
+    let Some(code_row) = db::find_active_pairing_code(pool, code_str, now).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "errors": [{ "message": "Invalid pairing code." }] }),
+        )));
+    };
+    let student_id = code_row.user_id;
+    if student_id == observer_id {
+        return Err(Fallback("self-observation validation"));
+    }
+    let filter_ra = match resolve_new_link_root_account(&call).await? {
+        Ok(ra) => ra,
+        Err(res) => return Ok(res),
+    };
+    let mut common_ras =
+        db::common_root_account_ids(pool, &[observer_id, student_id], filter_ra).await?;
+    if observer_id != me {
+        let allowed_set: HashSet<i64> = admin_ras.clone().unwrap_or_default().into_iter().collect();
+        common_ras.retain(|ra| allowed_set.contains(ra));
+        if common_ras.is_empty() {
+            // Note: Rails destroys pairing code before checking admin perms on common_root_accounts!
+            return Err(Fallback("observees create pairing_code admin unauthorized"));
+        }
+    }
+    // If student has active/pending enrollments in those root accounts, linked ObserverEnrollments
+    // must be created via Rails callbacks (`create_linked_enrollments`).
+    if db::student_has_active_or_pending_enrollments(pool, student_id, &common_ras).await? {
+        return Err(Fallback("observees create linked enrollments"));
+    }
+    db::soft_delete_pairing_code(pool, code_row.id, now).await?;
+    let mut updated = false;
+    for &ra in &common_ras {
+        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
+            db::create_or_restore_observation_link(pool, student_id, observer_id, ra, now).await?;
+            db::touch_user(pool, student_id, now).await?;
+            updated = true;
+        }
+    }
+    if updated {
+        db::touch_user(pool, observer_id, now).await?;
+    }
+    let mut data = render_observed_users_json(
+        &call,
+        me,
+        &[student_id],
+        &[],
+        false,
+        observer_id,
+        admin_ras.as_deref(),
+    )
+    .await?;
+    Ok(call.json(data.pop().unwrap()))
+}
+
+async fn observees_update_action(call: Call, user_id_raw: String, observee_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let observer_id = parse_user_param(&user_id_raw, me)?;
+    let student_id = parse_user_param(&observee_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_active_user(pool, observer_id).await?.is_none()
+        || db::find_active_user(pool, student_id).await?.is_none()
+    {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let filter_ra = match resolve_new_link_root_account(&call).await? {
+        Ok(ra) => ra,
+        Err(res) => return Ok(res),
+    };
+    let root_accounts =
+        match common_root_accounts_with_perms(&call, me, &[observer_id, student_id], filter_ra).await? {
+            None => return Ok(call.error(ApiError::NotFound)),
+            Some(v) if v.is_empty() => return Ok(unauthorized(&call)),
+            Some(v) => v,
+        };
+    if student_id == observer_id {
+        return Err(Fallback("self-observation validation"));
+    }
+    if db::student_has_active_or_pending_enrollments(pool, student_id, &root_accounts).await? {
+        return Err(Fallback("observees update linked enrollments"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let mut updated = false;
+    for &ra in &root_accounts {
+        if !db::has_observation_link(pool, observer_id, student_id, Some(ra)).await? {
+            db::create_or_restore_observation_link(pool, student_id, observer_id, ra, now).await?;
+            db::touch_user(pool, student_id, now).await?;
+            updated = true;
+        }
+    }
+    if updated {
+        db::touch_user(pool, observer_id, now).await?;
+    }
+    let admin_ras = if observer_id != me {
+        common_root_accounts_with_perms(&call, me, &[observer_id], None).await?
+    } else {
+        None
+    };
+    let mut data = render_observed_users_json(
+        &call,
+        me,
+        &[student_id],
+        &[],
+        false,
+        observer_id,
+        admin_ras.as_deref(),
+    )
+    .await?;
+    Ok(call.json(data.pop().unwrap()))
+}
+
+async fn observees_destroy_action(call: Call, user_id_raw: String, observee_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let observer_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_active_user(pool, observer_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let admin_ras = match self_or_admin_check(&call, me, observer_id).await? {
+        Ok(v) => v,
+        Err(res) => return Ok(res),
+    };
+    let student_id = parse_user_param(&observee_id_raw, me)?;
+    if db::find_active_user(pool, student_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    if db::observer_has_linked_enrollments(pool, observer_id, student_id, admin_ras.as_deref()).await? {
+        return Err(Fallback("observees destroy linked enrollments"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let deleted = db::soft_delete_observation_links(
+        pool,
+        observer_id,
+        student_id,
+        admin_ras.as_deref(),
+        now,
+    )
+    .await?;
+    if deleted == 0 {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    db::touch_user(pool, observer_id, now).await?;
+    let mut data = render_observed_users_json(
+        &call,
+        me,
+        &[student_id],
+        &[],
+        false,
+        observer_id,
+        admin_ras.as_deref(),
+    )
+    .await?;
+    Ok(call.json(data.pop().unwrap()))
+}
+
+// ============================================================================
+// ObserverAlertsApiController
+// ============================================================================
+
+async fn require_observer_alert_user(
+    call: &Call,
+    me: i64,
+    user_id_raw: &str,
+) -> Result<Result<i64, Response>, Fallback> {
+    let observer_id = parse_user_param(user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_user(pool, observer_id).await?.is_none() {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    }
+    // Note Rails line: `@current_user.grants_right?(@observer, :read_observer_alerts)`
+    // In User policy, `:read_observer_alerts` is granted iff `observer == current_user`.
+    if me != observer_id {
+        return Ok(Err(unauthorized(call)));
+    }
+    Ok(Ok(observer_id))
+}
+
+async fn observer_alert_json(
+    call: &Call,
+    observer_id: i64,
+    alert: &db::ObserverAlertRow,
+) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let (html_url, locked_for_user) = match (alert.context_type.as_deref(), alert.context_id) {
+        (None, _) | (_, None) => (Value::Null, false),
+        (Some("AccountNotification"), _) => (Value::Null, false),
+        (Some(ct), Some(cid)) => {
+            let Some((course_id, assign_id)) = db::resolve_alert_context_course(pool, ct, cid).await? else {
+                return Err(Fallback("observer alert unknown context"));
+            };
+            let url = match ct {
+                "DiscussionTopic" => format!("{}/courses/{course_id}/discussion_topics/{cid}", call.origin),
+                "Assignment" => format!(
+                    "{}/courses/{course_id}/assignments/{}",
+                    call.origin,
+                    assign_id.unwrap_or(cid)
+                ),
+                "Course" => format!("{}/courses/{course_id}", call.origin),
+                "Submission" => format!(
+                    "{}/courses/{course_id}/assignments/{}",
+                    call.origin,
+                    assign_id.unwrap_or(cid)
+                ),
+                _ => return Err(Fallback("observer alert unsupported context_type")),
+            };
+            // Check `alert.context.grants_right?(observer, :read)`.
+            // For Course we can check directly via policy; for DiscussionTopic/Assignment/Submission
+            // check course read if simple, else fall back when fine-grained policy is needed.
+            let locked = if ct == "Course" {
+                let scope = GroupScope {
+                    users: vec![UserId(observer_id)],
+                    courses: vec![CourseId(course_id)],
+                    ..GroupScope::default()
+                };
+                let mut perm = Perm::load(call, &scope).await?;
+                let can_read = perm
+                    .ask(|p| p.grants(&p.facts.courses[&CourseId(course_id)], Some(UserId(observer_id)), "read"))
+                    .await?;
+                !can_read
+            } else {
+                return Err(Fallback("observer alert non-course context read policy"));
+            };
+            (Value::String(url), locked)
+        }
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), alert.id.into());
+    m.insert("title".into(), Value::String(alert.title.clone()));
+    m.insert("user_id".into(), alert.user_id.into());
+    m.insert("observer_id".into(), alert.observer_id.into());
+    m.insert("observer_alert_threshold_id".into(), alert.observer_alert_threshold_id.into());
+    m.insert("alert_type".into(), Value::String(alert.alert_type.clone()));
+    m.insert(
+        "context_type".into(),
+        alert.context_type.clone().map_or(Value::Null, Value::String),
+    );
+    m.insert("context_id".into(), alert.context_id.map_or(Value::Null, Into::into));
+    m.insert("workflow_state".into(), Value::String(alert.workflow_state.clone()));
+    m.insert("action_date".into(), Value::String(fmt_time(alert.action_date)));
+    m.insert("locked_for_user".into(), Value::Bool(locked_for_user));
+    m.insert("html_url".into(), html_url);
+    Ok(Value::Object(m))
+}
+
+async fn alerts_by_student_action(call: Call, user_id_raw: String, student_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let observer_id = match require_observer_alert_user(&call, me, &user_id_raw).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let student_id = parse_local_id(&student_id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let all = db::list_active_observer_alerts_by_student(pool, observer_id, student_id).await?;
+    let filtered = if all.is_empty() || !db::users_are_still_linked(pool, observer_id, student_id).await? {
+        vec![]
+    } else {
+        if db::find_user(pool, student_id).await?.is_none() {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        let an_ids: Vec<i64> = all
+            .iter()
+            .filter(|a| a.context_type.as_deref() == Some("AccountNotification"))
+            .filter_map(|a| a.context_id)
+            .collect();
+        let bad_an: HashSet<i64> =
+            db::deleted_or_expired_account_notifications(pool, &an_ids, call.ctx.clock.now_naive())
+                .await?
+                .into_iter()
+                .collect();
+        let enrolled_courses: HashSet<i64> = db::student_active_or_pending_course_ids(pool, student_id)
+            .await?
+            .into_iter()
+            .collect();
+        let mut kept = Vec::new();
+        for alert in all {
+            match (alert.context_type.as_deref(), alert.context_id) {
+                (Some("AccountNotification"), Some(cid)) => {
+                    if !bad_an.contains(&cid) {
+                        kept.push(alert);
+                    }
+                }
+                (Some("AccountNotification"), None) => kept.push(alert),
+                (Some(ct @ ("DiscussionTopic" | "Assignment" | "Submission" | "Course")), Some(cid)) => {
+                    if let Some((course_id, _)) = db::resolve_alert_context_course(pool, ct, cid).await? {
+                        if enrolled_courses.contains(&course_id) {
+                            kept.push(alert);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        kept
+    };
+
+    let Some(page) = Page::from_params(&call.params, filtered.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let mut out = Vec::new();
+    for alert in page.slice(&filtered) {
+        out.push(observer_alert_json(&call, observer_id, alert).await?);
+    }
+    let base = format!("{}/api/v1/users/{observer_id}/observer_alerts/{student_id}", call.origin);
+    let link = page.link_header(&base, &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+async fn alerts_count_action(call: Call, user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let observer_id = match require_observer_alert_user(&call, me, &user_id_raw).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let student_id = match call.params.get("student_id") {
+        Some(raw) if !raw.is_empty() => Some(parse_local_id(raw)?),
+        _ => None,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let alert_students = db::list_unread_observer_alert_students(pool, observer_id, student_id).await?;
+    let mut linked_cache: HashMap<i64, bool> = HashMap::new();
+    let mut count = 0usize;
+    for sid in alert_students {
+        let linked = match linked_cache.get(&sid) {
+            Some(&v) => v,
+            None => {
+                let v = db::users_are_still_linked(pool, observer_id, sid).await?;
+                linked_cache.insert(sid, v);
+                v
+            }
+        };
+        if linked {
+            count += 1;
+        }
+    }
+    Ok(call.json(json!({ "unread_count": count })))
+}
+
+async fn alerts_update_action(
+    call: Call,
+    user_id_raw: String,
+    alert_id_raw: String,
+    workflow_state: String,
+) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let observer_id = match require_observer_alert_user(&call, me, &user_id_raw).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let alert_id = parse_local_id(&alert_id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(mut alert) = db::find_observer_alert(pool, alert_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if alert.observer_id != observer_id
+        || !db::users_are_still_linked(pool, observer_id, alert.user_id).await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    let new_state = match workflow_state.as_str() {
+        "read" => "read",
+        "dismissed" => "dismissed",
+        _ => alert.workflow_state.as_str(),
+    };
+    // Verify we can serialize the alert before writing to DB (so fallback doesn't leave a mutation)
+    let preview = db::ObserverAlertRow {
+        workflow_state: new_state.to_string(),
+        ..alert.clone()
+    };
+    let body = observer_alert_json(&call, observer_id, &preview).await?;
+    if new_state != alert.workflow_state {
+        db::update_observer_alert_state(pool, alert.id, new_state, call.ctx.clock.now_naive()).await?;
+        alert.workflow_state = new_state.to_string();
+    }
+    Ok(call.json(body))
+}
+
+// ============================================================================
+// ObserverAlertThresholdsApiController
+// ============================================================================
+
+fn threshold_json(t: &db::ObserverAlertThresholdRow) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), t.id.into());
+    m.insert("user_id".into(), t.user_id.into());
+    m.insert("observer_id".into(), t.observer_id.into());
+    m.insert("alert_type".into(), Value::String(t.alert_type.clone()));
+    m.insert("threshold".into(), t.threshold.clone().map_or(Value::Null, Value::String));
+    m.insert("workflow_state".into(), Value::String(t.workflow_state.clone()));
+    Value::Object(m)
+}
+
+async fn thresholds_index_action(call: Call, _user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let student_id = match call.params.get("student_id") {
+        Some(raw) if !raw.is_empty() => Some(parse_local_id(raw)?),
+        _ => None,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let rows = db::list_active_thresholds(pool, me, student_id).await?;
+    let mut linked_cache: HashMap<i64, bool> = HashMap::new();
+    let mut out = Vec::new();
+    for t in &rows {
+        let linked = match linked_cache.get(&t.user_id) {
+            Some(&v) => v,
+            None => {
+                let v = db::users_are_still_linked(pool, me, t.user_id).await?;
+                linked_cache.insert(t.user_id, v);
+                v
+            }
+        };
+        if linked {
+            out.push(threshold_json(t));
+        }
+    }
+    Ok(call.json(Value::Array(out)))
+}
+
+async fn thresholds_show_action(call: Call, _user_id_raw: String, threshold_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let tid = parse_local_id(&threshold_id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(t) = db::find_active_threshold(pool, tid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if t.observer_id != me || !db::users_are_still_linked(pool, me, t.user_id).await? {
+        return Ok(unauthorized(&call));
+    }
+    Ok(call.json(threshold_json(&t)))
+}
+
+async fn validate_threshold_input(
+    pool: &canvas_db::PgPool,
+    observer_id: i64,
+    student_id: i64,
+    alert_type: &str,
+    threshold: Option<&str>,
+) -> Result<Result<(), Value>, Fallback> {
+    let mut errors: Map<String, Value> = Map::new();
+    let mut add = |field: &str, msg: &str| {
+        errors
+            .entry(field.to_string())
+            .or_insert_with(|| Value::Array(vec![]))
+            .as_array_mut()
+            .unwrap()
+            .push(Value::String(msg.to_string()));
+    };
+
+    let with_t = ALERT_TYPES_WITH_THRESHOLD.contains(&alert_type);
+    let without_t = ALERT_TYPES_WITHOUT_THRESHOLD.contains(&alert_type);
+    if !with_t && !without_t {
+        add("alert_type", "is not included in the list");
+    }
+    if alert_type.is_empty() {
+        add("alert_type", "can't be blank");
+    }
+
+    if let Some(t_str) = threshold {
+        // ActiveModel numericality: only_integer, 0..=100
+        match t_str.trim().parse::<i64>() {
+            Ok(n) if (0..=100).contains(&n) => {}
+            Ok(n) if n < 0 => add("threshold", "must be greater than or equal to 0"),
+            Ok(_) => add("threshold", "must be less than or equal to 100"),
+            Err(_) => {
+                if t_str.trim().parse::<f64>().is_ok() {
+                    add("threshold", "must be an integer");
+                } else {
+                    add("threshold", "is not a number");
+                }
+            }
+        }
+        if !with_t {
+            add(
+                "threshold",
+                &format!(
+                    "Threshold is only applicable to the following alert types: {}",
+                    ALERT_TYPES_WITH_THRESHOLD.join(", ")
+                ),
+            );
+        }
+    } else if !without_t {
+        add("threshold", "Threshold is required for the provided alert_type.");
+    }
+
+    if with_t {
+        let opposite_type = if alert_type.contains("high") {
+            alert_type.replace("high", "low")
+        } else {
+            alert_type.replace("low", "high")
+        };
+        if let Some(opp_val) = db::find_opposite_threshold(pool, observer_id, &opposite_type).await? {
+            let new_n = threshold.map_or(0, api::paginate::ruby_to_i);
+            let opp_n = opp_val.as_deref().map_or(0, api::paginate::ruby_to_i);
+            if alert_type.contains("high") && new_n <= opp_n {
+                add(
+                    "threshold",
+                    "You cannot set a high threshold that is lower or equal to a previously set low threshold.",
+                );
+            } else if alert_type.contains("low") && new_n >= opp_n {
+                add(
+                    "threshold",
+                    "You cannot set a low threshold that is higher or equal to a previously set high threshold.",
+                );
+            }
+        }
+    }
+
+    if !db::users_are_still_linked(pool, observer_id, student_id).await? {
+        add("observer_id", "Observer must be linked to Student");
+    }
+
+    if errors.is_empty() {
+        Ok(Ok(()))
+    } else {
+        Ok(Err(Value::Object(errors)))
+    }
+}
+
+async fn thresholds_create_action(call: Call, _user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let Some(Param::Hash(attrs)) = call.params.value("observer_alert_threshold") else {
+        return Err(Fallback("missing observer_alert_threshold param"));
+    };
+    let uid_raw = attrs.get("user_id").and_then(Param::text);
+    let pool = call.ctx.app.db.default_pool();
+    let student_id = match uid_raw {
+        Some(raw) => match parse_user_param(raw, me) {
+            Ok(id) => match db::find_user(pool, id).await? {
+                Some(_) => id,
+                None => {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "errors": ["user_id is invalid"] }),
+                    )));
+                }
+            },
+            Err(_) => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": ["user_id is invalid"] }),
+                )));
+            }
+        },
+        None => {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": ["user_id is invalid"] }),
+            )));
+        }
+    };
+
+    let alert_type = attrs.get("alert_type").and_then(Param::text).unwrap_or("");
+    let threshold = attrs
+        .get("threshold")
+        .and_then(|p| match p {
+            Param::Null => None,
+            other => other.text(),
+        });
+
+    if let Err(err_json) =
+        validate_threshold_input(pool, me, student_id, alert_type, threshold).await?
+    {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, err_json)));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let row = match db::find_threshold_by_key(pool, me, student_id, alert_type).await? {
+        Some(existing) => db::update_threshold(pool, existing.id, threshold, "active", now).await?,
+        None => db::insert_threshold(pool, me, student_id, alert_type, threshold, now).await?,
+    };
+    Ok(call.json(threshold_json(&row)))
+}
+
+async fn thresholds_update_action(
+    call: Call,
+    _user_id_raw: String,
+    threshold_id_raw: String,
+) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let tid = parse_local_id(&threshold_id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(t) = db::find_active_threshold(pool, tid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if t.observer_id != me || !db::users_are_still_linked(pool, me, t.user_id).await? {
+        return Ok(unauthorized(&call));
+    }
+    let threshold = call.params.get("threshold");
+    if validate_threshold_input(pool, me, t.user_id, &t.alert_type, threshold)
+        .await?
+        .is_err()
+    {
+        // Note: Rails `threshold.update(threshold: params[:threshold])` ignores failed save
+        // and still renders `observer_alert_threshold_json(threshold)` with the unsaved attr.
+        let mut preview = t.clone();
+        preview.threshold = threshold.map(str::to_string);
+        return Ok(call.json(threshold_json(&preview)));
+    }
+    let updated = db::update_threshold(pool, t.id, threshold, &t.workflow_state, call.ctx.clock.now_naive()).await?;
+    Ok(call.json(threshold_json(&updated)))
+}
+
+async fn thresholds_destroy_action(
+    call: Call,
+    _user_id_raw: String,
+    threshold_id_raw: String,
+) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let tid = parse_local_id(&threshold_id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(t) = db::find_active_threshold(pool, tid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if t.observer_id != me || !db::users_are_still_linked(pool, me, t.user_id).await? {
+        return Ok(unauthorized(&call));
+    }
+    let updated = db::update_threshold(
+        pool,
+        t.id,
+        t.threshold.as_deref(),
+        "deleted",
+        call.ctx.clock.now_naive(),
+    )
+    .await?;
+    Ok(call.json(threshold_json(&updated)))
+}
+
+// ============================================================================
+// ObserverPairingCodesApiController#create
+// ============================================================================
+
+fn generate_code_candidate() -> String {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS randomness");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+    b64.chars().filter(|c| c.is_ascii_alphanumeric()).take(6).collect()
+}
+
+async fn pairing_codes_create_action(call: Call, user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let target_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_user(pool, target_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let has_student = db::user_has_student_enrollment(pool, target_id).await?;
+    let self_reg = db::account_has_self_registration(pool, call.ctx.domain_root_account.id).await?;
+    if !has_student || !self_reg {
+        return Ok(unauthorized(&call));
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(target_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.users[&UserId(target_id)],
+                Some(UserId(me)),
+                "generate_observer_pairing_code",
+            )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut code = String::new();
+    for _ in 0..16 {
+        let cand = generate_code_candidate();
+        if cand.len() == 6 && db::find_active_pairing_code(pool, &cand, now).await?.is_none() {
+            code = cand;
+            break;
+        }
+    }
+    if code.len() != 6 {
+        return Err(Fallback("pairing code generation collision"));
+    }
+    let expires_at = now + Duration::days(7);
+    let row = db::insert_pairing_code(pool, target_id, &code, expires_at, now).await?;
+    Ok(call.json(json!({
+        "user_id": row.user_id,
+        "code": row.code,
+        "expires_at": fmt_time(row.expires_at),
+        "workflow_state": row.workflow_state,
+    })))
+}

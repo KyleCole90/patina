@@ -1,0 +1,1990 @@
+//! Core user & profile APIs:
+//! - `GET /api/v1/accounts/{account_id}/users` (`users#api_index`)
+//! - `GET /api/v1/users/{id}` (`users#api_show`)
+//! - `PUT /api/v1/users/{id}` (`users#update`)
+//! - `DELETE /api/v1/users/{id}/sessions` (`users#terminate_sessions`)
+//! - `DELETE /api/v1/users/mobile_sessions` (`users#expire_mobile_sessions`)
+//! - `POST /api/v1/users/self/pandata_events_token` (`users#pandata_events_token`)
+//! - `GET /api/v1/users/{user_id}/profile(.json)` (`profile#settings` API)
+//! - `GET /api/v1/users/{user_id}/avatars(.json)` (`profile#profile_pics`)
+//! - `GET /images/users/{user_id}` (`users#avatar_image`)
+//! - `PUT /images/users/{user_id}` (`users#update_avatar_image`)
+//! - `POST /images/users/{user_id}/report` (`users#report_avatar_image`)
+//! - `GET /services` (`users#services`)
+//! - `GET /users/{user_id}/manageable_courses` (`users#manageable_courses`)
+//! - `GET /users/{user_id}/user_for_merge` (`users#user_for_merge`)
+//! - `GET /grades_for_student` (`users#grades_for_student`)
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::users_rows as db;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::avatar::{avatar_fallback_url, avatar_url_json, gravatar_url};
+use canvas_serializers::user::{name_parts, sortable_name};
+use canvas_serializers::{Need, Rows, Unported, View};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value, json};
+
+use super::{
+    Outcome, Perm, decode_prefs_hash, opt_time, param_to_bool, parse_local_id,
+    parse_user_param, pref_hash_set, require_user, ruby_array, unauthorized,
+};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::{AppState, Source};
+
+const MAX_UUIDS_IN_FILTER: usize = 100;
+
+const GRANULAR_MANAGE_COURSE_CONTENT_PERMISSIONS: &[&str] = &[
+    "manage_course_content_add",
+    "manage_course_content_edit",
+    "manage_course_content_delete",
+];
+
+// ============================================================================
+// Route entrypoints
+// ============================================================================
+
+pub async fn account_users_index(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| account_users_index_action(call, account_id)).await
+}
+
+pub async fn api_show(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| api_show_action(call, id)).await
+}
+
+pub async fn api_update(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| api_update_action(call, id)).await
+}
+
+pub async fn terminate_sessions(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| terminate_sessions_action(call, id)).await
+}
+
+pub async fn expire_mobile_sessions(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, expire_mobile_sessions_action).await
+}
+
+pub async fn pandata_events_token(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, pandata_events_token_action).await
+}
+
+pub async fn user_profile(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| user_profile_action(call, user_id)).await
+}
+
+pub async fn profile_pics(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| profile_pics_action(call, user_id)).await
+}
+
+pub async fn avatar_image(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| avatar_image_action(call, user_id)).await
+}
+
+pub async fn update_avatar_image(
+    State(app): State<AppState>,
+    Path(_user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |_call| async {
+        Err(Fallback("update_avatar_image full AR serialization"))
+    })
+    .await
+}
+
+pub async fn report_avatar_image(
+    State(app): State<AppState>,
+    Path(_user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |_call| async {
+        Err(Fallback("report_avatar_image session mutation"))
+    })
+    .await
+}
+
+pub async fn services(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, services_action).await
+}
+
+pub async fn manageable_courses(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| manageable_courses_action(call, user_id)).await
+}
+
+pub async fn user_for_merge(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| user_for_merge_action(call, user_id)).await
+}
+
+pub async fn grades_for_student(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, grades_for_student_action).await
+}
+
+// ============================================================================
+// Rich `user_json` builder for Account context (`api_show`, `api_index`, `api_update`, `user_for_merge`)
+// ============================================================================
+
+struct ExtraUserData {
+    last_login: Option<NaiveDateTime>,
+    confirmation_url: Option<String>,
+    can_update_name: bool,
+    can_update_avatar: bool,
+    limit_parent_app_web_access: bool,
+    time_zone_name: String,
+    uuid: Option<String>,
+    avatar_state: Option<String>,
+    can_manage_user_details: bool,
+    can_read_email_in_context: bool,
+}
+
+fn has(list: &[String], name: &str) -> bool {
+    list.iter().any(|s| s == name)
+}
+
+fn service_enabled(allowed_services: Option<&str>, name: &str) -> bool {
+    let Some(raw) = allowed_services else {
+        return true;
+    };
+    let s = Settings::parse(Some(raw));
+    s.not_false(name)
+}
+
+fn build_user_json_full(
+    view: &View<'_>,
+    user_id: i64,
+    context_account_id: i64,
+    includes: &[String],
+    extra: &ExtraUserData,
+) -> Result<Map<String, Value>, Unported> {
+    // Base fields via `user_json_in_account` (without includes) — guarantees exact parity on
+    // id, name, created_at, sortable_name, short_name, sis_user_id, integration_id,
+    // sis_import_id, login_id, pronouns, merged_into_user_id.
+    let mut json = view.user_json_in_account(user_id, context_account_id, &[], &[])?;
+    let u = view.user(user_id);
+
+    // Check `user.account.service_enabled?(:avatars)`
+    let user_account = view
+        .rows
+        .pseudonyms
+        .get(&u.id)
+        .and_then(|l| l.iter().find(|p| p.workflow_state != "deleted"))
+        .map_or(view.p.facts.default_account.0, |p| p.account_id);
+    let user_avatars_on = service_enabled(
+        view.rows
+            .accounts
+            .get(&user_account)
+            .and_then(|a| a.row.allowed_services.as_deref()),
+        "avatars",
+    );
+
+    if user_avatars_on {
+        if has(includes, "avatar_url") {
+            let av = resolve_avatar_url(view, u)?;
+            json.insert("avatar_url".into(), av.map_or(Value::Null, Value::String));
+        }
+        if has(includes, "avatar_state") && extra.can_manage_user_details {
+            json.insert(
+                "avatar_state".into(),
+                extra.avatar_state.clone().map_or(Value::Null, Value::String),
+            );
+        }
+    }
+
+    if has(includes, "last_name") || has(includes, "first_name") {
+        let sn = sortable_name(u);
+        let (given, surname, _) = name_parts(Some(&sn), true);
+        if has(includes, "last_name") {
+            json.insert("last_name".into(), Value::String(surname.unwrap_or_default()));
+        }
+        if has(includes, "first_name") {
+            json.insert("first_name".into(), Value::String(given.unwrap_or_default()));
+        }
+    }
+
+    if has(includes, "email") && extra.can_read_email_in_context {
+        json.insert(
+            "email".into(),
+            view.rows
+                .emails
+                .get(&u.id)
+                .cloned()
+                .map_or(Value::Null, Value::String),
+        );
+    }
+
+    let root_settings = &view.rows.accounts[&view.domain_root].settings;
+    if root_settings.truthy("enable_profiles") {
+        let prof = view.rows.profiles.get(&u.id);
+        if has(includes, "bio") {
+            json.insert("bio".into(), prof.and_then(|p| p.bio.clone()).map_or(Value::Null, Value::String));
+        }
+        if has(includes, "title") {
+            json.insert("title".into(), prof.and_then(|p| p.title.clone()).map_or(Value::Null, Value::String));
+        }
+        if has(includes, "pronunciation") && root_settings.truthy("enable_name_pronunciation") {
+            json.insert(
+                "pronunciation".into(),
+                prof.and_then(|p| p.pronunciation.clone()).map_or(Value::Null, Value::String),
+            );
+        }
+    }
+
+    if has(includes, "locale") {
+        json.insert("locale".into(), u.locale.clone().map_or(Value::Null, Value::String));
+    }
+    if has(includes, "effective_locale") && view.viewer == Some(u.id) {
+        if u.locale.is_some() {
+            return Err(Unported("user_json effective_locale with user locale"));
+        }
+        json.insert("effective_locale".into(), Value::String("en".into()));
+    }
+    if has(includes, "confirmation_url") {
+        if let Some(url) = &extra.confirmation_url {
+            json.insert("confirmation_url".into(), Value::String(url.clone()));
+        }
+    }
+    if has(includes, "last_login") {
+        json.insert("last_login".into(), opt_time(extra.last_login));
+    }
+    if has(includes, "permissions") {
+        json.insert(
+            "permissions".into(),
+            json!({
+                "can_update_name": extra.can_update_name,
+                "can_update_avatar": extra.can_update_avatar,
+                "limit_parent_app_web_access": extra.limit_parent_app_web_access,
+            }),
+        );
+    }
+    if has(includes, "terms_of_use") {
+        let prefs = Settings::parse(u.preferences.as_deref());
+        json.insert("terms_of_use".into(), Value::Bool(prefs.truthy("accepted_terms")));
+    }
+    if has(includes, "time_zone") {
+        json.insert("time_zone".into(), Value::String(extra.time_zone_name.clone()));
+    }
+    if has(includes, "uuid") {
+        json.insert("uuid".into(), extra.uuid.clone().map_or(Value::Null, Value::String));
+    }
+    Ok(json)
+}
+
+fn resolve_avatar_url(view: &View<'_>, u: &canvas_db::serializer_rows::User) -> Result<Option<String>, Unported> {
+    let fallback = format!("{}/images/messages/avatar-50.png", view.origin);
+    let root = &view.rows.accounts[&view.domain_root];
+    if !service_enabled(root.row.allowed_services.as_deref(), "avatars") {
+        return Ok(Some(fallback));
+    }
+    let setting = root.settings.str("avatars").unwrap_or("enabled");
+    if setting == "disabled" {
+        return Ok(Some(fallback));
+    }
+    let source = u.avatar_image_source.as_deref();
+    let approved = u.avatar_state.as_deref() == Some("approved");
+    let mut url = None;
+    if setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only" {
+        if let Some(image) = &u.avatar_image_url {
+            if matches!(source, Some("attachment" | "external")) {
+                return Err(Unported("avatar_url attachment/external check"));
+            }
+            url = Some(image.clone());
+        }
+    }
+    if url.is_none() && setting == "enabled" && source == Some("gravatar") {
+        let email = view.rows.emails.get(&u.id).map(String::as_str);
+        return Ok(Some(gravatar_url(email, 50, None, view.origin)));
+    }
+    let url = url.unwrap_or(fallback);
+    if url.starts_with("http://") || url.starts_with("https://") {
+        Ok(Some(url))
+    } else if url.is_empty() {
+        Ok(Some(url))
+    } else {
+        Ok(Some(format!("{}{url}", view.origin)))
+    }
+}
+
+fn tz_to_iana(tz: &str) -> Result<&str, Fallback> {
+    match tz {
+        "UTC" | "Etc/UTC" => Ok("Etc/UTC"),
+        "Mountain Time (US & Canada)" | "America/Denver" => Ok("America/Denver"),
+        "Pacific Time (US & Canada)" | "America/Los_Angeles" => Ok("America/Los_Angeles"),
+        "Central Time (US & Canada)" | "America/Chicago" => Ok("America/Chicago"),
+        "Eastern Time (US & Canada)" | "America/New_York" => Ok("America/New_York"),
+        "Arizona" | "America/Phoenix" => Ok("America/Phoenix"),
+        "London" | "Europe/London" => Ok("Europe/London"),
+        _ => Err(Fallback("non-standard timezone mapping")),
+    }
+}
+
+fn tz_to_rails_name(tz: &str) -> Result<&str, Fallback> {
+    match tz {
+        "UTC" | "Etc/UTC" => Ok("UTC"),
+        "Mountain Time (US & Canada)" | "America/Denver" => Ok("Mountain Time (US & Canada)"),
+        "Pacific Time (US & Canada)" | "America/Los_Angeles" => Ok("Pacific Time (US & Canada)"),
+        "Central Time (US & Canada)" | "America/Chicago" => Ok("Central Time (US & Canada)"),
+        "Eastern Time (US & Canada)" | "America/New_York" => Ok("Eastern Time (US & Canada)"),
+        "Arizona" | "America/Phoenix" => Ok("Arizona"),
+        "London" | "Europe/London" => Ok("London"),
+        _ => Err(Fallback("non-standard timezone name")),
+    }
+}
+
+async fn load_extra_user_data(
+    call: &Call,
+    perm: &mut Perm<'_>,
+    rows: &Rows,
+    me: i64,
+    user: &db::UserRow,
+    context_account_id: i64,
+    includes: &[String],
+) -> Result<ExtraUserData, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = call.ctx.domain_root_account.id;
+    let uid = user.id;
+
+    let (can_manage_user_details, can_read_email, can_update_name, limit_parent) = perm
+        .ask(|p| {
+            let u = &p.facts.users[&UserId(uid)];
+            let manage = p.grants(u, Some(UserId(me)), "manage_user_details");
+            let read_email = p.grants(p.account(AccountId(context_account_id)), Some(UserId(me)), "read_email_addresses");
+            let active_accs: Vec<AccountId> = p
+                .pseudonyms_of(UserId(uid))
+                .filter(|ps| ps.active)
+                .map(|ps| ps.account)
+                .collect();
+            let edit_name = active_accs.is_empty()
+                || active_accs
+                    .iter()
+                    .any(|&a| p.account(a).settings.not_false("users_can_edit_name"));
+            let limit_p = active_accs
+                .iter()
+                .any(|&a| p.account(a).settings.truthy("limit_parent_app_web_access"));
+            (manage, read_email, edit_name, limit_p)
+        })
+        .await?;
+
+    let root_avatars_on = service_enabled(
+        rows.accounts
+            .get(&root_id)
+            .and_then(|a| a.row.allowed_services.as_deref()),
+        "avatars",
+    );
+    let can_update_avatar = root_avatars_on && user.avatar_state.as_deref() != Some("locked");
+
+    let last_login = if has(includes, "last_login") {
+        db::user_last_login_for_account(pool, uid, root_id).await?
+    } else {
+        None
+    };
+
+    let confirmation_url = if has(includes, "confirmation_url") {
+        if let Some((cc_id, ws, code)) = db::user_first_email_channel(pool, uid).await? {
+            if ws == "unconfirmed" {
+                if let Some(c) = code {
+                    Some(format!("{}/register/{cc_id}/{c}", call.origin))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let root_tz = db::account_tz_and_settings(pool, root_id)
+        .await?
+        .and_then(|(tz, _)| tz);
+    let raw_tz = user
+        .time_zone
+        .as_deref()
+        .or(root_tz.as_deref())
+        .unwrap_or("UTC");
+    let time_zone_name = if has(includes, "time_zone") {
+        tz_to_rails_name(raw_tz)?.to_string()
+    } else {
+        raw_tz.to_string()
+    };
+
+    Ok(ExtraUserData {
+        last_login,
+        confirmation_url,
+        can_update_name,
+        can_update_avatar,
+        limit_parent_app_web_access: limit_parent,
+        time_zone_name,
+        uuid: user.uuid.clone(),
+        avatar_state: user.avatar_state.clone(),
+        can_manage_user_details,
+        can_read_email_in_context: can_read_email,
+    })
+}
+
+// ============================================================================
+// GET /api/v1/users/:id (`users#api_show`)
+// ============================================================================
+
+async fn api_show_action(call: Call, id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let target_id = parse_user_param(&id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(user) = db::find_user(pool, target_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let root_id = call.ctx.domain_root_account.id;
+    let need = Need {
+        users: vec![target_id],
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, root_id).await?;
+    let pscope = rows.policy_scope(Some(me), root_id);
+    let mut perm = Perm::load(&call, &pscope).await?;
+    let (can_show, can_manage_details, can_manage_logins) = perm
+        .ask(|p| {
+            let u = &p.facts.users[&UserId(target_id)];
+            (
+                p.grants(u, Some(UserId(me)), "api_show_user"),
+                p.grants(u, Some(UserId(me)), "manage_user_details"),
+                p.grants(p.account(AccountId(root_id)), Some(UserId(me)), "manage_user_logins"),
+            )
+        })
+        .await?;
+    if !can_show {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let mut allowed_inc = vec!["uuid", "last_login"];
+    if can_manage_details {
+        allowed_inc.push("avatar_state");
+    }
+    if can_manage_logins {
+        allowed_inc.push("confirmation_url");
+    }
+    let mut includes: Vec<String> = [
+        "first_name",
+        "last_name",
+        "locale",
+        "avatar_url",
+        "permissions",
+        "email",
+        "effective_locale",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    for inc in ruby_array(&call.params, "include") {
+        if allowed_inc.contains(&inc.as_str()) && !includes.contains(&inc) {
+            includes.push(inc);
+        }
+    }
+    if rows.accounts[&root_id].row.default_locale.is_some() {
+        return Err(Fallback("root account default_locale"));
+    }
+
+    let extra = load_extra_user_data(&call, &mut perm, &rows, me, &user, root_id, &includes).await?;
+    let origin = call.origin.as_str();
+    let json = perm
+        .ask(|p| {
+            let view = View {
+                p,
+                rows: &rows,
+                viewer: Some(me),
+                domain_root: root_id,
+                origin,
+            };
+            build_user_json_full(&view, target_id, root_id, &includes, &extra)
+        })
+        .await?
+        .map_err(|u| Fallback(u.0))?;
+
+    let status = if user.workflow_state == "deleted" {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::OK
+    };
+    Ok(call.enc.render(status, Value::Object(json)))
+}
+
+// ============================================================================
+// PUT /api/v1/users/:id (`users#update`)
+// ============================================================================
+
+async fn api_update_action(call: Call, id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    if call.params.get("override_sis_stickiness").is_some()
+        || call.params.get("redirect_to_previous").is_some()
+    {
+        return Err(Fallback("users#update special params"));
+    }
+    if call.ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
+        return Err(Fallback("users#update session state"));
+    }
+    let target_id = parse_user_param(&id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(user) = db::find_user(pool, target_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let root_id = call.ctx.domain_root_account.id;
+    let need = Need {
+        users: vec![target_id],
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, root_id).await?;
+    let pscope = rows.policy_scope(Some(me), root_id);
+    let mut perm = Perm::load(&call, &pscope).await?;
+
+    let (can_rename, can_manage_details, can_change_pronoun, can_update_profile, can_update_avatar) = perm
+        .ask(|p| {
+            let u = &p.facts.users[&UserId(target_id)];
+            (
+                p.grants(u, Some(UserId(me)), "rename"),
+                p.grants(u, Some(UserId(me)), "manage_user_details"),
+                p.grants(u, Some(UserId(me)), "change_pronoun"),
+                p.grants(u, Some(UserId(me)), "update_profile"),
+                p.grants(u, Some(UserId(me)), "update_avatar"),
+            )
+        })
+        .await?;
+
+    let user_hash = match call.params.value("user") {
+        None => indexmap::IndexMap::new(),
+        Some(Param::Hash(h)) => h.clone(),
+        Some(_) => return Err(Fallback("non-hash user param")),
+    };
+
+    // Hand off complex side-effect fields to Rails
+    for complex in ["email", "event", "avatar", "avatar_image", "pronouns", "terms_of_use"] {
+        if user_hash.contains_key(complex) {
+            return Err(Fallback("users#update complex field"));
+        }
+    }
+
+    let root_settings = &rows.accounts[&root_id].settings;
+    let mut managed: HashSet<&str> = HashSet::new();
+    if can_rename {
+        managed.extend(["name", "short_name", "sortable_name"]);
+    }
+    if target_id == me {
+        managed.insert("terms_of_use");
+    }
+    if root_settings.truthy("enable_profiles") {
+        if can_manage_details {
+            managed.insert("bio");
+            if root_settings.truthy("enable_name_pronunciation") {
+                managed.insert("pronunciation");
+            }
+        }
+        if can_rename {
+            managed.insert("title");
+        }
+    }
+    if can_manage_details {
+        managed.insert("event");
+    }
+    if can_update_profile {
+        managed.extend(["time_zone", "locale"]);
+    }
+    if can_update_avatar {
+        managed.insert("avatar_image");
+    }
+
+    if managed.is_empty()
+        || user_hash
+            .keys()
+            .any(|k| k != "birthdate" && !managed.contains(k.as_str()))
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    // Validate time_zone / locale if provided
+    let mut new_name = user.name.clone();
+    let mut new_short_name = user.short_name.clone();
+    let mut new_sortable_name = user.sortable_name.clone();
+    let mut new_time_zone = user.time_zone.clone();
+    let mut new_locale = user.locale.clone();
+
+    if let Some(p) = user_hash.get("name") {
+        let Some(s) = p.text() else {
+            return Err(Fallback("non-text user[name]"));
+        };
+        if s.trim().is_empty() || s.len() > 255 {
+            return Err(Fallback("user[name] validation"));
+        }
+        new_name = Some(s.to_string());
+    }
+    if let Some(p) = user_hash.get("short_name") {
+        let Some(s) = p.text() else {
+            return Err(Fallback("non-text user[short_name]"));
+        };
+        if s.len() > 255 {
+            return Err(Fallback("user[short_name] validation"));
+        }
+        new_short_name = if s.is_empty() { None } else { Some(s.to_string()) };
+    }
+    if let Some(p) = user_hash.get("sortable_name") {
+        let Some(s) = p.text() else {
+            return Err(Fallback("non-text user[sortable_name]"));
+        };
+        if s.len() > 255 {
+            return Err(Fallback("user[sortable_name] validation"));
+        }
+        new_sortable_name = if s.is_empty() { None } else { Some(s.to_string()) };
+    }
+    if let Some(p) = user_hash.get("time_zone") {
+        let s = p.text().unwrap_or("");
+        if s.is_empty() {
+            new_time_zone = None;
+        } else {
+            // Ensure it's a timezone we map accurately
+            let canonical = tz_to_rails_name(s)?;
+            new_time_zone = Some(canonical.to_string());
+        }
+    }
+    if let Some(p) = user_hash.get("locale") {
+        let s = p.text().unwrap_or("");
+        if s.is_empty() {
+            new_locale = None;
+        } else if s == "en" {
+            new_locale = Some("en".to_string());
+        } else {
+            return Err(Fallback("users#update non-en locale validation"));
+        }
+    }
+
+    // If name changed and sortable_name wasn't explicitly set, Rails recalculates sortable_name if needed
+    if user_hash.contains_key("name") && !user_hash.contains_key("sortable_name") && new_sortable_name.is_none() {
+        return Err(Fallback("users#update name without sortable_name"));
+    }
+
+    let mut includes: Vec<String> = ["locale", "avatar_url", "email", "time_zone"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    if can_manage_details {
+        includes.push("avatar_state".into());
+    }
+
+    let existing_profile = db::find_user_profile(pool, target_id).await?;
+    let mut prof_title = existing_profile.as_ref().and_then(|p| p.title.clone());
+    let mut prof_bio = existing_profile.as_ref().and_then(|p| p.bio.clone());
+    let mut prof_pron = existing_profile.as_ref().and_then(|p| p.pronunciation.clone());
+    let mut profile_dirty = false;
+
+    if let Some(p) = user_hash.get("title") {
+        if let Some(s) = p.text() {
+            if !s.is_empty() {
+                prof_title = Some(s.to_string());
+                includes.push("title".into());
+                profile_dirty = true;
+            }
+        }
+    }
+    if let Some(p) = user_hash.get("bio") {
+        if let Some(s) = p.text() {
+            if !s.is_empty() {
+                prof_bio = Some(s.to_string());
+                includes.push("bio".into());
+                profile_dirty = true;
+            }
+        }
+    }
+    if let Some(p) = user_hash.get("pronunciation") {
+        if let Some(s) = p.text() {
+            if !s.is_empty() {
+                prof_pron = Some(s.to_string());
+                includes.push("pronunciation".into());
+                profile_dirty = true;
+            }
+        }
+    }
+
+    let _ = can_change_pronoun;
+    let now = call.ctx.clock.now_naive();
+    db::update_user_basic_fields(
+        pool,
+        target_id,
+        new_name.as_deref(),
+        new_short_name.as_deref(),
+        new_sortable_name.as_deref(),
+        new_time_zone.as_deref(),
+        new_locale.as_deref(),
+        user.pronouns.as_deref(),
+        user.preferences.as_deref(),
+        now,
+    )
+    .await?;
+    if profile_dirty {
+        db::upsert_user_profile(
+            pool,
+            target_id,
+            prof_title.as_deref(),
+            prof_bio.as_deref(),
+            prof_pron.as_deref(),
+        )
+        .await?;
+    }
+
+    // Reload rows so serializer sees updated values
+    let updated_user = db::find_user(pool, target_id)
+        .await?
+        .ok_or(Fallback("updated user vanished"))?;
+    let rows2 = Rows::load(pool, &need, root_id).await?;
+    let extra = load_extra_user_data(&call, &mut perm, &rows2, me, &updated_user, root_id, &includes).await?;
+    let origin = call.origin.as_str();
+    let json = perm
+        .ask(|p| {
+            let view = View {
+                p,
+                rows: &rows2,
+                viewer: Some(me),
+                domain_root: root_id,
+                origin,
+            };
+            build_user_json_full(&view, target_id, root_id, &includes, &extra)
+        })
+        .await?
+        .map_err(|u| Fallback(u.0))?;
+    Ok(call.json(Value::Object(json)))
+}
+
+// ============================================================================
+// GET /api/v1/accounts/:account_id/users (`users#api_index`)
+// ============================================================================
+
+async fn account_users_index_action(call: Call, account_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let account_id = match account_id_raw.as_str() {
+        "self" => call.ctx.domain_root_account.id,
+        "site_admin" => canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("Account.site_admin missing"))?
+            .id,
+        "default" => canvas_db::accounts::special(pool, "default")
+            .await?
+            .ok_or(Fallback("Account.default missing"))?
+            .id,
+        other => parse_local_id(other)?,
+    };
+    let Some(acc) = canvas_db::accounts::find(pool, account_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if acc.workflow_state == "deleted" {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let root_id = call.ctx.domain_root_account.id;
+    let pscope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account_id), AccountId(root_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &pscope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.account(AccountId(account_id)), Some(UserId(me)), "read_roster"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    // Hand off search_term, role_filter_id, temporary_enrollment_* and complex sorts to Rails
+    if call.params.get("search_term").is_some_and(|s| !s.trim().is_empty()) {
+        return Err(Fallback("account users search_term"));
+    }
+    if call.params.get("role_filter_id").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("account users role_filter_id"));
+    }
+    if call.params.boolean("temporary_enrollment_recipients")
+        || call.params.boolean("temporary_enrollment_providers")
+    {
+        return Err(Fallback("account users temporary_enrollment filters"));
+    }
+    let sort = call.params.get("sort").unwrap_or("");
+    if !matches!(sort, "" | "username" | "name" | "email" | "last_login" | "id") {
+        return Err(Fallback("account users unsupported sort"));
+    }
+    let in_app = call
+        .ctx
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.source, Source::Session));
+    let raw_includes = ruby_array(&call.params, "include");
+    let ui_invoked = raw_includes.iter().any(|s| s == "ui_invoked");
+    if sort == "id" && !in_app && !ui_invoked {
+        return Err(Fallback("account users bookmarked id sort"));
+    }
+    let include_deleted = call.params.boolean("include_deleted_users");
+    if include_deleted {
+        return Err(Fallback("account users include_deleted_users"));
+    }
+
+    // Validate `uuids`
+    let uuids_list = ruby_array(&call.params, "uuids");
+    if uuids_list.len() > MAX_UUIDS_IN_FILTER {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": format!("Too many UUIDs in filter. Current limit is {MAX_UUIDS_IN_FILTER}") }),
+        )));
+    }
+
+    // Validate `enrollment_type`
+    let et_raw = call.params.get("enrollment_type").filter(|s| !s.is_empty());
+    let enrollment_types: Option<Vec<String>> = match et_raw {
+        None => None,
+        Some(et) => {
+            let mapped = match et {
+                "student" | "StudentEnrollment" => "StudentEnrollment",
+                "teacher" | "TeacherEnrollment" => "TeacherEnrollment",
+                "ta" | "TaEnrollment" => "TaEnrollment",
+                "observer" | "ObserverEnrollment" => "ObserverEnrollment",
+                "designer" | "DesignerEnrollment" => "DesignerEnrollment",
+                _ => return Err(Fallback("invalid enrollment_type")),
+            };
+            Some(vec![mapped.to_string()])
+        }
+    };
+
+    let mut includes: Vec<String> = raw_includes
+        .into_iter()
+        .filter(|s| matches!(s.as_str(), "avatar_url" | "email" | "last_login" | "time_zone" | "uuid"))
+        .collect();
+    if sort == "last_login" && !includes.iter().any(|s| s == "last_login") {
+        includes.push("last_login".into());
+    }
+
+    let mut list = db::account_users_base(
+        pool,
+        account_id,
+        false,
+        (!uuids_list.is_empty()).then_some(&uuids_list),
+        enrollment_types.as_deref(),
+    )
+    .await?;
+
+    let desc = call.params.get("order") == Some("desc");
+    match sort {
+        "username" => {
+            if list.len() > 1 && list.iter().any(|u| !u.sortable_name.as_deref().unwrap_or("").is_ascii()) {
+                return Err(Fallback("non-ASCII sortable_name ICU sort"));
+            }
+            list.sort_by(|a, b| {
+                let sa = a.sortable_name.as_deref().unwrap_or("").to_ascii_lowercase();
+                let sb = b.sortable_name.as_deref().unwrap_or("").to_ascii_lowercase();
+                let cmp = sa.cmp(&sb).then_with(|| a.id.cmp(&b.id));
+                if desc { cmp.reverse() } else { cmp }
+            });
+        }
+        "name" => {
+            if list.len() > 1 && list.iter().any(|u| !u.name.as_deref().unwrap_or("").is_ascii()) {
+                return Err(Fallback("non-ASCII name ICU sort"));
+            }
+            list.sort_by(|a, b| {
+                let sa = a.name.as_deref().unwrap_or("").to_ascii_lowercase();
+                let sb = b.name.as_deref().unwrap_or("").to_ascii_lowercase();
+                let cmp = sa.cmp(&sb).then_with(|| a.id.cmp(&b.id));
+                if desc { cmp.reverse() } else { cmp }
+            });
+        }
+        "email" => {
+            list.sort_by(|a, b| match (&a.email, &b.email) {
+                (Some(ea), Some(eb)) => {
+                    let c = ea.cmp(eb);
+                    let c = if desc { c.reverse() } else { c };
+                    c.then_with(|| if desc { b.id.cmp(&a.id) } else { a.id.cmp(&b.id) })
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => if desc { b.id.cmp(&a.id) } else { a.id.cmp(&b.id) },
+            });
+        }
+        "last_login" => {
+            list.sort_by(|a, b| match (a.last_login, b.last_login) {
+                (Some(la), Some(lb)) => {
+                    let c = la.cmp(&lb);
+                    let c = if desc { c.reverse() } else { c };
+                    c.then_with(|| if desc { b.id.cmp(&a.id) } else { a.id.cmp(&b.id) })
+                }
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => if desc { b.id.cmp(&a.id) } else { a.id.cmp(&b.id) },
+            });
+        }
+        "id" => {
+            if desc {
+                list.sort_by(|a, b| b.id.cmp(&a.id));
+            }
+        }
+        _ => {}
+    }
+
+    let with_total = in_app || ui_invoked;
+    let Some(page) = Page::from_params(&call.params, list.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let slice = page.slice(&list);
+    let page_user_ids: Vec<i64> = slice.iter().map(|u| u.id).collect();
+
+    let need = Need {
+        users: page_user_ids.clone(),
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, root_id).await?;
+    let mut scope2 = rows.policy_scope(Some(me), root_id);
+    scope2.accounts.push(AccountId(account_id));
+    let mut perm2 = Perm::load(&call, &scope2).await?;
+
+    let resolved_root = perm2.ask(|p| p.root_of(AccountId(account_id)).0).await?;
+    let last_logins: HashMap<i64, Option<NaiveDateTime>> = if has(&includes, "last_login") && sort != "last_login" {
+        db::batch_user_last_login(pool, &page_user_ids, resolved_root)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        slice.iter().map(|r| (r.id, r.last_login)).collect()
+    };
+
+    let can_read_email = perm2
+        .ask(|p| p.grants(p.account(AccountId(account_id)), Some(UserId(me)), "read_email_addresses"))
+        .await?;
+
+    // Fetch uuid & time_zone if requested
+    let mut user_extra_map: HashMap<i64, (Option<String>, Option<String>)> = HashMap::new();
+    if has(&includes, "uuid") || has(&includes, "time_zone") {
+        for &uid in &page_user_ids {
+            if let Some(ur) = db::find_user(pool, uid).await? {
+                user_extra_map.insert(uid, (ur.uuid, ur.time_zone));
+            }
+        }
+    }
+
+    let root_tz = db::account_tz_and_settings(pool, root_id)
+        .await?
+        .and_then(|(tz, _)| tz);
+    let default_tz = root_tz.as_deref().unwrap_or("UTC");
+    let origin = call.origin.as_str();
+    let mut out = Vec::with_capacity(page_user_ids.len());
+    for &uid in &page_user_ids {
+        let (uuid, utz) = user_extra_map.get(&uid).cloned().unwrap_or((None, None));
+        let tz_name = if has(&includes, "time_zone") {
+            tz_to_rails_name(utz.as_deref().unwrap_or(default_tz))?.to_string()
+        } else {
+            String::new()
+        };
+        let extra = ExtraUserData {
+            last_login: last_logins.get(&uid).copied().flatten(),
+            confirmation_url: None,
+            can_update_name: false,
+            can_update_avatar: false,
+            limit_parent_app_web_access: false,
+            time_zone_name: tz_name,
+            uuid,
+            avatar_state: None,
+            can_manage_user_details: false,
+            can_read_email_in_context: can_read_email,
+        };
+        let obj = perm2
+            .ask(|p| {
+                let view = View {
+                    p,
+                    rows: &rows,
+                    viewer: Some(me),
+                    domain_root: root_id,
+                    origin,
+                };
+                build_user_json_full(&view, uid, account_id, &includes, &extra)
+            })
+            .await?
+            .map_err(|u| Fallback(u.0))?;
+        out.push(Value::Object(obj));
+    }
+
+    let base = format!("{}/api/v1/accounts/{account_id}/users", call.origin);
+    let link = if with_total {
+        page.link_header(&base, &call.params)
+    } else {
+        // Without total_entries, omit `last` rel
+        let has_next = (page.current as usize) * (page.per_page as usize) < list.len();
+        let mut prefix = format!("{base}?");
+        let q = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
+        if !q.is_empty() {
+            prefix.push_str(&q);
+            prefix.push('&');
+        }
+        let mut parts = vec![format!(
+            "<{prefix}page={}&per_page={}>; rel=\"current\"",
+            page.current, page.per_page
+        )];
+        if has_next {
+            parts.push(format!(
+                "<{prefix}page={}&per_page={}>; rel=\"next\"",
+                page.current + 1,
+                page.per_page
+            ));
+        }
+        if page.current > 1 {
+            parts.push(format!(
+                "<{prefix}page={}&per_page={}>; rel=\"prev\"",
+                page.current - 1,
+                page.per_page
+            ));
+        }
+        parts.push(format!("<{prefix}page=1&per_page={}>; rel=\"first\"", page.per_page));
+        parts.join(",")
+    };
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+// ============================================================================
+// GET /api/v1/users/:user_id/profile (`profile#settings` JSON)
+// ============================================================================
+
+async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let target_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(user) = db::find_user(pool, target_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let root_id = call.ctx.domain_root_account.id;
+    let need = Need {
+        users: vec![me, target_id],
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, root_id).await?;
+    let pscope = rows.policy_scope(Some(me), root_id);
+    let mut perm = Perm::load(&call, &pscope).await?;
+
+    // `reject_student_view_student`
+    let is_fake = perm.ask(|p| p.fake_student(UserId(me))).await?;
+    if is_fake {
+        return Err(Fallback("student view user"));
+    }
+
+    let (can_read_profile, can_read_email, can_read_sis) = perm
+        .ask(|p| {
+            let u = &p.facts.users[&UserId(target_id)];
+            (
+                p.grants(u, Some(UserId(me)), "read_profile"),
+                p.grants(u, Some(UserId(me)), "read_email_addresses"),
+                p.grants(u, Some(UserId(me)), "read_sis"),
+            )
+        })
+        .await?;
+    if !can_read_profile {
+        return Ok(unauthorized(&call));
+    }
+
+    let includes = ruby_array(&call.params, "include");
+    if includes.iter().any(|s| s == "user_services") {
+        return Err(Fallback("user_profile include user_services"));
+    }
+    if target_id == me {
+        // Check if k5 could be active on any account
+        if perm.ask(|p| p.account(AccountId(root_id)).settings.truthy("enable_as_k5_account")).await? {
+            return Err(Fallback("user_profile k5 account"));
+        }
+    }
+
+    let origin = call.origin.as_str();
+    let (mut json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = perm
+        .ask(|p| {
+            let view = View {
+                p,
+                rows: &rows,
+                viewer: Some(me),
+                domain_root: root_id,
+                origin,
+            };
+            let full = view.user_json(&canvas_serializers::user::UserArgs {
+                user: target_id,
+                includes: &["avatar_url".to_string()],
+                course: None,
+                enrollments: None,
+                excludes: &[],
+            })?;
+            // Slice to exact keys in order
+            let mut sliced = Map::new();
+            for k in [
+                "id",
+                "name",
+                "short_name",
+                "sortable_name",
+                "sis_user_id",
+                "sis_login_id",
+                "login_id",
+                "avatar_url",
+                "integration_id",
+                "pronouns",
+            ] {
+                if let Some(v) = full.get(k) {
+                    sliced.insert(k.to_string(), v.clone());
+                }
+            }
+            // Implicit pseudonym for `SisPseudonym.for(user, nil, type: :implicit, require_sis: false)`
+            let active_ps = rows
+                .pseudonyms
+                .get(&target_id)
+                .and_then(|list| list.iter().find(|ps| ps.workflow_state != "deleted"));
+            Ok::<_, Unported>((
+                sliced,
+                active_ps.map(|ps| ps.unique_id.clone()),
+                active_ps.and_then(|ps| ps.sis_user_id.clone()),
+                active_ps.and_then(|ps| ps.integration_id.clone()),
+            ))
+        })
+        .await?
+        .map_err(|u| Fallback(u.0))?;
+
+    let profile_row = db::find_user_profile(pool, target_id).await?;
+    json.insert("title".into(), profile_row.as_ref().and_then(|p| p.title.clone()).map_or(Value::Null, Value::String));
+    json.insert("bio".into(), profile_row.as_ref().and_then(|p| p.bio.clone()).map_or(Value::Null, Value::String));
+    json.insert(
+        "pronunciation".into(),
+        profile_row
+            .as_ref()
+            .and_then(|p| p.pronunciation.clone())
+            .map_or(Value::Null, Value::String),
+    );
+    if can_read_email {
+        json.insert(
+            "primary_email".into(),
+            rows.emails
+                .get(&target_id)
+                .cloned()
+                .map_or(Value::Null, Value::String),
+        );
+    }
+    if !json.contains_key("login_id") || json["login_id"].is_null() {
+        json.insert("login_id".into(), pseudo_unique_id.map_or(Value::Null, Value::String));
+    }
+    if can_read_sis && (!json.contains_key("sis_user_id") || json["sis_user_id"].is_null()) {
+        json.insert("sis_user_id".into(), pseudo_sis_id.map_or(Value::Null, Value::String));
+    }
+    if !json.contains_key("integration_id") || json["integration_id"].is_null() {
+        json.insert("integration_id".into(), pseudo_integration_id.map_or(Value::Null, Value::String));
+    }
+
+    let root_tz = db::account_tz_and_settings(pool, root_id)
+        .await?
+        .and_then(|(tz, _)| tz);
+    let raw_tz = user
+        .time_zone
+        .as_deref()
+        .or(root_tz.as_deref())
+        .unwrap_or("UTC");
+    json.insert("time_zone".into(), Value::String(tz_to_iana(raw_tz)?.to_string()));
+    json.insert("locale".into(), user.locale.clone().map_or(Value::Null, Value::String));
+
+    if target_id == me {
+        if user.locale.is_some() || rows.accounts[&root_id].row.default_locale.is_some() {
+            return Err(Fallback("user_profile non-default locale"));
+        }
+        json.insert("effective_locale".into(), Value::String("en".into()));
+        let feed_code = user
+            .uuid
+            .as_deref()
+            .map(|u| format!("user_{u}"))
+            .ok_or(Fallback("user without uuid for feed_code"))?;
+        json.insert(
+            "calendar".into(),
+            json!({ "ics": format!("{}/feeds/calendars/{feed_code}.ics", call.origin) }),
+        );
+        if let Some(lti) = user.lti_context_id.as_deref().filter(|s| !s.is_empty()) {
+            json.insert("lti_user_id".into(), Value::String(lti.to_string()));
+        }
+        json.insert("k5_user".into(), Value::Bool(false));
+        json.insert("use_classic_font_in_k5".into(), Value::Bool(false));
+    }
+
+    if has(&includes, "links") {
+        let links = match &profile_row {
+            Some(pr) => db::user_profile_links(pool, pr.id)
+                .await?
+                .into_iter()
+                .map(|l| {
+                    json!({
+                        "url": l.url,
+                        "title": l.title,
+                    })
+                })
+                .collect(),
+            None => vec![],
+        };
+        json.insert("links".into(), Value::Array(links));
+    }
+    if has(&includes, "uuid") {
+        if let Some(pr) = &profile_row {
+            if let Some(past) = db::user_past_lti_uuid(pool, target_id, pr.id, "UserProfile").await? {
+                if Some(past.as_str()) != user.uuid.as_deref() {
+                    json.insert("past_uuid".into(), Value::String(past));
+                }
+            }
+        }
+        json.insert("uuid".into(), user.uuid.clone().map_or(Value::Null, Value::String));
+    }
+
+    Ok(call.json(Value::Object(json)))
+}
+
+// ============================================================================
+// GET /api/v1/users/:user_id/avatars (`profile#profile_pics`)
+// ============================================================================
+
+async fn profile_pics_action(call: Call, user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let target_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_user(pool, target_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(target_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let is_fake = perm.ask(|p| p.fake_student(UserId(me))).await?;
+    if is_fake {
+        return Err(Fallback("student view user"));
+    }
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "update_avatar"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    if db::user_has_profile_pic_attachments(pool, target_id).await? {
+        return Err(Fallback("avatar attachment_json"));
+    }
+    let key = call
+        .ctx
+        .app
+        .encryption_keys
+        .first()
+        .map(String::as_str)
+        .ok_or(Fallback("no encryption key"))?;
+    let email = canvas_db::users::email(pool, target_id).await?;
+    let grav = gravatar_url(email.as_deref(), 50, Some("/images/dotted_pic.png"), &call.origin);
+    let no_pic = avatar_fallback_url(Some("/images/dotted_pic.png"), &call.origin);
+    let avatars = vec![
+        Value::Object(avatar_url_json(target_id, grav, "gravatar", "gravatar pic", None, true, key)),
+        Value::Object(avatar_url_json(target_id, no_pic, "no_pic", "no pic", None, true, key)),
+    ];
+    Ok(call.json(Value::Array(avatars)))
+}
+
+// ============================================================================
+// GET /images/users/:user_id (`users#avatar_image`)
+// ============================================================================
+
+async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = call.ctx.domain_root_account.id;
+    let need = Need {
+        account_json: vec![root_id],
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, root_id).await?;
+    let root = &rows.accounts[&root_id];
+    let default_fallback = avatar_fallback_url(None, &call.origin);
+
+    if !service_enabled(root.row.allowed_services.as_deref(), "avatars") {
+        return Ok(redirect_302(&default_fallback));
+    }
+    let Some((uid_str, sig)) = key_raw.split_once('-') else {
+        return Ok(redirect_302(&default_fallback));
+    };
+    let Some(enc_key) = call.ctx.app.encryption_keys.first() else {
+        return Err(Fallback("no encryption key"));
+    };
+    // Verify HMAC-SHA1(key, uid_str)[0..10] using `construct_token`? No, Rails signs `uid_str` directly.
+    // Let's verify using pure-Rust HMAC-SHA1 via `canvas_core` or `hmac`+`sha1` — since `sha1` isn't in web Cargo.toml,
+    // check whether we can fall back or compute SHA-1 directly (25 lines). Let's compute exact HMAC-SHA1 right here!
+    let expected = hmac_sha1_hex_10(enc_key.as_bytes(), uid_str.as_bytes());
+    if sig != expected {
+        return Ok(redirect_302(&default_fallback));
+    }
+    let uid = parse_local_id(uid_str)?;
+    let setting = root.settings.str("avatars").unwrap_or("enabled");
+    let Some(user) = db::find_user(pool, uid).await? else {
+        return Ok(redirect_302(&default_fallback));
+    };
+    let url = if setting == "disabled" {
+        default_fallback
+    } else {
+        let approved = user.avatar_state.as_deref() == Some("approved");
+        let source = user.avatar_image_source.as_deref();
+        if (setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only")
+            && user.avatar_image_url.is_some()
+        {
+            if matches!(source, Some("attachment" | "external")) {
+                return Err(Fallback("avatar_image attachment/external location"));
+            }
+            avatar_fallback_url(user.avatar_image_url.as_deref(), &call.origin)
+        } else if setting == "enabled" && source == Some("gravatar") {
+            let email = canvas_db::users::email(pool, uid).await?;
+            gravatar_url(email.as_deref(), 50, None, &call.origin)
+        } else {
+            default_fallback
+        }
+    };
+    Ok(redirect_302(&url))
+}
+
+fn redirect_302(location: &str) -> Response {
+    let mut res = (StatusCode::FOUND, "").into_response();
+    if let Ok(v) = HeaderValue::from_str(location) {
+        res.headers_mut().insert(header::LOCATION, v);
+    }
+    res
+}
+
+fn hmac_sha1_hex_10(key: &[u8], data: &[u8]) -> String {
+    fn sha1(data: &[u8]) -> [u8; 20] {
+        let mut msg = data.to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&bit_len.to_be_bytes());
+        let mut h: [u32; 5] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0];
+        for chunk in msg.chunks_exact(64) {
+            let mut w = [0u32; 80];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes(chunk[4 * i..4 * i + 4].try_into().unwrap());
+            }
+            for i in 16..80 {
+                w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+            }
+            let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+            for i in 0..80 {
+                let (f, k) = match i {
+                    0..=19 => ((b & c) | ((!b) & d), 0x5a827999u32),
+                    20..=39 => (b ^ c ^ d, 0x6ed9eba1),
+                    40..=59 => ((b & c) | (b & d) | (c & d), 0x8f1bbcdc),
+                    _ => (b ^ c ^ d, 0xca62c1d6),
+                };
+                let temp = a
+                    .rotate_left(5)
+                    .wrapping_add(f)
+                    .wrapping_add(e)
+                    .wrapping_add(k)
+                    .wrapping_add(w[i]);
+                e = d;
+                d = c;
+                c = b.rotate_left(30);
+                b = a;
+                a = temp;
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+        }
+        let mut out = [0u8; 20];
+        for i in 0..5 {
+            out[4 * i..4 * i + 4].copy_from_slice(&h[i].to_be_bytes());
+        }
+        out
+    }
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        k[..20].copy_from_slice(&sha1(key));
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut inner = Vec::with_capacity(64 + data.len());
+    for b in k {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(data);
+    let ih = sha1(&inner);
+    let mut outer = Vec::with_capacity(84);
+    for b in k {
+        outer.push(b ^ 0x5c);
+    }
+    outer.extend_from_slice(&ih);
+    let digest = sha1(&outer);
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(10);
+    for &b in &digest[..5] {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0xf) as usize] as char);
+    }
+    out
+}
+
+// ============================================================================
+// GET /services (`users#services`)
+// ============================================================================
+
+async fn services_action(call: Call) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let types_str = call
+        .params
+        .get("service_types")
+        .or_else(|| call.params.get("service_type"));
+    let types_vec: Option<Vec<String>> = types_str.map(|s| s.split(',').map(str::to_string).collect());
+    // Note: Ruby `UserService.of_type(array)` does `where(type: array.to_s)` (bug/quirk in Canvas!)
+    // When there are no rows (99% of calls), both return `[]`. If rows exist with a filter, check carefully!
+    let rows = db::list_user_services(pool, me, None, false).await?;
+    if rows.is_empty() {
+        return Ok(call.json(Value::Array(vec![])));
+    }
+    if types_vec.is_some() {
+        return Err(Fallback("non-empty user_services with service_type filter"));
+    }
+    // Canvas sets ActiveRecord `include_root_in_json = true`, so `s.as_json(only: ...)` wraps by STI model name.
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|s| {
+            let root_key = match s.r#type.as_deref() {
+                Some("DocumentService") => "document_service",
+                Some("BookmarkService") => "bookmark_service",
+                _ => "user_service",
+            };
+            let mut inner = Map::new();
+            inner.insert("id".into(), s.id.into());
+            inner.insert("service".into(), Value::String(s.service));
+            inner.insert("service_user_id".into(), Value::String(s.service_user_id));
+            inner.insert(
+                "service_user_name".into(),
+                s.service_user_name.map_or(Value::Null, Value::String),
+            );
+            inner.insert(
+                "service_user_url".into(),
+                s.service_user_url.map_or(Value::Null, Value::String),
+            );
+            inner.insert("type".into(), s.r#type.map_or(Value::Null, Value::String));
+            let mut wrap = Map::new();
+            wrap.insert(root_key.into(), Value::Object(inner));
+            Value::Object(wrap)
+        })
+        .collect();
+    Ok(call.json(Value::Array(out)))
+}
+
+// ============================================================================
+// GET /users/:user_id/manageable_courses (`users#manageable_courses`)
+// ============================================================================
+
+async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let target_id = parse_user_param(&user_id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(user) = db::find_user(pool, target_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if call.params.get("term").is_some_and(|s| !s.is_empty())
+        || call.params.get("course[name]").is_some_and(|s| !s.is_empty())
+    {
+        return Err(Fallback("manageable_courses with query filter"));
+    }
+    let _ = user.time_zone.as_deref();
+
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(target_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "manage"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    if let Some(ccid_raw) = call.params.get("current_course_id").filter(|s| !s.is_empty()) {
+        let ccid = parse_local_id(ccid_raw)?;
+        if db::course_locale(pool, ccid).await?.is_some() {
+            return Err(Fallback("manageable_courses current_course locale"));
+        }
+    }
+
+    let include_concluded = ruby_array(&call.params, "include").iter().any(|s| s == "concluded");
+    let now = call.ctx.clock.now_naive();
+    let mut courses = db::manageable_courses(pool, target_id, include_concluded, now).await?;
+    if courses.len() > 1 && courses.iter().any(|c| !c.name.is_ascii()) {
+        return Err(Fallback("manageable_courses non-ASCII ICU sort"));
+    }
+    if courses.iter().any(|c| c.start_at.is_some() || c.conclude_at.is_some()) {
+        return Err(Fallback("manageable_courses verbose datetime formatting"));
+    }
+
+    courses.sort_by(|a, b| {
+        // Default term first (`!a.is_default_term` => false < true),
+        // then `term_start_at` (None first via CanvasSort::First),
+        // then alphabetical case-insensitive name.
+        (!a.is_default_term)
+            .cmp(&(!b.is_default_term))
+            .then_with(|| a.term_start_at.cmp(&b.term_start_at))
+            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    courses.truncate(100);
+
+    let course_ids: Vec<i64> = courses.iter().map(|c| c.id).collect();
+    if !course_ids.is_empty() {
+        let cscope = GroupScope {
+            users: vec![UserId(me)],
+            courses: course_ids.iter().copied().map(CourseId).collect(),
+            ..GroupScope::default()
+        };
+        let mut cperm = Perm::load(&call, &cscope).await?;
+        let enforce = call.params.get("enforce_manage_grant_requirement").is_some();
+        let kept_ids: HashSet<i64> = cperm
+            .ask(|p| {
+                course_ids
+                    .iter()
+                    .copied()
+                    .filter(|&cid| {
+                        let c = &p.facts.courses[&CourseId(cid)];
+                        if enforce {
+                            GRANULAR_MANAGE_COURSE_CONTENT_PERMISSIONS
+                                .iter()
+                                .any(|r| p.grants(c, Some(UserId(me)), r))
+                        } else {
+                            p.grants(c, Some(UserId(me)), "read_as_admin")
+                                && p.grants(c, Some(UserId(me)), "read")
+                        }
+                    })
+                    .collect()
+            })
+            .await?;
+        courses.retain(|c| kept_ids.contains(&c.id));
+    }
+
+    let kept_cids: Vec<i64> = courses.iter().map(|c| c.id).collect();
+    let blueprints: HashSet<i64> = db::master_course_ids(pool, &kept_cids)
+        .await?
+        .into_iter()
+        .collect();
+
+    // Load course nicknames for `@current_user`
+    let mut nicknames: HashMap<i64, String> = HashMap::new();
+    for (sk, val) in db::course_nickname_values(pool, me).await? {
+        if let (Some(sk_str), Some(val_str)) = (sk, val) {
+            if let Ok(cid) = sk_str.trim_matches('"').parse::<i64>() {
+                if let Ok(Yaml::Str(nick)) = yaml::decode(&val_str) {
+                    nicknames.insert(cid, nick);
+                }
+            }
+        }
+    }
+
+    let out: Vec<Value> = courses
+        .into_iter()
+        .map(|c| {
+            let label = nicknames.get(&c.id).cloned().unwrap_or_else(|| c.name.clone());
+            json!({
+                "label": label,
+                "id": c.id,
+                "course_code": c.course_code,
+                "sis_id": c.sis_source_id,
+                "term": c.term_name,
+                "enrollment_start": opt_time(c.term_start_at),
+                "account_name": c.account_name,
+                "account_id": c.term_root_account_id,
+                "start_at": Value::Null,
+                "end_at": Value::Null,
+                "blueprint": blueprints.contains(&c.id),
+                "start_at_locale": Value::Null,
+                "end_at_locale": Value::Null,
+            })
+        })
+        .collect();
+    Ok(call.json(Value::Array(out)))
+}
+
+// ============================================================================
+// GET /users/:user_id/user_for_merge (`users#user_for_merge`)
+// ============================================================================
+
+fn readable_enrollment_type(kind: &str) -> &'static str {
+    match kind {
+        "StudentEnrollment" => "Student",
+        "TeacherEnrollment" => "Teacher",
+        "TaEnrollment" => "TA",
+        "ObserverEnrollment" => "Observer",
+        "DesignerEnrollment" => "Designer",
+        "StudentViewEnrollment" => "Student",
+        _ => "Student",
+    }
+}
+
+async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let target_id = parse_local_id(&user_id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(user) = db::find_user(pool, target_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let root_id = call.ctx.domain_root_account.id;
+    let need = Need {
+        users: vec![target_id],
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, root_id).await?;
+    let pscope = rows.policy_scope(Some(me), root_id);
+    let mut perm = Perm::load(&call, &pscope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "merge"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let includes = vec!["email".to_string()];
+    let extra = load_extra_user_data(&call, &mut perm, &rows, me, &user, root_id, &includes).await?;
+    let origin = call.origin.as_str();
+    let mut obj = perm
+        .ask(|p| {
+            let view = View {
+                p,
+                rows: &rows,
+                viewer: Some(me),
+                domain_root: root_id,
+                origin,
+            };
+            build_user_json_full(&view, target_id, root_id, &includes, &extra)
+        })
+        .await?
+        .map_err(|u| Fallback(u.0))?;
+
+    let enrollments: Vec<Value> = db::current_enrollments_for_merge(pool, target_id)
+        .await?
+        .into_iter()
+        .map(|e| {
+            let role = e
+                .role_name
+                .as_deref()
+                .filter(|r| !matches!(*r, "StudentEnrollment" | "TeacherEnrollment" | "TaEnrollment" | "ObserverEnrollment" | "DesignerEnrollment"))
+                .unwrap_or_else(|| readable_enrollment_type(&e.r#type));
+            Value::String(format!("{} ({role})", e.course_name))
+        })
+        .collect();
+    let pseudonyms: Vec<Value> = db::active_pseudonyms_for_merge(pool, target_id)
+        .await?
+        .into_iter()
+        .map(|(uid, acc)| Value::String(format!("{uid} ({acc})")))
+        .collect();
+    let mut seen_emails = HashSet::new();
+    let mut emails = Vec::new();
+    for path in db::unretired_email_paths(pool, target_id).await? {
+        if seen_emails.insert(path.clone()) {
+            emails.push(Value::String(path));
+        }
+    }
+
+    obj.insert("enrollments".into(), Value::Array(enrollments));
+    obj.insert("pseudonyms".into(), Value::Array(pseudonyms));
+    obj.insert("communication_channels".into(), Value::Array(emails));
+    Ok(call.json(Value::Object(obj)))
+}
+
+// ============================================================================
+// GET /grades_for_student (`users#grades_for_student`)
+// ============================================================================
+
+async fn grades_for_student_action(call: Call) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let Some(eid_raw) = call.params.get("enrollment_id").filter(|s| !s.is_empty()) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let eid = parse_local_id(eid_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(enr) = db::find_active_enrollment_for_grades(pool, eid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let gpid = call
+        .params
+        .get("grading_period_id")
+        .map(api::paginate::ruby_to_i)
+        .filter(|&id| id != 0);
+
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(enr.user_id)],
+        courses: vec![CourseId(enr.course_id)],
+        enrollments: vec![enr.id],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let (can_read_grades, is_grader, can_manage_grades) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(enr.course_id)];
+            let read_g = p
+                .facts
+                .group_facts
+                .enrollments
+                .get(&enr.id)
+                .is_some_and(|e| p.grants(e, Some(UserId(me)), "read_grades"));
+            let mg = p.grants(c, Some(UserId(me)), "manage_grades");
+            let vag = p.grants(c, Some(UserId(me)), "view_all_grades");
+            (read_g, mg || vag, mg)
+        })
+        .await?;
+    if !can_read_grades {
+        return Ok(unauthorized(&call));
+    }
+
+    let csettings = Settings::parse(enr.course_settings.as_deref());
+    let hide_final_grades = csettings.truthy("hide_final_grades");
+    let restrict_quant = if can_manage_grades {
+        false
+    } else {
+        csettings.truthy("restrict_quantitative_data")
+    };
+    if restrict_quant {
+        return Err(Fallback("grades_for_student restrict_quantitative_data"));
+    }
+
+    let score = db::find_score_for_enrollment(pool, enr.id, gpid).await?;
+    let mut out = Map::new();
+    out.insert("hide_final_grades".into(), Value::Bool(hide_final_grades));
+    if is_grader {
+        out.insert(
+            "unposted_grade".into(),
+            score
+                .as_ref()
+                .and_then(|s| s.unposted_current_score)
+                .map_or(Value::Null, |v| json!(v)),
+        );
+        out.insert(
+            "grade".into(),
+            score
+                .as_ref()
+                .and_then(|s| s.current_score)
+                .map_or(Value::Null, |v| json!(v)),
+        );
+    } else {
+        let eff = score.as_ref().and_then(|s| s.override_score.or(s.current_score));
+        out.insert("grade".into(), eff.map_or(Value::Null, |v| json!(v)));
+    }
+    out.insert("restrict_quantitative_data".into(), Value::Bool(false));
+
+    // Grading standard: if course has a custom one, parse its YAML; otherwise default standard
+    let (scheme, points_based, scaling_factor) = if let Some(gs_id) = enr.course_grading_standard_id {
+        let Some(gs) = db::find_grading_standard(pool, gs_id).await? else {
+            return Err(Fallback("missing grading standard"));
+        };
+        let parsed = parse_grading_scheme_yaml(gs.data.as_deref())?;
+        (parsed, gs.points_based, gs.scaling_factor)
+    } else {
+        // Check if account chain defines a default grading standard; if not, Canvas default scheme
+        let acc_settings = db::account_tz_and_settings(pool, enr.course_root_account_id)
+            .await?
+            .and_then(|(_, s)| s);
+        if acc_settings.as_deref().is_some_and(|s| s.contains("grading_standard")) {
+            return Err(Fallback("account grading standard"));
+        }
+        (default_grading_scheme(), false, 1.0)
+    };
+    out.insert("grading_scheme".into(), scheme);
+    out.insert("points_based_grading_scheme".into(), Value::Bool(points_based));
+    out.insert("scaling_factor".into(), json!(scaling_factor));
+    Ok(call.json(Value::Object(out)))
+}
+
+fn parse_grading_scheme_yaml(raw: Option<&str>) -> Result<Value, Fallback> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(default_grading_scheme());
+    };
+    let decoded = yaml::decode(s).map_err(|_| Fallback("unparseable grading_standard YAML"))?;
+    let Yaml::Array(rows) = decoded else {
+        return Err(Fallback("non-array grading_standard data"));
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let Yaml::Array(pair) = row else {
+            return Err(Fallback("non-pair grading_standard entry"));
+        };
+        if pair.len() != 2 {
+            return Err(Fallback("grading_standard pair len"));
+        }
+        let name = pair[0].as_str().ok_or(Fallback("grading_standard name"))?;
+        let val = pair[1].as_f64().ok_or(Fallback("grading_standard val"))?;
+        out.push(json!([name, val]));
+    }
+    Ok(Value::Array(out))
+}
+
+fn default_grading_scheme() -> Value {
+    json!([
+        ["A", 0.94],
+        ["A-", 0.9],
+        ["B+", 0.87],
+        ["B", 0.84],
+        ["B-", 0.8],
+        ["C+", 0.77],
+        ["C", 0.74],
+        ["C-", 0.7],
+        ["D+", 0.67],
+        ["D", 0.64],
+        ["D-", 0.61],
+        ["F", 0.0]
+    ])
+}
+
+// ============================================================================
+// Terminate sessions, expire mobile sessions, pandata events token
+// ============================================================================
+
+async fn terminate_sessions_action(call: Call, id_raw: String) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let target_id = parse_user_param(&id_raw, me)?;
+    let pool = call.ctx.app.db.default_pool();
+    if db::find_user(pool, target_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me), UserId(target_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "terminate_sessions"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    db::terminate_user_sessions(pool, target_id, call.ctx.clock.now_naive()).await?;
+    Ok(call.json(json!({ "message": "All sessions terminated" })))
+}
+
+async fn expire_mobile_sessions_action(call: Call) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let root_id = call.ctx.domain_root_account.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(root_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.account(AccountId(root_id)), Some(UserId(me)), "manage_user_logins"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    // `AccessToken.delay_if_production.invalidate_mobile_tokens!` runs inline in test mode;
+    // hand off the actual token invalidation job to Rails for now.
+    Err(Fallback("expire_mobile_sessions token invalidation"))
+}
+
+async fn pandata_events_token_action(call: Call) -> Outcome {
+    let _me = match require_user(&call).await? {
+        Ok(u) => u,
+        Err(res) => return Ok(res),
+    };
+    let Some(login) = &call.ctx.login else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    let Source::Token(tok) = &login.source else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Access token required" }),
+        )));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let allowed_dks = canvas_db::settings::get(pool, "pandata_events_token_allowed_developer_key_ids")
+        .await?
+        .unwrap_or_default();
+    let dk_str = tok.developer_key_id.to_string();
+    if !allowed_dks.split(',').any(|s| !s.is_empty() && s == dk_str) {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "message": "Developer key not authorized" }),
+        )));
+    }
+    Err(Fallback("pandata_events_token credential signing"))
+}
+
+// Keep unused imports clean if needed
+#[allow(dead_code)]
+fn _touch_helpers() {
+    let _ = (decode_prefs_hash, param_to_bool, pref_hash_set);
+}

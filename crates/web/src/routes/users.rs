@@ -1,0 +1,516 @@
+//! Route group `users` (`rust/docs/route-groups.md`):
+//! `users` (non-dashboard actions), `profile`, `custom_data`,
+//! `notification_preferences`, `page_views`, `user_observees`,
+//! `observer_alerts_api`, `observer_alert_thresholds_api`,
+//! `observer_pairing_codes_api`, `comm_messages_api`, `messages`.
+//!
+//! Routes owned by other groups (e.g. `dashboard`'s `/`, `/dashboard*`,
+//! `dashboard_positions`, `course_nicknames`, `favorites`, `activity_stream`,
+//! `missing_submissions`, `todo`, `history`, `files`'s `/api/v1/users/{user_id}/files`,
+//! `profile.rs`'s `/profile/communication`) are intentionally not re-registered here.
+
+mod custom_data;
+mod notifications;
+mod observers;
+mod pages;
+mod prefs;
+mod profile_api;
+
+use axum::Router;
+use axum::response::Response;
+use axum::routing::{delete, get, post, put};
+use canvas_core::id::GlobalId;
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::users_rows as db;
+use canvas_flags::{Env, Target};
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::facts::Facts;
+use canvas_policy::ids::AccountId;
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde_json::{Map, Value};
+
+use super::ported;
+use crate::AppState;
+use crate::api::{ApiError, Call, Fallback, Param, Params};
+use crate::policy_flags::PolicyFlags;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // ---- Colors, settings, preferences ----
+        .route("/api/v1/users/{id}/colors", ported(get(prefs::get_custom_colors)))
+        .route(
+            "/api/v1/users/{id}/colors/{asset_string}",
+            ported(get(prefs::get_custom_color).put(prefs::set_custom_color)),
+        )
+        .route(
+            "/api/v1/users/{id}/settings",
+            ported(get(prefs::get_settings).put(prefs::put_settings)),
+        )
+        .route(
+            "/api/v1/users/{id}/text_editor_preference",
+            ported(put(prefs::set_text_editor_preference)),
+        )
+        .route(
+            "/api/v1/users/{id}/files_ui_version_preference",
+            ported(put(prefs::set_files_ui_version_preference)),
+        )
+        .route(
+            "/api/v1/users/{id}/new_user_tutorial_statuses",
+            ported(get(prefs::get_new_user_tutorial_statuses)),
+        )
+        .route(
+            "/api/v1/users/{id}/new_user_tutorial_statuses/{page_name}",
+            ported(put(prefs::set_new_user_tutorial_status)),
+        )
+        // ---- Core User & Profile APIs ----
+        .route("/api/v1/accounts/{account_id}/users", ported(get(profile_api::account_users_index)))
+        .route("/api/v1/users/mobile_sessions", ported(delete(profile_api::expire_mobile_sessions)))
+        .route(
+            "/api/v1/users/self/pandata_events_token",
+            ported(post(profile_api::pandata_events_token)),
+        )
+        .route(
+            "/api/v1/users/{id}",
+            ported(get(profile_api::api_show).put(profile_api::api_update)),
+        )
+        .route("/api/v1/users/{id}/sessions", ported(delete(profile_api::terminate_sessions)))
+        .route("/api/v1/users/{user_id}/profile", ported(get(profile_api::user_profile)))
+        .route("/api/v1/users/{user_id}/profile.json", ported(get(profile_api::user_profile)))
+        .route("/api/v1/users/{user_id}/avatars", ported(get(profile_api::profile_pics)))
+        .route("/api/v1/users/{user_id}/avatars.json", ported(get(profile_api::profile_pics)))
+        .route(
+            "/images/users/{user_id}",
+            ported(get(profile_api::avatar_image).put(profile_api::update_avatar_image)),
+        )
+        .route("/images/users/{user_id}/report", ported(post(profile_api::report_avatar_image)))
+        .route("/services", ported(get(profile_api::services)))
+        .route("/users/{user_id}/manageable_courses", ported(get(profile_api::manageable_courses)))
+        .route("/users/{user_id}/user_for_merge", ported(get(profile_api::user_for_merge)))
+        .route("/grades_for_student", ported(get(profile_api::grades_for_student)))
+        // ---- Custom Data, Comm Messages, Page Views, Messages HTML ----
+        .route(
+            "/api/v1/users/{user_id}/custom_data",
+            ported(
+                get(custom_data::get_root)
+                    .put(custom_data::set_root)
+                    .delete(custom_data::delete_root),
+            ),
+        )
+        .route(
+            "/api/v1/users/{user_id}/custom_data/{*scope}",
+            ported(
+                get(custom_data::get_scoped)
+                    .put(custom_data::set_scoped)
+                    .delete(custom_data::delete_scoped),
+            ),
+        )
+        .route("/api/v1/comm_messages", ported(get(custom_data::comm_messages_index)))
+        .route("/api/v1/users/{user_id}/page_views", ported(get(custom_data::page_views_index)))
+        .route(
+            "/users/{user_id}/messages/{message_id}/html_message",
+            ported(get(custom_data::html_message)),
+        )
+        // ---- Observees, Observer Alerts, Thresholds, Pairing Codes ----
+        .route(
+            "/api/v1/users/{user_id}/observees",
+            ported(get(observers::observees_index).post(observers::observees_create)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/observees/{observee_id}",
+            ported(
+                get(observers::observees_show)
+                    .put(observers::observees_update)
+                    .delete(observers::observees_destroy),
+            ),
+        )
+        .route("/api/v1/users/{user_id}/observers", ported(get(observers::observers_index)))
+        .route(
+            "/api/v1/users/{user_id}/observers/{observer_id}",
+            ported(get(observers::observers_show)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/observer_alerts/unread_count",
+            ported(get(observers::alerts_count)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/observer_alerts/{student_id}",
+            ported(get(observers::alerts_by_student)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/observer_alerts/{observer_alert_id}/{workflow_state}",
+            ported(put(observers::alerts_update)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/observer_alert_thresholds",
+            ported(get(observers::thresholds_index).post(observers::thresholds_create)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/observer_alert_thresholds/{observer_alert_threshold_id}",
+            ported(
+                get(observers::thresholds_show)
+                    .put(observers::thresholds_update)
+                    .delete(observers::thresholds_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/users/{user_id}/observer_pairing_codes",
+            ported(post(observers::pairing_codes_create)),
+        )
+        // ---- Notification Preferences ----
+        .route(
+            "/api/v1/users/{user_id}/communication_channels/{communication_channel_id}/notification_preferences",
+            ported(get(notifications::index_by_id)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/communication_channels/{type}/{address}/notification_preferences",
+            ported(get(notifications::index_by_address)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/communication_channels/{communication_channel_id}/notification_preference_categories",
+            ported(get(notifications::category_index_by_id)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/communication_channels/{communication_channel_id}/notification_preferences/{notification}",
+            ported(get(notifications::show_by_id)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/communication_channels/{type}/{address}/notification_preferences/{notification}",
+            ported(get(notifications::show_by_address)),
+        )
+        .route(
+            "/api/v1/users/self/communication_channels/{communication_channel_id}/notification_preferences",
+            ported(put(notifications::update_all_by_id)),
+        )
+        .route(
+            "/api/v1/users/self/communication_channels/{type}/{address}/notification_preferences",
+            ported(put(notifications::update_all_by_address)),
+        )
+        .route(
+            "/api/v1/users/self/communication_channels/{communication_channel_id}/notification_preferences/{notification}",
+            ported(put(notifications::update_by_id)),
+        )
+        .route(
+            "/api/v1/users/self/communication_channels/{type}/{address}/notification_preferences/{notification}",
+            ported(put(notifications::update_by_address)),
+        )
+        .route(
+            "/api/v1/users/self/communication_channels/{communication_channel_id}/notification_preference_categories/{category}",
+            ported(put(notifications::update_by_category_id)),
+        )
+        // ---- HTML Pages ----
+        .route("/profile/content_shares", ported(get(pages::content_shares)))
+        .route("/users/{user_id}/admin_merge", ported(get(pages::admin_merge)))
+}
+
+pub(crate) type Outcome = Result<Response, Fallback>;
+
+/// `require_user`: returns `Ok(Ok(user_id))` when authenticated with a pseudonym,
+/// `Ok(Err(401))` when anonymous, or `Err(Fallback)` when pseudonym is absent or
+/// page views are enabled.
+pub(crate) async fn require_user(call: &Call) -> Result<Result<i64, Response>, Fallback> {
+    let Some(login) = &call.ctx.login else {
+        return Ok(Err(call.error(ApiError::Unauthenticated)));
+    };
+    if login.pseudonym.is_none() {
+        return Err(Fallback("require_user without a pseudonym"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if canvas_db::settings::get(pool, "enable_page_views")
+        .await?
+        .is_some_and(|v| v != "false")
+    {
+        return Err(Fallback("page views"));
+    }
+    Ok(Ok(login.user.id))
+}
+
+/// `render_unauthorized_action`.
+pub(crate) fn unauthorized(call: &Call) -> Response {
+    call.error(if call.ctx.login.is_some() {
+        ApiError::Unauthorized
+    } else {
+        ApiError::Unauthenticated
+    })
+}
+
+/// Parse a local integer ID (falling back on cross-shard or SIS/non-numeric IDs).
+pub(crate) fn parse_local_id(raw: &str) -> Result<i64, Fallback> {
+    if raw.starts_with("sis_") || raw.starts_with("hex:") {
+        return Err(Fallback("sis or special id lookup"));
+    }
+    let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
+    if id.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    Ok(id.0)
+}
+
+/// Parse a `user_id` param: `"self"` -> `me`, numeric -> local id.
+pub(crate) fn parse_user_param(raw: &str, me: i64) -> Result<i64, Fallback> {
+    if raw == "self" {
+        Ok(me)
+    } else {
+        parse_local_id(raw)
+    }
+}
+
+/// `Array(params[name])`: `name[]` list, else scalar as one item.
+pub(crate) fn ruby_array(params: &Params, name: &str) -> Vec<String> {
+    let list = params.list(name);
+    if !list.is_empty() {
+        return list.into_iter().map(str::to_string).collect();
+    }
+    params.get(name).map(|v| vec![v.to_string()]).unwrap_or_default()
+}
+
+/// `Canvas::Plugin.value_to_boolean` for a typed [`Param`].
+pub(crate) fn param_to_bool(p: &Param) -> bool {
+    match p {
+        Param::Bool(b) => *b,
+        Param::Null | Param::List(_) | Param::Hash(_) => false,
+        Param::Str(s) | Param::Num(s) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "t" | "1" | "yes" | "y" | "on")
+        }
+    }
+}
+
+pub(crate) fn fmt_time(t: NaiveDateTime) -> String {
+    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+pub(crate) fn opt_time(t: Option<NaiveDateTime>) -> Value {
+    t.map_or(Value::Null, |dt| Value::String(fmt_time(dt)))
+}
+
+/// `CanvasTime.try_parse`: ISO 8601 / RFC 3339 or `YYYY-MM-DD`.
+pub(crate) fn try_parse_time(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(Some(dt.with_timezone(&Utc).naive_utc()));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Ok(Some(ndt));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+        return Ok(Some(ndt));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Ok(Some(ndt));
+    }
+    if s.len() == 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+            return Ok(Some(d.and_hms_opt(0, 0, 0).unwrap()));
+        }
+    }
+    Err(Fallback("unrecognized timestamp format"))
+}
+
+/// One request's policy facts, with flags loaded lazily via `PolicyFlags`.
+pub(crate) struct Perm<'a> {
+    pub facts: Facts,
+    flags: PolicyFlags<'a>,
+    pub env: Env<'a>,
+    pub now: NaiveDateTime,
+}
+
+impl<'a> Perm<'a> {
+    pub async fn load(call: &'a Call, scope: &GroupScope) -> Result<Perm<'a>, Fallback> {
+        let app = &call.ctx.app;
+        let pool = app.db.default_pool();
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("no site admin"))?
+            .id;
+        let mut scope = scope.clone();
+        scope.accounts.extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+        Ok(Perm {
+            facts: load_groups(pool, &scope).await?,
+            flags: PolicyFlags::new(&app.flags),
+            env: Env {
+                pool,
+                registry: &app.flags,
+                site_admin_id: Some(site_admin),
+                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                local: app.test_mode,
+            },
+            now: call.ctx.clock.now_naive(),
+        })
+    }
+
+    pub async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
+        let (facts, now) = (&self.facts, self.now);
+        Ok(self
+            .flags
+            .settle(&self.env, |features| ask(&Policy::new(facts, features, now)))
+            .await?)
+    }
+
+    pub async fn user_feature_enabled(&self, user_id: i64, flag: &str) -> Result<bool, Fallback> {
+        let Some(target) = Target::load(&self.env, canvas_db::feature_flags::ContextRef::User(user_id)).await? else {
+            return Ok(false);
+        };
+        Ok(self.env.feature_enabled(&target, flag).await?)
+    }
+}
+
+/// `ApplicationController#check_limited_access_for_students`:
+/// returns `Ok(Some(403))` if access is blocked, `Ok(None)` if allowed.
+pub(crate) async fn check_limited_access_for_students(
+    call: &Call,
+    user_id: i64,
+) -> Result<Option<Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = call.ctx.domain_root_account.id;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(root_id),
+        local: call.ctx.app.test_mode,
+    };
+    let target = Target::account(&env, root_id).await?;
+    if !env.feature_enabled(&target, "allow_limited_access_for_students").await? {
+        return Ok(None);
+    }
+    let account_ids = db::student_course_account_ids(pool, user_id).await?;
+    if account_ids.is_empty() {
+        return Ok(None);
+    }
+    let scope = GroupScope {
+        accounts: account_ids.iter().copied().map(AccountId).collect(),
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(call, &scope).await?;
+    let limited = perm
+        .ask(|p| {
+            account_ids
+                .iter()
+                .any(|&aid| p.inherited_setting(AccountId(aid), "enable_limited_access_for_students", false).0)
+        })
+        .await?;
+    if limited {
+        Ok(Some(unauthorized(call)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Decode `users.preferences` YAML into mutable `(Yaml, Yaml)` pairs.
+pub(crate) fn decode_prefs_hash(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    match yaml::decode(s).map_err(|_| Fallback("unparseable user preferences YAML"))? {
+        Yaml::Nil => Ok(vec![]),
+        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
+        _ => Err(Fallback("non-hash user preferences")),
+    }
+}
+
+pub(crate) fn pref_hash_get<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
+    entries.iter().find_map(|(k, v)| match k {
+        Yaml::Symbol(s) | Yaml::Str(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+pub(crate) fn pref_hash_set(entries: &mut Vec<(Yaml, Yaml)>, key: &str, value: Yaml) {
+    if let Some((_, v)) = entries
+        .iter_mut()
+        .find(|(k, _)| matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == key))
+    {
+        *v = value;
+    } else {
+        entries.push((Yaml::Symbol(key.to_string()), value));
+    }
+}
+
+pub(crate) fn yaml_truthy(val: Option<&Yaml>) -> bool {
+    !matches!(val, None | Some(Yaml::Nil) | Some(Yaml::Bool(false)))
+}
+
+/// Read an external-or-inline user preference YAML value (`User#get_preference(key)`).
+pub(crate) async fn get_user_pref(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    prefs: &[(Yaml, Yaml)],
+    key: &str,
+) -> Result<Option<Yaml>, Fallback> {
+    match pref_hash_get(prefs, key) {
+        None | Some(Yaml::Nil) => Ok(None),
+        Some(Yaml::Symbol(s)) if s == "external" => {
+            let Some(raw) = db::get_pref_value(pool, user_id, key).await? else {
+                return Ok(None);
+            };
+            if raw.trim().is_empty() {
+                return Ok(None);
+            }
+            let parsed = yaml::decode(&raw).map_err(|_| Fallback("unparseable pref value YAML"))?;
+            if parsed == Yaml::Nil {
+                Ok(None)
+            } else {
+                Ok(Some(parsed))
+            }
+        }
+        Some(other) => Ok(Some(other.clone())),
+    }
+}
+
+/// Write a `UserPreferenceValue`-backed preference (`User#set_preference(key, value)`).
+pub(crate) async fn set_user_pref(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    prefs: &mut Vec<(Yaml, Yaml)>,
+    key: &str,
+    value: Yaml,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let is_present = match &value {
+        Yaml::Nil => false,
+        Yaml::Str(s) => !s.trim().is_empty(),
+        Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h) => !h.is_empty(),
+        Yaml::Array(a) => !a.is_empty(),
+        _ => true,
+    };
+    if is_present {
+        let encoded = yaml::encode(&value);
+        db::upsert_pref_value(pool, user_id, key, &encoded).await?;
+        let already_ext = matches!(pref_hash_get(prefs, key), Some(Yaml::Symbol(s)) if s == "external");
+        if !already_ext {
+            pref_hash_set(prefs, key, Yaml::Symbol("external".into()));
+            let prefs_yaml = yaml::encode(&Yaml::Hash(prefs.clone()));
+            db::update_user_preferences(pool, user_id, &prefs_yaml, now).await?;
+        }
+    } else {
+        pref_hash_set(prefs, key, value);
+        let prefs_yaml = yaml::encode(&Yaml::Hash(prefs.clone()));
+        db::update_user_preferences(pool, user_id, &prefs_yaml, now).await?;
+    }
+    Ok(())
+}
+
+/// Convert a YAML hash into a JSON object (string keys, scalar values).
+pub(crate) fn yaml_hash_to_json(val: &Yaml) -> Result<Map<String, Value>, Fallback> {
+    let entries = val.as_hash().ok_or(Fallback("non-hash preference value"))?;
+    let mut map = Map::new();
+    for (k, v) in entries {
+        let ks = match k {
+            Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+            Yaml::Int(n) => n.to_string(),
+            _ => return Err(Fallback("non-string preference map key")),
+        };
+        let jv = match v {
+            Yaml::Nil => Value::Null,
+            Yaml::Bool(b) => Value::Bool(*b),
+            Yaml::Int(n) => Value::Number((*n).into()),
+            Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
+            _ => return Err(Fallback("complex preference value")),
+        };
+        map.insert(ks, jv);
+    }
+    Ok(map)
+}

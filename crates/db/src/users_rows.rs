@@ -1922,3 +1922,13 @@ pub async fn user_associated_accounts(
     .fetch_all(pool)
     .await
 }
+
+pub async fn account_tz_and_settings(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<(Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as("SELECT default_time_zone, settings FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+}
