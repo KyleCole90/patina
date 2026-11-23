@@ -657,7 +657,8 @@ impl<'a> Env<'a> {
         } else if self.call.ctx.api {
             self.call.error(ApiError::Unauthenticated)
         } else {
-            web_unauthenticated(self.call)
+            // `render_unauthorized_action` always sets no-cache headers even on XHR
+            apply_cache_buster(web_unauthenticated(self.call), false, false)
         }
     }
 
