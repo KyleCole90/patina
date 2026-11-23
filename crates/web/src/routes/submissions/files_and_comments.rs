@@ -662,25 +662,41 @@ async fn comment_api_destroy_action(
         ));
     }
 
-    // Check if avatars service is enabled on root account
-    let avatars_on = rows
-        .base
-        .accounts
-        .get(&ctx.course.root_account_id)
-        .is_some_and(|a| {
-            a.row
-                .allowed_services
-                .as_deref()
-                .is_some_and(|s| s.contains("avatars"))
-        });
-    if avatars_on {
-        return Err(Fallback("submission_comments_api#destroy avatars service"));
-    }
+    let ek = sub_encryption_key(&call)?.to_string();
+    let jk = sub_jwt_key()?;
+
+    // `Account#service_enabled?(:avatars)` is ON by default unless disabled via `-avatars`
+    // or an explicit allowlist omitting `avatars`.
+    let avatars_on = {
+        let mut on = true;
+        if let Some(allowed) = rows
+            .base
+            .accounts
+            .get(&ctx.course.root_account_id)
+            .and_then(|a| a.row.allowed_services.as_deref())
+        {
+            for (i, switch) in allowed.split(',').filter(|s| !s.is_empty()).enumerate() {
+                let (flag, name) = match switch.as_bytes()[0] {
+                    b'+' | b'-' => (&switch[..1], &switch[1..]),
+                    _ => ("", switch),
+                };
+                if i == 0 && flag.is_empty() {
+                    on = false;
+                }
+                if name == "avatars" {
+                    on = flag != "-";
+                }
+            }
+        }
+        on
+    };
+    let grade_as_group = asg.group_category_id.is_some() && !asg.grade_group_students_individually;
+    let display_avatars = avatars_on && !grade_as_group;
 
     // Build `anonymous_moderated_submission_comments_json` response before destroy
     // Attributes in table column order filtered by ANONYMOUS_MODERATED_JSON_ATTRIBUTES:
     // id, comment, author_id, author_name, group_comment_id, created_at,
-    // media_comment_id, media_comment_type, cached_attachments, draft, attempt + publishable
+    // media_comment_id, media_comment_type, cached_attachments, draft, attempt, [avatar_path], publishable
     let mut resp = serde_json::Map::new();
     resp.insert("id".into(), comment.id.into());
     resp.insert("comment".into(), comment.comment.clone().into());
@@ -696,6 +712,20 @@ async fn comment_api_destroy_action(
     resp.insert("cached_attachments".into(), json!([]));
     resp.insert("draft".into(), comment.draft.into());
     resp.insert("attempt".into(), comment.attempt.into());
+    if display_avatars {
+        let avatar_key = match comment.author_id {
+            Some(uid) if uid != 0 => {
+                let s = uid.to_string();
+                let mac = canvas_core::crypto::hmac_sha1_hex(ek.as_bytes(), s.as_bytes());
+                format!("{uid}-{}", &mac[..10])
+            }
+            _ => "0".to_string(),
+        };
+        resp.insert(
+            "avatar_path".into(),
+            Value::String(format!("/images/users/{avatar_key}")),
+        );
+    }
     let publishable = comment.draft && comment.author_id == Some(viewer);
     resp.insert("publishable".into(), publishable.into());
 
@@ -710,8 +740,6 @@ async fn comment_api_destroy_action(
 
     // Refresh comment read state
     let has_unread = sdb::submission_has_unread_comments(pool, sub_id, sub.user_id).await?;
-    let ek = sub_encryption_key(&call)?.to_string();
-    let jk = sub_jwt_key()?;
     let post_manually = perm
         .ask(|p| {
             let v = view(&call, p, &rows.base);
