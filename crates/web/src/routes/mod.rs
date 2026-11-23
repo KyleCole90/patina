@@ -13,6 +13,7 @@ mod dev_keys;
 mod enrollments;
 mod eportfolios;
 mod feature_flags;
+mod files;
 mod grading_config;
 mod groups_collab;
 mod health;
