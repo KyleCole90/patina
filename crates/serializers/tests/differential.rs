@@ -115,8 +115,10 @@ async fn setup() -> Option<Setup> {
     let registry = Registry::load(&[&root.join("config/feature_flags")], Environment::Test).unwrap();
     let site_admin = canvas_db::accounts::special(&pool, "site_admin").await.unwrap().map(|a| a.id);
     let domain_root = canvas_db::accounts::special(&pool, "default").await.unwrap().unwrap().id;
-    let cases = std::fs::read_to_string(path)
-        .unwrap()
+    let mut files: Vec<_> = std::fs::read_dir(&path).unwrap().map(|f| f.unwrap().path()).collect();
+    files.sort();
+    let text: String = files.iter().map(|f| std::fs::read_to_string(f).unwrap()).collect();
+    let cases = text
         .lines()
         .map(|l| {
             let v: Value = serde_json::from_str(l).unwrap();

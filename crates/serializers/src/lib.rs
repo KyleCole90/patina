@@ -81,8 +81,9 @@ impl Rows {
     pub async fn load(pool: &canvas_db::PgPool, need: &Need, domain_root: i64) -> Result<Rows, canvas_db::Error> {
         let mut rows = Rows::default();
         let mut enrollments = db::enrollments(pool, &uniq(need.enrollments.iter().copied())).await?;
+        let mut observed = vec![];
         if let (true, Some(course)) = (need.observed, need.course) {
-            let observed = uniq(
+            observed = uniq(
                 enrollments
                     .iter()
                     .filter(|e| e.kind == "ObserverEnrollment")
@@ -93,7 +94,8 @@ impl Rows {
                 enrollments.push(e);
             }
         }
-        let user_ids = uniq(need.users.iter().copied().chain(enrollments.iter().map(|e| e.user_id)));
+        let user_ids =
+            uniq(need.users.iter().copied().chain(observed).chain(enrollments.iter().map(|e| e.user_id)));
         let section_ids = uniq(need.sections.iter().copied().chain(enrollments.iter().map(|e| e.course_section_id)));
         let sections = db::sections(pool, &section_ids).await?;
         let course_ids = uniq(

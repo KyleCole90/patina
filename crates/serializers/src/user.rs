@@ -149,6 +149,8 @@ impl View<'_> {
         let u = self.user(user);
         let html_url = match course {
             Some(c) => format!("/courses/{c}/users/{}", u.id),
+            // `ApplicationController#user_url`: your own is your profile
+            None if self.viewer == Some(u.id) => format!("/about/{}", u.id),
             None => format!("/users/{}", u.id),
         };
         let mut json = Map::new();

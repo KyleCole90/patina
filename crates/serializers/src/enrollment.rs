@@ -70,7 +70,8 @@ impl View<'_> {
         if e.user_id == me || self.course_can(e.course_id, "read_reports") {
             json.insert("last_activity_at".into(), time(e.last_activity_at));
             json.insert("last_attended_at".into(), time(e.last_attended_at));
-            json.insert("total_activity_time".into(), opt(e.total_activity_time));
+            // `total_activity_time`: `super.to_i`
+            json.insert("total_activity_time".into(), e.total_activity_time.unwrap_or(0).into());
         }
         if self.account_can(e.root_account_id, "manage_sis") {
             json.insert("sis_import_id".into(), opt(e.sis_batch_id));

@@ -191,9 +191,11 @@ pub async fn not_ended_student_enrollments(
 ) -> Result<Vec<Enrollment>, sqlx::Error> {
     sqlx::query_as(&format!(
         "SELECT {ENROLLMENT_COLUMNS} FROM public.enrollments e
+         JOIN public.courses c ON c.id = e.course_id AND c.workflow_state <> 'deleted'
          WHERE e.course_id = $1 AND e.user_id = ANY($2)
            AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
-           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND ((e.type = 'StudentEnrollment' AND e.workflow_state IN ('invited', 'active', 'completed'))
+             OR (e.type = 'StudentViewEnrollment' AND e.workflow_state = 'active'))
          ORDER BY e.id"
     ))
     .bind(course_id)
