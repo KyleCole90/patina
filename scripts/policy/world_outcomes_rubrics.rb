@@ -56,8 +56,9 @@ end
 end
 
 courses = 4.times.map do |i|
-  c = Course.create!(name: "Course #{i}", account: pick(accounts), workflow_state: i == 3 ? "completed" : "available")
+  c = Course.create!(name: "Course #{i}", account: pick(accounts))
   c.offer! if i < 3
+  c.complete! if i == 3
   c
 end
 
