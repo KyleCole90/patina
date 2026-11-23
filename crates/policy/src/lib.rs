@@ -33,6 +33,7 @@ mod enrollment;
 mod course_section;
 mod group;
 mod group_membership;
+mod folder;
 mod learning_outcome;
 mod rubric;
 mod rubric_association;
