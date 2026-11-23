@@ -36,6 +36,16 @@ impl Params {
         self.pairs.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 
+    /// Every raw pair, query first, for params with nested (`a[][b]`) keys.
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.pairs
+    }
+
+    /// `params.key?(name)`: a pair named `name` or nested under it.
+    pub fn has(&self, name: &str) -> bool {
+        self.pairs.iter().any(|(k, _)| k == name || k.strip_prefix(name).is_some_and(|r| r.starts_with('[')))
+    }
+
     /// `params[name]` for a `name[]=` list.
     pub fn list(&self, name: &str) -> Vec<&str> {
         let key = format!("{name}[]");
