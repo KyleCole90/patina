@@ -16,6 +16,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
 
 pub mod account;
+pub mod attachment;
 pub mod course;
 pub mod enrollment;
 pub mod section;
