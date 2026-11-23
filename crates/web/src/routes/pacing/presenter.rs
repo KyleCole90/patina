@@ -240,7 +240,7 @@ pub struct TagBundle {
 }
 
 impl TagBundle {
-    pub async fn load(pool: &canvas_db::PgPool, tags: Vec<ContentTagRow>) -> Result<TagBundle, sqlx::Error> {
+    pub async fn load(pool: &canvas_db::PgPool, tags: Vec<ContentTagRow>) -> Result<TagBundle, canvas_db::Error> {
         let mut mod_ids = Vec::new();
         let mut a_ids = Vec::new();
         let mut q_ids = Vec::new();

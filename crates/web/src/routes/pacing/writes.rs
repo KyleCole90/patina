@@ -733,7 +733,7 @@ async fn has_affected_enrollments(
     course: &CourseRow,
     pace: &CoursePaceRow,
     all_paces: &[CoursePaceRow],
-) -> Result<bool, sqlx::Error> {
+) -> Result<bool, canvas_db::Error> {
     let active = db::active_student_enrollments_in_course(pool, course.id).await?;
     let user_pace_users: HashSet<i64> = all_paces
         .iter()
