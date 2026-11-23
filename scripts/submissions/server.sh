@@ -15,7 +15,8 @@ CARGO_TARGET_DIR=/scratch/cargo/submissions \
   mise exec rust@stable -- cargo build --manifest-path "$manifest" --release --target "$target" -p canvas-server
 
 mkdir -p rust/target/submissions-bin
-cp "/scratch/cargo/submissions/$target/release/canvas-server" rust/target/submissions-bin/canvas-server
+cp "/scratch/cargo/submissions/$target/release/canvas-server" rust/target/submissions-bin/canvas-server.tmp
+mv -f rust/target/submissions-bin/canvas-server.tmp rust/target/submissions-bin/canvas-server
 
 slot_env="-e PARALLEL_INDEX=$((SLOT + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$SLOT"
 mounts="-v $PWD/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro -v /usr/src/app/log"
