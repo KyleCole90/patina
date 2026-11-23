@@ -65,13 +65,13 @@ pub fn routes() -> Router<AppState> {
 // Axum entrypoints
 // ---------------------------------------------------------------------------
 
-fn web_json_error(call: &api::Call, err: ApiError, xhr: bool) -> Response {
+fn web_json_error(call: &api::Call, err: ApiError, _xhr: bool) -> Response {
     let mut res = call.error(err);
-    // Non-API routes omit WWW-Authenticate on 401
+    // Non-API routes omit WWW-Authenticate on 401 and don't run cache_buster when require_user halts
     if res.status() == StatusCode::UNAUTHORIZED {
         res.headers_mut().remove(axum::http::header::WWW_AUTHENTICATE);
     }
-    apply_cache_buster(res, xhr, false)
+    res
 }
 
 async fn web_index(
