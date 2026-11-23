@@ -21,6 +21,7 @@ pub mod inbox_store;
 pub mod nav_tabs;
 pub mod notifications;
 pub mod outcomes_rubrics_rows;
+pub mod outcomes_rubrics_writes;
 pub mod pages_store;
 pub mod pacing_rows;
 pub mod polls_ai;
