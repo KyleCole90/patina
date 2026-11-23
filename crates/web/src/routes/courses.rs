@@ -1,0 +1,452 @@
+//! `CoursesController#users` (`GET /api/v1/courses/:course_id/users`) in its
+//! list form, on the shared serializers, plus what the course routes share:
+//! `get_context` on a course and one request's permissions ([`Perm`]).
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::get;
+use axum::Router;
+use canvas_core::id::GlobalId;
+use canvas_db::serializer_rows::{self as db, EnrollmentFilter, Roster, RosterQuery, Visibility};
+use canvas_flags::Env;
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::facts::{Facts, Settings};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::Policy;
+use canvas_serializers::user::UserArgs;
+use canvas_serializers::{Need, Rows, Unported, View};
+use serde_json::Value;
+
+use super::ported;
+use crate::api::{self, ApiError, Call, Fallback, Page, Params};
+use crate::page::english_only;
+use crate::policy_flags::PolicyFlags;
+use crate::{AppState, Source};
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/v1/courses/{course_id}/users", ported(get(users)))
+}
+
+async fn users(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| users_action(call, course, lang)).await
+}
+
+pub(crate) fn accept_language(req: &Request) -> Option<String> {
+    req.headers().get("accept-language").and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+/// `set_locale`, which runs before `require_user`: the port answers only
+/// where Rails would pick English. Saves `browser_locale` as Rails does.
+pub(crate) async fn english(call: &Call, accept_language: Option<&str>) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let root = db::accounts_with_chain(pool, &[call.ctx.domain_root_account.id]).await?;
+    if root.iter().any(|a| a.default_locale.is_some()) {
+        return Err(Fallback("root account locale"));
+    }
+    let Some(login) = &call.ctx.login else {
+        english_only(accept_language, None)?;
+        return Ok(());
+    };
+    let id = login.user.id;
+    let user = canvas_db::users::profile(pool, id).await?.ok_or(Fallback("user row"))?;
+    if user.locale.is_some() {
+        return Err(Fallback("user locale"));
+    }
+    if english_only(accept_language, user.browser_locale.as_deref())?
+        && !canvas_db::users::set_browser_locale(pool, id, "en", call.ctx.clock.now_naive()).await?
+    {
+        return Err(Fallback("browser_locale save with callbacks"));
+    }
+    Ok(())
+}
+
+/// `infer_locale(context: @context)`: a course or account locale wins.
+pub(crate) async fn english_context(call: &Call, course: &db::Course) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if course.locale.is_some() {
+        return Err(Fallback("course locale"));
+    }
+    if db::accounts_with_chain(pool, &[course.account_id]).await?.iter().any(|a| a.default_locale.is_some()) {
+        return Err(Fallback("account locale"));
+    }
+    Ok(())
+}
+
+pub(crate) type Outcome = Result<Response, Fallback>;
+
+impl From<Unported> for Fallback {
+    fn from(Unported(why): Unported) -> Fallback {
+        Fallback(why)
+    }
+}
+
+/// `get_context` for `params[:course_id]`: `Ok(Err(response))` is the 404.
+pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<db::Course, Response>, Fallback> {
+    let Some(id) = GlobalId::parse(raw) else {
+        return Err(Fallback("api_find with a non-numeric id"));
+    };
+    if id.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let Some(course) = db::courses(pool, &[id.0]).await?.pop() else {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    };
+    if course.workflow_state == "deleted" {
+        // `@token ? Course : Course.active`
+        let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
+        return if token { Err(Fallback("deleted course with a token")) } else { Ok(Err(call.error(ApiError::NotFound))) };
+    }
+    Ok(Ok(course))
+}
+
+/// `require_user`, the `before_action` every course and section action
+/// runs before it looks up the context: `Ok(Some(_))` is its 401.
+pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
+    match &call.ctx.login {
+        None => Ok(Some(call.error(ApiError::Unauthenticated))),
+        Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without a pseudonym")),
+        Some(_) => Ok(None),
+    }
+}
+
+/// `render_unauthorized_action`.
+pub(crate) fn unauthorized(call: &Call) -> Response {
+    call.error(if call.ctx.login.is_some() { ApiError::Unauthorized } else { ApiError::Unauthenticated })
+}
+
+/// One request's policy facts, with flags loaded as the rules ask for them.
+pub(crate) struct Perm<'a> {
+    pub facts: Facts,
+    flags: PolicyFlags<'a>,
+    env: Env<'a>,
+    now: chrono::NaiveDateTime,
+}
+
+impl<'a> Perm<'a> {
+    pub async fn load(call: &'a Call, scope: &GroupScope) -> Result<Perm<'a>, Fallback> {
+        let app = &call.ctx.app;
+        let pool = app.db.default_pool();
+        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.ok_or(Fallback("no site admin"))?.id;
+        let mut scope = scope.clone();
+        scope.accounts.extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+        Ok(Perm {
+            facts: load_groups(pool, &scope).await?,
+            flags: PolicyFlags::new(&app.flags),
+            env: Env {
+                pool,
+                registry: &app.flags,
+                site_admin_id: Some(site_admin),
+                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                local: app.test_mode,
+            },
+            now: call.ctx.clock.now_naive(),
+        })
+    }
+
+    /// Runs `ask` over a `Policy` until every flag it read is loaded.
+    pub async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
+        let (facts, now) = (&self.facts, self.now);
+        Ok(self.flags.settle(&self.env, |features| ask(&Policy::new(facts, features, now))).await?)
+    }
+}
+
+/// `View` over `rows` for the current user.
+pub(crate) fn view<'v>(call: &'v Call, p: &'v Policy<'v>, rows: &'v Rows) -> View<'v> {
+    View {
+        p,
+        rows,
+        viewer: call.ctx.login.as_ref().map(|l| l.user.id),
+        domain_root: call.ctx.domain_root_account.id,
+        origin: &call.origin,
+    }
+}
+
+/// `Array(params[name])`: a `name[]` list, else the scalar as one item.
+pub(crate) fn ruby_array(params: &Params, name: &str) -> Option<Vec<String>> {
+    let list = params.list(name);
+    if !list.is_empty() {
+        return Some(list.into_iter().map(str::to_string).collect());
+    }
+    params.get(name).map(|v| vec![v.to_string()])
+}
+
+/// The params `users` reads that the port doesn't model.
+const UNPORTED_PARAMS: &[&str] = &[
+    "enrollment_role",
+    "enrollment_role_id",
+    "differentiation_tag_id",
+    "section_ids",
+    "user_id",
+    "user_uuids",
+    "order",
+];
+
+/// `UserSearch.validate_enrollment_types`; `None` is its 400.
+fn enrollment_types(raw: &[String]) -> Option<Vec<String>> {
+    raw.iter()
+        .map(|t| {
+            let mut camel: String = t
+                .split('_')
+                .map(|w| {
+                    let mut c = w.chars();
+                    c.next().map_or(String::new(), |f| f.to_uppercase().chain(c).collect())
+                })
+                .collect();
+            if !camel.ends_with("Enrollment") {
+                camel.push_str("Enrollment");
+            }
+            const READABLE: &[&str] = &[
+                "TeacherEnrollment",
+                "TaEnrollment",
+                "DesignerEnrollment",
+                "StudentEnrollment",
+                "StudentViewEnrollment",
+                "ObserverEnrollment",
+            ];
+            READABLE.contains(&camel.as_str()).then_some(camel)
+        })
+        .collect()
+}
+
+/// Rights `users` asks of the course, answered in one pass.
+struct Rights {
+    allowed: bool,
+    read_roster: bool,
+    admin: bool,
+    read_as_admin: bool,
+    manage_tags: bool,
+}
+
+async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
+    let params = &call.params;
+    if let Some(p) = UNPORTED_PARAMS.iter().find(|p| params.has(p)) {
+        return Err(Fallback(match *p {
+            "user_id" => "users user_id page lookup",
+            _ => "users search param the port lacks",
+        }));
+    }
+    if params.get("search_term").is_some_and(|t| !t.is_empty()) {
+        return Err(Fallback("UserSearch.for_user_in_context"));
+    }
+    if params.get("sort").is_some_and(|s| s != "username") {
+        return Err(Fallback("users sort other than username"));
+    }
+    if params.get("per_page").is_none() && params.has("limit") {
+        return Err(Fallback("users limit param"));
+    }
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope { users: me.map(UserId).into_iter().collect(), courses: vec![CourseId(course.id)], ..Default::default() };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let rights = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let can = |r: &str| p.grants(c, me.map(UserId), r);
+            Rights {
+                allowed: can("read_roster") || can("view_all_grades") || can("manage_grades"),
+                read_roster: can("read_roster"),
+                admin: ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
+                    .iter()
+                    .any(|r| can(r)),
+                read_as_admin: can("read_as_admin"),
+                manage_tags: can("manage_tags_manage"),
+            }
+        })
+        .await?;
+    if !rights.allowed {
+        return Ok(unauthorized(&call));
+    }
+    let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
+    if token && params.get("page").is_none_or(|p| api::paginate::ruby_to_i(p) <= 1) {
+        return Err(Fallback("log_api_asset_access on a token request"));
+    }
+    let include_inactive = rights.read_as_admin && params.boolean("include_inactive");
+    let states = ruby_array(params, "enrollment_state");
+    let raw_types = ruby_array(params, "enrollment_type");
+    let types = match raw_types.as_deref().filter(|t| !t.is_empty()) {
+        Some(t) => Some(enrollment_types(t).ok_or(Fallback("invalid enrollment_type (400)"))?),
+        None => None,
+    };
+
+    // `section_visibilities_for` and `enrollment_visibility_level_for`
+    let mut vis = match me {
+        Some(me) => db::visibilities(pool, course.id, me).await?,
+        None => vec![],
+    };
+    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+    let limited_to_sections = !vis.is_empty() && vis.iter().all(|v| v.1);
+    let sections = || vis.iter().map(|v| v.0).collect::<Vec<_>>();
+    let visibility = if !rights.read_roster && !rights.admin {
+        Visibility::Restricted(vis.iter().filter_map(|v| v.3).chain(me).collect())
+    } else if limited_to_sections {
+        if rights.admin { Visibility::Sections(sections()) } else { Visibility::SectionsLimited(sections()) }
+    } else if rights.admin {
+        Visibility::Full
+    } else {
+        Visibility::Limited
+    };
+    let roster = if states.is_some() {
+        Roster::All
+    } else if include_inactive && matches!(visibility, Visibility::Full | Visibility::Sections(_)) {
+        Roster::AllCurrent
+    } else {
+        Roster::Current
+    };
+    let user_ids = match params.get("user_ids").filter(|_| params.list("user_ids").is_empty()) {
+        Some(s) => Some(s.split(',').map(str::to_string).collect::<Vec<_>>()),
+        None => ruby_array(params, "user_ids"),
+    };
+    let user_ids: Option<Vec<i64>> = match user_ids.filter(|l| !l.is_empty()) {
+        Some(l) => Some(l.iter().map(|s| s.parse().map_err(|_| Fallback("non-numeric user_ids"))).collect::<Result<_, _>>()?),
+        None => None,
+    };
+
+    // `Api.paginate(users, ..., total_entries: nil)`: with no total, folio
+    // calls a full page one with a next page
+    let page = Page::from_params(params, 0).ok_or(Fallback("users invalid page"))?;
+    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page)).map_err(|_| Fallback("users page past i64"))?;
+    let mut ids = db::roster_page(
+        pool,
+        &RosterQuery {
+            course_id: course.id,
+            roster,
+            visibility: &visibility,
+            states: states.as_deref(),
+            types: types.as_deref(),
+            user_ids: user_ids.as_deref(),
+            limit: page.per_page,
+            offset,
+        },
+    )
+    .await?;
+    let has_next = ids.len() as i64 == page.per_page;
+    let link = links(&call, &format!("/api/v1/courses/{raw}/users"), &page, has_next);
+
+    let mut includes = ruby_array(params, "include").unwrap_or_default();
+    includes.extend(["sis_user_id".to_string(), "email".to_string()]);
+    let include_group_ids = includes.iter().any(|i| i == "group_ids");
+    includes.retain(|i| i != "group_ids");
+    let has = |name: &str| includes.iter().any(|i| i == name);
+
+    if !has("test_student") && !raw_types.as_deref().unwrap_or_default().iter().any(|t| t == "student_view") {
+        let prefs = db::users(pool, &ids).await?;
+        let fake: Vec<i64> = prefs
+            .iter()
+            .filter(|u| Settings::parse(u.preferences.as_deref()).truthy("fake_student"))
+            .map(|u| u.id)
+            .collect();
+        ids.retain(|id| !fake.contains(id));
+    }
+    let enrollments = if has("enrollments") {
+        let filter = match (&states, include_inactive) {
+            (Some(s), _) => EnrollmentFilter::States(s),
+            (None, true) => EnrollmentFilter::AllActiveOrPending,
+            (None, false) => EnrollmentFilter::ActiveOrPending,
+        };
+        Some(db::course_enrollments_for_users(pool, course.id, &ids, filter, types.as_deref()).await?)
+    } else {
+        None
+    };
+    let confirmed = match enrollments {
+        None => db::confirmed_user_ids(pool, course.id, &ids).await?,
+        Some(_) => vec![],
+    };
+    let settings = Settings::parse(course.settings.as_deref());
+    if settings.truthy("hide_sections_on_course_users_page") {
+        return Err(Fallback("sections_hidden_on_roster_page?"));
+    }
+    let groups = if include_group_ids { db::course_group_memberships(pool, course.id, &ids).await? } else { vec![] };
+    let tagged = if rights.manage_tags { db::users_with_differentiation_tags(pool, course.id, &ids).await? } else { vec![] };
+
+    let need = Need {
+        course: Some(course.id),
+        users: ids.clone(),
+        enrollments: enrollments.iter().flatten().map(|e| e.id).collect(),
+        observed: has("observed_users"),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut perm = Perm::load(&call, &rows.policy_scope(me, call.ctx.domain_root_account.id)).await?;
+    let body = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows);
+            ids.iter()
+                .map(|&id| {
+                    let mine: Option<Vec<i64>> = enrollments
+                        .as_ref()
+                        .map(|list| list.iter().filter(|e| e.user_id == id).map(|e| e.id).collect());
+                    let unconfirmed = match &mine {
+                        Some(list) => list.iter().all(|e| {
+                            matches!(rows.enrollments[e].workflow_state.as_str(), "invited" | "creation_pending" | "rejected")
+                        }),
+                        None => !confirmed.contains(&id),
+                    };
+                    let excludes: Vec<String> =
+                        if unconfirmed { vec!["pseudonym".into(), "personal_info".into()] } else { vec![] };
+                    let mut json = v.user_json(&UserArgs {
+                        user: id,
+                        includes: &includes,
+                        course: Some(course.id),
+                        enrollments: mine.as_deref(),
+                        excludes: &excludes,
+                    })?;
+                    if include_group_ids {
+                        let g: Vec<Value> = groups.iter().filter(|(u, _)| *u == id).map(|(_, g)| (*g).into()).collect();
+                        json.insert("group_ids".into(), g.into());
+                    }
+                    if rights.manage_tags {
+                        json.insert("has_non_collaborative_groups".into(), tagged.contains(&id).into());
+                    }
+                    Ok(Value::Object(json))
+                })
+                .collect::<Result<Vec<_>, Unported>>()
+        })
+        .await??;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+/// The `Link` header for an ordinal page with no total (`total_entries:
+/// nil`): folio knows the last page only once there is no next one.
+fn links(call: &Call, path: &str, page: &Page, has_next: bool) -> String {
+    let mut base = format!("{}{path}?", call.origin);
+    let query = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    let rels = [
+        ("next", has_next.then(|| page.current + 1)),
+        ("last", (!has_next).then_some(page.current)),
+        ("prev", (page.current > 1).then(|| page.current - 1)),
+        ("current", Some(page.current)),
+        ("first", Some(1)),
+    ];
+    let mut kept = Vec::new();
+    let mut size = 0;
+    for (rel, n) in rels {
+        let Some(n) = n else { continue };
+        let link = format!("{base}page={n}&per_page={}", page.per_page);
+        if size + link.len() > 6 * 1024 {
+            break;
+        }
+        size += link.len();
+        kept.push((rel, link));
+    }
+    ["current", "next", "prev", "first", "last"]
+        .iter()
+        .filter_map(|r| kept.iter().find(|(k, _)| k == r))
+        .map(|(r, l)| format!("<{l}>; rel=\"{r}\""))
+        .collect::<Vec<_>>()
+        .join(",")
+}
