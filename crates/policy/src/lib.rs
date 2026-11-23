@@ -35,6 +35,7 @@ mod group_membership;
 mod learning_outcome;
 mod rubric;
 mod rubric_association;
+mod live_assessment;
 pub mod wiki_page;
 
 pub use overrides::{Applies, PermContext};
