@@ -26,6 +26,7 @@ pub mod locked_for;
 pub mod group;
 pub mod section;
 pub mod submission;
+pub mod submissions_ext;
 mod sis;
 pub mod user;
 
