@@ -82,6 +82,7 @@ async fn world(test_mode: bool) -> World {
         encryption_keys: vec![fx["encryption_key"].as_str().unwrap().to_string()],
         test_mode,
         upstream: Upstream::new("http://127.0.0.1:9").unwrap(),
+        flags: Default::default(),
     });
     World {
         fx,

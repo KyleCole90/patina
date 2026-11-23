@@ -38,3 +38,25 @@ pub async fn has_not_inactive_enrollment(
     .fetch_one(pool)
     .await
 }
+
+/// `Account` policy: `courses.where(id: user.enrollments.active.admin
+/// .pluck(:course_id)).exists?`, a teacher, TA, or designer enrollment in a
+/// course directly under the account.
+pub async fn has_admin_enrollment_in_account(
+    pool: &PgPool,
+    account_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments e
+         JOIN public.courses c ON c.id = e.course_id
+         WHERE e.user_id = $2 AND c.account_id = $1 AND e.workflow_state <> 'deleted'
+           AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
+           AND (c.workflow_state IN ('created', 'claimed')
+                OR (e.workflow_state = 'active' AND c.workflow_state = 'available')))",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}

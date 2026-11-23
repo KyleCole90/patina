@@ -12,6 +12,7 @@ path = "src/main.rs"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 canvas-core = { path = "../core" }
 canvas-db = { path = "../db" }
+canvas-flags = { path = "../flags" }
 canvas-web = { path = "../web" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tracing = "0.1"

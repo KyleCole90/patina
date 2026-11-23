@@ -1,6 +1,7 @@
 //! The Rust-handled routes. A path listed here with a method it doesn't
 //! handle still goes to Rails, so a route only takes what it ports.
 
+mod feature_flags;
 mod health;
 
 use axum::Router;
@@ -9,7 +10,18 @@ use axum::routing::{MethodRouter, get};
 use crate::{AppState, proxy};
 
 pub fn table() -> Router<AppState> {
-    Router::new().route("/health_check", ported(get(health::check)))
+    use feature_flags as ff;
+    Router::new()
+        .route("/health_check", ported(get(health::check)))
+        .route("/api/v1/accounts/{account_id}/features", ported(get(ff::account_index)))
+        .route("/api/v1/courses/{course_id}/features", ported(get(ff::course_index)))
+        .route("/api/v1/users/{user_id}/features", ported(get(ff::user_index)))
+        .route("/api/v1/accounts/{account_id}/features/enabled", ported(get(ff::account_enabled)))
+        .route("/api/v1/courses/{course_id}/features/enabled", ported(get(ff::course_enabled)))
+        .route("/api/v1/users/{user_id}/features/enabled", ported(get(ff::user_enabled)))
+        .route("/api/v1/accounts/{account_id}/features/flags/{feature}", ported(get(ff::account_show)))
+        .route("/api/v1/courses/{course_id}/features/flags/{feature}", ported(get(ff::course_show)))
+        .route("/api/v1/users/{user_id}/features/flags/{feature}", ported(get(ff::user_show)))
 }
 
 fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {

@@ -63,12 +63,14 @@ async fn run() -> Result<(), String> {
         }
     };
 
+    let flags = load_flags(test_mode)?;
     let app = Arc::new(App {
         db,
         cookie_key,
         encryption_keys,
         test_mode,
         upstream,
+        flags,
     });
     let port = env::var("PORT").unwrap_or_else(|_| "3000".into());
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
@@ -85,4 +87,28 @@ async fn run() -> Result<(), String> {
         })
         .await
         .map_err(|e| e.to_string())
+}
+
+/// `config/feature_flags/*.yml` and each plugin's, under `CANVAS_ROOT`
+/// (default: the working directory, the Rails root in the web image).
+fn load_flags(test_mode: bool) -> Result<canvas_flags::Registry, String> {
+    let root = std::path::PathBuf::from(env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
+    let mut dirs = vec![root.join("config/feature_flags")];
+    if let Ok(plugins) = std::fs::read_dir(root.join("gems/plugins")) {
+        for p in plugins.flatten() {
+            let d = p.path().join("config/feature_flags");
+            if d.is_dir() {
+                dirs.push(d);
+            }
+        }
+    }
+    let dirs: Vec<&std::path::Path> = dirs.iter().map(|d| d.as_path()).collect();
+    let env = if test_mode {
+        canvas_flags::Environment::Ci
+    } else {
+        canvas_flags::Environment::Production
+    };
+    let reg = canvas_flags::Registry::load(&dirs, env).map_err(|e| format!("feature flags: {e}"))?;
+    tracing::info!("{} feature definitions", reg.all().len());
+    Ok(reg)
 }

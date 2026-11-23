@@ -28,6 +28,8 @@ pub struct App {
     /// Booted with `CANVAS_TEST_SERVER_MODE=1`: honor the `X-Canvas-Test-*` headers.
     pub test_mode: bool,
     pub upstream: proxy::Upstream,
+    /// `Feature.definitions`, loaded at boot.
+    pub flags: canvas_flags::Registry,
 }
 
 pub type AppState = Arc<App>;
