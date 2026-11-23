@@ -8,6 +8,8 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use axum::routing::{get, post, put};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use canvas_core::id::GlobalId;
 use canvas_db::files_store::{self as fdb, AttachmentRow, FolderRow};
 use canvas_flags::Env;
@@ -36,6 +38,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(course_resolve_path_root)),
         )
         .route(
+            "/api/v1/courses/{course_id}/folders/by_path/",
+            ported(get(course_resolve_path_root)),
+        )
+        .route(
             "/api/v1/courses/{course_id}/folders/by_path/{*full_path}",
             ported(get(course_resolve_path)),
         )
@@ -44,11 +50,19 @@ pub fn routes() -> Router<AppState> {
             ported(get(group_resolve_path_root)),
         )
         .route(
+            "/api/v1/groups/{group_id}/folders/by_path/",
+            ported(get(group_resolve_path_root)),
+        )
+        .route(
             "/api/v1/groups/{group_id}/folders/by_path/{*full_path}",
             ported(get(group_resolve_path)),
         )
         .route(
             "/api/v1/users/{user_id}/folders/by_path",
+            ported(get(user_resolve_path_root)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/folders/by_path/",
             ported(get(user_resolve_path_root)),
         )
         .route(
@@ -146,6 +160,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/folders/{dest_folder_id}/copy_file",
             ported(post(folder_copy_file)),
+        )
+        .route(
+            "/api/v1/folders/{dest_folder_id}/copy_folder",
+            ported(post(folder_copy_folder)),
         )
         // ---- Files API ----
         .route(
@@ -884,12 +902,6 @@ async fn folder_list_folders_and_files(
     req: Request,
 ) -> Response {
     api::serve(app, req, |call| async move {
-        // Bookmark pagination strings go to Rails; numeric/default pages served by Rust.
-        if let Some(p) = call.params.get("page") {
-            if !p.is_empty() && p != "first" && !p.chars().all(|c| c.is_ascii_digit()) {
-                return Err(Fallback("bookmarked pagination page"));
-            }
-        }
         let pool = call.ctx.app.db.default_pool();
         let fid = parse_numeric_id(&raw_id)?;
         let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
@@ -983,11 +995,6 @@ async fn list_all_folders_and_files_ctx(
     kind: &'static str,
     raw_cid: String,
 ) -> Outcome {
-    if let Some(p) = call.params.get("page") {
-        if !p.is_empty() && p != "first" && !p.chars().all(|c| c.is_ascii_digit()) {
-            return Err(Fallback("bookmarked pagination page"));
-        }
-    }
     let rctx = match resolve_context(&call, kind, &raw_cid).await? {
         Ok(c) => c,
         Err(r) => return Ok(r),
@@ -1112,33 +1119,117 @@ async fn render_combined_folders_and_files(
         .params
         .get("per_page")
         .map_or(25i64, crate::api::paginate::ruby_to_i)
-        .clamp(1, 100);
-    let page_num: i128 = match call.params.get("page") {
-        None | Some("") | Some("first") => 1,
-        Some(p) => {
-            let n = crate::api::paginate::ruby_to_i(p) as i128;
-            if n < 1 {
-                return Ok(call.error(ApiError::NotFound));
+        .clamp(1, 100) as usize;
+
+    // Decode `BookmarkedCollection::ConcatCollection` page param (`["folders", [val, id]]` or `["files", [val, id]]`).
+    enum CombinedPage {
+        First,
+        AfterFolder(i64, String),
+        AfterFile(i64, String),
+    }
+    let parsed_page = match call.params.get("page").filter(|s| !s.is_empty()) {
+        None | Some("first") | Some("1") => CombinedPage::First,
+        Some(raw) if raw.starts_with("bookmark:") => {
+            let tok = &raw["bookmark:".len()..];
+            let decoded = URL_SAFE_NO_PAD
+                .decode(tok.trim_end_matches('='))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok());
+            match decoded.as_ref().and_then(|v| v.as_array()) {
+                Some(arr) if arr.len() == 2 => {
+                    let label = arr[0].as_str();
+                    let sub = arr[1].as_array();
+                    match (label, sub) {
+                        (Some("folders"), Some(pair)) if pair.len() == 2 => {
+                            if let Some(id) = pair[1].as_i64() {
+                                CombinedPage::AfterFolder(id, raw.to_string())
+                            } else {
+                                CombinedPage::First
+                            }
+                        }
+                        (Some("files"), Some(pair)) if pair.len() == 2 => {
+                            if let Some(id) = pair[1].as_i64() {
+                                CombinedPage::AfterFile(id, raw.to_string())
+                            } else {
+                                CombinedPage::First
+                            }
+                        }
+                        _ => CombinedPage::First,
+                    }
+                }
+                _ => CombinedPage::First,
             }
-            n
+        }
+        Some(raw)
+            if raw.chars().all(|c| c.is_ascii_digit())
+                && crate::api::paginate::ruby_to_i(raw) > 1 =>
+        {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "status": "bad_request",
+                    "errors": [{ "page": "Invalid page; please restart iteration and follow `next` links" }]
+                }),
+            )));
+        }
+        Some(_) => CombinedPage::First,
+    };
+
+    let (folder_start, file_start, current_page_tok) = match &parsed_page {
+        CombinedPage::First => (0usize, 0usize, "first".to_string()),
+        CombinedPage::AfterFolder(bm_id, raw) => {
+            let Some(pos) = folders.iter().position(|f| f.id == *bm_id) else {
+                return Err(Fallback("bookmarked pagination missing folder anchor"));
+            };
+            (pos + 1, 0usize, raw.clone())
+        }
+        CombinedPage::AfterFile(bm_id, raw) => {
+            let Some(pos) = files.iter().position(|f| f.id == *bm_id) else {
+                return Err(Fallback("bookmarked pagination missing file anchor"));
+            };
+            (folders.len(), pos + 1, raw.clone())
         }
     };
-    // If there are multiple pages, Rails uses BookmarkedCollection opaque bookmarks in `Link`!
-    // Serve directly when it fits on 1 page; fall back for multi-page bookmark Link headers.
-    if total as i64 > per_page || page_num > 1 {
-        return Err(Fallback("bookmarked collection multi-page Link"));
-    }
 
-    let mut items = Vec::with_capacity(total);
-    if !folders.is_empty() {
-        if let Value::Array(arr) = render_folder_list(call, &folders, Some(can_view_hidden)).await? {
+    let rem_folders = &folders[folder_start..];
+    let take_folders = rem_folders.len().min(per_page);
+    let page_folders = &rem_folders[..take_folders];
+    let rem_slots = per_page - take_folders;
+    let rem_files = &files[file_start..];
+    let take_files = rem_files.len().min(rem_slots);
+    let page_files = &rem_files[..take_files];
+
+    let has_more = (rem_folders.len() - take_folders) + (rem_files.len() - take_files) > 0;
+    let next_page_tok: Option<String> = if has_more {
+        if let Some(last_file) = page_files.last() {
+            let sort_val = file_bookmark_sort_value(pool, last_file, sort).await?;
+            let bm = json!(["files", [sort_val, last_file.id]]);
+            let raw_json = serde_json::to_string(&bm).expect("bookmark json");
+            Some(format!("bookmark:{}", URL_SAFE_NO_PAD.encode(raw_json.as_bytes())))
+        } else if let Some(last_folder) = page_folders.last() {
+            let sort_val = folder_bookmark_sort_value(last_folder, sort);
+            let bm = json!(["folders", [sort_val, last_folder.id]]);
+            let raw_json = serde_json::to_string(&bm).expect("bookmark json");
+            Some(format!("bookmark:{}", URL_SAFE_NO_PAD.encode(raw_json.as_bytes())))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut items = Vec::with_capacity(page_folders.len() + page_files.len());
+    if !page_folders.is_empty() {
+        if let Value::Array(arr) =
+            render_folder_list(call, page_folders, Some(can_view_hidden)).await?
+        {
             items.extend(arr);
         }
     }
-    if !files.is_empty() {
+    if !page_files.is_empty() {
         if let Value::Array(arr) = render_attachment_list(
             call,
-            &files,
+            page_files,
             Some(can_view_hidden),
             bp_course,
             &includes,
@@ -1156,7 +1247,70 @@ async fn render_combined_folders_and_files(
         resp.headers_mut()
             .insert(header::HeaderName::from_static("x-total-items"), hv);
     }
-    // Single-page `BookmarkedCollection` uses `page=first` in current/first/last Link rels.
+    let link = files_bookmark_link_header(
+        call,
+        base_url,
+        per_page as i64,
+        &current_page_tok,
+        next_page_tok.as_deref(),
+    );
+    Ok(api::with_link(resp, &link))
+}
+
+fn format_bookmark_ts(ts: Option<NaiveDateTime>) -> Value {
+    match ts {
+        Some(t) => Value::String(t.format("%Y-%m-%d %H:%M:%S.%6f").to_string()),
+        None => Value::Null,
+    }
+}
+
+fn folder_bookmark_sort_value(f: &FolderRow, sort: &str) -> Value {
+    match sort {
+        "updated_at" => format_bookmark_ts(f.updated_at),
+        "created_at" => format_bookmark_ts(f.created_at),
+        _ => f.name.clone().map(Value::String).unwrap_or(Value::Null),
+    }
+}
+
+async fn file_bookmark_sort_value(
+    pool: &canvas_db::PgPool,
+    a: &AttachmentRow,
+    sort: &str,
+) -> Result<Value, Fallback> {
+    let v = match sort {
+        "updated_at" => format_bookmark_ts(a.updated_at),
+        "created_at" => format_bookmark_ts(a.created_at),
+        "size" => a.size.map(Value::from).unwrap_or(Value::Null),
+        "modified_by" => match a.user_id {
+            Some(uid) => fdb::user_sortable_name(pool, uid)
+                .await?
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+            None => Value::Null,
+        },
+        "rights" => match a.usage_rights_id {
+            Some(urid) => fdb::usage_rights_justification(pool, urid)
+                .await?
+                .map(Value::String)
+                .unwrap_or(Value::Null),
+            None => Value::Null,
+        },
+        _ => a
+            .display_name
+            .clone()
+            .map(Value::String)
+            .unwrap_or(Value::Null),
+    };
+    Ok(v)
+}
+
+fn files_bookmark_link_header(
+    call: &Call,
+    base_url: &str,
+    per_page: i64,
+    current_page: &str,
+    next_page: Option<&str>,
+) -> String {
     let mut base = format!("{base_url}?");
     let query = call
         .params
@@ -1165,11 +1319,31 @@ async fn render_combined_folders_and_files(
         base.push_str(&query);
         base.push('&');
     }
-    let first_url = format!("{base}page=first&per_page={per_page}");
-    let link = format!(
-        "<{first_url}>; rel=\"current\",<{first_url}>; rel=\"first\",<{first_url}>; rel=\"last\""
-    );
-    Ok(api::with_link(resp, &link))
+    let rels: [(&str, Option<&str>); 4] = [
+        ("next", next_page),
+        ("last", next_page.is_none().then_some(current_page)),
+        ("current", Some(current_page)),
+        ("first", Some("first")),
+    ];
+    let mut kept = Vec::new();
+    let mut size = 0;
+    for (rel, page_tok) in rels {
+        let Some(tok) = page_tok else { continue };
+        let link = format!("{base}page={tok}&per_page={per_page}");
+        if size + link.len() > 6 * 1024 {
+            break;
+        }
+        size += link.len();
+        kept.push((rel, link));
+    }
+    let order = ["current", "next", "first", "last"];
+    let mut parts = Vec::new();
+    for rel in order {
+        if let Some((_, url)) = kept.iter().find(|(r, _)| *r == rel) {
+            parts.push(format!("<{url}>; rel=\"{rel}\""));
+        }
+    }
+    parts.join(",")
 }
 
 async fn course_folder_duplicates(
@@ -2098,6 +2272,91 @@ async fn folder_copy_file(
     .await
 }
 
+async fn folder_copy_folder(
+    State(app): State<AppState>,
+    Path(raw_dest): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let Some(src_raw) = call.params.get("source_folder_id").filter(|s| !s.is_empty()) else {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "source_folder_id must be provided" }),
+            )));
+        };
+        let dest_id = parse_numeric_id(&raw_dest)?;
+        let src_id = parse_numeric_id(src_raw)?;
+        let pool = call.ctx.app.db.default_pool();
+        let Some(dest_folder) = fdb::folder_by_id(pool, dest_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                folders: vec![dest_folder.id, src_id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        if !perm
+            .ask(|p| {
+                p.grants(
+                    &p.facts.files.folders[&dest_folder.id],
+                    viewer.map(UserId),
+                    "manage_contents",
+                )
+            })
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        let Some(src_folder) = fdb::folder_by_id(pool, src_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let dest_full = dest_folder.full_name.as_deref().unwrap_or("");
+        let src_full = src_folder.full_name.as_deref().unwrap_or("");
+        if src_folder.context_type == dest_folder.context_type
+            && src_folder.context_id == dest_folder.context_id
+            && format!("{dest_full}/").starts_with(&format!("{src_full}/"))
+        {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "source folder may not contain destination folder" }),
+            )));
+        }
+        let src_ctx =
+            FileContext::parse(Some(&src_folder.context_type), Some(src_folder.context_id));
+        let dest_ctx =
+            FileContext::parse(Some(&dest_folder.context_type), Some(dest_folder.context_id));
+        if !perm
+            .ask(|p| {
+                p.file_context_grants_any(
+                    src_ctx,
+                    viewer.map(UserId),
+                    &["manage_files_add", "manage_files_edit", "manage_files_delete"],
+                )
+            })
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        if !perm
+            .ask(|p| p.file_context_grants(dest_ctx, viewer.map(UserId), "manage_files_add"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        let now = call.ctx.clock.now_naive();
+        let cloned = fdb::clone_folder_recursive(pool, &src_folder, &dest_folder, now).await?;
+        render_single_folder(&call, cloned.id, None).await
+    })
+    .await
+}
+
 async fn course_media_folder(
     State(app): State<AppState>,
     Path(cid): Path<String>,
@@ -2545,7 +2804,11 @@ async fn file_show_action(
     };
 
     if call.params.boolean("view") {
-        return Err(Fallback("files api_show view=true"));
+        if let Some(ref c) = rctx {
+            if c.context_type == "Course" && fdb::course_is_horizon(pool, c.context_id).await? {
+                return Err(Fallback("files api_show view=true"));
+            }
+        }
     }
     if call
         .params
@@ -2572,7 +2835,10 @@ async fn file_show_action(
         .ask(|p| p.feature_enabled(att_root, "allow_limited_access_for_students"))
         .await?
     {
-        return Err(Fallback("limited access for students"));
+        let acct_yaml = fdb::account_settings_yaml(pool, att_root.0).await?;
+        if Settings::parse(acct_yaml.as_deref()).truthy("enable_limited_access_for_students") {
+            return Err(Fallback("limited access for students"));
+        }
     }
     let now = call.ctx.clock.now_naive();
     let allowed = check_attachment_access(
@@ -2832,9 +3098,6 @@ async fn files_destroy(
         if let Some(r) = require_user(&call)? {
             return Ok(r);
         }
-        if call.params.boolean("replace") {
-            return Err(Fallback("file destroy with replace=true"));
-        }
         let id = match verify_api_id(&raw_id)? {
             Ok(id) => id,
             Err(r) => return Ok(r),
@@ -2852,6 +3115,81 @@ async fn files_destroy(
             },
         )
         .await?;
+        if call.params.boolean("replace") {
+            let domain_root = AccountId(call.ctx.domain_root_account.id);
+            let ctx = FileContext::parse(att.context_type.as_deref(), att.context_id);
+            let can_replace = match ctx {
+                FileContext::User(_) => {
+                    return Err(Fallback("file destroy with replace=true (user context)"));
+                }
+                FileContext::Course(_) | FileContext::Group(_) | FileContext::Account(_) => {
+                    perm.ask(|p| {
+                        p.file_context_grants_any(
+                            ctx,
+                            viewer.map(UserId),
+                            &["manage_files_edit", "manage_files_delete"],
+                        ) && p
+                            .facts
+                            .accounts
+                            .get(&domain_root)
+                            .is_some_and(|a| p.grants(a, viewer.map(UserId), "become_user"))
+                    })
+                    .await?
+                }
+                _ => return Err(Fallback("file destroy with replace=true")),
+            };
+            if !can_replace {
+                return Ok(unauthorized(&call));
+            }
+            let root_att = match att.root_attachment_id {
+                Some(rid) => fdb::attachment_by_id(pool, rid).await?.unwrap_or_else(|| att.clone()),
+                None => att.clone(),
+            };
+            if root_att.display_name.as_deref() != Some("file_removed.pdf") {
+                let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+                let canvas_root =
+                    std::path::PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
+                let placeholder_path = canvas_root.join("public/file_removed/file_removed.pdf");
+                let placeholder_bytes = std::fs::read(&placeholder_path)
+                    .map_err(|_| Fallback("file_removed.pdf missing"))?;
+                let now = call.ctx.clock.now_naive();
+                if !fdb::has_active_purgatory(pool, root_att.id).await? {
+                    if let Some(ref old_fn) = root_att.filename {
+                        let old_path = store.full_filename(root_att.id, old_fn);
+                        if old_path.exists() {
+                            if let Some(prefix_dir) = store
+                                .full_filename(0, "x")
+                                .parent()
+                                .and_then(|p| p.parent())
+                                .and_then(|p| p.parent())
+                            {
+                                let purg_dir = prefix_dir.join("purgatory");
+                                let _ = std::fs::create_dir_all(&purg_dir);
+                                let _ = std::fs::copy(&old_path, purg_dir.join(root_att.id.to_string()));
+                            }
+                        }
+                    }
+                    fdb::upsert_purgatory(pool, &root_att, viewer, now).await?;
+                }
+                if let Some(ref old_fn) = root_att.filename {
+                    let old_path = store.full_filename(root_att.id, old_fn);
+                    let _ = std::fs::remove_file(old_path);
+                }
+                let stored = store
+                    .write(root_att.id, "file_removed.pdf", &placeholder_bytes)
+                    .map_err(|_| Fallback("file_removed local write failed"))?;
+                fdb::replace_attachment_and_children(
+                    pool,
+                    root_att.id,
+                    stored.size,
+                    &stored.md5,
+                    now,
+                )
+                .await?;
+            }
+            return render_single_attachment(&call, att.id, None, None, &[], true, false, None)
+                .await;
+        }
         let can_delete = perm
             .ask(|p| p.grants(&p.facts.files.attachments[&att.id], viewer.map(UserId), "delete"))
             .await?;

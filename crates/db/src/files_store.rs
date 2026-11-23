@@ -2166,3 +2166,359 @@ pub async fn active_attachment_ids_in_context(
     .fetch_all(pool)
     .await
 }
+
+/// Returns `users.sortable_name` for a single user (for `modified_by` bookmark values).
+pub async fn user_sortable_name(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT sortable_name FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// Returns `usage_rights.use_justification` for a single row (for `rights` bookmark values).
+pub async fn usage_rights_justification(
+    pool: &PgPool,
+    ur_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT use_justification FROM public.usage_rights WHERE id = $1")
+        .bind(ur_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// Whether `courses.horizon_course` is true for `course_id`.
+pub async fn course_is_horizon(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    Ok(sqlx::query_scalar::<_, Option<bool>>(
+        "SELECT horizon_course FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten()
+    .unwrap_or(false))
+}
+
+/// Raw `accounts.settings` YAML string for an account.
+pub async fn account_settings_yaml(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+/// Returns whether a `purgatories` row with `workflow_state = 'active'` already exists.
+pub async fn has_active_purgatory(pool: &PgPool, attachment_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.purgatories
+         WHERE attachment_id = $1 AND workflow_state = 'active')",
+    )
+    .bind(attachment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Inserts or updates a `purgatories` row to `workflow_state = 'active'`.
+pub async fn upsert_purgatory(
+    pool: &PgPool,
+    att: &AttachmentRow,
+    deleted_by_user_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let old_filename = att.filename.as_deref().unwrap_or("");
+    let existing: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM public.purgatories WHERE attachment_id = $1 LIMIT 1")
+            .bind(att.id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(pid) = existing {
+        sqlx::query(
+            "UPDATE public.purgatories
+             SET deleted_by_user_id = $1, old_filename = $2, old_display_name = $3,
+                 old_content_type = $4, old_workflow_state = $5, old_file_state = $6,
+                 new_instfs_uuid = NULL, workflow_state = 'active', updated_at = $7
+             WHERE id = $8",
+        )
+        .bind(deleted_by_user_id)
+        .bind(old_filename)
+        .bind(&att.display_name)
+        .bind(&att.content_type)
+        .bind(&att.workflow_state)
+        .bind(&att.file_state)
+        .bind(now)
+        .bind(pid)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO public.purgatories
+                (attachment_id, deleted_by_user_id, old_filename, old_display_name,
+                 old_content_type, old_workflow_state, old_file_state, new_instfs_uuid,
+                 workflow_state, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NULL, 'active', $8, $8)",
+        )
+        .bind(att.id)
+        .bind(deleted_by_user_id)
+        .bind(old_filename)
+        .bind(&att.display_name)
+        .bind(&att.content_type)
+        .bind(&att.workflow_state)
+        .bind(&att.file_state)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Replaces `root_att_id` and all its children (`root_attachment_id = root_att_id`)
+/// with the `file_removed.pdf` placeholder metadata and clears thumbnails/canvadocs.
+pub async fn replace_attachment_and_children(
+    pool: &PgPool,
+    root_att_id: i64,
+    size: i64,
+    md5: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.attachments WHERE parent_id = $1")
+        .bind(root_att_id)
+        .execute(pool)
+        .await?;
+    let canvadoc_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.canvadocs
+         WHERE attachment_id IN (
+             SELECT id FROM public.attachments WHERE id = $1 OR root_attachment_id = $1
+         )",
+    )
+    .bind(root_att_id)
+    .fetch_all(pool)
+    .await?;
+    if !canvadoc_ids.is_empty() {
+        sqlx::query("DELETE FROM public.canvadocs_submissions WHERE canvadoc_id = ANY($1)")
+            .bind(&canvadoc_ids)
+            .execute(pool)
+            .await?;
+        sqlx::query(
+            "DELETE FROM public.anonymous_or_moderation_events WHERE canvadoc_id = ANY($1)",
+        )
+        .bind(&canvadoc_ids)
+        .execute(pool)
+        .await?;
+        sqlx::query("DELETE FROM public.canvadocs WHERE id = ANY($1)")
+            .bind(&canvadoc_ids)
+            .execute(pool)
+            .await?;
+    }
+    sqlx::query(
+        "UPDATE public.attachments
+         SET filename = 'file_removed.pdf', display_name = 'file_removed.pdf',
+             content_type = 'application/pdf', size = $2, md5 = $3, updated_at = $4
+         WHERE id = $1 OR root_attachment_id = $1",
+    )
+    .bind(root_att_id)
+    .bind(size)
+    .bind(md5)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn ensure_cloned_item(
+    pool: &PgPool,
+    item_type: &str,
+    item_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.cloned_items (original_item_id, original_item_type, created_at, updated_at)
+         VALUES ($1, $2, $3, $3)
+         RETURNING id",
+    )
+    .bind(item_id)
+    .bind(item_type)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// Recursively clones `src_folder` (and all its active subfolders and active files)
+/// into `dest_parent` (`Folder#clone_for(context, dup, everything: true, force_copy: true)`).
+pub fn clone_folder_recursive<'a>(
+    pool: &'a PgPool,
+    src_folder: &'a FolderRow,
+    dest_parent: &'a FolderRow,
+    now: NaiveDateTime,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<FolderRow, sqlx::Error>> + Send + 'a>>
+{
+    Box::pin(async move {
+        let src_cloned_item_id: Option<i64> = sqlx::query_scalar(
+            "SELECT cloned_item_id FROM public.folders WHERE id = $1",
+        )
+        .bind(src_folder.id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+        let cloned_item_id = match src_cloned_item_id {
+            Some(cid) => cid,
+            None => {
+                let cid = ensure_cloned_item(pool, "Folder", src_folder.id, now).await?;
+                sqlx::query("UPDATE public.folders SET cloned_item_id = $1 WHERE id = $2")
+                    .bind(cid)
+                    .bind(src_folder.id)
+                    .execute(pool)
+                    .await?;
+                cid
+            }
+        };
+
+        let unique_type: Option<String> = match src_folder.unique_type.as_deref() {
+            Some(ut) if !ut.is_empty() => {
+                let exists: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM public.folders
+                     WHERE context_type = $1 AND context_id = $2
+                       AND workflow_state <> 'deleted' AND unique_type = $3)",
+                )
+                .bind(&dest_parent.context_type)
+                .bind(dest_parent.context_id)
+                .bind(ut)
+                .fetch_one(pool)
+                .await?;
+                if exists { None } else { Some(ut.to_string()) }
+            }
+            _ => None,
+        };
+
+        let parent_full = dest_parent.full_name.as_deref().unwrap_or("");
+        let src_name = src_folder.name.as_deref().unwrap_or("");
+        let full_name = if parent_full.is_empty() {
+            src_name.to_string()
+        } else {
+            format!("{parent_full}/{src_name}")
+        };
+        let pos = next_folder_position(pool, dest_parent.id).await?;
+        let dest_root_account_id = dest_parent.root_account_id.unwrap_or(0);
+        let new_folder: FolderRow = sqlx::query_as(&format!(
+            "INSERT INTO public.folders
+                (name, full_name, context_id, context_type, parent_folder_id,
+                 root_account_id, workflow_state, locked, lock_at, unlock_at,
+                 position, submission_context_code, cloned_item_id, unique_type,
+                 created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)
+             RETURNING {FOLDER_COLS}"
+        ))
+        .bind(&src_folder.name)
+        .bind(&full_name)
+        .bind(dest_parent.context_id)
+        .bind(&dest_parent.context_type)
+        .bind(dest_parent.id)
+        .bind(dest_root_account_id)
+        .bind(&src_folder.workflow_state)
+        .bind(src_folder.locked)
+        .bind(src_folder.lock_at)
+        .bind(src_folder.unlock_at)
+        .bind(pos)
+        .bind(&src_folder.submission_context_code)
+        .bind(cloned_item_id)
+        .bind(&unique_type)
+        .bind(now)
+        .fetch_one(pool)
+        .await?;
+
+        // Clone active subfolders first (matches Folder#subcontent order)
+        let sub_folders: Vec<FolderRow> = sqlx::query_as(&format!(
+            "SELECT {FOLDER_COLS} FROM public.folders
+             WHERE parent_folder_id = $1 AND workflow_state <> 'deleted'
+             ORDER BY position ASC NULLS LAST, id ASC"
+        ))
+        .bind(src_folder.id)
+        .fetch_all(pool)
+        .await?;
+        for sf in &sub_folders {
+            clone_folder_recursive(pool, sf, &new_folder, now).await?;
+        }
+
+        // Clone active attachments into new_folder
+        let files: Vec<AttachmentRow> = sqlx::query_as(&format!(
+            "SELECT {ATTACHMENT_COLS} FROM public.attachments
+             WHERE folder_id = $1 AND file_state <> 'deleted'
+             ORDER BY position ASC NULLS LAST, id ASC"
+        ))
+        .bind(src_folder.id)
+        .fetch_all(pool)
+        .await?;
+        let mut att_pos = 1i32;
+        for f in &files {
+            let f_cloned_item_id: Option<i64> = sqlx::query_scalar(
+                "SELECT cloned_item_id FROM public.attachments WHERE id = $1",
+            )
+            .bind(f.id)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+            let att_cid = match f_cloned_item_id {
+                Some(cid) => cid,
+                None => {
+                    let cid = ensure_cloned_item(pool, "Attachment", f.id, now).await?;
+                    sqlx::query("UPDATE public.attachments SET cloned_item_id = $1 WHERE id = $2")
+                        .bind(cid)
+                        .bind(f.id)
+                        .execute(pool)
+                        .await?;
+                    cid
+                }
+            };
+            let root_att_id = f.root_attachment_id.unwrap_or(f.id);
+            sqlx::query(
+                "INSERT INTO public.attachments
+                    (context_type, context_id, root_account_id, folder_id, user_id,
+                     filename, display_name, content_type, uuid, locked, lock_at, unlock_at,
+                     file_state, workflow_state, position, category, root_attachment_id,
+                     cloned_item_id, usage_rights_id, size, md5, encoding, media_entry_id,
+                     visibility_level, only_visible_to_overrides, modified_at, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5,
+                         $6, $7, $8, md5(random()::text || clock_timestamp()::text), $9, $10, $11,
+                         $12, $13, $14, $15, $16,
+                         $17, $18, $19, $20, $21, $22,
+                         $23, false, $24, $24, $24)",
+            )
+            .bind(&new_folder.context_type)
+            .bind(new_folder.context_id)
+            .bind(dest_root_account_id)
+            .bind(new_folder.id)
+            .bind(f.user_id)
+            .bind(&f.filename)
+            .bind(&f.display_name)
+            .bind(&f.content_type)
+            .bind(f.locked.unwrap_or(false))
+            .bind(f.lock_at)
+            .bind(f.unlock_at)
+            .bind(f.file_state.as_deref().unwrap_or("available"))
+            .bind(f.workflow_state.as_deref().unwrap_or("processed"))
+            .bind(att_pos)
+            .bind(&f.category)
+            .bind(root_att_id)
+            .bind(att_cid)
+            .bind(f.usage_rights_id)
+            .bind(f.size)
+            .bind(&f.md5)
+            .bind(&f.encoding)
+            .bind(&f.media_entry_id)
+            .bind(&f.visibility_level)
+            .bind(now)
+            .execute(pool)
+            .await?;
+            att_pos += 1;
+        }
+
+        Ok(new_folder)
+    })
+}
