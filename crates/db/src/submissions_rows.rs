@@ -1,0 +1,1859 @@
+//! Postgres queries for the `submissions` route group and its serializer extensions
+//! (`submission_comments`, `rubric_assessments`, `versions`, `content_participations`,
+//! `assessment_requests`, `allocation_rules`, `user_preference_values`, and submission
+//! listing / summary / read-state / peer-review operations).
+
+use std::collections::HashMap;
+
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgPool};
+
+// ---------------------------------------------------------------------------
+// Row types for serializer extensions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionCommentRow {
+    pub id: i64,
+    pub comment: Option<String>,
+    pub submission_id: Option<i64>,
+    pub author_id: Option<i64>,
+    pub author_name: Option<String>,
+    pub group_comment_id: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub attachment_ids: Option<String>,
+    pub assessment_request_id: Option<i64>,
+    pub media_comment_id: Option<String>,
+    pub media_comment_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub cached_attachments: Option<String>,
+    pub anonymous: Option<bool>,
+    pub teacher_only_comment: Option<bool>,
+    pub hidden: Option<bool>,
+    pub provisional_grade_id: Option<i64>,
+    pub draft: bool,
+    pub edited_at: Option<NaiveDateTime>,
+    pub attempt: Option<i32>,
+    pub root_account_id: Option<i64>,
+    pub workflow_state: Option<String>,
+}
+
+impl SubmissionCommentRow {
+    /// Parses the comma-separated `attachment_ids` column the way `SubmissionComment#parse_attachment_ids` does.
+    pub fn parsed_attachment_ids(&self) -> Vec<i64> {
+        let Some(raw) = self.attachment_ids.as_deref() else {
+            return vec![];
+        };
+        if raw.trim().is_empty() {
+            return vec![];
+        }
+        raw.split(',')
+            .filter_map(|s| s.trim().parse::<i64>().ok())
+            .collect()
+    }
+}
+
+pub async fn submission_comments_for_submissions(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<Vec<SubmissionCommentRow>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, comment, submission_id, author_id, author_name, group_comment_id,
+                created_at, updated_at, attachment_ids, assessment_request_id,
+                media_comment_id, media_comment_type, context_id, context_type,
+                cached_attachments, anonymous, teacher_only_comment, hidden,
+                provisional_grade_id, draft, edited_at, attempt, root_account_id, workflow_state
+         FROM public.submission_comments
+         WHERE submission_id = ANY($1)
+           AND provisional_grade_id IS NULL
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn submission_comment_by_id(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<SubmissionCommentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, comment, submission_id, author_id, author_name, group_comment_id,
+                created_at, updated_at, attachment_ids, assessment_request_id,
+                media_comment_id, media_comment_type, context_id, context_type,
+                cached_attachments, anonymous, teacher_only_comment, hidden,
+                provisional_grade_id, draft, edited_at, attempt, root_account_id, workflow_state
+         FROM public.submission_comments
+         WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn assignment_attachment_ids(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+    attachment_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if assignment_ids.is_empty() || attachment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT context_id, id
+         FROM public.attachments
+         WHERE context_type = 'Assignment'
+           AND context_id = ANY($1)
+           AND id = ANY($2)
+           AND file_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(assignment_ids)
+    .bind(attachment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct RubricAssessmentRow {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub rubric_id: i64,
+    pub rubric_association_id: Option<i64>,
+    pub score: Option<f64>,
+    pub data: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub artifact_id: i64,
+    pub artifact_type: String,
+    pub assessment_type: String,
+    pub assessor_id: Option<i64>,
+    pub artifact_attempt: Option<i32>,
+    pub hide_points: bool,
+    pub root_account_id: Option<i64>,
+}
+
+/// `Submission#rubric_assessment` (`has_one` joined with active `rubric_associations`,
+/// `assessment_type = 'grading'`).
+pub async fn grading_rubric_assessments_for_submissions(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<Vec<RubricAssessmentRow>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT DISTINCT ON (ra.artifact_id)
+                ra.id, ra.user_id, ra.rubric_id, ra.rubric_association_id, ra.score, ra.data,
+                ra.created_at, ra.updated_at, ra.artifact_id, ra.artifact_type,
+                ra.assessment_type, ra.assessor_id, ra.artifact_attempt, ra.hide_points,
+                ra.root_account_id
+         FROM public.rubric_assessments ra
+         INNER JOIN public.rubric_associations rassoc ON rassoc.id = ra.rubric_association_id
+         WHERE ra.artifact_type = 'Submission'
+           AND ra.artifact_id = ANY($1)
+           AND ra.assessment_type = 'grading'
+           AND rassoc.workflow_state = 'active'
+         ORDER BY ra.artifact_id, ra.id ASC",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct RubricAssociationFullRow {
+    pub id: i64,
+    pub rubric_id: i64,
+    pub association_id: i64,
+    pub association_type: String,
+    pub use_for_grading: Option<bool>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub title: Option<String>,
+    pub summary_data: Option<String>,
+    pub purpose: String,
+    pub url: Option<String>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub hide_score_total: Option<bool>,
+    pub bookmarked: Option<bool>,
+    pub context_code: Option<String>,
+    pub hide_points: Option<bool>,
+    pub hide_outcome_results: Option<bool>,
+    pub root_account_id: Option<i64>,
+    pub workflow_state: String,
+}
+
+pub async fn rubric_associations_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<RubricAssociationFullRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, rubric_id, association_id, association_type, use_for_grading,
+                created_at, updated_at, title, summary_data, purpose, url,
+                context_id, context_type, hide_score_total, bookmarked, context_code,
+                hide_points, hide_outcome_results, root_account_id, workflow_state
+         FROM public.rubric_associations
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionVersionRow {
+    pub id: i64,
+    pub versionable_id: i64,
+    pub number: Option<i32>,
+    pub yaml: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+}
+
+pub async fn submission_versions_for_submissions(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<Vec<SubmissionVersionRow>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, versionable_id, number, yaml, created_at
+         FROM public.versions
+         WHERE versionable_type = 'Submission'
+           AND versionable_id = ANY($1)
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn quiz_submission_max_versions(
+    pool: &PgPool,
+    quiz_submission_ids: &[i64],
+) -> Result<HashMap<i64, i32>, sqlx::Error> {
+    if quiz_submission_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i32)> = sqlx::query_as(
+        "SELECT versionable_id, COALESCE(MAX(number), 0)::int
+         FROM public.versions
+         WHERE versionable_type = 'Quizzes::QuizSubmission'
+           AND versionable_id = ANY($1)
+         GROUP BY versionable_id",
+    )
+    .bind(quiz_submission_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ContentParticipationRow {
+    pub id: i64,
+    pub content_id: i64,
+    pub user_id: i64,
+    pub workflow_state: String,
+    pub content_item: String,
+}
+
+pub async fn content_participations_for_submissions(
+    pool: &PgPool,
+    submission_ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<ContentParticipationRow>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, content_id, user_id, workflow_state, content_item
+         FROM public.content_participations
+         WHERE content_type = 'Submission'
+           AND content_id = ANY($1)
+           AND user_id = $2",
+    )
+    .bind(submission_ids)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssessmentRequestRow {
+    pub id: i64,
+    pub rubric_assessment_id: Option<i64>,
+    pub user_id: i64,
+    pub asset_id: i64,
+    pub asset_type: String,
+    pub assessor_asset_id: i64,
+    pub assessor_asset_type: String,
+    pub workflow_state: String,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub uuid: Option<String>,
+    pub rubric_association_id: Option<i64>,
+    pub assessor_id: i64,
+    pub peer_review_sub_assignment_id: Option<i64>,
+}
+
+pub async fn assessment_requests_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+    submission_id: Option<i64>,
+    assessee_id: Option<i64>,
+) -> Result<Vec<AssessmentRequestRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ar.id, ar.rubric_assessment_id, ar.user_id, ar.asset_id, ar.asset_type,
+                ar.assessor_asset_id, ar.assessor_asset_type, ar.workflow_state,
+                ar.created_at, ar.updated_at, ar.uuid, ar.rubric_association_id,
+                ar.assessor_id, ar.peer_review_sub_assignment_id
+         FROM public.assessment_requests ar
+         INNER JOIN public.submissions s ON s.id = ar.asset_id
+         WHERE s.assignment_id = $1
+           AND ($2::bigint IS NULL OR ar.asset_id = $2)
+           AND ($3::bigint IS NULL OR ar.user_id = $3)
+         ORDER BY ar.id ASC",
+    )
+    .bind(assignment_id)
+    .bind(submission_id)
+    .bind(assessee_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assessment_request_by_keys(
+    pool: &PgPool,
+    asset_id: i64,
+    assessor_id: i64,
+    assessee_id: i64,
+) -> Result<Option<AssessmentRequestRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, rubric_assessment_id, user_id, asset_id, asset_type,
+                assessor_asset_id, assessor_asset_type, workflow_state,
+                created_at, updated_at, uuid, rubric_association_id,
+                assessor_id, peer_review_sub_assignment_id
+         FROM public.assessment_requests
+         WHERE asset_id = $1 AND assessor_id = $2 AND user_id = $3
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(asset_id)
+    .bind(assessor_id)
+    .bind(assessee_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn assessment_requests_for_assessor_in_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+    assessor_id: i64,
+) -> Result<Vec<AssessmentRequestRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ar.id, ar.rubric_assessment_id, ar.user_id, ar.asset_id, ar.asset_type,
+                ar.assessor_asset_id, ar.assessor_asset_type, ar.workflow_state,
+                ar.created_at, ar.updated_at, ar.uuid, ar.rubric_association_id,
+                ar.assessor_id, ar.peer_review_sub_assignment_id
+         FROM public.assessment_requests ar
+         INNER JOIN public.submissions s ON s.id = ar.asset_id
+         WHERE s.assignment_id = $1
+           AND ar.assessor_id = $2
+         ORDER BY ar.id ASC",
+    )
+    .bind(assignment_id)
+    .bind(assessor_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assessment_request_counts_for_submissions(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<HashMap<i64, i64>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT asset_id, COUNT(*)::bigint
+         FROM public.assessment_requests
+         WHERE asset_type = 'Submission' AND asset_id = ANY($1)
+         GROUP BY asset_id",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AllocationRuleRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub assessor_id: i64,
+    pub assessee_id: i64,
+    pub must_review: bool,
+    pub review_permitted: bool,
+}
+
+pub async fn active_allocation_rules(
+    pool: &PgPool,
+    assignment_id: i64,
+    assessor_id: i64,
+) -> Result<Vec<AllocationRuleRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_id, assessor_id, assessee_id, must_review, review_permitted
+         FROM public.allocation_rules
+         WHERE assignment_id = $1
+           AND assessor_id = $2
+           AND workflow_state = 'active'
+         ORDER BY id ASC",
+    )
+    .bind(assignment_id)
+    .bind(assessor_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn canvadocs_plugin_enabled(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.plugin_settings
+         WHERE name = 'canvadocs' AND (disabled IS NULL OR disabled = FALSE)
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(exists.is_some())
+}
+
+pub async fn user_group_memberships(
+    pool: &PgPool,
+    user_ids: &[i64],
+    group_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if user_ids.is_empty() || group_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT user_id, group_id
+         FROM public.group_memberships
+         WHERE user_id = ANY($1)
+           AND group_id = ANY($2)
+           AND workflow_state = 'accepted'",
+    )
+    .bind(user_ids)
+    .bind(group_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `AbstractAssignment#anonymous_student_identities`:
+/// `all_submissions.active.order('anonymous_id COLLATE "C" ASC').order('md5(id::text) ASC')`
+pub async fn anonymous_student_identities(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        r#"SELECT user_id, anonymous_id
+           FROM public.submissions
+           WHERE assignment_id = $1
+             AND workflow_state <> 'deleted'
+           ORDER BY anonymous_id COLLATE "C" ASC, md5(id::text) ASC"#,
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Route-level lookups (sections, assignments, enrollments, submissions)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SectionRef {
+    pub id: i64,
+    pub course_id: i64,
+    pub workflow_state: String,
+}
+
+pub async fn section_by_id(pool: &PgPool, id: i64) -> Result<Option<SectionRef>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, workflow_state
+         FROM public.course_sections
+         WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentLookup {
+    pub id: i64,
+    pub context_id: i64,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub workflow_state: String,
+    pub submission_types: Option<String>,
+    pub allowed_extensions: Option<String>,
+    pub group_category_id: Option<i64>,
+    pub grade_group_students_individually: bool,
+    pub peer_reviews: bool,
+    pub anonymous_peer_reviews: bool,
+    pub peer_review_count: Option<i32>,
+    pub peer_review_submission_required: bool,
+    pub peer_review_across_sections: bool,
+    pub intra_group_peer_reviews: bool,
+    pub moderated_grading: bool,
+    pub anonymous_grading: Option<bool>,
+    pub parent_assignment_id: Option<i64>,
+    pub has_sub_assignments: bool,
+    pub post_to_sis: bool,
+    pub root_account_id: i64,
+}
+
+/// `AbstractAssignment.assignment_or_peer_review.where(context: @context).active`
+pub async fn find_active_assignment(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    allow_peer_review: bool,
+) -> Result<Option<AssignmentLookup>, sqlx::Error> {
+    let sql = if allow_peer_review {
+        "SELECT id, context_id, type, workflow_state, submission_types, allowed_extensions,
+                group_category_id, grade_group_students_individually, peer_reviews,
+                anonymous_peer_reviews, peer_review_count, peer_review_submission_required,
+                peer_review_across_sections, intra_group_peer_reviews, moderated_grading,
+                anonymous_grading, parent_assignment_id, has_sub_assignments, post_to_sis,
+                root_account_id
+         FROM public.assignments
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course'
+           AND type IN ('Assignment', 'PeerReviewSubAssignment')
+           AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'duplicating')"
+    } else {
+        "SELECT id, context_id, type, workflow_state, submission_types, allowed_extensions,
+                group_category_id, grade_group_students_individually, peer_reviews,
+                anonymous_peer_reviews, peer_review_count, peer_review_submission_required,
+                peer_review_across_sections, intra_group_peer_reviews, moderated_grading,
+                anonymous_grading, parent_assignment_id, has_sub_assignments, post_to_sis,
+                root_account_id
+         FROM public.assignments
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course'
+           AND type = 'Assignment'
+           AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'duplicating')"
+    };
+    sqlx::query_as(sql)
+        .bind(assignment_id)
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `AbstractAssignment.assignment_or_peer_review.where(context: @context).published`
+pub async fn published_course_assignment_ids(
+    pool: &PgPool,
+    course_id: i64,
+    filter_ids: Option<&[i64]>,
+    post_to_sis_only: bool,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if let Some(ids) = filter_ids {
+        if ids.is_empty() {
+            return Ok(vec![]);
+        }
+        sqlx::query_scalar(
+            "SELECT id FROM public.assignments
+             WHERE context_id = $1 AND context_type = 'Course'
+               AND type IN ('Assignment', 'PeerReviewSubAssignment')
+               AND workflow_state = 'published'
+               AND id = ANY($2)
+               AND ($3 = FALSE OR post_to_sis = TRUE)
+             ORDER BY id ASC",
+        )
+        .bind(course_id)
+        .bind(ids)
+        .bind(post_to_sis_only)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "SELECT id FROM public.assignments
+             WHERE context_id = $1 AND context_type = 'Course'
+               AND type IN ('Assignment', 'PeerReviewSubAssignment')
+               AND workflow_state = 'published'
+               AND ($2 = FALSE OR post_to_sis = TRUE)
+             ORDER BY id ASC",
+        )
+        .bind(course_id)
+        .bind(post_to_sis_only)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseEnrollmentRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub course_section_id: i64,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub workflow_state: String,
+    pub effective_state: Option<String>,
+    pub sis_batch_id: Option<i64>,
+    pub sis_pseudonym_id: Option<i64>,
+    pub limit_privileges_to_course_section: bool,
+    pub associated_user_id: Option<i64>,
+}
+
+/// All non-deleted enrollments in a course (optionally restricted to one section),
+/// joined with `enrollment_states` for `active_by_date` / `completed_by_date` / ranking.
+pub async fn course_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<CourseEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.user_id, e.course_section_id, e.type, e.workflow_state,
+                es.state AS effective_state, e.sis_batch_id, e.sis_pseudonym_id,
+                COALESCE(e.limit_privileges_to_course_section, FALSE) AS limit_privileges_to_course_section,
+                e.associated_user_id
+         FROM public.enrollments e
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.workflow_state <> 'deleted'
+         ORDER BY e.id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseScoreRow {
+    pub enrollment_id: i64,
+    pub current_score: Option<f64>,
+    pub final_score: Option<f64>,
+    pub unposted_current_score: Option<f64>,
+    pub unposted_final_score: Option<f64>,
+}
+
+pub async fn course_scores_for_enrollments(
+    pool: &PgPool,
+    enrollment_ids: &[i64],
+) -> Result<HashMap<i64, CourseScoreRow>, sqlx::Error> {
+    if enrollment_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<CourseScoreRow> = sqlx::query_as(
+        "SELECT enrollment_id, current_score, final_score,
+                unposted_current_score, unposted_final_score
+         FROM public.scores
+         WHERE enrollment_id = ANY($1)
+           AND grading_period_id IS NULL
+           AND workflow_state <> 'deleted'",
+    )
+    .bind(enrollment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.enrollment_id, r)).collect())
+}
+
+pub async fn submission_id_for_assignment_and_user(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.submissions
+         WHERE assignment_id = $1 AND user_id = $2
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn submission_by_assignment_and_anon_id(
+    pool: &PgPool,
+    assignment_id: i64,
+    anonymous_id: &str,
+) -> Result<Option<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id FROM public.submissions
+         WHERE assignment_id = $1 AND anonymous_id = $2
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(anonymous_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn submission_by_id_in_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+    submission_id: i64,
+) -> Result<Option<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id FROM public.submissions
+         WHERE assignment_id = $1 AND id = $2",
+    )
+    .bind(assignment_id)
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Active submissions for an assignment and a list of student user_ids, ordered by `user_id ASC`.
+pub async fn assignment_submissions_ordered_by_user(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, user_id FROM public.submissions
+         WHERE assignment_id = $1
+           AND user_id = ANY($2)
+           AND workflow_state <> 'deleted'
+         ORDER BY user_id ASC, id ASC",
+    )
+    .bind(assignment_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct FlatSubmissionRef {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub user_id: i64,
+    pub graded_at: Option<NaiveDateTime>,
+}
+
+/// Submissions for `submissions_api#for_students` (flat or grouped).
+#[allow(clippy::too_many_arguments)]
+pub async fn submissions_for_students(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+    user_ids: &[i64],
+    workflow_state: Option<&str>,
+    submitted_since: Option<NaiveDateTime>,
+    graded_since: Option<NaiveDateTime>,
+    order_by_graded_at: bool,
+    descending: bool,
+) -> Result<Vec<FlatSubmissionRef>, sqlx::Error> {
+    if assignment_ids.is_empty() || user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let order = match (order_by_graded_at, descending) {
+        (true, true) => "ORDER BY graded_at DESC NULLS LAST, id ASC",
+        (true, false) => "ORDER BY graded_at ASC, id ASC",
+        (false, true) => "ORDER BY id DESC NULLS LAST",
+        (false, false) => "ORDER BY id ASC",
+    };
+    let sql = format!(
+        "SELECT id, assignment_id, user_id, graded_at
+         FROM public.submissions
+         WHERE course_id = $1
+           AND assignment_id = ANY($2)
+           AND user_id = ANY($3)
+           AND workflow_state <> 'deleted'
+           AND ($4::text IS NULL OR workflow_state = $4)
+           AND ($5::timestamp IS NULL OR submitted_at > $5)
+           AND ($6::timestamp IS NULL OR graded_at > $6)
+         {order}"
+    );
+    sqlx::query_as(&sql)
+        .bind(course_id)
+        .bind(assignment_ids)
+        .bind(user_ids)
+        .bind(workflow_state)
+        .bind(submitted_since)
+        .bind(graded_since)
+        .fetch_all(pool)
+        .await
+}
+
+/// Gradeable students' submissions for `submissions_api#gradeable_students`.
+pub async fn gradeable_student_submissions(
+    pool: &PgPool,
+    assignment_id: i64,
+    student_ids: &[i64],
+    sort_by_name: bool,
+    can_view_student_names: bool,
+    descending: bool,
+) -> Result<Vec<(i64, i64, Option<String>)>, sqlx::Error> {
+    if student_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let sql = if sort_by_name && can_view_student_names {
+        let dir = if descending { "DESC" } else { "ASC" };
+        format!(
+            "SELECT s.id, s.user_id, s.anonymous_id
+             FROM public.submissions s
+             INNER JOIN public.users u ON u.id = s.user_id
+             WHERE s.assignment_id = $1
+               AND s.user_id = ANY($2)
+               AND s.workflow_state <> 'deleted'
+             ORDER BY public.collkey(u.sortable_name, 'root', false, 2, true) {dir}, s.id ASC"
+        )
+    } else if !can_view_student_names {
+        let dir = if sort_by_name && descending { "DESC" } else { "ASC" };
+        format!(
+            "SELECT id, user_id, anonymous_id
+             FROM public.submissions
+             WHERE assignment_id = $1
+               AND user_id = ANY($2)
+               AND workflow_state <> 'deleted'
+             ORDER BY anonymous_id {dir}, id ASC"
+        )
+    } else {
+        "SELECT id, user_id, anonymous_id
+         FROM public.submissions
+         WHERE assignment_id = $1
+           AND user_id = ANY($2)
+           AND workflow_state <> 'deleted'
+         ORDER BY user_id ASC, id ASC"
+            .to_string()
+    };
+    sqlx::query_as(&sql)
+        .bind(assignment_id)
+        .bind(student_ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// `submissions_api#submission_summary` counts: `(graded, ungraded)`.
+pub async fn submission_summary_counts(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    student_ids: &[i64],
+) -> Result<(i64, i64), sqlx::Error> {
+    if student_ids.is_empty() {
+        return Ok((0, 0));
+    }
+    // `Submission.graded`:
+    //   excused = true OR (score IS NOT NULL AND workflow_state = 'graded' AND grade_matches_current_submission != false)
+    // Wait: let's match Rails `Submission.graded` scope exactly:
+    //   `where("submissions.excused = true OR (submissions.workflow_state = 'graded' AND (submissions.grade_matches_current_submission = true OR submissions.grade_matches_current_submission IS NULL))")`
+    // Wait: check `Submission.graded` vs `needs_grading.having_submission`!
+    let graded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint
+         FROM public.submissions
+         WHERE course_id = $1
+           AND assignment_id = $2
+           AND user_id = ANY($3)
+           AND workflow_state <> 'deleted'
+           AND (
+             excused = TRUE
+             OR (
+               workflow_state = 'graded'
+               AND score IS NOT NULL
+               AND (grade_matches_current_submission = TRUE OR grade_matches_current_submission IS NULL)
+             )
+           )",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .bind(student_ids)
+    .fetch_one(pool)
+    .await?;
+
+    let ungraded: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint
+         FROM public.submissions
+         WHERE course_id = $1
+           AND assignment_id = $2
+           AND user_id = ANY($3)
+           AND workflow_state <> 'deleted'
+           AND (excused IS NULL OR excused = FALSE)
+           AND submission_type IS NOT NULL
+           AND (
+             workflow_state = 'pending_review'
+             OR (
+               workflow_state IN ('submitted', 'graded')
+               AND (score IS NULL OR grade_matches_current_submission = FALSE)
+             )
+           )",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .bind(student_ids)
+    .fetch_one(pool)
+    .await?;
+
+    Ok((graded, ungraded))
+}
+
+pub async fn group_category_group_count(
+    pool: &PgPool,
+    group_category_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint
+         FROM public.groups
+         WHERE group_category_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(group_category_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_exists_in_course_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted'
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(id.is_some())
+}
+
+pub async fn user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    let id: Option<i64> = sqlx::query_scalar("SELECT id FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(id.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// UserPreferenceValue (unread_submission_annotations / unread_rubric_comments)
+// ---------------------------------------------------------------------------
+
+pub async fn user_preference_truthy(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+    sub_key_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let sub_key_str = sub_key_id.to_string();
+    let val: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM public.user_preference_values
+         WHERE user_id = $1 AND key = $2 AND sub_key = $3
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(&sub_key_str)
+    .fetch_optional(pool)
+    .await?;
+    let Some(raw) = val else {
+        return Ok(false);
+    };
+    let trimmed = raw.trim();
+    // Rails YAML serialized boolean `--- true\n` (or `--- false\n` / `---\n`).
+    Ok(!trimmed.is_empty()
+        && trimmed != "---"
+        && trimmed != "--- false"
+        && trimmed != "---\nfalse"
+        && trimmed != "false"
+        && trimmed != "--- ~"
+        && trimmed != "--- null")
+}
+
+pub async fn delete_user_preference(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+    sub_key_id: i64,
+) -> Result<u64, sqlx::Error> {
+    let sub_key_str = sub_key_id.to_string();
+    let res = sqlx::query(
+        "DELETE FROM public.user_preference_values
+         WHERE user_id = $1 AND key = $2 AND sub_key = $3",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(&sub_key_str)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+// ---------------------------------------------------------------------------
+// Read-state writes (content_participations, viewed_submission_comments, stream_item_instances)
+// ---------------------------------------------------------------------------
+
+pub async fn find_or_create_submission_minimal(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    if let Some(id) = submission_id_for_assignment_and_user(pool, assignment_id, user_id).await? {
+        return Ok(id);
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.submissions
+            (assignment_id, user_id, course_id, root_account_id, workflow_state,
+             grade_matches_current_submission, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'unsubmitted', TRUE, $5, $5)
+         ON CONFLICT (assignment_id, user_id) DO UPDATE SET updated_at = submissions.updated_at
+         RETURNING id",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+pub async fn course_submissions_by_ids(
+    pool: &PgPool,
+    course_id: i64,
+    ids: &[i64],
+) -> Result<Vec<(i64, i64, i64, i64)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    // (id, user_id, assignment_id, root_account_id)
+    sqlx::query_as(
+        "SELECT id, user_id, assignment_id, root_account_id
+         FROM public.submissions
+         WHERE course_id = $1 AND id = ANY($2) AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn mark_visible_comments_viewed(
+    pool: &PgPool,
+    submission_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let comment_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.submission_comments
+         WHERE submission_id = $1
+           AND draft = FALSE
+           AND (hidden IS NULL OR hidden = FALSE)
+           AND provisional_grade_id IS NULL",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await?;
+    if comment_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO public.viewed_submission_comments (user_id, submission_comment_id, viewed_at)
+         SELECT $1, unnest($2::bigint[]), $3
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(&comment_ids)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Implements `ContentParticipation.participate(content:, user:, workflow_state:, content_item:)`
+/// and updates `content_participation_counts`.
+#[allow(clippy::too_many_arguments)]
+pub async fn participate_submission(
+    pool: &PgPool,
+    submission_id: i64,
+    course_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    content_item: &str,
+    workflow_state: &str,
+    content_posted: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing = content_participations_for_submissions(pool, &[submission_id], user_id).await?;
+    let mut offset: i32 = 0;
+    let mut changed = false;
+
+    if existing.is_empty() {
+        sqlx::query(
+            "INSERT INTO public.content_participations
+                (content_type, content_id, user_id, workflow_state, root_account_id,
+                 content_item, created_at, updated_at)
+             VALUES ('Submission', $1, $2, $3, $4, $5, $6, $6)",
+        )
+        .bind(submission_id)
+        .bind(user_id)
+        .bind(workflow_state)
+        .bind(root_account_id)
+        .bind(content_item)
+        .bind(now)
+        .execute(pool)
+        .await?;
+        offset = if workflow_state == "unread" { 1 } else { 0 };
+        changed = true;
+    } else if let Some(found) = existing.iter().find(|p| p.content_item == content_item) {
+        if content_posted && found.workflow_state != workflow_state {
+            let others_all_read = existing
+                .iter()
+                .filter(|p| p.id != found.id)
+                .all(|p| p.workflow_state == "read");
+            offset = if others_all_read {
+                if workflow_state == "unread" { 1 } else { -1 }
+            } else {
+                0
+            };
+            sqlx::query(
+                "UPDATE public.content_participations
+                 SET workflow_state = $1, updated_at = $2
+                 WHERE id = $3",
+            )
+            .bind(workflow_state)
+            .bind(now)
+            .bind(found.id)
+            .execute(pool)
+            .await?;
+            changed = true;
+        }
+    } else {
+        let all_read = existing.iter().all(|p| p.workflow_state == "read");
+        offset = if all_read && workflow_state == "unread" { 1 } else { 0 };
+        sqlx::query(
+            "INSERT INTO public.content_participations
+                (content_type, content_id, user_id, workflow_state, root_account_id,
+                 content_item, created_at, updated_at)
+             VALUES ('Submission', $1, $2, $3, $4, $5, $6, $6)",
+        )
+        .bind(submission_id)
+        .bind(user_id)
+        .bind(workflow_state)
+        .bind(root_account_id)
+        .bind(content_item)
+        .bind(now)
+        .execute(pool)
+        .await?;
+        changed = true;
+    }
+
+    if changed {
+        let effective_offset = if content_posted { offset } else { 0 };
+        update_participation_count(pool, course_id, user_id, root_account_id, effective_offset, now)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn update_participation_count(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    offset: i32,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<(i64, Option<i32>)> = sqlx::query_as(
+        "SELECT id, unread_count
+         FROM public.content_participation_counts
+         WHERE context_type = 'Course'
+           AND context_id = $1
+           AND user_id = $2
+           AND content_type = 'Submission'
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some((id, current)) = existing {
+        let next = (current.unwrap_or(0) + offset).max(0);
+        if Some(next) != current {
+            sqlx::query(
+                "UPDATE public.content_participation_counts
+                 SET unread_count = $1, updated_at = $2
+                 WHERE id = $3",
+            )
+            .bind(next)
+            .bind(now)
+            .bind(id)
+            .execute(pool)
+            .await?;
+        }
+    } else {
+        let unread = compute_unread_submission_count(pool, course_id, user_id).await?;
+        let next = unread.max(0);
+        sqlx::query(
+            "INSERT INTO public.content_participation_counts
+                (content_type, context_type, context_id, user_id, unread_count,
+                 root_account_id, created_at, updated_at)
+             VALUES ('Submission', 'Course', $1, $2, $3, $4, $5, $5)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(course_id)
+        .bind(user_id)
+        .bind(next)
+        .bind(root_account_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn compute_unread_submission_count(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<i32, sqlx::Error> {
+    // Only students get unread submission counts (`Course#user_is_student?`).
+    let is_student: Option<i64> = sqlx::query_scalar(
+        "SELECT e.id FROM public.enrollments e
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.user_id = $2
+           AND e.type = 'StudentEnrollment'
+           AND COALESCE(es.state, e.workflow_state) = 'active'
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    if is_student.is_none() {
+        return Ok(0);
+    }
+
+    let potential: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT s.id
+         FROM public.submissions s
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         INNER JOIN public.post_policies pp ON pp.assignment_id = a.id
+         WHERE s.user_id = $1
+           AND s.workflow_state <> 'deleted'
+           AND a.context_type = 'Course'
+           AND a.context_id = $2
+           AND a.workflow_state NOT IN ('deleted', 'unpublished')
+           AND COALESCE(a.submission_types, '') <> 'not_graded'
+           AND (s.posted_at IS NOT NULL OR pp.post_manually = FALSE)
+           AND (
+             (s.workflow_state = 'graded' AND s.score IS NOT NULL)
+             OR EXISTS (
+               SELECT 1 FROM public.submission_comments sc
+               WHERE sc.submission_id = s.id
+                 AND (sc.hidden IS NULL OR sc.hidden = FALSE)
+                 AND sc.draft = FALSE
+                 AND sc.provisional_grade_id IS NULL
+                 AND sc.author_id <> $1
+             )
+             OR EXISTS (
+               SELECT 1 FROM public.rubric_assessments ra
+               WHERE ra.artifact_type = 'Submission'
+                 AND ra.artifact_id = s.id
+                 AND ra.data IS NOT NULL
+             )
+           )",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+
+    if potential.is_empty() {
+        return Ok(0);
+    }
+
+    let already_read: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM (
+           SELECT content_id
+           FROM public.content_participations
+           WHERE content_type = 'Submission'
+             AND content_id = ANY($1)
+             AND user_id = $2
+           GROUP BY content_id
+           HAVING SUM(CASE workflow_state WHEN 'unread' THEN 1 ELSE 0 END) = 0
+         ) t",
+    )
+    .bind(&potential)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok((potential.len() as i64 - already_read).max(0) as i32)
+}
+
+pub async fn update_stream_item_instances_read_state(
+    pool: &PgPool,
+    submission_id: i64,
+    user_id: i64,
+    new_state: &str,
+) -> Result<(), sqlx::Error> {
+    let target_state = if new_state == "read" { "read" } else { "unread" };
+    sqlx::query(
+        "UPDATE public.stream_item_instances sii
+         SET workflow_state = $1
+         FROM public.stream_items si
+         WHERE sii.stream_item_id = si.id
+           AND si.asset_type = 'Submission'
+           AND si.asset_id = $2
+           AND sii.user_id = $3
+           AND sii.workflow_state <> $1",
+    )
+    .bind(target_state)
+    .bind(submission_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Submission comment writes (`submission_comments_api` & `submission_comments`)
+// ---------------------------------------------------------------------------
+
+pub async fn update_submission_comment(
+    pool: &PgPool,
+    id: i64,
+    comment: Option<&str>,
+    draft: Option<bool>,
+    set_edited_at: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.submission_comments
+         SET comment = COALESCE($2, comment),
+             draft = COALESCE($3, draft),
+             edited_at = CASE WHEN $4 THEN $5 ELSE edited_at END,
+             updated_at = $5
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(comment)
+    .bind(draft)
+    .bind(set_edited_at)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_submission_comment(
+    pool: &PgPool,
+    id: i64,
+    submission_id: Option<i64>,
+    hidden: bool,
+    provisional_grade_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.viewed_submission_comments WHERE submission_comment_id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM public.submission_comments WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    if !hidden && provisional_grade_id.is_none() {
+        if let Some(sub_id) = submission_id {
+            sqlx::query(
+                "UPDATE public.submissions
+                 SET submission_comments_count = (
+                   SELECT COUNT(*)::int FROM public.submission_comments
+                   WHERE submission_id = $1
+                     AND draft = FALSE
+                     AND hidden = FALSE
+                     AND provisional_grade_id IS NULL
+                 )
+                 WHERE id = $1",
+            )
+            .bind(sub_id)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn submission_has_unread_comments(
+    pool: &PgPool,
+    submission_id: i64,
+    owner_user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT sc.id
+         FROM public.submission_comments sc
+         LEFT JOIN public.viewed_submission_comments vsc ON vsc.submission_comment_id = sc.id
+         WHERE sc.submission_id = $1
+           AND sc.draft = FALSE
+           AND (sc.hidden IS NULL OR sc.hidden = FALSE)
+           AND sc.provisional_grade_id IS NULL
+           AND sc.author_id <> $2
+           AND vsc.id IS NULL
+         LIMIT 1",
+    )
+    .bind(submission_id)
+    .bind(owner_user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(exists.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Peer review / AssessmentRequest writes
+// ---------------------------------------------------------------------------
+
+pub async fn delete_assessment_request(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.ignores WHERE asset_type = 'AssessmentRequest' AND asset_id = $1",
+    )
+    .bind(id)
+    .execute(pool)
+    .await?;
+    sqlx::query("DELETE FROM public.assessment_requests WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Checks if any `notifications` row exists for peer review reminders so we know
+/// whether `send_reminder!` would broadcast.
+pub async fn peer_review_notification_exists(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let exists: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.notifications
+         WHERE name IN ('Peer Review Invitation', 'Rubric Assessment Submission Reminder')
+         LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+    Ok(exists.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// User submissions folder (`User#submissions_folder(course)`)
+// ---------------------------------------------------------------------------
+
+/// Finds or creates `<user root folder>/Submissions/<course.name>` matching
+/// `User#submissions_folder(for_course)`.
+pub async fn ensure_user_submissions_folder(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+    course_name: &str,
+    now: NaiveDateTime,
+) -> Result<Option<i64>, sqlx::Error> {
+    // 1. User's root folder (parent_folder_id IS NULL).
+    let root_folder_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.folders
+         WHERE context_type = 'User' AND context_id = $1
+           AND parent_folder_id IS NULL
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let root_id = match root_folder_id {
+        Some(id) => id,
+        None => {
+            // Create the default "my files" root folder just like Folder.root_folders(user).
+            sqlx::query_scalar(
+                "INSERT INTO public.folders
+                    (name, full_name, context_type, context_id, workflow_state, created_at, updated_at)
+                 VALUES ('my files', 'my files', 'User', $1, 'visible', $2, $2)
+                 RETURNING id",
+            )
+            .bind(user_id)
+            .bind(now)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+
+    // 2. "Submissions" folder with submission_context_code = 'root'.
+    let sub_root_id: i64 = match sqlx::query_scalar(
+        "SELECT id FROM public.folders
+         WHERE context_type = 'User' AND context_id = $1
+           AND parent_folder_id = $2
+           AND submission_context_code = 'root'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(root_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO public.folders
+                    (name, full_name, context_type, context_id, parent_folder_id,
+                     submission_context_code, workflow_state, created_at, updated_at)
+                 VALUES ('Submissions', 'my files/Submissions', 'User', $1, $2, 'root', 'visible', $3, $3)
+                 RETURNING id",
+            )
+            .bind(user_id)
+            .bind(root_id)
+            .bind(now)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+
+    // 3. Course submissions subfolder with submission_context_code = 'course_<id>'.
+    let code = format!("course_{course_id}");
+    let course_folder_id: i64 = match sqlx::query_scalar(
+        "SELECT id FROM public.folders
+         WHERE context_type = 'User' AND context_id = $1
+           AND parent_folder_id = $2
+           AND submission_context_code = $3
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(sub_root_id)
+    .bind(&code)
+    .fetch_optional(pool)
+    .await?
+    {
+        Some(id) => id,
+        None => {
+            let full_name = format!("my files/Submissions/{course_name}");
+            sqlx::query_scalar(
+                "INSERT INTO public.folders
+                    (name, full_name, context_type, context_id, parent_folder_id,
+                     submission_context_code, workflow_state, created_at, updated_at)
+                 VALUES ($1, $2, 'User', $3, $4, $5, 'visible', $6, $6)
+                 RETURNING id",
+            )
+            .bind(course_name)
+            .bind(&full_name)
+            .bind(user_id)
+            .bind(sub_root_id)
+            .bind(&code)
+            .bind(now)
+            .fetch_one(pool)
+            .await?
+        }
+    };
+
+    Ok(Some(course_folder_id))
+}
+
+// ---------------------------------------------------------------------------
+// YAML parsers for RubricAssessment#data and Submission Version#yaml
+// ---------------------------------------------------------------------------
+
+use canvas_core::yaml::{self, Value as Yaml};
+use chrono::{NaiveDate, NaiveTime, TimeDelta};
+
+use crate::serializer_assignment_rows::{SimpleVal, Submission};
+
+#[derive(Clone, Debug)]
+pub struct RubricAssessmentCriterion {
+    pub raw_pairs: Vec<(String, SimpleVal)>,
+    pub criterion_id: Option<String>,
+    pub rating_id: Option<String>,
+    pub comments: Option<String>,
+    pub has_comments: bool,
+    pub points: Option<f64>,
+    pub has_points: bool,
+}
+
+fn yaml_key(v: &Yaml) -> Option<&str> {
+    match v {
+        Yaml::Str(s) | Yaml::Symbol(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn yaml_pairs(v: &Yaml) -> Option<&[(Yaml, Yaml)]> {
+    match v {
+        Yaml::Hash(p) | Yaml::HashWithIndifferentAccess(p) => Some(p.as_slice()),
+        _ => None,
+    }
+}
+
+fn yaml_to_simple(v: &Yaml) -> Result<SimpleVal, String> {
+    match v {
+        Yaml::Nil => Ok(SimpleVal::Null),
+        Yaml::Bool(b) => Ok(SimpleVal::Bool(*b)),
+        Yaml::Int(n) => Ok(SimpleVal::Int(*n)),
+        Yaml::Float(f) => Ok(SimpleVal::Float(*f)),
+        Yaml::Str(s) | Yaml::Symbol(s) => Ok(SimpleVal::Str(s.clone())),
+        Yaml::BigDecimal(raw) => {
+            // Ruby BigDecimal dump: "<prec>:<num>" e.g. "9:0.5e1" or "18:0.125e2"
+            let num_part = raw.split_once(':').map_or(raw.as_str(), |(_, n)| n);
+            if let Ok(f) = num_part.parse::<f64>() {
+                Ok(SimpleVal::Float(f))
+            } else {
+                Ok(SimpleVal::Str(raw.clone()))
+            }
+        }
+        Yaml::Time(t) | Yaml::DateTime(t) => {
+            if let Some(ndt) = yaml_time_to_naive_utc(t) {
+                Ok(SimpleVal::Str(ndt.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+            } else {
+                Err("invalid yaml time".into())
+            }
+        }
+        Yaml::Date(d) => Ok(SimpleVal::Str(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day))),
+        Yaml::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(yaml_to_simple(item)?);
+            }
+            Ok(SimpleVal::Array(out))
+        }
+        Yaml::Hash(pairs) | Yaml::HashWithIndifferentAccess(pairs) => {
+            let mut out = Vec::with_capacity(pairs.len());
+            for (k, val) in pairs {
+                let Some(ks) = yaml_key(k) else {
+                    return Err("non-string yaml map key".into());
+                };
+                out.push((ks.to_string(), yaml_to_simple(val)?));
+            }
+            Ok(SimpleVal::Map(out))
+        }
+        Yaml::Binary(_) | Yaml::Object { .. } => Err("unsupported yaml value".into()),
+    }
+}
+
+fn yaml_time_to_naive_utc(t: &yaml::Time) -> Option<NaiveDateTime> {
+    let d = NaiveDate::from_ymd_opt(t.year, t.month as u32, t.day as u32)?;
+    let tm = NaiveTime::from_hms_nano_opt(t.hour as u32, t.min as u32, t.sec as u32, t.nsec)?;
+    let mut ndt = NaiveDateTime::new(d, tm);
+    if !t.utc && t.utc_offset != 0 {
+        ndt -= TimeDelta::seconds(t.utc_offset as i64);
+    }
+    Some(ndt)
+}
+
+fn yaml_opt_str(v: &Yaml) -> Option<String> {
+    match v {
+        Yaml::Nil => None,
+        Yaml::Str(s) | Yaml::Symbol(s) => Some(s.clone()),
+        Yaml::Int(n) => Some(n.to_string()),
+        Yaml::Float(f) => Some(f.to_string()),
+        _ => None,
+    }
+}
+
+fn yaml_opt_f64(v: &Yaml) -> Option<f64> {
+    match v {
+        Yaml::Nil => None,
+        Yaml::Int(n) => Some(*n as f64),
+        Yaml::Float(f) => Some(*f),
+        Yaml::Str(s) => s.parse::<f64>().ok(),
+        Yaml::BigDecimal(raw) => raw.split_once(':').map_or(raw.as_str(), |(_, n)| n).parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn yaml_opt_i64(v: &Yaml) -> Option<i64> {
+    match v {
+        Yaml::Nil => None,
+        Yaml::Int(n) => Some(*n),
+        Yaml::Str(s) => s.parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn yaml_opt_i32(v: &Yaml) -> Option<i32> {
+    yaml_opt_i64(v).and_then(|n| i32::try_from(n).ok())
+}
+
+fn yaml_opt_bool(v: &Yaml) -> Option<bool> {
+    match v {
+        Yaml::Nil => None,
+        Yaml::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn yaml_opt_datetime(v: &Yaml) -> Option<NaiveDateTime> {
+    match v {
+        Yaml::Nil => None,
+        Yaml::Time(t) | Yaml::DateTime(t) => yaml_time_to_naive_utc(t),
+        Yaml::Str(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.naive_utc())
+            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f UTC").ok())
+            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").ok())
+            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok()),
+        _ => None,
+    }
+}
+
+/// Parses `rubric_assessments.data` YAML array for `indexed_rubric_assessment_json`
+/// and `full_rubric_assessment_json_for_submissions`.
+pub fn parse_rubric_assessment_data(
+    raw: Option<&str>,
+) -> Result<Vec<RubricAssessmentCriterion>, String> {
+    let Some(raw) = raw else {
+        return Ok(vec![]);
+    };
+    if raw.trim().is_empty() {
+        return Ok(vec![]);
+    }
+    let val = yaml::decode(raw).map_err(|e| e.to_string())?;
+    let Yaml::Array(rows) = val else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let Some(pairs) = yaml_pairs(row) else {
+            return Err("rubric assessment datum is not a hash".into());
+        };
+        let mut raw_pairs = Vec::with_capacity(pairs.len());
+        let mut criterion_id = None;
+        let mut rating_id = None;
+        let mut comments = None;
+        let mut has_comments = false;
+        let mut points = None;
+        let mut has_points = false;
+        for (k, v) in pairs {
+            let Some(ks) = yaml_key(k) else {
+                return Err("rubric assessment datum has non-string key".into());
+            };
+            raw_pairs.push((ks.to_string(), yaml_to_simple(v)?));
+            match ks {
+                "criterion_id" => criterion_id = yaml_opt_str(v),
+                "id" => rating_id = yaml_opt_str(v),
+                "comments" => {
+                    has_comments = true;
+                    comments = yaml_opt_str(v);
+                }
+                "points" => {
+                    has_points = true;
+                    points = yaml_opt_f64(v);
+                }
+                _ => {}
+            }
+        }
+        out.push(RubricAssessmentCriterion {
+            raw_pairs,
+            criterion_id,
+            rating_id,
+            comments,
+            has_comments,
+            points,
+            has_points,
+        });
+    }
+    Ok(out)
+}
+
+/// Decodes a `versions.yaml` snapshot for a `Submission` into a `Submission` row struct
+/// suitable for `submission_attempt_json`.
+pub fn parse_submission_version_yaml(
+    base: &Submission,
+    raw_yaml: &str,
+) -> Result<Submission, String> {
+    let val = yaml::decode(raw_yaml).map_err(|e| e.to_string())?;
+    let Some(pairs) = yaml_pairs(&val) else {
+        return Err("submission version yaml is not a hash".into());
+    };
+    let mut s = base.clone();
+    // Reset optional/mutable attributes before applying version attributes,
+    // matching `Version#model` (`Submission.new` + attributes from YAML).
+    s.url = None;
+    s.score = None;
+    s.grade = None;
+    s.excused = None;
+    s.attempt = None;
+    s.submission_type = None;
+    s.submitted_at = None;
+    s.body = None;
+    s.graded_at = None;
+    s.grade_matches_current_submission = None;
+    s.grader_id = None;
+    s.late_policy_status = None;
+    s.points_deducted = None;
+    s.grading_period_id = None;
+    s.cached_due_date = None;
+    s.extra_attempts = None;
+    s.posted_at = None;
+    s.redo_request = false;
+    s.sticker = None;
+    s.custom_grade_status_id = None;
+    s.seconds_late_override = None;
+    s.group_id = None;
+    s.media_comment_id = None;
+    s.media_comment_type = None;
+    s.attachment_id = None;
+    s.attachment_ids = None;
+    s.turnitin_data = None;
+    s.proxy_submitter_id = None;
+    s.student_entered_score = None;
+    s.posted_comments_at = None;
+
+    for (k, v) in pairs {
+        let Some(ks) = yaml_key(k) else { continue };
+        match ks {
+            "id" => if let Some(n) = yaml_opt_i64(v) { s.id = n; },
+            "user_id" => if let Some(n) = yaml_opt_i64(v) { s.user_id = n; },
+            "assignment_id" => if let Some(n) = yaml_opt_i64(v) { s.assignment_id = n; },
+            "course_id" => if let Some(n) = yaml_opt_i64(v) { s.course_id = n; },
+            "url" => s.url = yaml_opt_str(v),
+            "score" => s.score = yaml_opt_f64(v),
+            "grade" => s.grade = yaml_opt_str(v),
+            "excused" => s.excused = yaml_opt_bool(v),
+            "attempt" => s.attempt = yaml_opt_i32(v),
+            "submission_type" => s.submission_type = yaml_opt_str(v),
+            "submitted_at" => s.submitted_at = yaml_opt_datetime(v),
+            "body" => s.body = yaml_opt_str(v),
+            "graded_at" => s.graded_at = yaml_opt_datetime(v),
+            "grade_matches_current_submission" => s.grade_matches_current_submission = yaml_opt_bool(v),
+            "grader_id" => s.grader_id = yaml_opt_i64(v),
+            "workflow_state" => if let Some(ws) = yaml_opt_str(v) { s.workflow_state = ws; },
+            "late_policy_status" => s.late_policy_status = yaml_opt_str(v),
+            "points_deducted" => s.points_deducted = yaml_opt_f64(v),
+            "grading_period_id" => s.grading_period_id = yaml_opt_i64(v),
+            "cached_due_date" => s.cached_due_date = yaml_opt_datetime(v),
+            "extra_attempts" => s.extra_attempts = yaml_opt_i32(v),
+            "posted_at" => s.posted_at = yaml_opt_datetime(v),
+            "redo_request" => s.redo_request = yaml_opt_bool(v).unwrap_or(false),
+            "sticker" => s.sticker = yaml_opt_str(v),
+            "custom_grade_status_id" => s.custom_grade_status_id = yaml_opt_i64(v),
+            "seconds_late_override" => s.seconds_late_override = yaml_opt_i64(v),
+            "cached_quiz_lti" => s.cached_quiz_lti = yaml_opt_bool(v).unwrap_or(false),
+            "anonymous_id" => s.anonymous_id = yaml_opt_str(v),
+            "group_id" => s.group_id = yaml_opt_i64(v),
+            "media_comment_id" => s.media_comment_id = yaml_opt_str(v),
+            "media_comment_type" => s.media_comment_type = yaml_opt_str(v),
+            "attachment_id" => s.attachment_id = yaml_opt_i64(v),
+            "attachment_ids" => s.attachment_ids = yaml_opt_str(v),
+            "quiz_submission_id" => s.quiz_submission_id = yaml_opt_i64(v),
+            "turnitin_data" => s.turnitin_data = yaml_opt_str(v),
+            "proxy_submitter_id" => s.proxy_submitter_id = yaml_opt_i64(v),
+            "student_entered_score" => s.student_entered_score = yaml_opt_f64(v),
+            "posted_comments_at" => s.posted_comments_at = yaml_opt_datetime(v),
+            _ => {}
+        }
+    }
+    Ok(s)
+}
