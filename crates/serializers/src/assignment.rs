@@ -2160,7 +2160,7 @@ impl AssignmentView<'_> {
                             .map(|e| e.user_id.0)
                             .collect()
                     } else if visibility_limited_to_section {
-                        let my_sections: HashSet<canvas_policy::facts::SectionId> =
+                        let my_sections: HashSet<_> =
                             viewer_enrs.iter().map(|e| e.course_section_id).collect();
                         current_enrs
                             .filter(|e| {
