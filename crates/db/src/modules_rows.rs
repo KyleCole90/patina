@@ -80,7 +80,7 @@ pub fn parse_prerequisites(raw: Option<&str>) -> Result<Vec<Prerequisite>, Strin
     let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let val = yaml::load(text).map_err(|e| e.to_string())?;
+    let val = yaml::decode(text).map_err(|e| e.to_string())?;
     match val {
         YamlVal::Nil => Ok(vec![]),
         YamlVal::Array(items) => {
@@ -108,7 +108,7 @@ pub fn parse_completion_requirements(
     let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let val = yaml::load(text).map_err(|e| e.to_string())?;
+    let val = yaml::decode(text).map_err(|e| e.to_string())?;
     match val {
         YamlVal::Nil => Ok(vec![]),
         YamlVal::Array(items) => {
@@ -148,7 +148,7 @@ pub fn parse_requirements_met(raw: Option<&str>) -> Result<Vec<RequirementMet>, 
     let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let val = yaml::load(text).map_err(|e| e.to_string())?;
+    let val = yaml::decode(text).map_err(|e| e.to_string())?;
     match val {
         YamlVal::Nil => Ok(vec![]),
         YamlVal::Array(items) => {
@@ -182,7 +182,7 @@ pub fn parse_incomplete_requirements(
     let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
     };
-    let val = yaml::load(text).map_err(|e| e.to_string())?;
+    let val = yaml::decode(text).map_err(|e| e.to_string())?;
     match val {
         YamlVal::Nil => Ok(vec![]),
         YamlVal::Array(items) => {
@@ -229,7 +229,7 @@ pub fn dump_prerequisites(prereqs: &[Prerequisite]) -> String {
             YamlVal::Hash(pairs)
         })
         .collect();
-    yaml::dump(&YamlVal::Array(arr))
+    yaml::encode(&YamlVal::Array(arr))
 }
 
 pub fn dump_completion_requirements(reqs: &[CompletionRequirement]) -> String {
@@ -255,7 +255,7 @@ pub fn dump_completion_requirements(reqs: &[CompletionRequirement]) -> String {
             YamlVal::Hash(pairs)
         })
         .collect();
-    yaml::dump(&YamlVal::Array(arr))
+    yaml::encode(&YamlVal::Array(arr))
 }
 
 // ============================================================================
