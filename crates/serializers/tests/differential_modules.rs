@@ -101,7 +101,7 @@ async fn modules_serializers_match_rails() {
     let cases_dir = std::env::var("CANVAS_SERIALIZERS_MOD_CASES")
         .expect("CANVAS_SERIALIZERS_MOD_CASES");
     let pool = PgPool::connect(&url).await.unwrap();
-    let registry = Registry::load(&[Path::new("../../config/feature_flags")], Environment::Test).unwrap();
+    let registry = Registry::load(&[Path::new("../../../config/feature_flags")], Environment::Test).unwrap();
     let site_admin = canvas_db::accounts::special(&pool, "site_admin")
         .await
         .unwrap()

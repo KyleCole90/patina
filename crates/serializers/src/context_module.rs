@@ -455,10 +455,10 @@ impl<'a> ModuleView<'a> {
             .map_err(|_| Unported("context_module completion_requirements yaml"))?;
 
         let mut h = Map::new();
-        // MODULE_JSON_ATTRS = %w[id position name unlock_at] -> DB column order: id, name, position, unlock_at
+        // MODULE_JSON_ATTRS = %w[id position name unlock_at] (Rails api_json preserves only: order)
         h.insert("id".into(), cm.id.into());
-        h.insert("name".into(), opt(cm.name.clone()));
         h.insert("position".into(), opt(cm.position));
+        h.insert("name".into(), opt(cm.name.clone()));
         h.insert("unlock_at".into(), time(cm.unlock_at));
         h.insert(
             "require_sequential_progress".into(),
@@ -601,10 +601,9 @@ impl<'a> ModuleView<'a> {
 
         let mut h = Map::new();
         // MODULE_ITEM_JSON_ATTRS = %w[id position title indent] + ContentTag#as_json `methods: :quiz_lti`
-        // DB column order: id, title, position, indent, then method quiz_lti
         h.insert("id".into(), tag.id.into());
-        h.insert("title".into(), opt(tag.title.clone()));
         h.insert("position".into(), opt(tag.position));
+        h.insert("title".into(), opt(tag.title.clone()));
         h.insert("indent".into(), tag.indent.unwrap_or(0).into());
         h.insert("quiz_lti".into(), self.tag_quiz_lti(tag).into());
         h.insert("type".into(), api_data_type(ct).into());
@@ -640,7 +639,7 @@ impl<'a> ModuleView<'a> {
                 .wiki_pages
                 .get(&cid)
                 .ok_or(Unported("wiki_page not loaded"))?;
-            if wp.current_lookup_id.is_some() {
+            if wp.lookup_slug.is_some() && wp.lookup_slug != wp.url {
                 return Err(Unported("wiki_page permanent_page_links lookup"));
             }
             let url = wp.url.as_deref().unwrap_or("");
@@ -874,7 +873,7 @@ impl<'a> ModuleView<'a> {
                 if att.locked == Some(true) {
                     details.insert("locked".into(), Value::Bool(true));
                 }
-                if att.hidden == Some(true) {
+                if att.file_state.as_deref() == Some("hidden") {
                     details.insert("hidden".into(), Value::Bool(true));
                 }
                 if let Some(dn) = att.display_name.as_deref() {
@@ -893,7 +892,7 @@ impl<'a> ModuleView<'a> {
                     details.insert("thumbnail_url".into(), Value::Null);
                     // Check file lock (attachment locked/hidden/unlock_at/lock_at or module lock)
                     if att.locked == Some(true)
-                        || att.hidden == Some(true)
+                        || att.file_state.as_deref() == Some("hidden")
                         || att.unlock_at.is_some()
                         || att.lock_at.is_some()
                         || att.folder_id.is_some()

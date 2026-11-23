@@ -419,6 +419,7 @@ pub struct WikiPageMeta {
     pub could_be_locked: Option<bool>,
     pub only_visible_to_overrides: bool,
     pub current_lookup_id: Option<i64>,
+    pub lookup_slug: Option<String>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -431,7 +432,6 @@ pub struct AttachmentMeta {
     pub locked: Option<bool>,
     pub unlock_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
-    pub hidden: Option<bool>,
     pub visibility_level: Option<String>,
     pub folder_id: Option<i64>,
     pub usage_rights_id: Option<i64>,
@@ -1292,10 +1292,12 @@ pub async fn wiki_pages_meta(
         return Ok(HashMap::new());
     }
     let rows: Vec<WikiPageMeta> = sqlx::query_as(
-        "SELECT id, url, title, workflow_state, wiki_id, publish_at, todo_date,
-                unlock_at, lock_at, assignment_id, could_be_locked,
-                only_visible_to_overrides, current_lookup_id
-         FROM public.wiki_pages WHERE id = ANY($1)",
+        "SELECT wp.id, wp.url, wp.title, wp.workflow_state, wp.wiki_id, wp.publish_at, wp.todo_date,
+                wp.unlock_at, wp.lock_at, wp.assignment_id, wp.could_be_locked,
+                wp.only_visible_to_overrides, wp.current_lookup_id, wpl.slug AS lookup_slug
+         FROM public.wiki_pages wp
+         LEFT JOIN public.wiki_page_lookups wpl ON wpl.id = wp.current_lookup_id
+         WHERE wp.id = ANY($1)",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -1346,7 +1348,7 @@ pub async fn attachments_meta(
     }
     let rows: Vec<AttachmentMeta> = sqlx::query_as(
         "SELECT id, display_name, filename, content_type, file_state, locked,
-                unlock_at, lock_at, hidden, visibility_level, folder_id,
+                unlock_at, lock_at, visibility_level, folder_id,
                 usage_rights_id, workflow_state, uuid, context_id, context_type
          FROM public.attachments WHERE id = ANY($1)",
     )

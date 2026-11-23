@@ -695,7 +695,7 @@ async fn item_redirect_action(
             let Some(wp) = wps.get(&cid) else {
                 return Err(Fallback("item_redirect missing wiki_page"));
             };
-            if wp.current_lookup_id.is_some() {
+            if wp.lookup_slug.is_some() && wp.lookup_slug != wp.url {
                 return Err(Fallback("item_redirect permanent_page_links"));
             }
             let url = wp.url.as_deref().unwrap_or("");
