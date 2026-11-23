@@ -15,25 +15,40 @@ SEED = "--seed" in sys.argv[4:]
 
 PATHS = ["/profile/communication", "/account_notifications"]
 ROLES = ["student", "teacher", "admin", "nobody", "contrast"]
-CASES = [(role, path) for path in PATHS for role in ROLES]
+CASES = [(role, path, False) for path in PATHS for role in ROLES]
+CASES += [(role, path, True) for path in PATHS for role in ROLES[:2]]
+
+# response headers a page must send exactly as Rails does
+HEADERS = ["content-type", "cache-control", "pragma", "content-security-policy", "x-frame-options",
+           "x-xss-protection", "x-content-type-options", "x-download-options",
+           "x-permitted-cross-domain-policies", "referrer-policy", "strict-transport-security",
+           "x-canvas-user-id"]
 
 # attributes whose values differ per response by design
 VOLATILE_ATTRS = {("meta", "content"): re.compile(r"^[A-Za-z0-9+/=]{40,}$")}
 
 
-def fetch(base, role, path):
+def fetch(base, role, path, cdn=False):
     headers = {
         "Host": "127.0.0.1:3000",
         "Accept": "text/html,application/xhtml+xml",
         "X-Canvas-Test-Reset": "1",
         "X-Canvas-Test-Pseudonym": str(setup[role]),
     }
+    if cdn:
+        # what every selenium request carries (selenium_driver_setup.rb)
+        headers["X-Canvas-Test-Cdn-Host"] = "canvas.instructure.com"
+        # and HostUrl stubbed to the in-test proxy (external_server.rb)
+        headers["X-Canvas-Test-Host"] = "127.0.0.1:44444"
+        headers["Accept-Language"] = "en-US,en;q=0.9"
     req = urllib.request.Request(base + path, headers=headers)
     try:
         r = urllib.request.urlopen(req)
     except urllib.error.HTTPError as e:
         r = e
-    return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode()
+    headers = {k.lower(): v for k, v in r.headers.items()}
+    headers["set-cookie"] = "; ".join(r.headers.get_all("Set-Cookie") or [])
+    return r.status, headers, r.read().decode()
 
 
 ENV_RE = re.compile(r"\n\s*ENV = (\{.*?\});\n", re.S)
@@ -111,22 +126,30 @@ def tree(page):
 
 
 def seed(page):
-    """The deliberate differences --seed injects into a Rust page."""
+    """The deliberate differences --seed injects into a Rust page (headers
+    are seeded in the loop)."""
     page = page.replace('"help_link_name":"Help"', '"help_link_name":"Halp"', 1)
     return re.sub(r'<li class="section"><a id="files-link".*?</li>', "", page, count=1)
 
 
 served = same = differ = 0
-for role, path in CASES:
-    fetch(rails, role, path)  # let Rails make any first-visit writes
-    a, b = fetch(rails, role, path), fetch(rust, role, path)
+for role, path, cdn in CASES:
+    fetch(rails, role, path, cdn)  # let Rails make any first-visit writes
+    a, b = fetch(rails, role, path, cdn), fetch(rust, role, path, cdn)
     # Rails stamps every response it renders with a request context id
     by_rust = "x-request-context-id" not in b[1]
     served += by_rust
     body_b = seed(b[2]) if SEED else b[2]
+    if SEED:
+        b[1]["content-security-policy"] = "frame-ancestors *;"
     problems = []
     if a[0] != b[0]:
         problems.append(f"status rails {a[0]} rust {b[0]}")
+    for h in HEADERS:
+        if a[1].get(h) != b[1].get(h):
+            problems.append(f"header {h}: rails {a[1].get(h)!r} rust {b[1].get(h)!r}")
+    if ("_csrf_token=" in a[1].get("set-cookie", "")) != ("_csrf_token=" in b[1].get("set-cookie", "")):
+        problems.append("_csrf_token cookie set by only one server")
     ea, eb = env_of(a[2]), env_of(body_b)
     if (ea is None) != (eb is None):
         problems.append(f"ENV present: rails {ea is not None} rust {eb is not None}")
@@ -134,7 +157,7 @@ for role, path in CASES:
         problems += env_diff(ea, eb)
     html_diff = list(difflib.unified_diff(tree(a[2]), tree(body_b), "rails", "rust", n=1, lineterm=""))
     problems += html_diff[2:]
-    status = "rust" if by_rust else "fallback"
+    status = ("rust" if by_rust else "fallback") + (", cdn" if cdn else "")
     if problems:
         differ += 1
         print(f"DIFF {role} {path} ({status})\n  " + "\n  ".join(problems[:80]))
