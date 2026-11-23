@@ -250,10 +250,12 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
     Ok(call.json(body))
 }
 
-fn valid_integration_data(params: &crate::api::Params) -> bool {
+fn check_integration_data(params: &crate::api::Params) -> Result<bool, Fallback> {
     match params.value("integration_data") {
-        None | Some(Param::Null) | Some(Param::Hash(_)) => true,
-        _ => false,
+        None | Some(Param::Null) | Some(Param::Hash(_)) => Ok(true),
+        // `form_urlencoded` maps Rack's valueless `integration_data` (nil) and `integration_data=` ("") identically.
+        Some(Param::Str(s)) if s.is_empty() => Err(Fallback("empty string integration_data")),
+        _ => Ok(false),
     }
 }
 
@@ -354,7 +356,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         return Ok(unauthorized(&call));
     }
 
-    if !valid_integration_data(&call.params) {
+    if !check_integration_data(&call.params)? {
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, Value::String("Invalid integration data".into())));
     }
 
@@ -446,7 +448,7 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
         return Ok(unauthorized(&call));
     }
 
-    if !valid_integration_data(&call.params) {
+    if !check_integration_data(&call.params)? {
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, Value::String("Invalid integration data".into())));
     }
 

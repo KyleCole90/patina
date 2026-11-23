@@ -834,8 +834,12 @@ async fn interpret_override_input(
     perm: &mut CwPerm<'_>,
     me: i64,
 ) -> Result<Result<ParsedOverrideInput, Vec<String>>, Fallback> {
+    let empty_hash = indexmap::IndexMap::new();
     let data = match data_param {
-        None | Some(Param::Null) => return Ok(Err(vec!["one of student_ids, group_id, or course_section_id is required".into()])),
+        None | Some(Param::Null) if existing_set_type.is_some() => &empty_hash,
+        None | Some(Param::Null) => {
+            return Ok(Err(vec!["one of student_ids, group_id, or course_section_id is required".into()]));
+        }
         Some(Param::Hash(h)) => h,
         _ => return Ok(Err(vec!["invalid override data".into()])),
     };
@@ -918,7 +922,11 @@ async fn interpret_override_input(
                 }
             }
             None => {
-                errors.push(format!("unknown group id \"{raw_gid}\""));
+                let formatted_gid = match &data["group_id"] {
+                    Param::Num(n) => n.clone(),
+                    _ => format!("{raw_gid:?}"),
+                };
+                errors.push(format!("unknown group id {formatted_gid}"));
             }
         }
     }
@@ -949,7 +957,11 @@ async fn interpret_override_input(
             set_id = Some(sec.id);
             set_name = Some(sec.name);
         } else {
-            errors.push(format!("unknown section id {raw_sid}"));
+            let formatted_sid = match &data["course_section_id"] {
+                Param::Num(n) => n.clone(),
+                _ => format!("{raw_sid:?}"),
+            };
+            errors.push(format!("unknown section id {formatted_sid}"));
         }
     }
 
