@@ -16,6 +16,7 @@ pub mod grants;
 pub mod grading_config_rows;
 pub mod nav_tabs;
 pub mod notifications;
+pub mod polls_ai;
 pub mod pseudonyms;
 pub mod serializer_rows;
 pub mod serializer_course_rows;
