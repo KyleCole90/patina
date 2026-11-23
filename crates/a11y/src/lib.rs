@@ -4,6 +4,7 @@
 mod css;
 mod dom;
 mod rules;
+pub mod fix;
 
 use std::collections::HashSet;
 
