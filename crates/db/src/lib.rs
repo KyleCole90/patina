@@ -40,6 +40,7 @@ pub mod sis_jobs_rows;
 mod shards;
 pub mod unported;
 pub mod users;
+pub mod users_rows;
 
 pub use config::DbConfig;
 pub use shards::{Shard, Shards, default_shard_id};
