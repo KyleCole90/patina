@@ -6,6 +6,7 @@ mod calendar;
 mod audit;
 mod chrome;
 mod courses;
+mod dashboard;
 mod context_pages;
 mod dev_keys;
 mod enrollments;
