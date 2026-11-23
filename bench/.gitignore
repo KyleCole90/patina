@@ -1,0 +1,2 @@
+# Session cookies from the login step; useless after the run.
+results/**/sessions.json
