@@ -1,0 +1,796 @@
+//! JSON presenters for `pacing`: `CoursePacePresenter`,
+//! `CoursePacing::PaceContextsPresenter`, `CourseDateRange`, `BlackoutDate`,
+//! and `CalendarEvent` blackout dates.
+
+use std::collections::HashMap;
+
+use canvas_db::pacing_rows::{
+    self as db, BlackoutDateRow, CalendarEventRow, ContentTagRow, ContextModuleRow, CoursePaceRow,
+    CourseRow, EnrollmentRow, ProgressRow, SectionRow, TermRow,
+};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use serde_json::{Map, Value, json};
+use yaml_rust2::Yaml;
+
+use crate::api::Fallback;
+
+/// UTC whole-second ISO8601 format matching ActiveSupport `time_precision = 0`.
+pub fn fmt_time(t: NaiveDateTime) -> String {
+    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
+
+pub fn fmt_opt_time(t: Option<NaiveDateTime>) -> Value {
+    t.map_or(Value::Null, |dt| Value::String(fmt_time(dt)))
+}
+
+pub fn fmt_date(d: NaiveDate) -> String {
+    d.format("%Y-%m-%d").to_string()
+}
+
+pub fn fmt_date_midnight_utc(d: NaiveDate) -> String {
+    format!("{}T00:00:00Z", fmt_date(d))
+}
+
+/// `TextHelper.round_if_whole`.
+pub fn round_if_whole(v: Option<f64>) -> Value {
+    let Some(f) = v else { return Value::Null };
+    if !f.is_nan() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 {
+        json!(f as i64)
+    } else {
+        json!(f)
+    }
+}
+
+/// `CourseDateRange.new(course)`.
+#[derive(Clone, Debug)]
+pub struct CourseDateRange {
+    pub start_date: Option<NaiveDateTime>,
+    pub start_context: &'static str,
+    pub end_date: Option<NaiveDateTime>,
+    pub end_context: &'static str,
+}
+
+impl CourseDateRange {
+    pub fn compute(course: &CourseRow, term: &TermRow) -> CourseDateRange {
+        let restrict = course.restrict_enrollments_to_course_dates.unwrap_or(false);
+        let (start_date, start_context) = if restrict && course.start_at.is_some() {
+            (course.start_at, "course")
+        } else {
+            (term.start_at, "term")
+        };
+        let (end_date, end_context) = if restrict && course.conclude_at.is_some() {
+            (course.conclude_at, "course")
+        } else {
+            (term.end_at, "term")
+        };
+        CourseDateRange { start_date, start_context, end_date, end_context }
+    }
+
+    pub fn to_json(&self) -> Value {
+        json!({
+            "start_at": {
+                "date": fmt_opt_time(self.start_date),
+                "date_context": self.start_context,
+            },
+            "end_at": {
+                "date": fmt_opt_time(self.end_date),
+                "date_context": self.end_context,
+            }
+        })
+    }
+}
+
+/// An in-memory or persisted `CoursePaceModuleItem`.
+#[derive(Clone, Debug)]
+pub struct PaceItemModel {
+    pub id: Option<i64>,
+    pub duration: i32,
+    pub course_pace_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+    pub module_item_id: i64,
+}
+
+/// An in-memory, duplicated, or persisted `CoursePace`.
+#[derive(Clone, Debug)]
+pub struct PaceModel {
+    pub id: Option<i64>,
+    pub course_id: i64,
+    pub course_section_id: Option<i64>,
+    pub user_id: Option<i64>,
+    pub workflow_state: String,
+    pub end_date: Option<NaiveDate>,
+    pub exclude_weekends: bool,
+    pub selected_days_to_skip: Vec<String>,
+    pub hard_end_dates: bool,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub published_at: Option<NaiveDateTime>,
+    pub root_account_id: Option<i64>,
+    pub assignments_weighting: Option<String>,
+    pub time_to_complete_calendar_days: Option<i32>,
+    pub items: Vec<PaceItemModel>,
+}
+
+impl PaceModel {
+    pub fn from_row(row: &CoursePaceRow, items: Vec<db::CoursePaceModuleItemRow>) -> PaceModel {
+        PaceModel {
+            id: Some(row.id),
+            course_id: row.course_id,
+            course_section_id: row.course_section_id,
+            user_id: row.user_id,
+            workflow_state: row.workflow_state.clone(),
+            end_date: row.end_date,
+            exclude_weekends: row.exclude_weekends,
+            selected_days_to_skip: row.selected_days_to_skip.clone(),
+            hard_end_dates: row.hard_end_dates,
+            created_at: Some(row.created_at),
+            updated_at: Some(row.updated_at),
+            published_at: row.published_at,
+            root_account_id: Some(row.root_account_id),
+            assignments_weighting: row.assignments_weighting.clone(),
+            time_to_complete_calendar_days: row.time_to_complete_calendar_days,
+            items: items
+                .into_iter()
+                .filter_map(|i| {
+                    Some(PaceItemModel {
+                        id: Some(i.id),
+                        duration: i.duration,
+                        course_pace_id: i.course_pace_id,
+                        root_account_id: Some(i.root_account_id),
+                        module_item_id: i.module_item_id?,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// `CoursePace#duplicate(opts)`.
+    pub fn duplicate_for(
+        row: &CoursePaceRow,
+        items: Vec<db::CoursePaceModuleItemRow>,
+        course_section_id: Option<i64>,
+        user_id: Option<i64>,
+    ) -> PaceModel {
+        PaceModel {
+            id: None,
+            course_id: row.course_id,
+            course_section_id,
+            user_id,
+            workflow_state: "unpublished".into(),
+            end_date: row.end_date,
+            exclude_weekends: row.exclude_weekends,
+            selected_days_to_skip: row.selected_days_to_skip.clone(),
+            hard_end_dates: row.hard_end_dates,
+            created_at: None,
+            updated_at: None,
+            published_at: None,
+            root_account_id: Some(row.root_account_id),
+            assignments_weighting: row.assignments_weighting.clone(),
+            time_to_complete_calendar_days: row.time_to_complete_calendar_days,
+            items: items
+                .into_iter()
+                .filter_map(|i| {
+                    Some(PaceItemModel {
+                        id: None,
+                        duration: i.duration,
+                        course_pace_id: None,
+                        root_account_id: Some(i.root_account_id),
+                        module_item_id: i.module_item_id?,
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// Unsaved `course.course_paces.new(pace_params)`.
+    pub fn new_unsaved(
+        course_id: i64,
+        course_section_id: Option<i64>,
+        user_id: Option<i64>,
+        module_item_ids: Vec<i64>,
+    ) -> PaceModel {
+        PaceModel {
+            id: None,
+            course_id,
+            course_section_id,
+            user_id,
+            workflow_state: "unpublished".into(),
+            end_date: None,
+            exclude_weekends: true,
+            selected_days_to_skip: vec!["sat".into(), "sun".into()],
+            hard_end_dates: false,
+            created_at: None,
+            updated_at: None,
+            published_at: None,
+            root_account_id: None,
+            assignments_weighting: None,
+            time_to_complete_calendar_days: None,
+            items: module_item_ids
+                .into_iter()
+                .map(|mid| PaceItemModel {
+                    id: None,
+                    duration: 0,
+                    course_pace_id: None,
+                    root_account_id: None,
+                    module_item_id: mid,
+                })
+                .collect(),
+        }
+    }
+
+    pub fn weekends_excluded(&self, skip_selected_days: bool) -> bool {
+        if skip_selected_days {
+            self.selected_days_to_skip.iter().any(|d| d == "sun")
+                && self.selected_days_to_skip.iter().any(|d| d == "sat")
+        } else {
+            self.exclude_weekends
+        }
+    }
+}
+
+/// Loaded content-tag metadata for presenting `CoursePacePresenter#modules_json`
+/// or filtering assignable tags.
+pub struct TagBundle {
+    pub tags: HashMap<i64, ContentTagRow>,
+    pub modules: HashMap<i64, ContextModuleRow>,
+    /// `content_tag.id` -> resolved `assignment_id` (only present if assignable).
+    pub assignment_ids: HashMap<i64, i64>,
+    /// `content_tag.id` -> `points_possible` for Assignment and Quizzes::Quiz.
+    pub points_possible: HashMap<i64, Option<f64>>,
+}
+
+impl TagBundle {
+    pub async fn load(pool: &canvas_db::PgPool, tags: Vec<ContentTagRow>) -> Result<TagBundle, sqlx::Error> {
+        let mut mod_ids = Vec::new();
+        let mut a_ids = Vec::new();
+        let mut q_ids = Vec::new();
+        let mut w_ids = Vec::new();
+        let mut d_ids = Vec::new();
+        for t in &tags {
+            if let Some(m) = t.context_module_id {
+                mod_ids.push(m);
+            }
+            if let (Some(ct), Some(cid)) = (t.content_type.as_deref(), t.content_id) {
+                match ct {
+                    "Assignment" => a_ids.push(cid),
+                    "Quizzes::Quiz" => q_ids.push(cid),
+                    "WikiPage" => w_ids.push(cid),
+                    "DiscussionTopic" => d_ids.push(cid),
+                    _ => {}
+                }
+            }
+        }
+        mod_ids.sort_unstable();
+        mod_ids.dedup();
+        a_ids.sort_unstable();
+        a_ids.dedup();
+        q_ids.sort_unstable();
+        q_ids.dedup();
+        w_ids.sort_unstable();
+        w_ids.dedup();
+        d_ids.sort_unstable();
+        d_ids.dedup();
+
+        let modules: HashMap<i64, ContextModuleRow> =
+            db::context_modules_by_ids(pool, &mod_ids).await?.into_iter().map(|m| (m.id, m)).collect();
+        let assignments: HashMap<i64, Option<f64>> =
+            db::assignments_by_ids(pool, &a_ids).await?.into_iter().map(|a| (a.id, a.points_possible)).collect();
+        let quizzes: HashMap<i64, (Option<i64>, Option<f64>)> = db::quizzes_by_ids(pool, &q_ids)
+            .await?
+            .into_iter()
+            .map(|q| (q.id, (q.assignment_id, q.points_possible)))
+            .collect();
+        let pages: HashMap<i64, Option<i64>> =
+            db::wiki_pages_by_ids(pool, &w_ids).await?.into_iter().map(|p| (p.id, p.assignment_id)).collect();
+        let discussions: HashMap<i64, Option<i64>> = db::discussion_topics_by_ids(pool, &d_ids)
+            .await?
+            .into_iter()
+            .map(|d| (d.id, d.assignment_id))
+            .collect();
+
+        // Also check linked assignments exist for Quiz/WikiPage/DiscussionTopic
+        let mut linked_a_ids: Vec<i64> = Vec::new();
+        for (aid, _) in quizzes.values() {
+            if let Some(id) = aid {
+                linked_a_ids.push(*id);
+            }
+        }
+        for aid in pages.values().chain(discussions.values()) {
+            if let Some(id) = aid {
+                linked_a_ids.push(*id);
+            }
+        }
+        linked_a_ids.sort_unstable();
+        linked_a_ids.dedup();
+        let existing_linked: HashMap<i64, Option<f64>> = db::assignments_by_ids(pool, &linked_a_ids)
+            .await?
+            .into_iter()
+            .map(|a| (a.id, a.points_possible))
+            .collect();
+
+        let mut assignment_ids = HashMap::new();
+        let mut points_possible = HashMap::new();
+        let mut tag_map = HashMap::with_capacity(tags.len());
+
+        for t in tags {
+            if let (Some(ct), Some(cid)) = (t.content_type.as_deref(), t.content_id) {
+                match ct {
+                    "Assignment" => {
+                        if let Some(&pts) = assignments.get(&cid) {
+                            assignment_ids.insert(t.id, cid);
+                            points_possible.insert(t.id, pts);
+                        }
+                    }
+                    "Quizzes::Quiz" => {
+                        if let Some(&(aid, pts)) = quizzes.get(&cid) {
+                            points_possible.insert(t.id, pts);
+                            if let Some(aid) = aid.filter(|id| existing_linked.contains_key(id)) {
+                                assignment_ids.insert(t.id, aid);
+                            }
+                        }
+                    }
+                    "WikiPage" => {
+                        if let Some(&Some(aid)) = pages.get(&cid) {
+                            if existing_linked.contains_key(&aid) {
+                                assignment_ids.insert(t.id, aid);
+                            }
+                        }
+                    }
+                    "DiscussionTopic" => {
+                        if let Some(&Some(aid)) = discussions.get(&cid) {
+                            if existing_linked.contains_key(&aid) {
+                                assignment_ids.insert(t.id, aid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            tag_map.insert(t.id, t);
+        }
+
+        Ok(TagBundle { tags: tag_map, modules, assignment_ids, points_possible })
+    }
+}
+
+/// Compute `CoursePace#start_date(with_context: true)` and `effective_end_date(with_context: true)`
+/// in UTC (caller already ensured course time zone is UTC).
+pub async fn pace_start_and_end_dates(
+    pool: &canvas_db::PgPool,
+    pace: &PaceModel,
+    course: &CourseRow,
+    term: &TermRow,
+    all_paces: &[CoursePaceRow],
+    now: NaiveDateTime,
+) -> Result<(NaiveDateTime, &'static str, Option<NaiveDate>, &'static str), Fallback> {
+    let range = CourseDateRange::compute(course, term);
+    let student_enrollment: Option<EnrollmentRow> = if let Some(uid) = pace.user_id {
+        db::latest_student_enrollments(pool, course.id, &[uid]).await?.into_iter().next()
+    } else {
+        None
+    };
+    let pace_section: Option<SectionRow> = if let Some(sid) = pace.course_section_id {
+        db::find_section(pool, sid).await?
+    } else {
+        None
+    };
+
+    // enrollment_start_date = student_enrollment&.start_at || [effective_start_at, created_at].compact.max
+    let enrollment_start_date: Option<NaiveDateTime> = if let Some(enr) = &student_enrollment {
+        if let Some(s) = enr.start_at {
+            Some(s)
+        } else {
+            if db::has_term_enrollment_overrides(pool, term.id).await? {
+                return Err(Fallback("term enrollment date overrides"));
+            }
+            let enr_sec = db::find_section(pool, enr.course_section_id).await?;
+            let eff_start = enr
+                .start_at
+                .or_else(|| enr_sec.as_ref().and_then(|s| s.start_at))
+                .or(course.start_at)
+                .or(term.start_at)
+                .or_else(|| enr_sec.as_ref().map(|s| s.created_at))
+                .unwrap_or(course.created_at);
+            Some(eff_start.max(enr.created_at))
+        }
+    } else {
+        None
+    };
+
+    let raw_start = enrollment_start_date
+        .or_else(|| pace_section.as_ref().and_then(|s| s.start_at))
+        .or(range.start_date);
+    let today_midnight = now.date().and_time(NaiveTime::MIN);
+    let (start_dt, start_ctx) = if let Some(dt) = raw_start {
+        let ctx = if student_enrollment.is_some() {
+            "user"
+        } else if pace_section.as_ref().and_then(|s| s.start_at).is_some() {
+            "section"
+        } else {
+            range.start_context
+        };
+        (dt, ctx)
+    } else {
+        (today_midnight, "hypothetical")
+    };
+
+    // effective_end_date(with_context: true)
+    let mut range_end = range.end_date;
+    if let Some(re) = range_end {
+        if re.hour() == 0 && re.minute() == 0 {
+            // CanvasTime.fancy_midnight(range_end - 1.minute) -> previous day 23:59:59
+            let prev = re - chrono::Duration::minutes(1);
+            range_end = Some(prev);
+        }
+    }
+
+    let is_student_plan = student_enrollment.is_some();
+    let individual_end: Option<NaiveDateTime> = if is_student_plan {
+        if let Some(uid) = pace.user_id {
+            if let Some(active_enr) = db::latest_active_student_enrollment(pool, course.id, uid).await? {
+                let has_sec_pace = all_paces.iter().any(|p| p.course_section_id == Some(active_enr.course_section_id));
+                if has_sec_pace {
+                    db::find_section(pool, active_enr.course_section_id).await?.and_then(|s| s.end_at)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let end_date_opt: Option<NaiveDate> = if pace.hard_end_dates {
+        pace.end_date.or_else(|| range_end.map(|d| d.date()))
+    } else if is_student_plan {
+        individual_end.or(range_end).map(|d| d.date())
+    } else {
+        pace_section.as_ref().and_then(|s| s.end_at).or(range_end).map(|d| d.date())
+    };
+
+    let end_ctx = if is_student_plan && end_date_opt.is_some() {
+        "user"
+    } else if pace_section.as_ref().and_then(|s| s.end_at).is_some() {
+        "section"
+    } else if end_date_opt.is_some() {
+        if pace.hard_end_dates { "hard" } else { range.end_context }
+    } else {
+        "hypothetical"
+    };
+
+    Ok((start_dt, start_ctx, end_date_opt, end_ctx))
+}
+
+/// Decode `course_paces.assignments_weighting` (YAML array of `{resource_type, duration}`).
+fn decode_assignments_weighting(raw: Option<&str>) -> Result<Value, Fallback> {
+    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(json!({}));
+    };
+    let docs = yaml_rust2::YamlLoader::load_from_str(text).map_err(|_| Fallback("assignments_weighting yaml"))?;
+    let Some(doc) = docs.into_iter().next() else {
+        return Ok(json!({}));
+    };
+    match doc {
+        Yaml::Null => Ok(json!({})),
+        Yaml::Array(items) => {
+            let mut map = Map::new();
+            for item in items {
+                let Yaml::Hash(h) = item else {
+                    return Err(Fallback("assignments_weighting item"));
+                };
+                let get = |k: &str| {
+                    h.get(&Yaml::String(k.to_string()))
+                        .or_else(|| h.get(&Yaml::String(format!(":{k}"))))
+                };
+                let key = get("resource_type")
+                    .and_then(Yaml::as_str)
+                    .ok_or(Fallback("assignments_weighting resource_type"))?;
+                let val = match get("duration") {
+                    Some(Yaml::Integer(i)) => json!(i),
+                    Some(Yaml::Real(s)) => s.parse::<f64>().map(|f| json!(f)).unwrap_or(json!(s)),
+                    Some(Yaml::String(s)) => json!(s),
+                    Some(Yaml::Null) | None => Value::Null,
+                    _ => return Err(Fallback("assignments_weighting duration")),
+                };
+                map.insert(key.to_string(), val);
+            }
+            Ok(Value::Object(map))
+        }
+        _ => Err(Fallback("assignments_weighting shape")),
+    }
+}
+
+/// `CoursePacePresenter.new(pace).as_json`.
+pub async fn course_pace_json(
+    pool: &canvas_db::PgPool,
+    pace: &PaceModel,
+    course: &CourseRow,
+    term: &TermRow,
+    all_paces: &[CoursePaceRow],
+    skip_selected_days: bool,
+    mastery_paths_enabled: bool,
+    now: NaiveDateTime,
+) -> Result<Value, Fallback> {
+    if mastery_paths_enabled && pace.user_id.is_some() {
+        return Err(Fallback("course_pace_pacing_with_mastery_paths"));
+    }
+
+    let mut tag_ids: Vec<i64> = pace.items.iter().map(|i| i.module_item_id).collect();
+    tag_ids.sort_unstable();
+    tag_ids.dedup();
+    let tags = db::content_tags_by_ids(pool, &tag_ids).await?;
+    let bundle = TagBundle::load(pool, tags).await?;
+
+    // Submission statuses (for student paces)
+    let mut sub_statuses: HashMap<i64, &'static str> = HashMap::new();
+    if let Some(uid) = pace.user_id {
+        let mut assignment_to_mi: HashMap<i64, i64> = HashMap::new();
+        for (&mi_id, &aid) in &bundle.assignment_ids {
+            assignment_to_mi.insert(aid, mi_id);
+        }
+        for aid in db::missing_submission_assignment_ids(pool, course.id, uid).await? {
+            if let Some(&mi_id) = assignment_to_mi.get(&aid) {
+                sub_statuses.insert(mi_id, "missing");
+            }
+        }
+        for aid in db::late_submission_assignment_ids(pool, course.id, uid).await? {
+            if let Some(&mi_id) = assignment_to_mi.get(&aid) {
+                sub_statuses.insert(mi_id, "late");
+            }
+        }
+    }
+
+    // Group items by context_module, preserving item order within each module
+    let mut grouped: Vec<(i64, Vec<&PaceItemModel>)> = Vec::new();
+    let mut mod_idx: HashMap<i64, usize> = HashMap::new();
+    for item in &pace.items {
+        let Some(tag) = bundle.tags.get(&item.module_item_id) else {
+            return Err(Fallback("missing content_tag for pace item"));
+        };
+        let Some(cm_id) = tag.context_module_id else {
+            return Err(Fallback("content_tag without context_module"));
+        };
+        if !bundle.modules.contains_key(&cm_id) {
+            return Err(Fallback("missing context_module"));
+        }
+        if let Some(&idx) = mod_idx.get(&cm_id) {
+            grouped[idx].1.push(item);
+        } else {
+            mod_idx.insert(cm_id, grouped.len());
+            grouped.push((cm_id, vec![item]));
+        }
+    }
+    grouped.sort_by_key(|(cm_id, _)| bundle.modules[cm_id].position.unwrap_or(i32::MAX));
+
+    let mut modules_json = Vec::with_capacity(grouped.len());
+    for (cm_id, items) in grouped {
+        let cm = &bundle.modules[&cm_id];
+        let mut items_json = Vec::with_capacity(items.len());
+        for ppmi in items {
+            let tag = &bundle.tags[&ppmi.module_item_id];
+            let assignment_id = bundle.assignment_ids.get(&tag.id).copied();
+            let pts = bundle.points_possible.get(&tag.id).copied().flatten();
+            let submission_status = sub_statuses.get(&tag.id).copied().unwrap_or("");
+            let mut item_obj = Map::new();
+            item_obj.insert("id".into(), json!(ppmi.id));
+            item_obj.insert("duration".into(), json!(ppmi.duration));
+            item_obj.insert("course_pace_id".into(), json!(ppmi.course_pace_id));
+            item_obj.insert("root_account_id".into(), json!(ppmi.root_account_id));
+            item_obj.insert("module_item_id".into(), json!(tag.id));
+            item_obj.insert("assignment_title".into(), json!(tag.title));
+            item_obj.insert("assignment_id".into(), json!(assignment_id));
+            item_obj.insert("points_possible".into(), round_if_whole(pts));
+            item_obj.insert("assignment_link".into(), json!(format!("/courses/{}/modules/items/{}", course.id, tag.id)));
+            item_obj.insert("position".into(), json!(tag.position));
+            item_obj.insert("module_item_type".into(), json!(tag.content_type));
+            item_obj.insert("published".into(), json!(tag.workflow_state == "active"));
+            item_obj.insert("submission_status".into(), json!(submission_status));
+            item_obj.insert("unreleased".into(), Value::Null);
+            items_json.push(Value::Object(item_obj));
+        }
+        let mut mod_obj = Map::new();
+        mod_obj.insert("id".into(), json!(cm.id));
+        mod_obj.insert("name".into(), json!(cm.name));
+        mod_obj.insert("position".into(), json!(cm.position));
+        mod_obj.insert("items".into(), Value::Array(items_json));
+        modules_json.push(Value::Object(mod_obj));
+    }
+
+    let (start_dt, start_ctx, end_date, end_ctx) =
+        pace_start_and_end_dates(pool, pace, course, term, all_paces, now).await?;
+    let context_id = pace.user_id.or(pace.course_section_id).unwrap_or(pace.course_id);
+    let context_type = if pace.user_id.is_some() {
+        "Enrollment"
+    } else if pace.course_section_id.is_some() {
+        "Section"
+    } else {
+        "Course"
+    };
+    let weighting = decode_assignments_weighting(pace.assignments_weighting.as_deref())?;
+
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(pace.id));
+    obj.insert("course_id".into(), json!(pace.course_id));
+    obj.insert("course_section_id".into(), json!(pace.course_section_id));
+    obj.insert("user_id".into(), json!(pace.user_id));
+    obj.insert("workflow_state".into(), json!(pace.workflow_state));
+    obj.insert("exclude_weekends".into(), json!(pace.weekends_excluded(skip_selected_days)));
+    obj.insert("selected_days_to_skip".into(), json!(pace.selected_days_to_skip));
+    obj.insert("hard_end_dates".into(), json!(pace.hard_end_dates));
+    obj.insert("created_at".into(), fmt_opt_time(pace.created_at));
+    obj.insert("updated_at".into(), fmt_opt_time(pace.updated_at));
+    obj.insert("published_at".into(), fmt_opt_time(pace.published_at));
+    obj.insert("root_account_id".into(), json!(pace.root_account_id));
+    obj.insert("modules".into(), Value::Array(modules_json));
+    obj.insert("context_id".into(), json!(context_id));
+    obj.insert("assignments_weighting".into(), weighting);
+    obj.insert("time_to_complete_calendar_days".into(), json!(pace.time_to_complete_calendar_days.unwrap_or(0)));
+    obj.insert("context_type".into(), json!(context_type));
+    obj.insert("start_date".into(), Value::String(fmt_time(start_dt)));
+    obj.insert("start_date_context".into(), json!(start_ctx));
+    obj.insert(
+        "end_date".into(),
+        end_date.map_or(Value::Null, |d| Value::String(fmt_date_midnight_utc(d))),
+    );
+    obj.insert("end_date_context".into(), json!(end_ctx));
+    Ok(Value::Object(obj))
+}
+
+/// `CoursePacing::PaceContextsPresenter.applied_pace_for`.
+pub fn applied_pace_json(
+    pace: &CoursePaceRow,
+    course: &CourseRow,
+    sections_by_id: &HashMap<i64, String>,
+    users_by_id: &HashMap<i64, Option<String>>,
+    duration_sums: &HashMap<i64, i64>,
+) -> Value {
+    let (name, kind) = if let Some(uid) = pace.user_id {
+        (users_by_id.get(&uid).and_then(|n| n.clone()), "StudentEnrollment")
+    } else if let Some(sid) = pace.course_section_id {
+        (sections_by_id.get(&sid).cloned(), "Section")
+    } else {
+        (course.name.clone(), "Course")
+    };
+    let duration = duration_sums.get(&pace.id).copied().unwrap_or(0) + 1;
+    let mut obj = Map::new();
+    obj.insert("name".into(), json!(name));
+    obj.insert("type".into(), json!(kind));
+    obj.insert("duration".into(), json!(duration));
+    obj.insert("last_modified".into(), fmt_opt_time(pace.published_at));
+    Value::Object(obj)
+}
+
+/// `CoursePacing::PaceContextsPresenter.as_json`.
+pub fn pace_context_json(
+    name: Option<&str>,
+    kind: &'static str,
+    item_id: i64,
+    associated_section_count: Option<i64>,
+    associated_student_count: Option<i64>,
+    applied_pace: Option<Value>,
+    on_pace: Option<bool>,
+) -> Value {
+    let mut obj = Map::new();
+    obj.insert("name".into(), json!(name));
+    obj.insert("type".into(), json!(kind));
+    obj.insert("item_id".into(), json!(item_id));
+    obj.insert("associated_section_count".into(), json!(associated_section_count));
+    obj.insert("associated_student_count".into(), json!(associated_student_count));
+    obj.insert("applied_pace".into(), applied_pace.unwrap_or(Value::Null));
+    obj.insert("on_pace".into(), json!(on_pace));
+    Value::Object(obj)
+}
+
+/// `BlackoutDate#as_json(include_root: false)`.
+pub fn blackout_date_json(bd: &BlackoutDateRow) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(bd.id));
+    obj.insert("context_type".into(), json!(bd.context_type));
+    obj.insert("context_id".into(), json!(bd.context_id));
+    obj.insert("start_date".into(), json!(fmt_date(bd.start_date)));
+    obj.insert("end_date".into(), json!(fmt_date(bd.end_date)));
+    obj.insert("event_title".into(), json!(bd.event_title));
+    obj.insert("created_at".into(), Value::String(fmt_time(bd.created_at)));
+    obj.insert("updated_at".into(), Value::String(fmt_time(bd.updated_at)));
+    obj.insert("root_account_id".into(), json!(bd.root_account_id));
+    Value::Object(obj)
+}
+
+/// `CalendarEvent#as_json(include_root: false)`.
+pub fn calendar_event_json(ce: &CalendarEventRow) -> Value {
+    let mut obj = Map::new();
+    obj.insert("id".into(), json!(ce.id));
+    obj.insert("title".into(), json!(ce.title));
+    obj.insert("description".into(), json!(ce.description));
+    obj.insert("location_name".into(), json!(ce.location_name));
+    obj.insert("location_address".into(), json!(ce.location_address));
+    obj.insert("start_at".into(), fmt_opt_time(ce.start_at));
+    obj.insert("end_at".into(), fmt_opt_time(ce.end_at));
+    obj.insert("context_id".into(), json!(ce.context_id));
+    obj.insert("context_type".into(), json!(ce.context_type));
+    obj.insert("workflow_state".into(), json!(ce.workflow_state));
+    obj.insert("created_at".into(), Value::String(fmt_time(ce.created_at)));
+    obj.insert("updated_at".into(), Value::String(fmt_time(ce.updated_at)));
+    obj.insert("user_id".into(), json!(ce.user_id));
+    obj.insert("all_day".into(), json!(ce.all_day.unwrap_or(false)));
+    obj.insert("all_day_date".into(), ce.all_day_date.map_or(Value::Null, |d| json!(fmt_date(d))));
+    obj.insert("deleted_at".into(), fmt_opt_time(ce.deleted_at));
+    obj.insert("cloned_item_id".into(), json!(ce.cloned_item_id));
+    obj.insert("context_code".into(), json!(ce.context_code));
+    obj.insert("migration_id".into(), json!(ce.migration_id));
+    obj.insert("time_zone_edited".into(), json!(ce.time_zone_edited.as_deref().unwrap_or("")));
+    obj.insert("parent_calendar_event_id".into(), json!(ce.parent_calendar_event_id));
+    obj.insert("effective_context_code".into(), json!(ce.effective_context_code));
+    obj.insert("participants_per_appointment".into(), json!(ce.participants_per_appointment));
+    obj.insert("override_participants_per_appointment".into(), json!(ce.override_participants_per_appointment));
+    obj.insert("comments".into(), json!(ce.comments));
+    obj.insert("timetable_code".into(), json!(ce.timetable_code));
+    obj.insert("web_conference_id".into(), json!(ce.web_conference_id));
+    obj.insert("root_account_id".into(), json!(ce.root_account_id));
+    obj.insert("important_dates".into(), json!(ce.important_dates));
+    obj.insert("rrule".into(), json!(ce.rrule));
+    obj.insert("series_uuid".into(), json!(ce.series_uuid));
+    obj.insert("series_head".into(), json!(ce.series_head));
+    obj.insert("blackout_date".into(), json!(ce.blackout_date));
+    Value::Object(obj)
+}
+
+/// `Api::V1::Progress#progress_json`.
+pub fn progress_json(p: &ProgressRow, origin: &str) -> Result<Value, Fallback> {
+    let pending = matches!(p.workflow_state.as_str(), "queued" | "running" | "waiting_for_external_tool");
+    let results = if !pending {
+        if let Some(raw) = p.results.as_deref().filter(|s| !s.trim().is_empty()) {
+            let docs = yaml_rust2::YamlLoader::load_from_str(raw).map_err(|_| Fallback("progress results yaml"))?;
+            match docs.into_iter().next() {
+                None | Some(Yaml::Null) => None,
+                Some(y) => Some(yaml_to_json(&y)?),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let progress = canvas_jobs::progress::Progress {
+        id: p.id,
+        context_id: p.context_id,
+        context_type: p.context_type.clone(),
+        user_id: p.user_id,
+        tag: p.tag.clone(),
+        completion: p.completion,
+        delayed_job_id: p.delayed_job_id.clone(),
+        workflow_state: p.workflow_state.clone(),
+        created_at: p.created_at,
+        updated_at: p.updated_at,
+        message: p.message.clone(),
+        results: p.results.clone(),
+    };
+    Ok(progress.json(results, origin))
+}
+
+fn yaml_to_json(y: &Yaml) -> Result<Value, Fallback> {
+    match y {
+        Yaml::Null => Ok(Value::Null),
+        Yaml::Boolean(b) => Ok(json!(b)),
+        Yaml::Integer(i) => Ok(json!(i)),
+        Yaml::Real(s) => s.parse::<f64>().map(|f| json!(f)).map_err(|_| Fallback("yaml float")),
+        Yaml::String(s) => Ok(json!(s)),
+        Yaml::Array(a) => a.iter().map(yaml_to_json).collect::<Result<Vec<_>, _>>().map(Value::Array),
+        Yaml::Hash(h) => {
+            let mut m = Map::new();
+            for (k, v) in h {
+                let Some(ks) = k.as_str() else {
+                    return Err(Fallback("non-string yaml key"));
+                };
+                let key = ks.strip_prefix(':').unwrap_or(ks).to_string();
+                m.insert(key, yaml_to_json(v)?);
+            }
+            Ok(Value::Object(m))
+        }
+        _ => Err(Fallback("unsupported yaml value")),
+    }
+}

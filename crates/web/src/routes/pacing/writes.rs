@@ -1,0 +1,762 @@
+//! Write and calculation endpoints for `pacing`:
+//! - `PUT /api/v1/courses/:course_id/blackout_dates` (`blackout_dates#bulk_update`)
+//! - `POST /api/v1/courses/:course_id/course_pacing/compress_dates` (`course_paces#compress_dates`)
+//! - `POST /api/v1/courses/:course_id/course_pacing` (`course_paces#create`)
+//! - `PUT /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#update`)
+//! - `DELETE /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#destroy`)
+
+use std::collections::{HashMap, HashSet};
+
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_db::pacing_rows::{
+    self as db, BlackoutDateInput, CoursePaceRow, CourseRow, PaceModuleItemWriteInput, PaceWriteInput,
+};
+use chrono::{NaiveDate, NaiveDateTime};
+use serde_json::{Map, Value, json};
+
+use super::compress::{self, CompressItem, DateConfig};
+use super::presenter::{
+    PaceItemModel, PaceModel, TagBundle, blackout_date_json, course_pace_json, fmt_date_midnight_utc,
+    pace_start_and_end_dates,
+};
+use super::{Outcome, authorize_course, course_flags, ensure_pacing_enabled, ensure_utc_course, find_course};
+use crate::api::{ApiError, Call, Fallback, Param};
+
+/// Parse a date string as Ruby `Date.parse` handles ISO dates (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS...`).
+fn parse_date(raw: &str) -> Option<NaiveDate> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    NaiveDate::parse_from_str(&s[..10], "%Y-%m-%d").ok()
+}
+
+fn parse_i64_param(p: Option<&Param>) -> Result<Option<i64>, Fallback> {
+    match p {
+        None | Some(Param::Null) => Ok(None),
+        Some(Param::Str(s)) if s.trim().is_empty() => Ok(None),
+        Some(other) => {
+            let t = other.text().ok_or(Fallback("non-scalar id param"))?;
+            let id = t.parse::<i64>().map_err(|_| Fallback("non-numeric id param"))?;
+            Ok(Some(id))
+        }
+    }
+}
+
+fn parse_bool_param(p: Option<&Param>, default: bool) -> Result<bool, Fallback> {
+    match p {
+        None | Some(Param::Null) => Ok(default),
+        Some(Param::Bool(b)) => Ok(*b),
+        Some(other) => match other.text().map(str::to_ascii_lowercase).as_deref() {
+            Some("true" | "1" | "t" | "yes" | "y" | "on") => Ok(true),
+            Some("false" | "0" | "f" | "no" | "n" | "off") => Ok(false),
+            Some("") => Ok(default),
+            _ => Err(Fallback("non-boolean param")),
+        },
+    }
+}
+
+/// `PUT /api/v1/courses/:course_id/blackout_dates` (`blackout_dates#bulk_update`).
+pub async fn blackout_dates_bulk_update(call: Call, raw_course: String) -> Outcome {
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = authorize_course(&call, &course, &["manage_course_content_edit"]).await? {
+        return Ok(res);
+    }
+
+    let Some(Param::List(incoming_raw)) = call.params.value("blackout_dates") else {
+        return Err(Fallback("missing or non-array blackout_dates param"));
+    };
+
+    let mut parsed = Vec::with_capacity(incoming_raw.len());
+    for item in incoming_raw {
+        let Param::Hash(_) = item else {
+            return Err(Fallback("non-object blackout_date item"));
+        };
+        let id = parse_i64_param(item.get("id"))?;
+        let start_str = item.get("start_date").and_then(Param::text).ok_or(Fallback("blackout_date validation"))?;
+        let end_str = item.get("end_date").and_then(Param::text).ok_or(Fallback("blackout_date validation"))?;
+        let title = item.get("event_title").and_then(Param::text).ok_or(Fallback("blackout_date validation"))?;
+        if title.is_empty() || title.chars().count() > 255 {
+            return Err(Fallback("blackout_date validation"));
+        }
+        let start_date = parse_date(start_str).ok_or(Fallback("blackout_date date parse"))?;
+        let end_date = parse_date(end_str).ok_or(Fallback("blackout_date date parse"))?;
+        if end_date < start_date {
+            return Err(Fallback("blackout_date validation"));
+        }
+        parsed.push(BlackoutDateInput {
+            id,
+            start_date,
+            end_date,
+            event_title: title.to_string(),
+        });
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let existing = db::course_blackout_dates(pool, course.id).await?;
+    let incoming_ids: HashSet<i64> = parsed.iter().filter_map(|d| d.id).collect();
+    let delete_ids: Vec<i64> = existing
+        .iter()
+        .map(|d| d.id)
+        .filter(|id| !incoming_ids.contains(id))
+        .collect();
+    let updates: Vec<BlackoutDateInput> = parsed.iter().filter(|d| d.id.is_some()).cloned().collect();
+    let creates: Vec<BlackoutDateInput> = parsed.into_iter().filter(|d| d.id.is_none()).collect();
+
+    let now = call.ctx.clock.now_naive();
+    let Some(final_rows) =
+        db::bulk_update_blackout_dates(pool, course.id, course.root_account_id, &delete_ids, &updates, &creates, now)
+            .await?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let json_rows: Vec<Value> = final_rows.iter().map(blackout_date_json).collect();
+    Ok(call.json(Value::Array(json_rows)))
+}
+
+struct ParsedPaceParams {
+    course_section_id: Option<i64>,
+    user_id: Option<i64>,
+    end_date: Option<NaiveDate>,
+    exclude_weekends: bool,
+    hard_end_dates: bool,
+    workflow_state: Option<String>,
+    time_to_complete_calendar_days: Option<i32>,
+    selected_days_to_skip: Option<Vec<String>>,
+    assignments_weighting: Option<String>,
+    items: Option<Vec<ParsedItemParam>>,
+    start_date_override: Option<NaiveDate>,
+}
+
+struct ParsedItemParam {
+    id: Option<i64>,
+    module_item_id: i64,
+    duration: i32,
+    root_account_id: Option<i64>,
+}
+
+fn parse_pace_params(call: &Call, allow_item_id: bool) -> Result<ParsedPaceParams, Fallback> {
+    let cp = call.params.value("course_pace").ok_or(Fallback("missing course_pace param"))?;
+    let Param::Hash(_) = cp else {
+        return Err(Fallback("non-object course_pace param"));
+    };
+
+    let mut course_section_id = parse_i64_param(cp.get("course_section_id"))?;
+    let mut user_id = parse_i64_param(cp.get("user_id"))?;
+
+    // `set_context_ids_in`
+    let context_id = parse_i64_param(cp.get("context_id"))?;
+    let context_type = cp.get("context_type").and_then(Param::text).filter(|s| !s.is_empty());
+    if let (Some(cid), Some(ct)) = (context_id, context_type) {
+        if ct == "Section" {
+            course_section_id = Some(cid);
+        } else if ct == "Enrollment" {
+            user_id = Some(cid);
+        }
+    }
+
+    let end_date = match cp.get("end_date") {
+        None | Some(Param::Null) => None,
+        Some(Param::Str(s)) if s.trim().is_empty() => None,
+        Some(other) => {
+            let s = other.text().ok_or(Fallback("non-string end_date"))?;
+            Some(parse_date(s).ok_or(Fallback("unparseable end_date"))?)
+        }
+    };
+
+    let start_date_override = match cp.get("start_date") {
+        None | Some(Param::Null) => None,
+        Some(Param::Str(s)) if s.trim().is_empty() => None,
+        Some(other) => {
+            let s = other.text().ok_or(Fallback("non-string start_date"))?;
+            Some(parse_date(s).ok_or(Fallback("unparseable start_date"))?)
+        }
+    };
+
+    let exclude_weekends = parse_bool_param(cp.get("exclude_weekends"), true)?;
+    let hard_end_dates = parse_bool_param(cp.get("hard_end_dates"), false)?;
+
+    let workflow_state = cp
+        .get("workflow_state")
+        .and_then(Param::text)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let time_to_complete_calendar_days = match parse_i64_param(cp.get("time_to_complete_calendar_days"))? {
+        Some(n) => Some(i32::try_from(n).map_err(|_| Fallback("time_to_complete_calendar_days overflow"))?),
+        None => None,
+    };
+
+    let selected_days_to_skip = match cp.get("selected_days_to_skip") {
+        None | Some(Param::Null) => None,
+        Some(Param::List(list)) => {
+            let mut days = Vec::with_capacity(list.len());
+            for v in list {
+                let s = v.text().ok_or(Fallback("non-string selected_days_to_skip"))?;
+                days.push(s.to_string());
+            }
+            Some(days)
+        }
+        _ => return Err(Fallback("non-list selected_days_to_skip")),
+    };
+
+    let assignments_weighting = match cp.get("assignments_weighting") {
+        None | Some(Param::Null) => None,
+        Some(Param::List(list)) if list.is_empty() => None,
+        Some(_) => return Err(Fallback("non-empty assignments_weighting")),
+    };
+
+    let items = match cp.get("course_pace_module_items_attributes") {
+        None | Some(Param::Null) => None,
+        Some(Param::List(list)) => {
+            let mut out = Vec::with_capacity(list.len());
+            for item in list {
+                let Param::Hash(_) = item else {
+                    return Err(Fallback("non-object module item"));
+                };
+                let id = if allow_item_id { parse_i64_param(item.get("id"))? } else { None };
+                let module_item_id = parse_i64_param(item.get("module_item_id"))?
+                    .ok_or(Fallback("missing module_item_id"))?;
+                let duration = match parse_i64_param(item.get("duration"))? {
+                    Some(d) => i32::try_from(d).map_err(|_| Fallback("duration overflow"))?,
+                    None => 0,
+                };
+                let root_account_id = parse_i64_param(item.get("root_account_id"))?;
+                out.push(ParsedItemParam { id, module_item_id, duration, root_account_id });
+            }
+            Some(out)
+        }
+        _ => return Err(Fallback("non-list course_pace_module_items_attributes")),
+    };
+
+    Ok(ParsedPaceParams {
+        course_section_id,
+        user_id,
+        end_date,
+        exclude_weekends,
+        hard_end_dates,
+        workflow_state,
+        time_to_complete_calendar_days,
+        selected_days_to_skip,
+        assignments_weighting,
+        items,
+        start_date_override,
+    })
+}
+
+/// `POST /api/v1/courses/:course_id/course_pacing/compress_dates` (`course_paces#compress_dates`).
+pub async fn compress_dates(call: Call, raw_course: String) -> Outcome {
+    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
+        return Err(Fallback("compress_dates with non-course context param"));
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = ensure_pacing_enabled(&call, &course) {
+        return Ok(res);
+    }
+    if let Some(res) = authorize_course(&call, &course, &["manage_course_content_edit"]).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let chain = db::account_chain(pool, course.account_id).await?;
+    ensure_utc_course(&call, &course, &chain)?;
+
+    let parsed = parse_pace_params(&call, false)?;
+    if parsed.course_section_id.is_some() && parsed.user_id.is_some() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "success": false, "errors": ["Only one of course_section_id and user_id can be given"] }),
+        )));
+    }
+
+    let items_in = parsed.items.unwrap_or_default();
+    let tag_ids: Vec<i64> = items_in.iter().map(|i| i.module_item_id).collect();
+    let tags = db::content_tags_by_ids(pool, &tag_ids).await?;
+    let bundle = TagBundle::load(pool, tags).await?;
+
+    // Validate every item is an assignable context_module tag
+    for it in &items_in {
+        let valid = bundle
+            .tags
+            .get(&it.module_item_id)
+            .is_some_and(|t| t.tag_type.as_deref() == Some("context_module"))
+            && bundle.assignment_ids.contains_key(&it.module_item_id);
+        if !valid {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "success": false, "errors": ["Course pace module items module item is not assignable"] }),
+            )));
+        }
+    }
+
+    let flags = course_flags(&call, &course).await?;
+    let term = db::find_term(pool, course.enrollment_term_id)
+        .await?
+        .ok_or(Fallback("enrollment term"))?;
+    let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
+    let now = call.ctx.clock.now_naive();
+
+    let selected_days = parsed
+        .selected_days_to_skip
+        .unwrap_or_else(|| vec!["sat".into(), "sun".into()]);
+    let pace_model = PaceModel {
+        id: None,
+        course_id: course.id,
+        course_section_id: parsed.course_section_id,
+        user_id: parsed.user_id,
+        workflow_state: parsed.workflow_state.unwrap_or_else(|| "unpublished".into()),
+        end_date: parsed.end_date,
+        exclude_weekends: parsed.exclude_weekends,
+        selected_days_to_skip: selected_days.clone(),
+        hard_end_dates: parsed.hard_end_dates,
+        created_at: None,
+        updated_at: None,
+        published_at: None,
+        root_account_id: None,
+        assignments_weighting: None,
+        time_to_complete_calendar_days: parsed.time_to_complete_calendar_days,
+        items: items_in
+            .iter()
+            .map(|i| PaceItemModel {
+                id: None,
+                duration: i.duration,
+                course_pace_id: None,
+                root_account_id: i.root_account_id,
+                module_item_id: i.module_item_id,
+            })
+            .collect(),
+    };
+
+    let (pace_start_dt, _, _, _) =
+        pace_start_and_end_dates(pool, &pace_model, &course, &term, &all_paces, now).await?;
+    let start_date = parsed.start_date_override.unwrap_or_else(|| pace_start_dt.date());
+    if let Some(end_d) = parsed.end_date {
+        if end_d < start_date {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "success": false, "errors": "End date cannot be before start date" }),
+            )));
+        }
+    }
+
+    // Collect blackout dates: DB course blackout_dates + optional param blackout_dates + calendar event blackout_dates
+    let mut blackout_ranges: Vec<(NaiveDate, NaiveDate)> = db::course_blackout_dates(pool, course.id)
+        .await?
+        .into_iter()
+        .map(|b| (b.start_date, b.end_date))
+        .collect();
+    if let Some(Param::List(extra_bds)) = call.params.value("blackout_dates") {
+        for bd in extra_bds {
+            let s = bd.get("start_date").and_then(Param::text).and_then(parse_date);
+            let e = bd.get("end_date").and_then(Param::text).and_then(parse_date);
+            if let (Some(sd), Some(ed)) = (s, e) {
+                blackout_ranges.push((sd, ed));
+            }
+        }
+    }
+    let mut context_codes: Vec<String> = chain.iter().map(|a| format!("account_{}", a.id)).collect();
+    context_codes.push(format!("course_{}", course.id));
+    for ce in db::calendar_event_blackout_dates(pool, &context_codes).await? {
+        if let (Some(s), Some(e)) = (ce.start_at, ce.end_at) {
+            blackout_ranges.push((s.date(), e.date()));
+        }
+    }
+
+    let cfg = DateConfig::build(
+        flags.skip_selected_days,
+        &selected_days,
+        parsed.exclude_weekends,
+        &blackout_ranges,
+    )?;
+
+    let mut compress_items = Vec::with_capacity(items_in.len());
+    for it in &items_in {
+        let tag = &bundle.tags[&it.module_item_id];
+        let cm_pos = tag
+            .context_module_id
+            .and_then(|cm_id| bundle.modules.get(&cm_id))
+            .and_then(|cm| cm.position)
+            .unwrap_or(0);
+        compress_items.push(CompressItem {
+            id: None,
+            module_item_id: it.module_item_id,
+            duration: it.duration,
+            module_position: cm_pos,
+            item_position: tag.position.unwrap_or(0),
+        });
+    }
+
+    let effective_end = parsed
+        .end_date
+        .or_else(|| course.conclude_at.map(|d| d.date()))
+        .or_else(|| term.end_at.map(|d| d.date()));
+
+    let compressed = compress::compress(&cfg, compress_items, false, start_date, effective_end)?;
+    let due_dates = compress::get_due_dates(&cfg, &compressed, false, start_date)?;
+
+    let mut out = Map::new();
+    for (k, d) in due_dates {
+        out.insert(k.to_string(), Value::String(fmt_date_midnight_utc(d)));
+    }
+    Ok(call.json(Value::Object(out)))
+}
+
+/// `POST /api/v1/courses/:course_id/course_pacing` (`course_paces#create`).
+pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
+    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
+        return Err(Fallback("create course_pace with non-course context param"));
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = ensure_pacing_enabled(&call, &course) {
+        return Ok(res);
+    }
+    if let Some(res) = authorize_course(&call, &course, &["manage_course_content_add"]).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let chain = db::account_chain(pool, course.account_id).await?;
+    ensure_utc_course(&call, &course, &chain)?;
+
+    let flags = course_flags(&call, &course).await?;
+    let parsed = parse_pace_params(&call, false)?;
+
+    let will_publish = if flags.draft_state {
+        parsed.workflow_state.as_deref() == Some("active")
+    } else {
+        true
+    };
+    if will_publish {
+        return Err(Fallback("CoursePace#publish delayed job (SubmissionLifecycleManager)"));
+    }
+
+    if parsed.course_section_id.is_some() && parsed.user_id.is_some() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "success": false, "errors": ["Only one of course_section_id and user_id can be given"] }),
+        )));
+    }
+
+    let items_in = parsed.items.unwrap_or_default();
+    let tag_ids: Vec<i64> = items_in.iter().map(|i| i.module_item_id).collect();
+    let tags = db::content_tags_by_ids(pool, &tag_ids).await?;
+    let bundle = TagBundle::load(pool, tags).await?;
+    for it in &items_in {
+        let valid = bundle
+            .tags
+            .get(&it.module_item_id)
+            .is_some_and(|t| t.tag_type.as_deref() == Some("context_module"))
+            && bundle.assignment_ids.contains_key(&it.module_item_id);
+        if !valid {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "success": false, "errors": ["Course pace module items module item is not assignable"] }),
+            )));
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let write_input = PaceWriteInput {
+        course_id: course.id,
+        course_section_id: parsed.course_section_id,
+        user_id: parsed.user_id,
+        workflow_state: parsed.workflow_state.unwrap_or_else(|| "unpublished".into()),
+        end_date: parsed.end_date,
+        exclude_weekends: parsed.exclude_weekends,
+        hard_end_dates: parsed.hard_end_dates,
+        root_account_id: course.root_account_id,
+        selected_days_to_skip: parsed
+            .selected_days_to_skip
+            .unwrap_or_else(|| vec!["sat".into(), "sun".into()]),
+        assignments_weighting: parsed.assignments_weighting,
+        time_to_complete_calendar_days: parsed.time_to_complete_calendar_days,
+    };
+    let item_inputs: Vec<PaceModuleItemWriteInput> = items_in
+        .into_iter()
+        .map(|i| PaceModuleItemWriteInput {
+            id: None,
+            module_item_id: i.module_item_id,
+            duration: i.duration,
+            root_account_id: i.root_account_id.unwrap_or(course.root_account_id),
+        })
+        .collect();
+
+    let created = db::create_course_pace(pool, &write_input, &item_inputs, now).await?;
+    let created_items = db::pace_module_items(pool, created.id).await?;
+    let model = PaceModel::from_row(&created, created_items);
+    let term = db::find_term(pool, course.enrollment_term_id)
+        .await?
+        .ok_or(Fallback("enrollment term"))?;
+    let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
+    let pace_json = course_pace_json(
+        pool,
+        &model,
+        &course,
+        &term,
+        &all_paces,
+        flags.skip_selected_days,
+        flags.mastery_paths,
+        now,
+    )
+    .await?;
+
+    Ok(call.json(json!({ "course_pace": pace_json, "progress": Value::Null })))
+}
+
+/// `PUT /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#update`).
+pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) -> Outcome {
+    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
+        return Err(Fallback("update course_pace with non-course context param"));
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = ensure_pacing_enabled(&call, &course) {
+        return Ok(res);
+    }
+    let pace_id = super::local_id(&call, &raw_id).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(existing) = db::find_course_pace(pool, course.id, pace_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if let Some(res) = authorize_course(&call, &course, &["manage_course_content_edit"]).await? {
+        return Ok(res);
+    }
+    if existing.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
+        return Err(Fallback("master course child pace update"));
+    }
+    let chain = db::account_chain(pool, course.account_id).await?;
+    ensure_utc_course(&call, &course, &chain)?;
+
+    let flags = course_flags(&call, &course).await?;
+    let parsed = parse_pace_params(&call, true)?;
+    let next_state = parsed
+        .workflow_state
+        .clone()
+        .unwrap_or_else(|| existing.workflow_state.clone());
+
+    let will_publish = if flags.draft_state {
+        existing.workflow_state == "active" || parsed.workflow_state.as_deref() == Some("active")
+    } else {
+        next_state == "active"
+    };
+    if will_publish {
+        return Err(Fallback("CoursePace#publish delayed job (SubmissionLifecycleManager)"));
+    }
+
+    let next_sec = parsed.course_section_id.or(existing.course_section_id);
+    let next_user = parsed.user_id.or(existing.user_id);
+    if next_sec.is_some() && next_user.is_some() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "success": false, "errors": ["Only one of course_section_id and user_id can be given"] }),
+        )));
+    }
+
+    let item_inputs = if let Some(items_in) = parsed.items {
+        let tag_ids: Vec<i64> = items_in.iter().map(|i| i.module_item_id).collect();
+        let tags = db::content_tags_by_ids(pool, &tag_ids).await?;
+        let bundle = TagBundle::load(pool, tags).await?;
+        for it in &items_in {
+            let valid = bundle
+                .tags
+                .get(&it.module_item_id)
+                .is_some_and(|t| t.tag_type.as_deref() == Some("context_module"))
+                && bundle.assignment_ids.contains_key(&it.module_item_id);
+            if !valid {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({ "success": false, "errors": ["Course pace module items module item is not assignable"] }),
+                )));
+            }
+        }
+        Some(
+            items_in
+                .into_iter()
+                .map(|i| PaceModuleItemWriteInput {
+                    id: i.id,
+                    module_item_id: i.module_item_id,
+                    duration: i.duration,
+                    root_account_id: i.root_account_id.unwrap_or(course.root_account_id),
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        None
+    };
+
+    let now = call.ctx.clock.now_naive();
+    let cp = call.params.value("course_pace");
+    let has_field = |k: &str| cp.and_then(|v| v.get(k)).is_some();
+    let write_input = PaceWriteInput {
+        course_id: course.id,
+        course_section_id: next_sec,
+        user_id: next_user,
+        workflow_state: next_state,
+        end_date: if has_field("end_date") { parsed.end_date } else { existing.end_date },
+        exclude_weekends: if has_field("exclude_weekends") {
+            parsed.exclude_weekends
+        } else {
+            existing.exclude_weekends
+        },
+        hard_end_dates: if has_field("hard_end_dates") {
+            parsed.hard_end_dates
+        } else {
+            existing.hard_end_dates
+        },
+        root_account_id: existing.root_account_id,
+        selected_days_to_skip: parsed
+            .selected_days_to_skip
+            .unwrap_or_else(|| existing.selected_days_to_skip.clone()),
+        assignments_weighting: if has_field("assignments_weighting") {
+            parsed.assignments_weighting
+        } else {
+            existing.assignments_weighting.clone()
+        },
+        time_to_complete_calendar_days: if has_field("time_to_complete_calendar_days") {
+            parsed.time_to_complete_calendar_days
+        } else {
+            existing.time_to_complete_calendar_days
+        },
+    };
+
+    let Some(updated) = db::update_course_pace(pool, existing.id, &write_input, item_inputs.as_deref(), now).await?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let updated_items = db::pace_module_items(pool, updated.id).await?;
+    let model = PaceModel::from_row(&updated, updated_items);
+    let term = db::find_term(pool, course.enrollment_term_id)
+        .await?
+        .ok_or(Fallback("enrollment term"))?;
+    let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
+    let pace_json = course_pace_json(
+        pool,
+        &model,
+        &course,
+        &term,
+        &all_paces,
+        flags.skip_selected_days,
+        flags.mastery_paths,
+        now,
+    )
+    .await?;
+
+    Ok(call.json(json!({ "course_pace": pace_json, "progress": Value::Null })))
+}
+
+/// `DELETE /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#destroy`).
+pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String) -> Outcome {
+    if call.params.has("enrollment_id") || call.params.has("course_section_id") {
+        return Err(Fallback("destroy course_pace with non-course context param"));
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if let Some(res) = ensure_pacing_enabled(&call, &course) {
+        return Ok(res);
+    }
+    let pace_id = super::local_id(&call, &raw_id).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(existing) = db::find_course_pace(pool, course.id, pace_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if let Some(res) = authorize_course(&call, &course, &["manage_course_content_delete"]).await? {
+        return Ok(res);
+    }
+    if existing.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
+        return Err(Fallback("master course child pace destroy"));
+    }
+    let chain = db::account_chain(pool, course.account_id).await?;
+    ensure_utc_course(&call, &course, &chain)?;
+
+    let is_primary = existing.workflow_state != "deleted"
+        && existing.course_section_id.is_none()
+        && existing.user_id.is_none();
+    let was_published = existing.workflow_state == "active";
+    if is_primary && was_published {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({ "success": false, "errors": "You cannot delete the default course pace." }),
+        )));
+    }
+
+    // Check if republish_paces_for_affected_enrollments would enqueue any CoursePace#publish job
+    let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
+    if was_published && has_affected_enrollments(pool, &course, &existing, &all_paces).await? {
+        return Err(Fallback("CoursePace#publish delayed job (republish_paces_for_affected_enrollments)"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let deleted = if existing.workflow_state == "deleted" {
+        existing
+    } else {
+        db::soft_delete_course_pace(pool, existing.id, now)
+            .await?
+            .ok_or(Fallback("deleted course_pace row"))?
+    };
+
+    let flags = course_flags(&call, &course).await?;
+    let term = db::find_term(pool, course.enrollment_term_id)
+        .await?
+        .ok_or(Fallback("enrollment term"))?;
+    let remaining_paces = db::course_paces_not_deleted(pool, course.id).await?;
+    let model = PaceModel::from_row(&deleted, vec![]);
+    let pace_json = course_pace_json(
+        pool,
+        &model,
+        &course,
+        &term,
+        &remaining_paces,
+        flags.skip_selected_days,
+        flags.mastery_paths,
+        now,
+    )
+    .await?;
+
+    Ok(call.json(json!({ "course_pace": pace_json })))
+}
+
+/// Checks if `CoursePace#student_enrollments` is non-empty for `pace` (after deleting `pace`).
+async fn has_affected_enrollments(
+    pool: &canvas_db::PgPool,
+    course: &CourseRow,
+    pace: &CoursePaceRow,
+    all_paces: &[CoursePaceRow],
+) -> Result<bool, sqlx::Error> {
+    let active = db::active_student_enrollments_in_course(pool, course.id).await?;
+    let user_pace_users: HashSet<i64> = all_paces
+        .iter()
+        .filter(|p| p.id != pace.id)
+        .filter_map(|p| p.user_id)
+        .collect();
+    let sec_pace_secs: HashSet<i64> = all_paces
+        .iter()
+        .filter(|p| p.id != pace.id)
+        .filter_map(|p| p.course_section_id)
+        .collect();
+
+    let affected = if let Some(uid) = pace.user_id {
+        active.iter().any(|e| e.user_id == uid)
+    } else if let Some(sid) = pace.course_section_id {
+        active
+            .iter()
+            .any(|e| e.course_section_id == sid && !user_pace_users.contains(&e.user_id))
+    } else {
+        active
+            .iter()
+            .any(|e| !user_pace_users.contains(&e.user_id) && !sec_pace_secs.contains(&e.course_section_id))
+    };
+    Ok(affected)
+}
