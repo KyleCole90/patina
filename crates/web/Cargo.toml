@@ -10,6 +10,7 @@ base64 = "0.22"
 canvas-core = { path = "../core" }
 canvas-db = { path = "../db" }
 canvas-flags = { path = "../flags" }
+canvas-jobs = { path = "../jobs" }
 canvas-policy = { path = "../policy" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 form_urlencoded = "1"
