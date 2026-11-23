@@ -1,0 +1,673 @@
+spec/apis/auth_spec.rb[1:3:1]	RSpec::Expectations::ExpectationNotMetError: Expected response to be a <3XX: redirect>, but was a <400: Bad Request>
+spec/apis/auth_spec.rb[1:3:3]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 401 for POST http://www.example.com/api/v1/courses/9368/assignments.json>.successful?` to be truthy, got false
+spec/apis/auth_spec.rb[1:5:2]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 400 for POST http://www.example.com/login/canvas>.redirect?` to be truthy, got false
+spec/apis/auth_spec.rb[1:5:3]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 400 for POST http://www.example.com/login/saml>.redirect?` to be truthy, got false
+spec/apis/auth_spec.rb[1:5:4]	RSpec::Expectations::ExpectationNotMetError: expected "http://www.example.com/login" to match /\/login\/oauth2\/confirm$/
+spec/apis/auth_spec.rb[1:5:5]	RSpec::Expectations::ExpectationNotMetError: expecting <"oauth2_provider/confirm"> but rendering with <[]>
+spec/apis/auth_spec.rb[1:5:6]	RSpec::Expectations::ExpectationNotMetError: expecting <"oauth2_provider/confirm"> but rendering with <[]>
+spec/apis/auth_spec.rb[1:5:7]	RSpec::Expectations::ExpectationNotMetError: expecting <"oauth2_provider/confirm"> but rendering with <[]>
+spec/apis/auth_spec.rb[1:5:9]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 400 for POST http://www.example.com/login/canvas>.redirect?` to be truthy, got false
+spec/apis/auth_spec.rb[1:5:10]	RSpec::Expectations::ExpectationNotMetError: expecting <"oauth2_provider/confirm"> but rendering with <[]>
+spec/apis/auth_spec.rb[1:6:3:1]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 400 for POST http://www.example.com/login/canvas>.redirect?` to be truthy, got false
+spec/apis/auth_spec.rb[1:6:3:2]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 400 for POST http://www.example.com/login/canvas>.redirect?` to be truthy, got false
+spec/apis/auth_spec.rb[1:6:4:3]	RSpec::Mocks::MockExpectationError: (#<AccessToken id: 4553, developer_key_id: 4614, user_id: 17516, last_used_at: nil, expires_at: nil, purpose: "test_key_5215ab5a", created_at: "2026-11-22 23:44:06.967785823 +0000", updated_at: "2026-11-22 23:44:06.967785823 +0000", crypted_token: "5f202067c6d8c393c8e3169fba9ae00d9224042c", token_hi
+spec/apis/auth_spec.rb[1:7:1]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/auth_spec.rb[1:7:2]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/auth_spec.rb[1:8:1]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/auth_spec.rb[1:8:2]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/auth_spec.rb[1:9:12:1]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 401 for GET http://www.example.com/api/v1/courses>.successful?` to be truthy, got false
+spec/apis/auth_spec.rb[1:9:12:2]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 401 for GET http://www.example.com/api/v1/courses>.successful?` to be truthy, got false
+spec/apis/auth_spec.rb[1:10:1]	NoMethodError: undefined method 'view_assigns' for nil
+spec/apis/auth_spec.rb[1:10:2]	NoMethodError: undefined method 'view_assigns' for nil
+spec/apis/auth_spec.rb[1:10:3]	NoMethodError: undefined method 'view_assigns' for nil
+spec/apis/lti/ims/authorization_api_spec.rb[1:1:9:1]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["canvas.school.com", "localhost", "www.example.com"]
+spec/apis/lti/ims/authorization_api_spec.rb[1:1:11:1]	RSpec::Core::MultipleExceptionError: expected the response to have status code :ok (200) but it was :bad_request (400)
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:1:1]	RSpec::Core::MultipleExceptionError: expected: {"proxy" => "value"}
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:1:2]	RSpec::Core::MultipleExceptionError: expected "application/json; charset=utf-8" to include "application/vnd.ims.lti.v2.toolproxy+json"
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: 201
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:2:2]	RSpec::Expectations::ExpectationNotMetError: expected "application/json; charset=utf-8" to include "application/vnd.ims.lti.v2.toolproxy.id+json"
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:2:3]	RSpec::Expectations::ExpectationNotMetError: expected: 400
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:2:4]	RSpec::Expectations::ExpectationNotMetError: expected: 201
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:2:5:1]	RSpec::Expectations::ExpectationNotMetError: expected: 201
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:3:1]	RSpec::Expectations::ExpectationNotMetError: expected: 201
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:4:1]	NoMethodError: undefined method 'params' for nil
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:4:3]	RSpec::Expectations::ExpectationNotMetError: expected: 201
+spec/apis/lti/ims/tool_proxy_api_spec.rb[1:4:4]	RSpec::Expectations::ExpectationNotMetError: expected: 400
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:1]	RSpec::Core::MultipleExceptionError: expected: #<Encoding:UTF-8> "application/vnd.ims.lti.v2.toolsettings.simple+json"
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:2]	RSpec::Core::MultipleExceptionError: expected: #<Encoding:UTF-8> "application/vnd.ims.lti.v2.toolsettings+json"
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:3]	RSpec::Core::MultipleExceptionError: expected the response to have a not_found status code (404) but it was 500
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:4]	RSpec::Core::MultipleExceptionError: expected the response to have status code :bad_request (400) but it was :internal_server_error (500)
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:5]	RSpec::Core::MultipleExceptionError: expected the response to have status code :bad_request (400) but it was :internal_server_error (500)
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:6:1]	RSpec::Core::MultipleExceptionError: expected: {"a" => 1, "b" => 2, "c" => 3, "link" => "setting"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:6:2]	RSpec::Core::MultipleExceptionError: expected: {"a" => 1, "b" => 2, "c" => 3, "link" => "setting"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:6:3]	RSpec::Core::MultipleExceptionError: undefined method 'find' for nil
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:6:4]	RSpec::Core::MultipleExceptionError: expected: {"a" => 1, "b" => 2, "binding" => "setting", "c" => 3, "d" => 4, "link" => "setting", "proxy" => "setting"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:6:5]	RSpec::Core::MultipleExceptionError: undefined method 'find' for nil
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:6:6]	RSpec::Core::MultipleExceptionError: expected: {"test" => "value"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:7:1]	RSpec::Core::MultipleExceptionError: expected: {"a" => 1, "b" => 2, "binding" => "setting", "d" => 4}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:7:2]	RSpec::Core::MultipleExceptionError: expected: {"a" => 1, "b" => 2, "binding" => "setting", "d" => 4}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:7:3]	RSpec::Core::MultipleExceptionError: undefined method 'find' for nil
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:7:4]	RSpec::Core::MultipleExceptionError: expected: {"a" => 1, "b" => 2, "binding" => "setting", "c" => 3, "d" => 4, "proxy" => "setting"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:7:5]	RSpec::Core::MultipleExceptionError: undefined method 'find' for nil
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:8:1]	RSpec::Core::MultipleExceptionError: expected: {"a" => 1, "c" => 3, "d" => 4, "proxy" => "setting"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:8:2]	RSpec::Core::MultipleExceptionError: expected: {"a" => 1, "c" => 3, "d" => 4, "proxy" => "setting"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:8:3]	RSpec::Core::MultipleExceptionError: undefined method 'find' for nil
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:8:4]	RSpec::Core::MultipleExceptionError: expected: {"a" => 1, "c" => 3, "d" => 4, "proxy" => "setting"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:1:8:5]	RSpec::Core::MultipleExceptionError: undefined method 'find' for nil
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:2:1]	RSpec::Core::MultipleExceptionError: expected the response to have status code :bad_request (400) but it was :internal_server_error (500)
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:2:2]	RSpec::Core::MultipleExceptionError: expected the response to have status code :bad_request (400) but it was :internal_server_error (500)
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:2:3]	RSpec::Core::MultipleExceptionError: expected: {"link" => "settings"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:2:4:1]	RSpec::Core::MultipleExceptionError: expected: {"link" => "settings"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:2:5:1]	RSpec::Core::MultipleExceptionError: expected: {"binding" => "settings"}
+spec/apis/lti/ims/tool_setting_api_spec.rb[1:2:6:1]	RSpec::Core::MultipleExceptionError: expected: {"tool_proxy" => "settings"}
+spec/apis/lti/logout_service_spec.rb[1:5]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["http://logout.notify.example.com/123", "http://logout.notify.example.com/456"]
+spec/apis/lti/logout_service_spec.rb[1:6]	RSpec::Expectations::ExpectationNotMetError: expected the response to have status code :unauthorized (401) but it was :ok (200)
+spec/apis/lti/logout_service_spec.rb[1:7]	RSpec::Mocks::MockExpectationError: (CanvasHttp).get("http://logout.notify.example.com/789")
+spec/apis/lti/originality_reports_api_spec.rb[1:4:1]	NoMethodError: undefined method 'view_assigns' for nil
+spec/apis/lti/originality_reports_api_spec.rb[1:4:9]	NoMethodError: undefined method 'view_assigns' for nil
+spec/apis/lti/originality_reports_api_spec.rb[1:4:19:2]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: copy_to_group_submissions_later!
+spec/apis/lti/originality_reports_api_spec.rb[1:4:19:3]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: copy_to_group_submissions_later!
+spec/apis/lti/tool_proxy_api_spec.rb[1:2:3:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/lti/tool_proxy_api_spec.rb[1:2:3:1:2]	RuntimeError: The request PUT http://awesome.dev/face.html was expected to execute 1 time but it executed 0 times
+spec/apis/lti/tool_proxy_api_spec.rb[1:2:3:2:1]	RuntimeError: The request DELETE http://awesome.dev/face.html was expected to execute 1 time but it executed 0 times
+spec/apis/lti/tool_proxy_api_spec.rb[1:2:4:1]	RSpec::Expectations::ExpectationNotMetError: expected: value != "73bb38c1-d79c-4520-9402-de660807031a"
+spec/apis/v1/accounts_api_spec.rb[1:5:22:2:19:1:1]	RSpec::Mocks::MockExpectationError: (MicrosoftSync::UserMapping(id: integer, root_account_id: integer, user_id: integer, aad_id: string, created_at: datetime, updated_at: datetime, needs_updating: boolean) (class)).delete_old_user_mappings_later(#<Account id: 9633, name: "root", created_at: "2026-11-22 23:35:10.221084507 +0000", updat
+spec/apis/v1/accounts_api_spec.rb[1:6:1]	RSpec::Expectations::ExpectationNotMetError: expected: {"calendar_contexts_limit" => 10, "enable_inbox_auto_response" => true, "enable_inbox_signature_block" => true}
+spec/apis/v1/admins_api_spec.rb[1:1:8]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: account_user_registration!
+spec/apis/v1/admins_api_spec.rb[1:1:10]	RSpec::Mocks::MockExpectationError: #<SisPseudonym (class)> received :for with unexpected arguments
+spec/apis/v1/announcements_api_spec.rb[1:6:1:4]	RSpec::Mocks::MockExpectationError: (Accessibility::ResourceScannerService (class)).new({resource: #<Announcement id: 940, title: "Test Announcement", message: "<h1>Title</h1><p>Content</p>...desc", sort_order_locked: false, expanded: false, expanded_locked: false, ordered_pinned_posts: []>})
+spec/apis/v1/announcements_api_spec.rb[1:7:1:4]	RSpec::Mocks::MockExpectationError: (Accessibility::ResourceScannerService (class)).new({resource: #<Announcement id: 901, title: "Test Announcement", message: "<h1>Title</h1><p>Content</p>...desc", sort_order_locked: false, expanded: false, expanded_locked: false, ordered_pinned_posts: []>})
+spec/apis/v1/assignment_groups_api_spec.rb[1:2]	NoMethodError: undefined method 'assignment_json' for nil
+spec/apis/v1/assignment_groups_api_spec.rb[1:12]	NoMethodError: undefined method 'assignment_json' for nil
+spec/apis/v1/assignment_groups_api_spec.rb[1:13]	NoMethodError: undefined method 'assignment_json' for nil
+spec/apis/v1/assignment_groups_api_spec.rb[2:4:4]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: recompute_student_scores
+spec/apis/v1/assignment_overrides_spec.rb[1:6:3:7]	RSpec::Mocks::MockExpectationError: (SubmissionLifecycleManager (class)).recompute(#<Assignment id: 3023, title: "value for title", description: "value for description", due_at: "2026-...esource_link_url: nil, lti_resource_link_title: nil, line_item_resource_id: nil, line_item_tag: nil>, hash_including(update_grades: false))
+spec/apis/v1/calendar_events_api_spec.rb[1:1:30:6:1:8]	NoMethodError: undefined method 'notification_name' for nil
+spec/apis/v1/calendar_events_api_spec.rb[1:1:40:1]	RSpec::Expectations::ExpectationNotMetError: (InstStatsd::Statsd).distributed_increment("calendar.calendar_event.create", {tags: ["enrollment_type:TeacherEnrollment", "enrollment_type:StudentEnrollment", "calendar_event_type:single"]})
+spec/apis/v1/calendar_events_api_spec.rb[1:1:40:2]	RSpec::Expectations::ExpectationNotMetError: (InstStatsd::Statsd).distributed_increment("calendar.calendar_event.create", {tags: ["enrollment_type:TeacherEnrollment", "calendar_event_type:recurring"]})
+spec/apis/v1/calendar_events_api_spec.rb[1:1:40:3]	RSpec::Expectations::ExpectationNotMetError: (InstStatsd::Statsd).distributed_increment("calendar.calendar_event.create", {tags: ["enrollment_type:TeacherEnrollment", "calendar_event_type:series"]})
+spec/apis/v1/calendar_events_api_spec.rb[1:1:44:4:4:1]	RSpec::Expectations::ExpectationNotMetError: expected: 1
+spec/apis/v1/calendar_events_api_spec.rb[1:1:50]	RSpec::Expectations::ExpectationNotMetError: expected: "http://www.example.com/courses/9187/files/1565/preview"
+spec/apis/v1/calendar_events_api_spec.rb[1:1:55:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: 1
+spec/apis/v1/calendar_events_api_spec.rb[1:2:20:1]	RSpec::Mocks::MockExpectationError: (InstStatsd::Statsd).distributed_increment("calendar.events_api.per_page_exceeded.count")
+spec/apis/v1/calendar_events_api_spec.rb[1:6:8]	RSpec::Expectations::ExpectationNotMetError: expecting <"shared/unauthorized_feed"> but rendering with <[]>
+spec/apis/v1/calendar_events_api_spec.rb[1:8:3]	RSpec::Expectations::ExpectationNotMetError: InstStatsd::Statsd received :count with unexpected arguments
+spec/apis/v1/communication_channels_api_spec.rb[1:2:1]	RSpec::Expectations::ExpectationNotMetError: (InstStatsd::Statsd).distributed_increment("communication_channels.create.skip_confirmation")
+spec/apis/v1/communication_channels_api_spec.rb[1:2:8:4:1]	RSpec::Core::MultipleExceptionError: expected: "push"
+spec/apis/v1/communication_channels_api_spec.rb[1:2:8:4:2]	RSpec::Core::MultipleExceptionError: expected: 1
+spec/apis/v1/conditional_release/stats_api_spec.rb[1:1:1:2]	RSpec::Expectations::ExpectationNotMetError: expected: [0, 1, 2]
+spec/apis/v1/conditional_release/stats_api_spec.rb[1:1:1:3]	RSpec::Expectations::ExpectationNotMetError: expected: [0, 1, 2]
+spec/apis/v1/conditional_release/stats_api_spec.rb[1:1:2:4]	RSpec::Expectations::ExpectationNotMetError: expected: [1, 2, 3]
+spec/apis/v1/conferences_api_spec.rb[1:3:1]	RSpec::Core::MultipleExceptionError: expected the response to have status code :accepted (202) but it was :internal_server_error (500)
+spec/apis/v1/conferences_api_spec.rb[1:3:2]	RSpec::Core::MultipleExceptionError: expected the response to have status code :unauthorized (401) but it was :internal_server_error (500)
+spec/apis/v1/conferences_api_spec.rb[1:3:3]	RSpec::Core::MultipleExceptionError: expected the response to have status code :unprocessable_content (422) but it was :internal_server_error (500)
+spec/apis/v1/content_exports_api_controller_spec.rb[1:7:3:6]	RSpec::Expectations::ExpectationNotMetError: expected "http://www.example.com/files/1726/download?download_frd=1" to include "some-school.beta.instructure.com"
+spec/apis/v1/content_migrations_api_spec.rb[1:3:2]	RSpec::Expectations::ExpectationNotMetError: expected: "running"
+spec/apis/v1/content_migrations_api_spec.rb[1:3:3]	RSpec::Expectations::ExpectationNotMetError: expected: "pre_processing"
+spec/apis/v1/content_migrations_api_spec.rb[1:3:11:1]	ActiveRecord::RecordNotFound: Couldn't find ContentMigration without an ID
+spec/apis/v1/content_migrations_api_spec.rb[1:3:12:1]	ActiveRecord::RecordNotFound: Couldn't find ContentMigration without an ID
+spec/apis/v1/content_migrations_api_spec.rb[1:5:1]	RSpec::Expectations::ExpectationNotMetError: expected: [{"name" => "Common Cartridge 1.x Package", "required_settings" => [], "requires_file_upload" => true, "type" => "common_cartridge_importer"}]
+spec/apis/v1/content_migrations_api_spec.rb[1:5:3:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: [{"name" => "Common Cartridge 1.x Package", "required_settings" => [], "requires_file_upload" => true, "type" => "common_cartridge_importer"}]
+spec/apis/v1/content_migrations_api_spec.rb[1:5:3:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: [{"name" => "Common Cartridge 1.x Package", "required_settings" => [], "requires_file_upload" => true... "required_settings" => [], "requires_file_upload" => false, "type" => "context_external_tool_556"}]
+spec/apis/v1/context_module_items_api_spec.rb[1:1:20:3]	RSpec::Expectations::ExpectationNotMetError: expected "mastery paths not enabled" to match /assignment_set_id/
+spec/apis/v1/context_module_items_api_spec.rb[1:1:20:4]	RSpec::Expectations::ExpectationNotMetError: expected "mastery paths not enabled" to match /assignment/
+spec/apis/v1/context_module_items_api_spec.rb[1:1:20:5]	RSpec::Expectations::ExpectationNotMetError: expected: 404
+spec/apis/v1/context_module_items_api_spec.rb[1:1:20:6:1]	NoMethodError: undefined method 'length' for nil
+spec/apis/v1/context_module_items_api_spec.rb[1:1:20:6:2]	NoMethodError: undefined method 'length' for nil
+spec/apis/v1/context_module_items_api_spec.rb[1:1:20:6:3]	NoMethodError: undefined method 'pluck' for nil
+spec/apis/v1/context_module_items_api_spec.rb[1:1:20:6:4]	NoMethodError: undefined method 'pluck' for nil
+spec/apis/v1/context_module_items_api_spec.rb[1:2:17:1]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/v1/context_module_items_api_spec.rb[1:2:17:2]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/v1/context_modules_api_spec.rb[1:1:2:5]	RSpec::Mocks::MockExpectationError: (AssignmentVisibility::AssignmentVisibilityService (class)).visible_assignment_ids_in_course_by_user(*(any args))
+spec/apis/v1/context_modules_api_spec.rb[1:1:2:8]	RSpec::Expectations::ExpectationNotMetError: expected: [nil, 2, 0]
+spec/apis/v1/context_modules_api_spec.rb[1:1:3:6]	RSpec::Expectations::ExpectationNotMetError: expected: nil
+spec/apis/v1/conversations_api_spec.rb[1:1:5]	RSpec::Expectations::ExpectationNotMetError: expected `{"avatar_url" => "http://www.example.com/images/messages/avatar-50.png", "full_name" => "nobody@example.com", "id" => 17203, "name" => "nobody@example.com", "pronouns" => nil}.has_key?("avatar_url")` to be falsey, got true
+spec/apis/v1/conversations_api_spec.rb[1:6:5]	RSpec::Expectations::ExpectationNotMetError: InstStatsd::Statsd received :count with unexpected arguments
+spec/apis/v1/course_audit_api_spec.rb[1:4:3]	RSpec::Expectations::ExpectationNotMetError: expected: 404
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:1:1]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:1:2]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:1:3]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:1:4]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:1:5]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:1:6]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:1:7]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:2:1]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:2:2]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:2:3]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:2:4]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:1:2:5]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:2:1]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:2:2]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:2:3]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:2:4]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:2:5]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:3:1]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:3:2]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:3:3]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:3:4]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:1:3:5]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:1:1:1]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:1:1:2]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:1:1:3]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:1:1:4]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:1:1:5]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:1:1:6]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:1:2:1]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:1:2:2]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:2:1]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:2:2]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:3:1]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:3:2:3:2]	ActiveRecord::RecordNotUnique: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_course_scores"
+spec/apis/v1/course_json_spec.rb[1:1:4:1:1:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: "A"
+spec/apis/v1/course_json_spec.rb[1:1:4:1:1:1:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:199847233464565762> => 99.0
+spec/apis/v1/course_json_spec.rb[1:1:4:1:1:1:3]	RSpec::Expectations::ExpectationNotMetError: expected: "A"
+spec/apis/v1/course_json_spec.rb[1:1:4:1:1:1:4]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:199847233464565762> => 99.0
+spec/apis/v1/course_json_spec.rb[1:1:4:1:1:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: "D-"
+spec/apis/v1/course_json_spec.rb[1:1:4:1:1:2:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:179018085187977218> => 63.0
+spec/apis/v1/course_json_spec.rb[1:1:4:1:1:2:3]	RSpec::Expectations::ExpectationNotMetError: expected: "C-"
+spec/apis/v1/course_json_spec.rb[1:1:4:1:1:2:4]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:185210534675611650> => 73.0
+spec/apis/v1/course_json_spec.rb[1:1:4:1:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: "D-"
+spec/apis/v1/course_json_spec.rb[1:1:4:1:2:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:179018085187977218> => 63.0
+spec/apis/v1/course_json_spec.rb[1:1:4:1:2:3]	RSpec::Expectations::ExpectationNotMetError: expected: "C-"
+spec/apis/v1/course_json_spec.rb[1:1:4:1:2:4]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:185210534675611650> => 73.0
+spec/apis/v1/course_json_spec.rb[1:1:4:1:3:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:179018085187977218> => 63.0
+spec/apis/v1/course_json_spec.rb[1:1:4:1:3:3]	RSpec::Expectations::ExpectationNotMetError: expected: "C-"
+spec/apis/v1/course_json_spec.rb[1:1:4:1:3:4]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:185210534675611650> => 73.0
+spec/apis/v1/course_json_spec.rb[1:1:4:2:2:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: "D-"
+spec/apis/v1/course_json_spec.rb[1:1:4:2:2:1:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:179018085187977218> => 63.0
+spec/apis/v1/course_json_spec.rb[1:1:4:2:2:1:3]	RSpec::Expectations::ExpectationNotMetError: expected: "C-"
+spec/apis/v1/course_json_spec.rb[1:1:4:2:2:1:4]	RSpec::Expectations::ExpectationNotMetError: expected #<Float:185210534675611650> => 73.0
+spec/apis/v1/course_json_spec.rb[1:1:4:2:2:1:5]	KeyError: key not found: :current_period_override_grade
+spec/apis/v1/course_json_spec.rb[1:1:4:2:2:1:6]	KeyError: key not found: :current_period_override_score
+spec/apis/v1/courses_api_spec.rb[2:1:13:1:1]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_created(*(any args))
+spec/apis/v1/courses_api_spec.rb[2:1:13:1:5]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_published(*(any args))
+spec/apis/v1/courses_api_spec.rb[2:1:13:1:8]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_created(*(any args))
+spec/apis/v1/courses_api_spec.rb[2:1:13:1:13]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_created(*(any args))
+spec/apis/v1/courses_api_spec.rb[2:1:14:1:1]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_updated(*(any args))
+spec/apis/v1/courses_api_spec.rb[2:1:14:1:9]	RSpec::Expectations::ExpectationNotMetError: expected: 400
+spec/apis/v1/courses_api_spec.rb[2:1:14:1:28:5]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: any_assignment_in_closed_grading_period?
+spec/apis/v1/courses_api_spec.rb[2:1:15:1:1]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_deleted(*(any args))
+spec/apis/v1/courses_api_spec.rb[2:1:15:1:3]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_concluded(*(any args))
+spec/apis/v1/courses_api_spec.rb[2:1:15:1:4]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_concluded(*(any args))
+spec/apis/v1/courses_api_spec.rb[2:1:15:1:5]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_concluded(*(any args))
+spec/apis/v1/courses_api_spec.rb[2:1:16:1:1]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_reset(#<Course id: 9641, name: "Unnamed Course", account_id: 8648, group_weighting_scheme: nil, workflow_st...rchived_at: nil, horizon_course: false, content_library: false, career_learning_library_only: false>, anything, #<User updated_at: "2026-11-22 22:55:11.3405
+spec/apis/v1/courses_api_spec.rb[2:1:54:1:1:3:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/courses_api_spec.rb[2:1:54:1:1:3:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/courses_api_spec.rb[2:1:54:1:18]	NoMethodError: undefined method 'include?' for nil
+spec/apis/v1/courses_api_spec.rb[2:1:55:1:2]	RSpec::Mocks::MockExpectationError: (Auditors::Course (class)).record_updated(anything, anything, anything, {source: :api})
+spec/apis/v1/developer_keys_spec.rb[1:1:5]	NoMethodError: undefined method 'keys' for an instance of Array
+spec/apis/v1/developer_keys_spec.rb[1:1:6:1]	NoMethodError: undefined method 'keys' for an instance of Array
+spec/apis/v1/developer_keys_spec.rb[1:1:6:2]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/developer_keys_spec.rb[1:1:7]	NoMethodError: undefined method 'keys' for an instance of Array
+spec/apis/v1/developer_keys_spec.rb[1:1:8]	NoMethodError: undefined method 'keys' for an instance of Array
+spec/apis/v1/discussion_topics_api_spec.rb[2:31:4:2]	RSpec::Expectations::ExpectationNotMetError: expected "<link rel=\"stylesheet\" href=\"somewhere.css\">root1" not to start with "<link rel=\"stylesheet\" href=\"somewhere.css\">"
+spec/apis/v1/enrollments_api_spec.rb[1:1:1:24]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: save_without_broadcasting
+spec/apis/v1/enrollments_api_spec.rb[1:1:1:25]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: save
+spec/apis/v1/external_tools_api_spec.rb[1:1:3]	RSpec::Expectations::ExpectationNotMetError: expected true
+spec/apis/v1/external_tools_api_spec.rb[1:1:15:4]	RSpec::Expectations::ExpectationNotMetError: expected: 503
+spec/apis/v1/external_tools_api_spec.rb[1:2:11:1:1]	RSpec::Expectations::ExpectationNotMetError: expected "https://www.example.com/lti/icon" to include "www.example-beta.com"
+spec/apis/v1/external_tools_api_spec.rb[1:2:11:1:2]	RSpec::Expectations::ExpectationNotMetError: expected "https://www.example.com/lti/icon" to include "www.example-beta.com"
+spec/apis/v1/external_tools_api_spec.rb[1:2:11:1:3]	RSpec::Expectations::ExpectationNotMetError: expected "http://www.example.com/ims/lti/editor" to include "www.example-beta.com"
+spec/apis/v1/external_tools_api_spec.rb[1:2:11:1:4]	RSpec::Expectations::ExpectationNotMetError: expected "http://www.example.com/ims/lti" to include "www.example-beta.com"
+spec/apis/v1/external_tools_api_spec.rb[1:2:11:1:5]	RSpec::Expectations::ExpectationNotMetError: expected "www.example.com" to include "www.example-beta.com"
+spec/apis/v1/external_tools_api_spec.rb[1:2:11:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://www.example-beta.com/lti/launch"
+spec/apis/v1/external_tools_api_spec.rb[1:3:1:5:2]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/v1/feature_flags_api_spec.rb[1:1:2]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  [{"applies_to" => "Account", "autoexpand" => true, "beta" => true, "description" => "FRD!!", "display...=> true}, "allowed_on" => {"locked" => true}, "on" => {"locked" => false}}}, "root_opt_in" => true}]
+spec/apis/v1/feature_flags_api_spec.rb[1:1:3]	RSpec::Expectations::ExpectationNotMetError: expected #<Integer:7> => 3
+spec/apis/v1/feature_flags_api_spec.rb[1:1:4]	RSpec::Expectations::ExpectationNotMetError: expected: ["account_feature", "course_feature"]
+spec/apis/v1/feature_flags_api_spec.rb[1:1:5]	RSpec::Expectations::ExpectationNotMetError: expected: ["account_feature", "course_feature", "root_opt_in_feature"]
+spec/apis/v1/feature_flags_api_spec.rb[1:1:6:1]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["account_feature", "course_feature", "early_access_feature", "hidden_feature", "hidden_user_feature", "root_account_feature", "root_opt_in_feature", "user_feature"]
+spec/apis/v1/feature_flags_api_spec.rb[1:1:6:2]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["account_feature", "course_feature", "early_access_feature", "hidden_feature", "root_account_feature", "root_opt_in_feature"]
+spec/apis/v1/feature_flags_api_spec.rb[1:1:6:3]	NoMethodError: undefined method '[]' for nil
+spec/apis/v1/feature_flags_api_spec.rb[1:1:6:4]	NoMethodError: undefined method '[]' for nil
+spec/apis/v1/feature_flags_api_spec.rb[1:1:6:5]	NoMethodError: undefined method '[]' for nil
+spec/apis/v1/feature_flags_api_spec.rb[1:1:6:6]	NoMethodError: undefined method '[]' for nil
+spec/apis/v1/feature_flags_api_spec.rb[1:1:7:1]	RSpec::Expectations::ExpectationNotMetError: expected nil to respond to `has_key?`
+spec/apis/v1/feature_flags_api_spec.rb[1:1:8:1]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["course_feature", "early_access_feature", "hidden_feature", "hidden_user_feature", "root_account_feature", "root_opt_in_feature", "user_feature"]
+spec/apis/v1/feature_flags_api_spec.rb[1:1:9]	RSpec::Expectations::ExpectationNotMetError: expected: ["course_feature"]
+spec/apis/v1/feature_flags_api_spec.rb[1:1:10]	RSpec::Expectations::ExpectationNotMetError: expected: ["user_feature"]
+spec/apis/v1/feature_flags_api_spec.rb[1:2:2]	RSpec::Expectations::ExpectationNotMetError: expected: ["account_feature", "course_feature"]
+spec/apis/v1/feature_flags_api_spec.rb[1:3:3]	RSpec::Expectations::ExpectationNotMetError: expected true
+spec/apis/v1/feature_flags_api_spec.rb[1:3:4]	RSpec::Expectations::ExpectationNotMetError: expected: {"feature" => "user_feature", "locked" => false, "parent_state" => "allowed", "state" => "allowed", "transitions" => {"off" => {"locked" => false}, "on" => {"locked" => false}}}
+spec/apis/v1/feature_flags_api_spec.rb[1:3:5:2]	RSpec::Expectations::ExpectationNotMetError: expected: "hidden"
+spec/apis/v1/feature_flags_api_spec.rb[1:4:3]	RSpec::Expectations::ExpectationNotMetError: expected: 1
+spec/apis/v1/feature_flags_api_spec.rb[1:4:4]	RSpec::Expectations::ExpectationNotMetError: expected `#<FeatureFlag id: 1242, context_id: 9845, context_type: "Account", feature: "course_feature", state: ...04:33.140896000 +0000", updated_at: "2026-11-23 00:04:33.140896000 +0000", root_account_ids: [9845]>.enabled?` to be falsey, got true
+spec/apis/v1/feature_flags_api_spec.rb[1:4:6]	RSpec::Expectations::ExpectationNotMetError: expected: 403
+spec/apis/v1/feature_flags_api_spec.rb[1:4:7]	RSpec::Expectations::ExpectationNotMetError: expected: 403
+spec/apis/v1/feature_flags_api_spec.rb[1:4:8]	NoMethodError: undefined method 'state' for nil
+spec/apis/v1/feature_flags_api_spec.rb[1:4:9]	RSpec::Expectations::ExpectationNotMetError: expected: 403
+spec/apis/v1/feature_flags_api_spec.rb[1:4:10]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/v1/feature_flags_api_spec.rb[1:4:11:1]	RSpec::Expectations::ExpectationNotMetError: expected #<Integer:3> => 1
+spec/apis/v1/feature_flags_api_spec.rb[1:4:11:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Integer:3> => 1
+spec/apis/v1/feature_flags_api_spec.rb[1:4:11:3]	RSpec::Expectations::ExpectationNotMetError: expected #<Integer:3> => 1
+spec/apis/v1/feature_flags_api_spec.rb[1:4:11:4:1]	RSpec::Expectations::ExpectationNotMetError: expected: "hidden"
+spec/apis/v1/feature_flags_api_spec.rb[1:4:11:4:3]	RSpec::Expectations::ExpectationNotMetError: expected #<Integer:3> => 1
+spec/apis/v1/feature_flags_api_spec.rb[1:4:11:4:4]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/v1/feature_flags_api_spec.rb[1:4:11:6]	RSpec::Expectations::ExpectationNotMetError: expected `#<FeatureFlag id: 1246, context_id: 9901, context_type: "Account", feature: "hidden_feature", state: ...04:47.803390000 +0000", updated_at: "2026-11-23 00:04:47.803390000 +0000", root_account_ids: [9901]>.enabled?` to be truthy, got false
+spec/apis/v1/feature_flags_api_spec.rb[1:4:11:8]	RSpec::Expectations::ExpectationNotMetError: expected nil to respond to `enabled?`
+spec/apis/v1/feature_flags_api_spec.rb[1:4:11:9]	RSpec::Expectations::ExpectationNotMetError: expected nil to respond to `enabled?`
+spec/apis/v1/feature_flags_api_spec.rb[1:4:12:1]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 400 for PUT http://www.example.com/api/v1/accounts/9869/features/flags/early_access_feature?state=on>.forbidden?` to be truthy, got false
+spec/apis/v1/feature_flags_api_spec.rb[1:4:12:2]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 400 for PUT http://www.example.com/api/v1/accounts/9881/features/flags/early_access_feature?state=off>.successful?` to be truthy, got false
+spec/apis/v1/feature_flags_api_spec.rb[1:4:12:3]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 400 for PUT http://www.example.com/api/v1/accounts/9877/features/flags/early_access_feature?state=on>.successful?` to be truthy, got false
+spec/apis/v1/feature_flags_api_spec.rb[1:4:12:4]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 400 for PUT http://www.example.com/api/v1/accounts/9873/features/flags/early_access_feature?state=on>.successful?` to be truthy, got false
+spec/apis/v1/feature_flags_api_spec.rb[1:5:2]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/v1/feature_flags_api_spec.rb[1:5:3]	RSpec::Expectations::ExpectationNotMetError: expected: 403
+spec/apis/v1/feature_flags_api_spec.rb[1:5:4]	RSpec::Expectations::ExpectationNotMetError: expected: 200
+spec/apis/v1/feature_flags_api_spec.rb[1:5:7]	RSpec::Expectations::ExpectationNotMetError: expected: 422
+spec/apis/v1/feature_flags_api_spec.rb[1:5:8]	RSpec::Expectations::ExpectationNotMetError: expected: 404
+spec/apis/v1/feature_flags_api_spec.rb[1:6:1]	RSpec::Expectations::ExpectationNotMetError: expected: {"telepathic_navigation" => true}
+spec/apis/v1/feature_flags_api_spec.rb[1:7:1]	RSpec::Expectations::ExpectationNotMetError: expected: [{"applies_to" => "Course", "feature" => "custom_feature", "feature_flag" => {"feature" => "custom_fe...> {"off" => {"locked" => false}, "on" => {"locked" => false, "message" => "this is permanent?!"}}}}]
+spec/apis/v1/feature_flags_api_spec.rb[1:7:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: {"context_id" => 9911, "context_type" => "Course", "feature" => "custom_feature", "locked" => false, ...e" => "on", "transitions" => {"off" => {"locked" => true, "message" => "don't ever turn this off"}}}
+spec/apis/v1/feature_flags_api_spec.rb[1:7:2:2]	RSpec::Expectations::ExpectationNotMetError: expected: 403
+spec/apis/v1/feature_flags_api_spec.rb[1:8:1]	RSpec::Expectations::ExpectationNotMetError: expected `Array#size` to have changed by 1, but was changed by 0
+spec/apis/v1/feature_flags_api_spec.rb[1:8:2]	RSpec::Expectations::ExpectationNotMetError: expected `Array#size` to have changed by 1, but was changed by 0
+spec/apis/v1/feature_flags_api_spec.rb[1:8:3]	RSpec::Expectations::ExpectationNotMetError: expected `Array#size` to have changed by 1, but was changed by 0
+spec/apis/v1/feature_flags_api_spec.rb[1:8:4]	RSpec::Expectations::ExpectationNotMetError: expected `Array#size` to have changed by 1, but was changed by 0
+spec/apis/v1/files_controller_api_spec.rb[1:2:2]	ArgumentError: bad argument (expected URI object or URI string)
+spec/apis/v1/files_controller_api_spec.rb[1:2:3]	CanvasSecurity::InvalidToken: undefined method 'count' for nil
+spec/apis/v1/files_controller_api_spec.rb[1:4:1:2]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: data
+spec/apis/v1/files_controller_api_spec.rb[1:4:2:2]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: data
+spec/apis/v1/files_controller_api_spec.rb[1:4:5]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: data
+spec/apis/v1/files_controller_api_spec.rb[1:4:8]	RSpec::Expectations::ExpectationNotMetError: expected nil to include "/api/v1/canvadoc_session", but it does not respond to `include?`
+spec/apis/v1/files_controller_api_spec.rb[1:4:10:1]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: file_upload_success_callback
+spec/apis/v1/files_controller_api_spec.rb[1:4:10:2]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: file_upload_success_callback
+spec/apis/v1/files_controller_api_spec.rb[1:5:2]	RSpec::Expectations::ExpectationNotMetError: expected: 403
+spec/apis/v1/files_controller_api_spec.rb[1:5:3]	RuntimeError: got non-json
+spec/apis/v1/files_controller_api_spec.rb[1:5:4]	RSpec::Expectations::ExpectationNotMetError: expected: 201
+spec/apis/v1/files_controller_api_spec.rb[1:5:5]	RuntimeError: got non-json
+spec/apis/v1/files_controller_api_spec.rb[1:5:6]	RuntimeError: got non-json
+spec/apis/v1/files_controller_api_spec.rb[1:5:7]	RuntimeError: got non-json
+spec/apis/v1/files_controller_api_spec.rb[1:5:8]	RSpec::Expectations::ExpectationNotMetError: expected: 201
+spec/apis/v1/files_controller_api_spec.rb[1:5:9]	RuntimeError: got non-json
+spec/apis/v1/files_controller_api_spec.rb[1:5:10:1]	RuntimeError: got non-json
+spec/apis/v1/files_controller_api_spec.rb[1:5:10:2]	RuntimeError: got non-json
+spec/apis/v1/files_controller_api_spec.rb[1:5:10:3]	RuntimeError: got non-json
+spec/apis/v1/files_controller_api_spec.rb[1:5:11]	ArgumentError: bad argument (expected URI object or URI string)
+spec/apis/v1/files_controller_api_spec.rb[1:5:12]	ArgumentError: bad argument (expected URI object or URI string)
+spec/apis/v1/files_controller_api_spec.rb[1:5:13]	ArgumentError: bad argument (expected URI object or URI string)
+spec/apis/v1/files_controller_api_spec.rb[1:5:14:1]	NoMethodError: undefined method 'category' for nil
+spec/apis/v1/files_controller_api_spec.rb[1:5:15:1]	NoMethodError: undefined method 'category' for nil
+spec/apis/v1/files_controller_api_spec.rb[1:6:18:2:1]	RSpec::Mocks::MockExpectationError: (Canvas::LiveEvents).asset_access(["files", #<User updated_at: "2026-11-22 23:35:54.457792647 +0000", id: 17032, name: "nobody@example....339c", pronouns: nil, root_account_ids: [], merged_into_user_id: nil, instructure_identity_id: nil>], "files", "User", nil, {context: nil, context_membership: #<U
+spec/apis/v1/files_controller_api_spec.rb[1:9:10:1]	RSpec::Expectations::ExpectationNotMetError: expected `#<ActionDispatch::TestResponse 401 for GET http://www.example.com/api/v1/files/1725?include=enhanced_...q1vK1Fbz4yEAJ02mu-VwF0iBno98mv_gmWU-lN5yc78yDGLvGIATdRHJZXRsd_0bM7QVgzXR5YhPkwuxH2mQC6Cx6-Z8knvhEtA>.successful?` to be truthy, got false
+spec/apis/v1/files_controller_api_spec.rb[1:11:2]	RSpec::Mocks::MockExpectationError: (#<Attachment id: 1679, context_id: 16804, context_type: "User", size: 4, folder_id: 2488, content_type: "text/plain", filename: "test.txt", uuid: "i4MnNZQi0PnPraZR255BBhrcpiT87k2pOw3KsN6q", display_name: "test.txt", created_at: "2026-11-22 23:34:19.795183360 +0000", updated_at: "2026-11-22 23:34:20
+spec/apis/v1/files_controller_api_spec.rb[1:11:3]	RSpec::Mocks::MockExpectationError: (#<Attachment id: 1677, context_id: 4584, context_type: "Assignment", size: 4, folder_id: nil, content_type: "text/plain", filename: "test.txt", uuid: "YRdvlDHOHzpTqVIUPqV8Js2oUnJ6TzV8S46s458Q", display_name: "test.txt", created_at: "2026-11-22 23:34:17.397683114 +0000", updated_at: "2026-11-22 23:3
+spec/apis/v1/files_controller_api_spec.rb[1:11:4]	RSpec::Mocks::MockExpectationError: (#<Attachment id: 1681, context_id: 5, context_type: "Quizzes::QuizSubmission", size: 4, folder_id: nil, content_type: "text/plain", filename: "test.txt", uuid: "4kLwQfflOCw6XyqjkjuDDnIGlPt7JnKNwdYkwvZ7", display_name: "test.txt", created_at: "2026-11-22 23:34:21.825475484 +0000", updated_at: "2026-
+spec/apis/v1/files_controller_api_spec.rb[1:12:1:1]	RSpec::Core::MultipleExceptionError: expected: 200
+spec/apis/v1/files_controller_api_spec.rb[1:12:1:4]	RSpec::Core::MultipleExceptionError: expected: 204
+spec/apis/v1/files_controller_api_spec.rb[1:12:1:5:1]	RSpec::Core::MultipleExceptionError: expected: 200
+spec/apis/v1/files_controller_api_spec.rb[1:14:1]	RSpec::Expectations::ExpectationNotMetError: expected: {"canvas_instfs_ids" => {"/courses/9470/files/1867?wrap=1" => "doc", "/media_attachments_iframe/1869?...deo&amp;embedded=true" => "media"}, "instfs_ids" => {"/courses/9470/files/1868/preview" => "image"}}
+spec/apis/v1/files_controller_api_spec.rb[1:14:2]	RSpec::Expectations::ExpectationNotMetError: expected: {"canvas_instfs_ids" => {"/media_attachments_iframe/1865?type=video&amp;embedded=true" => "media", "/.../17052/files/1863?wrap=1" => "doc"}, "instfs_ids" => {"/users/17052/files/1864/preview" => "image"}}
+spec/apis/v1/files_controller_api_spec.rb[1:14:3]	RSpec::Expectations::ExpectationNotMetError: expected: {"canvas_instfs_ids" => {"/files/1856" => "doc", "/files/1856/download?download_frd=1" => "doc", "http://example.canvas.edu/files/1856/download" => "doc"}}
+spec/apis/v1/files_controller_api_spec.rb[1:14:5]	RSpec::Expectations::ExpectationNotMetError: expected: {"canvas_instfs_ids" => {"/courses/9462/files/1857?wrap=1" => "doc", "/media_attachments_iframe/1859?...deo&amp;embedded=true" => "media"}, "instfs_ids" => {"/courses/9462/files/1858/preview" => "image"}}
+spec/apis/v1/files_controller_api_spec.rb[1:14:6]	RSpec::Expectations::ExpectationNotMetError: expected: {"canvas_instfs_ids" => {"/courses/9473/files/1874?wrap=1" => "doc2", "/media_attachments_iframe/1876...o&amp;embedded=true" => "media2"}, "instfs_ids" => {"/courses/9473/files/1875/preview" => "image2"}}
+spec/apis/v1/files_controller_api_spec.rb[1:14:9]	RSpec::Expectations::ExpectationNotMetError: expected: {"canvas_instfs_ids" => {"/files/1877" => {"display_name" => "test.docx", "instfs_uuid" => "doc"}, "/...example.canvas.edu/files/1877/download" => {"display_name" => "test.docx", "instfs_uuid" => "doc"}}}
+spec/apis/v1/groups_api_spec.rb[1:35:30]	RSpec::Mocks::MockExpectationError: (SubmissionLifecycleManager (class)).recompute_users_for_course([21144, 21145], 11277, contain exactly 2429)
+spec/apis/v1/groups_api_spec.rb[1:35:31:6:1]	JSON::ParserError: An empty string is not a valid JSON string.
+spec/apis/v1/groups_api_spec.rb[1:37:1:1:3:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/groups_api_spec.rb[1:37:1:1:3:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/groups_api_spec.rb[1:37:1:18]	NoMethodError: undefined method 'include?' for nil
+spec/apis/v1/history_api_spec.rb[1:1:2:1]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/history_api_spec.rb[1:1:2:2]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/history_api_spec.rb[1:1:2:3]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/history_api_spec.rb[1:1:2:4]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/history_api_spec.rb[1:1:2:5]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/history_api_spec.rb[1:1:2:6]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/jobs_v2_api_spec.rb[1:4:1:3:1]	RSpec::Expectations::ExpectationNotMetError: expected: 2
+spec/apis/v1/jobs_v2_api_spec.rb[1:4:1:3:2]	RSpec::Expectations::ExpectationNotMetError: expected: 2
+spec/apis/v1/jobs_v2_api_spec.rb[1:4:1:3:3]	RSpec::Expectations::ExpectationNotMetError: expected: 3
+spec/apis/v1/jobs_v2_api_spec.rb[1:4:1:6:1]	RSpec::Expectations::ExpectationNotMetError: expected: 3
+spec/apis/v1/jobs_v2_api_spec.rb[1:4:1:7]	RSpec::Expectations::ExpectationNotMetError: expected: {"Kernel.p" => 1, "Kernel.pp" => 2}
+spec/apis/v1/live_assessments/results_api_spec.rb[1:1:1:2]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: generate_submissions_for
+spec/apis/v1/notification_preferences_api_spec.rb[1:3:1]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/notification_preferences_api_spec.rb[1:3:2]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/notification_preferences_api_spec.rb[1:4:1]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/notification_preferences_api_spec.rb[1:4:2]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/notification_preferences_api_spec.rb[1:4:3]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/notification_preferences_api_spec.rb[1:5:1]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/notification_preferences_api_spec.rb[1:5:2]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/notification_preferences_api_spec.rb[1:6:1]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/notification_preferences_api_spec.rb[1:6:2]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/notification_preferences_api_spec.rb[1:6:3]	RSpec::Expectations::ExpectationNotMetError: expected: ["notification_preferences"]
+spec/apis/v1/outcome_groups_api_spec.rb[1:7:8:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: nil
+spec/apis/v1/outcome_proficiency_api_controller_spec.rb[1:1:1:3:4:1]	ActiveRecord::RecordInvalid: Validation failed: Context has already been taken
+spec/apis/v1/outcome_proficiency_api_controller_spec.rb[1:2:1:3:4:1]	ActiveRecord::RecordInvalid: Validation failed: Context has already been taken
+spec/apis/v1/outcome_results_api_spec.rb[1:1:2:2:2]	RSpec::Expectations::ExpectationNotMetError: expected: #<Encoding:UTF-8> "﻿Student name;Student ID;Student SIS ID;new outcome result;new outcome mastery points\nUser;19685;N/A;3.0;3.0\n"
+spec/apis/v1/outcome_results_api_spec.rb[1:1:2:5:8]	RSpec::Expectations::ExpectationNotMetError: expected ["assignment_1909"] to include "assignment_1910"
+spec/apis/v1/outcomes_api_spec.rb[1:1:1:8]	NoMethodError: undefined method 'outcome_json' for nil
+spec/apis/v1/outcomes_api_spec.rb[1:1:1:9:1:1:1]	NoMethodError: undefined method 'outcome_json' for nil
+spec/apis/v1/outcomes_api_spec.rb[1:1:1:9:1:1:2]	NoMethodError: undefined method 'outcome_json' for nil
+spec/apis/v1/outcomes_api_spec.rb[1:1:1:9:1:2:1]	NoMethodError: undefined method 'outcome_json' for nil
+spec/apis/v1/outcomes_api_spec.rb[1:2:2:1]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:2:2]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:1]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:2]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:3]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:4]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:5]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:7:1]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:7:2]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:7:5]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:7:6]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:7:7]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:7:8]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:9:1:1:1]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:9:1:1:2:1]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: get_lmgb_results, get_outcome_alignments
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:9:1:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: [2410, 2411, 2412, 2413]
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:9:1:3:1]	RSpec::Expectations::ExpectationNotMetError: expected: [2428, 2429, 2430, 2431]
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:9:1:3:2]	RSpec::Expectations::ExpectationNotMetError: expected: [2433, 2434, 2435, 2436]
+spec/apis/v1/outcomes_api_spec.rb[1:2:3:9:1:4:1]	RSpec::Expectations::ExpectationNotMetError: expected: [2423, 2424, 2425, 2426]
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:1:1:1:1]	RSpec::Expectations::ExpectationNotMetError: expected "The AcademicBenchmark API is not configured (needs partner_key)" to match /needs partner_key and partner_id/i
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:1:1:1:3]	RSpec::Expectations::ExpectationNotMetError: expected "The AcademicBenchmark API is not configured (needs partner_key)" to match /needs partner_id/i
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:2:1:1:1]	RSpec::Expectations::ExpectationNotMetError: expected "The AcademicBenchmark API is not configured (needs partner_key)" to match /needs partner_key and partner_id/i
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:2:1:1:3]	RSpec::Expectations::ExpectationNotMetError: expected "The AcademicBenchmark API is not configured (needs partner_key)" to match /needs partner_id/i
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: [{"guid" => "964E0FEE-AD71-11DE-9BF2-C9169DFF4B22", "title" => "Common Core State Standards"}, {"guid...itle" => "Wyoming DOE"}, {"guid" => "913CEBC2-F1B9-11E5-862E-0938DC287387", "title" => "Yukon MOE"}]
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:1:2]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:1:3]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:1:4]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:1:5]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:1:6]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:1:7]	TypeError: no implicit conversion of String into Integer
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:2:1]	RSpec::Expectations::ExpectationNotMetError: expected `{"error" => "The AcademicBenchmark API is not configured (needs partner_key)"}.has_key?("migration_id")` to be truthy, got false
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:2:5]	RSpec::Expectations::ExpectationNotMetError: expected `{"error" => "The AcademicBenchmark API is not configured (needs partner_key)"}.has_key?("error")` to be falsey, got true
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:2:6]	RSpec::Expectations::ExpectationNotMetError: expected `{"error" => "The AcademicBenchmark API is not configured (needs partner_key)"}.has_key?("error")` to be falsey, got true
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:2:8]	RSpec::Expectations::ExpectationNotMetError: expected `{"error" => "The AcademicBenchmark API is not configured (needs partner_key)"}.has_key?("error")` to be falsey, got true
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:2:10]	RSpec::Expectations::ExpectationNotMetError: expected `{"error" => "The AcademicBenchmark API is not configured (needs partner_key)"}.has_key?("error")` to be falsey, got true
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:2:12]	RSpec::Expectations::ExpectationNotMetError: expected `{"error" => "The AcademicBenchmark API is not configured (needs partner_key)"}.has_key?("error")` to be falsey, got true
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:3:1]	RSpec::Expectations::ExpectationNotMetError: expected "The AcademicBenchmark API is not configured (needs partner_key)" to match /no content migration matching id/i
+spec/apis/v1/outcomes_import/outcomes_import_api_spec.rb[1:3:1:3:2]	RSpec::Expectations::ExpectationNotMetError: expected: 0
+spec/apis/v1/pages_api_spec.rb[1:3:4:8]	RSpec::Expectations::ExpectationNotMetError: expected: "processed content"
+spec/apis/v1/pages_api_spec.rb[1:3:5:13]	RSpec::Expectations::ExpectationNotMetError: expected: "processed content"
+spec/apis/v1/pages_api_spec.rb[1:3:5:16:1]	RSpec::Expectations::ExpectationNotMetError: expected: [583]
+spec/apis/v1/provisional_grades_api_spec.rb[1:3:4]	RSpec::Expectations::ExpectationNotMetError: expected: {"anonymous_id" => "MKRkR", "assignment_id" => 2247, "selected_provisional_grade_id" => 131}
+spec/apis/v1/provisional_grades_api_spec.rb[1:4:2:7:4]	RSpec::Mocks::MockExpectationError: (GradeCalculator (class)).recompute_final_score(*(any args))
+spec/apis/v1/pseudonyms_api_spec.rb[1:3:1:17:3]	RSpec::Expectations::ExpectationNotMetError: expected `#<Pseudonym id: 9255, user_id: 20011, account_id: 10651, workflow_state: "active", unique_id: "studen...vider_id: nil, declared_user_type: nil, unique_ids: {}, unique_id_normalized: "student@example.com">.valid_password?("new_password")` to be truthy, got false
+spec/apis/v1/quizzes/quiz_questions_api_spec.rb[1:1:1:2]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: api_user_content
+spec/apis/v1/quizzes/quiz_statistics_api_spec.rb[1:1:5]	RSpec::Expectations::ExpectationNotMetError: expected #<Integer:409> => 204
+spec/apis/v1/quizzes/quiz_submission_files_spec.rb[1:1:1:1:3:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/quizzes/quiz_submission_files_spec.rb[1:1:1:1:3:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/quizzes/quiz_submission_questions_api_spec.rb[1:1:3:1]	RSpec::Expectations::ExpectationNotMetError: expected: 2
+spec/apis/v1/quizzes/quiz_submission_questions_api_spec.rb[1:3:2:6]	RSpec::Expectations::ExpectationNotMetError: expected: 403
+spec/apis/v1/quizzes/quiz_submissions_api_spec.rb[1:4:2:3:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: 403
+spec/apis/v1/quizzes/quiz_submissions_api_spec.rb[1:5:2:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: 403
+spec/apis/v1/quizzes/quizzes_api_spec.rb[1:3:2:1]	ArgumentError: You must pass a controller to APISerializer!
+spec/apis/v1/quizzes/quizzes_api_spec.rb[1:3:3:1]	ArgumentError: You must pass a controller to APISerializer!
+spec/apis/v1/quizzes/quizzes_api_spec.rb[1:4:1:1]	ArgumentError: You must pass a controller to APISerializer!
+spec/apis/v1/quizzes/quizzes_api_spec.rb[1:6:10:2]	RSpec::Expectations::ExpectationNotMetError: expected: truthy value
+spec/apis/v1/quizzes/quizzes_api_spec.rb[1:6:11:1]	RSpec::Expectations::ExpectationNotMetError: expected false
+spec/apis/v1/quizzes_next/quizzes_api_controller_spec.rb[1:1:1:5:2]	NoMethodError: undefined method 'split' for nil
+spec/apis/v1/roles_api_spec.rb[1:3:2]	RSpec::Expectations::ExpectationNotMetError: expected: [{"available_to" => ["AccountAdmin", "TaEnrollment", "TeacherEnrollment", "StudentEnrollment", "Accou...l" => "Joy", "key" => "play_404_game", "label" => "Play 404 Games", "true_for" => ["AccountAdmin"]}]
+spec/apis/v1/roles_api_spec.rb[1:3:3:1]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["play_404_game"]
+spec/apis/v1/roles_api_spec.rb[1:3:3:2]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["fabricate_analytics"]
+spec/apis/v1/roles_api_spec.rb[1:3:3:3]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["fabricate_analytics", "view_analytics"]
+spec/apis/v1/roles_api_spec.rb[1:3:3:4]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["play_404_game"]
+spec/apis/v1/services_api_spec.rb[1:3]	RSpec::Expectations::ExpectationNotMetError: expected: {"domain" => "kaltura.example.com", "enabled" => true, "partner_id" => "100", "resource_domain" => "cdn.kaltura.example.com", "rtmp_domain" => "rtmp.kaltura.example.com"}
+spec/apis/v1/services_api_spec.rb[1:5]	RSpec::Core::MultipleExceptionError: expected: {"ks" => "new_session_id_here", "partner_id" => "100", "subp_id" => "10000", "uid" => "20290_10847"}
+spec/apis/v1/services_api_spec.rb[1:6]	RSpec::Core::MultipleExceptionError: expected: {"kaltura_setting" => {"domain" => "kaltura.example.com", "entryUrl" => "http://kaltura.example.com/i... "ks" => "new_session_id_here", "partner_id" => "100", "subp_id" => "10000", "uid" => "20293_10853"}
+spec/apis/v1/services_api_spec.rb[1:7:2]	RSpec::Expectations::ExpectationNotMetError: expected nil to an instance of FalseClass
+spec/apis/v1/services_api_spec.rb[1:7:4]	RSpec::Expectations::ExpectationNotMetError: expected ["http://localhost/dist/brandable_css/default/variables-high_contrast-9dec371ad57e3dd0396f0b2eddb6347...or-78fe5feeec.css", "http://localhost/dist/brandable_css/no_variables/bundles/fonts-ebd92a888d.css"] to all starting with "http://cdn/dist"
+spec/apis/v1/services_api_spec.rb[1:7:5]	RSpec::Expectations::ExpectationNotMetError: expected: {DEEP_LINKING_POST_MESSAGE_ORIGIN: nil, FEATURES: nil, K5_HOMEROOM_COURSE: nil, K5_SUBJECT_COURSE: ni...for_high_contrast_tinymce_editor_css: [], url_to_what_gets_loaded_inside_the_tinymce_editor_css: []}
+spec/apis/v1/services_api_spec.rb[1:7:6]	RSpec::Expectations::ExpectationNotMetError: expected {DEEP_LINKING_POST_MESSAGE_ORIGIN: "http://www.example.com", FEATURES: {a11y_checker_additional_resou...r-4377def37c.css", "http://localhost/dist/brandable_css/no_variables/bundles/fonts-ebd92a888d.css"]} to include {RICH_CONTENT_APP_HOST: (an instance of String)}
+spec/apis/v1/sis_imports_api_spec.rb[1:28]	ActionController::UrlGenerationError: No route matches {action: "index", controller: "sis_imports_api", format: "json"}, missing required keys: [:account_id]
+spec/apis/v1/smart_search_api_spec.rb[1:2:2]	NoMethodError: undefined method 'map' for nil
+spec/apis/v1/smart_search_api_spec.rb[1:2:3]	NoMethodError: undefined method 'pluck' for nil
+spec/apis/v1/smart_search_api_spec.rb[1:2:4]	RSpec::Expectations::ExpectationNotMetError: expected: "index_incomplete"
+spec/apis/v1/submission_comments_api_spec.rb[1:1:1:1:3:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/submission_comments_api_spec.rb[1:1:1:1:3:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/submission_comments_api_spec.rb[1:2:1]	RSpec::Mocks::MockExpectationError: (#<Notifier:0x00007f4314991700>).send_notification(an_instance_of(Submission), "Annotation Teacher Notification", #<Notification id: 42, name: "Annotation Teacher Notification", subject: "No Subject", category: "Tes...81141000 +0000", updated_at: "2026-11-23 00:16:18.281141000 +0000", main_link: nil
+spec/apis/v1/submission_comments_api_spec.rb[1:2:2]	RSpec::Mocks::MockExpectationError: (#<Notifier:0x00007f4314991700>).send_notification(*(any args))
+spec/apis/v1/submission_comments_api_spec.rb[1:2:3]	RSpec::Mocks::MockExpectationError: (#<Notifier:0x00007f4314991700>).send_notification(an_instance_of(Submission), "Annotation Notification", #<Notification id: 51, name: "Annotation Notification", subject: "No Subject", category: "TestImmedia...88869000 +0000", updated_at: "2026-11-23 00:16:22.088869000 +0000", main_link: nil, priori
+spec/apis/v1/submission_comments_api_spec.rb[1:2:4]	RSpec::Mocks::MockExpectationError: (#<Notifier:0x00007f4314991700>).send_notification(an_instance_of(Submission), "Annotation Notification", #<Notification id: 49, name: "Annotation Notification", subject: "No Subject", category: "TestImmedia...83500000 +0000", updated_at: "2026-11-23 00:16:20.883500000 +0000", main_link: nil, priori
+spec/apis/v1/submission_comments_api_spec.rb[1:2:7]	RSpec::Mocks::MockExpectationError: (#<Notifier:0x00007f4314991700>).send_notification(an_instance_of(Submission), "Annotation Notification", #<Notification id: 45, name: "Annotation Notification", subject: "No Subject", category: "TestImmedia...16482000 +0000", updated_at: "2026-11-23 00:16:18.916482000 +0000", main_link: nil, priori
+spec/apis/v1/submission_comments_api_spec.rb[1:2:9]	RSpec::Mocks::MockExpectationError: (#<Notifier:0x00007f4314991700>).send_notification(an_instance_of(Submission), "Annotation Notification", #<Notification id: 47, name: "Annotation Notification", subject: "No Subject", category: "TestImmedia...48510000 +0000", updated_at: "2026-11-23 00:16:19.748510000 +0000", main_link: nil, priori
+spec/apis/v1/submissions_api_spec.rb[1:23]	RSpec::Core::MultipleExceptionError: expected `#<ActionDispatch::TestResponse 500 for GET http://www.example.com/users/15932/media_download?entryId=54321&redirect=1&type=mp4>.redirect?` to be truthy, got false
+spec/apis/v1/submissions_api_spec.rb[1:29]	RSpec::Mocks::MockExpectationError: #<SisPseudonym (class)> received :for with unexpected arguments
+spec/apis/v1/submissions_api_spec.rb[1:40:2:6]	RSpec::Expectations::ExpectationNotMetError: expected: 400
+spec/apis/v1/submissions_api_spec.rb[1:82:1:8:1:1:3:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/submissions_api_spec.rb[1:82:1:8:1:1:3:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/submissions_api_spec.rb[1:82:1:8:2:2]	RSpec::Expectations::ExpectationNotMetError: expected nil to match /327997dc40/
+spec/apis/v1/submissions_api_spec.rb[1:82:1:8:11:1:1]	NoMethodError: undefined method 'match' for nil
+spec/apis/v1/submissions_api_spec.rb[1:82:1:8:11:1:2]	RSpec::Expectations::ExpectationNotMetError: expected nil to match /files\?token=.+&?/
+spec/apis/v1/submissions_api_spec.rb[1:82:1:8:11:2]	RSpec::Expectations::ExpectationNotMetError: expected: {"content_type" => "unknown/unknown", "filename" => "test", "target_url" => "http://example.com/test"}
+spec/apis/v1/submissions_api_spec.rb[1:84]	RSpec::Expectations::ExpectationNotMetError: expected nil to match /canvadoc_session/
+spec/apis/v1/submissions_api_spec.rb[1:85]	NoMethodError: undefined method 'encoding' for nil
+spec/apis/v1/submissions_api_spec.rb[1:95:3]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["ZKRXm", "qXhTP"]
+spec/apis/v1/submissions_api_spec.rb[1:95:4]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["/images/messages/avatar-50.png", "/images/messages/avatar-50.png"]
+spec/apis/v1/submissions_api_spec.rb[1:95:5]	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  [nil, nil]
+spec/apis/v1/submissions_api_spec.rb[1:95:10:6]	RSpec::Expectations::ExpectationNotMetError: expected "http://www.example.com/courses/9189/gradebook/speed_grader?assignment_id=1734&student_id=17128" to and query {anonymous_id: "Y8UqR", assignment_id: 1734}
+spec/apis/v1/submissions_api_spec.rb[1:95:10:7]	RSpec::Expectations::ExpectationNotMetError: expected: "1TdEr"
+spec/apis/v1/tabs_api_spec.rb[1:1:9]	RSpec::Expectations::ExpectationNotMetError: expected ["home", "announcements", "assignments", "discussions", "grades", "people", "pages", "files", "syllabus", "outcomes", "rubrics", "quizzes", "modules", "ai_experiences", "settings"] to include "conferences"
+spec/apis/v1/tabs_api_spec.rb[1:1:15:4]	NoMethodError: undefined method '[]' for nil
+spec/apis/v1/todo_items_api_spec.rb[1:3]	NoMethodError: undefined method 'assignment_json' for nil
+spec/apis/v1/todo_items_api_spec.rb[1:5]	NoMethodError: undefined method 'assignment_json' for nil
+spec/apis/v1/todo_items_api_spec.rb[1:6]	NoMethodError: undefined method 'assignment_json' for nil
+spec/apis/v1/todo_items_api_spec.rb[1:7]	NoMethodError: undefined method 'assignment_json' for nil
+spec/apis/v1/todo_items_api_spec.rb[1:11]	NoMethodError: undefined method 'assignment_json' for nil
+spec/apis/v1/todo_items_api_spec.rb[1:22]	RSpec::Mocks::MockExpectationError: (#<Course id: 9530, name: "Teacher Course", account_id: 9306, group_weighting_scheme: nil, workflow_state: "available", uuid: "HoI9yUgzIocrAqFRkTqu7vlLi0gdZQM0OMeY2vHG", start_at: nil, conclude_at: nil, grading_standard_id: nil, is_public: false, allow_student_wiki_edits: false, created_at: "2026-11
+spec/apis/v1/user_profiles_api_spec.rb[1:9:1]	RSpec::Expectations::ExpectationNotMetError: expected: [{"service" => "diigo", "service_user_link" => "http://www.diigo.com/user/diigo_user", "visible" => false}]
+spec/apis/v1/user_profiles_api_spec.rb[1:11]	RSpec::Mocks::MockExpectationError: #<SisPseudonym (class)> received :for with unexpected arguments
+spec/apis/v1/users_api_spec.rb[2:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: 2
+spec/apis/v1/users_api_spec.rb[2:6:2]	RSpec::Expectations::ExpectationNotMetError: expected: 1
+spec/apis/v1/users_api_spec.rb[2:6:11:2]	RSpec::Expectations::ExpectationNotMetError: expected the response to have status code :bad_request (400) but it was :ok (200)
+spec/apis/v1/users_api_spec.rb[2:6:13:3]	RSpec::Mocks::MockExpectationError: #<SisPseudonym (class)> received :for with unexpected arguments
+spec/apis/v1/users_api_spec.rb[2:7:4]	RSpec::Mocks::MockExpectationError: Exactly one instance should have received the following message(s) but didn't: send_registration_done_notification!
+spec/apis/v1/users_api_spec.rb[2:8:1:2]	RSpec::Expectations::ExpectationNotMetError: expected: "bloop@shoop.whoop"
+spec/apis/v1/users_api_spec.rb[2:13:1:1:3:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/users_api_spec.rb[2:13:1:1:3:2:1]	RSpec::Expectations::ExpectationNotMetError: expected: "https://no-bucket.s3.amazonaws.com"
+spec/apis/v1/users_api_spec.rb[2:13:1:18]	NoMethodError: undefined method 'include?' for nil
+spec/apis/v1/users_api_spec.rb[2:15:2:5]	RSpec::Expectations::ExpectationNotMetError: (InstStatsd::Statsd).distributed_increment("user.set_custom_color", {tags: ["enrollment_type:StudentEnrollment"]})
+spec/apis/v1/users_api_spec.rb[2:20:1]	RSpec::Expectations::ExpectationNotMetError: expected `nil.present?` to be truthy, got false
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:1:1]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:1:2]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:2:1]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:2:2]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:2:3]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:2:4]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:3:1]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:3:2]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:3:3]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:4:1]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:4:2]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:4:3]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:4:4]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:4:5]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:5:1]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:6:1]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:6:2]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:6:3]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:7:1]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/accessibility_checker/admin_dashboard_spec.rb[1:7:2]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-automation='toggle-scope-group'] span:contains('Assignment Groups')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-automation='toggle-scope-group'] span:contains('Assignment Groups')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-automation='toggle-scope-group'] span:contains('Assignment Groups')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-automation='toggle-scope-group'] span:contains('Assignment Groups')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:6]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-automation='toggle-scope-group'] span:contains('Assignment Groups')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:7]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-automation='toggle-scope-group'] span:contains('Assignment Groups')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:8]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-automation='toggle-scope-group'] span:contains('Assignment Groups')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:9]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-automation='toggle-scope-group'] span:contains('Assignment Groups')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:10]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :xpath, "//*[@data-automation=\"scopes-group\"]/span/span"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/account_admin_developer_keys_spec.rb[1:1:10:12]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-automation='toggle-scope-group'] span:contains('Assignment Groups')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/admin_settings_tab_spec.rb[1:4:6]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "#account_services_myplugin"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/admin_settings_tab_spec.rb[1:4:7]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "#account_services_myplugin"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/admin_settings_tab_spec.rb[1:7:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "label[for='account_external_integration_keys_external_key0']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/admin/admin_settings_tab_spec.rb[1:7:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#account_external_integration_keys_external_key0"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/announcements/announcements_teacher_spec.rb[1:1:3:1]	RSpec::Expectations::ExpectationNotMetError: expected "hello my favorite section!\n\n\nhttp://172.18.0.23:43347/courses/10131/announcements/677\n\n\n\n\n\n... change or turn off email notifications, visit:\nhttp://172.18.0.23:43347/profile/communication\n\n" to include "Hi, this is my EDITED message"
+spec/selenium/assignments/assignments_anonymous_moderated_spec.rb[1:3:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".ic-Input.grading_comment"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/assignments/assignments_anonymous_moderated_spec.rb[1:3:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".ic-Input.grading_comment"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/assignments/assignments_anonymous_moderated_spec.rb[1:4:1]	RSpec::Core::MultipleExceptionError: Validation failed: Final grader must be an instructor in this course
+spec/selenium/assignments/assignments_anonymous_moderated_spec.rb[1:4:2]	RSpec::Core::MultipleExceptionError: Validation failed: Final grader must be an instructor in this course
+spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb[1:3:1:1:5:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "#Selectable___14-list [role='option']:contains(Differentiation Tag 1)"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/assignments/assignments_create_edit_no_tray_assign_to_spec.rb[1:3:2:1:5:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "#Selectable___14-list [role='option']:contains(Differentiation Tag 1)"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/assignments/assignments_spec.rb[1:1:31:1]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x33099159d83ae1ae id="f.A3FC1D9801DB5892715E52F64FF4C833.d.B524BC8578FEFD2E0FC68AA2C9A0498D.e.7229"> to contain css "a.delete_group.disabled"
+spec/selenium/assignments/assignments_spec.rb[1:1:31:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x..fd30e2dac85d28dd6 id="f.A3FC1D9801DB5892715E52F64FF4C833.d.247F05A8405B40590F699674BF9582D3.e.7168"> to contain css "a.delete_assignment.disabled"
+spec/selenium/assignments/assignments_submissions_student_spec.rb[1:1:7]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".record_media_comment_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/assignments/assignments_submissions_student_spec.rb[1:1:8]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#media_comment_submit_button"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/assignments/assignments_submissions_student_spec.rb[1:1:9]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".record_media_comment_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/assignments/assignments_submissions_teacher_spec.rb[1:1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".media_comment_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/browser_operations/brandable_css_js_spec.rb[1:1]	RSpec::Expectations::ExpectationNotMetError: expected: "http://172.18.0.16:46379"
+spec/selenium/browser_operations/brandable_css_js_spec.rb[1:2]	RSpec::Mocks::MockExpectationError: (#<ActiveSupport::OrderedOptions {enabled: false}>).host(*(any args))
+spec/selenium/browser_operations/cdn_spec.rb[1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "link[href='http://172.18.0.13:41579/dist/brandable_css/new_styles_normal_contrast/bundles/common-b3e8ad73d3.css']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/browser_operations/communication_channels_spec.rb[1:1:6]	NoMethodError: undefined method 'subject' for nil
+spec/selenium/browser_operations/communication_channels_spec.rb[1:1:7]	RSpec::Expectations::ExpectationNotMetError: expected: 1
+spec/selenium/browser_operations/flash_notifications_spec.rb[1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#flash_message_holder .flash-message-container"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/calendar/calendar2_month_spec.rb[1:1:2:18]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x4783dbb7b10e0778 id="f.E84FFCDDA088F87C63B87EAB752874D3.d.3BFD97394963B66D52F0C0D12CFB757D.e.2046"> not to contain css ".delete_event_link"
+spec/selenium/collaborations/collaborations_form_student_spec.rb[1:1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".collaborator-picker:visible"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_student_spec.rb[1:1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".collaboration_5 .delete_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_student_spec.rb[1:1:1:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".collaboration_2 .delete_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_student_spec.rb[1:1:1:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".collaboration_1 .delete_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_student_spec.rb[1:1:1:6]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/collaborations/collaborations_form_student_spec.rb[1:1:1:7]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".available-users:visible button"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_student_spec.rb[1:1:1:8:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".collaborator-picker:visible"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_teacher_spec.rb[1:1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".collaborator-picker:visible"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_teacher_spec.rb[1:1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".collaboration_4 .delete_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_teacher_spec.rb[1:1:1:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".collaboration_5 .delete_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_teacher_spec.rb[1:1:1:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".collaboration_3 .delete_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_teacher_spec.rb[1:1:1:6]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/collaborations/collaborations_form_teacher_spec.rb[1:1:1:8]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".edit_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_teacher_spec.rb[1:1:1:9]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".available-users:visible button"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_form_teacher_spec.rb[1:1:1:10:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".collaborator-picker:visible"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_student_spec.rb[1:1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".edit_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_student_spec.rb[1:1:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".delete_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_student_spec.rb[1:1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".available-users:visible li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_student_spec.rb[1:1:1:4]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/collaborations/collaborations_teacher_spec.rb[1:1:1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "a:contains('changeable collab')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_teacher_spec.rb[1:1:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".edit_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_teacher_spec.rb[1:1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".delete_collaboration_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_teacher_spec.rb[1:1:1:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".available-users:visible li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/collaborations/collaborations_teacher_spec.rb[1:1:1:5]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/collaborations/collaborations_teacher_spec.rb[1:1:3:2]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/context_modules/context_modules_teacher_spec.rb[1:1:1:38:3]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x..fd4cd1c99fd61a156 id="f.77F2144ACFE506B7B3CE3E1B239521D4.d.3EB6E48E372EF30E0550369E658ADD56.e.3625"> not to contain jqcss ".reply_to_topic_display a"
+spec/selenium/context_modules/performance_update/context_modules_student_spec.rb[1:1:1:1:16:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".module-sequence-footer-left"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/context_modules/performance_update/context_modules_teacher_spec.rb[1:1:1:38:3]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x..f108585cf49d9266 id="f.A8E41EECB129162339383A9566782B40.d.82DFA0A8B3ECC283662698793956F5F7.e.21891"> not to contain jqcss ".reply_to_topic_display a"
+spec/selenium/context_modules/performance_update/context_modules_teacher_spec.rb[1:1:3:1]	RSpec::Expectations::ExpectationNotMetError: expected "Assignment\nassignment 1\nPublished. Click to unpublish assignment 1.\nManage assignment 1\nAssignme...ent\nassignment 2\nNov 24\n10 pts\nPublished. Click to unpublish assignment 2.\nManage assignment 2" to match "Items failed to load"
+spec/selenium/context_modules_v2/students/course_modules2_pagination_student_spec.rb[1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid='module-header-expand-toggle']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/context_modules_v2/students/course_modules2_pagination_student_spec.rb[1:2:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "button[aria-label='Expand All Modules']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/context_modules_v2/teachers/course_modules2_pagination_teacher_spec.rb[1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid='module-header-expand-toggle']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/context_modules_v2/teachers/course_modules2_teacher_spec.rb[1:4:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :xpath, "//button[.//span[text()='Add Mastery Paths']]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/conversations/conversations_search_and_select_spec.rb[1:1:2:1]	RSpec::Expectations::ExpectationNotMetError: (InstStatsd::Statsd).count("inbox.conversation.archived.react", 1)
+spec/selenium/courses/course_smart_search_spec.rb[1:1]	RSpec::Core::MultipleExceptionError: Unable to locate element: :css, "[data-testid='smart-search-heading']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/courses/course_smart_search_spec.rb[1:2]	RSpec::Core::MultipleExceptionError: Unable to locate element: :css, "[data-testid='indexing_progress']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/dashboard/dashcards_spec.rb[1:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: 1
+spec/selenium/dashboard/elementary/k5_dashboard_observer_spec.rb[1:7:1:4:1]	RSpec::Expectations::ExpectationNotMetError: expected: falsey value
+spec/selenium/discussions/discussion_topic_show_spec.rb[1:14:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid='summary-text']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/discussions/discussion_topic_show_spec.rb[1:14:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid='summary-text']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/discussions/discussion_topic_show_spec.rb[1:14:3]	RSpec::Expectations::ExpectationNotMetError: Expected #<Selenium::WebDriver::Element:0x310f1b33bfcd7dc0 id="f.3791EC34DE5B6716A4FB97BE7934C908.d.33B47BC5DA626BEF57FF781B664C6CA1.e.1323"> text to include "Sorry, the service is currently busy. Please try again later.".
+spec/selenium/discussions/discussion_topic_show_spec.rb[1:16:1]	RSpec::Expectations::ExpectationNotMetError: expected: truthy value
+spec/selenium/enrollment/self_enrollment_spec.rb[1:3:1:1:2]	RSpec::Expectations::ExpectationNotMetError: expected "Email" to include "silly id"
+spec/selenium/enrollment/self_enrollment_spec.rb[1:3:2:1:2]	RSpec::Expectations::ExpectationNotMetError: expected "Email" to include "silly id"
+spec/selenium/enrollment/self_enrollment_spec.rb[1:4:1:1:2]	RSpec::Expectations::ExpectationNotMetError: expected "Email" to include "silly id"
+spec/selenium/enrollment/self_enrollment_spec.rb[1:4:2:1:2]	RSpec::Expectations::ExpectationNotMetError: expected "Email" to include "silly id"
+spec/selenium/enrollment/self_enrollment_spec.rb[1:5:1:1:2]	RSpec::Expectations::ExpectationNotMetError: expected "Email" to include "silly id"
+spec/selenium/enrollment/self_enrollment_spec.rb[1:5:2:1:2]	RSpec::Expectations::ExpectationNotMetError: expected "Email" to include "silly id"
+spec/selenium/files/new_files_spec.rb[1:6:1]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/files/new_files_spec.rb[1:6:2]	Selenium::WebDriver::Error::TimeoutError: 
+spec/selenium/files_v2/files_spec.rb[1:1:1:2]	RSpec::Expectations::ExpectationNotMetError: expected "0 bytes of 500 MB used" to include "25 MB of 50 MB used"
+spec/selenium/grades/gradebook/gradebook_post_grades_to_sis_spec.rb[1:1:1:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x5018e4d8c73b843a id="f.B10D57771D061138E9DD91158C7BBF52.d.491AEDC89AF61AE28E0AC60B76358427.e.477"> to contain css "[data-menu-id='post_grades_feature_tool']"
+spec/selenium/grades/gradebook/gradebook_post_grades_to_sis_spec.rb[1:1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "body [data-menu-id=\"post_grades_feature_tool\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/grades/gradebook/gradebook_post_grades_to_sis_spec.rb[1:1:2:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x..fc807858e0c4bcd70 id="f.B10D57771D061138E9DD91158C7BBF52.d.8A2A290F2268F1DC29C68E38F1B967B4.e.596"> to contain css "[data-menu-id='post_grades_feature_tool']"
+spec/selenium/grades/gradebook/gradebook_post_grades_to_sis_spec.rb[1:1:2:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "body [data-menu-id=\"post_grades_feature_tool\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/grades/gradebook/gradebook_post_grades_to_sis_spec.rb[1:2:1:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x3605e43057950fc6 id="f.B10D57771D061138E9DD91158C7BBF52.d.72E3242ABE0B840069FE36856EA43A3B.e.191"> to contain css "[data-menu-id='post_grades_feature_tool']"
+spec/selenium/grades/gradebook/gradebook_post_grades_to_sis_spec.rb[1:2:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "body [data-menu-id=\"post_grades_feature_tool\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/grades/gradebook/gradebook_post_grades_to_sis_spec.rb[1:2:2:2]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x..fad17a9cf528a6302 id="f.B10D57771D061138E9DD91158C7BBF52.d.AAD93E9BE636D8597C2CA7944200E729.e.303"> to contain css "[data-menu-id='post_grades_feature_tool']"
+spec/selenium/grades/gradebook/gradebook_post_grades_to_sis_spec.rb[1:2:2:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "body [data-menu-id=\"post_grades_feature_tool\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/grades/speedgrader/speedgrader_comments_spec.rb[1:1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#media_comment_button"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/grades/speedgrader/speedgrader_quiz_submissions_spec.rb[1:1]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x2a50208c13199b00 id="f.E23A6A2728533672B3961FBD93E5F9B2.d.2046BCBB4F3F06752577C91528CEDCDA.e.260"> not to contain css "#submission_to_view"
+spec/selenium/grades/student_grades_page/student_grades_page_assignment_details_spec.rb[1:1:2:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#grade-summary-react tr"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/groups/groups_pages_student_spec.rb[1:1:9:1]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/lti/ims/asset_processor_spec.rb[1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: no such element: Unable to locate element: {"method":"css selector","selector":"#eula-accept-btn"}
+spec/selenium/lti/ims/platform_notification_service_spec.rb[1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#notification-btn"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/miscellaneous/enhanceable_content_spec.rb[1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#media_comment_0_deadbeef span.media_comment_thumbnail"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/miscellaneous/enhanceable_content_spec.rb[1:1:2:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#media_comment_0_deadbeef span.media_comment_thumbnail"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/miscellaneous/login_logout_spec.rb[1:10]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#global_nav_profile_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:1:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:1:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:1:6]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:2:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:2:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:2:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li.outcome-group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:2:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li.outcome-group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:3:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_course_outcomes_spec.rb[1:1:4:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_state_outcomes_spec.rb[1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_state_outcomes_spec.rb[1:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_state_outcomes_spec.rb[1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_state_outcomes_spec.rb[1:1:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_state_outcomes_spec.rb[1:1:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/account_admin_state_outcomes_spec.rb[1:1:7:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:5:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:5:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:5:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:5:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:6:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:6:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:6:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:6:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:7:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:7:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:7:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li.outcome-group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:7:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li.outcome-group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:1:7:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".ellipsis[title='groupage2']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:2:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_spec.rb[1:1:4:6]	RSpec::Expectations::ExpectationNotMetError: expected: 2
+spec/selenium/outcomes/outcome_student_spec.rb[1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcomes-content"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_student_spec.rb[1:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcomes-content .title"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_student_spec.rb[1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcomes-content .title"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:2:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:2:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcomes-sidebar .outcome-group[data-id = '442']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:3:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcome-level li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:3:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcome-group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:3:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcome-group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:3:4:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcomes-content"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:4:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:4:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcomes-sidebar .outcome-link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/outcome_teacher_spec.rb[1:4:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".outcomes-sidebar .outcome-group[data-id = '436']"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:1:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:1:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:1:6]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_link"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:2:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:2:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".add_outcome_group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:2:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li.outcome-group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:2:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: ".outcomes-sidebar .outcome-level:first li.outcome-group"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/outcomes/sub_account_outcomes_spec.rb[1:1:1:3:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".find_outcome"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/people/differentiation_tag_management_spec.rb[1:1:1:4:1:12]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "h2:contains('Create Tag')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/profile/profile_communications_spec.rb[1:1:7]	RSpec::Expectations::ExpectationNotMetError: expected: "immediately"
+spec/selenium/profile/profile_spec.rb[1:5:8:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :name, "sms"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/profile/profile_spec.rb[1:5:8:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :name, "sms"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/profile/profile_spec.rb[1:5:8:7]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :name, "sms"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/profile/profile_spec.rb[1:5:10]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/profile/profile_spec.rb[1:5:11]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/profile/profile_spec.rb[1:5:12]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/profile/profile_spec.rb[1:6:1:1]	Selenium::WebDriver::Error::ElementNotInteractableError: element not interactable
+spec/selenium/rcs/rce_caption_manager_spec.rb[1:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"sidebar\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_caption_manager_spec.rb[1:1:2:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"sidebar\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_caption_manager_spec.rb[1:2:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[aria-label=\"Video Options Tray\"] h3:contains(\"Caption Manager\")"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_caption_manager_spec.rb[1:2:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-testid='ClosedCaptionPanel'] *:contains('English')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_caption_manager_spec.rb[1:2:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-testid=\"ClosedCaptionPanel\"] button:contains(\"Request\")"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_caption_manager_spec.rb[1:2:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-testid=\"ClosedCaptionPanel\"] button:contains(\"Add New\")"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_caption_manager_spec.rb[1:2:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-testid=\"ClosedCaptionPanel\"] button:contains(\"Add New\")"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_caption_manager_spec.rb[1:2:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "[data-testid=\"ClosedCaptionPanel\"] button:contains(\"Request\")"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_next_spec.rb[1:1:16:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "#aria-owns_1782296041991795387895402:contains('Upload/Record Media')"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_next_spec.rb[1:1:16:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[role=menu] [role^=menuitem][title=\"Upload/Record Media\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/rcs/rce_next_spec.rb[1:1:20:3:2]	RSpec::Expectations::ExpectationNotMetError: expected false
+spec/selenium/rcs/rce_next_spec.rb[1:1:23:1]	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:0x..fca8a5fe4c38ef1a0 id="f.77E93A1910BAD0FB014D96757F7B3D7D.d.810509D455537FA4775675AA7AF32068.e.1172"> to contain css "[role^='menuitem'][title='Upload/Record Media']"
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:1]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:2]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:3]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:4]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:5]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:6]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:7]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:8]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:9]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
+spec/selenium/wiki/wiki_pages_media_spec.rb[1:2:1:10]	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "[data-testid=\"canvas-studio-player\"]"; For documentation on this error, please visit: https://www.selenium.dev/documentation/webdriver/troubleshooting/errors#nosuchelementexception
