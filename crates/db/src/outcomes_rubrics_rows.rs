@@ -657,6 +657,28 @@ pub async fn find_active_outcome_link(
         .await
 }
 
+pub async fn outcome_has_other_link_outside(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    outcome_id: i64,
+    exclude_tag_ids: &[i64],
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM content_tags \
+         WHERE tag_type = 'learning_outcome_association' \
+           AND workflow_state <> 'deleted' \
+           AND context_type = $1 AND context_id = $2 \
+           AND content_id = $3 AND NOT (id = ANY($4)))",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(outcome_id)
+    .bind(exclude_tag_ids)
+    .fetch_one(pool)
+    .await
+}
+
 pub async fn outcome_has_other_link(
     pool: &PgPool,
     context_type: &str,

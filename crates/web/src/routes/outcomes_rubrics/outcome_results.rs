@@ -1,0 +1,2469 @@
+//! `OutcomeResultsController` (`app/controllers/outcome_results_controller.rb`).
+//! - `GET  /api/v1/courses/{course_id}/outcome_rollups`
+//! - `GET  /courses/{course_id}/outcome_rollups`
+//! - `GET  /api/v1/courses/{course_id}/outcome_mastery_distribution`
+//! - `GET  /api/v1/courses/{course_id}/outcome_results`
+//! - `GET  /api/v1/courses/{course_id}/outcomes/{outcome_id}/contributing_scores`
+//! - `POST /api/v1/courses/{course_id}/assign_outcome_order`
+
+use std::collections::{HashMap, HashSet};
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_db::outcomes_rubrics_rows::{
+    self as db, AssignmentBriefRow, ContentTagRow, CourseRow, LearningOutcomeGroupRow,
+    LearningOutcomeResultRow, LearningOutcomeRow, StudentRow,
+};
+use canvas_db::outcomes_rubrics_writes as writes;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
+use canvas_serializers::user::UserArgs;
+use canvas_serializers::{Need, Rows, Unported, View};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value, json};
+
+use super::common::{
+    ContextObj, MasteryScaleOpts, Outcome, OutcomeCriterion, OutcomeJsonOpts, OutcomeRating, Perm,
+    ScopeKind, apply_rating_defaults, can_edit_outcome, iso8601_utc, json_number_f64,
+    jsonapi_meta, load_context, opt_str, opt_time, outcome_group_json, outcome_json,
+    outcome_link_json, parse_id, reject, resolved_outcome_calculation_method,
+    resolved_outcome_proficiency, scope_for_context, unauthorized,
+};
+use super::lmgb::read_lmgb_settings_from_prefs;
+use crate::api::{self, ApiError, Call, Encoding, Fallback, Page, Params};
+use crate::ctx::{Ctx, CtxError};
+use crate::{AppState, proxy};
+
+// ---- Route entrypoints ----
+
+pub async fn rollups_api(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let wants_csv = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("text/csv"));
+    let path_csv = req.uri().path().ends_with(".csv");
+    api::serve(app, req, move |call| {
+        if wants_csv || path_csv || call.params.get("format") == Some("csv") {
+            return Box::pin(async { Err(Fallback("outcome_rollups CSV export")) });
+        }
+        Box::pin(rollups(call, course_id))
+    })
+    .await
+}
+
+pub async fn rollups_html_route(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let accept = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let wants_csv = accept.contains("text/csv") || req.uri().path().ends_with(".csv");
+    api::serve(app, req, move |call| {
+        if wants_csv || call.params.get("format") == Some("csv") {
+            return Box::pin(async { Err(Fallback("outcome_rollups CSV export")) });
+        }
+        Box::pin(rollups(call, course_id))
+    })
+    .await
+}
+
+pub async fn index(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| index_action(call, course_id)).await
+}
+
+pub async fn mastery_distribution(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        mastery_distribution_action(call, course_id)
+    })
+    .await
+}
+
+pub async fn contributing_scores(
+    State(app): State<AppState>,
+    Path((course_id, outcome_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        contributing_scores_action(call, course_id, outcome_id)
+    })
+    .await
+}
+
+/// `POST /api/v1/courses/{course_id}/assign_outcome_order`
+/// Takes a raw JSON array body `[{"outcome_id": 1, "position": 0}, ...]`, so we parse the
+/// body directly instead of going through `api::serve_json` (which expects a JSON object).
+pub async fn outcome_order(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
+        return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
+    };
+    let ctx = match Ctx::build(&app, &parts).await {
+        Ok(c) => c,
+        Err(CtxError::Unsupported(w)) => {
+            return proxy::forward_parts(&app, parts, Body::from(bytes), w).await;
+        }
+        Err(e) => return e.into_response(),
+    };
+    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
+        return proxy::forward_parts(&app, parts, Body::from(bytes), "check_pending_otp").await;
+    }
+    let params = Params::from_query(parts.uri.query().unwrap_or(""));
+    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let submitted = [params.get("authenticity_token"), h("x-csrf-token")];
+    if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
+        return proxy::forward_parts(&app, parts, Body::from(bytes), "CSRF token").await;
+    }
+    let scheme = h("x-forwarded-proto").unwrap_or("http");
+    let host = h("host").unwrap_or("localhost");
+    let call = Call {
+        enc: Encoding::from_headers(&parts.headers),
+        origin: format!("{scheme}://{host}"),
+        ctx,
+        params,
+    };
+    match outcome_order_action(call, course_id, &bytes).await {
+        Ok(res) => res,
+        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+    }
+}
+
+// ---- Shared controller state & before_actions ----
+
+struct Setup {
+    ctx: ContextObj,
+    course: CourseRow,
+    me: Option<UserId>,
+    can_view_all_grades: bool,
+    outcome_groups: Vec<LearningOutcomeGroupRow>,
+    outcome_links: Vec<ContentTagRow>,
+    outcomes: Vec<LearningOutcomeRow>,
+    users: Vec<StudentRow>,
+    all_users: Vec<StudentRow>,
+    section_id: Option<i64>,
+    mastery_scales_enabled: bool,
+    scale_opts: Option<MasteryScaleOpts>,
+    new_decaying_ff: bool,
+    rollup_read_ff: bool,
+}
+
+fn validate_rollups_params(call: &Call) -> Option<Response> {
+    if let Some(agg) = call.params.get("aggregate") {
+        if agg != "course" {
+            return Some(reject(
+                call,
+                StatusCode::BAD_REQUEST,
+                "invalid aggregate parameter value",
+            ));
+        }
+    }
+    if let Some(stat) = call.params.get("aggregate_stat") {
+        if !matches!(stat, "mean" | "median") {
+            return Some(reject(
+                call,
+                StatusCode::BAD_REQUEST,
+                "invalid aggregate_stat parameter value",
+            ));
+        }
+    }
+    if let Some(sort_by) = call.params.get("sort_by") {
+        const SORTABLE: &[&str] = &[
+            "student",
+            "student_name",
+            "student_sis_id",
+            "student_integration_id",
+            "student_login_id",
+            "outcome",
+            "contributing_score",
+        ];
+        if !SORTABLE.contains(&sort_by) {
+            return Some(reject(
+                call,
+                StatusCode::BAD_REQUEST,
+                "invalid sort_by parameter value",
+            ));
+        }
+        if sort_by == "outcome" {
+            match call.params.get("sort_outcome_id") {
+                None => {
+                    return Some(reject(
+                        call,
+                        StatusCode::BAD_REQUEST,
+                        "missing required sort_outcome_id parameter value",
+                    ));
+                }
+                Some(s) if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) => {
+                    return Some(reject(
+                        call,
+                        StatusCode::BAD_REQUEST,
+                        "invalid sort_outcome_id parameter value",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if sort_by == "contributing_score" {
+            match call.params.get("sort_alignment_id") {
+                None => {
+                    return Some(reject(
+                        call,
+                        StatusCode::BAD_REQUEST,
+                        "missing required sort_alignment_id parameter value",
+                    ));
+                }
+                Some(s) => {
+                    let ok = s.len() >= 3
+                        && s.as_bytes()[0].is_ascii_uppercase()
+                        && s.as_bytes()[1] == b'_'
+                        && s.as_bytes()[2..].iter().all(|b| b.is_ascii_digit());
+                    if !ok {
+                        return Some(reject(
+                            call,
+                            StatusCode::BAD_REQUEST,
+                            "invalid sort_alignment_id parameter value",
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(order) = call.params.get("sort_order") {
+            if !matches!(order, "asc" | "desc") {
+                return Some(reject(
+                    call,
+                    StatusCode::BAD_REQUEST,
+                    "invalid sort_order parameter value",
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn validate_include_params(call: &Call) -> Option<Response> {
+    let agg = call.params.get("aggregate");
+    for inc in call.params.array("include") {
+        match inc.as_str() {
+            "courses" => {
+                if agg != Some("course") {
+                    return Some(reject(
+                        call,
+                        StatusCode::BAD_REQUEST,
+                        "can't include courses unless aggregate is 'course'",
+                    ));
+                }
+            }
+            "users" => {
+                if agg.is_some_and(|s| !s.is_empty()) {
+                    return Some(reject(
+                        call,
+                        StatusCode::BAD_REQUEST,
+                        "can't include users unless aggregate is not set",
+                    ));
+                }
+            }
+            "outcomes"
+            | "outcome_groups"
+            | "outcome_links"
+            | "outcome_paths"
+            | "alignments"
+            | "outcomes.alignments"
+            | "assignments"
+            | "alignment_distributions" => {}
+            other => {
+                return Some(reject(
+                    call,
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid include: {other}"),
+                ));
+            }
+        }
+    }
+    None
+}
+
+async fn setup_outcome_results(
+    call: &Call,
+    raw_course_id: &str,
+    route_outcome_id: Option<&str>,
+    is_rollups: bool,
+) -> Result<Result<Setup, Response>, Fallback> {
+    let ctx = match load_context(call, ScopeKind::Course, Some(raw_course_id)).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(Err(res)),
+    };
+    let course = ctx.course().unwrap().clone();
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut scope = scope_for_context(&ctx, me);
+    let mut perm = Perm::load(call, scope.clone(), &OutcomesRubricsScope::default()).await?;
+    let pool = call.ctx.app.db.default_pool();
+
+    // require_outcome_context
+    let can_view_all = perm
+        .context_grants_any(&ctx, me, &["manage_grades", "view_all_grades"])
+        .await?;
+
+    if perm
+        .account_feature_enabled(
+            call.ctx.domain_root_account.id,
+            "limit_section_visibility_in_lmgb",
+        )
+        .await?
+    {
+        return Err(Fallback("limit_section_visibility_in_lmgb"));
+    }
+
+    let raw_user_ids = call.params.array("user_ids");
+    if raw_user_ids.iter().any(|u| u.starts_with("sis_user_id:")) {
+        return Err(Fallback("sis_user_id in outcome_results user_ids"));
+    }
+
+    if !can_view_all {
+        if !call.params.has("user_ids") {
+            return Ok(Err(reject(
+                call,
+                StatusCode::FORBIDDEN,
+                "users not specified and no access to all grades",
+            )));
+        }
+        let mut uids = Vec::new();
+        for s in &raw_user_ids {
+            uids.push(parse_id(s)?);
+        }
+        uids.sort_unstable();
+        uids.dedup();
+        let enrollments = db::course_user_enrollments(pool, course.id, &uids).await?;
+        let enrolled_users: HashSet<i64> = enrollments.iter().map(|(_, u)| *u).collect();
+        if enrolled_users.len() != uids.len() {
+            return Ok(Err(reject(
+                call,
+                StatusCode::BAD_REQUEST,
+                "specified users not enrolled",
+            )));
+        }
+        scope.enrollments = enrollments.iter().map(|(eid, _)| *eid).collect();
+        let mut perm2 = Perm::load(call, scope.clone(), &OutcomesRubricsScope::default()).await?;
+        let all_readable = perm2
+            .ask(|p| {
+                enrollments.iter().all(|(eid, _)| {
+                    p.facts
+                        .group_facts
+                        .enrollments
+                        .get(eid)
+                        .is_some_and(|e| p.grants(e, me, "read_grades"))
+                })
+            })
+            .await?;
+        if !all_readable {
+            return Ok(Err(reject(
+                call,
+                StatusCode::FORBIDDEN,
+                "not authorized to read grades for specified users",
+            )));
+        }
+    }
+
+    if is_rollups {
+        if let Some(res) = validate_rollups_params(call) {
+            return Ok(Err(res));
+        }
+    }
+    if let Some(res) = validate_include_params(call) {
+        return Ok(Err(res));
+    }
+
+    // Check if Outcomes Service quiz_lti assignments exist
+    if perm
+        .account_feature_enabled(course.root_account_id, "outcome_service_results_to_canvas")
+        .await?
+        && db::course_has_quiz_lti_assignments(pool, course.id).await?
+    {
+        return Err(Fallback("outcomes_service outcome results"));
+    }
+
+    // require_outcomes
+    if call.params.has("outcome_ids") && call.params.has("outcome_group_id") {
+        return Ok(Err(reject(
+            call,
+            StatusCode::BAD_REQUEST,
+            "can't filter by both outcome_ids and outcome_group_id",
+        )));
+    }
+    let outcome_groups = db::list_context_outcome_groups(pool, Some(("Course", course.id))).await?;
+    let group_id_set: HashSet<i64> = outcome_groups.iter().map(|g| g.id).collect();
+
+    let (outcome_links, outcomes) = if let Some(oid_str) = route_outcome_id {
+        let oid = api::paginate::ruby_to_i(oid_str);
+        let links = db::course_outcome_links_by_outcome_ids(pool, course.id, &[oid]).await?;
+        let oids: Vec<i64> = links.iter().filter_map(|l| l.content_id).collect();
+        let outcomes = load_outcomes_in_link_order(pool, &links, &oids).await?;
+        if outcomes.is_empty() {
+            return Ok(Err(reject(
+                call,
+                StatusCode::BAD_REQUEST,
+                "outcome not found in this context",
+            )));
+        }
+        (links, outcomes)
+    } else if let Some(gid_str) = call.params.get("outcome_group_id") {
+        let gid = api::paginate::ruby_to_i(gid_str);
+        if !group_id_set.contains(&gid) {
+            return Ok(Err(reject(
+                call,
+                StatusCode::BAD_REQUEST,
+                "can only include an outcome group id in the outcome context",
+            )));
+        }
+        let links = db::course_outcome_links_by_group_id(pool, gid).await?;
+        let oids: Vec<i64> = links.iter().filter_map(|l| l.content_id).collect();
+        let outcomes = load_outcomes_in_link_order(pool, &links, &oids).await?;
+        (links, outcomes)
+    } else if call.params.has("outcome_ids") {
+        let mut req_oids: Vec<i64> = call
+            .params
+            .array("outcome_ids")
+            .iter()
+            .map(|s| api::paginate::ruby_to_i(s))
+            .collect();
+        req_oids.sort_unstable();
+        req_oids.dedup();
+        let links = db::course_outcome_links_by_outcome_ids(pool, course.id, &req_oids).await?;
+        let oids: Vec<i64> = links.iter().filter_map(|l| l.content_id).collect();
+        let outcomes = load_outcomes_in_link_order(pool, &links, &oids).await?;
+        if outcomes.len() != req_oids.len() {
+            return Ok(Err(reject(
+                call,
+                StatusCode::BAD_REQUEST,
+                "can only include id's of outcomes in the outcome context",
+            )));
+        }
+        (links, outcomes)
+    } else {
+        let gids: Vec<i64> = outcome_groups.iter().map(|g| g.id).collect();
+        let uid = me.map(|u| u.0).unwrap_or(0);
+        let mut ordered =
+            db::course_outcome_links_with_ordering(pool, course.id, &gids, uid).await?;
+        let oids: Vec<i64> = ordered.iter().filter_map(|l| l.content_id).collect();
+        let o_rows = db::outcomes_by_ids(pool, &oids).await?;
+        let o_map: HashMap<i64, LearningOutcomeRow> =
+            o_rows.into_iter().map(|o| (o.id, o)).collect();
+
+        let arrangement = if let Some(u) = me {
+            let prefs = db::user_preferences(pool, u.0).await?;
+            let lmgb = read_lmgb_settings_from_prefs(prefs.as_deref(), course.id)?;
+            lmgb.get("outcome_arrangement")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        } else {
+            None
+        };
+
+        match arrangement.as_deref() {
+            Some("alphabetical") => {
+                ordered.sort_by(|a, b| {
+                    let ta = a
+                        .content_id
+                        .and_then(|id| o_map.get(&id))
+                        .map(|o| o.short_description.to_lowercase())
+                        .unwrap_or_default();
+                    let tb = b
+                        .content_id
+                        .and_then(|id| o_map.get(&id))
+                        .map(|o| o.short_description.to_lowercase())
+                        .unwrap_or_default();
+                    ta.cmp(&tb)
+                });
+            }
+            Some("custom") => {
+                ordered.sort_by_key(|l| (l.user_position.unwrap_or(i32::MAX), l.id));
+            }
+            _ => {
+                ordered.sort_by_key(|l| l.id);
+            }
+        }
+
+        let links: Vec<ContentTagRow> = ordered
+            .into_iter()
+            .map(|l| ContentTagRow {
+                id: l.id,
+                content_id: l.content_id,
+                content_type: l.content_type,
+                context_id: l.context_id,
+                context_type: l.context_type,
+                title: l.title,
+                tag: l.tag,
+                tag_type: l.tag_type,
+                learning_outcome_id: l.learning_outcome_id,
+                context_code: l.context_code,
+                mastery_score: l.mastery_score,
+                rubric_association_id: l.rubric_association_id,
+                workflow_state: l.workflow_state,
+                associated_asset_id: l.associated_asset_id,
+                associated_asset_type: l.associated_asset_type,
+                root_account_id: l.root_account_id,
+            })
+            .collect();
+        let outcomes: Vec<LearningOutcomeRow> = links
+            .iter()
+            .filter_map(|l| l.content_id.and_then(|id| o_map.get(&id).cloned()))
+            .collect();
+        (links, outcomes)
+    };
+
+    // require_users
+    if call.params.has("user_ids") && call.params.has("section_id") {
+        return Ok(Err(reject(
+            call,
+            StatusCode::BAD_REQUEST,
+            "cannot specify both user_ids and section_id",
+        )));
+    }
+    let section_id = if let Some(sid_str) = call.params.get("section_id") {
+        let sid = api::paginate::ruby_to_i(sid_str);
+        if db::find_course_section(pool, course.id, sid).await?.is_none() {
+            return Ok(Err(reject(call, StatusCode::BAD_REQUEST, "invalid section id")));
+        }
+        Some(sid)
+    } else {
+        None
+    };
+
+    let mut users = db::course_all_students(pool, course.id, section_id).await?;
+    if call.params.has("user_ids") {
+        let mut wanted: Vec<i64> = Vec::new();
+        for s in &raw_user_ids {
+            wanted.push(parse_id(s)?);
+        }
+        wanted.sort_unstable();
+        wanted.dedup();
+        let wanted_set: HashSet<i64> = wanted.iter().copied().collect();
+        users.retain(|u| wanted_set.contains(&u.id));
+        if users.len() != wanted.len() {
+            return Ok(Err(reject(
+                call,
+                StatusCode::BAD_REQUEST,
+                "can only include id's of users in the outcome context",
+            )));
+        }
+    }
+
+    // Apply sort_by on users (student_sis_id / student_integration_id / student_login_id fall back)
+    if let Some(sb) = call.params.get("sort_by") {
+        let desc = call.params.get("sort_order") == Some("desc");
+        match sb {
+            "student" | "student_name" => {
+                users.sort_by(|a, b| {
+                    let ka = if sb == "student" {
+                        a.sortable_name.as_deref().unwrap_or("").to_lowercase()
+                    } else {
+                        a.name.as_deref().unwrap_or("").to_lowercase()
+                    };
+                    let kb = if sb == "student" {
+                        b.sortable_name.as_deref().unwrap_or("").to_lowercase()
+                    } else {
+                        b.name.as_deref().unwrap_or("").to_lowercase()
+                    };
+                    ka.cmp(&kb).then(a.id.cmp(&b.id))
+                });
+                if desc {
+                    users.reverse();
+                }
+            }
+            "student_sis_id" | "student_integration_id" | "student_login_id" => {
+                return Err(Fallback("outcome_results sort_by pseudonym column"));
+            }
+            _ => {}
+        }
+    } else {
+        users.sort_by_key(|u| u.id);
+    }
+
+    let mastery_scales_enabled = perm
+        .account_feature_enabled(course.root_account_id, "account_level_mastery_scales")
+        .await?
+        || perm
+            .account_feature_enabled(
+                call.ctx.domain_root_account.id,
+                "account_level_mastery_scales",
+            )
+            .await?;
+
+    let scale_opts = if mastery_scales_enabled {
+        let m = resolved_outcome_calculation_method(call, &perm, &ctx).await?;
+        let prof = resolved_outcome_proficiency(call, &perm, &ctx).await?;
+        Some(MasteryScaleOpts {
+            calculation_method: m.as_ref().map(|x| x.calculation_method.clone()),
+            calculation_int: m.and_then(|x| x.calculation_int),
+            proficiency: prof,
+        })
+    } else {
+        None
+    };
+
+    let new_decaying_ff = perm
+        .account_feature_enabled(
+            course.root_account_id,
+            "outcomes_new_decaying_average_calculation",
+        )
+        .await?;
+    let rollup_read_ff = perm.site_admin_feature_enabled("outcomes_rollup_read").await?;
+    let all_users = users.clone();
+
+    Ok(Ok(Setup {
+        ctx,
+        course,
+        me,
+        can_view_all_grades: can_view_all,
+        outcome_groups,
+        outcome_links,
+        outcomes,
+        users,
+        all_users,
+        section_id,
+        mastery_scales_enabled,
+        scale_opts,
+        new_decaying_ff,
+        rollup_read_ff,
+    }))
+}
+
+async fn load_outcomes_in_link_order(
+    pool: &canvas_db::PgPool,
+    links: &[ContentTagRow],
+    oids: &[i64],
+) -> Result<Vec<LearningOutcomeRow>, Fallback> {
+    let rows = db::outcomes_by_ids(pool, oids).await?;
+    let map: HashMap<i64, LearningOutcomeRow> = rows.into_iter().map(|o| (o.id, o)).collect();
+    Ok(links
+        .iter()
+        .filter_map(|l| l.content_id.and_then(|id| map.get(&id).cloned()))
+        .collect())
+}
+
+// ============================================================================
+// RollupScore calculation (`app/models/rollup_score.rb` & `rollup_score_aggregator_helper.rb`)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct ComputedRollupScore {
+    outcome_id: i64,
+    score: Option<f64>,
+    count: usize,
+    hide_points: bool,
+    title: Option<String>,
+    submitted_at: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, Debug)]
+struct ComputedRollup {
+    user_id: i64,
+    scores: Vec<ComputedRollupScore>,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+fn result_time_secs(r: &LearningOutcomeResultRow) -> i64 {
+    r.submitted_at
+        .or(r.assessed_at)
+        .map(|dt| dt.and_utc().timestamp())
+        .unwrap_or(0)
+}
+
+fn compute_rollup_score(
+    outcome: &LearningOutcomeRow,
+    results: &[&LearningOutcomeResultRow],
+    scale_opts: Option<&MasteryScaleOpts>,
+    new_decaying_ff: bool,
+) -> Result<ComputedRollupScore, Fallback> {
+    let crit = OutcomeCriterion::from_yaml(outcome.data.as_deref())?;
+    let (points_possible, mastery_points) = match scale_opts.and_then(|s| s.proficiency.as_ref()) {
+        Some(prof) => (prof.points_possible(), prof.mastery_points()),
+        None => (crit.points_possible, crit.mastery_points),
+    };
+    let raw_method = match scale_opts.and_then(|s| s.calculation_method.as_deref()) {
+        Some(m) if !m.is_empty() => m,
+        _ => outcome.calculation_method.as_deref().unwrap_or("highest"),
+    };
+    let calc_int = match scale_opts.and_then(|s| s.calculation_method.as_deref()) {
+        Some(m) if !m.is_empty() => scale_opts.and_then(|s| s.calculation_int),
+        _ => outcome.calculation_int,
+    };
+
+    let adjusted_method = if new_decaying_ff {
+        match raw_method {
+            "standard_decaying_average" => "decaying_average",
+            "decaying_average" | "weighted_average" => "weighted_average",
+            other => other,
+        }
+    } else {
+        match raw_method {
+            "standard_decaying_average" | "decaying_average" | "weighted_average" => {
+                "weighted_average"
+            }
+            other => other,
+        }
+    };
+
+    let result_score = |r: &LearningOutcomeResultRow| -> Option<f64> {
+        if let Some(pct) = r.percent {
+            let base = if points_possible.is_some_and(|p| p > 0.0) {
+                points_possible?
+            } else {
+                mastery_points?
+            };
+            Some(pct * base)
+        } else {
+            r.score
+        }
+    };
+
+    let scaled_score = |r: &LearningOutcomeResultRow| -> Option<f64> {
+        let is_quiz = r.artifact_type.as_deref() == Some("Quizzes::QuizSubmission");
+        if is_quiz
+            && matches!(
+                raw_method,
+                "decaying_average"
+                    | "latest"
+                    | "average"
+                    | "standard_decaying_average"
+                    | "weighted_average"
+            )
+        {
+            let mut total = 0.0;
+            let mut weighted = 0.0;
+            for lor in results {
+                if lor.association_id == r.association_id
+                    && lor.learning_outcome_id == r.learning_outcome_id
+                    && lor.association_type == r.association_type
+                {
+                    if let (Some(poss), Some(pct)) = (lor.possible, lor.percent) {
+                        total += poss;
+                        weighted += poss * pct;
+                    }
+                }
+            }
+            if total == 0.0 {
+                return None;
+            }
+            let poss = if points_possible.is_some_and(|p| p > 0.0) {
+                points_possible?
+            } else {
+                mastery_points?
+            };
+            Some((weighted / total) * poss)
+        } else {
+            result_score(r)
+        }
+    };
+
+    let mut sorted = results.to_vec();
+    sorted.sort_by_key(|r| result_time_secs(r));
+
+    let score_sets: Vec<(Option<f64>, &LearningOutcomeResultRow)> = match raw_method {
+        "decaying_average" | "standard_decaying_average" | "weighted_average" => {
+            sorted.iter().map(|&r| (scaled_score(r), r)).collect()
+        }
+        "n_mastery" | "highest" | "average" => {
+            results.iter().map(|&r| (scaled_score(r), r)).collect()
+        }
+        "latest" => match sorted.last() {
+            Some(&last) => vec![(scaled_score(last), last)],
+            None => vec![],
+        },
+        _ => results.iter().map(|&r| (scaled_score(r), r)).collect(),
+    };
+
+    let calculated: Option<(f64, Vec<&LearningOutcomeResultRow>)> = match adjusted_method {
+        "decaying_average" => {
+            // standard_decaying_average
+            let decay_rate = calc_int.unwrap_or(65) as f64;
+            let rem = 100.0 - decay_rate;
+            let scores: Vec<f64> = score_sets.iter().filter_map(|(s, _)| *s).collect();
+            let used: Vec<&LearningOutcomeResultRow> = score_sets.iter().map(|(_, r)| *r).collect();
+            if scores.is_empty() {
+                None
+            } else if scores.len() == 1 {
+                Some((round2(scores[0]), used))
+            } else {
+                let mut acc = scores[0];
+                for &s in &scores[1..] {
+                    acc = (acc * (0.01 * rem)) + (s * (0.01 * decay_rate));
+                }
+                Some((round2(acc), used))
+            }
+        }
+        "weighted_average" => {
+            // decaying_average_set (legacy)
+            let weight = calc_int.unwrap_or(65) as f64;
+            let mut sets = score_sets;
+            if let Some((latest_s, latest_r)) = sets.pop() {
+                if let Some(ls) = latest_s {
+                    if sets.is_empty() {
+                        Some((round2(ls), vec![latest_r]))
+                    } else {
+                        let older_scores: Vec<f64> = sets.iter().filter_map(|(s, _)| *s).collect();
+                        let older_avg = older_scores.iter().sum::<f64>() / older_scores.len() as f64;
+                        let score = round2(ls * (0.01 * weight) + older_avg * (0.01 * (100.0 - weight)));
+                        let mut used: Vec<&LearningOutcomeResultRow> =
+                            sets.iter().map(|(_, r)| *r).collect();
+                        used.push(latest_r);
+                        Some((score, used))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        "n_mastery" => {
+            let n = calc_int.unwrap_or(5) as usize;
+            let mp = mastery_points.unwrap_or(0.0);
+            if results.len() < n {
+                None
+            } else {
+                let qualifying: Vec<(f64, &LearningOutcomeResultRow)> = score_sets
+                    .into_iter()
+                    .filter_map(|(s, r)| s.filter(|&v| v >= mp).map(|v| (v, r)))
+                    .collect();
+                if qualifying.len() < n {
+                    None
+                } else {
+                    let sum: f64 = qualifying.iter().map(|(v, _)| *v).sum();
+                    let avg = round2(sum / qualifying.len() as f64);
+                    let used = qualifying.into_iter().map(|(_, r)| r).collect();
+                    Some((avg, used))
+                }
+            }
+        }
+        "latest" => score_sets.first().and_then(|(s, r)| s.map(|v| (round2(v), vec![*r]))),
+        "highest" => score_sets
+            .iter()
+            .filter_map(|(s, r)| s.map(|v| (v, *r)))
+            .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
+            .map(|(v, r)| (round2(v), vec![r])),
+        "average" => {
+            let scores: Vec<f64> = score_sets.iter().filter_map(|(s, _)| *s).collect();
+            if scores.is_empty() {
+                None
+            } else {
+                let avg = round2(scores.iter().sum::<f64>() / scores.len() as f64);
+                let used: Vec<&LearningOutcomeResultRow> = score_sets.iter().map(|(_, r)| *r).collect();
+                Some((avg, used))
+            }
+        }
+        _ => None,
+    };
+
+    let (score, hide_points) = match calculated {
+        Some((s, used)) => (
+            Some(s),
+            used.iter().all(|r| r.hide_points.unwrap_or(false)),
+        ),
+        None => (None, false),
+    };
+
+    // latest_result
+    let latest = results
+        .iter()
+        .max_by_key(|r| result_time_secs(r))
+        .copied();
+    let submitted_at = latest.and_then(|r| r.submitted_at.or(r.assessed_at));
+    let title = if submitted_at.is_some() {
+        latest
+            .and_then(|r| r.title.as_deref())
+            .and_then(|t| t.split(", ").nth(1))
+            .map(str::to_string)
+    } else {
+        None
+    };
+
+    Ok(ComputedRollupScore {
+        outcome_id: outcome.id,
+        score,
+        count: results.len(),
+        hide_points,
+        title,
+        submitted_at,
+    })
+}
+
+async fn filter_enrollment_status(
+    call: &Call,
+    setup: &mut Setup,
+) -> Result<(), Fallback> {
+    let excludes = call.params.array("exclude");
+    let excl_concluded = excludes.iter().any(|e| e == "concluded_enrollments");
+    let excl_inactive = excludes.iter().any(|e| e == "inactive_enrollments");
+    if !excl_concluded && !excl_inactive {
+        return Ok(());
+    }
+    let mut filters = vec!["deleted".to_string()];
+    if excl_concluded {
+        filters.push("completed".to_string());
+    }
+    if excl_inactive {
+        filters.push("inactive".to_string());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let allowed = db::course_filtered_student_ids(pool, setup.course.id, setup.section_id, &filters).await?;
+    setup.users.retain(|u| allowed.contains(&u.id));
+    setup.all_users.retain(|u| allowed.contains(&u.id));
+    Ok(())
+}
+
+async fn compute_user_rollups(
+    call: &Call,
+    setup: &mut Setup,
+    all_users: bool,
+) -> Result<(Vec<ComputedRollup>, Vec<LearningOutcomeResultRow>), Fallback> {
+    filter_enrollment_status(call, setup).await?;
+    let excludes = call.params.array("exclude");
+    let excl_missing_users = excludes.iter().any(|e| e == "missing_user_rollups");
+    let excl_missing_outcomes = excludes.iter().any(|e| e == "missing_outcome_results");
+    let pool = call.ctx.app.db.default_pool();
+
+    let target_users: Vec<StudentRow> = if all_users {
+        setup.all_users.clone()
+    } else {
+        setup.users.clone()
+    };
+    let user_ids: Vec<i64> = target_users.iter().map(|u| u.id).collect();
+    let outcome_ids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
+    let outcome_map: HashMap<i64, &LearningOutcomeRow> =
+        setup.outcomes.iter().map(|o| (o.id, o)).collect();
+
+    let includes_alignments = call.params.array("include").iter().any(|i| i == "alignments");
+    let results = if !setup.rollup_read_ff || includes_alignments {
+        db::find_outcome_results_for_course(
+            pool,
+            setup.course.id,
+            &user_ids,
+            &outcome_ids,
+            false,
+            !setup.can_view_all_grades,
+        )
+        .await?
+    } else {
+        vec![]
+    };
+
+    if setup.rollup_read_ff {
+        let stored = db::find_stored_outcome_rollups(pool, setup.course.id, &user_ids, &outcome_ids).await?;
+        let mut by_user: HashMap<i64, Vec<ComputedRollupScore>> = HashMap::new();
+        let mut user_order: Vec<i64> = Vec::new();
+        for r in stored {
+            if !by_user.contains_key(&r.user_id) {
+                user_order.push(r.user_id);
+            }
+            by_user.entry(r.user_id).or_default().push(ComputedRollupScore {
+                outcome_id: r.outcome_id,
+                score: r.aggregate_score,
+                count: r.results_count.unwrap_or(0) as usize,
+                hide_points: r.hide_points.unwrap_or(false),
+                title: r.title,
+                submitted_at: r.submitted_at,
+            });
+        }
+        let mut rollups: Vec<ComputedRollup> = user_order
+            .into_iter()
+            .map(|uid| ComputedRollup {
+                user_id: uid,
+                scores: by_user.remove(&uid).unwrap_or_default(),
+            })
+            .collect();
+
+        if !excl_missing_users {
+            let have: HashSet<i64> = rollups.iter().map(|r| r.user_id).collect();
+            for u in &target_users {
+                if !have.contains(&u.id) {
+                    rollups.push(ComputedRollup {
+                        user_id: u.id,
+                        scores: vec![],
+                    });
+                }
+            }
+        }
+        if excl_missing_outcomes {
+            let have_oids: HashSet<i64> = rollups
+                .iter()
+                .flat_map(|r| r.scores.iter().map(|s| s.outcome_id))
+                .collect();
+            setup
+                .outcome_links
+                .retain(|l| l.content_id.is_some_and(|id| have_oids.contains(&id)));
+            setup.outcomes.retain(|o| have_oids.contains(&o.id));
+        }
+        if excl_missing_users {
+            let have_uids: HashSet<i64> = rollups.iter().map(|r| r.user_id).collect();
+            setup.users.retain(|u| have_uids.contains(&u.id));
+        }
+        return Ok((rollups, results));
+    }
+
+    if excl_missing_users {
+        let have: HashSet<i64> = results.iter().filter_map(|r| r.user_id).collect();
+        setup.users.retain(|u| have.contains(&u.id));
+    }
+    if excl_missing_outcomes {
+        let have: HashSet<i64> = results.iter().filter_map(|r| r.learning_outcome_id).collect();
+        setup
+            .outcome_links
+            .retain(|l| l.content_id.is_some_and(|id| have.contains(&id)));
+        setup.outcomes.retain(|o| have.contains(&o.id));
+    }
+
+    // Group results by user_id preserving SQL order, then by outcome_id
+    let mut by_user: HashMap<i64, Vec<&LearningOutcomeResultRow>> = HashMap::new();
+    let mut user_order: Vec<i64> = Vec::new();
+    for r in &results {
+        let Some(uid) = r.user_id else { continue };
+        if !by_user.contains_key(&uid) {
+            user_order.push(uid);
+        }
+        by_user.entry(uid).or_default().push(r);
+    }
+
+    let mut rollups: Vec<ComputedRollup> = Vec::new();
+    for uid in user_order {
+        let u_results = by_user.remove(&uid).unwrap_or_default();
+        let mut by_outcome: HashMap<i64, Vec<&LearningOutcomeResultRow>> = HashMap::new();
+        let mut o_order: Vec<i64> = Vec::new();
+        for r in u_results {
+            if r.score.is_none() {
+                continue;
+            }
+            let Some(oid) = r.learning_outcome_id else { continue };
+            if !by_outcome.contains_key(&oid) {
+                o_order.push(oid);
+            }
+            by_outcome.entry(oid).or_default().push(r);
+        }
+        let mut scores = Vec::new();
+        for oid in o_order {
+            if let Some(&outcome) = outcome_map.get(&oid) {
+                let ores = by_outcome.remove(&oid).unwrap_or_default();
+                scores.push(compute_rollup_score(
+                    outcome,
+                    &ores,
+                    setup.scale_opts.as_ref(),
+                    setup.new_decaying_ff,
+                )?);
+            }
+        }
+        rollups.push(ComputedRollup {
+            user_id: uid,
+            scores,
+        });
+    }
+
+    if !excl_missing_users {
+        let have: HashSet<i64> = rollups.iter().map(|r| r.user_id).collect();
+        let list = if all_users { &setup.all_users } else { &setup.users };
+        for u in list {
+            if !have.contains(&u.id) {
+                rollups.push(ComputedRollup {
+                    user_id: u.id,
+                    scores: vec![],
+                });
+            }
+        }
+    }
+
+    Ok((rollups, results))
+}
+
+fn serialize_rollup_score(s: &ComputedRollupScore) -> Value {
+    json!({
+        "score": s.score.map(json_number_f64).unwrap_or(Value::Null),
+        "title": s.title,
+        "submitted_at": opt_time(s.submitted_at),
+        "count": s.count,
+        "hide_points": s.hide_points,
+        "links": {
+            "outcome": s.outcome_id.to_string()
+        }
+    })
+}
+
+async fn serialize_user_rollups_with_sections(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    section_id: Option<i64>,
+    rollups: &[ComputedRollup],
+) -> Result<Vec<Value>, Fallback> {
+    let uids: Vec<i64> = rollups.iter().map(|r| r.user_id).collect();
+    let enrollments = db::course_student_enrollments(pool, course_id, &uids, section_id).await?;
+    let mut by_user: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
+    for (uid, sid, state) in enrollments {
+        by_user.entry(uid).or_default().push((sid, state));
+    }
+    let mut out = Vec::new();
+    for r in rollups {
+        let scores: Vec<Value> = r.scores.iter().map(serialize_rollup_score).collect();
+        if let Some(secs) = by_user.get(&r.user_id) {
+            if section_id.is_some() {
+                if let Some((sid, state)) = secs.first() {
+                    out.push(json!({
+                        "scores": scores,
+                        "links": {
+                            "user": r.user_id.to_string(),
+                            "section": sid.to_string(),
+                            "status": state,
+                        }
+                    }));
+                }
+            } else {
+                for (sid, state) in secs {
+                    out.push(json!({
+                        "scores": scores.clone(),
+                        "links": {
+                            "user": r.user_id.to_string(),
+                            "section": sid.to_string(),
+                            "status": state,
+                        }
+                    }));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// Linked sideloading (`linked_include_collections`)
+// ============================================================================
+
+async fn build_linked_users_json(
+    call: &Call,
+    course_id: i64,
+    users: &[StudentRow],
+) -> Result<Vec<Value>, Fallback> {
+    if users.is_empty() {
+        return Ok(vec![]);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let uids: Vec<i64> = users.iter().map(|u| u.id).collect();
+    let need = Need {
+        course: Some(course_id),
+        users: uids.clone(),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = Perm::load(
+        call,
+        rows.policy_scope(viewer, call.ctx.domain_root_account.id),
+        &OutcomesRubricsScope::default(),
+    )
+    .await?;
+    let includes = vec!["sis_user_id".to_string(), "avatar_url".to_string()];
+    let excludes = vec!["personal_info".to_string()];
+    const ALLOWED: &[&str] = &[
+        "id",
+        "name",
+        "display_name",
+        "sortable_name",
+        "sis_id",
+        "integration_id",
+        "login_id",
+        "avatar_url",
+    ];
+    let serialized: Vec<Value> = perm
+        .ask(|p| {
+            let v = View {
+                p,
+                rows: &rows,
+                viewer,
+                domain_root: call.ctx.domain_root_account.id,
+                origin: &call.origin,
+            };
+            uids.iter()
+                .map(|&uid| {
+                    let mut m = v.user_json(&UserArgs {
+                        user: uid,
+                        includes: &includes,
+                        course: Some(course_id),
+                        enrollments: None,
+                        excludes: &excludes,
+                    })?;
+                    if let Some(id_v) = m.get("id").and_then(|v| v.as_i64()) {
+                        m.insert("id".into(), Value::String(id_v.to_string()));
+                    }
+                    if let Some(sn) = m.get("short_name").cloned() {
+                        if !sn.is_null() {
+                            m.insert("display_name".into(), sn);
+                        }
+                    }
+                    if let Some(sis) = m.get("sis_user_id").cloned() {
+                        if !sis.is_null() {
+                            m.insert("sis_id".into(), sis);
+                        }
+                    }
+                    m.retain(|k, _| ALLOWED.contains(&k.as_str()));
+                    Ok(Value::Object(m))
+                })
+                .collect::<Result<Vec<_>, Unported>>()
+        })
+        .await?
+        .map_err(|Unported(why)| Fallback(why))?;
+    Ok(serialized)
+}
+
+async fn build_linked_collections(
+    call: &Call,
+    setup: &mut Setup,
+    paginated_users: &[StudentRow],
+    results: &[LearningOutcomeResultRow],
+) -> Result<Value, Fallback> {
+    let mut includes: Vec<String> = Vec::new();
+    for inc in call.params.array("include") {
+        if !includes.contains(&inc) {
+            includes.push(inc);
+        }
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let mut linked = Map::new();
+
+    for inc in includes {
+        match inc.as_str() {
+            "courses" => {
+                linked.insert(
+                    "courses".into(),
+                    json!([{
+                        "id": setup.course.id.to_string(),
+                        "name": setup.course.name,
+                    }]),
+                );
+            }
+            "users" => {
+                let ujson = build_linked_users_json(call, setup.course.id, paginated_users).await?;
+                linked.insert("users".into(), Value::Array(ujson));
+            }
+            "outcome_groups" => {
+                let mut perm = Perm::load(
+                    call,
+                    scope_for_context(&setup.ctx, setup.me),
+                    &OutcomesRubricsScope::default(),
+                )
+                .await?;
+                let can_edit = perm
+                    .context_grants(&setup.ctx, setup.me, "manage_outcomes")
+                    .await?;
+                let gmap: HashMap<i64, &LearningOutcomeGroupRow> =
+                    setup.outcome_groups.iter().map(|g| (g.id, g)).collect();
+                let out: Vec<Value> = setup
+                    .outcome_groups
+                    .iter()
+                    .map(|g| {
+                        let parent = g.learning_outcome_group_id.and_then(|pid| gmap.get(&pid).copied());
+                        outcome_group_json(g, parent, can_edit, false)
+                    })
+                    .collect();
+                linked.insert("outcome_groups".into(), Value::Array(out));
+            }
+            "outcome_paths" => {
+                let gmap: HashMap<i64, &LearningOutcomeGroupRow> =
+                    setup.outcome_groups.iter().map(|g| (g.id, g)).collect();
+                let omap: HashMap<i64, &LearningOutcomeRow> =
+                    setup.outcomes.iter().map(|o| (o.id, o)).collect();
+                let mut paths = Vec::new();
+                for link in &setup.outcome_links {
+                    let Some(oid) = link.content_id else { continue };
+                    let Some(outcome) = omap.get(&oid) else { continue };
+                    let mut parts: Vec<Value> = Vec::new();
+                    if let Some(gid) = link.associated_asset_id {
+                        let mut chain = Vec::new();
+                        let mut cur = gmap.get(&gid).copied();
+                        let mut seen = HashSet::new();
+                        while let Some(g) = cur {
+                            if g.learning_outcome_group_id.is_none() || !seen.insert(g.id) {
+                                break;
+                            }
+                            chain.push(g.title.clone());
+                            cur = g.learning_outcome_group_id.and_then(|pid| gmap.get(&pid).copied());
+                        }
+                        chain.reverse();
+                        for name in chain {
+                            parts.push(json!({ "name": name }));
+                        }
+                    }
+                    parts.push(json!({ "name": outcome.short_description }));
+                    paths.push(json!({ "id": outcome.id, "parts": parts }));
+                }
+                linked.insert("outcome_paths".into(), Value::Array(paths));
+            }
+            "outcomes" => {
+                let percents_map: HashMap<i64, Vec<i64>> =
+                    if call.params.get("rating_percents") == Some("true") {
+                        let (all_rollups, _) = compute_user_rollups(call, setup, true).await?;
+                        compute_rating_percents(&all_rollups, &setup.outcomes, setup.scale_opts.as_ref())?
+                    } else {
+                        HashMap::new()
+                    };
+
+                let oids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
+                let mut gs = scope_for_context(&setup.ctx, setup.me);
+                for o in &setup.outcomes {
+                    match (o.context_type.as_deref(), o.context_id) {
+                        (Some("Account"), Some(aid)) => gs.accounts.push(AccountId(aid)),
+                        (Some("Course"), Some(cid)) => gs.courses.push(CourseId(cid)),
+                        _ => {}
+                    }
+                }
+                let mut perm = Perm::load(call, gs, &OutcomesRubricsScope::default()).await?;
+                let updateable = db::updateable_rubrics_outcome_ids(pool, &oids).await?;
+                let assessed = db::assessed_outcome_ids(pool, &oids, None).await?;
+                let mut friendly_descriptions = HashMap::new();
+                if perm
+                    .account_feature_enabled(
+                        setup.course.root_account_id,
+                        "improved_outcomes_management",
+                    )
+                    .await?
+                    && perm
+                        .site_admin_feature_enabled("outcomes_friendly_description")
+                        .await?
+                {
+                    let chain = db::account_chain_ids(pool, setup.course.account_id).await?;
+                    friendly_descriptions = db::friendly_descriptions_for_outcomes(
+                        pool,
+                        &chain,
+                        Some(setup.course.id),
+                        &oids,
+                    )
+                    .await?;
+                }
+
+                // Build alignment_asset_string_map per outcome (published assignments only)
+                let align_map = outcome_assignment_asset_strings(pool, &perm, setup.course.id, setup.course.root_account_id, &oids).await?;
+                let mut o_to_g: HashMap<i64, i64> = HashMap::new();
+                for l in &setup.outcome_links {
+                    if let (Some(oid), Some(gid)) = (l.content_id, l.associated_asset_id) {
+                        o_to_g.insert(oid, gid);
+                    }
+                }
+                let add_defaults = call.params.get("add_defaults") == Some("true");
+                let mut out = Vec::with_capacity(setup.outcomes.len());
+                for o in &setup.outcomes {
+                    let can_edit = can_edit_outcome(&mut perm, o, setup.me).await?;
+                    let opts = OutcomeJsonOpts {
+                        abbrev: false,
+                        add_defaults,
+                        mastery_scales_enabled: setup.mastery_scales_enabled,
+                        scale_opts: setup.scale_opts.as_ref(),
+                        assessed_outcomes: Some(&assessed),
+                        updateable_rubrics: &updateable,
+                        friendly_descriptions: &friendly_descriptions,
+                        rating_percents: percents_map.get(&o.id).map(Vec::as_slice),
+                    };
+                    let mut obj = outcome_json(o, can_edit, assessed.contains(&o.id), &opts)?;
+                    let aligns = align_map.get(&o.id).cloned().unwrap_or_default();
+                    obj.insert(
+                        "alignments".into(),
+                        Value::Array(aligns.into_iter().map(Value::String).collect()),
+                    );
+                    obj.insert(
+                        "group_id".into(),
+                        o_to_g
+                            .get(&o.id)
+                            .map(|g| Value::String(g.to_string()))
+                            .unwrap_or(Value::Null),
+                    );
+                    out.push(Value::Object(obj));
+                }
+                linked.insert("outcomes".into(), Value::Array(out));
+            }
+            "outcome_links" => {
+                let oids: Vec<i64> = setup.outcome_links.iter().filter_map(|l| l.content_id).collect();
+                let mut gs = scope_for_context(&setup.ctx, setup.me);
+                for o in &setup.outcomes {
+                    match (o.context_type.as_deref(), o.context_id) {
+                        (Some("Account"), Some(aid)) => gs.accounts.push(AccountId(aid)),
+                        (Some("Course"), Some(cid)) => gs.courses.push(CourseId(cid)),
+                        _ => {}
+                    }
+                }
+                let mut perm = Perm::load(call, gs, &OutcomesRubricsScope::default()).await?;
+                let group_can_edit = perm
+                    .context_grants(&setup.ctx, setup.me, "manage_outcomes")
+                    .await?;
+                let updateable = db::updateable_rubrics_outcome_ids(pool, &oids).await?;
+                let assessed =
+                    db::assessed_outcome_ids(pool, &oids, Some(("Course", setup.course.id))).await?;
+                let omap: HashMap<i64, &LearningOutcomeRow> =
+                    setup.outcomes.iter().map(|o| (o.id, o)).collect();
+                let gmap: HashMap<i64, &LearningOutcomeGroupRow> =
+                    setup.outcome_groups.iter().map(|g| (g.id, g)).collect();
+                let empty_fd = HashMap::new();
+                let opts = OutcomeJsonOpts {
+                    abbrev: true,
+                    add_defaults: false,
+                    mastery_scales_enabled: setup.mastery_scales_enabled,
+                    scale_opts: setup.scale_opts.as_ref(),
+                    assessed_outcomes: Some(&assessed),
+                    updateable_rubrics: &updateable,
+                    friendly_descriptions: &empty_fd,
+                    rating_percents: None,
+                };
+                let mut out = Vec::new();
+                for l in &setup.outcome_links {
+                    let (Some(oid), Some(gid)) = (l.content_id, l.associated_asset_id) else {
+                        continue;
+                    };
+                    let (Some(outcome), Some(group)) = (omap.get(&oid), gmap.get(&gid)) else {
+                        continue;
+                    };
+                    let o_can_edit = can_edit_outcome(&mut perm, outcome, setup.me).await?;
+                    let can_unlink = if group_can_edit {
+                        let other = db::outcome_has_other_link(
+                            pool,
+                            &l.context_type,
+                            l.context_id,
+                            outcome.id,
+                            l.id,
+                        )
+                        .await?;
+                        let can_d = if other {
+                            true
+                        } else {
+                            let native = outcome.context_type.as_deref()
+                                == Some(l.context_type.as_str())
+                                && outcome.context_id == Some(l.context_id);
+                            let filt = if native {
+                                None
+                            } else {
+                                Some((l.context_type.as_str(), l.context_id))
+                            };
+                            !db::outcome_has_active_alignments(pool, outcome.id, filt).await?
+                        };
+                        Some(can_d)
+                    } else {
+                        Some(false)
+                    };
+                    out.push(outcome_link_json(
+                        l,
+                        group,
+                        None,
+                        outcome,
+                        group_can_edit,
+                        o_can_edit,
+                        can_unlink,
+                        assessed.contains(&outcome.id),
+                        &opts,
+                        true,
+                    )?);
+                }
+                linked.insert("outcome_links".into(), Value::Array(out));
+            }
+            "alignments" => {
+                let tag_ids: Vec<i64> = results
+                    .iter()
+                    .filter_map(|r| r.content_tag_id)
+                    .collect::<HashSet<_>>()
+                    .into_iter()
+                    .collect();
+                let tags = db::content_tags_by_ids(pool, &tag_ids).await?;
+                let items = serialize_content_tag_alignments(call, pool, &tags).await?;
+                linked.insert("alignments".into(), Value::Array(items));
+            }
+            "outcomes.alignments" => {
+                let oids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
+                let tags = db::all_outcome_alignments_tags(pool, &oids).await?;
+                let items = serialize_content_tag_alignments(call, pool, &tags).await?;
+                linked.insert("outcomes.alignments".into(), Value::Array(items));
+            }
+            "assignments" => {
+                let items = serialize_result_assignments(call, pool, results).await?;
+                linked.insert("assignments".into(), Value::Array(items));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(Value::Object(linked))
+}
+
+async fn outcome_assignment_asset_strings(
+    pool: &canvas_db::PgPool,
+    perm: &Perm<'_>,
+    course_id: i64,
+    root_account_id: i64,
+    outcome_ids: &[i64],
+) -> Result<HashMap<i64, Vec<String>>, Fallback> {
+    if perm
+        .account_feature_enabled(
+            root_account_id,
+            "outcome_alignment_summary_with_new_quizzes",
+        )
+        .await?
+        && db::course_has_quiz_lti_assignments(pool, course_id).await?
+    {
+        return Err(Fallback("external new quiz outcome alignments"));
+    }
+    let tags = db::direct_outcome_alignments(pool, course_id, outcome_ids).await?;
+    let direct_aids: Vec<i64> = tags
+        .iter()
+        .filter(|t| t.content_type.as_deref() == Some("Assignment"))
+        .filter_map(|t| t.content_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let assigns = db::assignments_by_ids(pool, &direct_aids).await?;
+    let assign_map: HashMap<i64, AssignmentBriefRow> =
+        assigns.into_iter().map(|a| (a.id, a)).collect();
+
+    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+    for &oid in outcome_ids {
+        let mut seen: HashSet<i64> = HashSet::new();
+        let mut list: Vec<String> = Vec::new();
+        let mut bank_ids: Vec<i64> = Vec::new();
+        for t in tags.iter().filter(|t| t.learning_outcome_id == Some(oid)) {
+            if t.content_type.as_deref() == Some("Assignment") {
+                if let Some(aid) = t.content_id {
+                    if let Some(a) = assign_map.get(&aid) {
+                        if a.workflow_state != "unpublished" && seen.insert(a.id) {
+                            list.push(format!("assignment_{}", a.id));
+                        }
+                    }
+                }
+            } else if t.content_type.as_deref() == Some("AssessmentQuestionBank") {
+                if let Some(bid) = t.content_id {
+                    bank_ids.push(bid);
+                }
+            }
+        }
+        if !bank_ids.is_empty() {
+            let indirect = db::indirect_quiz_assignments_for_banks(pool, course_id, &bank_ids).await?;
+            for a in indirect {
+                if a.workflow_state != "unpublished" && seen.insert(a.id) {
+                    list.push(format!("assignment_{}", a.id));
+                }
+            }
+        }
+        out.insert(oid, list);
+    }
+    Ok(out)
+}
+
+async fn serialize_content_tag_alignments(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    tags: &[ContentTagRow],
+) -> Result<Vec<Value>, Fallback> {
+    let mut assign_ids = Vec::new();
+    let mut quiz_ids = Vec::new();
+    let mut bank_ids = Vec::new();
+    let mut la_ids = Vec::new();
+    let mut order: Vec<(String, i64)> = Vec::new();
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+
+    for t in tags {
+        let (Some(ct), Some(cid)) = (t.content_type.as_deref(), t.content_id) else {
+            continue;
+        };
+        if !seen.insert((ct.to_string(), cid)) {
+            continue;
+        }
+        order.push((ct.to_string(), cid));
+        match ct {
+            "Assignment" => assign_ids.push(cid),
+            "Quizzes::Quiz" => quiz_ids.push(cid),
+            "AssessmentQuestionBank" => bank_ids.push(cid),
+            "LiveAssessments::Assessment" => la_ids.push(cid),
+            _ => return Err(Fallback("unsupported alignment content_type")),
+        }
+    }
+
+    let assigns: HashMap<i64, _> = db::assignments_by_ids(pool, &assign_ids)
+        .await?
+        .into_iter()
+        .map(|a| (a.id, a))
+        .collect();
+    let quizzes: HashMap<i64, _> = db::quizzes_by_ids(pool, &quiz_ids)
+        .await?
+        .into_iter()
+        .map(|q| (q.id, q))
+        .collect();
+    let banks: HashMap<i64, _> = db::question_banks_by_ids(pool, &bank_ids)
+        .await?
+        .into_iter()
+        .map(|b| (b.id, b))
+        .collect();
+    let las: HashMap<i64, _> = db::live_assessments_by_ids(pool, &la_ids)
+        .await?
+        .into_iter()
+        .map(|l| (l.id, l))
+        .collect();
+
+    let mut out = Vec::new();
+    for (ct, cid) in order {
+        match ct.as_str() {
+            "Assignment" => {
+                if let Some(a) = assigns.get(&cid) {
+                    out.push(json!({
+                        "id": format!("assignment_{}", a.id),
+                        "name": a.title,
+                        "html_url": format!("{}/courses/{}/assignments/{}", call.origin, a.context_id, a.id),
+                    }));
+                }
+            }
+            "Quizzes::Quiz" => {
+                if let Some(q) = quizzes.get(&cid) {
+                    out.push(json!({
+                        "id": format!("quizzes_quiz_{}", q.id),
+                        "name": q.title,
+                        "html_url": format!("{}/courses/{}/quizzes/{}", call.origin, q.context_id, q.id),
+                    }));
+                }
+            }
+            "AssessmentQuestionBank" => {
+                if let Some(b) = banks.get(&cid) {
+                    out.push(json!({
+                        "id": format!("assessment_question_bank_{}", b.id),
+                        "name": b.title,
+                        "html_url": format!("{}/courses/{}/question_banks/{}", call.origin, b.context_id, b.id),
+                    }));
+                }
+            }
+            "LiveAssessments::Assessment" => {
+                if let Some(l) = las.get(&cid) {
+                    out.push(json!({
+                        "id": format!("live_assessments_assessment_{}", l.id),
+                        "name": l.title,
+                        "html_url": "",
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+async fn serialize_result_assignments(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    results: &[LearningOutcomeResultRow],
+) -> Result<Vec<Value>, Fallback> {
+    let mut ra_ids = Vec::new();
+    let mut quiz_ids = Vec::new();
+    let mut tag_ids = Vec::new();
+    for r in results {
+        if r.artifact_type.as_deref() == Some("RubricAssessment") {
+            if let Some(aid) = r.artifact_id {
+                ra_ids.push(aid);
+            }
+        }
+        if r.association_type.as_deref() == Some("Quizzes::Quiz") {
+            if let Some(qid) = r.association_id {
+                quiz_ids.push(qid);
+            }
+        }
+        if let Some(tid) = r.content_tag_id {
+            tag_ids.push(tid);
+        }
+    }
+    let ra_objs = db::rubric_assessment_association_objects(pool, &ra_ids).await?;
+    let quizzes: HashMap<i64, _> = db::quizzes_by_ids(pool, &quiz_ids)
+        .await?
+        .into_iter()
+        .map(|q| (q.id, q))
+        .collect();
+    let tags: HashMap<i64, _> = db::content_tags_by_ids(pool, &tag_ids)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+
+    let mut assign_ids = Vec::new();
+    let mut la_ids = Vec::new();
+    let mut order: Vec<(String, i64)> = Vec::new();
+    let mut seen: HashSet<(String, i64)> = HashSet::new();
+
+    for r in results {
+        let resolved: Option<(String, i64)> =
+            if r.association_type.as_deref() == Some("Assignment") {
+                r.association_id.map(|id| ("Assignment".into(), id))
+            } else if r.artifact_type.as_deref() == Some("RubricAssessment") {
+                r.artifact_id.and_then(|aid| ra_objs.get(&aid).cloned())
+            } else if r.association_type.as_deref() == Some("Quizzes::Quiz") {
+                r.association_id
+                    .and_then(|qid| quizzes.get(&qid))
+                    .and_then(|q| q.assignment_id)
+                    .map(|aid| ("Assignment".into(), aid))
+            } else {
+                r.content_tag_id
+                    .and_then(|tid| tags.get(&tid))
+                    .and_then(|t| Some((t.content_type.clone()?, t.content_id?)))
+            };
+        if let Some((ct, cid)) = resolved {
+            if seen.insert((ct.clone(), cid)) {
+                match ct.as_str() {
+                    "Assignment" => assign_ids.push(cid),
+                    "LiveAssessments::Assessment" => la_ids.push(cid),
+                    _ => return Err(Fallback("unsupported assignment type in include[]=assignments")),
+                }
+                order.push((ct, cid));
+            }
+        }
+    }
+
+    let assigns: HashMap<i64, _> = db::assignments_by_ids(pool, &assign_ids)
+        .await?
+        .into_iter()
+        .map(|a| (a.id, a))
+        .collect();
+    let las: HashMap<i64, _> = db::live_assessments_by_ids(pool, &la_ids)
+        .await?
+        .into_iter()
+        .map(|l| (l.id, l))
+        .collect();
+
+    let mut out = Vec::new();
+    for (ct, cid) in order {
+        match ct.as_str() {
+            "Assignment" => {
+                if let Some(a) = assigns.get(&cid) {
+                    out.push(json!({
+                        "id": format!("assignment_{}", a.id),
+                        "name": a.title,
+                        "html_url": format!("{}/courses/{}/assignments/{}", call.origin, a.context_id, a.id),
+                        "submission_types": a.submission_types.as_deref().unwrap_or("magic_marker"),
+                    }));
+                }
+            }
+            "LiveAssessments::Assessment" => {
+                if let Some(l) = las.get(&cid) {
+                    out.push(json!({
+                        "id": format!("live_assessments_assessment_{}", l.id),
+                        "name": l.title,
+                        "html_url": "",
+                        "submission_types": "magic_marker",
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
+}
+
+fn compute_rating_percents(
+    rollups: &[ComputedRollup],
+    outcomes: &[LearningOutcomeRow],
+    scale_opts: Option<&MasteryScaleOpts>,
+) -> Result<HashMap<i64, Vec<i64>>, Fallback> {
+    let omap: HashMap<i64, &LearningOutcomeRow> = outcomes.iter().map(|o| (o.id, o)).collect();
+    let prof_ratings: Option<Vec<OutcomeRating>> = scale_opts
+        .and_then(|s| s.proficiency.as_ref())
+        .map(|p| p.ratings_as_outcome_ratings());
+    let mut counts: HashMap<i64, Vec<i64>> = HashMap::new();
+    for r in rollups {
+        for s in &r.scores {
+            let Some(score) = s.score else { continue };
+            let Some(&outcome) = omap.get(&s.outcome_id) else { continue };
+            let ratings = match &prof_ratings {
+                Some(pr) => pr.clone(),
+                None => OutcomeCriterion::from_yaml(outcome.data.as_deref())?.ratings,
+            };
+            if ratings.is_empty() {
+                continue;
+            }
+            let entry = counts
+                .entry(outcome.id)
+                .or_insert_with(|| vec![0i64; ratings.len()]);
+            if let Some(idx) = ratings.iter().position(|rt| rt.points <= score) {
+                entry[idx] += 1;
+            }
+        }
+    }
+    for v in counts.values_mut() {
+        let total: i64 = v.iter().sum();
+        if total > 0 {
+            for c in v.iter_mut() {
+                *c = ((100.0 * (*c as f64)) / (total as f64)).round() as i64;
+            }
+        }
+    }
+    Ok(counts)
+}
+
+// ============================================================================
+// Actions
+// ============================================================================
+
+async fn rollups(call: Call, raw_course_id: String) -> Outcome {
+    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, true).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let base_url = format!(
+        "{}/api/v1/courses/{}/outcome_rollups",
+        call.origin, setup.course.id
+    );
+
+    if call.params.get("aggregate") == Some("course") {
+        filter_enrollment_status(&call, &mut setup).await?;
+        let user_ids: Vec<i64> = setup.users.iter().map(|u| u.id).collect();
+        let outcome_ids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
+        let results = db::find_outcome_results_for_course(
+            pool,
+            setup.course.id,
+            &user_ids,
+            &outcome_ids,
+            false,
+            !setup.can_view_all_grades,
+        )
+        .await?;
+        // Compute per-user rollups, then aggregate per outcome (mean or median)
+        let (user_rollups, _) = compute_user_rollups(&call, &mut setup, false).await?;
+        let stat = call.params.get("aggregate_stat").unwrap_or("mean");
+        let mut by_outcome: HashMap<i64, Vec<&ComputedRollupScore>> = HashMap::new();
+        let mut o_order: Vec<i64> = Vec::new();
+        for r in &user_rollups {
+            for s in &r.scores {
+                if !by_outcome.contains_key(&s.outcome_id) {
+                    o_order.push(s.outcome_id);
+                }
+                by_outcome.entry(s.outcome_id).or_default().push(s);
+            }
+        }
+        let mut agg_scores: Vec<Value> = Vec::new();
+        for oid in o_order {
+            let list = by_outcome.remove(&oid).unwrap_or_default();
+            let present: Vec<f64> = list.iter().filter_map(|s| s.score).collect();
+            let agg_score = if present.is_empty() {
+                None
+            } else if stat == "median" {
+                let mut sorted = present.clone();
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                let len = sorted.len();
+                Some((sorted[(len - 1) / 2] + sorted[len / 2]) / 2.0)
+            } else {
+                Some(round2(present.iter().sum::<f64>() / present.len() as f64))
+            };
+            let hide_points = list.iter().all(|s| s.hide_points);
+            agg_scores.push(json!({
+                "score": agg_score.map(json_number_f64).unwrap_or(Value::Null),
+                "title": Value::Null,
+                "submitted_at": Value::Null,
+                "count": list.len(),
+                "hide_points": hide_points,
+                "links": { "outcome": oid.to_string() }
+            }));
+        }
+        let mut root = Map::new();
+        root.insert(
+            "rollups".into(),
+            json!([{
+                "scores": agg_scores,
+                "links": { "course": setup.course.id.to_string() }
+            }]),
+        );
+        if call.params.has("include") {
+            let paginated_users = setup.users.clone();
+            let linked =
+                build_linked_collections(&call, &mut setup, &paginated_users, &results).await?;
+            root.insert("linked".into(), linked);
+        }
+        return Ok(call.json(Value::Object(root)));
+    }
+
+    // User rollups (default, sort_by=outcome, or sort_by=contributing_score)
+    let sort_by = call.params.get("sort_by").map(str::to_string);
+    let sort_order_desc = call.params.get("sort_order") == Some("desc");
+
+    if sort_by.as_deref() == Some("contributing_score") {
+        // Complex alignment-score sorting: handle cleanly or fallback if needed
+        return Err(Fallback("outcome_rollups sort_by=contributing_score"));
+    }
+
+    let (mut rollups, results) = compute_user_rollups(&call, &mut setup, false).await?;
+
+    let (page, paginated_users, paginated_rollups) = if sort_by.as_deref() == Some("outcome") {
+        let sort_oid = api::paginate::ruby_to_i(call.params.get("sort_outcome_id").unwrap_or("0"));
+        let umap: HashMap<i64, StudentRow> = setup
+            .users
+            .iter()
+            .map(|u| (u.id, u.clone()))
+            .collect();
+        rollups.sort_by(|a, b| {
+            let sa = a.scores.iter().find(|s| s.outcome_id == sort_oid).and_then(|s| s.score);
+            let sb = b.scores.iter().find(|s| s.outcome_id == sort_oid).and_then(|s| s.score);
+            let ord = match (sa, sb) {
+                (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                (Some(_), None) => if sort_order_desc { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
+                (None, Some(_)) => if sort_order_desc { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater },
+                (None, None) => std::cmp::Ordering::Equal,
+            };
+            ord.then_with(|| {
+                let na = umap.get(&a.user_id).and_then(|u| u.sortable_name.as_deref()).unwrap_or("").to_lowercase();
+                let nb = umap.get(&b.user_id).and_then(|u| u.sortable_name.as_deref()).unwrap_or("").to_lowercase();
+                na.cmp(&nb)
+            })
+        });
+        if sort_order_desc {
+            rollups.reverse();
+        }
+        let ordered_users: Vec<StudentRow> = rollups
+            .iter()
+            .filter_map(|r| umap.get(&r.user_id).cloned())
+            .collect();
+        let Some(page) = Page::from_params(&call.params, ordered_users.len()) else {
+            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        let p_users = page.slice(&ordered_users).to_vec();
+        let p_ids: HashSet<i64> = p_users.iter().map(|u| u.id).collect();
+        let p_rollups: Vec<ComputedRollup> = rollups
+            .into_iter()
+            .filter(|r| p_ids.contains(&r.user_id))
+            .collect();
+        (page, p_users, p_rollups)
+    } else {
+        let Some(page) = Page::from_params(&call.params, setup.users.len()) else {
+            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        let p_users = page.slice(&setup.users).to_vec();
+        let p_rollups = if sort_by.as_deref() == Some("student") {
+            let mut rmap: HashMap<i64, ComputedRollup> =
+                rollups.into_iter().map(|r| (r.user_id, r)).collect();
+            p_users
+                .iter()
+                .filter_map(|u| rmap.remove(&u.id))
+                .collect()
+        } else {
+            // Note: in Rails `user_rollups_json` without `sort_by=student`, `rollups` is NOT sliced
+            // to `@users` unless paginated — wait: `Api.paginate(@users)` paginates `@users`, and
+            // `outcome_results_rollups_json(rollups)` returns all `rollups` in Rails?!
+            // Let's match Rails: if total_users <= per_page, all rollups match; if paginated without
+            // sort_by, Rails still returns `rollups` (only `meta` & `linked.users` use paginated `@users`)!
+            rollups
+        };
+        (page, p_users, p_rollups)
+    };
+
+    let link = page.link_header(&base_url, &call.params);
+    let meta = jsonapi_meta(&page, &base_url, &call.params);
+    let serialized = serialize_user_rollups_with_sections(
+        pool,
+        setup.course.id,
+        setup.section_id,
+        &paginated_rollups,
+    )
+    .await?;
+
+    let mut root = Map::new();
+    root.insert("rollups".into(), Value::Array(serialized));
+    root.insert("meta".into(), meta);
+    if call.params.has("include") {
+        let linked =
+            build_linked_collections(&call, &mut setup, &paginated_users, &results).await?;
+        root.insert("linked".into(), linked);
+    }
+    Ok(api::with_link(call.json(Value::Object(root)), &link))
+}
+
+async fn index_action(call: Call, raw_course_id: String) -> Outcome {
+    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, false).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
+    let include_hidden = call.params.boolean("include_hidden");
+    let pool = call.ctx.app.db.default_pool();
+    let user_ids: Vec<i64> = setup.users.iter().map(|u| u.id).collect();
+    let outcome_ids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
+    let results = db::find_outcome_results_for_course(
+        pool,
+        setup.course.id,
+        &user_ids,
+        &outcome_ids,
+        include_hidden,
+        !setup.can_view_all_grades,
+    )
+    .await?;
+
+    let Some(page) = Page::from_params(&call.params, results.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let slice = page.slice(&results);
+    let base_url = format!(
+        "{}/api/v1/courses/{}/outcome_results",
+        call.origin, setup.course.id
+    );
+    let link = page.link_header(&base_url, &call.params);
+
+    // Preload alignment content_tags, rubric_assessments, and quizzes for `links`
+    let tag_ids: Vec<i64> = slice.iter().filter_map(|r| r.content_tag_id).collect();
+    let tags: HashMap<i64, _> = db::content_tags_by_ids(pool, &tag_ids)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+    let ra_ids: Vec<i64> = slice
+        .iter()
+        .filter(|r| r.artifact_type.as_deref() == Some("RubricAssessment"))
+        .filter_map(|r| r.artifact_id)
+        .collect();
+    let ra_objs = db::rubric_assessment_association_objects(pool, &ra_ids).await?;
+    let quiz_ids: Vec<i64> = slice
+        .iter()
+        .filter(|r| r.association_type.as_deref() == Some("Quizzes::Quiz"))
+        .filter_map(|r| r.association_id)
+        .collect();
+    let quizzes: HashMap<i64, _> = db::quizzes_by_ids(pool, &quiz_ids)
+        .await?
+        .into_iter()
+        .map(|q| (q.id, q))
+        .collect();
+
+    let mut out = Vec::with_capacity(slice.len());
+    for r in slice {
+        let alignment_str = r
+            .content_tag_id
+            .and_then(|tid| tags.get(&tid))
+            .and_then(|t| Some(asset_string(t.content_type.as_deref()?, t.content_id?)))
+            .unwrap_or_default();
+        let assignment_str: Option<String> = if r.association_type.as_deref() == Some("Assignment") {
+            r.association_id.map(|id| format!("assignment_{id}"))
+        } else if r.artifact_type.as_deref() == Some("RubricAssessment") {
+            r.artifact_id
+                .and_then(|aid| ra_objs.get(&aid))
+                .map(|(t, id)| asset_string(t, *id))
+        } else if r.association_type.as_deref() == Some("Quizzes::Quiz") {
+            r.association_id
+                .and_then(|qid| quizzes.get(&qid))
+                .and_then(|q| q.assignment_id)
+                .map(|id| format!("assignment_{id}"))
+        } else {
+            None
+        };
+        let mut m = Map::new();
+        m.insert("id".into(), json!(r.id));
+        m.insert(
+            "mastery".into(),
+            r.mastery.map(|b| json!(b)).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "score".into(),
+            r.score.map(json_number_f64).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "possible".into(),
+            r.possible.map(json_number_f64).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "percent".into(),
+            r.percent.map(json_number_f64).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "hide_points".into(),
+            r.hide_points.map(|b| json!(b)).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "hidden".into(),
+            r.hidden.map(|b| json!(b)).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "submitted_or_assessed_at".into(),
+            opt_time(r.submitted_at.or(r.assessed_at)),
+        );
+        m.insert(
+            "links".into(),
+            json!({
+                "user": r.user_id.map(|u| u.to_string()).unwrap_or_default(),
+                "learning_outcome": r.learning_outcome_id.map(|o| o.to_string()).unwrap_or_default(),
+                "alignment": alignment_str,
+                "assignment": opt_str(assignment_str),
+            }),
+        );
+        out.push(Value::Object(m));
+    }
+
+    let mut root = Map::new();
+    root.insert("outcome_results".into(), Value::Array(out));
+    if call.params.has("include") {
+        let users_clone = setup.users.clone();
+        let linked = build_linked_collections(&call, &mut setup, &users_clone, slice).await?;
+        root.insert("linked".into(), linked);
+    }
+    Ok(api::with_link(call.json(Value::Object(root)), &link))
+}
+
+fn asset_string(class_name: &str, id: i64) -> String {
+    let prefix = match class_name {
+        "Assignment" => "assignment",
+        "Quizzes::Quiz" => "quizzes_quiz",
+        "AssessmentQuestionBank" => "assessment_question_bank",
+        "LiveAssessments::Assessment" => "live_assessments_assessment",
+        "Rubric" => "rubric",
+        other => other,
+    };
+    format!("{prefix}_{id}")
+}
+
+async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outcome {
+    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, false).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
+    if !setup.can_view_all_grades {
+        return Ok(reject(
+            &call,
+            StatusCode::FORBIDDEN,
+            "insufficient permissions",
+        ));
+    }
+    let includes = call.params.array("include");
+    if includes.iter().any(|i| i == "alignment_distributions") {
+        return Err(Fallback("mastery_distribution include[]=alignment_distributions"));
+    }
+
+    let (mut rollups, _) = compute_user_rollups(&call, &mut setup, true).await?;
+    if call.params.has("student_ids") {
+        let sids: HashSet<i64> = call
+            .params
+            .array("student_ids")
+            .iter()
+            .map(|s| api::paginate::ruby_to_i(s))
+            .collect();
+        setup.all_users.retain(|u| sids.contains(&u.id));
+        rollups.retain(|r| sids.contains(&r.user_id));
+    }
+
+    let prof_ratings: Option<Vec<OutcomeRating>> = setup
+        .scale_opts
+        .as_ref()
+        .and_then(|s| s.proficiency.as_ref())
+        .map(|p| p.ratings_as_outcome_ratings());
+    let add_defaults = call.params.get("add_defaults") == Some("true");
+
+    let mut distributions = Map::new();
+    for outcome in &setup.outcomes {
+        let crit = OutcomeCriterion::from_yaml(outcome.data.as_deref())?;
+        let mut ratings = match &prof_ratings {
+            Some(pr) => pr.clone(),
+            None => crit.ratings.clone(),
+        };
+        if add_defaults {
+            apply_rating_defaults(&mut ratings, crit.mastery_points);
+        }
+        if ratings.is_empty() {
+            continue;
+        }
+        ratings.sort_by(|a, b| {
+            b.points
+                .partial_cmp(&a.points)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut counts: Vec<(i64, Vec<String>)> = vec![(0, Vec::new()); ratings.len()];
+        let mut total_students = 0i64;
+        for rollup in &rollups {
+            let Some(score) = rollup
+                .scores
+                .iter()
+                .find(|s| s.outcome_id == outcome.id)
+                .and_then(|s| s.score)
+            else {
+                continue;
+            };
+            total_students += 1;
+            if let Some(idx) = ratings.iter().position(|r| r.points <= score) {
+                counts[idx].0 += 1;
+                counts[idx].1.push(rollup.user_id.to_string());
+            }
+        }
+
+        let r_json: Vec<Value> = ratings
+            .iter()
+            .zip(counts.into_iter())
+            .map(|(r, (count, sids))| {
+                json!({
+                    "description": r.description,
+                    "points": json_number_f64(r.points),
+                    "color": r.color.as_deref().unwrap_or("#666666"),
+                    "count": count,
+                    "student_ids": sids,
+                })
+            })
+            .collect();
+
+        distributions.insert(
+            outcome.id.to_string(),
+            json!({
+                "outcome_id": outcome.id.to_string(),
+                "ratings": r_json,
+                "total_students": total_students,
+            }),
+        );
+    }
+
+    let students = build_linked_users_json(&call, setup.course.id, &setup.all_users).await?;
+    Ok(call.json(json!({
+        "outcome_distributions": Value::Object(distributions),
+        "students": students,
+    })))
+}
+
+async fn contributing_scores_action(
+    call: Call,
+    raw_course_id: String,
+    raw_outcome_id: String,
+) -> Outcome {
+    let setup = match setup_outcome_results(&call, &raw_course_id, Some(&raw_outcome_id), false)
+        .await?
+    {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
+    if !setup.can_view_all_grades {
+        return Ok(reject(
+            &call,
+            StatusCode::FORBIDDEN,
+            "insufficient permissions",
+        ));
+    }
+    let Some(outcome) = setup.outcomes.first() else {
+        return Ok(reject(&call, StatusCode::BAD_REQUEST, "outcome not found"));
+    };
+
+    let pool = call.ctx.app.db.default_pool();
+    let only_assign = call.params.boolean("only_assignment_alignments");
+    let show_unpublished = call.params.boolean("show_unpublished_assignments");
+
+    let direct_tags = db::direct_outcome_alignments(pool, setup.course.id, &[outcome.id]).await?;
+    let mut bank_ids = Vec::new();
+    let mut assign_ids = Vec::new();
+    for t in &direct_tags {
+        match t.content_type.as_deref() {
+            Some("Assignment") => {
+                if let Some(id) = t.content_id {
+                    assign_ids.push(id);
+                }
+            }
+            Some("AssessmentQuestionBank") => {
+                if let Some(id) = t.content_id {
+                    bank_ids.push(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    let assigns: HashMap<i64, _> = db::assignments_by_ids(pool, &assign_ids)
+        .await?
+        .into_iter()
+        .map(|a| (a.id, a))
+        .collect();
+    let banks: HashMap<i64, _> = db::question_banks_by_ids(pool, &bank_ids)
+        .await?
+        .into_iter()
+        .map(|b| (b.id, b))
+        .collect();
+    let indirect_assigns =
+        db::indirect_quiz_assignments_for_banks(pool, setup.course.id, &bank_ids).await?;
+
+    struct AlignEntry {
+        prefixed_id: String,
+        tag_id: Option<i64>,
+        content_type: String,
+        content_id: i64,
+        name: String,
+        html_url: String,
+    }
+    let mut alignments: Vec<AlignEntry> = Vec::new();
+    for t in &direct_tags {
+        let (Some(ct), Some(cid)) = (t.content_type.as_deref(), t.content_id) else {
+            continue;
+        };
+        if only_assign && ct != "Assignment" {
+            continue;
+        }
+        match ct {
+            "Assignment" => {
+                let Some(a) = assigns.get(&cid) else { continue };
+                if !show_unpublished && a.workflow_state == "unpublished" {
+                    continue;
+                }
+                alignments.push(AlignEntry {
+                    prefixed_id: format!("D_{}", t.id),
+                    tag_id: Some(t.id),
+                    content_type: "Assignment".into(),
+                    content_id: a.id,
+                    name: a.title.clone().unwrap_or_default(),
+                    html_url: format!("{}/courses/{}/assignments/{}", call.origin, a.context_id, a.id),
+                });
+            }
+            "AssessmentQuestionBank" => {
+                let Some(b) = banks.get(&cid) else { continue };
+                alignments.push(AlignEntry {
+                    prefixed_id: format!("D_{}", t.id),
+                    tag_id: Some(t.id),
+                    content_type: "AssessmentQuestionBank".into(),
+                    content_id: b.id,
+                    name: b.title.clone().unwrap_or_default(),
+                    html_url: format!("{}/courses/{}/question_banks/{}", call.origin, b.context_id, b.id),
+                });
+            }
+            "Rubric" => {
+                return Err(Fallback("contributing_scores Rubric alignment"));
+            }
+            _ => {}
+        }
+    }
+    for a in indirect_assigns {
+        if !show_unpublished && a.workflow_state == "unpublished" {
+            continue;
+        }
+        alignments.push(AlignEntry {
+            prefixed_id: format!("I_{}", a.id),
+            tag_id: None,
+            content_type: "Assignment".into(),
+            content_id: a.id,
+            name: a.title.clone().unwrap_or_default(),
+            html_url: format!("{}/courses/{}/assignments/{}", call.origin, a.context_id, a.id),
+        });
+    }
+
+    let mut by_tag: HashMap<i64, &str> = HashMap::new();
+    let mut by_assign: HashMap<i64, &str> = HashMap::new();
+    for a in &alignments {
+        if let Some(tid) = a.tag_id {
+            by_tag.insert(tid, a.prefixed_id.as_str());
+        }
+        if a.content_type == "Assignment" {
+            by_assign.insert(a.content_id, a.prefixed_id.as_str());
+        }
+    }
+
+    let user_ids: Vec<i64> = setup.users.iter().map(|u| u.id).collect();
+    let results = db::find_outcome_results_for_course(
+        pool,
+        setup.course.id,
+        &user_ids,
+        &[outcome.id],
+        false,
+        false,
+    )
+    .await?;
+    let quiz_ids: Vec<i64> = results
+        .iter()
+        .filter(|r| r.associated_asset_type.as_deref() == Some("Quizzes::Quiz"))
+        .filter_map(|r| r.associated_asset_id)
+        .collect();
+    let quizzes: HashMap<i64, _> = db::quizzes_by_ids(pool, &quiz_ids)
+        .await?
+        .into_iter()
+        .map(|q| (q.id, q))
+        .collect();
+
+    let mut scores_json = Vec::new();
+    for r in &results {
+        let matched = if r.associated_asset_type.as_deref() == Some("Assignment") {
+            r.associated_asset_id.and_then(|aid| by_assign.get(&aid).copied())
+        } else if r.associated_asset_type.as_deref() == Some("Quizzes::Quiz") {
+            r.associated_asset_id
+                .and_then(|qid| quizzes.get(&qid))
+                .and_then(|q| q.assignment_id)
+                .and_then(|aid| by_assign.get(&aid).copied())
+        } else {
+            r.content_tag_id.and_then(|tid| by_tag.get(&tid).copied())
+        };
+        if let Some(aid) = matched {
+            scores_json.push(json!({
+                "user_id": r.user_id.map(|u| u.to_string()).unwrap_or_default(),
+                "alignment_id": aid,
+                "score": r.score.map(json_number_f64).unwrap_or(Value::Null),
+                "submitted_or_assessed_at": opt_time(r.submitted_at.or(r.assessed_at)),
+            }));
+        }
+    }
+
+    let alignments_json: Vec<Value> = alignments
+        .iter()
+        .map(|a| {
+            json!({
+                "alignment_id": a.prefixed_id,
+                "associated_asset_id": a.content_id.to_string(),
+                "associated_asset_name": a.name,
+                "associated_asset_type": a.content_type,
+                "html_url": a.html_url,
+            })
+        })
+        .collect();
+
+    Ok(call.json(json!({
+        "outcome": {
+            "id": outcome.id.to_string(),
+            "title": outcome.short_description,
+        },
+        "alignments": alignments_json,
+        "scores": scores_json,
+    })))
+}
+
+async fn outcome_order_action(call: Call, raw_course_id: String, body: &[u8]) -> Outcome {
+    let setup = match setup_outcome_results(&call, &raw_course_id, None, false).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
+    let Some(me) = setup.me else {
+        return Ok(unauthorized(&call));
+    };
+    let parsed: Value = serde_json::from_slice(body)
+        .map_err(|_| Fallback("invalid JSON array in assign_outcome_order"))?;
+    let Some(arr) = parsed.as_array() else {
+        return Err(Fallback("non-array body in assign_outcome_order"));
+    };
+    let course_oids: HashSet<i64> = setup.outcomes.iter().map(|o| o.id).collect();
+    let mut entries: Vec<(i64, i32)> = Vec::with_capacity(arr.len());
+    for item in arr {
+        let oid = item.get("outcome_id").and_then(Value::as_i64).unwrap_or(-1);
+        if !course_oids.contains(&oid) {
+            return Ok(reject(
+                &call,
+                StatusCode::BAD_REQUEST,
+                "Outcomes do not belong to Course",
+            ));
+        }
+        let pos = item.get("position").and_then(Value::as_i64).unwrap_or(0) as i32;
+        entries.push((oid, pos));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    writes::set_lmgb_outcome_ordering(
+        pool,
+        setup.course.root_account_id,
+        me.0,
+        setup.course.id,
+        &entries,
+        call.ctx.clock.now_naive(),
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
