@@ -52,6 +52,7 @@ pub fn table() -> Router<AppState> {
         .merge(dev_keys::routes())
         .merge(eportfolios::routes())
         .merge(accessibility::routes())
+        .merge(assignments::routes())
         .merge(audit::routes())
         .merge(ff::routes())
         .merge(jobs::routes())
