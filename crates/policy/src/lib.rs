@@ -32,6 +32,7 @@ mod enrollment;
 mod course_section;
 mod group;
 mod group_membership;
+mod learning_outcome;
 pub mod wiki_page;
 
 pub use overrides::{Applies, PermContext};
