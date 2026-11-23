@@ -69,13 +69,12 @@ async fn html_index(State(app): State<AppState>, Path(course): Path<String>, req
 
 async fn pace_contexts_index(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let lang = accept_language(&req);
-    let accept = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()).map(str::to_string);
     api::serve(app, req, move |call| async move {
         if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
             return Err(Fallback("masquerading"));
         }
         english(&call, lang.as_deref()).await?;
-        pace_contexts_action(call, course, accept).await
+        pace_contexts_action(call, course).await
     })
     .await
 }
@@ -196,7 +195,10 @@ pub(crate) fn ensure_pacing_enabled(call: &Call, course: &CourseRow) -> Option<R
     if settings.truthy("enable_course_paces") {
         None
     } else {
-        Some(call.error(ApiError::NotFound))
+        Some(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "errors": [{ "message": "An error occurred.", "error_code": "not_found" }] }),
+        )))
     }
 }
 
@@ -315,7 +317,7 @@ pub(crate) async fn resolve_load_and_run_progress(
 }
 
 /// `GET /api/v1/courses/:course_id/pace_contexts` (`course_pacing/pace_contexts_api#index`).
-async fn pace_contexts_action(call: Call, raw_course: String, accept: Option<String>) -> Outcome {
+async fn pace_contexts_action(call: Call, raw_course: String) -> Outcome {
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -329,12 +331,8 @@ async fn pace_contexts_action(call: Call, raw_course: String, accept: Option<Str
     let ctx_type = call.params.get("type").unwrap_or("");
     if !matches!(ctx_type, "course" | "section" | "student_enrollment") {
         // `head :bad_request`
-        let accept = accept.as_deref().unwrap_or("");
-        if accept.contains("text/html") && !accept.contains("application/json") {
-            return Err(Fallback("head :bad_request with non-JSON Accept"));
-        }
         let mut res = StatusCode::BAD_REQUEST.into_response();
-        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html"));
         return Ok(res);
     }
 

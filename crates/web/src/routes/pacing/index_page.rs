@@ -213,7 +213,7 @@ pub async fn course_pacing_page(req: Req, raw_course: String) -> Result<Response
         "URLS".into(),
         json!({
             "new_assignment_url": format!("{}/courses/{course_id}/assignments/new", shell.base_url),
-            "new_quiz_url": format!("{}/courses/{course_id}/quizzes/new", shell.base_url),
+            "new_quiz_url": format!("/courses/{course_id}/quizzes/new"),
             "course_url": format!("{}/api/v1/courses/{course_id}", shell.base_url),
             "sort_url": format!("{}/courses/{course_id}/assignment_groups/reorder", shell.base_url),
             "assignment_sort_base_url": format!("{}/courses/{course_id}/assignment_groups", shell.base_url),
@@ -307,7 +307,7 @@ pub async fn course_pacing_page(req: Req, raw_course: String) -> Result<Response
     env.insert("COURSE_PACE_PROGRESS".into(), progress.unwrap_or(Value::Null));
     env.insert("VALID_DATE_RANGE".into(), date_range);
     env.insert("MASTER_COURSE_DATA".into(), Value::Null);
-    env.insert("IS_MASQUERADING".into(), json!(false));
+    env.insert("IS_MASQUERADING".into(), Value::Null);
     env.insert("PACES_PUBLISHING".into(), Value::Array(paces_publishing));
     env.insert("CONTEXT_URL_ROOT".into(), json!(format!("/courses/{course_id}")));
 
@@ -455,7 +455,11 @@ fn build_assignment_groups_prefetch_url(
 
 fn build_prefetch_script(id: &str, url: &str) -> String {
     let id_json = serde_json::to_string(id).expect("string");
-    let url_json = serde_json::to_string(url).expect("string");
+    let url_json = serde_json::to_string(url)
+        .expect("string")
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
     let opts_json = r#"{"credentials":"same-origin","headers":{"Accept":"application/json+canvas-string-ids, application/json","X-Requested-With":"XMLHttpRequest"}}"#;
     format!(
         "<script>\n//<![CDATA[\n(window.prefetched_xhrs = (window.prefetched_xhrs || {{}}))[{id_json}] = fetch({url_json}, {opts_json})\n//]]>\n</script>"
