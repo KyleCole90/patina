@@ -660,7 +660,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Err(Fallback("appointment_group context update"));
     }
 
-    let (data, mut perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
+    let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
     let ag_r = data.ag_rights.get(&ag.id);
     if !ag_r.is_some_and(|r| r.update) {
         return Ok(unauthorized(&call));

@@ -21,14 +21,14 @@ use axum::routing::{get, post};
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self as ryaml, Value as YVal};
 use canvas_db::calendar_rows::{
-    self as cdb, AccountCalRow, AppointmentGroupContextRow, AppointmentGroupRow,
+    self as cdb, AppointmentGroupContextRow, AppointmentGroupRow,
     AppointmentGroupSubContextRow, CalendarEventRow, CourseCalRow, EnrollmentCalRow, GroupCalRow,
-    SectionCalRow, TermDatesRow, UserCalRow,
+    TermDatesRow, UserCalRow,
 };
 use canvas_flags::{Env, Target};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
-use canvas_policy::facts::{EnrollmentType, Facts, Settings};
+use canvas_policy::facts::{CourseState, EnrollmentType, Facts, Settings};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
 
@@ -1061,7 +1061,7 @@ pub(crate) fn ag_rights(
             p.facts
                 .courses
                 .get(cid)
-                .is_some_and(|c| c.workflow_state != "deleted" && p.grants(c, user, "manage_calendar"))
+                .is_some_and(|c| c.state != CourseState::Deleted && p.grants(c, user, "manage_calendar"))
         });
         if !active_any_manage {
             false

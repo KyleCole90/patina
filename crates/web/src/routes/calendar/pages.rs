@@ -9,7 +9,7 @@ use canvas_db::calendar_rows as cdb;
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use serde_json::{Map, Value, json};
+use serde_json::{Map, json};
 
 use super::{ag_rights, parse_id};
 use crate::AppState;

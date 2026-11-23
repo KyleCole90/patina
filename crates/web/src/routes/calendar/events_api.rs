@@ -2296,7 +2296,7 @@ async fn visible_contexts_action(call: Call, lang: Option<String>) -> Outcome {
     let nicknames = get_user_course_nicknames(pool, &user).await?;
 
     // Check high_contrast flag on user for custom_colors
-    let mut base_perm = CalPerm::load(
+    let base_perm = CalPerm::load(
         &call,
         &GroupScope {
             users: vec![UserId(user_id)],
