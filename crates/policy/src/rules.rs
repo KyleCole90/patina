@@ -24,6 +24,7 @@ pub enum ObjKey {
     Group(i64),
     GroupMembership(i64),
     Folder(i64),
+    Attachment(i64),
     LearningOutcome(i64),
     Rubric(i64),
     RubricAssociation(i64),
