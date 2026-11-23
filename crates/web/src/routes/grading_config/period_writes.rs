@@ -20,7 +20,7 @@ fn global_id(shard: i64, local_id: i64) -> i64 {
 }
 
 async fn enqueue_term_recompute(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut canvas_db::PgConnection,
     pool: &canvas_db::PgPool,
     term_id: i64,
     update_all_grading_period_scores: bool,
@@ -47,7 +47,7 @@ async fn enqueue_term_recompute(
 
 #[allow(clippy::too_many_arguments)]
 async fn enqueue_course_recompute(
-    conn: &mut sqlx::PgConnection,
+    conn: &mut canvas_db::PgConnection,
     pool: &canvas_db::PgPool,
     course_id: i64,
     shard: i64,
