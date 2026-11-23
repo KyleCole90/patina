@@ -1,0 +1,1013 @@
+//! `SectionsController`: `#index`, `#show` (JSON), `#user_count`, `#create`,
+//! `#update`, `#destroy`, `#crosslist_check`, `#crosslist`, `#uncrosslist`.
+
+use std::collections::HashMap;
+
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_db::enrollments_store::{self as store, CourseRow, NewSection, SectionRow, UpdateSection};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::user::UserArgs;
+use canvas_serializers::{Need, Rows, Unported};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value, json};
+
+use super::{
+    api_find_course, api_find_course_in_root, api_find_course_section, api_find_section,
+    check_english, check_english_course, format_iso8601_opt, local_id,
+    parse_iso8601, strip_json_suffix, unauthorized_with_no_cache,
+};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::routes::courses::{
+    Outcome, Perm, accept_language, english, english_context, find_course, require_user,
+    ruby_array, unauthorized, view,
+};
+
+fn section_web_json(s: &SectionRow) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), s.id.into());
+    m.insert("sis_source_id".into(), s.sis_source_id.clone().map_or(Value::Null, Into::into));
+    m.insert("sis_batch_id".into(), s.sis_batch_id.map_or(Value::Null, Into::into));
+    m.insert("course_id".into(), s.course_id.into());
+    m.insert("root_account_id".into(), s.root_account_id.into());
+    m.insert("enrollment_term_id".into(), s.enrollment_term_id.map_or(Value::Null, Into::into));
+    m.insert("name".into(), s.name.clone().into());
+    m.insert("default_section".into(), s.default_section.map_or(Value::Null, Into::into));
+    m.insert("accepting_enrollments".into(), s.accepting_enrollments.map_or(Value::Null, Into::into));
+    m.insert("can_manually_enroll".into(), s.can_manually_enroll.map_or(Value::Null, Into::into));
+    m.insert("start_at".into(), format_iso8601_opt(s.start_at));
+    m.insert("end_at".into(), format_iso8601_opt(s.end_at));
+    m.insert("created_at".into(), format_iso8601_opt(Some(s.created_at)));
+    m.insert("updated_at".into(), format_iso8601_opt(Some(s.updated_at)));
+    m.insert("workflow_state".into(), s.workflow_state.clone().into());
+    m.insert(
+        "restrict_enrollments_to_section_dates".into(),
+        s.restrict_enrollments_to_section_dates.map_or(Value::Null, Into::into),
+    );
+    m.insert("nonxlist_course_id".into(), s.nonxlist_course_id.map_or(Value::Null, Into::into));
+    m.insert("stuck_sis_fields".into(), s.stuck_sis_fields.clone().map_or(Value::Null, Into::into));
+    m.insert("integration_id".into(), s.integration_id.clone().map_or(Value::Null, Into::into));
+    Value::Object(m)
+}
+
+/// Renders one or more sections using the shared `canvas_serializers::View::section_json`,
+/// also handling `include[]=students` (and `include[]=enrollments`) in Rails' exact key order.
+async fn render_sections_json(
+    call: &Call,
+    course_id: i64,
+    section_ids: &[i64],
+    includes: &[String],
+) -> Result<Vec<Value>, Fallback> {
+    if includes.iter().any(|i| i == "passback_status") {
+        return Err(Fallback("section_json passback_status"));
+    }
+    let want_students = includes.iter().any(|i| i == "students");
+    let want_enrollments = want_students && includes.iter().any(|i| i == "enrollments");
+    let pool = call.ctx.app.db.default_pool();
+
+    let mut students_by_section: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+    let mut student_enrollment_ids = Vec::new();
+    let mut student_user_ids = Vec::new();
+    if want_students && !section_ids.is_empty() {
+        for (sid, eid, uid) in store::section_student_enrollments(pool, section_ids).await? {
+            students_by_section.entry(sid).or_default().push((eid, uid));
+            student_enrollment_ids.push(eid);
+            student_user_ids.push(uid);
+        }
+    }
+
+    let base_includes: Vec<String> = includes.iter().filter(|i| i.as_str() != "students").cloned().collect();
+    let need = Need {
+        course: Some(course_id),
+        sections: section_ids.to_vec(),
+        users: student_user_ids,
+        enrollments: if want_enrollments { student_enrollment_ids } else { vec![] },
+        section_counts: includes.iter().any(|i| i == "total_students" || i == "user_count"),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    Perm::load(call, &rows.policy_scope(me, call.ctx.domain_root_account.id))
+        .await?
+        .ask(|p| {
+            let v = view(call, p, &rows);
+            section_ids
+                .iter()
+                .map(|&sid| {
+                    let base = v.section_json(sid, &base_includes)?;
+                    if !want_students {
+                        return Ok(Value::Object(base));
+                    }
+                    let students_val = match students_by_section.get(&sid) {
+                        Some(pairs) if !pairs.is_empty() => {
+                            let mut arr = Vec::with_capacity(pairs.len());
+                            for &(eid, uid) in pairs {
+                                let e_slice = [eid];
+                                let enr = want_enrollments.then_some(&e_slice[..]);
+                                let u = v.user_json(&UserArgs {
+                                    user: uid,
+                                    includes,
+                                    course: Some(course_id),
+                                    enrollments: enr,
+                                    excludes: &[],
+                                })?;
+                                arr.push(Value::Object(u));
+                            }
+                            Value::Array(arr)
+                        }
+                        _ => Value::Null,
+                    };
+                    // Insert `"students"` in Rails' key order: right before
+                    // `total_students`, `user_count`, `permissions`.
+                    let mut out = Map::with_capacity(base.len() + 1);
+                    let mut inserted = false;
+                    for (k, val) in base {
+                        if !inserted && matches!(k.as_str(), "total_students" | "user_count" | "permissions") {
+                            out.insert("students".into(), students_val.clone());
+                            inserted = true;
+                        }
+                        out.insert(k, val);
+                    }
+                    if !inserted {
+                        out.insert("students".into(), students_val);
+                    }
+                    Ok(Value::Object(out))
+                })
+                .collect::<Result<Vec<_>, Unported>>()
+        })
+        .await?
+        .map_err(Into::into)
+}
+
+/// `GET /api/v1/courses/:course_id/sections(.json)` (`SectionsController#index`).
+pub async fn index(call: Call, raw: String, lang: Option<String>) -> Outcome {
+    let params = &call.params;
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let (allowed, roster) = Perm::load(&call, &scope)
+        .await?
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let can = |r: &str| p.grants(c, me.map(UserId), r);
+            let roster = can("read_roster") || can("view_all_grades") || can("manage_grades");
+            (can("read") || roster, roster)
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let search_term = params.get("search_term").filter(|t| !t.is_empty());
+    if let Some(t) = search_term {
+        if t.chars().count() < 2 {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"errors": [{"field": "search_term", "code": "invalid", "message": "2 or more characters is required"}]}),
+            )));
+        }
+    }
+
+    let includes = if roster { ruby_array(params, "include").unwrap_or_default() } else { vec![] };
+    let all = store::active_section_ids_matching(pool, course.id, search_term).await?;
+    let (shown, link) = if params.get("all").is_some_and(|a| !a.is_empty()) {
+        (&all[..], String::new())
+    } else {
+        let page = Page::from_params(params, all.len()).ok_or(Fallback("sections invalid page"))?;
+        let base = format!("{}/api/v1/courses/{raw}/sections", call.origin);
+        (page.slice(&all), page.link_header(&base, params))
+    };
+    let body = render_sections_json(&call, course.id, shown, &includes).await?;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+/// `GET /api/v1/courses/:course_id/sections/:id(.json)` and `GET /api/v1/sections/:id(.json)`.
+pub async fn api_show(call: Call, raw_course: Option<String>, raw_id: String, lang: Option<String>) -> Outcome {
+    check_english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let clean_id = strip_json_suffix(&raw_id)?;
+    let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), clean_id).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    check_english_course(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        course_sections: vec![section.id],
+        ..Default::default()
+    };
+    let allowed = Perm::load(&call, &scope)
+        .await?
+        .ask(|p| p.grants(&p.facts.group_facts.course_sections[&section.id], me.map(UserId), "read"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let includes = ruby_array(&call.params, "include").unwrap_or_default();
+    let mut list = render_sections_json(&call, course.id, &[section.id], &includes).await?;
+    Ok(call.json(list.remove(0)))
+}
+
+/// `GET /courses/:course_id/sections/user_count` (`SectionsController#user_count`).
+pub async fn user_count(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    if call.ctx.login.is_none() || matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::Source::Token(_))) {
+        return Err(Fallback("non-API unauthenticated/token request"));
+    }
+    check_english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match api_find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english_course(&call, &course).await?;
+
+    let search = call.params.get("search").filter(|s| !s.is_empty());
+    let exclude_raw = ruby_array(&call.params, "exclude").unwrap_or_default();
+    let mut exclude_ids = Vec::new();
+    for item in &exclude_raw {
+        let stripped = item.replace("section_", "");
+        if let Ok(id) = stripped.parse::<i64>() {
+            exclude_ids.push(id);
+        } else {
+            return Err(Fallback("non-numeric exclude in sections#user_count"));
+        }
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let rows = store::sections_with_user_count(pool, course.id, search, &exclude_ids).await?;
+    let avatar_url = format!("{}/images/messages/avatar-group-50.png", call.origin);
+    let sections: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, name, cnt)| {
+            json!({
+                "id": id,
+                "name": name,
+                "user_count": cnt,
+                "avatar_url": avatar_url,
+                "type": "context"
+            })
+        })
+        .collect();
+    Ok(no_store(call.json(json!({"sections": sections}))))
+}
+
+fn no_store(mut res: Response) -> Response {
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    res.headers_mut().insert(
+        axum::http::header::PRAGMA,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    res
+}
+
+fn parse_section_datetime(param: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+    match param {
+        None | Some(Param::Null) => Ok(None),
+        Some(p) => match p.text() {
+            None => Err(Fallback("non-scalar section datetime")),
+            Some(s) if s.trim().is_empty() => Ok(None),
+            Some(s) => parse_iso8601(s).map(Some).ok_or(Fallback("non-ISO8601 section datetime")),
+        },
+    }
+}
+
+fn parse_opt_bool(params: &crate::api::Params, key: &str) -> Option<Option<bool>> {
+    match params.value(key) {
+        None => None,
+        Some(Param::Null) => Some(None),
+        Some(Param::Str(s)) if s.is_empty() => Some(None),
+        Some(_) => Some(Some(params.boolean(key))),
+    }
+}
+
+/// `POST /api/v1/courses/:course_id/sections(.json)` and `POST /courses/:course_id/sections`.
+pub async fn create(call: Call, raw_course: String, is_api: bool, lang: Option<String>, accept_json: bool) -> Outcome {
+    if !is_api && !accept_json {
+        return Err(Fallback("non-API HTML form submit on sections#create"));
+    }
+    check_english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match api_find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english_course(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let (can_create, can_manage_sis) = Perm::load(&call, &scope)
+        .await?
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let root = p.account(AccountId(course.root_account_id));
+            (
+                p.grants(c, me.map(UserId), "manage_sections_add"),
+                is_api && p.grants(root, me.map(UserId), "manage_sis"),
+            )
+        })
+        .await?;
+    if !can_create {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let params = &call.params;
+    let sis_section_id = params
+        .get("course_section[sis_section_id]")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let integration_id = params
+        .get("course_section[integration_id]")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let override_sis_stickiness_false =
+        params.has("override_sis_stickiness") && !params.boolean("override_sis_stickiness");
+
+    let start_at = if override_sis_stickiness_false {
+        None
+    } else {
+        parse_section_datetime(params.value("course_section[start_at]"))?
+    };
+    let end_at = if override_sis_stickiness_false {
+        None
+    } else {
+        parse_section_datetime(params.value("course_section[end_at]"))?
+    };
+    let restrict = parse_opt_bool(params, "course_section[restrict_enrollments_to_section_dates]").flatten();
+
+    let now = call.ctx.clock.now_naive();
+
+    // Check `enable_sis_reactivation`
+    if can_manage_sis && sis_section_id.is_some() && params.boolean("enable_sis_reactivation") {
+        let sis = sis_section_id.as_deref().unwrap();
+        if let Some(deleted) = store::find_deleted_section_by_sis(pool, course.id, sis).await? {
+            if let Some(ref int_id) = integration_id {
+                if store::section_integration_taken(pool, course.root_account_id, int_id, Some(deleted.id)).await? {
+                    let msg = format!("INTEGRATION ID \"{int_id}\" is already in use");
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({"errors": {"integration_id": [{"attribute": "integration_id", "message": msg, "type": msg}]}}),
+                    )));
+                }
+            }
+            let mut tx = pool.begin().await?;
+            let section = store::reactivate_section(
+                &mut *tx,
+                deleted.id,
+                Some(sis),
+                integration_id.as_deref(),
+                now,
+            )
+            .await?;
+            store::touch_course(&mut *tx, course.id, now).await?;
+            tx.commit().await?;
+            return render_written_section(&call, &course, &section, is_api).await;
+        }
+    }
+
+    // Build new section
+    let raw_name = if override_sis_stickiness_false {
+        None
+    } else {
+        params.get("course_section[name]").map(str::to_string)
+    };
+    let name = match raw_name {
+        Some(n) if n.is_empty() => {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"errors": {"name": [{"attribute": "name", "message": "is too short (minimum is 1 character)", "type": "is too short (minimum is 1 character)"}]}}),
+            )));
+        }
+        Some(n) => {
+            if n.chars().count() > 255 {
+                return Err(Fallback("section name exceeds 255 chars"));
+            }
+            n
+        }
+        None => {
+            let course_name = course.name.as_deref().unwrap_or("");
+            format!("{course_name} {}", now.format("%Y-%m-%d"))
+        }
+    };
+
+    if let (Some(s), Some(e)) = (start_at, end_at) {
+        if e < s {
+            let msg = "End date cannot be before start date";
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"errors": {"end_at": [{"attribute": "end_at", "message": msg, "type": msg}]}}),
+            )));
+        }
+    }
+
+    let final_sis = if can_manage_sis { sis_section_id } else { None };
+    let final_int = if can_manage_sis { integration_id } else { None };
+
+    if let Some(ref sis) = final_sis {
+        if store::section_sis_taken(pool, course.root_account_id, sis, None).await? {
+            let msg = format!("SIS ID \"{sis}\" is already in use");
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"errors": {"sis_source_id": [{"attribute": "sis_source_id", "message": msg, "type": msg}]}}),
+            )));
+        }
+    }
+    if let Some(ref int_id) = final_int {
+        if store::section_integration_taken(pool, course.root_account_id, int_id, None).await? {
+            let msg = format!("INTEGRATION ID \"{int_id}\" is already in use");
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"errors": {"integration_id": [{"attribute": "integration_id", "message": msg, "type": msg}]}}),
+            )));
+        }
+    }
+
+    let mut tx = pool.begin().await?;
+    let section = store::insert_section(
+        &mut *tx,
+        &NewSection {
+            course_id: course.id,
+            root_account_id: course.root_account_id,
+            name: &name,
+            sis_source_id: final_sis.as_deref(),
+            integration_id: final_int.as_deref(),
+            start_at,
+            end_at,
+            restrict_enrollments_to_section_dates: restrict,
+            default_section: None,
+        },
+        now,
+    )
+    .await?;
+    store::touch_course(&mut *tx, course.id, now).await?;
+    tx.commit().await?;
+
+    render_written_section(&call, &course, &section, is_api).await
+}
+
+/// `PUT /api/v1/sections/:id(.json)` and `PUT|PATCH /courses/:course_id/sections/:id`.
+pub async fn update(
+    call: Call,
+    raw_course: Option<String>,
+    raw_id: String,
+    is_api: bool,
+    lang: Option<String>,
+    accept_json: bool,
+) -> Outcome {
+    if !is_api && !accept_json {
+        return Err(Fallback("non-API HTML form submit on sections#update"));
+    }
+    check_english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let clean_id = strip_json_suffix(&raw_id)?;
+    let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), clean_id).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    check_english_course(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        course_sections: vec![section.id],
+        accounts: vec![AccountId(section.root_account_id)],
+        ..Default::default()
+    };
+    let (can_update, can_manage_sis) = Perm::load(&call, &scope)
+        .await?
+        .ask(|p| {
+            let s = &p.facts.group_facts.course_sections[&section.id];
+            let root = p.account(AccountId(section.root_account_id));
+            (
+                p.grants(s, me.map(UserId), "update"),
+                p.grants(root, me.map(UserId), "manage_sis"),
+            )
+        })
+        .await?;
+    if !can_update {
+        return Ok(unauthorized(&call));
+    }
+
+    let params = &call.params;
+    let sis_id = if is_api {
+        params.get("course_section[sis_section_id]")
+    } else {
+        params.get("course_section[sis_source_id]")
+    };
+    let integration_id = params.get("course_section[integration_id]");
+
+    let mut new_sis = section.sis_source_id.clone();
+    let mut new_int = section.integration_id.clone();
+    if sis_id.is_some() || integration_id.is_some() {
+        if can_manage_sis {
+            if let Some(s) = sis_id {
+                new_sis = if s.is_empty() { None } else { Some(s.to_string()) };
+            }
+            if let Some(i) = integration_id {
+                new_int = if i.is_empty() { None } else { Some(i.to_string()) };
+            }
+        } else if is_api {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNAUTHORIZED,
+                json!({"message": "You must have manage_sis permission to update sis attributes"}),
+            )));
+        }
+    }
+
+    let override_sis_stickiness_false =
+        params.has("override_sis_stickiness") && !params.boolean("override_sis_stickiness");
+
+    let new_name = if !override_sis_stickiness_false && params.has("course_section[name]") {
+        let n = params.get("course_section[name]").unwrap_or("").to_string();
+        if n.is_empty() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"errors": {"name": [{"attribute": "name", "message": "is too short (minimum is 1 character)", "type": "is too short (minimum is 1 character)"}]}}),
+            )));
+        }
+        if n.chars().count() > 255 {
+            return Err(Fallback("section name exceeds 255 chars"));
+        }
+        n
+    } else {
+        section.name.clone()
+    };
+
+    let new_start = if !override_sis_stickiness_false && params.has("course_section[start_at]") {
+        parse_section_datetime(params.value("course_section[start_at]"))?
+    } else {
+        section.start_at
+    };
+    let new_end = if !override_sis_stickiness_false && params.has("course_section[end_at]") {
+        parse_section_datetime(params.value("course_section[end_at]"))?
+    } else {
+        section.end_at
+    };
+    let new_restrict = match parse_opt_bool(params, "course_section[restrict_enrollments_to_section_dates]") {
+        Some(v) => v,
+        None => section.restrict_enrollments_to_section_dates,
+    };
+
+    if let (Some(s), Some(e)) = (new_start, new_end) {
+        if e < s {
+            let msg = "End date cannot be before start date";
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"errors": {"end_at": [{"attribute": "end_at", "message": msg, "type": msg}]}}),
+            )));
+        }
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    if new_sis != section.sis_source_id {
+        if let Some(ref s) = new_sis {
+            if store::section_sis_taken(pool, section.root_account_id, s, Some(section.id)).await? {
+                let msg = format!("SIS ID \"{s}\" is already in use");
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({"errors": {"sis_source_id": [{"attribute": "sis_source_id", "message": msg, "type": msg}]}}),
+                )));
+            }
+        }
+    }
+    if new_int != section.integration_id {
+        if let Some(ref i) = new_int {
+            if store::section_integration_taken(pool, section.root_account_id, i, Some(section.id)).await? {
+                let msg = format!("INTEGRATION ID \"{i}\" is already in use");
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({"errors": {"integration_id": [{"attribute": "integration_id", "message": msg, "type": msg}]}}),
+                )));
+            }
+        }
+    }
+
+    let dates_changed = new_start != section.start_at
+        || new_end != section.end_at
+        || new_restrict != section.restrict_enrollments_to_section_dates;
+    if dates_changed && store::section_has_enrollments(pool, section.id).await? {
+        return Err(Fallback("section date change with enrollments (invalidate_states)"));
+    }
+    if dates_changed && store::course_has_course_paces(pool, course.id).await? {
+        return Err(Fallback("section date change with course paces"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let updated = store::update_section(
+        &mut *tx,
+        section.id,
+        &UpdateSection {
+            name: &new_name,
+            sis_source_id: new_sis.as_deref(),
+            integration_id: new_int.as_deref(),
+            start_at: new_start,
+            end_at: new_end,
+            restrict_enrollments_to_section_dates: new_restrict,
+        },
+        now,
+    )
+    .await?;
+    if dates_changed {
+        store::touch_section_enrollments_and_users(&mut *tx, section.id, now).await?;
+    }
+    store::touch_course(&mut *tx, course.id, now).await?;
+    tx.commit().await?;
+
+    render_written_section(&call, &course, &updated, is_api).await
+}
+
+/// `DELETE /api/v1/sections/:id(.json)` and `DELETE /courses/:course_id/sections/:id`.
+pub async fn destroy(
+    call: Call,
+    raw_course: Option<String>,
+    raw_id: String,
+    is_api: bool,
+    lang: Option<String>,
+    accept_json: bool,
+) -> Outcome {
+    if !is_api && !accept_json {
+        return Err(Fallback("non-API HTML form submit on sections#destroy"));
+    }
+    check_english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let clean_id = strip_json_suffix(&raw_id)?;
+    let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), clean_id).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    check_english_course(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        course_sections: vec![section.id],
+        ..Default::default()
+    };
+    let can_delete = Perm::load(&call, &scope)
+        .await?
+        .ask(|p| p.grants(&p.facts.group_facts.course_sections[&section.id], me.map(UserId), "delete"))
+        .await?;
+    if !can_delete {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    if !store::section_is_deletable(pool, section.id).await? {
+        let body = if is_api {
+            json!({"message": "You can't delete a section that has enrollments"})
+        } else {
+            section_web_json(&section)
+        };
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, body)));
+    }
+    if store::section_has_delete_side_effects(pool, section.id).await? {
+        return Err(Fallback("section destroy with enrollments/overrides/filters"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let deleted = store::soft_delete_section(&mut *tx, section.id, now).await?;
+    store::touch_course(&mut *tx, course.id, now).await?;
+    tx.commit().await?;
+
+    render_written_section(&call, &course, &deleted, is_api).await
+}
+
+/// `GET /courses/:course_id/sections/:id/crosslist/confirm/:new_course_id`.
+pub async fn crosslist_check(
+    call: Call,
+    raw_course: String,
+    raw_section: String,
+    raw_new_course: String,
+    lang: Option<String>,
+) -> Outcome {
+    if call.ctx.login.is_none() || matches!(call.ctx.login.as_ref().map(|l| &l.source), Some(crate::Source::Token(_))) {
+        return Err(Fallback("non-API unauthenticated/token request"));
+    }
+    check_english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let (course, section) = match load_course_and_section(&call, Some(&raw_course), strip_json_suffix(&raw_section)?).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    check_english_course(&call, &course).await?;
+    let pool = call.ctx.app.db.default_pool();
+
+    let new_course_str = strip_json_suffix(&raw_new_course)?;
+    let mut new_course = None;
+    if new_course_str.chars().all(|c| c.is_ascii_digit()) && !new_course_str.is_empty() {
+        if let Ok(id) = new_course_str.parse::<i64>() {
+            new_course = store::course_in_root_by_id(pool, section.root_account_id, id).await?;
+        }
+    }
+    if new_course.is_none() && !new_course_str.is_empty() {
+        new_course = store::course_in_root_by_sis(pool, section.root_account_id, new_course_str).await?;
+    }
+
+    let Some(nc) = new_course else {
+        return Ok(no_store(call.json(json!({"allowed": false}))));
+    };
+    // Check master course on raw param (matches Ruby `where(course_id: params[:new_course_id])`)
+    let is_master = if let Ok(id) = new_course_str.parse::<i64>() {
+        store::is_master_course(pool, id).await?
+    } else {
+        false
+    };
+    if is_master {
+        return Ok(no_store(call.json(json!({"allowed": false}))));
+    }
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id), CourseId(nc.id)],
+        course_sections: vec![section.id],
+        ..Default::default()
+    };
+    let allowed = Perm::load(&call, &scope)
+        .await?
+        .ask(|p| {
+            p.grants(&p.facts.group_facts.course_sections[&section.id], me.map(UserId), "update")
+                && p.grants(&p.facts.courses[&CourseId(nc.id)], me.map(UserId), "manage")
+        })
+        .await?;
+    if !allowed {
+        return Ok(no_store(call.json(json!({"allowed": false}))));
+    }
+    // Returning full ActiveRecord `course.as_json` + `account.as_json` (50+ columns) is
+    // sensitive to column list; hand allowed=true to Rails so exact AR columns match.
+    Err(Fallback("crosslist_check allowed=true (full Course/Account as_json)"))
+}
+
+/// `POST /api/v1/sections/:id/crosslist/:new_course_id(.json)` and
+/// `POST /courses/:course_id/sections/:id/crosslist`.
+pub async fn crosslist(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: String,
+    raw_new_course: Option<String>,
+    is_api: bool,
+    lang: Option<String>,
+    accept_json: bool,
+) -> Outcome {
+    if !is_api && !accept_json {
+        return Err(Fallback("non-API HTML form submit on sections#crosslist"));
+    }
+    check_english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), strip_json_suffix(&raw_section)?).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    check_english_course(&call, &course).await?;
+
+    let nc_raw = match raw_new_course.as_deref() {
+        Some(s) => strip_json_suffix(s)?.to_string(),
+        None => call
+            .params
+            .get("new_course_id")
+            .unwrap_or("")
+            .to_string(),
+    };
+    let new_course = match api_find_course_in_root(&call, section.root_account_id, &nc_raw).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+
+    if call.params.has("override_sis_stickiness") && !call.params.boolean("override_sis_stickiness") {
+        return render_written_section(&call, &course, &section, is_api).await;
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    if store::is_master_course(pool, new_course.id).await? {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({"error": "cannot crosslist into blueprint courses"}),
+        )));
+    }
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id), CourseId(new_course.id)],
+        course_sections: vec![section.id],
+        ..Default::default()
+    };
+    let (can_update, can_manage_new) = Perm::load(&call, &scope)
+        .await?
+        .ask(|p| {
+            (
+                p.grants(&p.facts.group_facts.course_sections[&section.id], me.map(UserId), "update"),
+                p.grants(&p.facts.courses[&CourseId(new_course.id)], me.map(UserId), "manage"),
+            )
+        })
+        .await?;
+    if !can_update || !can_manage_new {
+        return Ok(unauthorized(&call));
+    }
+
+    if section.course_id == new_course.id {
+        return render_written_section(&call, &course, &section, is_api).await;
+    }
+    if store::crosslist_has_side_effects(pool, section.id, course.id, new_course.id).await? {
+        return Err(Fallback("crosslist with enrollments/assignments/associations"));
+    }
+
+    let nonxlist = section.nonxlist_course_id.or(Some(section.course_id));
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let updated = store::move_section_to_course(
+        &mut *tx,
+        section.id,
+        new_course.id,
+        new_course.root_account_id,
+        nonxlist,
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+
+    render_written_section(&call, &new_course, &updated, is_api).await
+}
+
+/// `DELETE /api/v1/sections/:id/crosslist(.json)` and
+/// `DELETE /courses/:course_id/sections/:id/crosslist`.
+pub async fn uncrosslist(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: String,
+    is_api: bool,
+    lang: Option<String>,
+    accept_json: bool,
+) -> Outcome {
+    if !is_api && !accept_json {
+        return Err(Fallback("non-API HTML form submit on sections#uncrosslist"));
+    }
+    check_english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let (course, section) = match load_course_and_section(&call, raw_course.as_deref(), strip_json_suffix(&raw_section)?).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    check_english_course(&call, &course).await?;
+
+    let Some(orig_course_id) = section.nonxlist_course_id else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"message": "section is not cross-listed"}),
+        )));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(orig_course) = store::course_by_id(pool, orig_course_id).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"message": "section is not cross-listed"}),
+        )));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id), CourseId(orig_course.id)],
+        course_sections: vec![section.id],
+        ..Default::default()
+    };
+    let (can_update, can_manage_orig) = Perm::load(&call, &scope)
+        .await?
+        .ask(|p| {
+            (
+                p.grants(&p.facts.group_facts.course_sections[&section.id], me.map(UserId), "update"),
+                p.grants(&p.facts.courses[&CourseId(orig_course.id)], me.map(UserId), "manage"),
+            )
+        })
+        .await?;
+    if !can_update || !can_manage_orig {
+        return Ok(unauthorized(&call));
+    }
+
+    if call.params.has("override_sis_stickiness") && !call.params.boolean("override_sis_stickiness") {
+        return render_written_section(&call, &course, &section, is_api).await;
+    }
+
+    if orig_course.workflow_state == "deleted" {
+        return Err(Fallback("uncrosslist restoring deleted course (Auditors::Course)"));
+    }
+    if store::crosslist_has_side_effects(pool, section.id, course.id, orig_course.id).await? {
+        return Err(Fallback("uncrosslist with enrollments/assignments/associations"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let updated = store::move_section_to_course(
+        &mut *tx,
+        section.id,
+        orig_course.id,
+        orig_course.root_account_id,
+        None,
+        now,
+    )
+    .await?;
+    tx.commit().await?;
+
+    render_written_section(&call, &orig_course, &updated, is_api).await
+}
+
+async fn render_written_section(
+    call: &Call,
+    course: &CourseRow,
+    section: &SectionRow,
+    is_api: bool,
+) -> Outcome {
+    if is_api {
+        let mut list = render_sections_json(call, course.id, &[section.id], &[]).await?;
+        Ok(call.json(list.remove(0)))
+    } else {
+        Ok(call.json(section_web_json(section)))
+    }
+}
+
+/// Loads `(course, section)` matching `SectionsController#require_context` + `#require_section`.
+async fn load_course_and_section(
+    call: &Call,
+    raw_course: Option<&str>,
+    raw_section: &str,
+) -> Result<Result<(CourseRow, SectionRow), Response>, Fallback> {
+    if let Some(rc) = raw_course {
+        let course = match api_find_course(call, rc).await? {
+            Ok(c) => c,
+            Err(res) => return Ok(Err(res)),
+        };
+        let section = match api_find_course_section(call, course.id, raw_section).await? {
+            Ok(s) => s,
+            Err(res) => return Ok(Err(res)),
+        };
+        Ok(Ok((course, section)))
+    } else {
+        let section = match api_find_section(call, raw_section).await? {
+            Ok(s) => s,
+            Err(res) => return Ok(Err(res)),
+        };
+        if section.workflow_state == "deleted" {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let Some(course) = store::course_by_id(pool, section.course_id).await? else {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        };
+        if course.workflow_state == "deleted" {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        }
+        Ok(Ok((course, section)))
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_imports() {
+    let _ = (accept_language, local_id, unauthorized_with_no_cache);
+}
