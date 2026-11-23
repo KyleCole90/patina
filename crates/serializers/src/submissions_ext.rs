@@ -603,18 +603,18 @@ pub fn full_rubric_assessment_json_for_submissions(
         .as_ref()
         .map_err(|_| Unported("rubric_assessment data yaml parse"))?;
 
-    // Table column order of `rubric_assessments`, filtered to API_ALLOWED_RUBRIC_ASSESSMENT_OUTPUT_FIELDS:
-    // id, rubric_id, rubric_association_id, score, artifact_id, artifact_type, assessment_type, assessor_id, artifact_attempt
+    // `api_json(..., only: API_ALLOWED_RUBRIC_ASSESSMENT_OUTPUT_FIELDS)` emits keys in `only:` order:
+    // id, rubric_id, rubric_association_id, score, artifact_type, artifact_id, artifact_attempt, assessment_type, assessor_id
     let mut hash = Map::new();
     hash.insert("id".into(), ra.id.into());
     hash.insert("rubric_id".into(), ra.rubric_id.into());
     hash.insert("rubric_association_id".into(), opt(ra.rubric_association_id));
     hash.insert("score".into(), opt(ra.score));
-    hash.insert("artifact_id".into(), ra.artifact_id.into());
     hash.insert("artifact_type".into(), ra.artifact_type.clone().into());
+    hash.insert("artifact_id".into(), ra.artifact_id.into());
+    hash.insert("artifact_attempt".into(), opt(ra.artifact_attempt));
     hash.insert("assessment_type".into(), ra.assessment_type.clone().into());
     hash.insert("assessor_id".into(), opt(ra.assessor_id));
-    hash.insert("artifact_attempt".into(), opt(ra.artifact_attempt));
 
     let data_json: Vec<Value> = criteria
         .iter()
@@ -663,16 +663,10 @@ pub fn full_rubric_assessment_json_for_submissions(
     let assessor_id = ra.assessor_id.ok_or(Unported("rubric_assessment nil assessor"))?;
     let assessor = av.view.user(assessor_id);
     hash.insert("assessor_name".into(), opt(assessor.name.clone()));
-    let avatar_url = if assessor
-        .avatar_image_url
-        .as_deref()
-        .is_some_and(|u| !u.is_empty())
-    {
-        return Err(Unported("rubric_assessment custom assessor avatar"));
-    } else {
-        format!("{}{DEFAULT_AVATAR_FALLBACK}", av.view.origin)
-    };
-    hash.insert("assessor_avatar_url".into(), Value::String(avatar_url));
+    hash.insert(
+        "assessor_avatar_url".into(),
+        opt(assessor.avatar_image_url.clone()),
+    );
 
     Ok(hash)
 }

@@ -526,6 +526,20 @@ impl<'a> SubPerm<'a> {
             .settle(&self.env, |features| ask(&Policy::new(facts, features, now)))
             .await?)
     }
+
+    pub async fn course_feature_enabled(
+        &self,
+        course_id: i64,
+        feature: &str,
+    ) -> Result<bool, Fallback> {
+        let Some(target) =
+            canvas_flags::Target::load(&self.env, canvas_db::feature_flags::ContextRef::Course(course_id))
+                .await?
+        else {
+            return Ok(false);
+        };
+        Ok(self.env.feature_enabled(&target, feature).await?)
+    }
 }
 
 pub(crate) fn sub_encryption_key(call: &Call) -> Result<&str, Fallback> {

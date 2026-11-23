@@ -494,7 +494,7 @@ async fn allocate_action(
 
     let ek = sub_encryption_key(&call)?.to_string();
     let jk = sub_jwt_key()?;
-    let (visible, flag_on) = perm
+    let visible = perm
         .ask(|p| {
             let v = view(&call, p, &arows.base);
             let av = AssignmentView {
@@ -504,11 +504,11 @@ async fn allocate_action(
                 jwt_key: jk,
             };
             let a = &arows.assignments[&asg.id];
-            let vis = av.assignment_visible_to_user(a, Some(viewer));
-            let c = &p.facts.courses[&CourseId(ctx.course.id)];
-            let fl = p.feature_enabled(c.account, "peer_review_allocation_and_grading");
-            (vis, fl)
+            av.assignment_visible_to_user(a, Some(viewer))
         })
+        .await?;
+    let flag_on = perm
+        .course_feature_enabled(ctx.course.id, "peer_review_allocation_and_grading")
         .await?;
 
     if !visible {

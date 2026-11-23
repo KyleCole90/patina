@@ -408,9 +408,7 @@ async fn comment_create_file_action(
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    let Some(target_uid) = parse_local_id(&raw_user)? else {
-        return Ok(call.error(ApiError::NotFound));
-    };
+    let target_uid = super::parse_user_id_param(&call, &raw_user)?;
 
     let gscope = GroupScope {
         users: vec![UserId(viewer), UserId(target_uid)],
