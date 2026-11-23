@@ -15,6 +15,7 @@ pub mod feature_flag_writes;
 pub mod feature_flags;
 pub mod grants;
 pub mod grading_config_rows;
+pub mod inbox_store;
 pub mod nav_tabs;
 pub mod notifications;
 pub mod polls_ai;
