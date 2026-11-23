@@ -139,7 +139,7 @@ c3.wiki_pages.create!(title: "Regular Page", body: "Plain text", workflow_state:
 
 # Course 4: subaccount course (tests page/shell.rs subaccount handling)
 sub = root.sub_accounts.create!(name: "Engineering Subaccount")
-sub_teacher = mk_user.call("sub_teacher", nil)
+sub_teacher = mk_user("sub_teacher")
 c4 = Course.create!(account: sub, name: "Subaccount 404", course_code: "S404", workflow_state: "available")
 c4.enroll_teacher(sub_teacher, enrollment_state: "active")
 c4_page = c4.wiki_pages.create!(title: "Sub Page", body: "<p>Hello subaccount</p>", workflow_state: "active", user: sub_teacher)
