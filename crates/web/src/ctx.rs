@@ -76,8 +76,6 @@ pub enum CtxError {
     },
     /// Rails would decide this with code the port doesn't have yet.
     Unsupported(&'static str),
-    /// No `default_account_id` setting, or it names a missing account.
-    NoDomainRootAccount,
     Db(canvas_db::Error),
 }
 
@@ -105,9 +103,6 @@ impl IntoResponse for CtxError {
             }
             CtxError::Unsupported(what) => {
                 (StatusCode::NOT_IMPLEMENTED, format!("not ported: {what}\n")).into_response()
-            }
-            CtxError::NoDomainRootAccount => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "no default account\n").into_response()
             }
             CtxError::Db(e) => {
                 tracing::error!("ctx: {e}");
@@ -178,7 +173,8 @@ impl Ctx {
             Some(id) => accounts::find(pool, id).await?,
             None => accounts::special(pool, "default").await?,
         }
-        .ok_or(CtxError::NoDomainRootAccount)?;
+        // `Account.default` creates the account when it's missing; Rails does that
+        .ok_or(CtxError::Unsupported("Account.default creation"))?;
 
         let session = match (&app.cookie_key, cookie(&parts.headers, session::COOKIE)) {
             (Some(key), Some(raw)) => session::read(key, raw, clock.now().timestamp()),
