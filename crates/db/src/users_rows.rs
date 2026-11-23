@@ -943,6 +943,7 @@ pub async fn find_user_message_html(
 #[derive(Clone, Debug, FromRow)]
 pub struct PageViewRow {
     pub request_id: String,
+    pub session_id: Option<String>,
     pub user_id: i64,
     pub url: Option<String>,
     pub context_id: Option<i64>,
@@ -953,10 +954,13 @@ pub struct PageViewRow {
     pub action: Option<String>,
     pub interaction_seconds: Option<f64>,
     pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
     pub user_request: Option<bool>,
     pub render_time: Option<f64>,
     pub user_agent: Option<String>,
+    pub asset_user_access_id: Option<i64>,
     pub participated: Option<bool>,
+    pub summarized: Option<bool>,
     pub account_id: Option<i64>,
     pub real_user_id: Option<i64>,
     pub http_method: Option<String>,
@@ -974,10 +978,10 @@ pub async fn list_page_views(
     limit: i64,
 ) -> Result<Vec<PageViewRow>, sqlx::Error> {
     let mut sql = String::from(
-        "SELECT request_id, user_id, url, context_id, context_type, asset_id, asset_type,
-                controller, action, interaction_seconds, created_at, user_request, render_time,
-                user_agent, participated, account_id, real_user_id, http_method, remote_ip,
-                developer_key_id
+        "SELECT request_id, session_id, user_id, url, context_id, context_type, asset_id, asset_type,
+                controller, action, interaction_seconds, created_at, updated_at, user_request, render_time,
+                user_agent, asset_user_access_id, participated, summarized, account_id, real_user_id,
+                http_method, remote_ip, developer_key_id
          FROM public.page_views WHERE user_id = $1",
     );
     let mut idx = 2;
@@ -1931,4 +1935,15 @@ pub async fn account_tz_and_settings(
         .bind(account_id)
         .fetch_optional(pool)
         .await
+}
+
+pub async fn account_uuid(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT uuid FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
 }

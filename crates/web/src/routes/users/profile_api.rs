@@ -172,6 +172,7 @@ struct ExtraUserData {
     limit_parent_app_web_access: bool,
     time_zone_name: String,
     uuid: Option<String>,
+    account_uuid: Option<String>,
     avatar_state: Option<String>,
     can_manage_user_details: bool,
     can_read_email_in_context: bool,
@@ -181,12 +182,32 @@ fn has(list: &[String], name: &str) -> bool {
     list.iter().any(|s| s == name)
 }
 
+/// `Account#service_enabled?(service)` (`app/models/account.rb:2502-2550` + `lib/account_services.rb`).
 fn service_enabled(allowed_services: Option<&str>, name: &str) -> bool {
-    let Some(raw) = allowed_services else {
-        return true;
+    let mut enabled = matches!(name, "google_drive" | "google_docs_previews" | "diigo");
+    let Some(raw) = allowed_services.filter(|s| !s.is_empty()) else {
+        return enabled;
     };
-    let s = Settings::parse(Some(raw));
-    s.not_false(name)
+    let entries: Vec<&str> = raw.split(',').collect();
+    if entries.is_empty() {
+        return enabled;
+    }
+    if !entries[0].starts_with('+') && !entries[0].starts_with('-') {
+        enabled = false;
+    }
+    for entry in entries {
+        if let Some(rest) = entry.strip_prefix('-') {
+            if rest == name {
+                enabled = false;
+            }
+        } else {
+            let rest = entry.strip_prefix('+').unwrap_or(entry);
+            if rest == name {
+                enabled = true;
+            }
+        }
+    }
+    enabled
 }
 
 fn build_user_json_full(
@@ -305,6 +326,10 @@ fn build_user_json_full(
     }
     if has(includes, "uuid") {
         json.insert("uuid".into(), extra.uuid.clone().map_or(Value::Null, Value::String));
+        json.insert(
+            "account_uuid".into(),
+            extra.account_uuid.clone().map_or(Value::Null, Value::String),
+        );
     }
     Ok(json)
 }
@@ -450,6 +475,12 @@ async fn load_extra_user_data(
         raw_tz.to_string()
     };
 
+    let account_uuid = if has(includes, "uuid") {
+        db::account_uuid(pool, root_id).await?
+    } else {
+        None
+    };
+
     Ok(ExtraUserData {
         last_login,
         confirmation_url,
@@ -458,6 +489,7 @@ async fn load_extra_user_data(
         limit_parent_app_web_access: limit_parent,
         time_zone_name,
         uuid: user.uuid.clone(),
+        account_uuid,
         avatar_state: user.avatar_state.clone(),
         can_manage_user_details,
         can_read_email_in_context: can_read_email,
@@ -918,15 +950,16 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
 
     let desc = call.params.get("order") == Some("desc");
     match sort {
-        "username" => {
+        "" | "username" => {
             if list.len() > 1 && list.iter().any(|u| !u.sortable_name.as_deref().unwrap_or("").is_ascii()) {
                 return Err(Fallback("non-ASCII sortable_name ICU sort"));
             }
+            let use_desc = sort == "username" && desc;
             list.sort_by(|a, b| {
                 let sa = a.sortable_name.as_deref().unwrap_or("").to_ascii_lowercase();
                 let sb = b.sortable_name.as_deref().unwrap_or("").to_ascii_lowercase();
                 let cmp = sa.cmp(&sb).then_with(|| a.id.cmp(&b.id));
-                if desc { cmp.reverse() } else { cmp }
+                if use_desc { cmp.reverse() } else { cmp }
             });
         }
         "name" => {
@@ -1016,6 +1049,11 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
     let root_tz = db::account_tz_and_settings(pool, root_id)
         .await?
         .and_then(|(tz, _)| tz);
+    let root_uuid = if has(&includes, "uuid") {
+        db::account_uuid(pool, root_id).await?
+    } else {
+        None
+    };
     let default_tz = root_tz.as_deref().unwrap_or("UTC");
     let origin = call.origin.as_str();
     let mut out = Vec::with_capacity(page_user_ids.len());
@@ -1034,6 +1072,7 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
             limit_parent_app_web_access: false,
             time_zone_name: tz_name,
             uuid,
+            account_uuid: root_uuid.clone(),
             avatar_state: None,
             can_manage_user_details: false,
             can_read_email_in_context: can_read_email,
@@ -1054,11 +1093,10 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
         out.push(Value::Object(obj));
     }
 
-    let base = format!("{}/api/v1/accounts/{account_id}/users", call.origin);
+    let base = format!("{}/api/v1/accounts/{account_id_raw}/users", call.origin);
     let link = if with_total {
         page.link_header(&base, &call.params)
     } else {
-        // Without total_entries, omit `last` rel
         let has_next = (page.current as usize) * (page.per_page as usize) < list.len();
         let mut prefix = format!("{base}?");
         let q = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
@@ -1085,6 +1123,12 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
             ));
         }
         parts.push(format!("<{prefix}page=1&per_page={}>; rel=\"first\"", page.per_page));
+        if !has_next && (page.current == 1 || !slice.is_empty()) {
+            parts.push(format!(
+                "<{prefix}page={}&per_page={}>; rel=\"last\"",
+                page.current, page.per_page
+            ));
+        }
         parts.join(",")
     };
     Ok(api::with_link(call.json(Value::Array(out)), &link))
@@ -1394,7 +1438,12 @@ async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
 }
 
 fn redirect_302(location: &str) -> Response {
-    let mut res = (StatusCode::FOUND, "").into_response();
+    let body = format!("<html><body>You are being <a href=\"{location}\">redirected</a>.</body></html>");
+    let mut res = (StatusCode::FOUND, body).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
     if let Ok(v) = HeaderValue::from_str(location) {
         res.headers_mut().insert(header::LOCATION, v);
     }
@@ -1483,10 +1532,7 @@ fn hmac_sha1_hex_10(key: &[u8], data: &[u8]) -> String {
 // ============================================================================
 
 async fn services_action(call: Call) -> Outcome {
-    let me = match require_user(&call).await? {
-        Ok(u) => u,
-        Err(res) => return Ok(res),
-    };
+    let me = super::require_session_user(&call).await?;
     let pool = call.ctx.app.db.default_pool();
     let types_str = call
         .params
@@ -1537,10 +1583,7 @@ async fn services_action(call: Call) -> Outcome {
 // ============================================================================
 
 async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
-    let me = match require_user(&call).await? {
-        Ok(u) => u,
-        Err(res) => return Ok(res),
-    };
+    let me = super::require_session_user(&call).await?;
     let target_id = parse_user_param(&user_id_raw, me)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
@@ -1684,10 +1727,7 @@ fn readable_enrollment_type(kind: &str) -> &'static str {
 }
 
 async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
-    let me = match require_user(&call).await? {
-        Ok(u) => u,
-        Err(res) => return Ok(res),
-    };
+    let me = super::require_session_user(&call).await?;
     let target_id = parse_local_id(&user_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
     let Some(user) = db::find_user(pool, target_id).await? else {
@@ -1762,10 +1802,7 @@ async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
 // ============================================================================
 
 async fn grades_for_student_action(call: Call) -> Outcome {
-    let me = match require_user(&call).await? {
-        Ok(u) => u,
-        Err(res) => return Ok(res),
-    };
+    let me = super::require_session_user(&call).await?;
     let Some(eid_raw) = call.params.get("enrollment_id").filter(|s| !s.is_empty()) else {
         return Ok(call.error(ApiError::NotFound));
     };

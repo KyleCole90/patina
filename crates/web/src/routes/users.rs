@@ -180,19 +180,19 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/users/self/communication_channels/{communication_channel_id}/notification_preferences",
-            ported(put(notifications::update_all_by_id)),
+            ported(get(notifications::index_self_by_id).put(notifications::update_all_by_id)),
         )
         .route(
             "/api/v1/users/self/communication_channels/{type}/{address}/notification_preferences",
-            ported(put(notifications::update_all_by_address)),
+            ported(get(notifications::index_self_by_address).put(notifications::update_all_by_address)),
         )
         .route(
             "/api/v1/users/self/communication_channels/{communication_channel_id}/notification_preferences/{notification}",
-            ported(put(notifications::update_by_id)),
+            ported(get(notifications::show_self_by_id).put(notifications::update_by_id)),
         )
         .route(
             "/api/v1/users/self/communication_channels/{type}/{address}/notification_preferences/{notification}",
-            ported(put(notifications::update_by_address)),
+            ported(get(notifications::show_self_by_address).put(notifications::update_by_address)),
         )
         .route(
             "/api/v1/users/self/communication_channels/{communication_channel_id}/notification_preference_categories/{category}",
@@ -223,6 +223,28 @@ pub(crate) async fn require_user(call: &Call) -> Result<Result<i64, Response>, F
         return Err(Fallback("page views"));
     }
     Ok(Ok(login.user.id))
+}
+
+/// Non-API web routes (outside `/api/v1/`) only accept session auth in Rails;
+/// unauthenticated or Bearer-only requests fall back to Rails for exact redirect/401 formatting.
+pub(crate) async fn require_session_user(call: &Call) -> Result<i64, Fallback> {
+    let Some(login) = &call.ctx.login else {
+        return Err(Fallback("non-api route unauthenticated"));
+    };
+    if !matches!(login.source, crate::Source::Session) {
+        return Err(Fallback("non-api route bearer token"));
+    }
+    if login.pseudonym.is_none() {
+        return Err(Fallback("require_user without a pseudonym"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if canvas_db::settings::get(pool, "enable_page_views")
+        .await?
+        .is_some_and(|v| v != "false")
+    {
+        return Err(Fallback("page views"));
+    }
+    Ok(login.user.id)
 }
 
 /// `render_unauthorized_action`.

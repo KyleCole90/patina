@@ -343,7 +343,7 @@ async fn observees_index_action(call: Call, user_id_raw: String) -> Outcome {
         admin_ras.as_deref(),
     )
     .await?;
-    let base = format!("{}/api/v1/users/{observer_id}/observees", call.origin);
+    let base = format!("{}/api/v1/users/{user_id_raw}/observees", call.origin);
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(data)), &link))
 }
@@ -390,7 +390,7 @@ async fn observers_index_action(call: Call, user_id_raw: String) -> Outcome {
         admin_ras.as_deref(),
     )
     .await?;
-    let base = format!("{}/api/v1/users/{student_id}/observers", call.origin);
+    let base = format!("{}/api/v1/users/{user_id_raw}/observers", call.origin);
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(data)), &link))
 }
@@ -793,7 +793,7 @@ async fn alerts_by_student_action(call: Call, user_id_raw: String, student_id_ra
     for alert in page.slice(&filtered) {
         out.push(observer_alert_json(&call, observer_id, alert).await?);
     }
-    let base = format!("{}/api/v1/users/{observer_id}/observer_alerts/{student_id}", call.origin);
+    let base = format!("{}/api/v1/users/{user_id_raw}/observer_alerts/{student_id_raw}", call.origin);
     let link = page.link_header(&base, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
@@ -941,49 +941,52 @@ async fn validate_threshold_input(
     threshold: Option<&str>,
 ) -> Result<Result<(), Value>, Fallback> {
     let mut errors: Map<String, Value> = Map::new();
-    let mut add = |field: &str, msg: &str| {
+    let mut add = |field: &str, msg: &str, err_type: &str| {
+        let mut entry = Map::new();
+        entry.insert("attribute".into(), Value::String(field.to_string()));
+        entry.insert("type".into(), Value::String(err_type.to_string()));
+        entry.insert("message".into(), Value::String(msg.to_string()));
         errors
             .entry(field.to_string())
             .or_insert_with(|| Value::Array(vec![]))
             .as_array_mut()
             .unwrap()
-            .push(Value::String(msg.to_string()));
+            .push(Value::Object(entry));
     };
 
     let with_t = ALERT_TYPES_WITH_THRESHOLD.contains(&alert_type);
     let without_t = ALERT_TYPES_WITHOUT_THRESHOLD.contains(&alert_type);
     if !with_t && !without_t {
-        add("alert_type", "is not included in the list");
+        add("alert_type", "is not included in the list", "inclusion");
     }
     if alert_type.is_empty() {
-        add("alert_type", "can't be blank");
+        add("alert_type", "can't be blank", "blank");
     }
 
     if let Some(t_str) = threshold {
         // ActiveModel numericality: only_integer, 0..=100
         match t_str.trim().parse::<i64>() {
             Ok(n) if (0..=100).contains(&n) => {}
-            Ok(n) if n < 0 => add("threshold", "must be greater than or equal to 0"),
-            Ok(_) => add("threshold", "must be less than or equal to 100"),
+            Ok(n) if n < 0 => add("threshold", "must be greater than or equal to 0", "greater_than_or_equal_to"),
+            Ok(_) => add("threshold", "must be less than or equal to 100", "less_than_or_equal_to"),
             Err(_) => {
                 if t_str.trim().parse::<f64>().is_ok() {
-                    add("threshold", "must be an integer");
+                    add("threshold", "must be an integer", "not_an_integer");
                 } else {
-                    add("threshold", "is not a number");
+                    add("threshold", "is not a number", "not_a_number");
                 }
             }
         }
         if !with_t {
-            add(
-                "threshold",
-                &format!(
-                    "Threshold is only applicable to the following alert types: {}",
-                    ALERT_TYPES_WITH_THRESHOLD.join(", ")
-                ),
+            let msg = format!(
+                "Threshold is only applicable to the following alert types: {}",
+                ALERT_TYPES_WITH_THRESHOLD.join(", ")
             );
+            add("threshold", &msg, &msg);
         }
     } else if !without_t {
-        add("threshold", "Threshold is required for the provided alert_type.");
+        let msg = "Threshold is required for the provided alert_type.";
+        add("threshold", msg, msg);
     }
 
     if with_t {
@@ -996,27 +999,24 @@ async fn validate_threshold_input(
             let new_n = threshold.map_or(0, api::paginate::ruby_to_i);
             let opp_n = opp_val.as_deref().map_or(0, api::paginate::ruby_to_i);
             if alert_type.contains("high") && new_n <= opp_n {
-                add(
-                    "threshold",
-                    "You cannot set a high threshold that is lower or equal to a previously set low threshold.",
-                );
+                let msg = "You cannot set a high threshold that is lower or equal to a previously set low threshold.";
+                add("threshold", msg, msg);
             } else if alert_type.contains("low") && new_n >= opp_n {
-                add(
-                    "threshold",
-                    "You cannot set a low threshold that is higher or equal to a previously set high threshold.",
-                );
+                let msg = "You cannot set a low threshold that is higher or equal to a previously set high threshold.";
+                add("threshold", msg, msg);
             }
         }
     }
 
     if !db::users_are_still_linked(pool, observer_id, student_id).await? {
-        add("observer_id", "Observer must be linked to Student");
+        let msg = "Observer must be linked to Student";
+        add("observer_id", msg, msg);
     }
 
     if errors.is_empty() {
         Ok(Ok(()))
     } else {
-        Ok(Err(Value::Object(errors)))
+        Ok(Err(json!({ "errors": errors })))
     }
 }
 

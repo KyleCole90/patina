@@ -82,6 +82,47 @@ pub async fn show_by_address(
     .await
 }
 
+pub async fn index_self_by_id(
+    State(app): State<AppState>,
+    Path(cc_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| index_action(call, "self".into(), CcLookup::ById(cc_id))).await
+}
+
+pub async fn index_self_by_address(
+    State(app): State<AppState>,
+    Path((cc_type, address)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        index_action(call, "self".into(), CcLookup::ByAddress(cc_type, address))
+    })
+    .await
+}
+
+pub async fn show_self_by_id(
+    State(app): State<AppState>,
+    Path((cc_id, notification)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        show_action(call, "self".into(), CcLookup::ById(cc_id), notification)
+    })
+    .await
+}
+
+pub async fn show_self_by_address(
+    State(app): State<AppState>,
+    Path((cc_type, address, notification)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        show_action(call, "self".into(), CcLookup::ByAddress(cc_type, address), notification)
+    })
+    .await
+}
+
 pub async fn update_by_id(
     State(app): State<AppState>,
     Path((cc_id, notification)): Path<(String, String)>,

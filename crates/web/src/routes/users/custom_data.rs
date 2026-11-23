@@ -595,6 +595,7 @@ async fn page_views_index_action(call: Call, user_id_raw: String) -> Outcome {
                 None => Value::String(id.to_string()),
             });
             let mut m = Map::new();
+            m.insert("session_id".into(), pv.session_id.clone().map_or(Value::Null, Value::String));
             m.insert("url".into(), pv.url.clone().map_or(Value::Null, Value::String));
             m.insert("context_type".into(), pv.context_type.clone().map_or(Value::Null, Value::String));
             m.insert("asset_type".into(), pv.asset_type.clone().map_or(Value::Null, Value::String));
@@ -605,10 +606,20 @@ async fn page_views_index_action(call: Call, user_id_raw: String) -> Outcome {
                 pv.interaction_seconds.map_or(Value::Null, |v| json!(v)),
             );
             m.insert("created_at".into(), Value::String(fmt_time(pv.created_at)));
+            m.insert("updated_at".into(), Value::String(fmt_time(pv.updated_at)));
+            m.insert(
+                "developer_key_id".into(),
+                pv.developer_key_id.map_or(Value::Null, Into::into),
+            );
             m.insert("user_request".into(), pv.user_request.map_or(Value::Null, Value::Bool));
             m.insert("render_time".into(), pv.render_time.map_or(Value::Null, |v| json!(v)));
             m.insert("user_agent".into(), pv.user_agent.clone().map_or(Value::Null, Value::String));
+            m.insert(
+                "asset_user_access_id".into(),
+                pv.asset_user_access_id.map_or(Value::Null, Into::into),
+            );
             m.insert("participated".into(), pv.participated.map_or(Value::Null, Value::Bool));
+            m.insert("summarized".into(), pv.summarized.map_or(Value::Null, Value::Bool));
             m.insert("http_method".into(), pv.http_method.clone().map_or(Value::Null, Value::String));
             m.insert("remote_ip".into(), pv.remote_ip.clone().map_or(Value::Null, Value::String));
             m.insert("id".into(), Value::String(pv.request_id.clone()));
@@ -626,7 +637,7 @@ async fn page_views_index_action(call: Call, user_id_raw: String) -> Outcome {
         .collect();
 
     let base = format!("{}/api/v1/users/{target_id}/page_views", call.origin);
-    let link = link_header_no_total(&base, &call.params, current, per_page, has_next);
+    let link = link_header_no_total(&base, &call.params, current, per_page, has_next, !out.is_empty());
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
@@ -636,6 +647,7 @@ fn link_header_no_total(
     current: i64,
     per_page: i64,
     has_next: bool,
+    has_rows: bool,
 ) -> String {
     let mut prefix = format!("{base_url}?");
     let q = params.to_query(&["page", "per_page", "access_token", "api_key"]);
@@ -652,6 +664,9 @@ fn link_header_no_total(
         parts.push(format!("<{prefix}page={}&per_page={per_page}>; rel=\"prev\"", current - 1));
     }
     parts.push(format!("<{prefix}page=1&per_page={per_page}>; rel=\"first\""));
+    if !has_next && (current == 1 || has_rows) {
+        parts.push(format!("<{prefix}page={current}&per_page={per_page}>; rel=\"last\""));
+    }
     parts.join(",")
 }
 
@@ -668,10 +683,7 @@ pub async fn html_message(
 }
 
 async fn html_message_action(call: Call, user_id_raw: String, message_id_raw: String) -> Outcome {
-    let me = match require_user(&call).await? {
-        Ok(u) => u,
-        Err(res) => return Ok(res),
-    };
+    let me = super::require_session_user(&call).await?;
     let target_id = parse_user_param(&user_id_raw, me)?;
     let msg_id = parse_local_id(&message_id_raw)?;
     let pool = call.ctx.app.db.default_pool();
