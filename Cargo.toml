@@ -8,6 +8,7 @@ members = [
     "crates/serializers",
     "crates/server",
     "crates/web",
+    "crates/a11y",
 ]
 
 [workspace.package]
