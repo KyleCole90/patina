@@ -1,0 +1,74 @@
+[
+  {
+    "name": "empty_input",
+    "yaml": ""
+  },
+  {
+    "name": "unknown_tag",
+    "yaml": "--- !ruby/regexp /abc/i\n"
+  },
+  {
+    "name": "ruby_class_tag",
+    "yaml": "--- !ruby/class 'String'\n"
+  },
+  {
+    "name": "ruby_range_tag",
+    "yaml": "--- !ruby/range\nbegin: 1\nend: 5\nexcl: false\n"
+  },
+  {
+    "name": "ruby_struct_tag",
+    "yaml": "--- !ruby/struct:Point\nx: 1\ny: 2\n"
+  },
+  {
+    "name": "ruby_symbol_nonempty_invalid_tag",
+    "yaml": "--- !custom/tag foo\n"
+  },
+  {
+    "name": "unterminated_dquote",
+    "yaml": "--- \"hello\n"
+  },
+  {
+    "name": "unterminated_squote",
+    "yaml": "--- 'hello\n"
+  },
+  {
+    "name": "bad_escape",
+    "yaml": "--- \"\\q\"\n"
+  },
+  {
+    "name": "bad_unicode_escape",
+    "yaml": "--- \"\\u123\"\n"
+  },
+  {
+    "name": "unclosed_flow_seq",
+    "yaml": "--- [1, 2\n"
+  },
+  {
+    "name": "unclosed_flow_map",
+    "yaml": "--- {a: 1\n"
+  },
+  {
+    "name": "unknown_alias",
+    "yaml": "--- *missing\n"
+  },
+  {
+    "name": "invalid_bigdecimal",
+    "yaml": "--- !ruby/object:BigDecimal not_a_bd\n"
+  },
+  {
+    "name": "invalid_datetime",
+    "yaml": "--- !ruby/object:DateTime not-a-date\n"
+  },
+  {
+    "name": "bad_binary_base64",
+    "yaml": "--- !binary |-\n  !!!not-base64!!!\n"
+  },
+  {
+    "name": "trailing_garbage_after_doc",
+    "yaml": "--- 1\n...\nextra\n"
+  },
+  {
+    "name": "duplicate_key_or_bad_indent",
+    "yaml": "---\na: 1\n  b: 2\n"
+  }
+]

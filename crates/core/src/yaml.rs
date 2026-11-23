@@ -453,6 +453,7 @@ impl<'a> Parser<'a> {
             return Ok(val);
         }
 
+        let start_pos = self.pos;
         let props = self.parse_props()?;
         self.skip_spaces();
 
@@ -481,6 +482,21 @@ impl<'a> Parser<'a> {
             }
             self.pos += next_indent;
             return self.parse_node_body(next_indent, props, false);
+        }
+
+        // If properties sit inline on the first key of a block mapping (e.g. `!ruby/symbol '': 1`),
+        // rewind so `parse_block_map` attaches them to the key, not the mapping.
+        if (props.tag.is_some() || props.anchor.is_some()) && self.looks_like_mapping_key() {
+            self.pos = start_pos;
+            let col = self.current_col();
+            return self.parse_node_body(
+                col,
+                Props {
+                    tag: None,
+                    anchor: None,
+                },
+                inline,
+            );
         }
 
         let col = self.current_col();
@@ -557,6 +573,23 @@ impl<'a> Parser<'a> {
         if i >= b.len() {
             return false;
         }
+        // Skip optional !tag / &anchor properties on the key
+        loop {
+            while i < b.len() && b[i] == b' ' {
+                i += 1;
+            }
+            if i < b.len() && (b[i] == b'!' || b[i] == b'&') {
+                while i < b.len() && !matches!(b[i], b' ' | b'\t' | b'\n' | b'\r') {
+                    i += 1;
+                }
+                continue;
+            }
+            break;
+        }
+        if i >= b.len() {
+            return false;
+        }
+        let key_start = i;
         if b[i] == b'?' && matches!(b.get(i + 1), None | Some(b' ' | b'\n' | b'\r')) {
             return true;
         }
@@ -608,9 +641,9 @@ impl<'a> Parser<'a> {
         while i < b.len() && b[i] != b'\n' && b[i] != b'\r' {
             if b[i] == b':' && matches!(b.get(i + 1), None | Some(b' ' | b'\n' | b'\r')) {
                 // Make sure key isn't empty (`:` alone)
-                return i > self.pos;
+                return i > key_start;
             }
-            if b[i] == b'#' && i > self.pos && b[i - 1] == b' ' {
+            if b[i] == b'#' && i > key_start && b[i - 1] == b' ' {
                 return false;
             }
             i += 1;
@@ -2002,7 +2035,11 @@ impl Emitter {
             }
             Value::Symbol(sym) => {
                 if sym.is_empty() {
-                    self.push_str("!ruby/symbol ");
+                    if is_key {
+                        self.push_str("!ruby/symbol ''");
+                    } else {
+                        self.push_str("!ruby/symbol ");
+                    }
                 } else {
                     let s = format!(":{sym}");
                     self.emit_scalar(&s, None, ScalarStyle::Any, indent, is_key);
@@ -2242,8 +2279,8 @@ impl Emitter {
     fn write_literal(&mut self, s: &str, indent: usize) {
         let block_indent = indent + BEST_INDENT;
         self.push_char('|');
-        // Explicit indentation indicator if the first character is a space
-        if s.starts_with(' ') {
+        // Explicit indentation indicator if the first character is a space or newline
+        if s.starts_with([' ', '\n']) {
             self.push_char('2');
         }
         // Chomping indicator
@@ -2429,7 +2466,7 @@ fn analyze_scalar(s: &str) -> ScalarInfo {
     if leading_space || leading_break || trailing_space || trailing_break {
         block_plain_allowed = false;
     }
-    if trailing_space {
+    if trailing_space || s.bytes().all(|b| b == b'\n') {
         block_allowed = false;
     }
     if break_space {
@@ -2528,7 +2565,7 @@ fn format_ruby_float(x: f64) -> String {
             let exp_str = if let Some(neg) = exp.strip_prefix('-') {
                 format!("-{:02}", neg.parse::<u32>().unwrap_or(0))
             } else {
-                format!("{:02}", exp.parse::<u32>().unwrap_or(0))
+                format!("+{:02}", exp.parse::<u32>().unwrap_or(0))
             };
             return format!("{mant}e{exp_str}");
         }

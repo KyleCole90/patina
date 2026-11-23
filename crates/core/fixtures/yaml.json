@@ -1,0 +1,2990 @@
+[
+  {
+    "name": "db_account_settings",
+    "source": "accounts.settings",
+    "yaml": "---\n:restrict_student_past_view:\n  :value: true\n  :locked: false\n:restrict_student_future_view:\n  :value: false\n  :locked: true\n:lock_all_announcements:\n  :value: true\n  :locked: false\n:microsoft_sync_enabled: false\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "sym",
+            "restrict_student_past_view"
+          ],
+          [
+            "hash",
+            [
+              [
+                [
+                  "sym",
+                  "value"
+                ],
+                [
+                  "bool",
+                  true
+                ]
+              ],
+              [
+                [
+                  "sym",
+                  "locked"
+                ],
+                [
+                  "bool",
+                  false
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            "sym",
+            "restrict_student_future_view"
+          ],
+          [
+            "hash",
+            [
+              [
+                [
+                  "sym",
+                  "value"
+                ],
+                [
+                  "bool",
+                  false
+                ]
+              ],
+              [
+                [
+                  "sym",
+                  "locked"
+                ],
+                [
+                  "bool",
+                  true
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            "sym",
+            "lock_all_announcements"
+          ],
+          [
+            "hash",
+            [
+              [
+                [
+                  "sym",
+                  "value"
+                ],
+                [
+                  "bool",
+                  true
+                ]
+              ],
+              [
+                [
+                  "sym",
+                  "locked"
+                ],
+                [
+                  "bool",
+                  false
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            "sym",
+            "microsoft_sync_enabled"
+          ],
+          [
+            "bool",
+            false
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_course_settings",
+    "source": "courses.settings",
+    "yaml": "---\n:allow_student_discussion_topics: true\n:allow_student_forum_attachments: false\n:hide_final_grades: true\n:home_page_announcement_limit: 3\n:grading_standard_enabled: true\n:syllabus_course_summary: true\n:course_pace_enabled: false\n:custom_note: |-\n  Welcome!\n  Please read the syllabus.\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "sym",
+            "allow_student_discussion_topics"
+          ],
+          [
+            "bool",
+            true
+          ]
+        ],
+        [
+          [
+            "sym",
+            "allow_student_forum_attachments"
+          ],
+          [
+            "bool",
+            false
+          ]
+        ],
+        [
+          [
+            "sym",
+            "hide_final_grades"
+          ],
+          [
+            "bool",
+            true
+          ]
+        ],
+        [
+          [
+            "sym",
+            "home_page_announcement_limit"
+          ],
+          [
+            "int",
+            "3"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "grading_standard_enabled"
+          ],
+          [
+            "bool",
+            true
+          ]
+        ],
+        [
+          [
+            "sym",
+            "syllabus_course_summary"
+          ],
+          [
+            "bool",
+            true
+          ]
+        ],
+        [
+          [
+            "sym",
+            "course_pace_enabled"
+          ],
+          [
+            "bool",
+            false
+          ]
+        ],
+        [
+          [
+            "sym",
+            "custom_note"
+          ],
+          [
+            "str",
+            "Welcome!\nPlease read the syllabus."
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_course_tab_configuration",
+    "source": "courses.tab_configuration",
+    "yaml": "---\n- :id: 0\n  :hidden: false\n- :id: 1\n  :hidden: true\n- :id: context_external_tool_42\n  :hidden: false\n",
+    "value": [
+      "array",
+      [
+        [
+          "hash",
+          [
+            [
+              [
+                "sym",
+                "id"
+              ],
+              [
+                "int",
+                "0"
+              ]
+            ],
+            [
+              [
+                "sym",
+                "hidden"
+              ],
+              [
+                "bool",
+                false
+              ]
+            ]
+          ]
+        ],
+        [
+          "hash",
+          [
+            [
+              [
+                "sym",
+                "id"
+              ],
+              [
+                "int",
+                "1"
+              ]
+            ],
+            [
+              [
+                "sym",
+                "hidden"
+              ],
+              [
+                "bool",
+                true
+              ]
+            ]
+          ]
+        ],
+        [
+          "hash",
+          [
+            [
+              [
+                "sym",
+                "id"
+              ],
+              [
+                "str",
+                "context_external_tool_42"
+              ]
+            ],
+            [
+              [
+                "sym",
+                "hidden"
+              ],
+              [
+                "bool",
+                false
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_user_preferences",
+    "source": "users.preferences",
+    "yaml": "---\n:dashboard_view: cards\n:send_scores_in_emails: true\n:read_notification_privacy_info: false\n:collapsed_modules:\n- 1\n- 2\n- 3\n:custom_colors:\n  course_1: \"#ff00aa\"\n  course_2: \"#00ff00\"\n:last_checked: 2025-01-15 12:30:00.000000000 Z\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "sym",
+            "dashboard_view"
+          ],
+          [
+            "str",
+            "cards"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "send_scores_in_emails"
+          ],
+          [
+            "bool",
+            true
+          ]
+        ],
+        [
+          [
+            "sym",
+            "read_notification_privacy_info"
+          ],
+          [
+            "bool",
+            false
+          ]
+        ],
+        [
+          [
+            "sym",
+            "collapsed_modules"
+          ],
+          [
+            "array",
+            [
+              [
+                "int",
+                "1"
+              ],
+              [
+                "int",
+                "2"
+              ],
+              [
+                "int",
+                "3"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            "sym",
+            "custom_colors"
+          ],
+          [
+            "hash",
+            [
+              [
+                [
+                  "str",
+                  "course_1"
+                ],
+                [
+                  "str",
+                  "#ff00aa"
+                ]
+              ],
+              [
+                [
+                  "str",
+                  "course_2"
+                ],
+                [
+                  "str",
+                  "#00ff00"
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            "sym",
+            "last_checked"
+          ],
+          [
+            "time",
+            2025,
+            1,
+            15,
+            12,
+            30,
+            0,
+            0,
+            true,
+            0
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_user_preference_value",
+    "source": "user_preference_values.value",
+    "yaml": "---\nsort_by: name\nascending: true\nfilters:\n- late\n- missing\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "str",
+            "sort_by"
+          ],
+          [
+            "str",
+            "name"
+          ]
+        ],
+        [
+          [
+            "str",
+            "ascending"
+          ],
+          [
+            "bool",
+            true
+          ]
+        ],
+        [
+          [
+            "str",
+            "filters"
+          ],
+          [
+            "array",
+            [
+              [
+                "str",
+                "late"
+              ],
+              [
+                "str",
+                "missing"
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_access_token_scopes",
+    "source": "access_tokens.scopes",
+    "yaml": "---\n- url:GET|/api/v1/courses\n- url:POST|/api/v1/courses/:course_id/assignments\n",
+    "value": [
+      "array",
+      [
+        [
+          "str",
+          "url:GET|/api/v1/courses"
+        ],
+        [
+          "str",
+          "url:POST|/api/v1/courses/:course_id/assignments"
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_developer_key_scopes",
+    "source": "developer_keys.scopes",
+    "yaml": "---\n- url:GET|/api/v1/users/:user_id/profile\n- url:PUT|/api/v1/courses/:id\n",
+    "value": [
+      "array",
+      [
+        [
+          "str",
+          "url:GET|/api/v1/users/:user_id/profile"
+        ],
+        [
+          "str",
+          "url:PUT|/api/v1/courses/:id"
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_grading_standard_default",
+    "source": "grading_standards.data",
+    "yaml": "---\n- - A\n  - 0.94\n- - A-\n  - 0.9\n- - B+\n  - 0.87\n- - B\n  - 0.84\n- - B-\n  - 0.8\n- - C+\n  - 0.77\n- - C\n  - 0.74\n- - C-\n  - 0.7\n- - D+\n  - 0.67\n- - D\n  - 0.64\n- - D-\n  - 0.61\n- - F\n  - 0.0\n",
+    "value": [
+      "array",
+      [
+        [
+          "array",
+          [
+            [
+              "str",
+              "A"
+            ],
+            [
+              "float",
+              "0.94"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "A-"
+            ],
+            [
+              "float",
+              "0.9"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "B+"
+            ],
+            [
+              "float",
+              "0.87"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "B"
+            ],
+            [
+              "float",
+              "0.84"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "B-"
+            ],
+            [
+              "float",
+              "0.8"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "C+"
+            ],
+            [
+              "float",
+              "0.77"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "C"
+            ],
+            [
+              "float",
+              "0.74"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "C-"
+            ],
+            [
+              "float",
+              "0.7"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "D+"
+            ],
+            [
+              "float",
+              "0.67"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "D"
+            ],
+            [
+              "float",
+              "0.64"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "D-"
+            ],
+            [
+              "float",
+              "0.61"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "F"
+            ],
+            [
+              "float",
+              "0.0"
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_grading_standard_points",
+    "source": "grading_standards.data",
+    "yaml": "---\n- - A\n  - !ruby/object:BigDecimal 9:0.9e0\n- - B+\n  - !ruby/object:BigDecimal 9:0.8e0\n- - C\n  - !ruby/object:BigDecimal 9:0.625e0\n- - F\n  - !ruby/object:BigDecimal 9:0.0\n",
+    "value": [
+      "array",
+      [
+        [
+          "array",
+          [
+            [
+              "str",
+              "A"
+            ],
+            [
+              "bigdecimal",
+              "9:0.9e0"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "B+"
+            ],
+            [
+              "bigdecimal",
+              "9:0.8e0"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "C"
+            ],
+            [
+              "bigdecimal",
+              "9:0.625e0"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "F"
+            ],
+            [
+              "bigdecimal",
+              "9:0.0"
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_grading_standard_special",
+    "source": "grading_standards.data",
+    "yaml": "---\n- - \"Y\"\n  - 0.9\n- - 'yes'\n  - 0.8\n- - 100%\n  - 0.7\n- - 'A: Excellent'\n  - 0.6\n- - Zoë ✓\n  - 0.5\n- - F\n  - 0.0\n",
+    "value": [
+      "array",
+      [
+        [
+          "array",
+          [
+            [
+              "str",
+              "Y"
+            ],
+            [
+              "float",
+              "0.9"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "yes"
+            ],
+            [
+              "float",
+              "0.8"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "100%"
+            ],
+            [
+              "float",
+              "0.7"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "A: Excellent"
+            ],
+            [
+              "float",
+              "0.6"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "Zoë ✓"
+            ],
+            [
+              "float",
+              "0.5"
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "str",
+              "F"
+            ],
+            [
+              "float",
+              "0.0"
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_assignment_allowed_extensions",
+    "source": "assignments.allowed_extensions",
+    "yaml": "---\n- pdf\n- docx\n- txt\n",
+    "value": [
+      "array",
+      [
+        [
+          "str",
+          "pdf"
+        ],
+        [
+          "str",
+          "docx"
+        ],
+        [
+          "str",
+          "txt"
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_assignment_integration_data",
+    "source": "assignments.integration_data",
+    "yaml": "---\nvendor: acme\nscore_scale: 1.5\nenabled: true\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "str",
+            "vendor"
+          ],
+          [
+            "str",
+            "acme"
+          ]
+        ],
+        [
+          [
+            "str",
+            "score_scale"
+          ],
+          [
+            "float",
+            "1.5"
+          ]
+        ],
+        [
+          [
+            "str",
+            "enabled"
+          ],
+          [
+            "bool",
+            true
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_assignment_turnitin_settings",
+    "source": "assignments.turnitin_settings",
+    "yaml": "---\n:originality_report_visibility: immediate\n:s_paper_check: '1'\n:internet_check: '1'\n:s_view_report: '1'\n:journal_check: '0'\n:exclude_biblio: '0'\n:exclude_quoted: '0'\n:submit_papers_to: '0'\n:exclude_type: '0'\n:exclude_value: ''\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "sym",
+            "originality_report_visibility"
+          ],
+          [
+            "str",
+            "immediate"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "s_paper_check"
+          ],
+          [
+            "str",
+            "1"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "internet_check"
+          ],
+          [
+            "str",
+            "1"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "s_view_report"
+          ],
+          [
+            "str",
+            "1"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "journal_check"
+          ],
+          [
+            "str",
+            "0"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "exclude_biblio"
+          ],
+          [
+            "str",
+            "0"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "exclude_quoted"
+          ],
+          [
+            "str",
+            "0"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "submit_papers_to"
+          ],
+          [
+            "str",
+            "0"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "exclude_type"
+          ],
+          [
+            "str",
+            "0"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "exclude_value"
+          ],
+          [
+            "str",
+            ""
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_assignment_group_integration_data",
+    "source": "assignment_groups.integration_data",
+    "yaml": "---\nexternal_id: hw-01\nweight: 0.25\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "str",
+            "external_id"
+          ],
+          [
+            "str",
+            "hw-01"
+          ]
+        ],
+        [
+          [
+            "str",
+            "weight"
+          ],
+          [
+            "float",
+            "0.25"
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_context_module_prerequisites",
+    "source": "context_modules.prerequisites",
+    "yaml": "--- []\n",
+    "value": [
+      "array",
+      []
+    ]
+  },
+  {
+    "name": "db_context_module_completion_reqs",
+    "source": "context_modules.completion_requirements",
+    "yaml": "--- []\n",
+    "value": [
+      "array",
+      []
+    ]
+  },
+  {
+    "name": "db_account_report_parameters",
+    "source": "account_reports.parameters",
+    "yaml": "---\nenrollment_term_id: 1\ninclude_deleted: false\nextra_text: 'hello: world'\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "str",
+            "enrollment_term_id"
+          ],
+          [
+            "int",
+            "1"
+          ]
+        ],
+        [
+          [
+            "str",
+            "include_deleted"
+          ],
+          [
+            "bool",
+            false
+          ]
+        ],
+        [
+          [
+            "str",
+            "extra_text"
+          ],
+          [
+            "str",
+            "hello: world"
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_brand_config_variables",
+    "source": "brand_configs.variables",
+    "yaml": "---\nic-brand-primary: \"#008EE2\"\nic-brand-font-color-dark: \"#2D3B45\"\nic-brand-header-image: https://example.com/logo.png\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "str",
+            "ic-brand-primary"
+          ],
+          [
+            "str",
+            "#008EE2"
+          ]
+        ],
+        [
+          [
+            "str",
+            "ic-brand-font-color-dark"
+          ],
+          [
+            "str",
+            "#2D3B45"
+          ]
+        ],
+        [
+          [
+            "str",
+            "ic-brand-header-image"
+          ],
+          [
+            "str",
+            "https://example.com/logo.png"
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_rubric_data",
+    "source": "rubrics.data",
+    "yaml": "---\n- :id: crit_1\n  :description: Clarity\n  :long_description: |-\n    Writing is clear\n    and well structured.\n  :points: 10.0\n  :ratings:\n  - :id: r_1\n    :description: Full Marks\n    :points: 10.0\n  - :id: r_2\n    :description: No Marks\n    :points: 0.0\n",
+    "value": [
+      "array",
+      [
+        [
+          "hash",
+          [
+            [
+              [
+                "sym",
+                "id"
+              ],
+              [
+                "str",
+                "crit_1"
+              ]
+            ],
+            [
+              [
+                "sym",
+                "description"
+              ],
+              [
+                "str",
+                "Clarity"
+              ]
+            ],
+            [
+              [
+                "sym",
+                "long_description"
+              ],
+              [
+                "str",
+                "Writing is clear\nand well structured."
+              ]
+            ],
+            [
+              [
+                "sym",
+                "points"
+              ],
+              [
+                "float",
+                "10.0"
+              ]
+            ],
+            [
+              [
+                "sym",
+                "ratings"
+              ],
+              [
+                "array",
+                [
+                  [
+                    "hash",
+                    [
+                      [
+                        [
+                          "sym",
+                          "id"
+                        ],
+                        [
+                          "str",
+                          "r_1"
+                        ]
+                      ],
+                      [
+                        [
+                          "sym",
+                          "description"
+                        ],
+                        [
+                          "str",
+                          "Full Marks"
+                        ]
+                      ],
+                      [
+                        [
+                          "sym",
+                          "points"
+                        ],
+                        [
+                          "float",
+                          "10.0"
+                        ]
+                      ]
+                    ]
+                  ],
+                  [
+                    "hash",
+                    [
+                      [
+                        [
+                          "sym",
+                          "id"
+                        ],
+                        [
+                          "str",
+                          "r_2"
+                        ]
+                      ],
+                      [
+                        [
+                          "sym",
+                          "description"
+                        ],
+                        [
+                          "str",
+                          "No Marks"
+                        ]
+                      ],
+                      [
+                        [
+                          "sym",
+                          "points"
+                        ],
+                        [
+                          "float",
+                          "0.0"
+                        ]
+                      ]
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_error_report_data",
+    "source": "error_reports.data",
+    "yaml": "---\n:request_id: abc-123\n:status: 500\n:tags:\n- api\n- v1\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "sym",
+            "request_id"
+          ],
+          [
+            "str",
+            "abc-123"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "status"
+          ],
+          [
+            "int",
+            "500"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "tags"
+          ],
+          [
+            "array",
+            [
+              [
+                "str",
+                "api"
+              ],
+              [
+                "str",
+                "v1"
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_progress_results",
+    "source": "progresses.results",
+    "yaml": "---\n:imported: 12\n:skipped: 0\n:warnings:\n- missing due date\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "sym",
+            "imported"
+          ],
+          [
+            "int",
+            "12"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "skipped"
+          ],
+          [
+            "int",
+            "0"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "warnings"
+          ],
+          [
+            "array",
+            [
+              [
+                "str",
+                "missing due date"
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "db_plugin_setting_settings",
+    "source": "plugin_settings.settings",
+    "yaml": "---\n:enabled: true\n:endpoint: https://example.com/hook\n:retries: 3\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "sym",
+            "enabled"
+          ],
+          [
+            "bool",
+            true
+          ]
+        ],
+        [
+          [
+            "sym",
+            "endpoint"
+          ],
+          [
+            "str",
+            "https://example.com/hook"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "retries"
+          ],
+          [
+            "int",
+            "3"
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "nil",
+    "source": "edge_case",
+    "yaml": "--- \n",
+    "value": [
+      "nil"
+    ]
+  },
+  {
+    "name": "bool_true",
+    "source": "edge_case",
+    "yaml": "--- true\n",
+    "value": [
+      "bool",
+      true
+    ]
+  },
+  {
+    "name": "bool_false",
+    "source": "edge_case",
+    "yaml": "--- false\n",
+    "value": [
+      "bool",
+      false
+    ]
+  },
+  {
+    "name": "int_zero",
+    "source": "edge_case",
+    "yaml": "--- 0\n",
+    "value": [
+      "int",
+      "0"
+    ]
+  },
+  {
+    "name": "int_pos",
+    "source": "edge_case",
+    "yaml": "--- 42\n",
+    "value": [
+      "int",
+      "42"
+    ]
+  },
+  {
+    "name": "int_neg",
+    "source": "edge_case",
+    "yaml": "--- -9876543210\n",
+    "value": [
+      "int",
+      "-9876543210"
+    ]
+  },
+  {
+    "name": "int_max",
+    "source": "edge_case",
+    "yaml": "--- 4611686018427387903\n",
+    "value": [
+      "int",
+      "4611686018427387903"
+    ]
+  },
+  {
+    "name": "int_min",
+    "source": "edge_case",
+    "yaml": "--- -4611686018427387904\n",
+    "value": [
+      "int",
+      "-4611686018427387904"
+    ]
+  },
+  {
+    "name": "float_zero",
+    "source": "edge_case",
+    "yaml": "--- 0.0\n",
+    "value": [
+      "float",
+      "0.0"
+    ]
+  },
+  {
+    "name": "float_neg_zero",
+    "source": "edge_case",
+    "yaml": "--- -0.0\n",
+    "value": [
+      "float",
+      "-0.0"
+    ]
+  },
+  {
+    "name": "float_simple",
+    "source": "edge_case",
+    "yaml": "--- 3.14159\n",
+    "value": [
+      "float",
+      "3.14159"
+    ]
+  },
+  {
+    "name": "float_neg",
+    "source": "edge_case",
+    "yaml": "--- -0.0025\n",
+    "value": [
+      "float",
+      "-0.0025"
+    ]
+  },
+  {
+    "name": "float_sci_large",
+    "source": "edge_case",
+    "yaml": "--- 1.5e+20\n",
+    "value": [
+      "float",
+      "1.5e+20"
+    ]
+  },
+  {
+    "name": "float_sci_small",
+    "source": "edge_case",
+    "yaml": "--- 1.5e-10\n",
+    "value": [
+      "float",
+      "1.5e-10"
+    ]
+  },
+  {
+    "name": "float_inf",
+    "source": "edge_case",
+    "yaml": "--- .inf\n",
+    "value": [
+      "float",
+      "inf"
+    ]
+  },
+  {
+    "name": "float_neg_inf",
+    "source": "edge_case",
+    "yaml": "--- -.inf\n",
+    "value": [
+      "float",
+      "-inf"
+    ]
+  },
+  {
+    "name": "float_nan",
+    "source": "edge_case",
+    "yaml": "--- .nan\n",
+    "value": [
+      "float",
+      "nan"
+    ]
+  },
+  {
+    "name": "bigdec_zero",
+    "source": "edge_case",
+    "yaml": "--- !ruby/object:BigDecimal 9:0.0\n",
+    "value": [
+      "bigdecimal",
+      "9:0.0"
+    ]
+  },
+  {
+    "name": "bigdec_frac",
+    "source": "edge_case",
+    "yaml": "--- !ruby/object:BigDecimal 9:0.9e0\n",
+    "value": [
+      "bigdecimal",
+      "9:0.9e0"
+    ]
+  },
+  {
+    "name": "bigdec_neg",
+    "source": "edge_case",
+    "yaml": "--- !ruby/object:BigDecimal 18:-0.12345e2\n",
+    "value": [
+      "bigdecimal",
+      "18:-0.12345e2"
+    ]
+  },
+  {
+    "name": "bigdec_div",
+    "source": "edge_case",
+    "yaml": "--- !ruby/object:BigDecimal 9:0.9e0\n",
+    "value": [
+      "bigdecimal",
+      "9:0.9e0"
+    ]
+  },
+  {
+    "name": "sym_simple",
+    "source": "edge_case",
+    "yaml": "--- :foo\n",
+    "value": [
+      "sym",
+      "foo"
+    ]
+  },
+  {
+    "name": "sym_empty",
+    "source": "edge_case",
+    "yaml": "--- !ruby/symbol \n",
+    "value": [
+      "sym",
+      ""
+    ]
+  },
+  {
+    "name": "sym_space",
+    "source": "edge_case",
+    "yaml": "--- :hello world\n",
+    "value": [
+      "sym",
+      "hello world"
+    ]
+  },
+  {
+    "name": "sym_colon",
+    "source": "edge_case",
+    "yaml": "--- :a:b\n",
+    "value": [
+      "sym",
+      "a:b"
+    ]
+  },
+  {
+    "name": "sym_num",
+    "source": "edge_case",
+    "yaml": "--- :123\n",
+    "value": [
+      "sym",
+      "123"
+    ]
+  },
+  {
+    "name": "sym_quote",
+    "source": "edge_case",
+    "yaml": "--- :it's\n",
+    "value": [
+      "sym",
+      "it's"
+    ]
+  },
+  {
+    "name": "sym_dquote",
+    "source": "edge_case",
+    "yaml": "--- :say \"hi\"\n",
+    "value": [
+      "sym",
+      "say \"hi\""
+    ]
+  },
+  {
+    "name": "date_2025",
+    "source": "edge_case",
+    "yaml": "--- 2025-01-15\n",
+    "value": [
+      "date",
+      2025,
+      1,
+      15
+    ]
+  },
+  {
+    "name": "date_epoch",
+    "source": "edge_case",
+    "yaml": "--- 1970-01-01\n",
+    "value": [
+      "date",
+      1970,
+      1,
+      1
+    ]
+  },
+  {
+    "name": "time_utc",
+    "source": "edge_case",
+    "yaml": "--- 2025-01-15 12:34:56.123456000 Z\n",
+    "value": [
+      "time",
+      2025,
+      1,
+      15,
+      12,
+      34,
+      56,
+      123456000,
+      true,
+      0
+    ]
+  },
+  {
+    "name": "time_utc_zero_nsec",
+    "source": "edge_case",
+    "yaml": "--- 2025-01-15 00:00:00.000000000 Z\n",
+    "value": [
+      "time",
+      2025,
+      1,
+      15,
+      0,
+      0,
+      0,
+      0,
+      true,
+      0
+    ]
+  },
+  {
+    "name": "time_pos_offset",
+    "source": "edge_case",
+    "yaml": "--- 2025-01-15 12:34:56.000000000 +05:30\n",
+    "value": [
+      "time",
+      2025,
+      1,
+      15,
+      12,
+      34,
+      56,
+      0,
+      false,
+      19800
+    ]
+  },
+  {
+    "name": "time_neg_offset",
+    "source": "edge_case",
+    "yaml": "--- 2025-01-15 12:34:56.000000000 -07:00\n",
+    "value": [
+      "time",
+      2025,
+      1,
+      15,
+      12,
+      34,
+      56,
+      0,
+      false,
+      -25200
+    ]
+  },
+  {
+    "name": "datetime_utc",
+    "source": "edge_case",
+    "yaml": "--- !ruby/object:DateTime 2025-01-15 12:34:56.000000000 Z\n",
+    "value": [
+      "datetime",
+      2025,
+      1,
+      15,
+      12,
+      34,
+      56,
+      0,
+      true,
+      0
+    ]
+  },
+  {
+    "name": "time_with_zone_utc",
+    "source": "edge_case",
+    "yaml": "--- !ruby/object:ActiveSupport::TimeWithZone\nutc: 2025-01-15 12:34:56.000000000 Z\nzone: !ruby/object:ActiveSupport::TimeZone\n  name: Etc/UTC\ntime: 2025-01-15 12:34:56.000000000 Z\n",
+    "value": [
+      "object",
+      "ActiveSupport::TimeWithZone",
+      [
+        [
+          [
+            "str",
+            "utc"
+          ],
+          [
+            "time",
+            2025,
+            1,
+            15,
+            12,
+            34,
+            56,
+            0,
+            true,
+            0
+          ]
+        ],
+        [
+          [
+            "str",
+            "zone"
+          ],
+          [
+            "object",
+            "ActiveSupport::TimeZone",
+            [
+              [
+                [
+                  "str",
+                  "name"
+                ],
+                [
+                  "str",
+                  "Etc/UTC"
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            "str",
+            "time"
+          ],
+          [
+            "time",
+            2025,
+            1,
+            15,
+            12,
+            34,
+            56,
+            0,
+            true,
+            0
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "time_with_zone_denver",
+    "source": "edge_case",
+    "yaml": "--- !ruby/object:ActiveSupport::TimeWithZone\nutc: 2025-06-15 16:20:30.000000000 Z\nzone: !ruby/object:ActiveSupport::TimeZone\n  name: America/Denver\ntime: 2025-06-15 10:20:30.000000000 Z\n",
+    "value": [
+      "object",
+      "ActiveSupport::TimeWithZone",
+      [
+        [
+          [
+            "str",
+            "utc"
+          ],
+          [
+            "time",
+            2025,
+            6,
+            15,
+            16,
+            20,
+            30,
+            0,
+            true,
+            0
+          ]
+        ],
+        [
+          [
+            "str",
+            "zone"
+          ],
+          [
+            "object",
+            "ActiveSupport::TimeZone",
+            [
+              [
+                [
+                  "str",
+                  "name"
+                ],
+                [
+                  "str",
+                  "America/Denver"
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            "str",
+            "time"
+          ],
+          [
+            "time",
+            2025,
+            6,
+            15,
+            10,
+            20,
+            30,
+            0,
+            true,
+            0
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "str_empty",
+    "source": "edge_case",
+    "yaml": "--- ''\n",
+    "value": [
+      "str",
+      ""
+    ]
+  },
+  {
+    "name": "str_space",
+    "source": "edge_case",
+    "yaml": "--- \" \"\n",
+    "value": [
+      "str",
+      " "
+    ]
+  },
+  {
+    "name": "str_two_spaces",
+    "source": "edge_case",
+    "yaml": "--- \"  \"\n",
+    "value": [
+      "str",
+      "  "
+    ]
+  },
+  {
+    "name": "str_lead_space",
+    "source": "edge_case",
+    "yaml": "--- \" abc\"\n",
+    "value": [
+      "str",
+      " abc"
+    ]
+  },
+  {
+    "name": "str_trail_space",
+    "source": "edge_case",
+    "yaml": "--- 'abc '\n",
+    "value": [
+      "str",
+      "abc "
+    ]
+  },
+  {
+    "name": "str_both_space",
+    "source": "edge_case",
+    "yaml": "--- \" abc \"\n",
+    "value": [
+      "str",
+      " abc "
+    ]
+  },
+  {
+    "name": "str_y",
+    "source": "edge_case",
+    "yaml": "--- \"y\"\n",
+    "value": [
+      "str",
+      "y"
+    ]
+  },
+  {
+    "name": "str_Y",
+    "source": "edge_case",
+    "yaml": "--- \"Y\"\n",
+    "value": [
+      "str",
+      "Y"
+    ]
+  },
+  {
+    "name": "str_n",
+    "source": "edge_case",
+    "yaml": "--- \"n\"\n",
+    "value": [
+      "str",
+      "n"
+    ]
+  },
+  {
+    "name": "str_N",
+    "source": "edge_case",
+    "yaml": "--- \"N\"\n",
+    "value": [
+      "str",
+      "N"
+    ]
+  },
+  {
+    "name": "str_yes",
+    "source": "edge_case",
+    "yaml": "--- 'yes'\n",
+    "value": [
+      "str",
+      "yes"
+    ]
+  },
+  {
+    "name": "str_Yes",
+    "source": "edge_case",
+    "yaml": "--- 'Yes'\n",
+    "value": [
+      "str",
+      "Yes"
+    ]
+  },
+  {
+    "name": "str_NO",
+    "source": "edge_case",
+    "yaml": "--- 'NO'\n",
+    "value": [
+      "str",
+      "NO"
+    ]
+  },
+  {
+    "name": "str_true",
+    "source": "edge_case",
+    "yaml": "--- 'true'\n",
+    "value": [
+      "str",
+      "true"
+    ]
+  },
+  {
+    "name": "str_false",
+    "source": "edge_case",
+    "yaml": "--- 'false'\n",
+    "value": [
+      "str",
+      "false"
+    ]
+  },
+  {
+    "name": "str_on",
+    "source": "edge_case",
+    "yaml": "--- 'on'\n",
+    "value": [
+      "str",
+      "on"
+    ]
+  },
+  {
+    "name": "str_off",
+    "source": "edge_case",
+    "yaml": "--- 'off'\n",
+    "value": [
+      "str",
+      "off"
+    ]
+  },
+  {
+    "name": "str_null",
+    "source": "edge_case",
+    "yaml": "--- 'null'\n",
+    "value": [
+      "str",
+      "null"
+    ]
+  },
+  {
+    "name": "str_tilde",
+    "source": "edge_case",
+    "yaml": "--- \"~\"\n",
+    "value": [
+      "str",
+      "~"
+    ]
+  },
+  {
+    "name": "str_int",
+    "source": "edge_case",
+    "yaml": "--- '123'\n",
+    "value": [
+      "str",
+      "123"
+    ]
+  },
+  {
+    "name": "str_neg_int",
+    "source": "edge_case",
+    "yaml": "--- \"-42\"\n",
+    "value": [
+      "str",
+      "-42"
+    ]
+  },
+  {
+    "name": "str_oct_valid",
+    "source": "edge_case",
+    "yaml": "--- '0777'\n",
+    "value": [
+      "str",
+      "0777"
+    ]
+  },
+  {
+    "name": "str_oct_invalid",
+    "source": "edge_case",
+    "yaml": "--- '08'\n",
+    "value": [
+      "str",
+      "08"
+    ]
+  },
+  {
+    "name": "str_hex",
+    "source": "edge_case",
+    "yaml": "--- '0x1f'\n",
+    "value": [
+      "str",
+      "0x1f"
+    ]
+  },
+  {
+    "name": "str_comma_int",
+    "source": "edge_case",
+    "yaml": "--- '1,000'\n",
+    "value": [
+      "str",
+      "1,000"
+    ]
+  },
+  {
+    "name": "str_float",
+    "source": "edge_case",
+    "yaml": "--- '1.5'\n",
+    "value": [
+      "str",
+      "1.5"
+    ]
+  },
+  {
+    "name": "str_dot_float",
+    "source": "edge_case",
+    "yaml": "--- \".5\"\n",
+    "value": [
+      "str",
+      ".5"
+    ]
+  },
+  {
+    "name": "str_inf",
+    "source": "edge_case",
+    "yaml": "--- \".inf\"\n",
+    "value": [
+      "str",
+      ".inf"
+    ]
+  },
+  {
+    "name": "str_nan",
+    "source": "edge_case",
+    "yaml": "--- \".nan\"\n",
+    "value": [
+      "str",
+      ".nan"
+    ]
+  },
+  {
+    "name": "str_sexagesimal",
+    "source": "edge_case",
+    "yaml": "--- '1:23'\n",
+    "value": [
+      "str",
+      "1:23"
+    ]
+  },
+  {
+    "name": "str_date_like",
+    "source": "edge_case",
+    "yaml": "--- '2025-01-15'\n",
+    "value": [
+      "str",
+      "2025-01-15"
+    ]
+  },
+  {
+    "name": "str_time_like",
+    "source": "edge_case",
+    "yaml": "--- '2025-01-15 12:00:00 Z'\n",
+    "value": [
+      "str",
+      "2025-01-15 12:00:00 Z"
+    ]
+  },
+  {
+    "name": "str_sym_like",
+    "source": "edge_case",
+    "yaml": "--- \":foo\"\n",
+    "value": [
+      "str",
+      ":foo"
+    ]
+  },
+  {
+    "name": "str_ltlt",
+    "source": "edge_case",
+    "yaml": "--- !!str '<<'\n",
+    "value": [
+      "str",
+      "<<"
+    ]
+  },
+  {
+    "name": "str_colon_space",
+    "source": "edge_case",
+    "yaml": "--- 'a: b'\n",
+    "value": [
+      "str",
+      "a: b"
+    ]
+  },
+  {
+    "name": "str_trailing_colon",
+    "source": "edge_case",
+    "yaml": "--- 'a:'\n",
+    "value": [
+      "str",
+      "a:"
+    ]
+  },
+  {
+    "name": "str_hash_space",
+    "source": "edge_case",
+    "yaml": "--- 'a # b'\n",
+    "value": [
+      "str",
+      "a # b"
+    ]
+  },
+  {
+    "name": "str_hash_start",
+    "source": "edge_case",
+    "yaml": "--- \"#comment\"\n",
+    "value": [
+      "str",
+      "#comment"
+    ]
+  },
+  {
+    "name": "str_dash",
+    "source": "edge_case",
+    "yaml": "--- \"-\"\n",
+    "value": [
+      "str",
+      "-"
+    ]
+  },
+  {
+    "name": "str_dash_space",
+    "source": "edge_case",
+    "yaml": "--- \"- a\"\n",
+    "value": [
+      "str",
+      "- a"
+    ]
+  },
+  {
+    "name": "str_star",
+    "source": "edge_case",
+    "yaml": "--- \"*a\"\n",
+    "value": [
+      "str",
+      "*a"
+    ]
+  },
+  {
+    "name": "str_amp",
+    "source": "edge_case",
+    "yaml": "--- \"&a\"\n",
+    "value": [
+      "str",
+      "&a"
+    ]
+  },
+  {
+    "name": "str_bang",
+    "source": "edge_case",
+    "yaml": "--- \"!a\"\n",
+    "value": [
+      "str",
+      "!a"
+    ]
+  },
+  {
+    "name": "str_at",
+    "source": "edge_case",
+    "yaml": "--- \"@a\"\n",
+    "value": [
+      "str",
+      "@a"
+    ]
+  },
+  {
+    "name": "str_pct",
+    "source": "edge_case",
+    "yaml": "--- \"%a\"\n",
+    "value": [
+      "str",
+      "%a"
+    ]
+  },
+  {
+    "name": "str_bracket",
+    "source": "edge_case",
+    "yaml": "--- \"[a]\"\n",
+    "value": [
+      "str",
+      "[a]"
+    ]
+  },
+  {
+    "name": "str_brace",
+    "source": "edge_case",
+    "yaml": "--- \"{a}\"\n",
+    "value": [
+      "str",
+      "{a}"
+    ]
+  },
+  {
+    "name": "str_qmark",
+    "source": "edge_case",
+    "yaml": "--- \"?a\"\n",
+    "value": [
+      "str",
+      "?a"
+    ]
+  },
+  {
+    "name": "str_squote",
+    "source": "edge_case",
+    "yaml": "--- it's\n",
+    "value": [
+      "str",
+      "it's"
+    ]
+  },
+  {
+    "name": "str_dquote",
+    "source": "edge_case",
+    "yaml": "--- say \"hi\"\n",
+    "value": [
+      "str",
+      "say \"hi\""
+    ]
+  },
+  {
+    "name": "str_both_quotes",
+    "source": "edge_case",
+    "yaml": "--- it's \"hi\"\n",
+    "value": [
+      "str",
+      "it's \"hi\""
+    ]
+  },
+  {
+    "name": "str_backslash",
+    "source": "edge_case",
+    "yaml": "--- a\\b\\c\n",
+    "value": [
+      "str",
+      "a\\b\\c"
+    ]
+  },
+  {
+    "name": "str_nl_mid",
+    "source": "edge_case",
+    "yaml": "--- |-\n  hello\n  world\n",
+    "value": [
+      "str",
+      "hello\nworld"
+    ]
+  },
+  {
+    "name": "str_nl_both",
+    "source": "edge_case",
+    "yaml": "--- |\n  hello\n  world\n",
+    "value": [
+      "str",
+      "hello\nworld\n"
+    ]
+  },
+  {
+    "name": "str_nl_two_end",
+    "source": "edge_case",
+    "yaml": "--- |+\n  hello\n  world\n\n",
+    "value": [
+      "str",
+      "hello\nworld\n\n"
+    ]
+  },
+  {
+    "name": "str_nl_end_only",
+    "source": "edge_case",
+    "yaml": "--- 'hello\n\n  '\n",
+    "value": [
+      "str",
+      "hello\n"
+    ]
+  },
+  {
+    "name": "str_nl_only",
+    "source": "edge_case",
+    "yaml": "--- \"\\n\"\n",
+    "value": [
+      "str",
+      "\n"
+    ]
+  },
+  {
+    "name": "str_nl_two_only",
+    "source": "edge_case",
+    "yaml": "--- \"\\n\\n\"\n",
+    "value": [
+      "str",
+      "\n\n"
+    ]
+  },
+  {
+    "name": "str_nl_lead_space",
+    "source": "edge_case",
+    "yaml": "--- |2-\n   hello\n  world\n",
+    "value": [
+      "str",
+      " hello\nworld"
+    ]
+  },
+  {
+    "name": "str_nl_blank_mid",
+    "source": "edge_case",
+    "yaml": "--- |\n  hello\n\n  world\n",
+    "value": [
+      "str",
+      "hello\n\nworld\n"
+    ]
+  },
+  {
+    "name": "str_nl_indented",
+    "source": "edge_case",
+    "yaml": "--- |\n  line1\n    line2\n      line3\n",
+    "value": [
+      "str",
+      "line1\n  line2\n    line3\n"
+    ]
+  },
+  {
+    "name": "str_ctrl_tab_cr",
+    "source": "edge_case",
+    "yaml": "--- \"a\\tb\\rc\"\n",
+    "value": [
+      "str",
+      "a\tb\rc"
+    ]
+  },
+  {
+    "name": "str_ctrl_nul",
+    "source": "edge_case",
+    "yaml": "--- \"a\\0b\"\n",
+    "value": [
+      "str",
+      "a\u0000b"
+    ]
+  },
+  {
+    "name": "str_unicode_bmp",
+    "source": "edge_case",
+    "yaml": "--- Zoë ✓ 日本語\n",
+    "value": [
+      "str",
+      "Zoë ✓ 日本語"
+    ]
+  },
+  {
+    "name": "str_unicode_emoji",
+    "source": "edge_case",
+    "yaml": "--- \"Zoë ✓ 日本語 \\U0001F389\"\n",
+    "value": [
+      "str",
+      "Zoë ✓ 日本語 🎉"
+    ]
+  },
+  {
+    "name": "str_unicode_multiline",
+    "source": "edge_case",
+    "yaml": "--- |\n  café\n  naïve\n  日本語\n",
+    "value": [
+      "str",
+      "café\nnaïve\n日本語\n"
+    ]
+  },
+  {
+    "name": "str_binary",
+    "source": "edge_case",
+    "yaml": "--- !binary |-\n  gIH/\n",
+    "value": [
+      "binary",
+      "8081ff"
+    ]
+  },
+  {
+    "name": "str_long_single_word",
+    "source": "edge_case",
+    "yaml": "--- aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
+    "value": [
+      "str",
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    ]
+  },
+  {
+    "name": "str_long_words",
+    "source": "edge_case",
+    "yaml": "--- word word word word word word word word word word word word word word word word\n  word word word word\n",
+    "value": [
+      "str",
+      "word word word word word word word word word word word word word word word word word word word word"
+    ]
+  },
+  {
+    "name": "empty_hash",
+    "source": "edge_case",
+    "yaml": "--- {}\n",
+    "value": [
+      "hash",
+      []
+    ]
+  },
+  {
+    "name": "empty_array",
+    "source": "edge_case",
+    "yaml": "--- []\n",
+    "value": [
+      "array",
+      []
+    ]
+  },
+  {
+    "name": "empty_hwia",
+    "source": "edge_case",
+    "yaml": "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess {}\n",
+    "value": [
+      "hwia",
+      []
+    ]
+  },
+  {
+    "name": "hwia_nested",
+    "source": "edge_case",
+    "yaml": "--- !ruby/hash:ActiveSupport::HashWithIndifferentAccess\na: 1\nb:\n- true\n- false\n- \n- 'yes'\n- \"Y\"\n- |-\n  line1\n  line2\nc: !ruby/hash:ActiveSupport::HashWithIndifferentAccess\n  inner: !ruby/object:BigDecimal 18:0.25e1\n",
+    "value": [
+      "hwia",
+      [
+        [
+          [
+            "str",
+            "a"
+          ],
+          [
+            "int",
+            "1"
+          ]
+        ],
+        [
+          [
+            "str",
+            "b"
+          ],
+          [
+            "array",
+            [
+              [
+                "bool",
+                true
+              ],
+              [
+                "bool",
+                false
+              ],
+              [
+                "nil"
+              ],
+              [
+                "str",
+                "yes"
+              ],
+              [
+                "str",
+                "Y"
+              ],
+              [
+                "str",
+                "line1\nline2"
+              ]
+            ]
+          ]
+        ],
+        [
+          [
+            "str",
+            "c"
+          ],
+          [
+            "hwia",
+            [
+              [
+                [
+                  "str",
+                  "inner"
+                ],
+                [
+                  "bigdecimal",
+                  "18:0.25e1"
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "hash_mixed_keys",
+    "source": "edge_case",
+    "yaml": "---\n:sym: 1\nstr: 2\n3: three\n:nil_val: \n:empty_h: {}\n:empty_a: []\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "sym",
+            "sym"
+          ],
+          [
+            "int",
+            "1"
+          ]
+        ],
+        [
+          [
+            "str",
+            "str"
+          ],
+          [
+            "int",
+            "2"
+          ]
+        ],
+        [
+          [
+            "int",
+            "3"
+          ],
+          [
+            "str",
+            "three"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "nil_val"
+          ],
+          [
+            "nil"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "empty_h"
+          ],
+          [
+            "hash",
+            []
+          ]
+        ],
+        [
+          [
+            "sym",
+            "empty_a"
+          ],
+          [
+            "array",
+            []
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "nested_arrays",
+    "source": "edge_case",
+    "yaml": "---\n- []\n- - []\n- - - 1\n    - 2\n  - - 3\n    - - 4\n      - 5\n- - {}\n",
+    "value": [
+      "array",
+      [
+        [
+          "array",
+          []
+        ],
+        [
+          "array",
+          [
+            [
+              "array",
+              []
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "array",
+              [
+                [
+                  "int",
+                  "1"
+                ],
+                [
+                  "int",
+                  "2"
+                ]
+              ]
+            ],
+            [
+              "array",
+              [
+                [
+                  "int",
+                  "3"
+                ],
+                [
+                  "array",
+                  [
+                    [
+                      "int",
+                      "4"
+                    ],
+                    [
+                      "int",
+                      "5"
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ],
+        [
+          "array",
+          [
+            [
+              "hash",
+              []
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "array_of_hashes",
+    "source": "edge_case",
+    "yaml": "---\n- :a: 1\n  :b: two\n- :c:\n  - 3\n  - 4\n  :d:\n    :e: |-\n      five\n      six\n",
+    "value": [
+      "array",
+      [
+        [
+          "hash",
+          [
+            [
+              [
+                "sym",
+                "a"
+              ],
+              [
+                "int",
+                "1"
+              ]
+            ],
+            [
+              [
+                "sym",
+                "b"
+              ],
+              [
+                "str",
+                "two"
+              ]
+            ]
+          ]
+        ],
+        [
+          "hash",
+          [
+            [
+              [
+                "sym",
+                "c"
+              ],
+              [
+                "array",
+                [
+                  [
+                    "int",
+                    "3"
+                  ],
+                  [
+                    "int",
+                    "4"
+                  ]
+                ]
+              ]
+            ],
+            [
+              [
+                "sym",
+                "d"
+              ],
+              [
+                "hash",
+                [
+                  [
+                    [
+                      "sym",
+                      "e"
+                    ],
+                    [
+                      "str",
+                      "five\nsix"
+                    ]
+                  ]
+                ]
+              ]
+            ]
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "hash_long_values",
+    "source": "edge_case",
+    "yaml": "---\n:description: lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem ipsum dolor\n  sit amet lorem ipsum dolor sit amet lorem ipsum dolor sit amet\n:title: Short\n",
+    "value": [
+      "hash",
+      [
+        [
+          [
+            "sym",
+            "description"
+          ],
+          [
+            "str",
+            "lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem ipsum dolor sit amet lorem ipsum dolor sit amet"
+          ]
+        ],
+        [
+          [
+            "sym",
+            "title"
+          ],
+          [
+            "str",
+            "Short"
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "object_ostruct",
+    "source": "edge_case",
+    "yaml": "--- !ruby/object:OpenStruct\nname: Canvas\ncount: 42\nactive: true\n",
+    "value": [
+      "object",
+      "OpenStruct",
+      [
+        [
+          [
+            "str",
+            "name"
+          ],
+          [
+            "str",
+            "Canvas"
+          ]
+        ],
+        [
+          [
+            "str",
+            "count"
+          ],
+          [
+            "int",
+            "42"
+          ]
+        ],
+        [
+          [
+            "str",
+            "active"
+          ],
+          [
+            "bool",
+            true
+          ]
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "object_uri_https",
+    "source": "edge_case",
+    "yaml": "--- !ruby/object:URI::HTTPS\nscheme: https\nuser: \npassword: \nhost: canvas.instructure.com\nport: 443\npath: \"/courses/1\"\nquery: a=2\nopaque: \nfragment: \nparser: \n",
+    "value": [
+      "object",
+      "URI::HTTPS",
+      [
+        [
+          [
+            "str",
+            "scheme"
+          ],
+          [
+            "str",
+            "https"
+          ]
+        ],
+        [
+          [
+            "str",
+            "user"
+          ],
+          [
+            "nil"
+          ]
+        ],
+        [
+          [
+            "str",
+            "password"
+          ],
+          [
+            "nil"
+          ]
+        ],
+        [
+          [
+            "str",
+            "host"
+          ],
+          [
+            "str",
+            "canvas.instructure.com"
+          ]
+        ],
+        [
+          [
+            "str",
+            "port"
+          ],
+          [
+            "int",
+            "443"
+          ]
+        ],
+        [
+          [
+            "str",
+            "path"
+          ],
+          [
+            "str",
+            "/courses/1"
+          ]
+        ],
+        [
+          [
+            "str",
+            "query"
+          ],
+          [
+            "str",
+            "a=2"
+          ]
+        ],
+        [
+          [
+            "str",
+            "opaque"
+          ],
+          [
+            "nil"
+          ]
+        ],
+        [
+          [
+            "str",
+            "fragment"
+          ],
+          [
+            "nil"
+          ]
+        ],
+        [
+          [
+            "str",
+            "parser"
+          ],
+          [
+            "nil"
+          ]
+        ]
+      ]
+    ]
+  }
+]
