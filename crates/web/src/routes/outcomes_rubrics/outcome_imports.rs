@@ -15,7 +15,7 @@ use serde_json::{Map, Value, json};
 
 use super::common::{
     ContextObj, Outcome, Perm, ScopeKind, iso8601_utc, load_context, opt_time, parse_id,
-    scope_for_context, serialize_user_json, unauthorized,
+    scope_for_context, serialize_user_json, serialize_user_json_in_account, unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
@@ -143,7 +143,17 @@ async fn show(call: Call, scope: ScopeKind, ctx_id: String, import_id: String) -
     m.insert("data".into(), data_val);
     m.insert("processing_errors".into(), Value::Array(processing_errors));
     if let Some(uid) = import.user_id {
-        let user = serialize_user_json(&call, uid, None, None, &[], &[]).await?;
+        let user = match &ctx {
+            ContextObj::Account(a) => {
+                serialize_user_json_in_account(&call, uid, None, a.id, &[], &[]).await?
+            }
+            ContextObj::Course(c) => {
+                serialize_user_json(&call, uid, None, Some(c.id), &[], &[]).await?
+            }
+            ContextObj::Global => {
+                serialize_user_json(&call, uid, None, None, &[], &[]).await?
+            }
+        };
         m.insert("user".into(), user);
     }
     Ok(call.json(Value::Object(m)))

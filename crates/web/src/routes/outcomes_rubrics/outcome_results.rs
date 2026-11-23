@@ -28,8 +28,9 @@ use super::common::{
     ContextObj, MasteryScaleOpts, Outcome, OutcomeCriterion, OutcomeJsonOpts, OutcomeRating, Perm,
     ScopeKind, apply_rating_defaults, can_edit_outcome, json_number_f64,
     jsonapi_meta, load_context, opt_str, opt_time, outcome_group_json, outcome_json,
-    outcome_link_json, parse_id, reject, resolved_outcome_calculation_method,
-    resolved_outcome_proficiency, scope_for_context, unauthorized,
+    outcome_link_json, parse_id, reject, resolve_course_students,
+    resolved_outcome_calculation_method, resolved_outcome_proficiency, scope_for_context,
+    unauthorized,
 };
 use super::lmgb::read_lmgb_settings_from_prefs;
 use crate::api::{self, ApiError, Call, Encoding, Fallback, Page, Params};
@@ -325,16 +326,6 @@ async fn setup_outcome_results(
         .context_grants_any(&ctx, me, &["manage_grades", "view_all_grades"])
         .await?;
 
-    if perm
-        .account_feature_enabled(
-            call.ctx.domain_root_account.id,
-            "limit_section_visibility_in_lmgb",
-        )
-        .await?
-    {
-        return Err(Fallback("limit_section_visibility_in_lmgb"));
-    }
-
     let raw_user_ids = call.params.array("user_ids");
     if raw_user_ids.iter().any(|u| u.starts_with("sis_user_id:")) {
         return Err(Fallback("sis_user_id in outcome_results user_ids"));
@@ -550,7 +541,7 @@ async fn setup_outcome_results(
         None
     };
 
-    let mut users = db::course_all_students(pool, course.id, section_id).await?;
+    let mut users = resolve_course_students(call, &mut perm, &ctx, course.id, me, section_id).await?;
     if call.params.has("user_ids") {
         let mut wanted: Vec<i64> = Vec::new();
         for s in &raw_user_ids {

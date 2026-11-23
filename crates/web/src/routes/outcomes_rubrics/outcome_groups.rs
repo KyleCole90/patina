@@ -444,7 +444,7 @@ async fn redirect(call: Call, scope: ScopeKind, raw_ctx_id: Option<String>) -> O
         ctx.api_segment(),
         group.id
     );
-    let mut res = (StatusCode::FOUND, format!("<html><body>You are being <a href=\"{loc}\">redirected</a>.</body></html>")).into_response();
+    let mut res = (StatusCode::FOUND, "").into_response();
     let h = res.headers_mut();
     h.insert(
         header::LOCATION,

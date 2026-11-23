@@ -14,8 +14,8 @@ use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    Outcome, Perm, ScopeKind, load_context, opt_time, parse_id, reject, scope_for_context,
-    unauthorized,
+    Outcome, Perm, ScopeKind, load_context, opt_time, parse_id, reject, resolve_course_students,
+    scope_for_context, unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
@@ -382,11 +382,10 @@ async fn show_user_details(call: Call, raw_course_id: String, raw_user_id: Strin
                 "not authorized to read grades for specified user",
             ));
         }
-        if perm
-            .account_feature_enabled(call.ctx.domain_root_account.id, "limit_section_visibility_in_lmgb")
-            .await?
-        {
-            return Err(Fallback("limit_section_visibility_in_lmgb"));
+        let visible_students =
+            resolve_course_students(&call, &mut perm, &ctx, course.id, me, None).await?;
+        if !visible_students.iter().any(|u| u.id == target_uid) {
+            return Ok(reject(&call, StatusCode::BAD_REQUEST, "specified users not enrolled"));
         }
         // Check user is a student in course and enrollment grants read_grades
         let enrollments = db::course_user_enrollments(pool, course.id, &[target_uid]).await?;

@@ -1067,38 +1067,126 @@ pub async fn course_all_students(
     course_id: i64,
     section_id: Option<i64>,
 ) -> Result<Vec<StudentRow>, Error> {
-    match section_id {
-        Some(sid) => {
-            sqlx::query_as(
-                "SELECT DISTINCT u.id, u.name, u.sortable_name, u.uuid \
-                 FROM users u \
-                 INNER JOIN enrollments e ON e.user_id = u.id \
-                 WHERE e.course_id = $1 AND e.course_section_id = $2 \
-                   AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
-                   AND e.workflow_state NOT IN ('deleted', 'rejected') \
-                   AND u.workflow_state NOT IN ('deleted') \
-                 ORDER BY u.id ASC",
-            )
-            .bind(course_id)
-            .bind(sid)
-            .fetch_all(pool)
-            .await
+    course_visible_students(pool, course_id, section_id.as_slice(), None, true).await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SectionVisibilityRow {
+    pub course_section_id: i64,
+    pub limit_privileges_to_course_section: bool,
+    pub r#type: String,
+    pub associated_user_id: Option<i64>,
+}
+
+/// `Course#section_visibilities_for(user)` (with `include_concluded: true`).
+pub async fn user_course_section_visibilities(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<SectionVisibilityRow>, Error> {
+    sqlx::query_as(
+        "SELECT e.course_section_id, \
+                COALESCE(e.limit_privileges_to_course_section, false) AS limit_privileges_to_course_section, \
+                e.type, \
+                e.associated_user_id \
+         FROM enrollments e \
+         WHERE e.course_id = $1 AND e.user_id = $2 \
+           AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+           AND (e.temporary_enrollment_source_user_id IS NULL \
+                OR EXISTS (SELECT 1 FROM enrollment_states es WHERE es.enrollment_id = e.id AND es.state = 'active'))",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Course#students_visible_to(user, include: :priors)` / `Course#all_students`.
+pub async fn course_visible_students(
+    pool: &PgPool,
+    course_id: i64,
+    section_ids: &[i64],
+    restrict_user_ids: Option<&[i64]>,
+    include_student_view: bool,
+) -> Result<Vec<StudentRow>, Error> {
+    let types: &[&str] = if include_student_view {
+        &["StudentEnrollment", "StudentViewEnrollment"]
+    } else {
+        &["StudentEnrollment"]
+    };
+    if let Some(uids) = restrict_user_ids {
+        if uids.is_empty() {
+            return Ok(vec![]);
         }
-        None => {
+        if section_ids.is_empty() {
             sqlx::query_as(
                 "SELECT DISTINCT u.id, u.name, u.sortable_name, u.uuid \
                  FROM users u \
                  INNER JOIN enrollments e ON e.user_id = u.id \
                  WHERE e.course_id = $1 \
-                   AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+                   AND e.user_id = ANY($2) \
+                   AND e.type = ANY($3) \
                    AND e.workflow_state NOT IN ('deleted', 'rejected') \
                    AND u.workflow_state NOT IN ('deleted') \
                  ORDER BY u.id ASC",
             )
             .bind(course_id)
+            .bind(uids)
+            .bind(types)
+            .fetch_all(pool)
+            .await
+        } else {
+            sqlx::query_as(
+                "SELECT DISTINCT u.id, u.name, u.sortable_name, u.uuid \
+                 FROM users u \
+                 INNER JOIN enrollments e ON e.user_id = u.id \
+                 WHERE e.course_id = $1 \
+                   AND e.course_section_id = ANY($2) \
+                   AND e.user_id = ANY($3) \
+                   AND e.type = ANY($4) \
+                   AND e.workflow_state NOT IN ('deleted', 'rejected') \
+                   AND u.workflow_state NOT IN ('deleted') \
+                 ORDER BY u.id ASC",
+            )
+            .bind(course_id)
+            .bind(section_ids)
+            .bind(uids)
+            .bind(types)
             .fetch_all(pool)
             .await
         }
+    } else if section_ids.is_empty() {
+        sqlx::query_as(
+            "SELECT DISTINCT u.id, u.name, u.sortable_name, u.uuid \
+             FROM users u \
+             INNER JOIN enrollments e ON e.user_id = u.id \
+             WHERE e.course_id = $1 \
+               AND e.type = ANY($2) \
+               AND e.workflow_state NOT IN ('deleted', 'rejected') \
+               AND u.workflow_state NOT IN ('deleted') \
+             ORDER BY u.id ASC",
+        )
+        .bind(course_id)
+        .bind(types)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT DISTINCT u.id, u.name, u.sortable_name, u.uuid \
+             FROM users u \
+             INNER JOIN enrollments e ON e.user_id = u.id \
+             WHERE e.course_id = $1 \
+               AND e.course_section_id = ANY($2) \
+               AND e.type = ANY($3) \
+               AND e.workflow_state NOT IN ('deleted', 'rejected') \
+               AND u.workflow_state NOT IN ('deleted') \
+             ORDER BY u.id ASC",
+        )
+        .bind(course_id)
+        .bind(section_ids)
+        .bind(types)
+        .fetch_all(pool)
+        .await
     }
 }
 

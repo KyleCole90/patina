@@ -421,6 +421,127 @@ pub async fn serialize_user_json(
     Ok(Value::Object(obj))
 }
 
+/// Serialize one user using `canvas_serializers::user::user_json_in_account` (Account context).
+pub async fn serialize_user_json_in_account(
+    call: &Call,
+    user_id: i64,
+    viewer_override: Option<i64>,
+    account_id: i64,
+    includes: &[String],
+    excludes: &[String],
+) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let need = Need {
+        users: vec![user_id],
+        account_json: vec![account_id],
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let viewer = viewer_override.or_else(|| call.ctx.login.as_ref().map(|l| l.user.id));
+    let mut scope = rows.policy_scope(viewer, call.ctx.domain_root_account.id);
+    scope.accounts.push(AccountId(account_id));
+    let mut perm = Perm::load(call, scope, &OutcomesRubricsScope::default()).await?;
+    let obj = perm
+        .ask(|p| {
+            let v = View {
+                p,
+                rows: &rows,
+                viewer,
+                domain_root: call.ctx.domain_root_account.id,
+                origin: &call.origin,
+            };
+            v.user_json_in_account(user_id, account_id, includes, excludes)
+        })
+        .await?
+        .map_err(|Unported(why)| Fallback(why))?;
+    Ok(Value::Object(obj))
+}
+
+/// `Course#students_visible_to(user, include: :priors)` when `limit_section_visibility_in_lmgb`
+/// is enabled, or `Course#all_students` otherwise.
+pub async fn resolve_course_students(
+    call: &Call,
+    perm: &mut Perm<'_>,
+    ctx: &ContextObj,
+    course_id: i64,
+    me: Option<UserId>,
+    section_id: Option<i64>,
+) -> Result<Vec<db::StudentRow>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let limit_sections = perm
+        .account_feature_enabled(
+            call.ctx.domain_root_account.id,
+            "limit_section_visibility_in_lmgb",
+        )
+        .await?;
+    if !limit_sections || section_id.is_some() {
+        return Ok(db::course_all_students(pool, course_id, section_id).await?);
+    }
+
+    let vis = match me {
+        Some(u) => db::user_course_section_visibilities(pool, course_id, u.0).await?,
+        None => vec![],
+    };
+    let vis_limited = !vis.is_empty() && vis.iter().all(|v| v.limit_privileges_to_course_section);
+    let has_read_roster = perm.context_grants(ctx, me, "read_roster").await?;
+    let has_admin = perm
+        .context_grants_any(
+            ctx,
+            me,
+            &[
+                "read_as_admin",
+                "view_all_grades",
+                "manage_grades",
+                "manage_students",
+                "allow_course_admin_actions",
+            ],
+        )
+        .await?;
+
+    enum VisLevel {
+        Full,
+        Limited,
+        Sections,
+        Restricted,
+    }
+    let level = if !has_read_roster && !has_admin {
+        VisLevel::Restricted
+    } else if vis_limited {
+        VisLevel::Sections
+    } else if has_admin {
+        VisLevel::Full
+    } else {
+        VisLevel::Limited
+    };
+
+    let include_student_view = matches!(level, VisLevel::Full)
+        || vis.iter().any(|v| {
+            matches!(
+                v.r#type.as_str(),
+                "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment" | "StudentViewEnrollment"
+            )
+        });
+
+    match level {
+        VisLevel::Full | VisLevel::Limited => {
+            Ok(db::course_visible_students(pool, course_id, &[], None, include_student_view).await?)
+        }
+        VisLevel::Sections => {
+            let sids: Vec<i64> = vis.iter().map(|v| v.course_section_id).collect();
+            Ok(db::course_visible_students(pool, course_id, &sids, None, include_student_view).await?)
+        }
+        VisLevel::Restricted => {
+            let mut uids: Vec<i64> = vis.iter().filter_map(|v| v.associated_user_id).collect();
+            if let Some(u) = me {
+                uids.push(u.0);
+            }
+            uids.sort_unstable();
+            uids.dedup();
+            Ok(db::course_visible_students(pool, course_id, &[], Some(&uids), include_student_view).await?)
+        }
+    }
+}
+
 // ============================================================================
 // Outcome YAML `data[:rubric_criterion]` & rating defaults
 // ============================================================================
@@ -789,8 +910,8 @@ pub fn outcome_json(
     let mut h = Map::new();
     // Match ActiveRecord as_json(only: %w[id context_type context_id vendor_guid display_name], methods: [:title])
     h.insert("id".into(), json!(outcome.id));
-    h.insert("context_id".into(), opt_i64(outcome.context_id));
     h.insert("context_type".into(), opt_str(outcome.context_type.clone()));
+    h.insert("context_id".into(), opt_i64(outcome.context_id));
     h.insert("vendor_guid".into(), opt_str(outcome.vendor_guid.clone()));
     h.insert("display_name".into(), opt_str(outcome.display_name.clone()));
     h.insert("title".into(), Value::String(outcome.short_description.clone()));
@@ -1018,9 +1139,10 @@ pub fn outcome_link_json(
         _ => "/api/v1/global".to_string(),
     };
     let mut h = Map::new();
-    // ActiveRecord as_json(only: %w[context_type context_id]) -> column order in content_tags is context_id, context_type
-    h.insert("context_id".into(), json!(link.context_id));
+    // ContentTag#as_json merges methods: :quiz_lti with only: %w[context_type context_id]
     h.insert("context_type".into(), Value::String(link.context_type.clone()));
+    h.insert("context_id".into(), json!(link.context_id));
+    h.insert("quiz_lti".into(), json!(false));
     h.insert(
         "url".into(),
         Value::String(format!(

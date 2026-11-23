@@ -244,16 +244,15 @@ fn rubric_json(
 ) -> Result<Value, Fallback> {
     let data = decode_rubric_data(r.data.as_deref())?;
     let mut m = Map::new();
-    // Column order in `rubrics` table matching ActiveRecord `as_json(only: API_ALLOWED_RUBRIC_OUTPUT_FIELDS)`
+    // Match `Api::V1::Rubric::API_ALLOWED_RUBRIC_OUTPUT_FIELDS` order
     m.insert("id".into(), json!(r.id));
+    m.insert("title".into(), opt_str(r.title.clone()));
     m.insert("context_id".into(), opt_i64(r.context_id));
     m.insert("context_type".into(), opt_str(r.context_type.clone()));
-    m.insert("data".into(), data.clone());
     m.insert(
         "points_possible".into(),
         r.points_possible.map(json_number_f64).unwrap_or(Value::Null),
     );
-    m.insert("title".into(), opt_str(r.title.clone()));
     m.insert("reusable".into(), r.reusable.map(|b| json!(b)).unwrap_or(Value::Null));
     m.insert("public".into(), r.public.map(|b| json!(b)).unwrap_or(Value::Null));
     m.insert("read_only".into(), r.read_only.map(|b| json!(b)).unwrap_or(Value::Null));
@@ -267,6 +266,7 @@ fn rubric_json(
         "hide_score_total".into(),
         r.hide_score_total.map(|b| json!(b)).unwrap_or(Value::Null),
     );
+    m.insert("data".into(), data.clone());
     m.insert("rating_order".into(), opt_str(r.rating_order.clone()));
     m.insert("button_display".into(), opt_str(r.button_display.clone()));
     if style == Some("full") {
@@ -286,16 +286,29 @@ fn rubric_json(
     Ok(Value::Object(m))
 }
 
-fn validate_args(call: &Call) -> Result<Option<Map<String, Value>>, Fallback> {
+fn push_ctx_err(errs: &mut Map<String, Value>, key: &str, msg: String) {
+    let entry = json!({
+        "attribute": key,
+        "message": msg,
+        "type": msg,
+    });
+    match errs.get_mut(key).and_then(Value::as_array_mut) {
+        Some(arr) => arr.push(entry),
+        None => {
+            errs.insert(key.into(), Value::Array(vec![entry]));
+        }
+    }
+}
+
+fn validate_args(call: &Call) -> Result<Option<Value>, Fallback> {
     let mut errs = Map::new();
     let style = call.params.get("style");
     if let Some(s) = style {
         if !matches!(s, "full" | "comments_only") {
-            errs.insert(
-                "style".into(),
-                json!([format!(
-                    "invalid style requested. Must be one of the following: full, comments_only"
-                )]),
+            push_ctx_err(
+                &mut errs,
+                "style",
+                "invalid style requested. Must be one of the following: full, comments_only".into(),
             );
         }
     }
@@ -306,12 +319,13 @@ fn validate_args(call: &Call) -> Result<Option<Map<String, Value>>, Fallback> {
     });
     if invalid_inc {
         let all = [VALID_ASSESSMENT_SCOPES, VALID_ASSOCIATION_SCOPES].concat();
-        errs.insert(
-            "include".into(),
-            json!([format!(
+        push_ctx_err(
+            &mut errs,
+            "include",
+            format!(
                 "invalid include value requested. Must be one of the following: {}",
                 all.join(", ")
-            )]),
+            ),
         );
     } else {
         let assoc_matches: Vec<&str> = includes
@@ -320,12 +334,13 @@ fn validate_args(call: &Call) -> Result<Option<Map<String, Value>>, Fallback> {
             .filter(|i| VALID_ASSOCIATION_SCOPES.contains(i))
             .collect();
         if assoc_matches.len() > 1 {
-            errs.insert(
-                "include".into(),
-                json!([format!(
+            push_ctx_err(
+                &mut errs,
+                "include",
+                format!(
                     "cannot list multiple association includes. Multiple given: {}",
                     assoc_matches.join(", ")
-                )]),
+                ),
             );
         }
         let assess_matches: Vec<&str> = includes
@@ -334,25 +349,27 @@ fn validate_args(call: &Call) -> Result<Option<Map<String, Value>>, Fallback> {
             .filter(|i| VALID_ASSESSMENT_SCOPES.contains(i))
             .collect();
         if assess_matches.len() > 1 {
-            errs.insert(
-                "include".into(),
-                json!([format!(
+            push_ctx_err(
+                &mut errs,
+                "include",
+                format!(
                     "cannot list multiple assessment includes. Multiple given: {}",
                     assess_matches.join(", ")
-                )]),
+                ),
             );
         }
         if style.is_some() && assess_matches.len() != 1 {
-            errs.insert(
-                "style".into(),
-                json!(["invalid parameters. Style parameter passed without requesting assessments"]),
+            push_ctx_err(
+                &mut errs,
+                "style",
+                "invalid parameters. Style parameter passed without requesting assessments".into(),
             );
         }
     }
     if errs.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(errs))
+        Ok(Some(json!({ "errors": Value::Object(errs) })))
     }
 }
 
@@ -410,7 +427,7 @@ async fn show(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_rubric_id: S
         )));
     }
     if let Some(errs) = validation_errs {
-        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, Value::Object(errs))));
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, errs)));
     }
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
@@ -537,12 +554,13 @@ async fn used_locations(
     };
     let _ = &mut page_params;
     let base_url = format!(
-        "{}/api/v1/{}/rubrics/{}/used_locations",
-        call.origin,
+        "/api/v1/{}/rubrics/{}/used_locations",
         ctx.api_segment(),
         rubric.id
     );
-    let link = page.link_header(&base_url, &call.params);
+    let link = page
+        .link_header(&base_url, &call.params)
+        .replace("?", "?include_host=true&");
 
     let now = call.ctx.clock.now_naive();
     let mut grouped: BTreeMap<(String, i64), (bool, Vec<Value>)> = BTreeMap::new();
@@ -653,31 +671,37 @@ async fn upload_status(
     Ok(call.json(Value::Object(m)))
 }
 
-fn csv_escape(field: &str) -> String {
-    if field.contains(',') || field.contains('"') || field.contains('\n') || field.contains('\r') {
-        format!("\"{}\"", field.replace('"', "\"\""))
-    } else {
-        field.to_string()
+fn csv_escape_opt(field: Option<&str>) -> String {
+    match field {
+        None => String::new(),
+        Some("") => "\"\"".to_string(),
+        Some(s) => {
+            if s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r') {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.to_string()
+            }
+        }
     }
 }
 
-fn csv_row(fields: &[String]) -> String {
+fn csv_row(fields: &[Option<String>]) -> String {
     let mut line = fields
         .iter()
-        .map(|f| csv_escape(f))
+        .map(|f| csv_escape_opt(f.as_deref()))
         .collect::<Vec<_>>()
         .join(",");
     line.push('\n');
     line
 }
 
-fn value_to_csv_cell(v: Option<&Value>) -> String {
+fn value_to_csv_cell(v: Option<&Value>) -> Option<String> {
     match v {
-        None | Some(Value::Null) => String::new(),
-        Some(Value::String(s)) => s.clone(),
-        Some(Value::Bool(b)) => b.to_string(),
-        Some(Value::Number(n)) => n.to_string(),
-        Some(other) => other.to_string(),
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Bool(b)) => Some(b.to_string()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(other) => Some(other.to_string()),
     }
 }
 
@@ -733,22 +757,22 @@ async fn download_rubrics(call: Call, scope: ScopeKind, raw_ctx_id: String) -> O
         parsed.push((r, criteria));
     }
 
-    let mut headers = vec![
-        "Rubric Name".to_string(),
-        "Criteria Name".to_string(),
-        "Criteria Description".to_string(),
-        "Criteria Enable Range".to_string(),
+    let mut headers: Vec<Option<String>> = vec![
+        Some("Rubric Name".to_string()),
+        Some("Criteria Name".to_string()),
+        Some("Criteria Description".to_string()),
+        Some("Criteria Enable Range".to_string()),
     ];
     for _ in 0..max_ratings {
-        headers.push("Rating Name".to_string());
-        headers.push("Rating Description".to_string());
-        headers.push("Rating Points".to_string());
+        headers.push(Some("Rating Name".to_string()));
+        headers.push(Some("Rating Description".to_string()));
+        headers.push(Some("Rating Points".to_string()));
     }
     let mut csv = csv_row(&headers);
     for (r, criteria) in parsed {
-        let rname = r.title.clone().unwrap_or_default();
+        let rname = r.title.clone();
         for c in criteria {
-            let mut row = vec![
+            let mut row: Vec<Option<String>> = vec![
                 rname.clone(),
                 value_to_csv_cell(c.get("description")),
                 value_to_csv_cell(c.get("long_description")),
