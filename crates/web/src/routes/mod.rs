@@ -2,6 +2,7 @@
 //! handle still goes to Rails, so a route only takes what it ports.
 
 mod accessibility;
+mod audit;
 mod chrome;
 mod courses;
 mod context_pages;
