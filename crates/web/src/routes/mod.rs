@@ -8,6 +8,7 @@ mod eportfolios;
 mod feature_flags;
 mod grading_config;
 mod health;
+mod jobs;
 mod profile;
 
 use axum::Router;
