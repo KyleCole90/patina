@@ -3,6 +3,7 @@
 
 pub mod access_tokens;
 pub mod accounts;
+pub mod chrome_counts;
 pub mod config;
 pub mod developer_keys;
 pub mod feature_flags;
