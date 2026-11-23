@@ -18,6 +18,7 @@ pub mod nav_tabs;
 pub mod notifications;
 pub mod pseudonyms;
 pub mod serializer_rows;
+pub mod serializer_course_rows;
 pub mod settings;
 mod shards;
 pub mod unported;
