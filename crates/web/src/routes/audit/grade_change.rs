@@ -2,21 +2,27 @@
 //! All 12 routes under `/api/v1/audit/grade_change*`.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
 
 use axum::http::StatusCode;
 use canvas_db::audit_rows::{
     self, AssignmentCond, AuditAssignment, AuditCourse, BookmarkCursor, GradeChangeEventRow,
     GradeChangeFilter,
 };
-use canvas_db::serializer_rows::{self as sdb, Visibility};
 use canvas_db::feature_flags::ContextRef;
+use canvas_db::serializer_rows::{self as sdb, Visibility};
 use canvas_flags::{Env, Target};
-use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::coursework_facts::{self, CourseworkScope};
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::Policy;
+use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::course::CourseArgs;
 use canvas_serializers::{Need, Rows, Unported, time};
 use serde_json::{Map, Value, json};
+
+use crate::policy_flags::PolicyFlags;
 
 use super::auth::find_active_user;
 use super::bookmark::{self, SimplePage, parse_query_time};
@@ -619,20 +625,14 @@ async fn render_events(
         }
     }
 
-    // `linked.assignments` requires `Api::V1::Assignment#assignments_json`, which
-    // another wave-2 worker is building. Hand off only when the page has
-    // non-override events referencing assignments.
     let assignment_ids: Vec<i64> = paired
         .iter()
         .filter_map(|(e, _)| e.assignment_id)
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    if !assignment_ids.is_empty() {
-        return Err(Fallback("grade_change linked assignments_json"));
-    }
 
-    // Render compound JSON for empty pages and override-only pages.
+    // Render compound JSON (using shared `AssignmentView::assignments_json` when assignments are present).
     let pv4 = audit_rows::page_views_pv4(pool).await?;
     let course_ids: Vec<i64> = paired
         .iter()
@@ -669,20 +669,89 @@ async fn render_events(
     let pv_set: HashSet<&str> = page_views.iter().map(|pv| pv.request_id.as_str()).collect();
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let need = Need {
-        users: existing_users.clone(),
-        course_json: existing_courses.clone(),
-        viewer: me,
-        ..Need::default()
-    };
-    let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
-    apply_test_mode_utc_default(&mut rows, call.ctx.app.test_mode);
+    let (assignments_json, courses_json, users_json) = if assignment_ids.is_empty() {
+        let need = Need {
+            users: existing_users.clone(),
+            course_json: existing_courses.clone(),
+            viewer: me,
+            ..Need::default()
+        };
+        let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+        apply_test_mode_utc_default(&mut rows, call.ctx.app.test_mode);
 
-    let scope = rows.policy_scope(me, call.ctx.domain_root_account.id);
-    let mut perm = Perm::load(call, &scope).await?;
-    let (courses_json, users_json) = perm
-        .ask(|p| -> Result<(Vec<Value>, Vec<Value>), Unported> {
-            let v = view(call, p, &rows);
+        let scope = rows.policy_scope(me, call.ctx.domain_root_account.id);
+        let mut perm = Perm::load(call, &scope).await?;
+        let (courses_j, users_j) = perm
+            .ask(|p| -> Result<(Vec<Value>, Vec<Value>), Unported> {
+                let v = view(call, p, &rows);
+                let courses: Vec<Value> = existing_courses
+                    .iter()
+                    .map(|&id| {
+                        v.course_json(&CourseArgs {
+                            course: id,
+                            includes: &[],
+                            enrollments: Some(&[]),
+                            prefer_friendly_name: true,
+                        })
+                        .map(Value::Object)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                let users: Vec<Value> = existing_users
+                    .iter()
+                    .map(|&id| {
+                        v.user_json_in_account(id, call.ctx.domain_root_account.id, &[], &[])
+                            .map(Value::Object)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok((courses, users))
+            })
+            .await??;
+        (vec![], courses_j, users_j)
+    } else {
+        let now = call.ctx.clock.now_naive();
+        let aneed = AssignmentNeed {
+            assignments: assignment_ids.clone(),
+            users: existing_users.clone(),
+            viewer: me,
+            ..AssignmentNeed::default()
+        };
+        let mut arows =
+            AssignmentRows::load(pool, &aneed, call.ctx.domain_root_account.id, now).await?;
+        apply_test_mode_utc_default(&mut arows.base, call.ctx.app.test_mode);
+
+        // If an override event references a course that has no assignment in `assignment_ids`,
+        // its course details wouldn't be in `arows.base.course_details`.
+        if existing_courses
+            .iter()
+            .any(|cid| !arows.base.course_details.contains_key(cid))
+        {
+            return Err(Fallback("grade_change mixed override and assignment courses"));
+        }
+
+        let existing_assignments: Vec<i64> = assignment_ids
+            .iter()
+            .copied()
+            .filter(|id| arows.assignments.contains_key(id))
+            .collect();
+
+        let (gscope, cw_scope) = arows.policy_scopes(me, call.ctx.domain_root_account.id);
+        let enc_key = call
+            .ctx
+            .app
+            .encryption_keys
+            .first()
+            .map(String::as_str)
+            .ok_or(Fallback("encryption_key missing"))?;
+        let jwt_key = jwt_encryption_key()?;
+        ask_with_coursework(call, &gscope, &cw_scope, |p| -> Result<(Vec<Value>, Vec<Value>, Vec<Value>), Unported> {
+            let v = view(call, p, &arows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &arows,
+                encryption_key: enc_key,
+                jwt_key,
+            };
+            let asgs = av.assignments_json(&existing_assignments, &AssignmentArgs::default())?;
             let courses: Vec<Value> = existing_courses
                 .iter()
                 .map(|&id| {
@@ -702,9 +771,10 @@ async fn render_events(
                         .map(Value::Object)
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok((courses, users))
+            Ok((asgs, courses, users))
         })
-        .await??;
+        .await??
+    };
 
     let page_views_json: Vec<Value> = page_views.iter().map(page_view_json).collect();
 
@@ -776,7 +846,7 @@ async fn render_events(
         "events": events_json,
         "linked": {
             "page_views": page_views_json,
-            "assignments": [],
+            "assignments": assignments_json,
             "courses": courses_json,
             "users": users_json,
         }
@@ -938,4 +1008,65 @@ fn default_scheme_grade(score: f64) -> &'static str {
         }
     }
     "F"
+}
+
+async fn ask_with_coursework<T>(
+    call: &Call,
+    scope: &GroupScope,
+    cw: &CourseworkScope,
+    mut ask: impl FnMut(&Policy) -> T,
+) -> Result<T, Fallback> {
+    let app = &call.ctx.app;
+    let pool = app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let mut scope = scope.clone();
+    scope
+        .accounts
+        .extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+    let mut facts = load_groups(pool, &scope).await?;
+    coursework_facts::load(pool, &mut facts, cw).await?;
+    let mut flags = PolicyFlags::new(&app.flags);
+    let env = Env {
+        pool,
+        registry: &app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: app.test_mode,
+    };
+    let now = call.ctx.clock.now_naive();
+    Ok(flags
+        .settle(&env, |features| ask(&Policy::new(&facts, features, now)))
+        .await?)
+}
+
+fn jwt_encryption_key() -> Result<&'static str, Fallback> {
+    static KEY: OnceLock<Option<String>> = OnceLock::new();
+    let opt = KEY.get_or_init(|| {
+        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+        let path = std::path::Path::new(&root).join("config/security.yml");
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut in_keys = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("jwt_encryption_keys:") {
+                in_keys = true;
+                continue;
+            }
+            if in_keys {
+                if let Some(rest) = trimmed.strip_prefix("- ") {
+                    let k = rest.trim().trim_matches('\'').trim_matches('"');
+                    if k.len() == 64 {
+                        return Some(k.to_string());
+                    }
+                } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    in_keys = false;
+                }
+            }
+        }
+        None
+    });
+    opt.as_deref().ok_or(Fallback("jwt_encryption_key missing"))
 }

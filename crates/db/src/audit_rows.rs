@@ -647,7 +647,8 @@ pub async fn pseudonyms_by_ids(
                 p.created_at, p.workflow_state, p.declared_user_type
          FROM public.pseudonyms p
          LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
-         WHERE p.id = ANY($1)",
+         WHERE p.id = ANY($1)
+         ORDER BY p.id",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -699,7 +700,8 @@ pub async fn page_views_by_request_ids(
                 dk.name AS developer_key_name
          FROM public.page_views pv
          LEFT JOIN public.developer_keys dk ON dk.id = pv.developer_key_id
-         WHERE pv.request_id = ANY($1)",
+         WHERE pv.request_id = ANY($1)
+         ORDER BY pv.request_id",
     )
     .bind(request_ids)
     .fetch_all(pool)
@@ -710,7 +712,7 @@ pub async fn existing_course_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>,
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.courses WHERE id = ANY($1)")
+    sqlx::query_scalar("SELECT id FROM public.courses WHERE id = ANY($1) ORDER BY id")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -720,7 +722,7 @@ pub async fn existing_user_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>, s
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.users WHERE id = ANY($1)")
+    sqlx::query_scalar("SELECT id FROM public.users WHERE id = ANY($1) ORDER BY id")
         .bind(ids)
         .fetch_all(pool)
         .await
@@ -730,7 +732,7 @@ pub async fn existing_account_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<i64>
     if ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.accounts WHERE id = ANY($1)")
+    sqlx::query_scalar("SELECT id FROM public.accounts WHERE id = ANY($1) ORDER BY id")
         .bind(ids)
         .fetch_all(pool)
         .await
