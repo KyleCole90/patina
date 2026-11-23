@@ -101,6 +101,23 @@ pub struct DeletedMessageRow {
     pub attachment_ids: Option<String>,
     pub has_attachments: Option<bool>,
     pub has_media_objects: Option<bool>,
+    pub root_account_ids: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct MediaObjectRow {
+    pub id: i64,
+    pub media_id: String,
+    pub old_media_id: Option<String>,
+    pub media_type: Option<String>,
+    pub title: Option<String>,
+    pub user_entered_title: Option<String>,
+    pub user_id: Option<i64>,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub root_account_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub workflow_state: String,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -839,6 +856,183 @@ pub async fn messages_have_attachment_associations(
     .await
 }
 
+/// Ordered `attachment_id`s associated with a `ConversationMessage`.
+pub async fn attachment_ids_for_message(pool: &PgPool, message_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT attachment_id FROM public.attachment_associations \
+         WHERE context_type = 'ConversationMessage' AND context_id = $1 \
+           AND attachment_id IS NOT NULL \
+         ORDER BY id",
+    )
+    .bind(message_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Filter `ids` to active attachments in `folder_id` (`User#conversation_attachments_folder`).
+pub async fn filter_user_conversation_attachment_ids(
+    pool: &PgPool,
+    folder_id: i64,
+    ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM public.attachments \
+         WHERE folder_id = $1 AND id = ANY($2) AND file_state <> 'deleted' \
+         ORDER BY id",
+    )
+    .bind(folder_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Insert `attachment_associations` for a `ConversationMessage` (`ConversationMessage#update_attachment_associations`).
+pub async fn insert_message_attachment_associations(
+    pool: &PgPool,
+    message_id: i64,
+    attachment_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    if attachment_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "INSERT INTO public.attachment_associations \
+         (attachment_id, context_type, context_id, root_account_id, created_at, updated_at) \
+         SELECT a.id, 'ConversationMessage', $1, a.root_account_id, $3, $3 \
+         FROM public.attachments a \
+         WHERE a.id = ANY($2) \
+         ORDER BY a.id",
+    )
+    .bind(message_id)
+    .bind(attachment_ids)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `MediaObject.by_media_id(media_id).first`.
+pub async fn find_media_object_by_media_id(
+    pool: &PgPool,
+    media_id: &str,
+) -> Result<Option<MediaObjectRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, media_id, old_media_id, media_type, title, user_entered_title, \
+                user_id, context_id, context_type, root_account_id, attachment_id, workflow_state \
+         FROM public.media_objects \
+         WHERE media_id = $1 OR (old_media_id = $1 AND old_media_id IS NOT NULL) \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(media_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Update `media_objects.context_type` / `context_id` (`ConversationsHelper#infer_media_comment`).
+pub async fn update_media_object_context(
+    pool: &PgPool,
+    id: i64,
+    context_type: &str,
+    context_id: i64,
+    now: NaiveDateTime,
+) -> Result<MediaObjectRow, Error> {
+    sqlx::query_as(
+        "UPDATE public.media_objects \
+         SET context_type = $2, context_id = $3, updated_at = $4 \
+         WHERE id = $1 \
+         RETURNING id, media_id, old_media_id, media_type, title, user_entered_title, \
+                   user_id, context_id, context_type, root_account_id, attachment_id, workflow_state",
+    )
+    .bind(id)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// Create a `MediaObject` and its `before_create :create_attachment` pending attachment
+/// in `Folder.media_folder(user)` (`ConversationsHelper#infer_media_comment`).
+pub async fn create_media_object_for_user(
+    pool: &PgPool,
+    media_id: &str,
+    media_type: &str,
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<MediaObjectRow, Error> {
+    let existing_att: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.attachments WHERE media_entry_id = $1 ORDER BY id LIMIT 1",
+    )
+    .bind(media_id)
+    .fetch_optional(pool)
+    .await?;
+
+    let attachment_id = if existing_att.is_some() {
+        None
+    } else {
+        let folder = crate::files_store::get_or_create_unique_folder(
+            pool,
+            "User",
+            user_id,
+            0,
+            "media",
+            "Uploaded Media",
+            now,
+        )
+        .await?;
+        let pos: i32 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(position), 0) + 1 FROM public.attachments WHERE folder_id = $1",
+        )
+        .bind(folder.id)
+        .fetch_one(pool)
+        .await?;
+        let att_id: i64 = sqlx::query_scalar(
+            "INSERT INTO public.attachments \
+             (context_type, context_id, root_account_id, folder_id, \
+              filename, display_name, content_type, media_entry_id, \
+              uuid, locked, file_state, workflow_state, position, category, \
+              visibility_level, only_visible_to_overrides, modified_at, created_at, updated_at) \
+             VALUES ('User', $1, $2, $3, \
+                     'Untitled', 'Untitled', $4, $5, \
+                     md5(random()::text || clock_timestamp()::text), false, 'hidden', 'pending_upload', $6, 'uncategorized', \
+                     'inherit', false, $7, $7, $7) \
+             RETURNING id",
+        )
+        .bind(user_id)
+        .bind(root_account_id)
+        .bind(folder.id)
+        .bind(media_type)
+        .bind(media_id)
+        .bind(pos)
+        .bind(now)
+        .fetch_one(pool)
+        .await?;
+        Some(att_id)
+    };
+
+    sqlx::query_as(
+        "INSERT INTO public.media_objects \
+         (media_id, media_type, user_id, context_type, context_id, root_account_id, \
+          attachment_id, workflow_state, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'User', $3, $4, $5, 'active', $6, $6) \
+         RETURNING id, media_id, old_media_id, media_type, title, user_entered_title, \
+                   user_id, context_id, context_type, root_account_id, attachment_id, workflow_state",
+    )
+    .bind(media_id)
+    .bind(media_type)
+    .bind(user_id)
+    .bind(root_account_id)
+    .bind(attachment_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
 /// `Users` by IDs.
 pub async fn users_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<UserBrief>, Error> {
     if ids.is_empty() {
@@ -1036,7 +1230,8 @@ pub async fn query_deleted_messages(
         "SELECT cmp.id AS cmp_id, cmp.user_id, cmp.deleted_at, \
                 cm.id AS message_id, cm.conversation_id, cm.author_id, cm.created_at, \
                 cm.generated, cm.body, cm.forwarded_message_ids, cm.media_comment_id, \
-                cm.media_comment_type, cm.attachment_ids, cm.has_attachments, cm.has_media_objects \
+                cm.media_comment_type, cm.attachment_ids, cm.has_attachments, cm.has_media_objects, \
+                cm.root_account_ids \
          FROM public.conversation_message_participants cmp \
          JOIN public.conversation_messages cm ON cm.id = cmp.conversation_message_id \
          WHERE cmp.workflow_state = 'deleted' \
@@ -1366,6 +1561,9 @@ pub async fn insert_conversation_message(
     context_type: Option<&str>,
     context_id: Option<i64>,
     forwarded_message_ids: Option<&str>,
+    attachment_ids: Option<&str>,
+    media_comment_id: Option<&str>,
+    media_comment_type: Option<&str>,
     has_attachments: bool,
     has_media_objects: bool,
     root_account_ids: Option<&str>,
@@ -1374,9 +1572,10 @@ pub async fn insert_conversation_message(
     sqlx::query_as(&format!(
         "INSERT INTO public.conversation_messages \
          (conversation_id, author_id, created_at, generated, body, forwarded_message_ids, \
+          attachment_ids, media_comment_id, media_comment_type, \
           context_id, context_type, has_attachments, has_media_objects, root_account_ids, \
           automated, updated_at) \
-         VALUES ($1, $2, $13, $3, $4, $5, $7, $6, $8, $9, $10, $11, $12) \
+         VALUES ($1, $2, $16, $3, $4, $5, $6, $7, $8, $10, $9, $11, $12, $13, $14, $15) \
          RETURNING {MSG_COLS}"
     ))
     .bind(conversation_id)
@@ -1384,6 +1583,9 @@ pub async fn insert_conversation_message(
     .bind(generated)
     .bind(body)
     .bind(forwarded_message_ids)
+    .bind(attachment_ids)
+    .bind(media_comment_id)
+    .bind(media_comment_type)
     .bind(context_type)
     .bind(context_id)
     .bind(has_attachments)

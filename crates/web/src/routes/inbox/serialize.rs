@@ -4,15 +4,21 @@
 use std::collections::{HashMap, HashSet};
 
 use canvas_db::PgPool;
+use canvas_db::feature_flags::ContextRef;
 use canvas_db::inbox_store::{
     self, AccountBrief, ConversationBatchRow, ConversationMessageRow, ConversationMessageWithTags,
-    ConversationParticipantRow, ConversationRow, DeletedMessageRow, ParticipantUserRow, UserBrief,
+    ConversationParticipantRow, ConversationRow, DeletedMessageRow, MediaObjectRow,
+    ParticipantUserRow, UserBrief,
 };
-use canvas_flags::Env;
+use canvas_flags::{Env, Target};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
+use canvas_policy::files_facts::load_files;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::attachment::{
+    AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json, mime_class,
+};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 use yaml_rust2::{Yaml, YamlLoader};
@@ -218,30 +224,165 @@ fn to_sentence(items: &[String]) -> String {
     }
 }
 
+/// `Api#media_comment_json(media_object, location:)`.
+fn media_comment_json(
+    mo: &MediaObjectRow,
+    viewer_id: i64,
+    origin: &str,
+    location: Option<&str>,
+) -> Value {
+    let convert_media_type = mime_class(mo.media_type.as_deref());
+    let display_name = mo
+        .title
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(mo.user_entered_title.as_deref());
+    let mut qs = form_urlencoded::Serializer::new(String::new());
+    qs.append_pair("entryId", &mo.media_id);
+    if let Some(loc) = location {
+        qs.append_pair("location", loc);
+    }
+    qs.append_pair("redirect", "1");
+    qs.append_pair("type", "mp4");
+    let url = format!("{origin}/users/{viewer_id}/media_download?{}", qs.finish());
+    let mut m = Map::new();
+    m.insert("content-type".into(), json!(format!("{convert_media_type}/mp4")));
+    m.insert("display_name".into(), json!(display_name));
+    m.insert("media_id".into(), json!(mo.media_id));
+    m.insert("media_type".into(), json!(convert_media_type));
+    m.insert("url".into(), json!(url));
+    Value::Object(m)
+}
+
 /// `Api::V1::Conversation#conversation_message_json`.
-/// Falls back to Rails if the message (or any forwarded message) has attachments or a media comment.
 pub async fn conversation_message_json(
+    call: &Call,
     pool: &PgPool,
+    viewer_id: i64,
     msg: &ConversationMessageRow,
 ) -> Result<Value, Fallback> {
-    if msg.media_comment_id.as_deref().is_some_and(|s| !s.is_empty())
-        || msg.has_media_objects == Some(true)
-    {
-        return Err(Fallback("conversation message media_comment"));
-    }
-    if msg.attachment_ids.as_deref().is_some_and(|s| !s.is_empty())
-        || msg.has_attachments == Some(true)
-        || inbox_store::messages_have_attachment_associations(pool, &[msg.id]).await?
-    {
-        return Err(Fallback("conversation message attachments (Attachment JSON)"));
-    }
-
     let mut participating: Vec<i64> = inbox_store::message_participating_user_ids(pool, &[msg.id])
         .await?
         .into_iter()
         .map(|(_, uid)| uid)
         .collect();
     participating.shrink_to_fit();
+
+    let att_ids = inbox_store::attachment_ids_for_message(pool, msg.id).await?;
+    let has_media_id = msg.media_comment_id.as_deref().is_some_and(|s| !s.is_empty());
+
+    let (attachments_json, media_comment_val) = if !att_ids.is_empty() || has_media_id {
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("no site admin"))?
+            .id;
+        let domain_root = call.ctx.domain_root_account.id;
+        let fenv = Env {
+            pool,
+            registry: &call.ctx.app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(domain_root),
+            local: call.ctx.app.test_mode,
+        };
+        let mut file_assoc_conv_enabled = false;
+        if let Some(rids_str) = msg.root_account_ids.as_deref() {
+            for part in rids_str.split(',') {
+                if let Ok(aid) = part.trim().parse::<i64>() {
+                    if let Some(t) = Target::load(&fenv, ContextRef::Account(aid)).await? {
+                        if fenv
+                            .feature_enabled(&t, "file_association_access_conversation")
+                            .await?
+                        {
+                            file_assoc_conv_enabled = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        let loc_str = format!("conversation_message_{}", msg.id);
+
+        let mc_val = if let Some(mid) = msg.media_comment_id.as_deref().filter(|s| !s.is_empty()) {
+            if let Some(mo) = inbox_store::find_media_object_by_media_id(pool, mid).await? {
+                let domain_file_assoc = if file_assoc_conv_enabled {
+                    if let Some(dt) = Target::load(&fenv, ContextRef::Account(domain_root)).await? {
+                        fenv.feature_enabled(&dt, "file_association_access").await?
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                let loc = if domain_file_assoc {
+                    Some(loc_str.as_str())
+                } else {
+                    None
+                };
+                media_comment_json(&mo, viewer_id, &call.origin, loc)
+            } else {
+                Value::Null
+            }
+        } else {
+            Value::Null
+        };
+
+        let atts = if !att_ids.is_empty() {
+            let now = call.ctx.clock.now_naive();
+            let need = AttachmentNeed {
+                attachments: att_ids.clone(),
+                folders: vec![],
+                include_users: false,
+                include_canvadoc_id: false,
+                can_view_hidden: None,
+                now: Some(now),
+            };
+            let arows = AttachmentRows::load(pool, &need, domain_root).await?;
+            let mut scope = arows.policy_scope(Some(viewer_id), domain_root);
+            if !scope.accounts.contains(&AccountId(site_admin)) {
+                scope.accounts.push(AccountId(site_admin));
+            }
+            let facts = load_files(pool, &scope).await?;
+            let mut pflags = PolicyFlags::new(&call.ctx.app.flags);
+            let url_opts = AttachmentUrlOpts {
+                location: if file_assoc_conv_enabled {
+                    Some(loc_str.as_str())
+                } else {
+                    None
+                },
+                verifier: None,
+            };
+            let aopts = AttachmentOpts::default();
+            let rendered = pflags
+                .settle(&fenv, |features| {
+                    let p = Policy::new(&facts, features, now);
+                    let mut out = Vec::with_capacity(att_ids.len());
+                    for &aid in &att_ids {
+                        if !arows.attachments.contains_key(&aid) {
+                            continue;
+                        }
+                        let obj = attachment_json(
+                            &p,
+                            &arows,
+                            Some(viewer_id),
+                            domain_root,
+                            &call.origin,
+                            aid,
+                            &url_opts,
+                            &aopts,
+                        )?;
+                        out.push(Value::Object(obj));
+                    }
+                    Ok::<_, canvas_serializers::Unported>(out)
+                })
+                .await?;
+            rendered.map_err(|u| Fallback(u.0))?
+        } else {
+            vec![]
+        };
+        (atts, mc_val)
+    } else {
+        (vec![], Value::Null)
+    };
 
     let mut forwarded_json = Vec::new();
     if let Some(fids_str) = msg.forwarded_message_ids.as_deref().filter(|s| !s.is_empty()) {
@@ -252,7 +393,8 @@ pub async fn conversation_message_json(
         if !fids.is_empty() {
             let fmsgs = inbox_store::find_messages_by_ids(pool, &fids).await?;
             for fm in &fmsgs {
-                forwarded_json.push(Box::pin(conversation_message_json(pool, fm)).await?);
+                forwarded_json
+                    .push(Box::pin(conversation_message_json(call, pool, viewer_id, fm)).await?);
             }
         }
     }
@@ -277,8 +419,8 @@ pub async fn conversation_message_json(
     obj.insert("generated".into(), json!(msg.generated));
     obj.insert("author_id".into(), json!(msg.author_id));
     obj.insert("forwarded_messages".into(), Value::Array(forwarded_json));
-    obj.insert("attachments".into(), json!([]));
-    obj.insert("media_comment".into(), Value::Null);
+    obj.insert("attachments".into(), Value::Array(attachments_json));
+    obj.insert("media_comment".into(), media_comment_val);
     obj.insert("participating_user_ids".into(), json!(participating));
     Ok(Value::Object(obj))
 }
@@ -309,7 +451,9 @@ pub fn msg_from_with_tags(m: &ConversationMessageWithTags) -> ConversationMessag
 
 /// `Api::V1::Conversation#deleted_conversation_json`.
 pub async fn deleted_conversation_json(
+    call: &Call,
     pool: &PgPool,
+    viewer_id: i64,
     row: &DeletedMessageRow,
 ) -> Result<Value, Fallback> {
     let msg = ConversationMessageRow {
@@ -329,11 +473,11 @@ pub async fn deleted_conversation_json(
         attachment_ids: row.attachment_ids.clone(),
         has_attachments: row.has_attachments,
         has_media_objects: row.has_media_objects,
-        root_account_ids: None,
+        root_account_ids: row.root_account_ids.clone(),
         automated: false,
         inbox_settings_ooo_hash: None,
     };
-    let mut val = conversation_message_json(pool, &msg).await?;
+    let mut val = conversation_message_json(call, pool, viewer_id, &msg).await?;
     let obj = val.as_object_mut().expect("message object");
     obj.insert(
         "deleted_at".into(),
@@ -348,7 +492,9 @@ pub async fn deleted_conversation_json(
 
 /// `Api::V1::Conversation#conversation_batch_json`.
 pub async fn conversation_batch_json(
+    call: &Call,
     pool: &PgPool,
+    viewer_id: i64,
     batch: &ConversationBatchRow,
     now: NaiveDateTime,
 ) -> Result<Value, Fallback> {
@@ -388,7 +534,7 @@ pub async fn conversation_batch_json(
         .await?
         .pop()
         .ok_or(Fallback("batch root_conversation_message missing"))?;
-    let msg_json = conversation_message_json(pool, &root_msg).await?;
+    let msg_json = conversation_message_json(call, pool, viewer_id, &root_msg).await?;
     let tags: Vec<&str> = batch
         .tags
         .as_deref()
@@ -908,7 +1054,7 @@ pub async fn conversation_json(
     if let Some(msgs) = opts.messages {
         let mut mjson = Vec::with_capacity(msgs.len());
         for m in msgs {
-            mjson.push(conversation_message_json(pool, m).await?);
+            mjson.push(conversation_message_json(call, pool, me, m).await?);
         }
         obj.insert("messages".into(), Value::Array(mjson));
     }

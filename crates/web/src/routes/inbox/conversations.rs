@@ -397,30 +397,7 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let params = &call.params;
 
-    // Early fallbacks for unported create features
-    if !param_array(params, "attachment_ids").is_empty() {
-        return Err(Fallback("conversation message attachments (Attachment JSON)"));
-    }
-    if params.get("media_comment_id").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("conversation message media_comment"));
-    }
     let forwarded_ids_raw = param_array(params, "forwarded_message_ids");
-    if !forwarded_ids_raw.is_empty() {
-        let fids: Vec<i64> = forwarded_ids_raw
-            .iter()
-            .filter_map(|s| s.parse::<i64>().ok())
-            .collect();
-        let fmsgs = inbox_store::find_messages_by_ids(pool, &fids).await?;
-        if fmsgs.iter().any(|m| {
-            m.has_attachments == Some(true)
-                || m.attachment_ids.as_deref().is_some_and(|s| !s.is_empty())
-                || m.has_media_objects == Some(true)
-                || m.media_comment_id.as_deref().is_some_and(|s| !s.is_empty())
-        }) || inbox_store::messages_have_attachment_associations(pool, &fids).await?
-        {
-            return Err(Fallback("forwarded message with attachments/media"));
-        }
-    }
 
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
@@ -594,7 +571,8 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
     }
 
     // Validate forwarded_message_ids
-    let forwarded_ids_str = validate_forwarded_messages(pool, me, &forwarded_ids_raw).await?;
+    let (forwarded_ids_str, fwd_has_att, fwd_has_media) =
+        validate_forwarded_messages(pool, me, &forwarded_ids_raw).await?;
 
     // Infer tags (`ConversationsHelper#infer_tags`)
     let tags = infer_tags(
@@ -606,12 +584,25 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
     .await?;
 
     let now = call.ctx.clock.now_naive();
+    let extras = resolve_message_media_and_attachments(
+        pool,
+        me,
+        root.id,
+        &param_array(params, "attachment_ids"),
+        params.get("media_comment_id"),
+        params.get("media_comment_type"),
+        fwd_has_att,
+        fwd_has_media,
+        now,
+    )
+    .await?;
     let me_admin = inbox_store::user_has_active_account_user(pool, me).await?;
     let inc_uuid = include_list(params).iter().any(|s| s == "uuid");
     let inc_priv = include_private_enrollments(&call);
 
     if batch_private_messages || batch_group_messages {
         // Synchronous ConversationBatch creation + delivery
+        let root_id_str = root.id.to_string();
         let root_msg = inbox_store::insert_conversation_message(
             pool,
             None,
@@ -622,9 +613,19 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
             Some("Account"),
             Some(root.id),
             forwarded_ids_str.as_deref(),
-            false,
-            false,
-            None,
+            extras.attachment_ids_csv.as_deref(),
+            extras.media_comment_id.as_deref(),
+            extras.media_comment_type.as_deref(),
+            extras.has_attachments,
+            extras.has_media_objects,
+            Some(&root_id_str),
+            now,
+        )
+        .await?;
+        inbox_store::insert_message_attachment_associations(
+            pool,
+            root_msg.id,
+            &extras.attachment_ids,
             now,
         )
         .await?;
@@ -679,6 +680,7 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
                 bulk_message,
                 root.id,
                 forwarded_ids_str.as_deref(),
+                &extras,
                 &tags,
                 false, // update_for_sender: false
                 None,  // only_users: None
@@ -808,6 +810,7 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
         false,
         root.id,
         forwarded_ids_str.as_deref(),
+        &extras,
         &tags,
         false, // update_for_sender: false
         None,
@@ -1017,14 +1020,6 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
     let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
     let params = &call.params;
-
-    // Early fallbacks for attachments / media
-    if !param_array(params, "attachment_ids").is_empty() {
-        return Err(Fallback("conversation message attachments (Attachment JSON)"));
-    }
-    if params.get("media_comment_id").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("conversation message media_comment"));
-    }
 
     let Some(_cp) = inbox_store::find_participant(pool, me, conv_id, true).await? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1294,11 +1289,23 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         }
     }
 
-    // 3. Infer tags & add new message
+    // 3. Infer tags, resolve attachments/media, & add new message
     let all_pids_now = inbox_store::conversation_participant_user_ids(pool, conv_id).await?;
     let pid_strs: Vec<String> = all_pids_now.iter().map(ToString::to_string).collect();
     let ctx_codes = param_array(params, "context_code");
     let tags = infer_tags(pool, &[], &pid_strs, &ctx_codes).await?;
+    let extras = resolve_message_media_and_attachments(
+        pool,
+        me,
+        root.id,
+        &param_array(params, "attachment_ids"),
+        params.get("media_comment_id"),
+        params.get("media_comment_type"),
+        false,
+        false,
+        now,
+    )
+    .await?;
 
     let msg = add_message_to_conversation(
         pool,
@@ -1309,6 +1316,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         false,
         root.id,
         None,
+        &extras,
         &tags,
         false, // update_for_sender: false
         rec_id_list.as_deref(),
@@ -1461,6 +1469,7 @@ pub async fn add_recipients(call: Call, raw_id: String, lang: Option<String>) ->
                 false,
                 call.ctx.domain_root_account.id,
                 None,
+                &MessageMediaExtras::default(),
                 &tags,
                 true,
                 None,
@@ -1567,7 +1576,7 @@ pub async fn batches(call: Call, lang: Option<String>) -> Outcome {
     let now = call.ctx.clock.now_naive();
     let mut out = Vec::new();
     for b in page.slice(&all) {
-        out.push(conversation_batch_json(pool, b, now).await?);
+        out.push(conversation_batch_json(&call, pool, login.user.id, b, now).await?);
     }
     let base_url = format!("{}/api/v1/conversations/batches", call.origin);
     let link = page.link_header(&base_url, &call.params);
@@ -1726,7 +1735,7 @@ pub async fn deleted_index(call: Call, lang: Option<String>) -> Outcome {
     let page = Page::from_params(&call.params, all.len()).ok_or(Fallback("invalid page"))?;
     let mut out = Vec::new();
     for row in page.slice(&all) {
-        out.push(deleted_conversation_json(pool, row).await?);
+        out.push(deleted_conversation_json(&call, pool, me, row).await?);
     }
     let base_url = format!("{}/api/v1/conversations/deleted", call.origin);
     let link = page.link_header(&base_url, &call.params);
@@ -1781,7 +1790,7 @@ pub async fn restore_message(call: Call, lang: Option<String>) -> Outcome {
     let msgs = inbox_store::find_messages_by_ids(pool, &restored_ids).await?;
     let mut out = Vec::with_capacity(msgs.len());
     for m in &msgs {
-        out.push(conversation_message_json(pool, m).await?);
+        out.push(conversation_message_json(&call, pool, me, m).await?);
     }
     Ok(call.json(Value::Array(out)))
 }
@@ -2285,13 +2294,100 @@ async fn group_grants_right(
     Ok(ok)
 }
 
+#[derive(Default)]
+struct MessageMediaExtras {
+    attachment_ids: Vec<i64>,
+    attachment_ids_csv: Option<String>,
+    media_comment_id: Option<String>,
+    media_comment_type: Option<String>,
+    has_attachments: bool,
+    has_media_objects: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_message_media_and_attachments(
+    pool: &PgPool,
+    author_id: i64,
+    root_account_id: i64,
+    raw_att_ids: &[String],
+    media_comment_id: Option<&str>,
+    media_comment_type: Option<&str>,
+    forwarded_has_attachments: bool,
+    forwarded_has_media_objects: bool,
+    now: NaiveDateTime,
+) -> Result<MessageMediaExtras, Fallback> {
+    let mut attachment_ids: Vec<i64> = Vec::new();
+    let mut attachment_ids_csv: Option<String> = None;
+    if !raw_att_ids.is_empty() {
+        let parsed: Vec<i64> = raw_att_ids
+            .iter()
+            .filter_map(|s| s.trim().parse::<i64>().ok())
+            .collect();
+        let folder_id = inbox_store::get_or_create_conversation_attachments_folder(
+            pool,
+            author_id,
+            root_account_id,
+            now,
+        )
+        .await?;
+        let valid =
+            inbox_store::filter_user_conversation_attachment_ids(pool, folder_id, &parsed).await?;
+        attachment_ids_csv = Some(
+            valid
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        attachment_ids = valid;
+    }
+
+    let mut resolved_mc_id: Option<String> = None;
+    let mut resolved_mc_type: Option<String> = None;
+    if let (Some(mid), Some(mtype)) = (
+        media_comment_id.map(str::trim).filter(|s| !s.is_empty()),
+        media_comment_type.map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let mo = match inbox_store::find_media_object_by_media_id(pool, mid).await? {
+            Some(existing) => {
+                inbox_store::update_media_object_context(pool, existing.id, "User", author_id, now)
+                    .await?
+            }
+            None => {
+                inbox_store::create_media_object_for_user(
+                    pool,
+                    mid,
+                    mtype,
+                    author_id,
+                    root_account_id,
+                    now,
+                )
+                .await?
+            }
+        };
+        resolved_mc_id = Some(mo.media_id);
+        resolved_mc_type = mo.media_type;
+    }
+
+    let has_attachments = !attachment_ids.is_empty() || forwarded_has_attachments;
+    let has_media_objects = resolved_mc_id.is_some() || forwarded_has_media_objects;
+    Ok(MessageMediaExtras {
+        attachment_ids,
+        attachment_ids_csv,
+        media_comment_id: resolved_mc_id,
+        media_comment_type: resolved_mc_type,
+        has_attachments,
+        has_media_objects,
+    })
+}
+
 async fn validate_forwarded_messages(
     pool: &PgPool,
     me: i64,
     raw: &[String],
-) -> Result<Option<String>, Fallback> {
+) -> Result<(Option<String>, bool, bool), Fallback> {
     if raw.is_empty() {
-        return Ok(None);
+        return Ok((None, false, false));
     }
     let ids: Vec<i64> = raw.iter().filter_map(|s| s.parse::<i64>().ok()).collect();
     let msgs = inbox_store::find_messages_by_ids(pool, &ids).await?;
@@ -2311,11 +2407,17 @@ async fn validate_forwarded_messages(
     {
         return Err(Fallback("forwarded_message_ids unauthorized"));
     }
-    Ok(Some(
-        msgs.iter()
-            .map(|m| m.id.to_string())
-            .collect::<Vec<_>>()
-            .join(","),
+    let has_att = msgs.iter().any(|m| m.has_attachments == Some(true));
+    let has_media = msgs.iter().any(|m| m.has_media_objects == Some(true));
+    Ok((
+        Some(
+            msgs.iter()
+                .map(|m| m.id.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        has_att,
+        has_media,
     ))
 }
 
@@ -2450,6 +2552,7 @@ async fn add_message_to_conversation(
     automated: bool,
     root_account_id: i64,
     forwarded_message_ids: Option<&str>,
+    extras: &MessageMediaExtras,
     input_tags: &[String],
     update_for_sender: bool,
     only_users: Option<&[i64]>,
@@ -2500,17 +2603,21 @@ async fn add_message_to_conversation(
         .collect::<Vec<_>>()
         .join(",");
 
+    let conv_has_att = conv.has_attachments || extras.has_attachments;
+    let conv_has_media = conv.has_media_objects || extras.has_media_objects;
     let conv_tags_csv = conv_tags.join(",");
     if conv_tags_csv != conv.tags.as_deref().unwrap_or("")
         || root_ids_csv != conv.root_account_ids.as_deref().unwrap_or("")
+        || conv_has_att != conv.has_attachments
+        || conv_has_media != conv.has_media_objects
     {
         inbox_store::update_conversation_meta(
             pool,
             conv.id,
             &conv_tags_csv,
             &root_ids_csv,
-            conv.has_attachments,
-            conv.has_media_objects,
+            conv_has_att,
+            conv_has_media,
             now,
         )
         .await?;
@@ -2526,9 +2633,19 @@ async fn add_message_to_conversation(
         Some("Account"),
         Some(root_account_id),
         forwarded_message_ids,
-        false,
-        false,
+        extras.attachment_ids_csv.as_deref(),
+        extras.media_comment_id.as_deref(),
+        extras.media_comment_type.as_deref(),
+        extras.has_attachments,
+        extras.has_media_objects,
         Some(&root_ids_csv),
+        now,
+    )
+    .await?;
+    inbox_store::insert_message_attachment_associations(
+        pool,
+        msg.id,
+        &extras.attachment_ids,
         now,
     )
     .await?;
@@ -2612,8 +2729,8 @@ async fn add_message_to_conversation(
             only_users,
             &[author_id],
             update_for_sender,
-            false,
-            false,
+            extras.has_attachments,
+            extras.has_media_objects,
         )
         .await?;
         inbox_store::reset_unread_counts_for_users(pool, &all_uids).await?;
