@@ -1,0 +1,24 @@
+# Shared piece: background jobs (`crates/jobs`)
+
+**Built.** `queue`: inst-jobs enqueue into `delayed_jobs` inside the caller's transaction, with strand, n_strand (`<strand>_num_strands`, then `<name>_num_strands`, else 1, stored as `max_concurrent`), singleton with `on_conflict` (use_earliest, patient, overwrite), priority, run_at with the 10 s strand guard, and `expires_at`. It also has the one-statement `FOR UPDATE SKIP LOCKED` claim with its running-singleton repair, success (`DELETE`), retry (`attempts^4 + 5` s), and permanent failure, which copies the row to `failed_jobs`, or deletes it for RecordNotFound as Canvas's `on_max_failures` does. `progress`: `Progress` rows, their workflow events, `process_job`, and the `progress_json` shape. `worker`: `perform`, `drain`, and a 2 s polling loop, which the server runs outside test mode. `job`: the typed registry, an enum with one variant per kind. `kinds/accessibility_course_scan`: the first kind.
+
+**Job format.** `handler` = `--- !rust {"kind":"<snake_case variant>",...args}`. Psych loads it as a plain Hash with no `perform`, so it can never run in Ruby. Rust jobs go on `queue = 'rust_queue'`, and inst-jobs claims only `canvas_queue`. `tag` keeps the Ruby name (`Accessibility::CourseScanService.scan`). The full description is in `crates/jobs/src/job.rs`. One caveat: strands are table-wide, so a strand shared by a Ruby job and a Rust job would serialize them across both queues. No strand is shared today.
+
+**Harness.** `POST /rust_test/run_jobs` (test mode only; `routes/jobs.rs`) drains `rust_queue` using the request's `X-Canvas-Test-Now` clock. With `CANVAS_EXTERNAL_SERVER` set, `run_jobs` (`spec/support/external_server.rb`) loops: Ruby drain, then the server's drain, until the server ran nothing. When the server is Rails, the POST gets a 404, which counts as 0.
+
+**Proof write.** `course_scan#create` is ported (`routes/accessibility.rs`). It creates the Progress, then enqueues the n_strand `course_accessibility_scan/<course gid>` plus singleton job at low priority with `max_attempts 1`, and sets `delayed_job_id`. The Rust job runs `scan_course` on wiki pages using `canvas-a11y`, a port of the Ruby HTML rule engine. That port's differential gate (`rust/scripts/a11y/check_diff.sh`) matches Ruby on 223 of 223 inputs and returns Unsupported on 6. The create falls back to Rails when the course has assignments or discussion topics, when the additional-resources or account-statistics flags are on, when a page is over 125 KB or its HTML is Unsupported, or when the course is over the scan limit.
+
+## Gates
+1. Unit tests against a real DB (`canvas_rust_test`, triggers included): 18 of 18 pass. They cover column defaults, claim order, the priority range and future run_at, a strand running one at a time, n_strand with `num_strands=2` and without it, queued singleton conflicts (all 3 modes), a running singleton queueing one copy, n_strand plus singleton, rollback, finish, failure to `failed_jobs`, retry backoff, expiry, process_job, and queue separation. Negative control: dropping `next_in_strand=true` from the claim fails 5 strand and singleton tests.
+2. Separation. The Rust test `rust_never_claims_ruby_jobs` shows a Ruby row is never locked, and that a non-Rust handler on a Rust queue fails without running. On the Ruby side, `rust/scripts/jobs/separation.rb` (slot 2) shows `Delayed::Testing.drain` ran the Ruby job and left the Rust job unlocked with 0 attempts.
+3. Check suite, `course_scan_spec.rb` (its 8 check-suite ids), slot 2: external 8/8 and rust 8/8. The Rust server log shows 5 of 5 course_scan POSTs and 10 run_jobs calls served by Rust, with 0 fallbacks and 0 job failures.
+4. Negative control: the job with no issue inserts fails :68 and :97 (the issue counts) in rust mode. Reverted; the committed code never had the break.
+
+## Cost
+- Wall clock: 2026-11-23 15:23:33Z to 15:48:21Z.
+- Rust lines: jobs crate 1,644 (about 420 of them tests), web 81, server 10, and canvas-a11y 1,151 (from a delegated agent).
+- Commits: 30efc1b7f05 (jobs), 774cac8daad, a973822723c and 9e6ac3f18eb (registrations), 25e70ab9063, 8a2719c4605 and 06432ac6647 (run_jobs route), dde6a2d4f8d (course_scan#create), e025489e0a0 (server worker), 0f35dd13102 (harness), 47ad7878ebb and eff1626f8d5 (a11y).
+- Shared-layer changes: `server/src/main.rs` spawns the worker, `spec_helper.rb` gets one `config.include`, `external_server.rb` gets `run_server_jobs!` and `RunJobs`, and `accessibility.rs` adds `.post`.
+- Dependencies added: html5ever, markup5ever_rcdom and regex (a11y), and the sqlx `json` feature.
+- Slowed by: the job needed the full rule engine, and rust/Cargo.toml had another worker's uncommitted edit, which blocked registration for a while.
+- Known gaps: on a job's permanent failure, Rust writes `Unexpected error, ID: unknown` and logs no ErrorReport. Rust has no Ruby-YAML enqueue (foundation-spec 8a) yet.
