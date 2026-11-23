@@ -1,0 +1,1207 @@
+//! `ContextModuleItemsApiController`:
+//! - `GET /api/v1/courses/:course_id/module_item_sequence` (`item_sequence`, 778 reqs)
+//! - `GET /api/v1/courses/:course_id/modules/:module_id/items` (`index`, 71 reqs)
+//! - `GET /api/v1/courses/:course_id/modules/:module_id/items/:id` (`show`, 16 reqs)
+//! - `POST /api/v1/courses/:course_id/modules/:module_id/items` (`create`, 33 reqs)
+//! - `PUT /api/v1/courses/:course_id/modules/:module_id/items/:id` (`update`, 35 reqs)
+//! - `DELETE /api/v1/courses/:course_id/modules/:module_id/items/:id` (`destroy`, 3 reqs)
+//! - `GET /api/v1/courses/:course_id/module_item_redirect/:id` (`redirect`, 2 reqs)
+//! - `PUT/DELETE .../done`, `POST .../mark_read`, `POST .../select_mastery_path`, `POST .../duplicate`
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use canvas_db::modules_rows::{self as mdb, uniq_i64};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{CourseId, UserId};
+use canvas_serializers::assignment::AssignmentView;
+use canvas_serializers::context_module::{
+    ModuleArgs, ModuleItemArgs, ModuleNeed, ModuleRows, ModuleView, api_type_to_canvas_name,
+    matches_search_term,
+};
+use canvas_serializers::View;
+use serde_json::{Map, Value, json};
+
+use super::{
+    ModPerm, Outcome, accept_language, bad_request_msg, check_english,
+    course_has_conditional_release_setting, da_filter_user_ids, encryption_key, find_course,
+    find_student, is_horizon_course, jwt_encryption_key, map_unported, module_items_visible_to,
+    modules_visible_to, parse_id, progression_is_outdated, redirect_302, require_user, ruby_array,
+    unauthorized, unique_i64,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Page};
+
+const MAX_SEQUENCES: usize = 10;
+
+pub(crate) async fn item_sequence(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| item_sequence_action(call, course, lang)).await
+}
+
+pub(crate) async fn index(
+    State(app): State<AppState>,
+    Path((course, module_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| index_action(call, course, module_id, lang)).await
+}
+
+pub(crate) async fn show(
+    State(app): State<AppState>,
+    Path((course, module_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| show_action(call, course, module_id, id, lang)).await
+}
+
+pub(crate) async fn create(
+    State(app): State<AppState>,
+    Path((course, module_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| create_action(call, course, module_id, lang)).await
+}
+
+pub(crate) async fn update(
+    State(app): State<AppState>,
+    Path((course, module_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| update_action(call, course, module_id, id, lang)).await
+}
+
+pub(crate) async fn destroy(
+    State(app): State<AppState>,
+    Path((course, module_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| destroy_action(call, course, module_id, id, lang)).await
+}
+
+pub(crate) async fn redirect(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| redirect_action(call, course, id, lang)).await
+}
+
+pub(crate) async fn mark_as_done(
+    State(app): State<AppState>,
+    Path((course, module_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        progression_action_guard(call, course, module_id, id, lang, "mark_as_done progression write")
+    })
+    .await
+}
+
+pub(crate) async fn mark_as_not_done(
+    State(app): State<AppState>,
+    Path((course, module_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        progression_action_guard(
+            call,
+            course,
+            module_id,
+            id,
+            lang,
+            "mark_as_not_done progression write",
+        )
+    })
+    .await
+}
+
+pub(crate) async fn mark_item_read(
+    State(app): State<AppState>,
+    Path((course, module_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        progression_action_guard(
+            call,
+            course,
+            module_id,
+            id,
+            lang,
+            "mark_item_read progression write",
+        )
+    })
+    .await
+}
+
+pub(crate) async fn select_mastery_path(
+    State(app): State<AppState>,
+    Path((course, module_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        select_mastery_path_action(call, course, module_id, id, lang)
+    })
+    .await
+}
+
+pub(crate) async fn duplicate(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| duplicate_action(call, course, id, lang)).await
+}
+
+/// `ContextModuleItemsApiController#item_sequence` (778 reqs).
+async fn item_sequence_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[], &[]).await?;
+    let (can_read, read_as_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            (
+                p.grants(c, me.map(UserId), "read"),
+                p.grants(c, me.map(UserId), "read_as_admin"),
+            )
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(raw_type) = call.params.get("asset_type") else {
+        return Ok(bad_request_msg(&call, "invalid asset_type"));
+    };
+    let Some(asset_type) = api_type_to_canvas_name(raw_type) else {
+        return Ok(bad_request_msg(&call, "invalid asset_type"));
+    };
+    let Some(raw_asset_id) = call.params.get("asset_id") else {
+        return Ok(bad_request_msg(&call, "missing asset_id"));
+    };
+
+    // Check CYOE / mastery paths enabled in context
+    if course_has_conditional_release_setting(&course)
+        && perm
+            .course_feature_enabled(course.id, "conditional_release")
+            .await?
+    {
+        return Err(Fallback("item_sequence mastery_paths"));
+    }
+
+    // Assemble ordered visible tag_ids
+    let seq_ids = mdb::sequential_module_item_ids(pool, course.id).await?;
+    let vis_tags = module_items_visible_to(pool, &mut perm, &course, me).await?;
+    let vis_by_id: HashMap<i64, &mdb::ContentTagRow> =
+        vis_tags.iter().map(|t| (t.id, t)).collect();
+    let tag_ids: Vec<i64> = seq_ids
+        .into_iter()
+        .filter(|id| vis_by_id.contains_key(id))
+        .collect();
+
+    // Find matching indices
+    let mut tag_indices: Vec<usize> = Vec::new();
+    if asset_type == "ContentTag" {
+        let target: i64 = raw_asset_id.parse().unwrap_or(0);
+        for (ix, &tid) in tag_ids.iter().enumerate() {
+            if tid == target {
+                tag_indices.push(ix);
+            }
+        }
+    } else {
+        let resolved_id: Option<i64> = if asset_type == "WikiPage" {
+            if let Some(wid) = course.wiki_id {
+                let perm_links = perm
+                    .account_feature_enabled(
+                        perm.env.site_admin_id.unwrap_or(course.root_account_id),
+                        "permanent_page_links",
+                    )
+                    .await?;
+                if perm_links {
+                    return Err(Fallback("item_sequence permanent_page_links"));
+                }
+                mdb::wiki_page_id_by_url(pool, wid, raw_asset_id).await?
+            } else {
+                None
+            }
+        } else {
+            Some(raw_asset_id.parse().unwrap_or(0))
+        };
+
+        let mut associated_asg_id: Option<i64> = None;
+        if let Some(rid) = resolved_id {
+            if asset_type == "Quizzes::Quiz" {
+                let qm = mdb::quizzes_meta(pool, &[rid]).await?;
+                associated_asg_id = qm.get(&rid).and_then(|q| q.assignment_id);
+            } else if asset_type == "DiscussionTopic" {
+                let dm = mdb::discussions_meta(pool, &[rid]).await?;
+                associated_asg_id = dm.get(&rid).and_then(|d| d.assignment_id);
+            }
+        }
+
+        let mut matching: HashSet<i64> = HashSet::new();
+        for &tid in &tag_ids {
+            if let Some(tag) = vis_by_id.get(&tid) {
+                if let Some(rid) = resolved_id {
+                    if tag.content_type_str() == asset_type && tag.content_id == Some(rid) {
+                        matching.insert(tid);
+                    }
+                }
+                if let Some(aid) = associated_asg_id {
+                    if tag.content_type_str() == "Assignment" && tag.content_id == Some(aid) {
+                        matching.insert(tid);
+                    }
+                }
+            }
+        }
+        if !matching.is_empty() {
+            for (ix, &tid) in tag_ids.iter().enumerate() {
+                if matching.contains(&tid) {
+                    tag_indices.push(ix);
+                }
+            }
+        }
+    }
+
+    tag_indices.sort_unstable();
+    if tag_indices.len() > MAX_SEQUENCES {
+        tag_indices.truncate(MAX_SEQUENCES);
+    }
+
+    if tag_indices.is_empty() {
+        return Ok(call.json(json!({ "items": [], "modules": [] })));
+    }
+
+    let mut needed_tag_ids = Vec::new();
+    for &ix in &tag_indices {
+        needed_tag_ids.push(tag_ids[ix]);
+        if ix > 0 {
+            needed_tag_ids.push(tag_ids[ix - 1]);
+        }
+        if ix + 1 < tag_ids.len() {
+            needed_tag_ids.push(tag_ids[ix + 1]);
+        }
+    }
+    let uniq_needed_tags = uniq_i64(needed_tag_ids);
+    let needed_mod_ids: Vec<i64> = unique_i64(
+        uniq_needed_tags
+            .iter()
+            .filter_map(|tid| vis_by_id.get(tid).and_then(|t| t.context_module_id)),
+    );
+
+    let now = call.ctx.clock.now_naive();
+    let domain_root = call.ctx.domain_root_account.id;
+    let da_users = da_filter_user_ids(pool, &mut perm, &course, me, false).await?;
+    let need = ModuleNeed {
+        course_id: course.id,
+        modules: needed_mod_ids.clone(),
+        tags: uniq_needed_tags.clone(),
+        viewer: me,
+        include_content_details: false,
+        include_estimated_durations: false,
+        load_module_tags: true,
+        include_unpublished_tags: true,
+        filter_da: da_users.is_some(),
+        da_user_ids: da_users.unwrap_or_default(),
+    };
+    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut ser_perm = ModPerm::load(&call, scope, None, &needed_mod_ids, &uniq_needed_tags).await?;
+    let frame_ext = call.params.boolean("frame_external_urls");
+    let origin = call.origin.clone();
+
+    let result: Result<Value, Fallback> = ser_perm
+        .ask(|p| {
+            let mv = ModuleView {
+                p,
+                rows: &mrows,
+                assignment_view: None,
+                viewer: me,
+                domain_root,
+                origin: &origin,
+                now,
+            };
+            let mut items_out = Vec::with_capacity(tag_indices.len());
+            for &ix in &tag_indices {
+                let current = mv
+                    .module_item_json(&ModuleItemArgs {
+                        tag_id: tag_ids[ix],
+                        module_id: None,
+                        progression: None,
+                        includes: &[],
+                        can_view_published: Some(read_as_admin),
+                        can_have_estimated_time: false,
+                        frame_external_urls: frame_ext,
+                        only: None,
+                        for_admin: false,
+                    })
+                    .map_err(map_unported)?;
+                let prev = if ix > 0 {
+                    Value::Object(
+                        mv.module_item_json(&ModuleItemArgs {
+                            tag_id: tag_ids[ix - 1],
+                            module_id: None,
+                            progression: None,
+                            includes: &[],
+                            can_view_published: Some(read_as_admin),
+                            can_have_estimated_time: false,
+                            frame_external_urls: frame_ext,
+                            only: None,
+                            for_admin: false,
+                        })
+                        .map_err(map_unported)?,
+                    )
+                } else {
+                    Value::Null
+                };
+                let next = if ix + 1 < tag_ids.len() {
+                    Value::Object(
+                        mv.module_item_json(&ModuleItemArgs {
+                            tag_id: tag_ids[ix + 1],
+                            module_id: None,
+                            progression: None,
+                            includes: &[],
+                            can_view_published: Some(read_as_admin),
+                            can_have_estimated_time: false,
+                            frame_external_urls: frame_ext,
+                            only: None,
+                            for_admin: false,
+                        })
+                        .map_err(map_unported)?,
+                    )
+                } else {
+                    Value::Null
+                };
+                let mut node = Map::new();
+                node.insert("current".into(), Value::Object(current));
+                node.insert("prev".into(), prev);
+                node.insert("next".into(), next);
+                items_out.push(Value::Object(node));
+            }
+            let mut mods_out = Vec::with_capacity(needed_mod_ids.len());
+            for &mid in &needed_mod_ids {
+                if let Some(mjson) = mv
+                    .module_json(&ModuleArgs {
+                        module_id: mid,
+                        progression: None,
+                        includes: &[],
+                        can_view_published: read_as_admin,
+                        can_have_estimated_time: false,
+                        can_have_requirement_count: false,
+                        search_term: None,
+                        frame_external_urls: frame_ext,
+                        only: None,
+                    })
+                    .map_err(map_unported)?
+                {
+                    mods_out.push(Value::Object(mjson));
+                }
+            }
+            let mut root = Map::new();
+            root.insert("items".into(), Value::Array(items_out));
+            root.insert("modules".into(), Value::Array(mods_out));
+            Ok(Value::Object(root))
+        })
+        .await?;
+
+    Ok(call.json(result?))
+}
+
+/// `ContextModuleItemsApiController#index` (71 reqs).
+async fn index_action(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    lang: Option<String>,
+) -> Outcome {
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[module_id], &[]).await?;
+    let student = match find_student(&call, &mut perm, &course).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
+    let can_read = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let target_user = student.or(me);
+    let vis_mods = modules_visible_to(pool, &mut perm, &course, target_user).await?;
+    let Some(cm) = vis_mods.iter().find(|m| m.id == module_id) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let includes = ruby_array(&call.params, "include");
+    if includes.iter().any(|s| s == "mastery_paths") {
+        return Err(Fallback("module_items_api mastery_paths"));
+    }
+
+    let search_term = call.params.get("search_term").filter(|s| !s.is_empty());
+    if let Some(st) = search_term {
+        if st.chars().count() < 2 || st.chars().count() > 255 {
+            return Err(Fallback("search_term validation"));
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let prog = if let Some(sid) = student {
+        let progs = mdb::progressions_for_user(pool, sid, &[cm.id]).await?;
+        let Some(p) = progs.into_iter().next() else {
+            return Err(Fallback("progression evaluation write"));
+        };
+        if progression_is_outdated(&p, cm, now) {
+            return Err(Fallback("progression evaluation write"));
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    let da_users = da_filter_user_ids(pool, &mut perm, &course, target_user, false).await?;
+    let is_teacher = perm
+        .ask(|p| p.grants(p.context_module(cm.id), target_user.map(UserId), "read_as_admin"))
+        .await?;
+    let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], is_teacher).await?;
+    if !is_teacher && target_user.is_some() {
+        if let Some(ref dau) = da_users {
+            if mdb::course_has_selective_release_overrides(pool, course.id).await? {
+                for t in &tags {
+                    if matches!(
+                        t.content_type_str(),
+                        "Quizzes::Quiz" | "Quiz" | "DiscussionTopic"
+                    ) {
+                        return Err(Fallback("DA filter for quiz/discussion module item"));
+                    }
+                }
+                let vis_asgs =
+                    mdb::visible_assignment_ids_for_students(pool, course.id, dau).await?;
+                let vis_wps =
+                    mdb::visible_wiki_page_ids_for_students(pool, course.id, dau).await?;
+                tags.retain(|t| match t.content_type_str() {
+                    "Assignment" => t.content_id.is_some_and(|id| vis_asgs.contains(&id)),
+                    "WikiPage" => t.content_id.is_some_and(|id| vis_wps.contains(&id)),
+                    _ => true,
+                });
+            }
+        }
+    }
+    if let Some(st) = search_term {
+        tags.retain(|t| t.title.as_deref().is_some_and(|ti| matches_search_term(ti, st)));
+    }
+
+    let only_params = ruby_array(&call.params, "only");
+    let has_only = call.params.has("only");
+    let (page_tags, link) = if has_only {
+        (tags.as_slice(), String::new())
+    } else {
+        let page = Page::from_params(&call.params, tags.len())
+            .ok_or(Fallback("module_items_api invalid page"))?;
+        let base_url = format!(
+            "{}/api/v1/courses/{raw_course}/modules/{raw_module}/items",
+            call.origin
+        );
+        let l = page.link_header(&base_url, &call.params);
+        (page.slice(&tags), l)
+    };
+
+    let page_tag_ids: Vec<i64> = page_tags.iter().map(|t| t.id).collect();
+    let inc_details = includes.iter().any(|s| s == "content_details");
+    let inc_durations = includes.iter().any(|s| s == "estimated_durations");
+    let domain_root = call.ctx.domain_root_account.id;
+    let need = ModuleNeed {
+        course_id: course.id,
+        modules: vec![cm.id],
+        tags: page_tag_ids.clone(),
+        viewer: target_user,
+        include_content_details: inc_details,
+        include_estimated_durations: inc_durations,
+        load_module_tags: false,
+        include_unpublished_tags: true,
+        filter_da: false,
+        da_user_ids: vec![],
+    };
+    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let (mut gscope, cw_scope) = match &mrows.assignment_rows {
+        Some(ar) => ar.policy_scopes(target_user, domain_root),
+        None => (GroupScope::default(), Default::default()),
+    };
+    if let Some(u) = target_user {
+        gscope.users.push(UserId(u));
+    }
+    gscope.courses.push(CourseId(course.id));
+    let mut ser_perm = ModPerm::load(
+        &call,
+        gscope,
+        mrows.assignment_rows.as_ref().map(|_| &cw_scope),
+        &[cm.id],
+        &page_tag_ids,
+    )
+    .await?;
+
+    let can_view_published = ser_perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.courses[&CourseId(course.id)],
+                target_user.map(UserId),
+                "read_as_admin",
+            )
+        })
+        .await?;
+    let is_horizon = is_horizon_course(&ser_perm, &course).await?;
+    let frame_ext = call.params.boolean("frame_external_urls");
+    let enc_key = encryption_key(&call)?;
+    let jwt_key = jwt_encryption_key()?;
+    let origin = call.origin.clone();
+
+    let out: Result<Vec<Value>, Fallback> = ser_perm
+        .ask(|p| {
+            let base_view = mrows.assignment_rows.as_ref().map(|ar| View {
+                p,
+                rows: &ar.base,
+                viewer: target_user,
+                domain_root,
+                origin: &origin,
+            });
+            let av = mrows.assignment_rows.as_ref().zip(base_view.as_ref()).map(|(ar, v)| {
+                AssignmentView {
+                    view: v,
+                    rows: ar,
+                    encryption_key: enc_key,
+                    jwt_key,
+                }
+            });
+            let mv = ModuleView {
+                p,
+                rows: &mrows,
+                assignment_view: av,
+                viewer: target_user,
+                domain_root,
+                origin: &origin,
+                now,
+            };
+            let mut list = Vec::with_capacity(page_tags.len());
+            for t in page_tags {
+                let obj = mv
+                    .module_item_json(&ModuleItemArgs {
+                        tag_id: t.id,
+                        module_id: Some(cm.id),
+                        progression: prog.as_ref(),
+                        includes: &includes,
+                        can_view_published: Some(can_view_published),
+                        can_have_estimated_time: is_horizon,
+                        frame_external_urls: frame_ext,
+                        only: has_only.then_some(only_params.as_slice()),
+                        for_admin: false,
+                    })
+                    .map_err(map_unported)?;
+                list.push(Value::Object(obj));
+            }
+            Ok(list)
+        })
+        .await?;
+
+    Ok(api::with_link(call.json(Value::Array(out?)), &link))
+}
+
+/// `ContextModuleItemsApiController#show` (16 reqs).
+async fn show_action(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[module_id], &[tag_id]).await?;
+    let student = match find_student(&call, &mut perm, &course).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
+    let can_read = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let target_user = student.or(me);
+    let vis_mods = modules_visible_to(pool, &mut perm, &course, target_user).await?;
+    let Some(cm) = vis_mods.iter().find(|m| m.id == module_id) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
+    let Some(tag) = tags
+        .into_iter()
+        .find(|t| t.context_module_id == Some(cm.id) && !t.deleted())
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let can_read_admin = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.courses[&CourseId(course.id)],
+                target_user.map(UserId),
+                "read_as_admin",
+            )
+        })
+        .await?;
+    if !can_read_admin {
+        if !tag.active() {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        if mdb::course_has_selective_release_overrides(pool, course.id).await? {
+            return Err(Fallback("module_item show DA visibility check"));
+        }
+    }
+
+    let is_horizon = is_horizon_course(&perm, &course).await?;
+    if is_horizon && me.is_some() {
+        // Calls `@item.context_module_action(@current_user, :read)`
+        return Err(Fallback("horizon show context_module_action read"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let prog = if let Some(sid) = student {
+        let progs = mdb::progressions_for_user(pool, sid, &[cm.id]).await?;
+        let Some(p) = progs.into_iter().next() else {
+            return Err(Fallback("progression evaluation write"));
+        };
+        if progression_is_outdated(&p, cm, now) {
+            return Err(Fallback("progression evaluation write"));
+        }
+        Some(p)
+    } else {
+        None
+    };
+
+    let includes = ruby_array(&call.params, "include");
+    let inc_details = includes.iter().any(|s| s == "content_details");
+    let inc_durations = includes.iter().any(|s| s == "estimated_durations");
+    let domain_root = call.ctx.domain_root_account.id;
+    let need = ModuleNeed {
+        course_id: course.id,
+        modules: vec![cm.id],
+        tags: vec![tag.id],
+        viewer: target_user,
+        include_content_details: inc_details,
+        include_estimated_durations: inc_durations,
+        load_module_tags: false,
+        include_unpublished_tags: true,
+        filter_da: false,
+        da_user_ids: vec![],
+    };
+    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let (mut gscope, cw_scope) = match &mrows.assignment_rows {
+        Some(ar) => ar.policy_scopes(target_user, domain_root),
+        None => (GroupScope::default(), Default::default()),
+    };
+    if let Some(u) = target_user {
+        gscope.users.push(UserId(u));
+    }
+    gscope.courses.push(CourseId(course.id));
+    let mut ser_perm = ModPerm::load(
+        &call,
+        gscope,
+        mrows.assignment_rows.as_ref().map(|_| &cw_scope),
+        &[cm.id],
+        &[tag.id],
+    )
+    .await?;
+
+    let frame_ext = call.params.boolean("frame_external_urls");
+    let enc_key = encryption_key(&call)?;
+    let jwt_key = jwt_encryption_key()?;
+    let origin = call.origin.clone();
+
+    let obj: Result<Map<String, Value>, Fallback> = ser_perm
+        .ask(|p| {
+            let base_view = mrows.assignment_rows.as_ref().map(|ar| View {
+                p,
+                rows: &ar.base,
+                viewer: target_user,
+                domain_root,
+                origin: &origin,
+            });
+            let av = mrows.assignment_rows.as_ref().zip(base_view.as_ref()).map(|(ar, v)| {
+                AssignmentView {
+                    view: v,
+                    rows: ar,
+                    encryption_key: enc_key,
+                    jwt_key,
+                }
+            });
+            let mv = ModuleView {
+                p,
+                rows: &mrows,
+                assignment_view: av,
+                viewer: target_user,
+                domain_root,
+                origin: &origin,
+                now,
+            };
+            mv.module_item_json(&ModuleItemArgs {
+                tag_id: tag.id,
+                module_id: Some(cm.id),
+                progression: prog.as_ref(),
+                includes: &includes,
+                can_view_published: Some(can_read_admin),
+                can_have_estimated_time: is_horizon,
+                frame_external_urls: frame_ext,
+                only: None,
+                for_admin: false,
+            })
+            .map_err(map_unported)
+        })
+        .await?;
+
+    Ok(call.json(Value::Object(obj?)))
+}
+
+async fn create_action(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mods = mdb::context_modules_by_ids(pool, &[module_id]).await?;
+    let Some(cm) = mods
+        .into_iter()
+        .find(|m| m.context_id == course.id && m.context_type == "Course" && !m.deleted())
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[]).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "update"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    if !call.params.has("module_item") && !call.params.has("module_items") {
+        return Ok(bad_request_msg(&call, "missing module item parameter"));
+    }
+
+    Err(Fallback("module_items_api create write"))
+}
+
+async fn update_action(
+    call: Call,
+    raw_course: String,
+    _raw_module: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
+    let Some(tag) = tags.into_iter().find(|t| {
+        t.context_id == course.id
+            && t.context_type == "Course"
+            && t.tag_type.as_deref() == Some("context_module")
+            && !t.deleted()
+    }) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cm_id) = tag.context_module_id else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm_id], &[tag.id]).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.context_module(cm_id), me.map(UserId), "update"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    if !call.params.has("module_item") {
+        return Ok(bad_request_msg(&call, "missing module item parameter"));
+    }
+
+    Err(Fallback("module_items_api update write"))
+}
+
+async fn destroy_action(
+    call: Call,
+    raw_course: String,
+    _raw_module: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
+    let Some(tag) = tags.into_iter().find(|t| {
+        t.context_id == course.id
+            && t.context_type == "Course"
+            && t.tag_type.as_deref() == Some("context_module")
+            && !t.deleted()
+    }) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cm_id) = tag.context_module_id else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm_id], &[tag.id]).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.context_module(cm_id), me.map(UserId), "update"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    Err(Fallback("module_items_api destroy SubmissionLifecycleManager"))
+}
+
+/// `ContextModuleItemsApiController#redirect` (2 reqs).
+async fn redirect_action(
+    call: Call,
+    raw_course: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
+    let Some(tag) = tags.into_iter().find(|t| {
+        t.context_id == course.id
+            && t.context_type == "Course"
+            && t.tag_type.as_deref() == Some("context_module")
+            && !t.deleted()
+    }) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cm_id) = tag.context_module_id else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let mods = mdb::context_modules_by_ids(pool, &[cm_id]).await?;
+    let Some(cm) = mods.into_iter().next() else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[tag.id]).await?;
+    let (can_read, can_update, is_student) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            (
+                p.grants(c, me.map(UserId), "read"),
+                p.grants(p.context_module(cm.id), me.map(UserId), "update"),
+                p.grants(c, me.map(UserId), "participate_as_student"),
+            )
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+    if (tag.unpublished() || cm.unpublished()) && !can_update {
+        return Ok(unauthorized(&call));
+    }
+    if tag.content_type_str() != "ExternalUrl" {
+        return Ok(bad_request_msg(&call, "incorrect module item type"));
+    }
+    if is_student {
+        // Calls `@tag.context_module_action(@current_user, :read)`
+        return Err(Fallback("external_url redirect progression write"));
+    }
+    let url = tag.url.as_deref().ok_or(Fallback("external_url missing url"))?;
+    redirect_302(url)
+}
+
+async fn progression_action_guard(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    raw_id: String,
+    lang: Option<String>,
+    fallback_reason: &'static str,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[module_id], &[tag_id]).await?;
+    let can_read = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
+    if !vis_mods.iter().any(|m| m.id == module_id) {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
+    if !tags
+        .iter()
+        .any(|t| t.context_module_id == Some(module_id) && !t.deleted())
+    {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    Err(Fallback(fallback_reason))
+}
+
+async fn select_mastery_path_action(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[module_id], &[tag_id]).await?;
+    let student = match find_student(&call, &mut perm, &course).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
+    let (can_read, can_edit_asgs) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            (
+                p.grants(c, me.map(UserId), "read"),
+                p.grants(c, me.map(UserId), "manage_assignments_edit"),
+            )
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+    if student != me && !can_edit_asgs {
+        return Ok(unauthorized(&call));
+    }
+    let cyoe = course_has_conditional_release_setting(&course)
+        && perm
+            .course_feature_enabled(course.id, "conditional_release")
+            .await?;
+    if !cyoe {
+        return Ok(bad_request_msg(&call, "mastery paths not enabled"));
+    }
+    if !call.params.has("assignment_set_id") {
+        return Ok(bad_request_msg(&call, "assignment_set_id required"));
+    }
+
+    let vis_mods = modules_visible_to(pool, &mut perm, &course, student.or(me)).await?;
+    if !vis_mods.iter().any(|m| m.id == module_id) {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
+    let Some(tag) = tags
+        .into_iter()
+        .find(|t| t.context_module_id == Some(module_id) && !t.deleted())
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if !tag.can_have_assignment() {
+        return Ok(bad_request_msg(&call, "requested item is not an assignment"));
+    }
+
+    Err(Fallback("select_mastery_path delayed job"))
+}
+
+async fn duplicate_action(
+    call: Call,
+    raw_course: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
+    let Some(tag) = tags.into_iter().find(|t| {
+        t.context_id == course.id
+            && t.context_type == "Course"
+            && t.tag_type.as_deref() == Some("context_module")
+            && !t.deleted()
+    }) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cm_id) = tag.context_module_id else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm_id], &[tag.id]).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.context_module(cm_id), me.map(UserId), "update"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    Err(Fallback("context_module_items_api duplicate deep copy"))
+}

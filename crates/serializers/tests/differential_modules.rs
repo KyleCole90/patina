@@ -101,7 +101,7 @@ async fn modules_serializers_match_rails() {
     let cases_dir = std::env::var("CANVAS_SERIALIZERS_MOD_CASES")
         .expect("CANVAS_SERIALIZERS_MOD_CASES");
     let pool = PgPool::connect(&url).await.unwrap();
-    let registry = Registry::load(Path::new("../../config/feature_flags"), Environment::Test).unwrap();
+    let registry = Registry::load(&[Path::new("../../config/feature_flags")], Environment::Test).unwrap();
     let site_admin = canvas_db::accounts::special(&pool, "site_admin")
         .await
         .unwrap()
@@ -224,18 +224,20 @@ async fn modules_serializers_match_rails() {
                 missed: RefCell::new(HashSet::new()),
             };
             let p = Policy::new(&facts, &flags, c.now);
-            let av = mrows.assignment_rows.as_ref().map(|ar| AssignmentView {
-                view: View {
-                    p: &p,
-                    rows: &ar.base,
-                    viewer: c.viewer,
-                    domain_root,
-                    origin: "http://www.example.com",
-                },
-                rows: ar,
-                now: c.now,
-                encryption_key: TEST_ENC_KEY,
-                jwt_encryption_key: TEST_JWT_KEY,
+            let base_view = mrows.assignment_rows.as_ref().map(|ar| View {
+                p: &p,
+                rows: &ar.base,
+                viewer: c.viewer,
+                domain_root,
+                origin: "http://www.example.com",
+            });
+            let av = mrows.assignment_rows.as_ref().zip(base_view.as_ref()).map(|(ar, v)| {
+                AssignmentView {
+                    view: v,
+                    rows: ar,
+                    encryption_key: TEST_ENC_KEY,
+                    jwt_key: TEST_JWT_KEY,
+                }
             });
             let mv = ModuleView {
                 p: &p,
@@ -306,8 +308,7 @@ async fn modules_serializers_match_rails() {
                 let enc = Encoding {
                     string_ids: c.string_ids,
                 };
-                let got_bytes = enc.encode(val);
-                let got = String::from_utf8(got_bytes).unwrap();
+                let got = enc.encode(val);
                 if got == c.json {
                     matched += 1;
                     entry.0 += 1;

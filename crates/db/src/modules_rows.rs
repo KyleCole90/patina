@@ -1699,6 +1699,46 @@ pub async fn is_child_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx
     Ok(hit.is_some())
 }
 
+pub async fn fetch_module_item_restrictions_for_child(
+    pool: &PgPool,
+    item_ids: &[i64],
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if item_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ct.id, mct.restrictions
+         FROM public.master_courses_master_content_tags mct
+         INNER JOIN public.master_courses_child_content_tags cct
+           ON mct.migration_id = cct.migration_id
+         INNER JOIN public.content_tags ct
+           ON cct.content_type = ct.content_type AND cct.content_id = ct.content_id
+         WHERE ct.id = ANY($1)",
+    )
+    .bind(item_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn fetch_module_item_restrictions_for_master(
+    pool: &PgPool,
+    item_ids: &[i64],
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if item_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ct.id, mct.restrictions
+         FROM public.master_courses_master_content_tags mct
+         INNER JOIN public.content_tags ct
+           ON mct.content_type = ct.content_type AND mct.content_id = ct.content_id
+         WHERE ct.id = ANY($1)",
+    )
+    .bind(item_ids)
+    .fetch_all(pool)
+    .await
+}
+
 // ============================================================================
 // Module Assignment Overrides Queries
 // ============================================================================

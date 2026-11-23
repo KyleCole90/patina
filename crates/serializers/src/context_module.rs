@@ -5,7 +5,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use canvas_db::modules_rows::{
-    self as mdb, AssignmentBasicMeta, AttachmentMeta, CompletionRequirement, ContentTagRow,
+    self as mdb, AssignmentBasicMeta, AttachmentMeta, ContentTagRow,
     ContextModuleRow, DiscussionMeta, ExternalToolMeta, ProgressionRow, QuizMeta, WikiPageMeta,
     uniq_i64,
 };
@@ -980,7 +980,7 @@ impl<'a> ModuleView<'a> {
 
     fn content_tag_lock_info(
         &self,
-        tag: &ContentTagRow,
+        _tag: &ContentTagRow,
         cm: &ContextModuleRow,
     ) -> Result<Option<LockInfo>, Unported> {
         if cm.deleted() {
