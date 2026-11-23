@@ -11,10 +11,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use canvas_db::serializer_assignment_rows::{self as adb, SimpleVal};
+use canvas_db::serializer_assignment_rows as adb;
 use canvas_db::submissions_rows as sdb;
 use canvas_policy::Policy;
-use canvas_policy::facts::EnrollmentType;
+use canvas_policy::facts::{CourseState, EnrollmentType};
 use canvas_policy::files_facts::FilesScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Map, Value, json};
@@ -390,17 +390,15 @@ fn course_user_is_student(p: &Policy<'_>, course_id: i64, user_id: Option<i64>) 
     let Some(c) = p.facts.courses.get(&CourseId(course_id)) else {
         return false;
     };
-    if c.workflow_state != "available" {
+    if c.state != CourseState::Available {
         return false;
     }
-    p.facts
-        .enrollments_for(UserId(uid))
-        .iter()
-        .any(|e| {
-            e.course == CourseId(course_id)
-                && e.kind == EnrollmentType::Student
-                && e.state == "active"
-        })
+    p.facts.enrollments.iter().any(|e| {
+        e.user == UserId(uid)
+            && e.course == CourseId(course_id)
+            && e.kind == EnrollmentType::Student
+            && e.active_by_date()
+    })
 }
 
 /// Checks `Course#user_type(context, user)` for `attachment_json` `enrollment_type`.
@@ -410,10 +408,11 @@ fn user_type_in_course(p: &Policy<'_>, course_id: i64, user_id: Option<i64>) -> 
     if p.grants(c, Some(UserId(uid)), "manage_grades") {
         return Some("teacher");
     }
-    if p.facts.enrollments_for(UserId(uid)).iter().any(|e| {
-        e.course == CourseId(course_id)
+    if p.facts.enrollments.iter().any(|e| {
+        e.user == UserId(uid)
+            && e.course == CourseId(course_id)
             && matches!(e.kind, EnrollmentType::Student | EnrollmentType::StudentView)
-            && e.state == "active"
+            && e.active_by_date()
     }) {
         return Some("student");
     }
@@ -793,7 +792,7 @@ fn build_submission_attachments(
                             }
                             Some("Assignment") => {
                                 att.context_id == Some(s.assignment_id)
-                                    && att.file_state == "available"
+                                    && att.file_state.as_deref() == Some("available")
                             }
                             _ => false,
                         };
