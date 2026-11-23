@@ -14,6 +14,7 @@ pub mod dashboard_rows;
 pub mod config;
 pub mod developer_keys;
 pub mod dev_keys_store;
+pub mod discussions_store;
 pub mod enrollments_store;
 pub mod eportfolios;
 pub mod feature_flag_writes;
