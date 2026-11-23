@@ -366,6 +366,14 @@ pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
     }
 }
 
+pub(crate) fn require_web_user(call: &Call) -> Result<(), Fallback> {
+    match &call.ctx.login {
+        None => Err(Fallback("web require_user redirect")),
+        Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without a pseudonym")),
+        Some(_) => Ok(()),
+    }
+}
+
 pub(crate) fn unauthorized(call: &Call) -> Response {
     let mut res = call.error(if call.ctx.login.is_some() {
         ApiError::Unauthorized
@@ -760,6 +768,10 @@ pub(crate) fn jwt_encryption_key() -> Result<&'static str, Fallback> {
 
 pub(crate) fn course_has_conditional_release_setting(course: &CourseRow) -> bool {
     Settings::parse(course.settings.as_deref()).truthy("conditional_release")
+}
+
+pub(crate) fn course_has_course_paces_setting(course: &CourseRow) -> bool {
+    Settings::parse(course.settings.as_deref()).truthy("enable_course_paces")
 }
 
 pub(crate) fn unique_i64(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {

@@ -511,7 +511,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     {
         return Err(Fallback("context_modules_api create complex params"));
     }
-    if course.enable_course_paces == Some(true) {
+    if super::course_has_course_paces_setting(&course) {
         return Err(Fallback("context_modules_api create with course_paces"));
     }
 

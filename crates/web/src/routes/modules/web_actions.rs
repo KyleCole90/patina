@@ -18,8 +18,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ModPerm, Outcome, accept_header, accept_language, check_english, find_course,
-    modules_visible_to, no_content, parse_id, progression_is_outdated, redirect_302, require_user,
-    unauthorized, wants_json,
+    modules_visible_to, no_content, parse_id, progression_is_outdated, redirect_302,
+    require_web_user, unauthorized, wants_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
@@ -256,9 +256,7 @@ async fn show_module_action(
     lang: Option<String>,
     accept: Option<String>,
 ) -> Outcome {
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
+    require_web_user(&call)?;
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -305,9 +303,7 @@ async fn toggle_collapse_action(
     lang: Option<String>,
     accept: Option<String>,
 ) -> Outcome {
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
+    require_web_user(&call)?;
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -401,9 +397,7 @@ async fn toggle_collapse_all_action(
     raw_course: String,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
+    require_web_user(&call)?;
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),

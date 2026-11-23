@@ -20,7 +20,10 @@ by_kind = collections.Counter()
 fallbacks = collections.Counter()
 pending_fb = {}
 
-for line in sys.stdin:
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+for raw_line in sys.stdin:
+    line = ANSI_RE.sub("", raw_line)
     m = FALLBACK_RE.search(line)
     if m:
         reason, method, path = m.group(1), m.group(2), m.group(3)

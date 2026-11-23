@@ -307,9 +307,7 @@ async fn estimated_duration_info_action(
     raw_course: String,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = super::require_user(&call)? {
-        return Ok(res);
-    }
+    super::require_web_user(&call)?;
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -437,9 +435,7 @@ async fn master_course_info_action(
     raw_course: String,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = super::require_user(&call)? {
-        return Ok(res);
-    }
+    super::require_web_user(&call)?;
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -566,9 +562,7 @@ async fn prerequisites_action(
     code: String,
     lang: Option<String>,
 ) -> Outcome {
-    if let Some(res) = super::require_user(&call)? {
-        return Ok(res);
-    }
+    super::require_web_user(&call)?;
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),

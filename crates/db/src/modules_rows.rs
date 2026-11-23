@@ -271,7 +271,6 @@ pub struct CourseRow {
     pub workflow_state: String,
     pub wiki_id: Option<i64>,
     pub settings: Option<String>,
-    pub enable_course_paces: Option<bool>,
     pub horizon_course: Option<bool>,
     pub locale: Option<String>,
     pub time_zone: Option<String>,
@@ -586,7 +585,7 @@ pub struct MasterContentTagRow {
 pub async fn find_course(pool: &PgPool, course_id: i64) -> Result<Option<CourseRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, account_id, root_account_id, name, workflow_state, wiki_id, settings,
-                enable_course_paces, horizon_course, locale, time_zone
+                horizon_course, locale, time_zone
          FROM public.courses WHERE id = $1",
     )
     .bind(course_id)
