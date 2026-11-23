@@ -37,6 +37,7 @@ pub struct Facts {
     pub enabled_plugins: Vec<String>,
     pub coursework: crate::coursework_facts::CourseworkFacts,
     pub group_facts: crate::enrollment_facts::GroupFacts,
+    pub wiki: crate::wiki_page::WikiFacts,
 }
 
 #[derive(Clone, Debug)]
