@@ -5,6 +5,7 @@ pub mod access_tokens;
 pub mod accessibility_scans;
 pub mod accounts;
 pub mod auditors;
+pub mod calendar_rows;
 pub mod chrome_counts;
 pub mod config;
 pub mod developer_keys;
