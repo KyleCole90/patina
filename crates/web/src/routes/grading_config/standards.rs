@@ -24,59 +24,30 @@ impl Num {
 }
 
 /// `serialize :data` as Psych writes an array of `[name, lower_bound]`
-/// pairs. `None` for any YAML this reader doesn't cover.
+/// pairs (including `BigDecimal` values from points-based schemes).
+/// `None` for any YAML this reader doesn't cover.
 pub fn parse_data(yaml: &str) -> Option<Vec<(String, Num)>> {
-    let body = yaml.strip_prefix("---")?;
-    if body.trim() == "[]" {
-        return Some(vec![]);
-    }
-    let mut lines = body.strip_prefix('\n')?.lines();
-    let mut out = Vec::new();
-    while let Some(line) = lines.next() {
-        let name = scalar_name(line.strip_prefix("- - ")?)?;
-        let value = number(lines.next()?.strip_prefix("  - ")?)?;
-        out.push((name, value));
+    let val = canvas_core::yaml::decode(yaml).ok()?;
+    let rows = val.as_array()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pair = row.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let name = pair[0].as_str()?.to_string();
+        let num = match &pair[1] {
+            canvas_core::yaml::Value::Int(n) => Num { v: *n as f64, int: true },
+            canvas_core::yaml::Value::Float(v) => Num { v: *v, int: false },
+            canvas_core::yaml::Value::BigDecimal(s) => {
+                let v = canvas_core::yaml::parse_bigdecimal(s).ok()?;
+                Num { v, int: false }
+            }
+            _ => return None,
+        };
+        out.push((name, num));
     }
     Some(out)
-}
-
-fn scalar_name(s: &str) -> Option<String> {
-    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
-        return Some(inner.replace("''", "'"));
-    }
-    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        // escapes are left to Rails
-        return (!inner.contains(['\\', '"'])).then(|| inner.to_string());
-    }
-    if s.is_empty() || s.starts_with(['"', '!', '&', '*', '[', '{', '|', '>', '%', '@', '`', '?', ':', '-', '#', ' '])
-        || s.contains(": ") || s.contains(" #") || is_special_plain(s)
-    {
-        return None;
-    }
-    Some(s.to_string())
-}
-
-/// Plain scalars YAML reads as something other than a string.
-fn is_special_plain(s: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "y", "Y", "yes", "Yes", "YES", "n", "N", "no", "No", "NO", "true", "True", "TRUE", "false",
-        "False", "FALSE", "on", "On", "ON", "off", "Off", "OFF", "null", "Null", "NULL", "~",
-    ];
-    WORDS.contains(&s) || s.parse::<f64>().is_ok() || s.starts_with(|c: char| c.is_ascii_digit() || c == '.')
-}
-
-fn number(s: &str) -> Option<Num> {
-    if s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() {
-        return s.parse::<i64>().ok().map(|n| Num { v: n as f64, int: true });
-    }
-    let plain = s.strip_prefix('-').unwrap_or(s);
-    let (whole, frac) = plain.split_once('.')?;
-    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || frac.is_empty()
-        || !frac.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
-    }
-    s.parse::<f64>().ok().map(|v| Num { v, int: false })
 }
 
 /// A grading standard with its data read.
@@ -537,9 +508,15 @@ mod tests {
         let data = parse_data(yaml).unwrap();
         assert_eq!(data[0], ("A".into(), Num { v: 0.94, int: false }));
         assert_eq!(data[2], ("yes".into(), Num { v: 0.0, int: true }));
-        assert!(parse_data("---\n- - \"A\\u00e9\"\n  - 0.9\n").is_none());
+        assert_eq!(
+            parse_data("---\n- - \"A\\u00e9\"\n  - 0.9\n").unwrap(),
+            vec![("Aé".into(), Num { v: 0.9, int: false })]
+        );
         assert_eq!(parse_data("---\n- - \"Y\"\n  - 0.9\n").unwrap()[0].0, "Y");
-        assert!(parse_data("---\n- - A\n  - !ruby/object:BigDecimal 18:0.9e0\n").is_none());
+        assert_eq!(
+            parse_data("---\n- - A\n  - !ruby/object:BigDecimal 18:0.9e0\n").unwrap(),
+            vec![("A".into(), Num { v: 0.9, int: false })]
+        );
         assert_eq!(parse_data("--- []\n").unwrap(), vec![]);
     }
 
