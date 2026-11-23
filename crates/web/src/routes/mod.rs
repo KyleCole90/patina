@@ -14,6 +14,7 @@ mod health;
 mod jobs;
 mod polls_ai;
 mod profile;
+mod sis_jobs;
 
 use axum::Router;
 use axum::routing::{MethodRouter, get};
