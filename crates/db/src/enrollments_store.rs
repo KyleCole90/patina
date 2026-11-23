@@ -648,7 +648,7 @@ pub async fn section_has_delete_side_effects(pool: &PgPool, section_id: i64) -> 
            EXISTS (SELECT 1 FROM public.enrollments WHERE course_section_id = $1 AND workflow_state <> 'deleted' AND type <> 'StudentViewEnrollment')
            OR EXISTS (SELECT 1 FROM public.assignment_overrides WHERE set_type = 'CourseSection' AND set_id = $1 AND workflow_state <> 'deleted')
            OR EXISTS (SELECT 1 FROM public.discussion_topic_section_visibilities WHERE course_section_id = $1 AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.gradebook_filters WHERE context_id = (SELECT course_id FROM public.course_sections WHERE id = $1))",
+           OR EXISTS (SELECT 1 FROM public.gradebook_filters WHERE course_id = (SELECT course_id FROM public.course_sections WHERE id = $1))",
     )
     .bind(section_id)
     .fetch_one(pool)
@@ -1526,7 +1526,7 @@ pub async fn has_enrollment_write_side_effects(
         "SELECT
            EXISTS (SELECT 1 FROM public.assignments WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted')
            OR EXISTS (SELECT 1 FROM public.user_observers WHERE user_id = $2 AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.web_conferences WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted')
+           OR EXISTS (SELECT 1 FROM public.web_conferences WHERE context_id = $1 AND context_type = 'Course')
            OR EXISTS (SELECT 1 FROM public.favorites WHERE user_id = $2 AND context_type = 'Course')
            OR EXISTS (SELECT 1 FROM public.appointment_group_contexts WHERE context_id = $1 AND context_type = 'Course')
            OR EXISTS (SELECT 1 FROM public.scores s JOIN public.enrollments e ON e.id = s.enrollment_id WHERE e.course_id = $1 AND e.user_id = $2)",
@@ -1742,7 +1742,7 @@ pub async fn delete_student_allocation_rules(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE public.allocation_rules SET workflow_state = 'deleted'
-         WHERE user_id = $1 AND course_id = $2 AND workflow_state <> 'deleted'",
+         WHERE (assessor_id = $1 OR assessee_id = $1) AND course_id = $2 AND workflow_state <> 'deleted'",
     )
     .bind(user_id)
     .bind(course_id)
@@ -1806,7 +1806,8 @@ pub async fn crosslist_has_side_effects(
            OR EXISTS (SELECT 1 FROM public.assignment_overrides WHERE set_type = 'CourseSection' AND set_id = $1 AND workflow_state <> 'deleted')
            OR EXISTS (SELECT 1 FROM public.discussion_topic_section_visibilities WHERE course_section_id = $1 AND workflow_state <> 'deleted')
            OR EXISTS (SELECT 1 FROM public.assignments WHERE context_type = 'Course' AND context_id IN ($2, $3) AND workflow_state <> 'deleted')
-           OR EXISTS (SELECT 1 FROM public.course_account_associations WHERE course_id IN ($2, $3))",
+           OR EXISTS (SELECT 1 FROM public.course_account_associations WHERE course_section_id = $1)
+           OR (SELECT account_id FROM public.courses WHERE id = $2) <> (SELECT account_id FROM public.courses WHERE id = $3)",
     )
     .bind(section_id)
     .bind(old_course_id)
