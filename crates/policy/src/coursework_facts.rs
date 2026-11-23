@@ -204,13 +204,10 @@ pub struct DiscussionTopic {
 
 impl DiscussionTopic {
     pub fn published(&self) -> bool {
-        if self.workflow_state == "unpublished" {
-            return false;
+        if self.is_announcement {
+            return true;
         }
-        if self.workflow_state == "post_delayed" && self.is_announcement {
-            return false;
-        }
-        true
+        self.workflow_state != "unpublished"
     }
 }
 
@@ -1134,8 +1131,11 @@ impl<'a> Policy<'a> {
         }
         self.facts.enrollments.iter().any(|e| {
             e.user == user
-                && e.kind == EnrollmentType::Student
-                && e.workflow_state == "active"
+                && matches!(
+                    e.kind,
+                    EnrollmentType::Student | EnrollmentType::StudentView
+                )
+                && !e.deleted()
                 && self
                     .facts
                     .courses

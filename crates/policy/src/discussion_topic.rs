@@ -17,19 +17,112 @@ impl Model for DiscussionTopic {
 }
 
 static RULES: &[Rule<DiscussionTopic>] = &[
-    // Users may have can :read, but should not have access to all the data
-    // because the topic is locked_for?(user)
+    // --- Announcement#set_policy (app/models/announcement.rb, STI subclass) ---
     Rule::Given {
-        when: |p, dt, u| p.topic_visible_for(dt, u),
-        can: &["read"],
+        when: |_, dt, u| dt.is_announcement && dt.user_id.is_some() && dt.user_id == u,
+        can: &["update", "read"],
     },
     Rule::Given {
-        when: |p, dt, u| p.grants(dt, u, "read"),
+        when: |p, dt, u| {
+            dt.is_announcement
+                && dt.user_id.is_some()
+                && dt.user_id == u
+                && !p.topic_comments_disabled(dt)
+        },
+        can: &["reply"],
+    },
+    Rule::Given {
+        when: |p, dt, u| {
+            dt.is_announcement
+                && dt.user_id.is_some()
+                && dt.user_id == u
+                && !p.facts.coursework.topic_has_active_entries.contains(&dt.id)
+        },
+        can: &["delete"],
+    },
+    Rule::Given {
+        when: |p, dt, u| {
+            dt.is_announcement
+                && p.grants(dt, u, "read")
+                && match dt.context {
+                    TopicContext::Group(_) => true,
+                    TopicContext::Course(cid) => {
+                        let Some(uid) = u else {
+                            return false;
+                        };
+                        let c = p.course(cid);
+                        p.grants(c, Some(uid), "read_as_admin") || p.course_includes_user(c, uid)
+                    }
+                    TopicContext::Other => false,
+                }
+        },
         can: &["read_replies"],
     },
     Rule::Given {
         when: |p, dt, u| {
-            dt.user_id.is_some()
+            dt.is_announcement
+                && p.topic_context_grants(dt, u, "read_announcements")
+                && p.topic_visible_for(dt, u)
+        },
+        can: &["read"],
+    },
+    Rule::Given {
+        when: |p, dt, u| {
+            dt.is_announcement
+                && p.topic_context_grants(dt, u, "post_to_forum")
+                && !dt.locked
+                && !p.topic_comments_disabled(dt)
+        },
+        can: &["reply"],
+    },
+    Rule::Given {
+        when: |p, dt, u| {
+            dt.is_announcement
+                && matches!(dt.context, TopicContext::Group(_))
+                && p.topic_context_grants(dt, u, "create_forum")
+        },
+        can: &["create"],
+    },
+    Rule::Given {
+        when: |p, dt, u| {
+            dt.is_announcement
+                && p.topic_context_grants(dt, u, "read_announcements")
+                && p.topic_context_grants(dt, u, "moderate_forum")
+        },
+        can: &["update", "read_as_admin", "delete", "create", "read", "attach"],
+    },
+    Rule::Given {
+        when: |p, dt, u| {
+            dt.is_announcement
+                && p.topic_context_grants(dt, u, "read_announcements")
+                && p.topic_context_grants(dt, u, "moderate_forum")
+                && !p.topic_comments_disabled(dt)
+        },
+        can: &["reply"],
+    },
+    Rule::Given {
+        when: |p, dt, u| {
+            dt.is_announcement
+                && dt.allow_rating
+                && (!dt.only_graders_can_rate || p.topic_context_grants(dt, u, "manage_grades"))
+        },
+        can: &["rate"],
+    },
+    // --- DiscussionTopic#set_policy (app/models/discussion_topic.rb) ---
+    // Users may have can :read, but should not have access to all the data
+    // because the topic is locked_for?(user)
+    Rule::Given {
+        when: |p, dt, u| !dt.is_announcement && p.topic_visible_for(dt, u),
+        can: &["read"],
+    },
+    Rule::Given {
+        when: |p, dt, u| !dt.is_announcement && p.grants(dt, u, "read"),
+        can: &["read_replies"],
+    },
+    Rule::Given {
+        when: |p, dt, u| {
+            !dt.is_announcement
+                && dt.user_id.is_some()
                 && dt.user_id == u
                 && p.topic_visible_for(dt, u)
                 && !p.topic_locked_for(dt, u, true)
@@ -40,7 +133,8 @@ static RULES: &[Rule<DiscussionTopic>] = &[
     },
     Rule::Given {
         when: |p, dt, u| {
-            dt.user_id.is_some()
+            !dt.is_announcement
+                && dt.user_id.is_some()
                 && dt.user_id == u
                 && p.topic_available_for(dt, u)
                 && p.topic_context_user_can_manage_own_posts(dt, u)
@@ -50,7 +144,8 @@ static RULES: &[Rule<DiscussionTopic>] = &[
     },
     Rule::Given {
         when: |p, dt, u| {
-            dt.user_id.is_some()
+            !dt.is_announcement
+                && dt.user_id.is_some()
                 && dt.user_id == u
                 && !p.facts.coursework.topic_has_active_entries.contains(&dt.id)
                 && p.topic_available_for(dt, u)
@@ -62,7 +157,8 @@ static RULES: &[Rule<DiscussionTopic>] = &[
     },
     Rule::Given {
         when: |p, dt, u| {
-            !p.topic_locked_for(dt, u, true)
+            !dt.is_announcement
+                && !p.topic_locked_for(dt, u, true)
                 && p.topic_context_grants(dt, u, "post_to_forum")
                 && p.topic_visible_for(dt, u)
                 && p.topic_can_participate_in_course(dt, u)
@@ -71,28 +167,32 @@ static RULES: &[Rule<DiscussionTopic>] = &[
         can: &["reply"],
     },
     Rule::Given {
-        when: |p, dt, u| p.topic_user_can_create(dt, u),
+        when: |p, dt, u| !dt.is_announcement && p.topic_user_can_create(dt, u),
         can: &["create"],
     },
     Rule::Given {
-        when: |p, dt, u| p.topic_user_can_create(dt, u) && p.topic_user_can_duplicate(dt, u),
+        when: |p, dt, u| {
+            !dt.is_announcement && p.topic_user_can_create(dt, u) && p.topic_user_can_duplicate(dt, u)
+        },
         can: &["duplicate"],
     },
     Rule::Given {
         when: |p, dt, u| {
-            p.topic_context_allow_student_forum_attachments(dt)
+            !dt.is_announcement
+                && p.topic_context_allow_student_forum_attachments(dt)
                 && (p.topic_context_grants(dt, u, "create_forum")
                     || p.topic_context_grants(dt, u, "post_to_forum"))
         },
         can: &["attach"],
     },
     Rule::Given {
-        when: |p, dt, _| p.topic_course_student_reporting(dt),
+        when: |p, dt, _| !dt.is_announcement && p.topic_course_student_reporting(dt),
         can: &["student_reporting"],
     },
     Rule::Given {
         when: |p, dt, u| {
-            dt.root_topic_id.is_none()
+            !dt.is_announcement
+                && dt.root_topic_id.is_none()
                 && p.topic_context_grants(dt, u, "read_forum")
                 && p.topic_context_grants(dt, u, "moderate_forum")
                 && p.topic_available_for(dt, u)
@@ -102,7 +202,8 @@ static RULES: &[Rule<DiscussionTopic>] = &[
     // Moderators can still modify content even in unavailable topics (*especially* unlocking them)
     Rule::Given {
         when: |p, dt, u| {
-            dt.root_topic_id.is_none()
+            !dt.is_announcement
+                && dt.root_topic_id.is_none()
                 && p.topic_context_grants(dt, u, "read_forum")
                 && p.topic_context_grants(dt, u, "moderate_forum")
         },
@@ -110,7 +211,8 @@ static RULES: &[Rule<DiscussionTopic>] = &[
     },
     Rule::Given {
         when: |p, dt, u| {
-            dt.root_topic_id.is_none()
+            !dt.is_announcement
+                && dt.root_topic_id.is_none()
                 && p.topic_context_grants(dt, u, "read_forum")
                 && p.topic_context_grants(dt, u, "view_group_pages")
         },
@@ -118,41 +220,52 @@ static RULES: &[Rule<DiscussionTopic>] = &[
     },
     Rule::Given {
         when: |p, dt, u| {
-            dt.root_topic_id
-                .is_some_and(|rt| p.grants(p.cw_topic(rt), u, "read_as_admin"))
+            !dt.is_announcement
+                && dt
+                    .root_topic_id
+                    .is_some_and(|rt| p.grants(p.cw_topic(rt), u, "read_as_admin"))
         },
         can: &["read_as_admin", "view_group_pages"],
     },
     Rule::Given {
         when: |p, dt, u| {
-            dt.root_topic_id
-                .is_some_and(|rt| p.grants(p.cw_topic(rt), u, "delete"))
+            !dt.is_announcement
+                && dt
+                    .root_topic_id
+                    .is_some_and(|rt| p.grants(p.cw_topic(rt), u, "delete"))
         },
         can: &["delete"],
     },
     Rule::Given {
         when: |p, dt, u| {
-            dt.root_topic_id
-                .is_some_and(|rt| p.grants(p.cw_topic(rt), u, "read"))
+            !dt.is_announcement
+                && dt
+                    .root_topic_id
+                    .is_some_and(|rt| p.grants(p.cw_topic(rt), u, "read"))
         },
         can: &["read"],
     },
     Rule::Given {
         when: |p, dt, u| {
-            p.topic_context_grants(dt, u, "moderate_forum")
+            !dt.is_announcement
+                && p.topic_context_grants(dt, u, "moderate_forum")
                 && p.topic_context_grants(dt, u, "read_forum")
         },
         can: &["moderate_forum"],
     },
     Rule::Given {
         when: |p, dt, u| {
-            dt.allow_rating
+            !dt.is_announcement
+                && dt.allow_rating
                 && (!dt.only_graders_can_rate || p.topic_course_grants(dt, u, "manage_grades"))
         },
         can: &["rate"],
     },
     Rule::Given {
         when: |p, dt, u| {
+            if dt.is_announcement {
+                return false;
+            }
             let TopicContext::Course(cid) = dt.context else {
                 return false;
             };
@@ -175,6 +288,9 @@ static RULES: &[Rule<DiscussionTopic>] = &[
     },
     Rule::Given {
         when: |p, dt, u| {
+            if dt.is_announcement {
+                return false;
+            }
             let TopicContext::Course(cid) = dt.context else {
                 return false;
             };
