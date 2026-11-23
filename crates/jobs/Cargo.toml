@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 canvas-a11y = { path = "../a11y" }
+canvas-core = { path = "../core" }
 canvas-db = { path = "../db" }
 canvas-flags = { path = "../flags" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
