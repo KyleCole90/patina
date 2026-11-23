@@ -26,6 +26,11 @@ impl Params {
         self
     }
 
+    /// Every pair, query first, for a handler that reads nested keys.
+    pub fn pairs(&self) -> &[(String, String)] {
+        &self.pairs
+    }
+
     /// `params[name]` for a scalar: the last value given.
     pub fn get(&self, name: &str) -> Option<&str> {
         self.pairs.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.as_str())

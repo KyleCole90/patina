@@ -30,6 +30,8 @@ pub struct Call {
     pub enc: Encoding,
     /// `request.protocol + request.host_with_port`, for absolute URLs.
     pub origin: String,
+    /// The JSON object body, for a handler run through [`serve_json`].
+    pub json: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl Call {
@@ -65,12 +67,30 @@ where
     F: FnOnce(Call) -> Fut,
     Fut: Future<Output = Result<Response, Fallback>>,
 {
+    run(app, req, false, handler).await
+}
+
+/// [`serve`] for a handler that also reads an `application/json` body, which
+/// it finds in [`Call::json`] (Rails merges it into `params`).
+pub async fn serve_json<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+where
+    F: FnOnce(Call) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    run(app, req, true, handler).await
+}
+
+async fn run<F, Fut>(app: AppState, req: Request, json: bool, handler: F) -> Response
+where
+    F: FnOnce(Call) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
     let (parts, body) = req.into_parts();
     let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
     let outcome = match Ctx::build(&app, &parts).await {
-        Ok(ctx) => match call(ctx, &parts, &bytes) {
+        Ok(ctx) => match call(ctx, &parts, &bytes, json) {
             Ok(c) => handler(c).await,
             Err(f) => Err(f),
         },
@@ -83,7 +103,7 @@ where
     }
 }
 
-fn call(ctx: Ctx, parts: &Parts, body: &[u8]) -> Result<Call, Fallback> {
+fn call(ctx: Ctx, parts: &Parts, body: &[u8], json: bool) -> Result<Call, Fallback> {
     // before_actions every API action runs that the port doesn't
     if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
         return Err(Fallback("check_pending_otp"));
@@ -92,18 +112,27 @@ fn call(ctx: Ctx, parts: &Parts, body: &[u8]) -> Result<Call, Fallback> {
     if params.get("session_token").is_some() {
         return Err(Fallback("initiate_session_from_token"));
     }
+    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let mut object = None;
     if !body.is_empty() {
-        let form = parts
-            .headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/x-www-form-urlencoded"));
-        if !form {
+        let content_type = h("content-type").unwrap_or("");
+        if content_type.starts_with("application/x-www-form-urlencoded") {
+            params = params.with_form(body);
+        } else if json && content_type.starts_with("application/json") {
+            match serde_json::from_slice(body) {
+                Ok(serde_json::Value::Object(map)) => object = Some(map),
+                _ => return Err(Fallback("JSON body that isn't an object")),
+            }
+        } else {
             return Err(Fallback("non-form request body"));
         }
-        params = params.with_form(body);
     }
-    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    // `verify_authenticity_token`: either token may match; Rails answers a bad one
+    let in_json = object.as_ref().and_then(|o| o.get("authenticity_token")?.as_str());
+    let submitted = [params.get("authenticity_token").or(in_json), h("x-csrf-token")];
+    if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
+        return Err(Fallback("CSRF token"));
+    }
     let scheme = h("x-forwarded-proto").unwrap_or("http");
     let host = h("host").unwrap_or("localhost");
     Ok(Call {
@@ -111,6 +140,7 @@ fn call(ctx: Ctx, parts: &Parts, body: &[u8]) -> Result<Call, Fallback> {
         origin: format!("{scheme}://{host}"),
         ctx,
         params,
+        json: object,
     })
 }
 
