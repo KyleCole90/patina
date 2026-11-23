@@ -1350,6 +1350,9 @@ pub async fn export(
 }
 
 async fn export_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Ok(csv_text_error(StatusCode::UNAUTHORIZED, "Unauthenticated"));
+    }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -1381,7 +1384,7 @@ async fn export_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        return Ok(csv_text_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     }
 
     let sections: HashMap<i64, String> = gdb::course_section_names(pool, cid)
@@ -1451,6 +1454,9 @@ pub async fn export_tags(
 }
 
 async fn export_tags_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Ok(csv_text_error(StatusCode::UNAUTHORIZED, "Unauthenticated"));
+    }
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
@@ -1474,7 +1480,7 @@ async fn export_tags_action(call: Call, raw_course: String, lang: Option<String>
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        return Ok(csv_text_error(StatusCode::UNAUTHORIZED, "Unauthorized"));
     }
     if !account_allows_diff_tags(&call, course.account_id).await? {
         return Ok(call.error(ApiError::Json(
@@ -1639,12 +1645,42 @@ fn write_csv_row(out: &mut String, fields: &[&str]) {
     out.push('\n');
 }
 
+fn csv_text_error(status: StatusCode, body: &'static str) -> Response {
+    let mut res = (status, body).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    res
+}
+
+fn rfc5987_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        let safe = b.is_ascii_alphanumeric()
+            || matches!(b, b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn csv_response(body: String, filename: &str) -> Response {
     let mut res = (StatusCode::OK, body).into_response();
     res.headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/csv"));
     let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
-    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{escaped}\"")) {
+    let encoded = rfc5987_encode(filename);
+    if let Ok(v) = HeaderValue::from_str(&format!(
+        "attachment; filename=\"{escaped}\"; filename*=UTF-8''{encoded}"
+    )) {
         res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
     res

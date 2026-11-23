@@ -1131,13 +1131,52 @@ async fn permissions_action(call: Call, raw_id: String, lang: Option<String>) ->
         return Ok(unauthorized(&call));
     }
 
+    const GROUP_RIGHTS_ORDER: &[&str] = &[
+        "participate",
+        "manage_calendar",
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+        "manage_files_add",
+        "manage_files_edit",
+        "manage_files_delete",
+        "manage_wiki_create",
+        "manage_wiki_delete",
+        "manage_wiki_update",
+        "post_to_forum",
+        "create_collaborations",
+        "create_forum",
+        "read_forum",
+        "read",
+        "read_announcements",
+        "read_roster",
+        "view_unpublished_items",
+        "read_files",
+        "send_messages",
+        "send_messages_all",
+        "moderate_forum",
+        "delete",
+        "manage",
+        "allow_course_admin_actions",
+        "manage_students",
+        "update",
+        "create",
+        "participate_as_student",
+        "join",
+        "leave",
+        "create_conferences",
+        "read_as_admin",
+        "read_sis",
+        "view_user_logins",
+        "read_email_addresses",
+    ];
     let requested = params_array(&call, "permissions");
     let map = perm
         .ask(|p| {
             let pg = &p.facts.group_facts.groups[&group.id];
             let mut out = Map::new();
             if requested.is_empty() {
-                for &r in PolicyGroup::rights() {
+                for &r in GROUP_RIGHTS_ORDER {
                     out.insert(r.to_string(), Value::Bool(p.grants(pg, me.map(UserId), r)));
                 }
             } else {

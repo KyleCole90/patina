@@ -271,13 +271,6 @@ impl ContextObj {
         }
     }
 
-    pub fn kind_lower(&self) -> &'static str {
-        match self {
-            ContextObj::Course(_) => "course",
-            ContextObj::Account(_) => "account",
-        }
-    }
-
     pub fn id(&self) -> i64 {
         match self {
             ContextObj::Course(c) => c.id,
@@ -490,10 +483,6 @@ pub(crate) async fn find_group(call: &Call, raw: &str) -> Result<Result<GroupRow
     let (raw, _) = strip_ext(raw);
     let pool = call.ctx.app.db.default_pool();
     let group = if let Some(sis) = raw.strip_prefix("sis_group_id:") {
-        let can_sis = check_root_sis(call).await?;
-        if !can_sis {
-            return Ok(Err(unauthorized(call)));
-        }
         gdb::find_active_group_by_sis(pool, call.ctx.domain_root_account.id, sis).await?
     } else {
         let id = local_id(raw)?;
@@ -512,10 +501,6 @@ pub(crate) async fn find_group_category(
     let (raw, _) = strip_ext(raw);
     let pool = call.ctx.app.db.default_pool();
     let cat = if let Some(sis) = raw.strip_prefix("sis_group_category_id:") {
-        let can_sis = check_root_sis(call).await?;
-        if !can_sis {
-            return Ok(Err(unauthorized(call)));
-        }
         gdb::find_active_group_category_by_sis(pool, call.ctx.domain_root_account.id, sis).await?
     } else {
         let id = local_id(raw)?;
@@ -882,14 +867,6 @@ fn insert_sections_in_order(map: &mut Map<String, Value>, val: Value) {
 pub(crate) async fn proxy_with_reason(app: AppState, req: Request, reason: &'static str) -> Response {
     let (parts, body) = req.into_parts();
     proxy::forward_parts(&app, parts, body, reason).await
-}
-
-pub(crate) fn path_param(params: &[(String, String)], key: &str) -> Result<String, Fallback> {
-    params
-        .iter()
-        .find(|(k, _)| k == key)
-        .map(|(_, v)| v.clone())
-        .ok_or(Fallback("missing path param"))
 }
 
 pub(crate) fn params_array(call: &Call, name: &str) -> Vec<String> {

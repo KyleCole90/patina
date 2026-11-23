@@ -2085,15 +2085,31 @@ pub async fn user_section_names(
     if user_ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as(
-        "SELECT e.user_id, cs.id, cs.name FROM public.enrollments e \
-         INNER JOIN public.course_sections cs ON cs.id = e.course_section_id \
-         WHERE e.user_id = ANY($1) \
-         ORDER BY e.user_id, e.id",
+    let enrs: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT user_id, course_section_id FROM public.enrollments WHERE user_id = ANY($1)",
     )
     .bind(user_ids)
     .fetch_all(pool)
-    .await
+    .await?;
+    let sec_ids: Vec<i64> = enrs.iter().filter_map(|(_, sid)| *sid).collect();
+    if sec_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let secs: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, name FROM public.course_sections WHERE id = ANY($1)",
+    )
+    .bind(&sec_ids)
+    .fetch_all(pool)
+    .await?;
+    let sec_map: std::collections::HashMap<i64, String> = secs.into_iter().collect();
+    Ok(enrs
+        .into_iter()
+        .filter_map(|(uid, sid)| {
+            let sid = sid?;
+            let name = sec_map.get(&sid)?.clone();
+            Some((uid, sid, name))
+        })
+        .collect())
 }
 
 /// `Account` scope for `UserSearch.scope_for(account, viewer, exclude_groups:)`
@@ -2295,7 +2311,7 @@ pub async fn any_collaboration_plugin_or_tool(
     let tool: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM public.context_external_tools t \
          INNER JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id \
-         WHERE p.placement = 'collaboration' AND t.workflow_state <> 'deleted' \
+         WHERE p.placement_type = 'collaboration' AND t.workflow_state <> 'deleted' \
            AND ((t.context_type = $1 AND t.context_id = $2) \
              OR (t.context_type = 'Account' AND t.context_id = ANY($3))))",
     )
@@ -2619,7 +2635,7 @@ pub async fn has_student_context_card_tool(
     sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM public.context_external_tools t \
          INNER JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id \
-         WHERE p.placement = 'student_context_card' AND t.workflow_state <> 'deleted' \
+         WHERE p.placement_type = 'student_context_card' AND t.workflow_state <> 'deleted' \
            AND ((t.context_type = 'Course' AND t.context_id = $1) \
              OR (t.context_type = 'Account' AND t.context_id = ANY($2))))",
     )
