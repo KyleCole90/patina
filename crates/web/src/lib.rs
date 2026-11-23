@@ -1,7 +1,9 @@
 //! The axum app. Routes in `routes::table` are served here; every other
 //! request goes to Rails through `proxy`, unchanged.
 
+pub mod api;
 mod auth;
+mod conditional;
 pub mod ctx;
 pub mod proxy;
 mod routes;
@@ -31,5 +33,8 @@ pub struct App {
 pub type AppState = Arc<App>;
 
 pub fn app(state: AppState) -> Router {
-    routes::table().fallback(proxy::forward).with_state(state)
+    routes::table()
+        .fallback(proxy::forward)
+        .layer(axum::middleware::from_fn(conditional::layer))
+        .with_state(state)
 }

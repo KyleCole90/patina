@@ -5,6 +5,7 @@
 
 use axum::body::Body;
 use axum::extract::{Request, State};
+use axum::http::request::Parts;
 use axum::http::uri::{Authority, Scheme};
 use axum::http::{HeaderMap, HeaderName, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -35,15 +36,28 @@ impl Upstream {
     }
 }
 
-pub async fn forward(State(app): State<AppState>, mut req: Request) -> Response {
-    let upstream = &app.upstream;
+/// Marks a response Rails produced, so Rust-side layers leave it alone.
+#[derive(Clone, Copy, Debug)]
+pub struct Proxied;
+
+pub async fn forward(State(app): State<AppState>, req: Request) -> Response {
+    send(&app.upstream, req).await
+}
+
+/// Forwards a request a ported handler gave back (`api::Fallback`).
+pub async fn forward_parts(app: &AppState, parts: Parts, body: Body, why: &str) -> Response {
+    tracing::info!(fallback = why, method = %parts.method, path = parts.uri.path());
+    send(&app.upstream, Request::from_parts(parts, body)).await
+}
+
+async fn send(upstream: &Upstream, mut req: Request) -> Response {
     let mut parts = req.uri().clone().into_parts();
     parts.scheme = Some(Scheme::HTTP);
     parts.authority = Some(upstream.authority.clone());
     *req.uri_mut() = Uri::from_parts(parts).expect("an origin-form URI plus scheme and authority");
     strip_hop_by_hop(req.headers_mut());
 
-    match upstream.client.request(req).await {
+    let mut res = match upstream.client.request(req).await {
         Ok(res) => {
             let (mut parts, body) = res.into_parts();
             strip_hop_by_hop(&mut parts.headers);
@@ -53,7 +67,9 @@ pub async fn forward(State(app): State<AppState>, mut req: Request) -> Response 
             tracing::error!("proxy to {}: {e}", upstream.authority);
             (StatusCode::BAD_GATEWAY, format!("upstream error: {e}\n")).into_response()
         }
-    }
+    };
+    res.extensions_mut().insert(Proxied);
+    res
 }
 
 /// RFC 9110 7.6.1: `Connection` and the headers it names, plus the fixed set.

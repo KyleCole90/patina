@@ -20,6 +20,8 @@ pub struct Session {
     pub become_user_id: Option<String>,
     /// CAS or OIDC logins, whose expiry checks are not ported.
     pub external_login: bool,
+    /// `pending_otp`: mid multi-factor login (`check_pending_otp`).
+    pub pending_otp: bool,
 }
 
 /// `None` wherever Rails would see no session: bad crypto, no timestamp,
@@ -58,5 +60,6 @@ pub fn read(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<Session> {
         become_user_id: get("become_user_id").and_then(id_text),
         external_login: get("cas_session").is_some_and(|v| *v != Value::Nil)
             || get("oidc_id_token_iss").is_some_and(|v| *v != Value::Nil),
+        pending_otp: get("pending_otp").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
     })
 }
