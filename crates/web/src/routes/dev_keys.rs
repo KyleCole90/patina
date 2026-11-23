@@ -7,8 +7,6 @@ mod input;
 mod json;
 mod scopes;
 
-use std::cell::Cell;
-
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -28,6 +26,7 @@ use self::json::{Opts, key_json};
 use super::ported;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::policy_flags::PolicyFlags;
 
 pub fn routes() -> Router<AppState> {
     let accounts = "/api/v1/accounts/{account_id}";
@@ -136,13 +135,18 @@ impl<'a> Env<'a> {
             courses: vec![],
         };
         let facts = load(self.pool, &scope).await?;
-        let features = NoFlags { registry: &self.call.ctx.app.flags, asked: Cell::new(false) };
-        let policy = Policy::new(&facts, &features, self.call.ctx.clock.now_naive());
         let target = facts.accounts.get(&AccountId(account)).ok_or(Fallback("account facts"))?;
-        let granted = policy.grants(target, Some(UserId(me)), right);
-        if features.asked.get() {
-            return Err(Fallback("feature flag in a permission rule"));
-        }
+        let env = FlagEnv {
+            pool: self.pool,
+            registry: &self.call.ctx.app.flags,
+            site_admin_id: Some(self.site_admin),
+            domain_root_account_id: Some(self.call.ctx.domain_root_account.id),
+            local: self.call.ctx.app.test_mode,
+        };
+        let now = self.call.ctx.clock.now_naive();
+        let granted = PolicyFlags::new(&self.call.ctx.app.flags)
+            .settle(&env, |flags| Policy::new(&facts, flags, now).grants(target, Some(UserId(me)), right))
+            .await?;
         Ok(granted)
     }
 
@@ -230,27 +234,6 @@ impl<'a> Env<'a> {
 
     async fn site_admin_row(&self) -> Result<AccountRow, Fallback> {
         store::account(self.pool, self.site_admin).await?.ok_or(Fallback("site admin row"))
-    }
-}
-
-/// `Features` for a permission check that should read no flags: one that
-/// does makes the check fall back.
-struct NoFlags<'a> {
-    registry: &'a canvas_flags::Registry,
-    asked: Cell<bool>,
-}
-
-impl canvas_policy::Features for NoFlags<'_> {
-    fn enabled(&self, _: AccountId, _: &str) -> bool {
-        self.asked.set(true);
-        false
-    }
-    fn allowed(&self, _: AccountId, _: &str) -> bool {
-        self.asked.set(true);
-        false
-    }
-    fn exists(&self, flag: &str) -> bool {
-        self.registry.exists(flag)
     }
 }
 
