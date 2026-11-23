@@ -35,6 +35,20 @@ impl View<'_> {
         opts: &Opts,
         context: Option<i64>,
     ) -> Json {
+        self.enrollment_json_ext(id, includes, excludes, opts, context, None)
+    }
+
+    /// Extended `enrollment_json` that also accepts a precomputed
+    /// `temporary_enrollment_display_state` for temporary enrollments.
+    pub fn enrollment_json_ext(
+        &self,
+        id: i64,
+        includes: &[String],
+        excludes: &[String],
+        opts: &Opts,
+        context: Option<i64>,
+        temp_display_state: Option<&str>,
+    ) -> Json {
         let e = &self.rows.enrollments[&id];
         let me = self.viewer.ok_or(Unported("enrollment_json without a viewer"))?;
         let course = self.course(e.course_id);
@@ -121,7 +135,12 @@ impl View<'_> {
             json.insert("can_be_removed".into(), (sis_ok && self.can_be_deleted_by(e, me, ctx)).into());
         }
         if e.temporary_enrollment_source_user_id.is_some() && temp {
-            return Err(Unported("temporary_enrollment_display_state"));
+            match temp_display_state {
+                Some(state) => {
+                    json.insert("temporary_enrollment_display_state".into(), state.into());
+                }
+                None => return Err(Unported("temporary_enrollment_display_state")),
+            }
         }
         Ok(json)
     }
@@ -152,10 +171,9 @@ impl View<'_> {
             return Ok(grades);
         }
         let course = self.course(e.course_id);
-        if course.settings.truthy("allow_final_grade_override") {
-            return Err(Unported("final grade override"));
-        }
+        let allow_override = course.settings.truthy("allow_final_grade_override");
         let score = self.rows.scores.get(&e.id);
+        let ov_score = if allow_override { score.and_then(|s| s.override_score) } else { None };
         let standard = course.row.grading_standard_id.is_some()
             || self.chain(course.row.account_id).iter().any(|a| self.account(*a).row.grading_standard_id.is_some());
         // `score_to_grade`: nil with no grading standard
@@ -173,10 +191,21 @@ impl View<'_> {
         let (current, fin) = (score.and_then(|s| s.current_score), score.and_then(|s| s.final_score));
         if self.course_can(e.course_id, "manage_grades") || self.course_can(e.course_id, "view_all_grades") {
             let (ucur, ufin) = (score.and_then(|s| s.unposted_current_score), score.and_then(|s| s.unposted_final_score));
+            let ov_grade = if ov_score.is_some() && standard {
+                return Err(Unported("score_to_grade with a grading standard"));
+            } else {
+                None::<String>
+            };
             grades.insert("current_grade".into(), grade(current)?);
             grades.insert("current_score".into(), opt(current));
             grades.insert("final_grade".into(), grade(fin)?);
             grades.insert("final_score".into(), opt(fin));
+            if let Some(og) = ov_grade {
+                grades.insert("override_grade".into(), og.into());
+            }
+            if let Some(os) = ov_score {
+                grades.insert("override_score".into(), os.into());
+            }
             grades.insert("unposted_current_score".into(), opt(ucur));
             grades.insert("unposted_current_grade".into(), grade(ucur)?);
             grades.insert("unposted_final_score".into(), opt(ufin));
@@ -185,10 +214,12 @@ impl View<'_> {
                 grades.insert("unposted_current_points".into(), num(|s| s.unposted_current_points));
             }
         } else {
-            grades.insert("current_grade".into(), grade(current)?);
-            grades.insert("current_score".into(), opt(current));
-            grades.insert("final_grade".into(), grade(fin)?);
-            grades.insert("final_score".into(), opt(fin));
+            let eff_cur = ov_score.or(current);
+            let eff_fin = ov_score.or(fin);
+            grades.insert("current_grade".into(), grade(eff_cur)?);
+            grades.insert("current_score".into(), opt(eff_cur));
+            grades.insert("final_grade".into(), grade(eff_fin)?);
+            grades.insert("final_score".into(), opt(eff_fin));
         }
         Ok(grades)
     }
