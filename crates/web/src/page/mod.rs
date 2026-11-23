@@ -105,6 +105,8 @@ pub struct Page {
     pub content: String,
     /// `provide :right_side`.
     pub right_side: Option<String>,
+    /// `<script>` tags emitted by `prefetch_xhr` in `<head>`.
+    pub prefetches: String,
     /// `@show_footer`.
     pub show_footer: bool,
     /// The course or account `@context`, set by [`CourseShell::page`] or
@@ -113,6 +115,8 @@ pub struct Page {
     /// The action calls `page_has_instui_topnav`: with `instui_nav` on, the
     /// crumbs move into `ENV.breadcrumbs` and a React top nav.
     pub instui_topnav: bool,
+    /// Extra `<head>` HTML from `content_for_head` (e.g. Atom feed link).
+    pub head_extra: String,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't

@@ -115,7 +115,10 @@ const USER_FLAGS: &[&str] = &[
 ];
 
 /// `users.preferences` keys whose every value the port renders.
-const KNOWN_PREFERENCES: &[&str] = &["send_scores_in_emails", "read_notification_privacy_info", "accepted_terms", "disable_inbox"];
+const KNOWN_PREFERENCES: &[&str] = &[
+    "send_scores_in_emails", "read_notification_privacy_info", "accepted_terms", "disable_inbox",
+    "dashboard_view", "hide_dashcard_color_overlays", "recent_activity_dashboard",
+];
 
 /// `params` that switch layout modes the port doesn't render.
 const UNPORTED_PARAMS: &[&str] = &[

@@ -217,7 +217,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 css_bundles => css,
                 apple_touch_icon,
                 favicon,
-                head_extra => Tpl::from_safe_string(String::new()),
+                head_extra => Tpl::from_safe_string(page.head_extra),
                 inst => Tpl::from_safe_string(json_for_html(&json!({
                     "environment": if req.ctx.app.test_mode { "test" } else { "production" },
                     "logPageViews": true,
@@ -229,7 +229,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 entries,
                 preloads,
                 bundles => bundles.iter().map(|b| context! { name => b, container => "window.bundles" }).collect::<Vec<_>>(),
-                prefetches => Tpl::from_safe_string(String::new()),
+                prefetches => Tpl::from_safe_string(page.prefetches),
                 body_class => body.join(" "),
                 top_nav,
                 instui_topnav,
