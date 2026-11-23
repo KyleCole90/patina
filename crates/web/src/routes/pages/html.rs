@@ -3,7 +3,7 @@
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::page_env_store::{self as pedb, BlueprintStatus};
