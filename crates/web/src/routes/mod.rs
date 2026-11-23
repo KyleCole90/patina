@@ -15,6 +15,7 @@ mod eportfolios;
 mod feature_flags;
 mod grading_config;
 mod health;
+mod inbox;
 mod jobs;
 mod pages;
 mod pacing;
