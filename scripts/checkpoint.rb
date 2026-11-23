@@ -4,9 +4,10 @@
 # Compare an external run and a rust run of parallel-specs.sh over the check
 # suite: pass counts, examples failing in one mode or both, what the Rust
 # server served, and which examples sent no request Rust proxied to Rails.
-# Requests are matched to examples by time window on the same worker
-# (examples/*.tsv against rust-n.log); requests from before(:all) hooks or
-# between examples match none.
+# Requests are matched to examples by the log's `example=` field (the
+# harness's X-Canvas-Test-Example header). Runs from before that header
+# fall back to time windows on the same worker (examples/*.tsv against
+# rust-n.log), where requests between examples match none.
 #
 # Usage: rust/scripts/checkpoint.rb <external-run> <rust-run> [--ids <dir>]
 #   --ids writes rust-only.txt, both.txt, external-only.txt there
@@ -58,24 +59,27 @@ if ids_dir
   end
 end
 
-# Rust log: [time, worker, served (rust|proxy|fallback), method, path, status or reason]
-LINE = /^(\S+Z)\s.*?(served="(rust|proxy)"|fallback="([^"]*)") method=(\S+) path="([^"]*)"(?: status=(\d+))?/
+# Rust log: [time, worker, served (rust|proxy|fallback), method, path, status or reason, example id]
+LINE = /^(\S+Z)\s.*?(served="(rust|proxy)"|fallback="([^"]*)") method=(\S+) path="([^"]*)"(?: status=(\d+))?(?: example="([^"]*)")?/
 requests = Dir["rust/runs/#{rust_run}/rust-*.log"].flat_map do |log|
   worker = log[/rust-(\d+)\.log/, 1]
   File.foreach(log).filter_map do |l|
     m = LINE.match(l.gsub(/\e\[[0-9;]*m/, "").delete("\r")) or next
     next if m[6] == "/health_check"
 
-    [Time.iso8601(m[1]).to_f, worker, m[3] || "fallback", m[5], m[6], m[7] || m[4]]
+    [Time.iso8601(m[1]).to_f, worker, m[3] || "fallback", m[5], m[6], m[7] || m[4], m[8]]
   end
 end
 by_worker = requests.group_by { _1[1] }.transform_values { |rs| rs.sort_by(&:first) }
+by_example = requests.any? { _1[6] } && requests.group_by { _1[6] }
 
 worker_of = File.readlines("rust/runs/#{rust_run}/times.tsv", chomp: true).to_h { |l| l.split("\t").first(2) }
 per_example = {}
 Dir["rust/runs/#{rust_run}/examples/*.tsv"].each do |tsv|
   File.foreach(tsv, chomp: true) do |l|
     id, t0, t1 = l.split("\t")
+    next per_example[id] = by_example.fetch(id, []) if by_example
+
     rs = by_worker.fetch(worker_of[id[/\A[^\[]+/]], [])
     lo = rs.bsearch_index { _1[0] >= t0.to_f } || rs.size
     hi = rs.bsearch_index { _1[0] > t1.to_f } || rs.size
@@ -121,7 +125,7 @@ groups = seen.group_by do |id|
   else "proxy only"
   end
 end
-puts "examples with a time window: #{seen.size} of #{suite.size}"
+puts "examples recorded: #{seen.size} of #{suite.size}"
 groups.sort_by { -_2.size }.each do |g, ids|
   puts "#{g}\t#{ids.size}\t(selenium #{ids.count { kind.(_1) == "selenium" }}, api #{ids.count { kind.(_1) == "api" }})"
 end

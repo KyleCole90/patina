@@ -3,24 +3,30 @@
 //! already went through Rails' own copies, so they pass untouched.
 
 use axum::body::{Body, to_bytes};
-use axum::extract::Request;
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::Response;
 use chrono::DateTime;
 use sha2::{Digest, Sha256};
 
+use crate::AppState;
 use crate::proxy::Proxied;
 
-pub async fn layer(req: Request, next: Next) -> Response {
+pub async fn layer(State(app): State<AppState>, req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
+    // the spec example that sent it (test-mode contract), for per-example counts
+    let example = app
+        .test_mode
+        .then(|| header_string(req.headers(), HeaderName::from_static("x-canvas-test-example")))
+        .flatten();
     let conditional = matches!(method, Method::GET | Method::HEAD);
     let if_none_match = header_string(req.headers(), header::IF_NONE_MATCH);
     let if_modified_since = header_string(req.headers(), header::IF_MODIFIED_SINCE);
     let res = next.run(req).await;
     if res.extensions().get::<Proxied>().is_some() {
-        tracing::info!(served = "proxy", %method, path, status = res.status().as_u16());
+        tracing::info!(served = "proxy", %method, path, status = res.status().as_u16(), example);
         return res;
     }
     let mut res = etag(res).await;
@@ -33,7 +39,7 @@ pub async fn layer(req: Request, next: Next) -> Response {
         res.headers_mut().remove(header::CONTENT_LENGTH);
         *res.body_mut() = Body::empty();
     }
-    tracing::info!(served = "rust", %method, path, status = res.status().as_u16());
+    tracing::info!(served = "rust", %method, path, status = res.status().as_u16(), example);
     res
 }
 

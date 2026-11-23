@@ -31,6 +31,7 @@ put on an in-process app. A missing header means the server's normal behavior.
 | `X-Canvas-Test-Rcs-Host: <url>` | Use this as the rich content service host (`RICH_CONTENT_APP_HOST`), and sign services JWTs with the fixed test secret `astringthatisactually32byteslong` for both signing and encryption. |
 | `X-Canvas-Test-Now: <iso8601, usec>` | The request's current time. The clock runs forward from it during the request. |
 | `X-Canvas-Test-Time-Frozen: 1` | With `Now`, the clock stays at `Now` for the whole request. |
+| `X-Canvas-Test-Example: <id>` | The RSpec id of the example that sent the request (`spec/selenium/a_spec.rb[1:4]`), from its first `before` hook until the next example starts. Changes no behavior. The Rust server writes it to its request log as `example=`, next to `served=`. |
 
 State set by a header must not leak into the next request, including when a response body
 streams after the handler returns.
