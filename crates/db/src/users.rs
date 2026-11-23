@@ -87,3 +87,41 @@ pub async fn first_login_account(pool: &PgPool, user_id: i64) -> Result<Option<i
     .fetch_optional(pool)
     .await
 }
+
+/// The rows on which `User#save` changes only what it's told to plus
+/// `updated_at`: `infer_defaults` would leave every column as is, so no
+/// callback fires. (A default-named user with an email would be renamed.)
+const QUIET_SAVE: &str = "id = $1 AND name IS NOT NULL AND short_name IS DISTINCT FROM ''
+    AND sortable_name IS NOT NULL AND sortable_name <> ''
+    AND NOT (name = 'User' AND short_name IS NULL AND EXISTS (
+      SELECT 1 FROM public.communication_channels c WHERE c.user_id = users.id
+        AND c.path_type = 'email' AND c.workflow_state <> 'retired'))
+    AND lti_id IS NOT NULL AND reminder_time_for_due_dates IS NOT NULL
+    AND reminder_time_for_grading IS NOT NULL
+    AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE";
+
+/// `user.update_attribute(:browser_locale, locale)`. `false` when the save
+/// wouldn't be quiet (see `QUIET_SAVE`) and nothing was written.
+pub async fn set_browser_locale(
+    pool: &PgPool,
+    id: i64,
+    locale: &str,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let sql = format!("UPDATE public.users SET browser_locale = $2, updated_at = $3 WHERE {QUIET_SAVE}");
+    let done = sqlx::query(&sql).bind(id).bind(locale).bind(now).execute(pool).await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// `user.used_feature(feature)` with `features_used` as read: the list with
+/// the feature appended. `false` when the save wouldn't be quiet.
+pub async fn set_features_used(
+    pool: &PgPool,
+    id: i64,
+    features_used: &str,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let sql = format!("UPDATE public.users SET features_used = $2, updated_at = $3 WHERE {QUIET_SAVE}");
+    let done = sqlx::query(&sql).bind(id).bind(features_used).bind(now).execute(pool).await?;
+    Ok(done.rows_affected() == 1)
+}

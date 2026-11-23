@@ -43,8 +43,8 @@ pub struct Req {
     pub user_agent: Option<String>,
     /// `X-Canvas-Test-Host`: `HostUrl.default_host` and `file_host`.
     pub test_host: Option<String>,
-    /// `X-Canvas-Test-Cdn-Host` was sent.
-    pub cdn_host: bool,
+    /// `X-Canvas-Test-Cdn-Host`: `HostUrl.cdn_host`.
+    pub cdn_host: Option<String>,
 }
 
 impl Req {
@@ -60,7 +60,7 @@ impl Req {
             accept_language: h("accept-language"),
             user_agent: h("user-agent"),
             test_host: h("x-canvas-test-host").filter(|_| test),
-            cdn_host: test && parts.headers.contains_key("x-canvas-test-cdn-host"),
+            cdn_host: h("x-canvas-test-cdn-host").filter(|_| test),
             ctx,
         }
     }
@@ -98,6 +98,9 @@ pub struct Page {
     pub right_side: Option<String>,
     /// `@show_footer`.
     pub show_footer: bool,
+    /// The action calls `page_has_instui_topnav`: with `instui_nav` on, the
+    /// crumbs move into `ENV.breadcrumbs` and a React top nav.
+    pub instui_topnav: bool,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't

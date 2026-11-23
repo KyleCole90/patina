@@ -53,12 +53,19 @@ fn svgs() -> Tpl {
 
 /// Root flags that change the layout in ways the port doesn't render.
 const UNPORTED_ROOT_FLAGS: &[&str] = &[
-    "new_user_tutorial", "product_tours", "instui_nav", "widget_dashboard",
+    "new_user_tutorial", "product_tours", "widget_dashboard",
     "educator_dashboard", "restrict_student_access",
 ];
 
-pub async fn render(req: &Req, shell: &Shell, page: Page) -> Result<Response, Fallback> {
+pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response, Fallback> {
     let a = assets::get().map_err(Fallback)?;
+    // The forwarding frame's JWT is signed with the lti_platform_storage
+    // credential, or the JWT key when it's unset (as in test), and its
+    // iframe host is `Lti::Oidc.auth_domain`, the request host only in
+    // local envs. Rust reads neither the credentials nor lti_iss.
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("forwarding frame outside test mode"));
+    }
     if UNPORTED_ROOT_FLAGS.iter().any(|f| shell.flag(Owner::Root, f)) {
         return Err(Fallback("layout feature flag"));
     }
@@ -91,6 +98,11 @@ pub async fn render(req: &Req, shell: &Shell, page: Page) -> Result<Response, Fa
         rce_auto_save_max_age_ms: rce_age,
     })
     .map_err(Fallback)?;
+    let instui_topnav = page.instui_topnav && shell.flag(Owner::Root, "instui_nav");
+    if instui_topnav {
+        let crumbs: Vec<Value> = page.crumbs.iter().map(|c| json!({ "name": c.name, "url": c.url })).collect();
+        page.env.insert("breadcrumbs".into(), json!(crumbs));
+    }
     if page.context_in_env {
         js_env.insert("context_asset_string".into(), json!(page.context_asset));
     }
@@ -211,6 +223,7 @@ pub async fn render(req: &Req, shell: &Shell, page: Page) -> Result<Response, Fa
                 prefetches => Tpl::from_safe_string(String::new()),
                 body_class => body.join(" "),
                 top_nav,
+                instui_topnav,
                 crumbs,
                 tabs => (!tabs.is_empty()).then_some(tabs),
                 nav_name => nav::nav_name(path),
@@ -224,7 +237,7 @@ pub async fn render(req: &Req, shell: &Shell, page: Page) -> Result<Response, Fa
                 ),
                 high_contrast => hc,
                 dashboard_url => format!("{}/", shell.base_url),
-                avatar_url => format!("{}/images/messages/avatar-50.png", shell.base_url),
+                avatar_url => shell.avatar_url,
                 user_short_name => shell.user.short_name(),
                 adminable => shell.adminable(),
                 active => context! {
@@ -257,6 +270,8 @@ pub async fn render(req: &Req, shell: &Shell, page: Page) -> Result<Response, Fa
     set(h, "x-permitted-cross-domain-policies", "none");
     set(h, "referrer-policy", "no-referrer-when-downgrade");
     set(h, "x-canvas-user-id", &shell.global_id(shell.user.id).to_string());
+    // set_response_headers: `HostUrl.context_hosts` is the default host
+    set(h, "content-security-policy", &format!("frame-ancestors 'self' {};", shell.default_host));
     let masked = canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad());
     let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
     h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).expect("cookie"));

@@ -31,11 +31,18 @@ async fn communication_page(req: Req) -> Result<Response, Fallback> {
     if shell.fake_student() {
         return Err(Fallback("student view user"));
     }
-    // `@current_user.used_feature(:cc_prefs)` saves the user the first time
-    if !shell.user.features_used.as_deref().unwrap_or("").split(',').any(|f| f == "cc_prefs") {
-        return Err(Fallback("used_feature(:cc_prefs) write"));
-    }
     let pool = req.ctx.app.db.default_pool();
+    // `@current_user.used_feature(:cc_prefs)` saves the user the first time
+    let used = shell.user.features_used.as_deref().unwrap_or("");
+    let mut features: Vec<&str> = used.split(',').filter(|f| !f.is_empty()).collect();
+    if !features.contains(&"cc_prefs") {
+        features.push("cc_prefs");
+        let list = features.join(",");
+        let now = req.ctx.clock.now_naive();
+        if !canvas_db::users::set_features_used(pool, shell.user.id, &list, now).await? {
+            return Err(Fallback("used_feature save with callbacks"));
+        }
+    }
     let categories = canvas_db::settings::get(pool, "allowed_push_notification_categories")
         .await?
         .unwrap_or_else(|| PUSH_CATEGORIES.into());
@@ -75,6 +82,7 @@ async fn communication_page(req: Req) -> Result<Response, Fallback> {
         active_tab: Some("notifications"),
         context_asset: Some(format!("user_{}", shell.user.id)),
         context_in_env: true,
+        instui_topnav: true,
         ..Page::default()
     };
     page::render(&req, &shell, page).await
@@ -94,6 +102,7 @@ async fn past_global_announcements_page(req: Req) -> Result<Response, Fallback> 
         crumbs: vec![Crumb::link(short_name, "/profile"), Crumb::text("Global Announcements")],
         tabs: Some(nav::profile_tabs(&shell)),
         active_tab: Some("past_global_announcements"),
+        instui_topnav: true,
         context_asset: Some(format!("user_{}", shell.user.id)),
         ..Page::default()
     };

@@ -34,8 +34,12 @@ pub struct Shell {
     pub base_url: String,
     /// `request.fullpath`.
     pub fullpath: String,
-    /// `HostUrl.file_host`.
-    pub file_host: String,
+    /// `HostUrl.default_host` (also `file_host` and `context_host`):
+    /// `X-Canvas-Test-Host`, else `config/domain.yml`'s test domain.
+    pub default_host: String,
+    /// `User.avatar_fallback_url` for the default avatar: on the CDN host
+    /// when there is one, else on the request's.
+    pub avatar_url: String,
     flags: HashMap<(Owner, &'static str), bool>,
     /// `Account.site_admin.lookup_feature_flag("use_dyslexic_font")` on the
     /// user, as `can_see_dyslexic_font_feature_flag?` reads it.
@@ -109,7 +113,7 @@ const USER_FLAGS: &[&str] = &[
 ];
 
 /// `users.preferences` keys whose every value the port renders.
-const KNOWN_PREFERENCES: &[&str] = &["send_scores_in_emails", "read_notification_privacy_info"];
+const KNOWN_PREFERENCES: &[&str] = &["send_scores_in_emails", "read_notification_privacy_info", "accepted_terms", "disable_inbox"];
 
 /// `params` that switch layout modes the port doesn't render.
 const UNPORTED_PARAMS: &[&str] = &[
@@ -133,9 +137,6 @@ impl Shell {
         if UNPORTED_PARAMS.iter().any(|p| req.params.get(p).is_some()) {
             return Err(Fallback("layout param"));
         }
-        if req.cdn_host {
-            return Err(Fallback("cdn host"));
-        }
         let pool = ctx.app.db.default_pool();
         let me = login.user.id;
 
@@ -146,9 +147,14 @@ impl Shell {
         if user.locale.is_some() || user.time_zone.is_some() || user.pronouns.is_some() {
             return Err(Fallback("user locale, time zone or pronouns"));
         }
-        english_only(req.accept_language.as_deref(), user.browser_locale.as_deref())?;
+        if english_only(req.accept_language.as_deref(), user.browser_locale.as_deref())?
+            && !users::set_browser_locale(pool, me, "en", ctx.clock.now_naive()).await?
+        {
+            return Err(Fallback("browser_locale save with callbacks"));
+        }
         let prefs = Settings::parse(user.preferences.as_deref());
-        if prefs.keys().iter().any(|k| !KNOWN_PREFERENCES.contains(&k.as_str())) {
+        if let Some(k) = prefs.keys().into_iter().find(|k| !KNOWN_PREFERENCES.contains(&k.as_str())) {
+            tracing::info!(preference = k, "unported user preference");
             return Err(Fallback("user preferences"));
         }
         let root = accounts::layout(pool, ctx.domain_root_account.id)
@@ -251,7 +257,11 @@ impl Shell {
             facts,
             base_url: req.base_url(),
             fullpath: req.fullpath.clone(),
-            file_host: req.test_host.clone().unwrap_or_else(|| "localhost".into()),
+            default_host: req.test_host.clone().unwrap_or_else(|| "localhost".into()),
+            avatar_url: match &req.cdn_host {
+                Some(cdn) => format!("{}://{cdn}/images/messages/avatar-50.png", req.scheme),
+                None => format!("{}/images/messages/avatar-50.png", req.base_url()),
+            },
             host: req.host.clone(),
             root,
             flags,
@@ -408,9 +418,9 @@ impl Shell {
 
 /// `infer_locale` for a user and root with no locale of their own: the
 /// browser's `Accept-Language`, then `browser_locale`, then `en`. The port
-/// renders English only, and refuses a request that makes Rails save a new
-/// `browser_locale`.
-fn english_only(accept_language: Option<&str>, browser_locale: Option<&str>) -> Result<(), Fallback> {
+/// renders English only. `Ok(true)` means Rails would save
+/// `browser_locale = "en"` on this request.
+fn english_only(accept_language: Option<&str>, browser_locale: Option<&str>) -> Result<bool, Fallback> {
     let mut inferred = None;
     if let Some(header) = accept_language.filter(|h| !h.trim().is_empty()) {
         for range in header.split(',') {
@@ -428,8 +438,9 @@ fn english_only(accept_language: Option<&str>, browser_locale: Option<&str>) -> 
         }
     }
     match (inferred, browser_locale) {
-        (Some(_), Some("en")) | (None, None | Some("en")) => Ok(()),
-        _ => Err(Fallback("browser locale")),
+        (Some(_), Some("en")) | (None, None | Some("en")) => Ok(false),
+        (Some(_), _) => Ok(true),
+        (None, Some(_)) => Err(Fallback("browser locale")),
     }
 }
 
@@ -439,11 +450,12 @@ mod tests {
 
     #[test]
     fn english_browsers_only() {
-        assert!(english_only(Some("en-US,en;q=0.9"), Some("en")).is_ok());
-        assert!(english_only(None, None).is_ok());
-        assert!(english_only(Some("en-US"), None).is_ok());
+        assert_eq!(english_only(Some("en-US,en;q=0.9"), Some("en")).ok(), Some(false));
+        assert_eq!(english_only(None, None).ok(), Some(false));
+        assert_eq!(english_only(Some("en-US"), None).ok(), Some(false));
         // Rails would save browser_locale = "en"
-        assert!(english_only(Some("en-US,en;q=0.9"), None).is_err());
+        assert_eq!(english_only(Some("en-US,en;q=0.9"), None).ok(), Some(true));
+        assert_eq!(english_only(Some("en"), Some("fr")).ok(), Some(true));
         assert!(english_only(Some("es"), Some("en")).is_err());
         assert!(english_only(None, Some("fr")).is_err());
     }

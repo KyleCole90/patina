@@ -58,7 +58,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         "id": s.user.id,
         "anonymous_id": base36(s.user.id),
         "display_name": s.user.short_name(),
-        "avatar_image_url": format!("{}/images/messages/avatar-50.png", s.base_url),
+        "avatar_image_url": s.avatar_url,
         "html_url": format!("{}/about/{}", s.base_url, s.user.id),
         "pronouns": null,
     });
@@ -90,10 +90,10 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("current_user_roles", json!(s.roles()));
     put("current_user_is_student", json!(false));
     put("current_user_types", json!(s.account_user_types()));
-    put("current_user_disabled_inbox", json!(false));
+    put("current_user_disabled_inbox", json!(s.prefs.truthy("disable_inbox")));
     put("current_user_visited_tabs", Value::Null);
     put("discussions_reporting", json!(s.flag(Owner::Root, "discussions_reporting")));
-    put("files_domain", json!(s.file_host));
+    put("files_domain", json!(s.default_host));
     put("group_information", Value::Null);
     put("DOMAIN_ROOT_ACCOUNT_ID", json!(s.global_id(s.root.id).to_string()));
     put("DOMAIN_ROOT_ACCOUNT_UUID", json!(s.root.uuid));
