@@ -4,6 +4,7 @@
 mod accessibility;
 mod chrome;
 mod dev_keys;
+mod eportfolios;
 mod feature_flags;
 mod grading_config;
 mod health;
