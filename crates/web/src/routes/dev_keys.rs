@@ -284,7 +284,7 @@ fn param<'p>(params: &'p [(String, String)], name: &str) -> &'p str {
 }
 
 /// The path `id` of `/api/v1/developer_keys/:id(.:format)`.
-fn path_id<'p>(raw: &'p str) -> Result<&'p str, Fallback> {
+fn path_id(raw: &str) -> Result<&str, Fallback> {
     let id = raw.strip_suffix(".json").unwrap_or(raw);
     if id.contains('.') {
         return Err(Fallback("path format"));
