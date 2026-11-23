@@ -37,11 +37,12 @@ if [[ ! -s $dir/queue ]]; then
   targets=("$@")
   ((${#targets[@]})) || targets=(spec/selenium spec/apis)
   find "${targets[@]}" -name '*_spec.rb' | sort -u |
-    awk -v times="$(cat rust/runs/*/times.tsv 2>/dev/null)" '
-      BEGIN { n = split(times, lines, "\n"); for (i = 1; i <= n; i++) { split(lines[i], c, "\t"); if (c[3] > t[c[1]]) t[c[1]] = c[3] } }
+    awk -v times=<(cat rust/runs/*/times.tsv 2>/dev/null) '
+      BEGIN { while ((getline line < times) > 0) { split(line, c, "\t"); if (c[3] > t[c[1]]) t[c[1]] = c[3] } }
       { print ($0 in t ? t[$0] : ($0 ~ /^spec\/selenium/ ? 1e9 : 1e8)) "\t" $0 }' |
     sort -t$'\t' -k1,1nr -k2 | cut -f2 >"$dir/queue"
 fi
+[[ -s $dir/queue ]] || { echo "no spec files queued" >&2; rm -f "$dir/queue"; exit 1; }
 
 network=$(docker inspect canvas-lms-postgres-1 -f '{{range $k, $v := .NetworkSettings.Networks}}{{$k}}{{end}}')
 psql() { docker exec -i canvas-lms-postgres-1 psql -U postgres -v ON_ERROR_STOP=1 -q "$@"; }
