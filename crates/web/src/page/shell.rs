@@ -142,17 +142,19 @@ impl Shell {
         let pool = ctx.app.db.default_pool();
         let me = login.user.id;
 
-        let user = users::profile(pool, me).await?.ok_or(Fallback("user row"))?;
+        let mut user = users::profile(pool, me).await?.ok_or(Fallback("user row"))?;
         if user.uuid.is_none() {
             return Err(Fallback("user without a uuid"));
         }
         if user.locale.is_some() || user.time_zone.is_some() || user.pronouns.is_some() {
             return Err(Fallback("user locale, time zone or pronouns"));
         }
-        if english_only(req.accept_language.as_deref(), user.browser_locale.as_deref())?
-            && !users::set_browser_locale(pool, me, "en", ctx.clock.now_naive()).await?
-        {
-            return Err(Fallback("browser_locale save with callbacks"));
+        if english_only(req.accept_language.as_deref(), user.browser_locale.as_deref())? {
+            if !users::set_browser_locale(pool, me, "en", ctx.clock.now_naive()).await? {
+                return Err(Fallback("browser_locale save with callbacks"));
+            }
+            // the save may have renamed the user
+            user = users::profile(pool, me).await?.ok_or(Fallback("user row"))?;
         }
         let prefs = Settings::parse(user.preferences.as_deref());
         if let Some(k) = prefs.keys().into_iter().find(|k| !KNOWN_PREFERENCES.contains(&k.as_str())) {

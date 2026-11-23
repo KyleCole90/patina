@@ -102,6 +102,11 @@ const QUIET_SAVE: &str = "id = $1 AND name IS NOT NULL AND short_name IS DISTINC
 
 /// `user.update_attribute(:browser_locale, locale)`. `false` when the save
 /// wouldn't be quiet (see `QUIET_SAVE`) and nothing was written.
+///
+/// One loud save is ported: a default-named user (`User`, no short name)
+/// with an email gets renamed to that email by `infer_defaults`, and the
+/// sortable name follows. Only for an email with no space or comma, whose
+/// sortable form is itself.
 pub async fn set_browser_locale(
     pool: &PgPool,
     id: i64,
@@ -110,7 +115,28 @@ pub async fn set_browser_locale(
 ) -> Result<bool, sqlx::Error> {
     let sql = format!("UPDATE public.users SET browser_locale = $2, updated_at = $3 WHERE {QUIET_SAVE}");
     let done = sqlx::query(&sql).bind(id).bind(locale).bind(now).execute(pool).await?;
-    Ok(done.rows_affected() == 1)
+    if done.rows_affected() == 1 {
+        return Ok(true);
+    }
+    let renamed = sqlx::query(
+        "WITH email AS (
+           SELECT path FROM public.communication_channels
+           WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
+           ORDER BY position, id LIMIT 1)
+         UPDATE public.users SET browser_locale = $2, updated_at = $3,
+                name = (SELECT path FROM email), sortable_name = (SELECT path FROM email)
+         WHERE id = $1 AND name = 'User' AND short_name IS NULL AND sortable_name = 'User'
+           AND (SELECT path FROM email) !~ '[[:space:],]'
+           AND lti_id IS NOT NULL AND reminder_time_for_due_dates IS NOT NULL
+           AND reminder_time_for_grading IS NOT NULL
+           AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE",
+    )
+    .bind(id)
+    .bind(locale)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(renamed.rows_affected() == 1)
 }
 
 /// `user.used_feature(feature)` with `features_used` as read: the list with
