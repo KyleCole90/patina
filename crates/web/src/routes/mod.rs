@@ -35,6 +35,7 @@ pub fn table() -> Router<AppState> {
         .route("/api/v1/courses/{course_id}/features/flags/{feature}", ported(get(ff::course_show)))
         .route("/api/v1/users/{user_id}/features/flags/{feature}", ported(get(ff::user_show)))
         .merge(chrome::routes())
+        .merge(courses::routes())
         .merge(context_pages::routes())
         .merge(grading_config::routes())
         .merge(dev_keys::routes())
