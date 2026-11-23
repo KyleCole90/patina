@@ -222,7 +222,7 @@ fn bookmarked_single_page_link(base_url: &str, params: &api::Params, per_page: i
         base.push('&');
     }
     let url = format!("{base}page=first&per_page={per_page}");
-    format!("<{url}>; rel=\"current\",<{url}>; rel=\"first\"")
+    format!("<{url}>; rel=\"current\",<{url}>; rel=\"first\",<{url}>; rel=\"last\"")
 }
 
 // ---------------------------------------------------------------------------
@@ -604,6 +604,21 @@ async fn for_students_action(
             let mut obj = Map::new();
             obj.insert("user_id".into(), uid.into());
             obj.insert("section_id".into(), enr.course_section_id.into());
+            let mut student_subs_json = Vec::new();
+            if let Some(list) = subs_by_user.get(&uid) {
+                for s in list {
+                    let visible = can_view_all
+                        || vis_map
+                            .get(&s.assignment_id)
+                            .is_some_and(|set| set.contains(&s.user_id));
+                    if visible {
+                        if let Some(val) = rendered.get(&s.id) {
+                            student_subs_json.push(val.clone());
+                        }
+                    }
+                }
+            }
+            obj.insert("submissions".into(), Value::Array(student_subs_json));
             if show_sis_info {
                 if let Some(ref sr) = sis_rows {
                     let pseudo = enr
@@ -620,21 +635,6 @@ async fn for_students_action(
                     }
                 }
             }
-            let mut student_subs_json = Vec::new();
-            if let Some(list) = subs_by_user.get(&uid) {
-                for s in list {
-                    let visible = can_view_all
-                        || vis_map
-                            .get(&s.assignment_id)
-                            .is_some_and(|set| set.contains(&s.user_id));
-                    if visible {
-                        if let Some(val) = rendered.get(&s.id) {
-                            student_subs_json.push(val.clone());
-                        }
-                    }
-                }
-            }
-            obj.insert("submissions".into(), Value::Array(student_subs_json));
             if include_total_scores {
                 let sc = scores_map.get(&enr.id);
                 obj.insert(
@@ -820,11 +820,9 @@ async fn index_action(
 
     let sub_pairs = sdb::assignment_submissions_ordered_by_user(pool, asg.id, &student_ids).await?;
 
-    // Note: when `include[]=visibility`, Rails uses `find_in_batches` (unpaginated, ordered by id)!
+    // Note: when `include[]=visibility`, Rails uses `find_in_batches` (unpaginated, no Link header).
     if has_str(&includes, "visibility") {
-        let mut by_id = sub_pairs;
-        by_id.sort_by_key(|(sid, _)| *sid);
-        let sub_ids: Vec<i64> = by_id.iter().map(|(sid, _)| *sid).collect();
+        let sub_ids: Vec<i64> = sub_pairs.iter().map(|(sid, _)| *sid).collect();
         let rendered = render_submissions_batch(
             &call,
             ctx.course.id,
@@ -1289,7 +1287,7 @@ async fn multiple_gradeable_students_action(
         is_acct_admin,
         None,
         StudentScopeKind::Accepted {
-            include_inactive: true,
+            include_inactive: false,
             include_completed: false,
         },
     );
@@ -1434,7 +1432,7 @@ async fn submission_summary_action(
             &all_enrolls,
             viewer,
             is_acct_admin,
-            ctx.section_id,
+            None,
             StudentScopeKind::Accepted {
                 include_inactive: true,
                 include_completed: false,
@@ -1454,7 +1452,7 @@ async fn submission_summary_action(
             &all_enrolls,
             viewer,
             is_acct_admin,
-            ctx.section_id,
+            None,
             StudentScopeKind::Current,
         );
         let active_real: Vec<i64> = vis

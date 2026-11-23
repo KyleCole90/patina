@@ -22,7 +22,7 @@ root.save!
 def mk_user(root, name, short, sortable, login_id)
   u = User.create!(name:, short_name: short, sortable_name: sortable, workflow_state: "registered")
   p = root.pseudonyms.create!(user: u, unique_id: login_id, sis_user_id: "sis_#{login_id}")
-  tok = u.access_tokens.create!(developer_key: DeveloperKey.default)
+  tok = u.access_tokens.create!(developer_key: DeveloperKey.default, purpose: "test")
   [u, tok.full_token]
 end
 
@@ -38,11 +38,11 @@ course = root.courses.create!(name: "Submissions Parity 101", workflow_state: "a
 sec1 = course.course_sections.create!(name: "Section A")
 sec2 = course.course_sections.create!(name: "Section B")
 
-course.enroll_user(teacher, "TeacherEnrollment", enrollment_state: "active", course_section: sec1)
-e1 = course.enroll_user(student1, "StudentEnrollment", enrollment_state: "active", course_section: sec1)
-e2 = course.enroll_user(student2, "StudentEnrollment", enrollment_state: "active", course_section: sec2)
-course.enroll_user(student3, "StudentEnrollment", enrollment_state: "inactive", course_section: sec1)
-oe = course.enroll_user(observer, "ObserverEnrollment", enrollment_state: "active", course_section: sec1)
+course.enroll_user(teacher, "TeacherEnrollment", enrollment_state: "active", section: sec1)
+e1 = course.enroll_user(student1, "StudentEnrollment", enrollment_state: "active", section: sec1)
+e2 = course.enroll_user(student2, "StudentEnrollment", enrollment_state: "active", section: sec2)
+course.enroll_user(student3, "StudentEnrollment", enrollment_state: "inactive", section: sec1)
+oe = course.enroll_user(observer, "ObserverEnrollment", enrollment_state: "active", section: sec1)
 oe.update!(associated_user_id: student1.id)
 
 # Assignment 1: normal graded assignment with comments, history, attachment, rubric

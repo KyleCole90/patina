@@ -803,13 +803,13 @@ pub async fn gradeable_student_submissions(
     let sql = if sort_by_name && can_view_student_names {
         let dir = if descending { "DESC" } else { "ASC" };
         format!(
-            "SELECT s.id, s.user_id, s.anonymous_id
+            r#"SELECT s.id, s.user_id, s.anonymous_id
              FROM public.submissions s
              INNER JOIN public.users u ON u.id = s.user_id
              WHERE s.assignment_id = $1
                AND s.user_id = ANY($2)
                AND s.workflow_state <> 'deleted'
-             ORDER BY public.collkey(u.sortable_name, 'root', false, 2, true) {dir}, s.id ASC"
+             ORDER BY (u.sortable_name COLLATE "public"."und-u-kn-true") {dir}, s.id ASC"#
         )
     } else if !can_view_student_names {
         let dir = if sort_by_name && descending { "DESC" } else { "ASC" };

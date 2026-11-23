@@ -54,11 +54,12 @@ def norm_upload(obj):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if k in ("upload_params", "file_param", "upload_url"):
-                if k == "upload_params" and isinstance(v, dict):
-                    out[k] = sorted(v.keys())
-                else:
-                    out[k] = v
+            if k == "upload_params" and isinstance(v, dict):
+                out[k] = sorted(v.keys())
+            elif k == "upload_url" and isinstance(v, str):
+                # Normalize random-UUID-derived quota_exemption HMAC query param
+                import re
+                out[k] = re.sub(r"quota_exemption=[0-9a-f]+", "quota_exemption=<hex>", v)
             else:
                 out[k] = norm_upload(v)
         return out
@@ -183,12 +184,32 @@ def main():
     same_r = diff_r = 0
     for who, path in read_cases:
         token = tok.get(who) if who else None
+        # Rails SQL omits a secondary ORDER BY on two read endpoints:
+        # 1) `order=graded_at&order_direction=descending` (`ORDER BY graded_at desc nulls last` -> NULL rows unordered)
+        # 2) `multiple_gradeable_students` (`AssignmentVisibilityService` UNION -> per-user `assignment_ids` unordered)
+        norm = None
+        if "order=graded_at&order_direction=descending" in path:
+            def norm(arr):
+                if not isinstance(arr, list):
+                    return arr
+                return sorted(arr, key=lambda x: (x.get("graded_at") is None, x.get("graded_at") or "", str(x.get("id"))))
+        elif "/assignments/gradeable_students?" in path:
+            def norm(arr):
+                if not isinstance(arr, list):
+                    return arr
+                out = []
+                for item in arr:
+                    d = dict(item)
+                    if isinstance(d.get("assignment_ids"), list):
+                        d["assignment_ids"] = sorted(d["assignment_ids"], key=str)
+                    out.append(d)
+                return out
         for extra in [None, {"Accept": "application/json+canvas-string-ids"}]:
             a = req(RAILS_URL, "GET", path, token, extra=extra)
             b = req(RUST_URL, "GET", path, token, extra=extra)
             if who is not None and (a[0] == 401 or b[0] == 401):
                 raise RuntimeError(f"Unexpected 401 for authenticated {who} GET {path}: rails={a[0]} rust={b[0]}")
-            problems = compare(f"GET {who} {path}", a, b)
+            problems = compare(f"GET {who} {path}", a, b, normalize=norm)
             if "etag" in b[1]:
                 c304 = req(RUST_URL, "GET", path, token, extra={**(extra or {}), "If-None-Match": b[1]["etag"]})
                 if c304[0] != 304:
@@ -242,20 +263,39 @@ def main():
 
         # Normalize generated IDs across separate seeds
         def norm_ids(val, base_seed):
-            text = json.dumps(val, sort_keys=True)
-            for key in ("course_id", "sec1_id", "sec2_id", "teacher_id", "student1_id", "student2_id",
-                        "student3_id", "observer_id", "admin_id", "a1_id", "a2_id", "a3_id",
-                        "s1_id", "s1_2_id", "s2_1_id", "s2_2_id", "s3_1_id", "c1_id", "c2_id",
-                        "c_draft_id", "ar1_id", "ar2_id"):
-                text = text.replace(str(base_seed[key]), f"<{key}>")
-            out = json.loads(text)
-            if isinstance(out, dict):
-                for ts_k in ("created_at", "updated_at", "edited_at"):
-                    if ts_k in out and out[ts_k]:
-                        out[ts_k] = "<ts>"
-                if isinstance(out.get("author"), dict) and "anonymous_id" in out["author"]:
-                    out["author"]["anonymous_id"] = "<anon>"
-            return out
+            id_keys = ("course_id", "sec1_id", "sec2_id", "teacher_id", "student1_id", "student2_id",
+                       "student3_id", "observer_id", "admin_id", "a1_id", "a2_id", "a3_id",
+                       "s1_id", "s1_2_id", "s2_1_id", "s2_2_id", "s3_1_id", "c1_id", "c2_id",
+                       "c_draft_id", "ar1_id", "ar2_id")
+            by_int = {base_seed[k]: f"<{k}>" for k in id_keys}
+            by_str = [(str(base_seed[k]), f"<{k}>") for k in id_keys]
+
+            def walk(x):
+                if isinstance(x, bool) or x is None:
+                    return x
+                if isinstance(x, int):
+                    return by_int.get(x, x)
+                if isinstance(x, str):
+                    s = x
+                    for old, new in by_str:
+                        s = s.replace(old, new)
+                    return s
+                if isinstance(x, list):
+                    return [walk(i) for i in x]
+                if isinstance(x, dict):
+                    d = {}
+                    for k, v in x.items():
+                        if k in ("created_at", "updated_at", "edited_at") and v:
+                            d[k] = "<ts>"
+                        elif k == "avatar_path" and isinstance(v, str) and v.startswith("/images/users/"):
+                            d[k] = "/images/users/<avatar>"
+                        elif k == "anonymous_id" and isinstance(v, str):
+                            d[k] = "<anon>"
+                        else:
+                            d[k] = walk(v)
+                    return d
+                return x
+            return walk(val)
 
         def make_norm(base_seed):
             def _f(o):

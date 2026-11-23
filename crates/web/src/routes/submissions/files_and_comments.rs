@@ -273,24 +273,36 @@ async fn submission_create_file_action(
         Err(r) => return Ok(r),
     };
 
-    // Check `allowed_extensions`
+    // Check `allowed_extensions` (stored as YAML array in Postgres, e.g. "---\n- txt\n- pdf\n")
     if let Some(raw_exts) = asg.allowed_extensions.as_deref() {
-        let allowed: Vec<String> = raw_exts
-            .split(',')
-            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect();
+        let allowed: Vec<String> = match canvas_core::yaml::parse(raw_exts) {
+            Ok(canvas_core::yaml::Value::Array(items)) => items
+                .into_iter()
+                .filter_map(|v| match v {
+                    canvas_core::yaml::Value::Str(s) => {
+                        let clean = s.trim().trim_start_matches('.').to_ascii_lowercase();
+                        (!clean.is_empty()).then_some(clean)
+                    }
+                    _ => None,
+                })
+                .collect(),
+            _ => raw_exts
+                .split(',')
+                .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        };
         if !allowed.is_empty() {
             let Some(ext) = infer_file_extension(&call.params) else {
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
-                    json!({ "message": "unable to find extension" }),
+                    json!({ "status": "bad_request", "message": "unable to find extension" }),
                 )));
             };
             if !allowed.iter().any(|a| a == &ext) {
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
-                    json!({ "message": "filetype not allowed" }),
+                    json!({ "status": "bad_request", "message": "filetype not allowed" }),
                 )));
             }
         }
