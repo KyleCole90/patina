@@ -46,13 +46,11 @@ def seed!
   legacy = Course.create!(account: root, root_account: root, name: "Legacy", workflow_state: "available")
 
   admin = User.create!(name: "Admin")
-  admin.pseudonyms.create!(unique_id: "admin@example.com", account: root)
-  admin_tok = admin.access_tokens.create!(purpose: "test").full_token
+  admin_p = admin.pseudonyms.create!(unique_id: "admin@example.com", account: root)
   root.account_users.create!(user: admin)
 
   teacher = User.create!(name: "Teacher")
-  teacher.pseudonyms.create!(unique_id: "teacher@example.com", account: root)
-  teacher_tok = teacher.access_tokens.create!(purpose: "test").full_token
+  teacher_p = teacher.pseudonyms.create!(unique_id: "teacher@example.com", account: root)
 
   student = User.create!(name: "Student")
   [course, course2, legacy].each do |c|
@@ -79,18 +77,19 @@ def seed!
 
   {
     root:, term1:, term2:, course:, course2:, legacy:,
-    admin_tok:, teacher_tok:, student:, set:, gp1:, gp2:, cgroup:, lp1:, a1:, a2:, now:
+    admin_p: admin_p.id, teacher_p: teacher_p.id, student:, set:, gp1:, gp2:, cgroup:, lp1:, a1:, a2:, now:
   }
 end
 
-def http_req(base, method, path, token, payload)
+def http_req(base, method, path, pseudonym_id, payload)
   uri = URI("#{base}#{path}")
   klass = { "POST" => Net::HTTP::Post, "PUT" => Net::HTTP::Put, "PATCH" => Net::HTTP::Patch, "DELETE" => Net::HTTP::Delete }.fetch(method)
   req = klass.new(uri)
   req["Host"] = "www.example.com"
-  req["Authorization"] = "Bearer #{token}"
+  req["X-Canvas-Test-Pseudonym"] = pseudonym_id.to_s
   req["X-Canvas-Test-Reset"] = "1"
   req["Accept"] = "application/json"
+  req["X-Requested-With"] = "XMLHttpRequest"
   if payload
     req["Content-Type"] = "application/json"
     req.body = JSON.generate(payload)
@@ -143,22 +142,22 @@ end
 
 cases = [
   ["PUT course grading_period (dates+weight -> Course#recompute + SLM)", ->(w) {
-    ["PUT", "/api/v1/courses/#{w[:legacy].id}/grading_periods/#{w[:lp1].id}", w[:teacher_tok],
+    ["PUT", "/api/v1/courses/#{w[:legacy].id}/grading_periods/#{w[:lp1].id}", w[:teacher_p],
      { grading_periods: [{ title: "LP1 Moved", start_date: (w[:now] - 20.days).iso8601, end_date: (w[:now] - 5.days).iso8601, weight: 50 }] }]
   }],
   ["DELETE course grading_period (last legacy -> scores + Course + SLM + Group cleanup)", ->(w) {
-    ["DELETE", "/api/v1/courses/#{w[:legacy].id}/grading_periods/#{w[:lp1].id}", w[:teacher_tok], nil]
+    ["DELETE", "/api/v1/courses/#{w[:legacy].id}/grading_periods/#{w[:lp1].id}", w[:teacher_p], nil]
   }],
   ["PATCH account grading_period_set (remove term1, add term2, toggle weighted -> Term batch)", ->(w) {
-    ["PATCH", "/api/v1/accounts/#{w[:root].id}/grading_period_sets/#{w[:set].id}", w[:admin_tok],
+    ["PATCH", "/api/v1/accounts/#{w[:root].id}/grading_period_sets/#{w[:set].id}", w[:admin_p],
      { grading_period_set: { title: "Year Updated", weighted: false }, enrollment_term_ids: [w[:term2].id.to_s] }]
   }],
   ["PATCH grading_periods batch_update (move Q1 dates -> Term batch)", ->(w) {
-    ["PATCH", "/api/v1/grading_period_sets/#{w[:set].id}/grading_periods/batch_update", w[:admin_tok],
+    ["PATCH", "/api/v1/grading_period_sets/#{w[:set].id}/grading_periods/batch_update", w[:admin_p],
      { grading_periods: [{ id: w[:gp1].id.to_s, title: "Q1 Moved", start_date: (w[:now] - 35.days).iso8601, end_date: (w[:now] - 5.days).iso8601, close_date: (w[:now] - 1.day).iso8601, weight: 50 }] }]
   }],
   ["DELETE account grading_period_set (with active course & scores -> Group cleanup)", ->(w) {
-    ["DELETE", "/api/v1/accounts/#{w[:root].id}/grading_period_sets/#{w[:set].id}", w[:admin_tok], nil]
+    ["DELETE", "/api/v1/accounts/#{w[:root].id}/grading_period_sets/#{w[:set].id}", w[:admin_p], nil]
   }],
 ]
 

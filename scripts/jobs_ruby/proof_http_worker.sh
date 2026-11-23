@@ -9,6 +9,7 @@ rails_url="http://$(ip canvas-test-server-$slot):3000"
 rust_url="http://$(ip canvas-rust-test-server-$slot):3000"
 
 docker compose run --rm --no-deps -T \
+  --env-from-file rust/config/test-mode.env \
   -e RAILS_ENV=test \
   -e DISABLE_SPRING=1 \
   -e PARALLEL_INDEX=$((slot + 1)) \
