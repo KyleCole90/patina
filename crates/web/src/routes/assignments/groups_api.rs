@@ -71,6 +71,15 @@ pub async fn reorder(
     api::serve_json(app, req, move |call| reorder_action(call, course, lang)).await
 }
 
+pub async fn reorder_assignments(
+    State(app): State<AppState>,
+    Path((course, group)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| reorder_assignments_action(call, course, group, lang)).await
+}
+
 async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Option<String>) -> Outcome {
     let params = &call.params;
     if params.get("grading_period_id").is_some_and(|g| !g.is_empty()) {
@@ -649,5 +658,78 @@ async fn reorder_action(call: Call, raw_course: String, lang: Option<String>) ->
         ids.push(parse_id(p, "order id")?);
     }
     let new_order = store::reorder_assignment_groups(pool, course.id, &ids, now).await?;
+    Ok(call.json(json!({ "reorder": true, "order": new_order })))
+}
+
+async fn reorder_assignments_action(
+    call: Call,
+    raw_course: String,
+    raw_group: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let group_id = parse_id(strip_json(&raw_group), "assignment_group_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+
+    let Some(_group) = store::find_active_assignment_group(pool, course.id, group_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "manage_assignments_edit"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let raw_order = call
+        .params
+        .get("order")
+        .ok_or(Fallback("reorder_assignments missing order"))?;
+    let mut ids = Vec::new();
+    for part in raw_order.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        ids.push(p.parse::<i64>().unwrap_or(0));
+    }
+
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    let moving_across_groups = store::active_assignment_groups_for_ids(pool, course.id, &ids)
+        .await?
+        .iter()
+        .any(|(_, gid)| *gid != Some(group_id));
+
+    if moving_across_groups {
+        if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
+            return Err(Fallback("reorder_assignments across groups with grading periods"));
+        }
+        if store::any_blueprint_child_for_assignments(pool, &ids).await? {
+            return Err(Fallback("reorder_assignments blueprint child content"));
+        }
+    }
+    if store::course_has_student_enrollments(pool, course.id).await? {
+        return Err(Fallback("reorder_assignments recompute_student_scores"));
+    }
+
+    let new_order = store::reorder_group_assignments(pool, course.id, group_id, &ids, now).await?;
     Ok(call.json(json!({ "reorder": true, "order": new_order })))
 }

@@ -288,10 +288,12 @@ write_cases = [
      lambda t: {"integration_data": {"b": "2"}}),
     ("ag_update_bad_idata", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/assignment_groups/{t['g1_id']}", "teacher",
      lambda t: {"integration_data": "nope"}),
-    ("ag_destroy_empty", "DELETE", lambda t: f"/api/v1/courses/{t['course_id']}/assignment_groups/{t['g_empty_id']}.json", "teacher", None),
-    ("ag_destroy_move", "DELETE", lambda t: f"/api/v1/courses/{t['course_id']}/assignment_groups/{t['g_move_src_id']}?move_assignments_to={t['g2_id']}", "teacher", None),
     ("ag_reorder", "POST", lambda t: f"/courses/{t['course_id']}/assignment_groups/reorder", "teacher",
      lambda t: {"order": f"{t['g2_id']},{t['g1_id']}"}),
+    ("ag_reorder_assignments", "POST", lambda t: f"/courses/{t['course_id']}/assignment_groups/{t['g1_id']}/reorder.json", "teacher",
+     lambda t: {"order": f"{t['a_ov_id']},{t['a_upd_id']},{t['a_del_id']}"}),
+    ("ag_destroy_empty", "DELETE", lambda t: f"/api/v1/courses/{t['course_id']}/assignment_groups/{t['g_empty_id']}.json", "teacher", None),
+    ("ag_destroy_move", "DELETE", lambda t: f"/api/v1/courses/{t['course_id']}/assignment_groups/{t['g_move_src_id']}?move_assignments_to={t['g2_id']}", "teacher", None),
     ("asg_create_simple", "POST", lambda t: f"/api/v1/courses/{t['course_id']}/assignments.json", "teacher",
      lambda t: {"assignment": {"name": "New HW", "points_possible": 20, "published": True, "submission_types": ["online_upload"], "due_at": "2027-04-01T00:00:00Z"}}),
     ("asg_create_bad_sub_type", "POST", lambda t: f"/api/v1/courses/{t['course_id']}/assignments", "teacher",
@@ -337,4 +339,71 @@ for name, method, pfn, actor, jbfn in write_cases:
         write_same += 1
 
 print(f"writes: {write_same} same, {write_diffs} differ, {write_same + write_diffs} total")
-sys.exit(1 if (read_diffs or write_diffs) else 0)
+
+# ---------------------------------------------------------------------------
+# Part 3: HTML parity for `GET /courses/:course_id/assignments`
+# ---------------------------------------------------------------------------
+def fetch_html(base, path, pseudonym=None):
+    h = {"Host": "www.example.com", "Accept": "text/html", "X-Canvas-Test-Time-Frozen": "1"}
+    if pseudonym is not None:
+        h["X-Canvas-Test-Pseudonym"] = str(pseudonym)
+    req = urllib.request.Request(base + path, headers=h, method="GET")
+    try:
+        r = OPENER.open(req)
+        return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read().decode("utf-8", errors="replace")
+
+def extract_html_facts(html):
+    title = re.search(r"<title>(.*?)</title>", html, re.S)
+    body = re.search(r'<body class="([^"]*)"', html)
+    prefetch = re.search(r"window\.prefetched_xhrs.*?\n", html)
+    env_m = re.search(r"\bENV = (\{.*?\});\n", html)
+    env = json.loads(env_m.group(1)) if env_m else {}
+    # Strip volatile per-request keys (CSRF/session/asset hashes handled by shared layout)
+    env.pop("AUTHENTICITY_TOKEN", None)
+    return {
+        "title": title.group(1).strip() if title else None,
+        "body_class": body.group(1) if body else None,
+        "prefetch": prefetch.group(0).strip() if prefetch else None,
+        "has_hidden_div": '<div id="hidden"></div>' in html,
+        "has_keyboard_nav": '<div id="keyboard_navigation">' in html,
+        "has_student_view": "student_view/1" in html,
+        "env": env,
+    }
+
+html_cases = []
+for c in world["courses"][:6]:
+    c_str = str(c)
+    pool = sorted(set(enrolled.get(c_str, [])))
+    viewers = R.sample(pool, min(3, len(pool))) + R.sample(admins, min(1, len(admins)))
+    viewers = [v for v in dict.fromkeys(viewers) if v in logins]
+    for who in viewers:
+        html_cases.append((who, f"/courses/{c_str}/assignments"))
+
+html_same = html_diffs = 0
+for who, path in html_cases:
+    ps = logins[who]["pseudonym"]
+    a = fetch_html(rails, path, pseudonym=ps)
+    b = fetch_html(rust, path, pseudonym=ps)
+    probs = []
+    if a[0] != b[0]:
+        probs.append(f"status rails {a[0]} rust {b[0]}")
+    elif a[0] == 200:
+        fa, fb = extract_html_facts(a[2]), extract_html_facts(b[2])
+        for k in ("title", "body_class", "prefetch", "has_hidden_div", "has_keyboard_nav", "has_student_view"):
+            if fa[k] != fb[k]:
+                probs.append(f"{k}: rails {fa[k]!r} rust {fb[k]!r}")
+        ea, eb = fa["env"], fb["env"]
+        for k in sorted(set(ea) | set(eb)):
+            if ea.get(k) != eb.get(k):
+                probs.append(f"ENV[{k!r}]: rails {ea.get(k)!r} rust {eb.get(k)!r}")
+    if probs:
+        html_diffs += 1
+        if html_diffs <= 10:
+            print(f"HTML DIFF GET {who} {path}:\n  " + "\n  ".join(probs[:10]))
+    else:
+        html_same += 1
+
+print(f"html: {html_same} same, {html_diffs} differ, {html_same + html_diffs} total")
+sys.exit(1 if (read_diffs or write_diffs or html_diffs) else 0)

@@ -9,6 +9,7 @@
 mod api_crud;
 mod date_details;
 mod groups_api;
+mod index_page;
 mod overrides;
 
 use std::collections::HashMap;
@@ -65,8 +66,20 @@ pub fn routes() -> Router<AppState> {
             ported(get(group_assignments_index)),
         )
         .route(
+            "/courses/{course_id}/assignments",
+            ported(get(index_page::assignments_index)),
+        )
+        .route(
             "/courses/{course_id}/assignment_groups/reorder",
             ported(post(groups_api::reorder)),
+        )
+        .route(
+            "/courses/{course_id}/assignment_groups/{assignment_group_id}/reorder",
+            ported(post(groups_api::reorder_assignments)),
+        )
+        .route(
+            "/courses/{course_id}/assignment_groups/{assignment_group_id}/reorder.json",
+            ported(post(groups_api::reorder_assignments)),
         )
         // Assignments API (+ .json) & Extensions
         .route(

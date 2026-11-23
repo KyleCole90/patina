@@ -430,7 +430,7 @@ pub async fn reorder_assignment_groups(
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM assignment_groups \
          WHERE context_id = $1 AND context_type = 'Course' \
-         ORDER BY position NULLS LAST, id",
+         ORDER BY position",
     )
     .bind(course_id)
     .fetch_all(&mut *tx)
@@ -631,7 +631,8 @@ pub async fn ensure_default_assignment_group(
     now: NaiveDateTime,
 ) -> Result<AssignmentGroup, sqlx::Error> {
     let existing: Option<AssignmentGroup> = sqlx::query_as(
-        "SELECT id, name, position, group_weight, sis_source_id, integration_data, rules, context_id \
+        "SELECT id, name, position, group_weight, sis_source_id, integration_data, rules, \
+                context_id, context_type, workflow_state \
          FROM assignment_groups \
          WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted' \
          ORDER BY position NULLS LAST, id LIMIT 1",
@@ -1884,4 +1885,336 @@ pub async fn update_discussion_topic_dates(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// AssignmentGroupsController#reorder_assignments & AssignmentsController#index
+// ---------------------------------------------------------------------------
+
+/// Return `(id, assignment_group_id)` for active assignments in `course_id` matching `ids`.
+pub async fn active_assignment_groups_for_ids(
+    pool: &PgPool,
+    course_id: i64,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_group_id FROM assignments \
+         WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+           AND workflow_state <> 'deleted' AND id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether any assignment or quiz in `ids` has a `master_courses_child_content_tags` row.
+pub async fn any_blueprint_child_for_assignments(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM master_courses_child_content_tags \
+           WHERE (content_type = 'Assignment' AND content_id = ANY($1)) \
+              OR (content_type = 'Quizzes::Quiz' AND content_id IN ( \
+                    SELECT id FROM quizzes WHERE assignment_id = ANY($1) AND workflow_state <> 'deleted' \
+                 )) \
+         )",
+    )
+    .bind(ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Move assignments/quizzes in `order` into `target_group_id`, apply `acts_as_list#update_order`,
+/// touch affected groups, and return active assignment IDs in `target_group_id` ordered by
+/// `(position, due_at, title)`.
+pub async fn reorder_group_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    target_group_id: i64,
+    order: &[i64],
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let mut done_ids: Vec<i64> = Vec::new();
+    for &id in order {
+        if id > 0 && !done_ids.contains(&id) {
+            done_ids.push(id);
+        }
+    }
+
+    let mut group_ids: Vec<i64> = vec![target_group_id];
+    if !done_ids.is_empty() {
+        let src_groups: Vec<Option<i64>> = sqlx::query_scalar(
+            "SELECT DISTINCT assignment_group_id FROM assignments \
+             WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+               AND id = ANY($2)",
+        )
+        .bind(course_id)
+        .bind(&done_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        for gid in src_groups.into_iter().flatten() {
+            if !group_ids.contains(&gid) {
+                group_ids.push(gid);
+            }
+        }
+
+        // Move active assignments whose group differs.
+        sqlx::query(
+            "UPDATE assignments SET assignment_group_id = $1, updated_at = $2 \
+             WHERE context_id = $3 AND context_type = 'Course' AND type = 'Assignment' \
+               AND workflow_state <> 'deleted' AND id = ANY($4) \
+               AND (assignment_group_id IS NULL OR assignment_group_id <> $1)",
+        )
+        .bind(target_group_id)
+        .bind(now)
+        .bind(course_id)
+        .bind(&done_ids)
+        .execute(&mut *tx)
+        .await?;
+
+        // Move active quizzes whose group differs.
+        sqlx::query(
+            "UPDATE quizzes SET assignment_group_id = $1, updated_at = $2 \
+             WHERE context_id = $3 AND context_type = 'Course' \
+               AND workflow_state <> 'deleted' AND assignment_id = ANY($4) \
+               AND (assignment_group_id IS NULL OR assignment_group_id <> $1)",
+        )
+        .bind(target_group_id)
+        .bind(now)
+        .bind(course_id)
+        .bind(&done_ids)
+        .execute(&mut *tx)
+        .await?;
+
+        // `acts_as_list#update_order(order)` scoped to `assignment_group_id = target_group_id`.
+        let rows: Vec<(i64, Option<i32>)> = sqlx::query_as(
+            "SELECT id, position FROM assignments \
+             WHERE assignment_group_id = $1 AND type = 'Assignment' \
+             ORDER BY position NULLS LAST, due_at NULLS LAST, title NULLS LAST, id",
+        )
+        .bind(target_group_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let moving_positions: Vec<Option<i32>> = rows
+            .iter()
+            .filter(|(id, _)| done_ids.contains(id))
+            .map(|(_, pos)| *pos)
+            .collect();
+
+        for (id, cur_pos) in &rows {
+            let new_pos = if let Some(idx) = done_ids.iter().position(|&d| d == *id) {
+                Some((idx + 1) as i32)
+            } else if let Some(p) = *cur_pos {
+                let mut shifted = p;
+                for (i, mp) in moving_positions.iter().enumerate() {
+                    if let Some(mpos) = *mp {
+                        if p <= mpos {
+                            shifted = p + (moving_positions.len() - i) as i32;
+                            break;
+                        }
+                    }
+                }
+                Some(shifted)
+            } else {
+                None
+            };
+            if new_pos != *cur_pos {
+                sqlx::query("UPDATE assignments SET position = $1 WHERE id = $2")
+                    .bind(new_pos)
+                    .bind(*id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
+    }
+
+    sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = ANY($2)")
+        .bind(now)
+        .bind(&group_ids)
+        .execute(&mut *tx)
+        .await?;
+
+    let active_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM assignments \
+         WHERE assignment_group_id = $1 AND type = 'Assignment' AND workflow_state <> 'deleted' \
+         ORDER BY position, due_at, title",
+    )
+    .bind(target_group_id)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(active_ids)
+}
+
+/// Course fields needed by `assignments#index` HTML beyond `page_env_store::CourseEnvRow`.
+#[derive(Debug, Clone, FromRow)]
+pub struct CourseIndexMeta {
+    pub group_weighting_scheme: Option<String>,
+    pub grading_standard_id: Option<i64>,
+    pub enrollment_term_id: Option<i64>,
+}
+
+pub async fn course_index_meta(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<CourseIndexMeta>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT group_weighting_scheme, grading_standard_id, enrollment_term_id \
+         FROM courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// All `Assignment` IDs in a course (matching `@context.assignments` in `set_js_assignment_data`).
+pub async fn course_all_assignment_ids(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM assignments \
+         WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn active_assignment_count(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM assignments \
+         WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+           AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+pub async fn active_assignment_group_count(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM assignment_groups \
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+pub async fn observer_info(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<(bool, Vec<i64>), sqlx::Error> {
+    let has_been: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM public.enrollments \
+           WHERE course_id = $1 AND user_id = $2 \
+             AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    let observed: Vec<i64> = sqlx::query_scalar(
+        "SELECT associated_user_id FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND type = 'ObserverEnrollment' \
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+           AND associated_user_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok((has_been, observed))
+}
+
+/// Whether any active `post_grades` LTI tool is installed for the course or account chain.
+pub async fn has_post_grades_lti_tool(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM context_external_tools \
+           WHERE workflow_state <> 'deleted' \
+             AND ((context_type = 'Course' AND context_id = $1) \
+                  OR (context_type = 'Account' AND context_id = ANY($2))) \
+             AND settings LIKE '%post_grades%' \
+         )",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether any non-void `quiz_lti` external tool exists for the course or account chain.
+pub async fn has_quiz_lti_tool(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM context_external_tools \
+           WHERE workflow_state <> 'deleted' \
+             AND ((context_type = 'Course' AND context_id = $1) \
+                  OR (context_type = 'Account' AND context_id = ANY($2))) \
+             AND (tool_id = 'Quizzes 2' OR settings LIKE '%quiz_lti%') \
+             AND COALESCE(url, '') <> 'http://void.url.inseng.net' \
+         )",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether any account in the chain has a `default_grading_standard_id` configured.
+pub async fn account_chain_has_default_grading_standard(
+    pool: &PgPool,
+    account_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    if account_ids.is_empty() {
+        return Ok(false);
+    }
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM accounts \
+           WHERE id = ANY($1) AND grading_standard_id IS NOT NULL \
+         )",
+    )
+    .bind(account_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
 }
