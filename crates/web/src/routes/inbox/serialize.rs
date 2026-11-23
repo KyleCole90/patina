@@ -274,11 +274,11 @@ pub async fn conversation_message_json(
             .unwrap_or(Value::Null),
     );
     obj.insert("body".into(), json!(body));
+    obj.insert("generated".into(), json!(msg.generated));
     obj.insert("author_id".into(), json!(msg.author_id));
-    obj.insert("generated".into(), json!(msg.generated.unwrap_or(false)));
-    obj.insert("media_comment".into(), Value::Null);
     obj.insert("forwarded_messages".into(), Value::Array(forwarded_json));
     obj.insert("attachments".into(), json!([]));
+    obj.insert("media_comment".into(), Value::Null);
     obj.insert("participating_user_ids".into(), json!(participating));
     Ok(Value::Object(obj))
 }
@@ -862,10 +862,13 @@ pub async fn conversation_json(
         }
         if opts.include_participant_contexts {
             let empty = CommonContexts::empty();
-            let cc = ab
-                .as_ref()
-                .and_then(|a| a.cache.get(&u.id))
-                .unwrap_or(&empty);
+            let cc = if u.id == me {
+                &empty
+            } else {
+                ab.as_ref()
+                    .and_then(|a| a.cache.get(&u.id))
+                    .unwrap_or(&empty)
+            };
             uo.insert("common_courses".into(), common_map_json(&cc.courses));
             uo.insert("common_groups".into(), common_map_json(&cc.groups));
         }

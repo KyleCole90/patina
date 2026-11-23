@@ -386,8 +386,9 @@ impl AddressBook {
         let missing: Vec<i64> = user_ids
             .iter()
             .copied()
-            .filter(|id| !self.cache.contains_key(id))
+            .filter(|id| *id != self.me && !self.cache.contains_key(id))
             .collect();
+        self.cache.entry(self.me).or_insert_with(CommonContexts::empty);
         if missing.is_empty() {
             return Ok(());
         }

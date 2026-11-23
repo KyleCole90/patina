@@ -564,9 +564,8 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
                     "errors": {
                         "subject": [{
                             "attribute": "subject",
-                            "type": "too_long",
                             "message": "is too long (maximum is 255 characters)",
-                            "options": { "count": 255 }
+                            "type": "too_long"
                         }]
                     }
                 }),
@@ -975,7 +974,7 @@ pub async fn destroy(call: Call, raw_id: String, lang: Option<String>) -> Outcom
     let now = call.ctx.clock.now_naive();
     inbox_store::soft_delete_message_participants(pool, conv_id, me, None, now).await?;
 
-    cp.tags = None;
+    cp.tags = Some(String::new());
     if cp.workflow_state == "unread" {
         cp.workflow_state = "read".into();
     }
@@ -2727,7 +2726,7 @@ async fn recalculate_cached_data(
                 .and_then(|m| m.created_at)
         };
     } else {
-        cp.tags = None;
+        cp.tags = Some(String::new());
         if cp.workflow_state == "unread" {
             cp.workflow_state = "read".into();
         }
