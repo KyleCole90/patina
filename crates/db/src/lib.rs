@@ -8,6 +8,7 @@ pub mod chrome_counts;
 pub mod config;
 pub mod developer_keys;
 pub mod dev_keys_store;
+pub mod eportfolios;
 pub mod feature_flags;
 pub mod grants;
 pub mod grading_config_rows;
