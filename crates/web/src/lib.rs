@@ -9,6 +9,7 @@ pub mod file_store;
 pub mod page;
 mod policy_flags;
 pub mod proxy;
+pub mod redirect;
 mod routes;
 pub mod session;
 
