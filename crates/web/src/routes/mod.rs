@@ -46,6 +46,7 @@ pub fn table() -> Router<AppState> {
         .merge(accessibility::routes())
         .merge(ff::routes())
         .merge(jobs::routes())
+        .merge(sis_jobs::routes())
         .merge(polls_ai::routes())
 }
 
