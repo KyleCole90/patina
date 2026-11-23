@@ -107,7 +107,7 @@ pub const BRAND_ACCOUNT_FEATURES: &[&str] = &["discussion_checkpoints", "embedde
 const OTHER_SITE_ADMIN_FLAGS: &[&str] = &["confetti_branding"];
 const OTHER_ROOT_FLAGS: &[&str] = &[
     "k12", "ada_chatbot", "discussions_reporting", "new_user_tutorial", "full_width_everywhere",
-    "responsive_student_grades_page", "eportfolio_deprecation_notice",
+    "responsive_student_grades_page", "eportfolio_deprecation_notice", "javascript_csp",
 ];
 const USER_FLAGS: &[&str] = &[
     "high_contrast", "use_dyslexic_font", "auto_show_cc", "disable_celebrations",
@@ -211,15 +211,6 @@ impl Shell {
             },
         )
         .await?;
-        // `brand_config_account`: the root, unless the user's associations
-        // reach below it (`BrandAccountChainResolver`)
-        if facts
-            .user_accounts
-            .iter()
-            .any(|&(u, a, _)| u == UserId(me) && a != AccountId(root.id))
-        {
-            return Err(Fallback("brand account below the root"));
-        }
         if facts.observation_links.iter().any(|&(o, _)| o == UserId(me)) {
             return Err(Fallback("observer links"));
         }
@@ -245,6 +236,31 @@ impl Shell {
             }
             if owner == Owner::User {
                 user_target = Some(target);
+            }
+        }
+        if flags[&(Owner::Root, "javascript_csp")] {
+            return Err(Fallback("javascript_csp"));
+        }
+        // `brand_config_account`: `any_brand_config` and `javascript_csp` are
+        // false, so a subaccount of `root` differs from `root` only if one of
+        // `BRAND_ACCOUNT_FEATURES` differs on it.
+        for &(u, a, _) in &facts.user_accounts {
+            if u != UserId(me) || a == AccountId(root.id) {
+                continue;
+            }
+            let Some(acc) = facts.accounts.get(&a) else {
+                return Err(Fallback("brand account below the root"));
+            };
+            if acc.root != Some(AccountId(root.id)) {
+                return Err(Fallback("brand account below the root"));
+            }
+            let Some(target) = Target::load(&env, ContextRef::Account(a.0)).await? else {
+                return Err(Fallback("brand account below the root"));
+            };
+            for &name in BRAND_ACCOUNT_FEATURES {
+                if env.feature_enabled(&target, name).await? != flags[&(Owner::Root, name)] {
+                    return Err(Fallback("brand account below the root"));
+                }
             }
         }
         let user_target = user_target.expect("loaded above");
