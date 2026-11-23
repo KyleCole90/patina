@@ -6,6 +6,7 @@ mod chrome;
 mod courses;
 mod context_pages;
 mod dev_keys;
+mod enrollments;
 mod eportfolios;
 mod feature_flags;
 mod grading_config;
