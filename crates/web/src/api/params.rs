@@ -3,7 +3,18 @@
 //! (`a=1&a=2` keeps the last, `a[]=1&a[]=2` is a list, `a[b]=1` a hash,
 //! `a[][b]=1` a list of hashes); a JSON body keeps its types.
 
+use indexmap::IndexMap;
+
 use super::paginate::ruby_to_i;
+
+/// `Rack::Utils.param_depth_limit`: deeper keys raise `ParamsTooDeepError`.
+const DEPTH_LIMIT: usize = 32;
+/// `RACK_QUERY_PARSER_PARAMS_LIMIT`'s default: more pairs raise `QueryLimitError`.
+const PARAMS_LIMIT: usize = 4096;
+/// `JSON.parse`'s `max_nesting`.
+const JSON_DEPTH_LIMIT: usize = 100;
+
+type Hash = IndexMap<String, Param>;
 
 /// One value in `params`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,7 +25,7 @@ pub enum Param {
     Bool(bool),
     Null,
     List(Vec<Param>),
-    Hash(Vec<(String, Param)>),
+    Hash(Hash),
 }
 
 impl Param {
@@ -31,7 +42,7 @@ impl Param {
     /// `hash[key]`, for a hash.
     pub fn get(&self, key: &str) -> Option<&Param> {
         match self {
-            Param::Hash(h) => h.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            Param::Hash(h) => h.get(key),
             _ => None,
         }
     }
@@ -55,43 +66,40 @@ pub struct Params {
     /// `request.query_parameters` as raw pairs, for [`Params::to_query`].
     query: Vec<(String, String)>,
     /// `params`: the body's tree with the query's keys over it.
-    tree: Vec<(String, Param)>,
+    tree: Hash,
     /// A key Rack refuses (`a=1&a[b]=2`); Rails answers 400.
     malformed: bool,
 }
 
 impl Params {
-    pub fn from_query(query: &str) -> Params {
-        let query: Vec<(String, String)> = form_urlencoded::parse(query.as_bytes())
+    pub fn from_query(raw: &str) -> Params {
+        let query: Vec<(String, String)> = form_urlencoded::parse(raw.as_bytes())
             .map(|(k, v)| (k.into_owned(), v.into_owned()))
             .collect();
-        let mut tree = Vec::new();
-        let malformed = !query.iter().all(|(k, v)| rack_insert(&mut tree, k, v));
+        let mut tree = Hash::new();
+        let malformed = !rack_parse(&mut tree, raw_count(raw.as_bytes()), query.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         Params { query, tree, malformed }
     }
 
     /// Adds an `application/x-www-form-urlencoded` body.
     pub fn with_form(self, body: &[u8]) -> Params {
-        let mut tree = Vec::new();
-        let ok = form_urlencoded::parse(body).all(|(k, v)| rack_insert(&mut tree, &k, &v));
+        let mut tree = Hash::new();
+        let pairs: Vec<_> = form_urlencoded::parse(body).collect();
+        let ok = rack_parse(&mut tree, raw_count(body), pairs.iter().map(|(k, v)| (k.as_ref(), v.as_ref())));
         self.under(tree, ok)
     }
 
     /// Adds a JSON object body.
     pub fn with_json(self, body: serde_json::Map<String, serde_json::Value>) -> Params {
+        let ok = 1 + body.values().map(nesting).max().unwrap_or(0) <= JSON_DEPTH_LIMIT;
         let tree = body.into_iter().map(|(k, v)| (k, Param::from_json(v))).collect();
-        self.under(tree, true)
+        self.under(tree, ok)
     }
 
     /// `request_parameters.merge(query_parameters)`: a query key replaces
     /// the body's whole value.
-    fn under(mut self, mut body: Vec<(String, Param)>, ok: bool) -> Params {
-        for (k, v) in std::mem::take(&mut self.tree) {
-            match body.iter_mut().find(|(b, _)| *b == k) {
-                Some(slot) => slot.1 = v,
-                None => body.push((k, v)),
-            }
-        }
+    fn under(mut self, mut body: Hash, ok: bool) -> Params {
+        body.extend(std::mem::take(&mut self.tree));
         self.tree = body;
         self.malformed |= !ok;
         self
@@ -108,7 +116,7 @@ impl Params {
         if segs.iter().any(|s| s.is_empty()) {
             return None;
         }
-        let mut at = self.tree.iter().find(|(k, _)| *k == segs[0]).map(|(_, v)| v)?;
+        let mut at = self.tree.get(segs[0])?;
         for s in &segs[1..] {
             at = at.get(s)?;
         }
@@ -199,29 +207,46 @@ fn segments(name: &str) -> Option<Vec<&str>> {
     Some(out)
 }
 
+/// The pairs Rack counts: `split(/& */)` pieces, trailing empties dropped.
+fn raw_count(raw: &[u8]) -> usize {
+    let n = raw.split(|&b| b == b'&').count();
+    let trailing = raw.iter().rev().take_while(|&&b| b == b'&').count();
+    n.saturating_sub(trailing)
+}
+
+/// Rack's `parse_nested_query`: false when Rack would raise.
+fn rack_parse<'a>(tree: &mut Hash, raw: usize, pairs: impl Iterator<Item = (&'a str, &'a str)>) -> bool {
+    if raw > PARAMS_LIMIT {
+        return false;
+    }
+    let mut count = 0;
+    for (k, v) in pairs {
+        count += 1;
+        if count > PARAMS_LIMIT || !rack_insert(tree, k, v) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Rack's `normalize_params` for one form pair. False when Rack would raise.
-fn rack_insert(tree: &mut Vec<(String, Param)>, key: &str, value: &str) -> bool {
+fn rack_insert(tree: &mut Hash, key: &str, value: &str) -> bool {
     match segments(key) {
         Some(segs) if segs[0].is_empty() => true,
+        // each named level is one `_normalize_params` call
+        Some(segs) if segs.iter().filter(|s| !s.is_empty()).count() > DEPTH_LIMIT => false,
         Some(segs) => insert(tree, &segs, value),
         None => false,
     }
 }
 
-fn insert(hash: &mut Vec<(String, Param)>, segs: &[&str], value: &str) -> bool {
+fn insert(hash: &mut Hash, segs: &[&str], value: &str) -> bool {
     let (k, rest) = (segs[0], &segs[1..]);
-    let slot = match hash.iter().position(|(h, _)| h == k) {
-        Some(i) => &mut hash[i].1,
-        None => {
-            let fresh = match rest.first() {
-                None => Param::Null,
-                Some(&"") => Param::List(vec![]),
-                Some(_) => Param::Hash(vec![]),
-            };
-            hash.push((k.to_string(), fresh));
-            &mut hash.last_mut().expect("pushed").1
-        }
-    };
+    let slot = hash.entry(k.to_string()).or_insert_with(|| match rest.first() {
+        None => Param::Null,
+        Some(&"") => Param::List(vec![]),
+        Some(_) => Param::Hash(Hash::new()),
+    });
     match (rest.first(), slot) {
         (None, slot) => {
             *slot = Param::Str(value.to_string());
@@ -236,7 +261,7 @@ fn insert(hash: &mut Vec<(String, Param)>, segs: &[&str], value: &str) -> bool {
             match items.last_mut() {
                 Some(Param::Hash(last)) if !has_path(last, child) => insert(last, child, value),
                 _ => {
-                    let mut h = Vec::new();
+                    let mut h = Hash::new();
                     let ok = insert(&mut h, child, value);
                     items.push(Param::Hash(h));
                     ok
@@ -249,13 +274,11 @@ fn insert(hash: &mut Vec<(String, Param)>, segs: &[&str], value: &str) -> bool {
 }
 
 /// `params_hash_has_key?`: a path with a list in it never matches.
-fn has_path(hash: &[(String, Param)], segs: &[&str]) -> bool {
+fn has_path(hash: &Hash, segs: &[&str]) -> bool {
     if segs.iter().any(|s| s.is_empty()) {
         return false;
     }
-    let Some(mut at) = hash.iter().find(|(k, _)| k == segs[0]).map(|(_, v)| v) else {
-        return false;
-    };
+    let Some(mut at) = hash.get(segs[0]) else { return false };
     for s in &segs[1..] {
         match at.get(s) {
             Some(v) => at = v,
@@ -263,6 +286,15 @@ fn has_path(hash: &[(String, Param)], segs: &[&str]) -> bool {
         }
     }
     true
+}
+
+/// How many arrays and objects `v` nests, itself included.
+fn nesting(v: &serde_json::Value) -> usize {
+    match v {
+        serde_json::Value::Array(a) => 1 + a.iter().map(nesting).max().unwrap_or(0),
+        serde_json::Value::Object(o) => 1 + o.values().map(nesting).max().unwrap_or(0),
+        _ => 0,
+    }
 }
 
 /// `CGI.escape`.
@@ -316,5 +348,34 @@ mod tests {
         let p = Params::from_query("").with_json(body.as_object().unwrap().clone());
         assert_eq!((p.get("n"), p.get("t"), p.list("l")), (Some("1.5"), Some("true"), vec!["x"]));
         assert!(p.has("z") && p.get("z").is_none());
+    }
+
+    fn deep(levels: usize) -> String {
+        format!("a{}=1", "[b]".repeat(levels - 1))
+    }
+
+    #[test]
+    fn enforces_racks_limits() {
+        // depth: 32 named levels parse, 33 raise ParamsTooDeepError
+        assert!(!Params::from_query(&deep(32)).malformed());
+        assert!(Params::from_query(&deep(33)).malformed());
+        assert!(Params::from_query("").with_form(deep(10_000).as_bytes()).malformed());
+        // `[]` levels don't count toward the depth
+        assert!(!Params::from_query(&format!("{}[][c]=1", &deep(31)[..deep(31).len() - 2])).malformed());
+        // count: 4096 pairs parse, 4097 raise QueryLimitError
+        let wide = |n: usize| (0..n).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join("&");
+        let p = Params::from_query(&wide(4096));
+        assert!(!p.malformed() && p.get("k4095") == Some("v"));
+        assert!(Params::from_query(&wide(4097)).malformed());
+        assert!(Params::from_query("").with_form(wide(200_000).as_bytes()).malformed());
+        // JSON: 100 levels parse, 101 is past JSON.parse's max_nesting
+        let nested = |n: usize| {
+            let v: serde_json::Value = serde_json::from_str(&format!("{}1{}", "[".repeat(n - 1), "]".repeat(n - 1))).unwrap();
+            let mut m = serde_json::Map::new();
+            m.insert("a".into(), v);
+            Params::from_query("").with_json(m)
+        };
+        assert!(!nested(100).malformed());
+        assert!(nested(101).malformed());
     }
 }
