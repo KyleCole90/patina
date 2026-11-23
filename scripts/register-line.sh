@@ -11,6 +11,15 @@ cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
 exec 9>/tmp/rust-port-register.lock
 flock 9
 grep -qxF -- "$line" "$file" && { echo "already present: $line"; exit 0; }
+# A module line must point at a committed file, or the shared build breaks
+# for every other worker until it lands.
+if [[ $line =~ ^[[:space:]]*(pub(\([a-z]+\))?[[:space:]]+)?mod[[:space:]]+([a-z0-9_]+)\; ]]; then
+  m=${BASH_REMATCH[3]} d=$(dirname "$file")
+  [[ $(basename "$file") =~ ^(lib|mod|main)\.rs$ ]] || d="$d/$(basename "$file" .rs)"
+  if ! git ls-files --error-unmatch "$d/$m.rs" >/dev/null 2>&1 && ! git ls-files --error-unmatch "$d/$m/mod.rs" >/dev/null 2>&1; then
+    echo "refusing: commit $d/$m.rs (or $d/$m/mod.rs) first"; exit 1
+  fi
+fi
 if ! git diff --quiet -- "$file" || ! git diff --cached --quiet -- "$file"; then
   echo "refusing: $file has uncommitted changes"; git diff --stat -- "$file"; exit 1
 fi
