@@ -28,7 +28,7 @@ def classify(method, path):
         return f"{method} /api/v1/courses/:id/users/:uid"
     if re.match(r"^/api/v1/courses/[^/]+/(users|search_users)$", p):
         return f"{method} /api/v1/courses/:id/users"
-    if re.match(r"^/api/v1/courses/[^/]+/(students|recent_students|student_view_student|content_share_users|link_validation|activity_stream|todo|effective_due_dates|bulk_user_progress|permissions|preview_html|reset_content)$", p):
+    if re.match(r"^/api/v1/courses/[^/]+/(students|recent_students|student_view_student|content_share_users|link_validation|activity_stream|todo|effective_due_dates|bulk_user_progress|permissions|preview_html|reset_content|ping)$", p):
         tail = p.rsplit("/", 1)[1]
         return f"{method} /api/v1/courses/:id/{tail}"
     if re.match(r"^/api/v1/courses/[^/]+/convert_tag_overrides/status$", p):

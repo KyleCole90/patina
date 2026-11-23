@@ -37,6 +37,17 @@ docker exec "${ENV_ARGS[@]}" -e RAILS_ENV=test -e DISABLE_SPRING=1 -e PARALLEL_I
   bash -c "cd /usr/src/app && bin/rails runner rust/scripts/courses/setup.rb" >"tmp/courses/setup-$SLOT.log" 2>&1 || { cat "tmp/courses/setup-$SLOT.log" >&2; exit 1; }
 grep '^{' "tmp/courses/setup-$SLOT.log" >"$SETUP"
 
+slot_env="-e PARALLEL_INDEX=$((SLOT + 1)) -e CANVAS_DATABASE_TEST=$DB"
+mounts="-v $PWD/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro -v /usr/src/app/log"
+export CANVAS_TEST_SERVER_NAME="canvas-test-server-$SLOT"
+export CANVAS_TEST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true $mounts"
+export CANVAS_RUST_SERVER_NAME="canvas-rust-test-server-$SLOT"
+export CANVAS_RUST_UPSTREAM="http://canvas-test-server-$SLOT:3000"
+export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true"
+export CANVAS_RUST_BIN="${CANVAS_RUST_BIN:-tmp/courses/canvas-server}"
+rust/scripts/rails-test-server.sh >/dev/null
+rust/scripts/rust-test-server.sh >/dev/null
+
 RAILS_URL="http://$(ip canvas-test-server-$SLOT):3000"
 RUST_URL="http://$(ip canvas-rust-test-server-$SLOT):3000"
 

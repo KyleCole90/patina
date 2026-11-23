@@ -1605,8 +1605,8 @@ fn syllabus_a11y_scan_json(
     }
     let mut h = Map::new();
     h.insert("id".into(), json!(scan.id));
-    h.insert("resource_id".into(), json!(scan.course_id));
-    h.insert("resource_type".into(), json!("Syllabus"));
+    h.insert("resource_id".into(), Value::Null);
+    h.insert("resource_type".into(), Value::Null);
     h.insert("resource_name".into(), json!(scan.resource_name));
     h.insert(
         "resource_workflow_state".into(),

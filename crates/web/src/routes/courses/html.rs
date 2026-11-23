@@ -8,8 +8,9 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_db::courses_rows as cdb;
+use canvas_db::feature_flags::ContextRef;
 use canvas_db::page_env_store as pedb;
-use canvas_flags::Env as FlagEnv;
+use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, UserId};
@@ -23,7 +24,7 @@ use crate::page::env_helpers::{
 };
 use crate::page::nav::{Crumb, TAB_PEOPLE};
 use crate::page::rce::ToolContext;
-use crate::page::{self, CourseShell, Owner, Page, Req, Shell};
+use crate::page::{self, CourseShell, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 const LINK_VALIDATOR_RIGHTS: &[&str] = &[
@@ -126,6 +127,23 @@ fn parse_course_id(raw: &str) -> Result<i64, Fallback> {
     Ok(gid.0)
 }
 
+async fn root_flag_enabled(req: &Req, shell: &Shell, name: &str) -> Result<bool, Fallback> {
+    let fenv = FlagEnv {
+        pool: req.ctx.app.db.default_pool(),
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let target = FlagTarget::load(&fenv, ContextRef::Account(shell.root.id))
+        .await
+        .map_err(|_| Fallback("feature flag target load"))?
+        .ok_or(Fallback("feature flag target missing"))?;
+    fenv.feature_enabled(&target, name)
+        .await
+        .map_err(|_| Fallback("feature flag lookup"))
+}
+
 async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
@@ -145,6 +163,7 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
             .await?
             .and_then(|s| s.parse().ok())
             .unwrap_or(2000.0);
+    let confetti = root_flag_enabled(&req, &shell, "confetti_for_valid_links").await?;
 
     let course_name = ctx.course.name.clone().unwrap_or_default();
     let mut env = Map::new();
@@ -154,10 +173,7 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
     );
     env.insert("validation_poll_timeout".into(), json!(poll_timeout));
     env.insert("validation_poll_timeout_initial".into(), json!(poll_timeout_initial));
-    env.insert(
-        "VALIDATION_CONFETTI_ENABLED".into(),
-        json!(shell.flag(Owner::Root, "confetti_for_valid_links")),
-    );
+    env.insert("VALIDATION_CONFETTI_ENABLED".into(), json!(confetti));
 
     let content = concat!(
         "<div id=\"link_validator\">\n",
@@ -193,7 +209,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     if !ctx.tab_enabled(TAB_PEOPLE) {
         return Err(Fallback("people tab disabled"));
     }
-    if shell.flag(Owner::Root, "people_page_modernization") {
+    if root_flag_enabled(&req, &shell, "people_page_modernization").await? {
         return Err(Fallback("people_page_modernization"));
     }
 
