@@ -31,6 +31,7 @@ mod enrollment;
 mod course_section;
 mod group;
 mod group_membership;
+pub mod wiki_page;
 
 pub use overrides::{Applies, PermContext};
 pub use rules::{Model, ObjKey, Rule};
