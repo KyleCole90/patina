@@ -72,6 +72,12 @@ pub async fn rollups_html_route(
         .to_string();
     let wants_csv = accept.contains("text/csv") || req.uri().path().ends_with(".csv");
     api::serve(app, req, move |call| async move {
+        if !matches!(
+            call.ctx.login.as_ref().map(|l| &l.source),
+            Some(crate::Source::Session)
+        ) {
+            return Err(Fallback("web outcome_rollups non-session auth"));
+        }
         if wants_csv || call.params.get("format") == Some("csv") {
             return Err(Fallback("outcome_rollups CSV export"));
         }
@@ -317,6 +323,9 @@ async fn setup_outcome_results(
     };
     let course = ctx.course().unwrap().clone();
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    if me.is_none() {
+        return Ok(Err(unauthorized(call)));
+    }
     let mut scope = scope_for_context(&ctx, me);
     let mut perm = Perm::load(call, scope.clone(), &OutcomesRubricsScope::default()).await?;
     let pool = call.ctx.app.db.default_pool();
@@ -1466,6 +1475,7 @@ async fn build_linked_collections(
                         o_can_edit,
                         can_unlink,
                         assessed.contains(&outcome.id),
+                        assessed.contains(&outcome.id),
                         &opts,
                         true,
                     )?);
@@ -2058,12 +2068,12 @@ async fn index_action(call: Call, raw_course_id: String) -> Outcome {
         let mut m = Map::new();
         m.insert("id".into(), json!(r.id));
         m.insert(
-            "mastery".into(),
-            r.mastery.map(|b| json!(b)).unwrap_or(Value::Null),
-        );
-        m.insert(
             "score".into(),
             r.score.map(json_number_f64).unwrap_or(Value::Null),
+        );
+        m.insert(
+            "mastery".into(),
+            r.mastery.map(|b| json!(b)).unwrap_or(Value::Null),
         );
         m.insert(
             "possible".into(),

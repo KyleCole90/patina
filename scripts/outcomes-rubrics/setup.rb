@@ -22,18 +22,19 @@ def make_user(root, name, email)
   [u, tok.full_token, p.id]
 end
 
-site_admin_user, site_admin_tok, _ = make_user(root, "OR Site Admin", "or_siteadmin@example.com")
+site_admin_user, site_admin_tok, site_admin_pid = make_user(root, "OR Site Admin", "or_siteadmin@example.com")
 Account.site_admin.account_users.create!(user: site_admin_user)
 
-admin, admin_tok, _ = make_user(root, "OR Admin", "or_admin@example.com")
+admin, admin_tok, admin_pid = make_user(root, "OR Admin", "or_admin@example.com")
 root.account_users.create!(user: admin)
 
-teacher, teacher_tok, _ = make_user(root, "OR Teacher", "or_teacher@example.com")
-student1, student1_tok, _ = make_user(root, "OR Student One", "or_student1@example.com")
-student2, student2_tok, _ = make_user(root, "OR Student Two", "or_student2@example.com")
-outsider, outsider_tok, _ = make_user(root, "OR Outsider", "or_outsider@example.com")
+teacher, teacher_tok, teacher_pid = make_user(root, "OR Teacher", "or_teacher@example.com")
+student1, student1_tok, student1_pid = make_user(root, "OR Student One", "or_student1@example.com")
+student2, student2_tok, student2_pid = make_user(root, "OR Student Two", "or_student2@example.com")
+outsider, outsider_tok, outsider_pid = make_user(root, "OR Outsider", "or_outsider@example.com")
 
 c1 = Course.create!(name: "Outcomes 101", account: sub_acct, workflow_state: "available")
+c1.enable_feature!(:enhanced_rubrics)
 sec1 = c1.course_sections.create!(name: "Section A")
 sec2 = c1.course_sections.create!(name: "Section B")
 c1.enroll_teacher(teacher, enrollment_state: "active", section: sec1)
@@ -360,6 +361,10 @@ puts JSON.pretty_generate(
   teacher_id: teacher.id,
   student1_id: student1.id,
   student2_id: student2.id,
+  admin_pid: admin_pid,
+  teacher_pid: teacher_pid,
+  student1_pid: student1_pid,
+  outsider_pid: outsider_pid,
   global_root_id: global_root.id,
   acct_root_id: acct_root.id,
   sub_acct_root_id: sub_acct_root.id,

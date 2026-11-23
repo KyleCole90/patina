@@ -12,6 +12,7 @@
 //! - `LiveAssessments::{Assessments,Results}Controller` (`index`, `create`)
 
 mod common;
+mod html;
 mod live_assessments;
 mod lmgb;
 mod outcome_groups;
@@ -146,4 +147,10 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/live_assessments/{assessment_id}/results",
             ported(get(la::results_index).post(la::results_create)),
         )
+        // HTML pages: OutcomesController#index & RubricsController#{index,show} (5 routes, 154 reqs)
+        .route("/courses/{course_id}/outcomes", ported(get(html::course_outcomes_index)))
+        .route("/accounts/{account_id}/outcomes", ported(get(html::account_outcomes_index)))
+        .route("/courses/{course_id}/rubrics", ported(get(html::course_rubrics_index)))
+        .route("/accounts/{account_id}/rubrics", ported(get(html::account_rubrics_index)))
+        .route("/courses/{course_id}/rubrics/{id}", ported(get(html::course_rubrics_show)))
 }

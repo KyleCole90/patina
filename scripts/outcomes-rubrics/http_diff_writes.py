@@ -27,24 +27,24 @@ def req(base, method, path, token, body=None, content_type="application/json"):
         resp = e
     return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
 
-def normalize(obj, id_map):
+def normalize(obj, id_map, parent_key=None):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
             if k in ("created_at", "updated_at", "assessed_at"):
                 out[k] = "<TS>"
             elif k == "id" and isinstance(v, (int, str)) and str(v).isdigit():
-                out[k] = id_map.setdefault(("id", str(v)), f"<ID{len(id_map)+1}>")
+                out[k] = id_map.setdefault((parent_key, str(v)), f"<{parent_key or 'ID'}{len(id_map)+1}>")
             elif isinstance(v, str) and any(p in v for p in ("/outcome_groups/", "/outcomes/", "/live_assessments/")):
                 s = re.sub(r'/outcome_groups/\d+', '/outcome_groups/<ID>', v)
                 s = re.sub(r'/outcomes/\d+', '/outcomes/<ID>', s)
                 s = re.sub(r'/live_assessments/\d+', '/live_assessments/<ID>', s)
                 out[k] = s
             else:
-                out[k] = normalize(v, id_map)
+                out[k] = normalize(v, id_map, k)
         return out
     if isinstance(obj, list):
-        return [normalize(x, id_map) for x in obj]
+        return [normalize(x, id_map, parent_key) for x in obj]
     return obj
 
 s = setup

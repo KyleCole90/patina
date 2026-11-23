@@ -336,38 +336,56 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
 
     // Calculation method & int logic matching before_validation callbacks
     let root_for_ff = match (outcome.context_type.as_deref(), outcome.context_id) {
-        (Some("Account"), Some(aid)) => perm.facts.accounts.get(&AccountId(aid)).and_then(|a| a.root).map(|r| r.0).unwrap_or(aid),
-        (Some("Course"), Some(cid)) => perm.facts.courses.get(&CourseId(cid)).map(|c| c.root_account.0).unwrap_or(call.ctx.domain_root_account.id),
+        (Some("Account"), Some(aid)) => perm
+            .facts
+            .accounts
+            .get(&AccountId(aid))
+            .and_then(|a| a.root)
+            .map(|r| r.0)
+            .filter(|&r| r != 0)
+            .unwrap_or(aid),
+        (Some("Course"), Some(cid)) => perm
+            .facts
+            .courses
+            .get(&CourseId(cid))
+            .map(|c| c.root_account.0)
+            .unwrap_or(call.ctx.domain_root_account.id),
         _ => call.ctx.domain_root_account.id,
     };
     let new_decaying_ff = perm
         .account_feature_enabled(root_for_ff, "outcomes_new_decaying_average_calculation")
         .await?;
 
-    let method_provided = call.params.has("calculation_method");
-    let int_provided = call.params.has("calculation_int");
-    let mut calc_method = if method_provided {
-        call.params.get("calculation_method").unwrap_or("").to_string()
-    } else {
-        outcome
-            .calculation_method
-            .clone()
-            .unwrap_or_else(|| {
-                if new_decaying_ff {
-                    "standard_decaying_average".to_string()
+    let method_param_opt = if call.params.has("calculation_method") {
+        match call.params.value("calculation_method") {
+            None | Some(Param::Null) => Some(None),
+            Some(v) => {
+                let s = v.text().unwrap_or("");
+                if s.is_empty() {
+                    Some(None)
                 } else {
-                    "decaying_average".to_string()
+                    Some(Some(s.to_string()))
                 }
-            })
+            }
+        }
+    } else {
+        None
     };
-    // adjust_calculation_method
-    if new_decaying_ff && calc_method == "weighted_average" {
-        calc_method = "decaying_average".to_string();
-    } else if !new_decaying_ff && calc_method == "standard_decaying_average" {
-        calc_method = "decaying_average".to_string();
-    }
-    let method_changed = Some(calc_method.as_str()) != outcome.calculation_method.as_deref();
-
+    let int_provided = call.params.has("calculation_int");
+    let raw_calc_method: Option<String> = match method_param_opt {
+        Some(opt) => opt,
+        None => outcome.calculation_method.clone(),
+    };
+    let mut calc_method_opt = raw_calc_method.map(|m| {
+        if new_decaying_ff && m == "weighted_average" {
+            "decaying_average".to_string()
+        } else if !new_decaying_ff && m == "standard_decaying_average" {
+            "decaying_average".to_string()
+        } else {
+            m
+        }
+    });
+    let mut method_changed = calc_method_opt.as_deref() != outcome.calculation_method.as_deref();
     let mut calc_int = if int_provided {
         parse_optional_i16_param(call.params.value("calculation_int"))
     } else {
@@ -375,52 +393,70 @@ async fn update_action(call: Call, raw_id: String) -> Outcome {
     };
     let int_changed = calc_int != outcome.calculation_int;
 
-    if !method_changed && outcome.calculation_int.is_none() && !int_provided {
-        calc_int = default_calculation_int(&calc_method);
+    // infer_default_calculation_method: when !calculation_method_changed?, default nil method/int
+    if !method_changed {
+        if calc_method_opt.is_none() {
+            calc_method_opt = Some(if new_decaying_ff {
+                "standard_decaying_average".to_string()
+            } else {
+                "decaying_average".to_string()
+            });
+            method_changed = true;
+        }
+        if calc_int.is_none() && !int_provided {
+            calc_int = default_calculation_int(calc_method_opt.as_deref().unwrap_or(""));
+        }
     }
+    let calc_method = calc_method_opt.unwrap_or_default();
     if method_changed && (!int_changed || matches!(calc_method.as_str(), "highest" | "latest")) {
         calc_int = default_calculation_int(&calc_method);
     }
 
-    // Validations
+    // Validations (Canvas ActiveModel::Errors JSON shape: {"errors": {attr: [{attribute, type, message}]}})
     let mut errors = Map::new();
+    let mut add_err = |field: &str, msg: String| {
+        let entry = json!({ "attribute": field, "type": msg, "message": msg });
+        match errors.get_mut(field).and_then(Value::as_array_mut) {
+            Some(arr) => arr.push(entry),
+            None => {
+                errors.insert(field.into(), Value::Array(vec![entry]));
+            }
+        }
+    };
     if new_title.trim().is_empty() {
-        errors.insert("short_description".into(), json!(["can't be blank"]));
+        add_err("short_description", "can't be blank".into());
     } else if new_title.chars().count() > 255 {
-        errors.insert(
-            "short_description".into(),
-            json!(["is too long (maximum is 255 characters)"]),
-        );
+        add_err("short_description", "is too long (maximum is 255 characters)".into());
+    }
+    if let Some(ref desc) = new_description {
+        if desc.chars().count() > 65535 {
+            add_err("description", "is too long (maximum is 65535 characters)".into());
+        }
     }
     if let Some(ref vg) = new_vendor_guid {
         if vg.chars().count() > 255 {
-            errors.insert(
-                "vendor_guid".into(),
-                json!(["is too long (maximum is 255 characters)"]),
-            );
+            add_err("vendor_guid", "is too long (maximum is 255 characters)".into());
         }
     }
     if let Some(ref dn) = new_display_name {
         if dn.chars().count() > 255 {
-            errors.insert(
-                "display_name".into(),
-                json!(["is too long (maximum is 255 characters)"]),
-            );
+            add_err("display_name", "is too long (maximum is 255 characters)".into());
         }
     }
     if !CALCULATION_METHODS.contains(&calc_method.as_str()) {
-        errors.insert(
-            "calculation_method".into(),
-            json!([format!(
-                "calculation_method must be one of the following: [\"decaying_average\", \"weighted_average\", \"standard_decaying_average\", \"n_mastery\", \"highest\", \"latest\", \"average\"]"
-            )]),
+        add_err(
+            "calculation_method",
+            "calculation_method must be one of the following: [\"decaying_average\", \"weighted_average\", \"standard_decaying_average\", \"n_mastery\", \"highest\", \"latest\", \"average\"]".into(),
         );
     } else if let Err(msg) = valid_calculation_int(&calc_method, calc_int) {
-        errors.insert("calculation_int".into(), json!([msg]));
+        add_err("calculation_int", msg);
     }
 
     if !errors.is_empty() {
-        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, Value::Object(errors))));
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": Value::Object(errors) }),
+        )));
     }
 
     let updated = writes::update_outcome(

@@ -1126,7 +1126,7 @@ pub async fn course_visible_students(
                  WHERE e.course_id = $1 \
                    AND e.user_id = ANY($2) \
                    AND e.type = ANY($3) \
-                   AND e.workflow_state NOT IN ('deleted', 'rejected') \
+                   AND e.workflow_state <> 'deleted' \
                    AND u.workflow_state NOT IN ('deleted') \
                  ORDER BY u.id ASC",
             )
@@ -1144,7 +1144,7 @@ pub async fn course_visible_students(
                    AND e.course_section_id = ANY($2) \
                    AND e.user_id = ANY($3) \
                    AND e.type = ANY($4) \
-                   AND e.workflow_state NOT IN ('deleted', 'rejected') \
+                   AND e.workflow_state <> 'deleted' \
                    AND u.workflow_state NOT IN ('deleted') \
                  ORDER BY u.id ASC",
             )
@@ -1162,7 +1162,7 @@ pub async fn course_visible_students(
              INNER JOIN enrollments e ON e.user_id = u.id \
              WHERE e.course_id = $1 \
                AND e.type = ANY($2) \
-               AND e.workflow_state NOT IN ('deleted', 'rejected') \
+               AND e.workflow_state <> 'deleted' \
                AND u.workflow_state NOT IN ('deleted') \
              ORDER BY u.id ASC",
         )
@@ -1178,7 +1178,7 @@ pub async fn course_visible_students(
              WHERE e.course_id = $1 \
                AND e.course_section_id = ANY($2) \
                AND e.type = ANY($3) \
-               AND e.workflow_state NOT IN ('deleted', 'rejected') \
+               AND e.workflow_state <> 'deleted' \
                AND u.workflow_state NOT IN ('deleted') \
              ORDER BY u.id ASC",
         )

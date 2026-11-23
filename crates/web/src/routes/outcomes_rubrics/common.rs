@@ -53,7 +53,7 @@ impl ContextObj {
 
     pub fn root_account_id(&self, default_root: i64) -> i64 {
         match self {
-            ContextObj::Account(a) => a.root_account_id.unwrap_or(a.id),
+            ContextObj::Account(a) => a.root_account_id.filter(|&r| r != 0).unwrap_or(a.id),
             ContextObj::Course(c) => c.root_account_id,
             ContextObj::Global => default_root,
         }
@@ -1129,7 +1129,8 @@ pub fn outcome_link_json(
     group_can_edit: bool,
     outcome_can_edit: bool,
     can_unlink: Option<bool>,
-    assessed: bool,
+    link_assessed: bool,
+    outcome_assessed: bool,
     outcome_opts: &OutcomeJsonOpts<'_>,
     group_abbrev: bool,
 ) -> Result<Value, Fallback> {
@@ -1156,14 +1157,14 @@ pub fn outcome_link_json(
     );
     h.insert(
         "outcome".into(),
-        Value::Object(outcome_json(outcome, outcome_can_edit, assessed, outcome_opts)?),
+        Value::Object(outcome_json(outcome, outcome_can_edit, outcome_assessed, outcome_opts)?),
     );
     if link.workflow_state != "deleted" {
         if let Some(cu) = can_unlink {
             h.insert("can_unlink".into(), json!(cu));
         }
     }
-    h.insert("assessed".into(), json!(assessed));
+    h.insert("assessed".into(), json!(link_assessed));
     Ok(Value::Object(h))
 }
 

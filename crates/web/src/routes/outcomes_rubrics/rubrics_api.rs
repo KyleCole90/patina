@@ -173,8 +173,8 @@ fn rubric_association_json(ra: &RubricAssociationRow) -> Value {
     let mut m = Map::new();
     m.insert("id".into(), json!(ra.id));
     m.insert("rubric_id".into(), opt_i64(ra.rubric_id));
-    m.insert("association_id".into(), opt_i64(ra.association_id));
     m.insert("association_type".into(), opt_str(ra.association_type.clone()));
+    m.insert("association_id".into(), opt_i64(ra.association_id));
     m.insert(
         "use_for_grading".into(),
         ra.use_for_grading.map(|b| json!(b)).unwrap_or(Value::Null),

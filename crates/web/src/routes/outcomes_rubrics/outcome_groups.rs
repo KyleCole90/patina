@@ -298,13 +298,17 @@ async fn build_links_response(
     let group_can_edit = can_manage_outcomes(&mut perm, ctx, me).await?;
     let updateable = db::updateable_rubrics_outcome_ids(pool, &outcome_ids).await?;
 
-    // Assessed outcomes for links (same context)
+    // Assessed outcomes for links (same context) + globally (for Account-owned outcomes in full style)
     let assessed_for_links = match ctx.context_pair() {
         Some((ct, cid)) => db::assessed_outcome_ids(pool, &outcome_ids, Some((ct, cid))).await?,
         None => HashSet::new(),
     };
-
     let outcome_abbrev = outcome_style == "abbrev";
+    let assessed_global = if !outcome_abbrev {
+        db::assessed_outcome_ids(pool, &outcome_ids, None).await?
+    } else {
+        HashSet::new()
+    };
     let mastery_scales_enabled = if !outcome_abbrev {
         let root_id = ctx.root_account_id(call.ctx.domain_root_account.id);
         perm.account_feature_enabled(root_id, "account_level_mastery_scales")
@@ -385,7 +389,8 @@ async fn build_links_response(
         } else {
             None
         };
-        let assessed = assessed_for_links.contains(&outcome.id);
+        let link_assessed = assessed_for_links.contains(&outcome.id);
+        let outcome_assessed = assessed_global.contains(&outcome.id);
         out.push(outcome_link_json(
             link,
             group,
@@ -394,7 +399,8 @@ async fn build_links_response(
             group_can_edit,
             outcome_can_edit,
             can_unlink,
-            assessed,
+            link_assessed,
+            outcome_assessed,
             &opts,
             group_abbrev,
         )?);
@@ -650,6 +656,9 @@ async fn create(
     if description.is_some_and(|d| d.contains('<') || d.contains('&')) {
         return Err(Fallback("CanvasSanitize outcome group description"));
     }
+    if description.is_some_and(|d| d.chars().count() > 65535) {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!("error"))));
+    }
     let vendor_guid = call.params.get("vendor_guid");
     if vendor_guid.is_some_and(|v| v.chars().count() > 255) {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!("error"))));
@@ -766,13 +775,38 @@ async fn update(
     } else if new_title.chars().count() > 255 {
         errs.insert("title".into(), json!(["is too long (maximum is 255 characters)"]));
     }
+    if let Some(ref desc) = new_desc {
+        if desc.chars().count() > 65535 {
+            errs.insert(
+                "description".into(),
+                json!(["is too long (maximum is 65535 characters)"]),
+            );
+        }
+    }
     if let Some(ref vg) = new_vg {
         if vg.chars().count() > 255 {
             errs.insert("vendor_guid".into(), json!(["is too long (maximum is 255 characters)"]));
         }
     }
     if !errs.is_empty() {
-        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, Value::Object(errs))));
+        let mut wrapped = Map::new();
+        for (k, v) in errs {
+            let items: Vec<Value> = match v {
+                Value::Array(arr) => arr
+                    .into_iter()
+                    .map(|m| {
+                        let s = m.as_str().unwrap_or("").to_string();
+                        json!({ "attribute": k, "type": s, "message": s })
+                    })
+                    .collect(),
+                other => vec![other],
+            };
+            wrapped.insert(k, Value::Array(items));
+        }
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": Value::Object(wrapped) }),
+        )));
     }
 
     let updated = writes::update_outcome_group(
@@ -1058,6 +1092,12 @@ async fn link(
     if display_name.is_some_and(|v| v.chars().count() > 255) {
         errs.insert("display_name".into(), json!(["is too long (maximum is 255 characters)"]));
     }
+    if description.is_some_and(|d| d.chars().count() > 65535) {
+        errs.insert(
+            "description".into(),
+            json!(["is too long (maximum is 65535 characters)"]),
+        );
+    }
     if !CALCULATION_METHODS.contains(&calc_method.as_str()) {
         errs.insert(
             "calculation_method".into(),
@@ -1069,7 +1109,24 @@ async fn link(
         errs.insert("calculation_int".into(), json!([msg]));
     }
     if !errs.is_empty() {
-        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, Value::Object(errs))));
+        let mut wrapped = Map::new();
+        for (k, v) in errs {
+            let items: Vec<Value> = match v {
+                Value::Array(arr) => arr
+                    .into_iter()
+                    .map(|m| {
+                        let s = m.as_str().unwrap_or("").to_string();
+                        json!({ "attribute": k, "type": s, "message": s })
+                    })
+                    .collect(),
+                other => vec![other],
+            };
+            wrapped.insert(k, Value::Array(items));
+        }
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": Value::Object(wrapped) }),
+        )));
     }
 
     let data_yaml = if let Some(rp) = call.params.value("ratings") {

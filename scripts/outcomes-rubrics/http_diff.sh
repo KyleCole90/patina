@@ -34,4 +34,6 @@ docker compose run --rm -T $slot_env -e RAILS_ENV=test -e DISABLE_SPRING=1 --env
 docker compose run --rm -T -v "$setup_json:$setup_json:ro" \
   --entrypoint python3 web rust/scripts/outcomes-rubrics/http_diff.py "$rails_url" "$rust_url" "$setup_json"
 docker compose run --rm -T -v "$setup_json:$setup_json:ro" \
+  --entrypoint python3 web rust/scripts/outcomes-rubrics/http_diff_html.py "$rails_url" "$rust_url" "$setup_json"
+docker compose run --rm -T -v "$setup_json:$setup_json:ro" \
   --entrypoint python3 web rust/scripts/outcomes-rubrics/http_diff_writes.py "$rails_url" "$rust_url" "$setup_json"
