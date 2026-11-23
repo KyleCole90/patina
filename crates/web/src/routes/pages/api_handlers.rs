@@ -347,11 +347,6 @@ pub(crate) async fn create(
         .params
         .get("wiki_page[title]")
         .map(str::to_string);
-    let initial_url = call
-        .params
-        .get("wiki_page[url_or_id]")
-        .or_else(|| call.params.get("url_or_id"))
-        .map(str::to_string);
 
     let default_state = if can_publish { "unpublished" } else { "active" };
     let default_roles = ctx
@@ -361,10 +356,9 @@ pub(crate) async fn create(
 
     let draft = DraftPage {
         title: initial_title,
-        url: initial_url,
         body: None,
         workflow_state: default_state.to_string(),
-        editing_roles: default_roles,
+        editing_roles: Some(default_roles),
         was_front_page: false,
         is_new: true,
         is_front_page_action: false,
@@ -492,10 +486,9 @@ pub(crate) async fn update(
                 .to_string();
             DraftPage {
                 title: init_title,
-                url: init_url,
                 body: None,
                 workflow_state: state,
-                editing_roles: default_roles,
+                editing_roles: Some(default_roles),
                 was_front_page: false,
                 is_new: true,
                 is_front_page_action: is_front_action,
@@ -509,13 +502,9 @@ pub(crate) async fn update(
                 && wiki.get_front_page_url().is_some_and(|fu| fu == eff_url);
             DraftPage {
                 title: pg.title.clone(),
-                url: pg.url.clone(),
                 body: pg.body.clone(),
                 workflow_state: pg.workflow_state.clone(),
-                editing_roles: pg
-                    .editing_roles
-                    .clone()
-                    .unwrap_or_else(|| ctx.default_roles().to_string()),
+                editing_roles: pg.editing_roles.clone(),
                 was_front_page: was_fp,
                 is_new: false,
                 is_front_page_action: is_front_action,
@@ -541,10 +530,9 @@ pub(crate) async fn update(
 
 struct DraftPage {
     title: Option<String>,
-    url: Option<String>,
     body: Option<String>,
     workflow_state: String,
-    editing_roles: String,
+    editing_roles: Option<String>,
     was_front_page: bool,
     is_new: bool,
     is_front_page_action: bool,
@@ -667,10 +655,11 @@ async fn perform_save(
             }
         }
         if let Some(ref roles) = parsed_roles {
-            let existing_roles: Vec<&str> = if draft.editing_roles.is_empty() {
+            let existing_str = draft.editing_roles.as_deref().unwrap_or("");
+            let existing_roles: Vec<&str> = if existing_str.is_empty() {
                 vec![]
             } else {
-                draft.editing_roles.split(',').collect()
+                existing_str.split(',').collect()
             };
             let changed = existing_roles.iter().any(|r| !roles.iter().any(|nr| nr == r))
                 || roles.iter().any(|r| !existing_roles.contains(&r.as_str()));
@@ -759,10 +748,10 @@ async fn perform_save(
         draft.body.clone()
     };
 
-    let new_roles = if field_allowed("editing_roles") {
+    let new_roles: Option<String> = if field_allowed("editing_roles") {
         parsed_roles
             .map(|r| r.join(","))
-            .unwrap_or(draft.editing_roles.clone())
+            .or_else(|| draft.editing_roles.clone())
     } else {
         draft.editing_roles.clone()
     };
@@ -924,7 +913,7 @@ async fn perform_save(
                     body: new_body.as_deref(),
                     workflow_state: &new_ws,
                     user_id: me_id,
-                    editing_roles: &new_roles,
+                    editing_roles: Some(new_roles.as_deref().unwrap_or_else(|| ctx.default_roles())),
                     protected_editing: false,
                     todo_date: new_todo_date,
                     publish_at: new_publish_at,
@@ -965,7 +954,7 @@ async fn perform_save(
                     body: new_body.as_deref(),
                     workflow_state: &new_ws,
                     user_id: me_id.or(pg.user_id),
-                    editing_roles: Some(&new_roles),
+                    editing_roles: new_roles.as_deref(),
                     revised_at,
                     todo_date: new_todo_date,
                     publish_at: new_publish_at,
@@ -1098,6 +1087,9 @@ pub(crate) async fn destroy(
 
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    // `has_many :versions, dependent: :destroy` runs in `before_destroy` inside `SoftDeletable#destroy`,
+    // then `save!` runs `set_revised_at` + `simply_versioned_create_version` creating version #1.
+    db::delete_versions_for_page(&mut tx, page.id).await?;
     let deleted = db::update_wiki_page(
         &mut tx,
         &UpdateWikiPage {
@@ -1118,6 +1110,8 @@ pub(crate) async fn destroy(
     if !permanent_links {
         db::delete_lookups(&mut tx, deleted.id).await?;
     }
+    let yaml = encode_version_yaml(&deleted);
+    db::insert_version(&mut tx, deleted.id, &yaml, now).await?;
     db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
     tx.commit().await?;
 
@@ -1141,7 +1135,7 @@ pub(crate) async fn duplicate(
     };
     let wiki = ensure_wiki(&call, &ctx).await?;
     let pool = call.ctx.app.db.default_pool();
-    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
     let permanent_links = perm
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
@@ -1203,10 +1197,7 @@ pub(crate) async fn duplicate(
             body: page.body.as_deref(),
             workflow_state: "unpublished",
             user_id: page.user_id,
-            editing_roles: page
-                .editing_roles
-                .as_deref()
-                .unwrap_or_else(|| ctx.default_roles()),
+            editing_roles: page.editing_roles.as_deref(),
             protected_editing: page.protected_editing.unwrap_or(false),
             todo_date: page.todo_date,
             publish_at: None,
@@ -1837,13 +1828,7 @@ fn a11y_scan_json(
         "resource_url".into(),
         json!(format!("/courses/{}/pages/{}", scan.course_id, page.id)),
     );
-    h.insert(
-        "resource_scan_path".into(),
-        json!(format!(
-            "/api/v1/courses/{}/pages/{}/accessibility/scan",
-            scan.course_id, page.id
-        )),
-    );
+    h.insert("resource_scan_path".into(), Value::Null);
     h.insert("workflow_state".into(), json!(scan.workflow_state));
     h.insert(
         "error_message".into(),

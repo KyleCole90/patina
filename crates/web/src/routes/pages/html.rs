@@ -455,13 +455,10 @@ async fn page_comment_create_inner(
     let Some(entry) = db::find_eportfolio_entry(pool, ep.id, entry_id).await? else {
         return Err(Fallback("eportfolio entry not found"));
     };
-    // EportfolioEntry#set_policy: comment allowed when eportfolio is public OR owner can read/update
+    // EportfolioEntry#set_policy: `given { |user| user && allow_comments } can :comment`
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let is_owner = me == Some(ep.user_id);
-    let is_public = ep.public.unwrap_or(false) && ep.spam_status.as_deref() != Some("marked_as_spam");
-    if !is_owner && !is_public {
-        // Admin or session[:eportfolio_ids] might still be allowed; hand to Rails
-        return Err(Fallback("page_comment auth non-owner non-public"));
+    if me.is_none() || !entry.allow_comments.unwrap_or(false) {
+        return Err(Fallback("page_comment unauthorized"));
     }
     if !call.params.has("page_comment") {
         return Err(Fallback("missing page_comment param"));
@@ -475,7 +472,9 @@ async fn page_comment_create_inner(
 
     let wants_json = accept.contains("application/json") && !accept.contains("text/html");
     if wants_json {
-        return Ok(call.json(page_comment_json(&comment)));
+        let mut res = call.json(page_comment_json(&comment));
+        set_no_store(&mut res);
+        return Ok(res);
     }
     // HTML redirect matching PageCommentsController#create
     let cat_slug = entry.category_slug.as_deref().unwrap_or("");
@@ -488,7 +487,9 @@ async fn page_comment_create_inner(
         format!("/eportfolios/{}/{}/{}", ep.id, cat_slug, entry_slug)
     };
     let loc = format!("{}{path}", call.origin);
-    Ok(redirect(StatusCode::FOUND, &loc))
+    let mut res = redirect(StatusCode::FOUND, &loc);
+    set_no_store(&mut res);
+    Ok(res)
 }
 
 pub(crate) async fn page_comment_destroy(
@@ -526,7 +527,16 @@ async fn page_comment_destroy_inner(
         return Err(Fallback("page_comment destroy non-owner"));
     }
     db::delete_page_comment(pool, comment.id).await?;
-    Ok(call.json(page_comment_json(&comment)))
+    let mut res = call.json(page_comment_json(&comment));
+    set_no_store(&mut res);
+    Ok(res)
+}
+
+fn set_no_store(res: &mut Response) {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
 }
 
 fn page_comment_json(c: &PageCommentRow) -> Value {

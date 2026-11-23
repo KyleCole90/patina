@@ -16,7 +16,6 @@ pub struct CourseRow {
     pub default_view: Option<String>,
     pub default_wiki_editing_roles: Option<String>,
     pub allow_student_wiki_edits: Option<bool>,
-    pub conditional_release: Option<bool>,
     pub horizon_course: bool,
     pub homeroom_course: bool,
     pub locale: Option<String>,
@@ -143,6 +142,7 @@ pub struct EportfolioEntryRow {
     pub id: i64,
     pub eportfolio_id: i64,
     pub eportfolio_category_id: i64,
+    pub allow_comments: Option<bool>,
     pub slug: Option<String>,
     pub category_slug: Option<String>,
 }
@@ -155,7 +155,7 @@ const WIKI_PAGE_COLS: &str = "id, wiki_id, title, body, workflow_state, user_id,
 pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, account_id, root_account_id, name, workflow_state, wiki_id, default_view,
-                default_wiki_editing_roles, allow_student_wiki_edits, conditional_release,
+                default_wiki_editing_roles, allow_student_wiki_edits,
                 horizon_course, homeroom_course, locale, time_zone, settings, tab_configuration, uuid
          FROM public.courses WHERE id = $1",
     )
@@ -728,7 +728,7 @@ pub struct NewWikiPage<'a> {
     pub body: Option<&'a str>,
     pub workflow_state: &'a str,
     pub user_id: Option<i64>,
-    pub editing_roles: &'a str,
+    pub editing_roles: Option<&'a str>,
     pub protected_editing: bool,
     pub todo_date: Option<NaiveDateTime>,
     pub publish_at: Option<NaiveDateTime>,
@@ -1310,13 +1310,26 @@ pub async fn find_active_eportfolio(
     .await
 }
 
+pub async fn delete_versions_for_page(
+    conn: &mut PgConnection,
+    wiki_page_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.versions WHERE versionable_type = 'WikiPage' AND versionable_id = $1",
+    )
+    .bind(wiki_page_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 pub async fn find_eportfolio_entry(
     pool: &PgPool,
     eportfolio_id: i64,
     entry_id: i64,
 ) -> Result<Option<EportfolioEntryRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT e.id, e.eportfolio_id, e.eportfolio_category_id, e.slug, c.slug AS category_slug
+        "SELECT e.id, e.eportfolio_id, e.eportfolio_category_id, e.allow_comments, e.slug, c.slug AS category_slug
          FROM public.eportfolio_entries e
          JOIN public.eportfolio_categories c ON c.id = e.eportfolio_category_id
          WHERE e.eportfolio_id = $1 AND e.id = $2",

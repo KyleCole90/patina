@@ -137,11 +137,11 @@ pub(crate) fn build_wiki_page_json(
     }
 
     // Key order matches `api_json(wiki_page, ..., only: %w[url title created_at editing_roles])`
-    // (column order: title, created_at, url, editing_roles) followed by wiki_page_json assignments.
+    // followed by wiki_page_json assignments.
     let mut h = Map::new();
+    h.insert("url".into(), Value::String(effective_url.to_string()));
     h.insert("title".into(), opt_str(page.title.as_deref()));
     h.insert("created_at".into(), Value::String(iso8601(page.created_at)));
-    h.insert("url".into(), Value::String(effective_url.to_string()));
     h.insert(
         "editing_roles".into(),
         Value::String(
@@ -155,9 +155,15 @@ pub(crate) fn build_wiki_page_json(
 
     if let Some(uid) = page.user_id {
         if rows.users.contains_key(&uid) {
-            let ud = view
+            let mut ud = view
                 .user_display_json(uid, ctx.course().map(|c| c.id), &[])
                 .map_err(|Unported(why)| Fallback(why))?;
+            if let PageContext::Group(g) = ctx {
+                ud.insert(
+                    "html_url".into(),
+                    Value::String(format!("{}/groups/{}/users/{uid}", call.origin, g.id)),
+                );
+            }
             h.insert("last_edited_by".into(), Value::Object(ud));
         }
     }
@@ -173,7 +179,7 @@ pub(crate) fn build_wiki_page_json(
             call.origin,
             ctx.path_prefix(),
             ctx.id(),
-            effective_url
+            escape_url_segment(effective_url)
         )),
     );
     h.insert("todo_date".into(), opt_time(page.todo_date));
@@ -434,9 +440,15 @@ pub(crate) fn build_revision_json(
                 domain_root: call.ctx.domain_root_account.id,
                 origin: &call.origin,
             };
-            let ud = view
+            let mut ud = view
                 .user_display_json(uid, ctx.course().map(|c| c.id), &[])
                 .map_err(|Unported(why)| Fallback(why))?;
+            if let PageContext::Group(g) = ctx {
+                ud.insert(
+                    "html_url".into(),
+                    Value::String(format!("{}/groups/{}/users/{uid}", call.origin, g.id)),
+                );
+            }
             h.insert("edited_by".into(), Value::Object(ud));
         }
     }
@@ -477,4 +489,18 @@ pub(crate) fn opt_time(t: Option<NaiveDateTime>) -> Value {
 
 pub(crate) fn lookup_map(rows: Vec<(i64, String)>) -> HashMap<i64, String> {
     rows.into_iter().collect()
+}
+
+/// Percent-encodes a URL path segment matching Rails `ActionDispatch::Journey::Router::Utils.escape_segment`.
+fn escape_url_segment(seg: &str) -> String {
+    let mut out = String::with_capacity(seg.len());
+    for b in seg.bytes() {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@');
+        if safe {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }

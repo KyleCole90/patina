@@ -305,13 +305,6 @@ pub(crate) enum PageContext {
 }
 
 impl PageContext {
-    pub fn kind(&self) -> ContextKind {
-        match self {
-            PageContext::Course(_) => ContextKind::Course,
-            PageContext::Group(_) => ContextKind::Group,
-        }
-    }
-
     pub fn id(&self) -> i64 {
         match self {
             PageContext::Course(c) => c.id,
@@ -375,16 +368,12 @@ impl PageContext {
         }
     }
 
-    pub fn is_horizon(&self) -> bool {
-        match self {
-            PageContext::Course(c) => c.horizon_course,
-            PageContext::Group(_) => false,
-        }
-    }
-
     pub fn conditional_release(&self) -> bool {
         match self {
-            PageContext::Course(c) => c.conditional_release.unwrap_or(false),
+            PageContext::Course(c) => {
+                canvas_policy::facts::Settings::parse(c.settings.as_deref())
+                    .truthy("conditional_release")
+            }
             PageContext::Group(_) => false,
         }
     }
@@ -419,6 +408,18 @@ pub(crate) async fn load_context(
         return Err(Fallback("cross-shard id"));
     }
     let pool = call.ctx.app.db.default_pool();
+    if call.ctx.login.is_none() {
+        // `before_action :require_user` runs before `require_context` and `require_wiki_page`
+        // (except `allow_public_horizon_access :index, :show` on horizon courses).
+        if kind == ContextKind::Course {
+            if let Some(c) = db::find_course(pool, id.0).await? {
+                if c.horizon_course {
+                    return Err(Fallback("horizon course public access"));
+                }
+            }
+        }
+        return Ok(Err(call.error(ApiError::Unauthenticated)));
+    }
     let token = call
         .ctx
         .login
@@ -804,8 +805,8 @@ pub(crate) fn errors_json(entries: &[(&str, &str)]) -> Value {
         if let Value::Array(arr) = entry {
             arr.push(json!({
                 "attribute": attr,
-                "type": msg,
                 "message": msg,
+                "type": msg,
             }));
         }
     }
