@@ -1203,7 +1203,7 @@ pub async fn observed_student_ids(
 // ---------------------------------------------------------------------------
 
 pub fn parse_yaml(input: &str) -> Result<Yaml, String> {
-    yaml::parse(input).map_err(|e| e.to_string())
+    yaml::decode(input).map_err(|e| e.to_string())
 }
 
 pub fn yaml_string_array(input: Option<&str>) -> Result<Option<Vec<String>>, String> {
@@ -1213,7 +1213,7 @@ pub fn yaml_string_array(input: Option<&str>) -> Result<Option<Vec<String>>, Str
     if raw.trim().is_empty() {
         return Ok(None);
     }
-    match yaml::parse(raw).map_err(|e| e.to_string())? {
+    match yaml::decode(raw).map_err(|e| e.to_string())? {
         Yaml::Nil => Ok(None),
         Yaml::Array(items) => {
             let mut out = Vec::with_capacity(items.len());
@@ -1266,6 +1266,7 @@ fn yaml_f64(v: &Yaml) -> Option<f64> {
     match v {
         Yaml::Float(f) => Some(*f),
         Yaml::Int(i) => Some(*i as f64),
+        Yaml::BigDecimal(s) => yaml::parse_bigdecimal(s).ok(),
         _ => None,
     }
 }
@@ -1292,7 +1293,7 @@ pub fn parse_rubric_data(raw: Option<&str>) -> Result<Vec<RubricCriterion>, Stri
     if raw.trim().is_empty() {
         return Ok(vec![]);
     }
-    let val = yaml::parse(raw).map_err(|e| e.to_string())?;
+    let val = yaml::decode(raw).map_err(|e| e.to_string())?;
     let Yaml::Array(rows) = val else {
         return Ok(vec![]);
     };
@@ -1378,6 +1379,7 @@ fn to_simple(v: &Yaml) -> Result<SimpleVal, String> {
         Yaml::Bool(b) => Ok(SimpleVal::Bool(*b)),
         Yaml::Int(n) => Ok(SimpleVal::Int(*n)),
         Yaml::Float(f) => Ok(SimpleVal::Float(*f)),
+        Yaml::BigDecimal(s) => Ok(SimpleVal::Float(yaml::parse_bigdecimal(s).map_err(|e| e.to_string())?)),
         Yaml::Str(s) | Yaml::Symbol(s) => Ok(SimpleVal::Str(s.clone())),
         Yaml::Array(a) => Ok(SimpleVal::Array(a.iter().map(to_simple).collect::<Result<_, _>>()?)),
         Yaml::Hash(p) | Yaml::HashWithIndifferentAccess(p) => {
@@ -1403,7 +1405,7 @@ pub fn parse_yaml_hash(raw: Option<&str>) -> Result<Vec<(String, SimpleVal)>, St
     if raw.trim().is_empty() {
         return Ok(vec![]);
     }
-    let v = yaml::parse(raw).map_err(|e| e.to_string())?;
+    let v = yaml::decode(raw).map_err(|e| e.to_string())?;
     match v {
         Yaml::Nil => Ok(vec![]),
         Yaml::Hash(_) | Yaml::HashWithIndifferentAccess(_) => match to_simple(&v)? {
