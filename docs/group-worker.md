@@ -17,6 +17,10 @@ Every action in your group that the check suite hits (`route-actions.tsv`). Beha
 - Never commit `Cargo.lock`; the parent does. Don't add crate dependencies unless you can't avoid it, and report any you add.
 - Commit only your own paths: `git add <paths>` then `git commit -- <paths>`. Messages under 60 chars per line, ending with `refs none` and `flag=none` lines.
 
+## Never end your turn to wait
+If you need to wait for a build, a spec run, a job or another worker, run one blocking shell command that waits (a `for` loop with `sleep` that checks the condition, or the run itself in the foreground). Ending your turn ends your task. Reply only when your report is committed or you have a named blocker.
+If the shared checkout doesn't build because of someone else's file, build from a private `git worktree add /scratch/wt/<name> HEAD` instead of waiting. New crates go into `rust/Cargo.toml` only through `register-line.sh` after the crate is committed.
+
 ## Infrastructure
 - Your slot number `n` is in your brief. Use DB `canvas_test_<n>`, Redis DB `<n>+1`, Rails server `canvas-test-server-<n>`, Rust server `canvas-rust-test-server-<n>` (`rust/scripts/rust-test-server.sh` with `CANVAS_RUST_SERVER_ARGS`, `rust/scripts/both-modes.sh` with `SLOT=<n>`).
 - Build with `CARGO_TARGET_DIR=/scratch/cargo/<group> mise exec rust@stable -- cargo ...`.
