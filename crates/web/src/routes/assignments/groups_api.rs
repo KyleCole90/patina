@@ -1,0 +1,653 @@
+//! `AssignmentGroupsApiController#{show,create,update,destroy}` and
+//! `AssignmentGroupsController#reorder`.
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_db::assignments_store as store;
+use canvas_db::serializer_assignment_rows as adb;
+use canvas_policy::coursework_facts::CourseworkScope;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::Unported;
+use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
+use canvas_serializers::assignment_group::AssignmentGroupArgs;
+use serde_json::{Value, json};
+
+use super::super::courses::{
+    Outcome, accept_language, english, english_context, find_course, require_user, ruby_array, unauthorized, view,
+};
+use super::{
+    CwPerm, encryption_key, has_str, jwt_encryption_key, param_to_f64, param_to_i32, parse_id,
+    singularize_en, strip_json, yaml_encode_param_hash,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+
+pub async fn show(
+    State(app): State<AppState>,
+    Path((course, group)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| show_action(call, course, group, lang)).await
+}
+
+pub async fn create(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| create_action(call, course, lang)).await
+}
+
+pub async fn update(
+    State(app): State<AppState>,
+    Path((course, group)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| update_action(call, course, group, lang)).await
+}
+
+pub async fn destroy(
+    State(app): State<AppState>,
+    Path((course, group)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| destroy_action(call, course, group, lang)).await
+}
+
+pub async fn reorder(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| reorder_action(call, course, lang)).await
+}
+
+async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Option<String>) -> Outcome {
+    let params = &call.params;
+    if params.get("grading_period_id").is_some_and(|g| !g.is_empty()) {
+        return Err(Fallback("assignment_groups_api show grading_period_id"));
+    }
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let group_id = parse_id(strip_json(&raw_group), "assignment_group_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(_group) = store::find_active_assignment_group(pool, course.id, group_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let (allowed, can_read_all_asgs, can_include_vis, can_manage_grades) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let can = |r: &str| p.grants(c, me.map(UserId), r);
+            let gran = can("manage_assignments_add")
+                || can("manage_assignments_edit")
+                || can("manage_assignments_delete");
+            let allowed = can("read")
+                || can("view_all_grades")
+                || can("manage_grades")
+                || can("manage_assignments_add")
+                || can("manage_assignments_edit");
+            let read_all = can("manage_grades") || can("read_as_admin") || gran;
+            let inc_vis = can("read_as_admin") || can("manage_grades") || gran;
+            (allowed, read_all, inc_vis, can("manage_grades"))
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let mut includes = ruby_array(params, "include").unwrap_or_default();
+    if !can_include_vis {
+        includes.retain(|x| x != "assignment_visibility");
+    }
+    let include_assignments = has_str(&includes, "assignments");
+    let include_submission = include_assignments && has_str(&includes, "submission");
+    let include_visibility = include_assignments && has_str(&includes, "assignment_visibility");
+
+    let candidate_asgs: Vec<adb::CourseAssignmentRef> = if include_assignments {
+        let mut list = adb::course_active_assignments(pool, course.id).await?;
+        list.retain(|a| {
+            if a.assignment_group_id != Some(group_id) {
+                return false;
+            }
+            if !can_read_all_asgs && a.workflow_state != "published" {
+                return false;
+            }
+            true
+        });
+        list.sort_by(|a, b| {
+            a.title
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.title.as_deref().unwrap_or(""))
+                .then_with(|| a.position.unwrap_or(i32::MAX).cmp(&b.position.unwrap_or(i32::MAX)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        list
+    } else {
+        vec![]
+    };
+
+    let mut subs_by_asg: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut sub_ids_to_load: Vec<i64> = Vec::new();
+    if include_submission && !candidate_asgs.is_empty() {
+        if let Some(uid) = me {
+            let cand_ids: Vec<i64> = candidate_asgs.iter().map(|a| a.id).collect();
+            let subs = adb::submissions_for_assignments_and_users(pool, course.id, &cand_ids, &[uid]).await?;
+            for s in subs {
+                sub_ids_to_load.push(s.id);
+                subs_by_asg.entry(s.assignment_id).or_default().push(s.id);
+            }
+        }
+    }
+
+    let cand_ids: Vec<i64> = candidate_asgs.iter().map(|a| a.id).collect();
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: cand_ids,
+        assignment_groups: vec![group_id],
+        submissions: sub_ids_to_load,
+        viewer: me,
+        include_needs_grading: include_assignments && can_manage_grades,
+        include_visibility,
+        include_score_statistics: include_assignments && has_str(&includes, "score_statistics"),
+        include_peer_review: include_assignments && has_str(&includes, "peer_review"),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+    let stringify_ids = call.enc.string_ids;
+
+    // Note: in Rails `AssignmentGroupsApiController#show`, `override_dates:` (not
+    // `override_assignment_dates:`) is passed to `assignment_group_json`, so
+    // `opts[:override_assignment_dates]` always defaults to `true`.
+    let body = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let enrolled_in_course = me.is_some_and(|uid| {
+                p.facts.coursework.cw_enrollments.iter().any(|e| {
+                    e.course_id == CourseId(course.id)
+                        && e.user_id == UserId(uid)
+                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                })
+            });
+            let visible_asgs: Vec<i64> = if !can_read_all_asgs && enrolled_in_course {
+                candidate_asgs
+                    .iter()
+                    .filter(|a| {
+                        p.facts.coursework.assignments.get(&a.id).is_some()
+                            && av.assignment_visible_to_user(&rows.assignments[&a.id], me)
+                    })
+                    .map(|a| a.id)
+                    .collect()
+            } else {
+                candidate_asgs.iter().map(|a| a.id).collect()
+            };
+
+            let gj = av.assignment_group_json(&AssignmentGroupArgs {
+                group: group_id,
+                includes: &includes,
+                override_assignment_dates: true,
+                exclude_response_fields: &[],
+                stringify_json_ids: stringify_ids,
+                assignments: &visible_asgs,
+                include_overrides: false,
+                include_score_statistics: has_str(&includes, "score_statistics"),
+                include_assessment_requests: false,
+                master_course_status: None,
+                submissions: include_submission.then_some(&subs_by_asg),
+                observed_users: false,
+                empty_visibility_when_everyone: false,
+            })?;
+            Ok::<Value, Unported>(Value::Object(gj))
+        })
+        .await??;
+
+    Ok(call.json(body))
+}
+
+fn valid_integration_data(params: &crate::api::Params) -> bool {
+    match params.value("integration_data") {
+        None | Some(Param::Null) | Some(Param::Hash(_)) => true,
+        _ => false,
+    }
+}
+
+/// Convert `params[:rules]` hash into the DB newline format and validate bounds.
+fn parse_and_validate_rules(
+    param: Option<&Param>,
+    active_assignment_count: i64,
+) -> Result<Option<String>, Fallback> {
+    let Some(p) = param else {
+        return Ok(None);
+    };
+    let Param::Hash(map) = p else {
+        return Err(Fallback("assignment_group non-hash rules"));
+    };
+    let mut out = String::new();
+    if let Some(dl) = map.get("drop_lowest") {
+        let v = dl
+            .text()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .ok_or(Fallback("assignment_group non-integer drop_lowest"))?;
+        if v < 0 || v > active_assignment_count {
+            return Err(Fallback("assignment_group rules validation error"));
+        }
+        out.push_str(&format!("drop_lowest:{v}\n"));
+    }
+    if let Some(dh) = map.get("drop_highest") {
+        let v = dh
+            .text()
+            .and_then(|s| s.trim().parse::<i64>().ok())
+            .ok_or(Fallback("assignment_group non-integer drop_highest"))?;
+        if v < 0 || v > active_assignment_count {
+            return Err(Fallback("assignment_group rules validation error"));
+        }
+        out.push_str(&format!("drop_highest:{v}\n"));
+    }
+    if let Some(nd) = map.get("never_drop") {
+        match nd {
+            Param::List(items) => {
+                for item in items {
+                    let s = item.text().ok_or(Fallback("assignment_group non-scalar never_drop"))?;
+                    out.push_str(&format!("never_drop:{s}\n"));
+                }
+            }
+            Param::Null => {}
+            _ => return Err(Fallback("assignment_group non-list never_drop")),
+        }
+    }
+    Ok(Some(out))
+}
+
+fn render_group_row(call: &Call, g: &adb::AssignmentGroup) -> Result<Response, Fallback> {
+    let mut m = serde_json::Map::new();
+    m.insert("id".into(), g.id.into());
+    m.insert("name".into(), g.name.clone().map_or(Value::Null, Value::String));
+    m.insert("position".into(), g.position.map_or(Value::Null, Value::from));
+    m.insert("group_weight".into(), g.group_weight.map_or(Value::Null, Value::from));
+    m.insert(
+        "sis_source_id".into(),
+        g.sis_source_id.clone().map_or(Value::Null, Value::String),
+    );
+    let idata = super::yaml_hash_to_json(g.integration_data.as_deref())?;
+    m.insert("integration_data".into(), idata);
+    m.insert(
+        "rules".into(),
+        Value::Object(canvas_serializers::assignment_group::rules_hash(
+            g.rules.as_deref(),
+            call.enc.string_ids,
+        )),
+    );
+    Ok(call.json(Value::Object(m)))
+}
+
+async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "manage_assignments_add"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    if !valid_integration_data(&call.params) {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, Value::String("Invalid integration data".into())));
+    }
+
+    // `after_save :update_student_grades` invokes `context.recompute_student_scores`
+    // whenever `group_weight` or `rules` changes on save (on create, `group_weight`
+    // transitions from `nil` to `0.0`). If students exist, let Rails enqueue/run it.
+    if store::course_has_student_enrollments(pool, course.id).await? {
+        return Err(Fallback("assignment_group create recompute_student_scores"));
+    }
+
+    let rules = parse_and_validate_rules(call.params.value("rules"), 0)?;
+
+    let raw_name = call.params.get("name").unwrap_or("").trim();
+    if raw_name.chars().count() > 255 {
+        return Err(Fallback("assignment_group name length validation"));
+    }
+    let name = if raw_name.is_empty() { "Assignments" } else { raw_name };
+    let default_name = singularize_en(name);
+    let group_weight = match call.params.value("group_weight") {
+        None | Some(Param::Null) => 0.0,
+        Some(p) => {
+            let v = param_to_f64(p).unwrap_or(0.0);
+            if v.is_nan() { 0.0 } else { v }
+        }
+    };
+    let position = match call.params.value("position") {
+        Some(p) => match param_to_i32(p) {
+            Some(pos) => pos,
+            None => store::next_assignment_group_position(pool, course.id).await?,
+        },
+        None => store::next_assignment_group_position(pool, course.id).await?,
+    };
+    let sis_source_id = call.params.get("sis_source_id");
+    let integration_data = match call.params.value("integration_data") {
+        Some(Param::Hash(h)) if !h.is_empty() => Some(yaml_encode_param_hash(h)?),
+        _ => None,
+    };
+
+    let created = store::create_assignment_group(
+        pool,
+        &store::NewAssignmentGroup {
+            course_id: course.id,
+            root_account_id: Some(course.root_account_id),
+            name,
+            default_assignment_name: &default_name,
+            position,
+            group_weight,
+            rules: rules.as_deref(),
+            sis_source_id,
+            integration_data: integration_data.as_deref(),
+            now,
+        },
+    )
+    .await?;
+
+    render_group_row(&call, &created)
+}
+
+async fn update_action(call: Call, raw_course: String, raw_group: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let group_id = parse_id(strip_json(&raw_group), "assignment_group_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(existing) = store::find_active_assignment_group(pool, course.id, group_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "manage_assignments_edit"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    if !valid_integration_data(&call.params) {
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, Value::String("Invalid integration data".into())));
+    }
+
+    if store::is_master_course_child_content(pool, "AssignmentGroup", group_id).await? {
+        return Err(Fallback("assignment_group update master course restricted"));
+    }
+
+    let active_count = store::group_active_assignment_count(pool, course.id, group_id).await?;
+    let new_rules = if call.params.has("rules") {
+        parse_and_validate_rules(call.params.value("rules"), active_count)?
+    } else {
+        existing.rules.clone()
+    };
+    let rules_changed = new_rules != existing.rules;
+
+    let new_weight = if call.params.has("group_weight") {
+        match call.params.value("group_weight") {
+            None | Some(Param::Null) => 0.0,
+            Some(p) => {
+                let v = param_to_f64(p).unwrap_or(0.0);
+                if v.is_nan() { 0.0 } else { v }
+            }
+        }
+    } else {
+        existing.group_weight.unwrap_or(0.0)
+    };
+    let weight_changed = existing.group_weight != Some(new_weight);
+
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    if (weight_changed || rules_changed) && store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
+        return Err(Fallback("assignment_group update closed grading period check"));
+    }
+    if (weight_changed || rules_changed) && store::course_has_student_enrollments(pool, course.id).await? {
+        return Err(Fallback("assignment_group update recompute_student_scores"));
+    }
+
+    let name_owned: String = if call.params.has("name") {
+        let raw = call.params.get("name").unwrap_or("").trim();
+        if raw.chars().count() > 255 {
+            return Err(Fallback("assignment_group name length validation"));
+        }
+        if raw.is_empty() {
+            "Assignments".into()
+        } else {
+            raw.into()
+        }
+    } else {
+        let cur = existing.name.as_deref().unwrap_or("").trim();
+        if cur.is_empty() { "Assignments".into() } else { cur.into() }
+    };
+    let default_name = singularize_en(&name_owned);
+
+    let position = if call.params.has("position") {
+        match call.params.value("position").and_then(param_to_i32) {
+            Some(pos) => Some(pos),
+            None => existing.position,
+        }
+    } else {
+        existing.position
+    };
+
+    let sis_source_id: Option<String> = if call.params.has("sis_source_id") {
+        call.params.get("sis_source_id").map(str::to_string)
+    } else {
+        existing.sis_source_id.clone()
+    };
+
+    let integration_data: Option<String> = match call.params.value("integration_data") {
+        Some(Param::Hash(incoming)) if !incoming.is_empty() => {
+            // Merge into existing integration_data hash.
+            let mut merged = match super::yaml_hash_to_json(
+                existing.integration_data.as_deref(),
+            )? {
+                Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            for (k, v) in incoming {
+                merged.insert(k.clone(), super::param_to_json(v)?);
+            }
+            Some(super::yaml_encode_json_map(&merged)?)
+        }
+        _ => existing.integration_data.clone(),
+    };
+
+    let updated = store::update_assignment_group(
+        pool,
+        &store::UpdateAssignmentGroup {
+            id: group_id,
+            course_id: course.id,
+            name: &name_owned,
+            default_assignment_name: &default_name,
+            position,
+            group_weight: new_weight,
+            rules: new_rules.as_deref(),
+            sis_source_id: sis_source_id.as_deref(),
+            integration_data: integration_data.as_deref(),
+            now,
+        },
+    )
+    .await?;
+
+    render_group_row(&call, &updated)
+}
+
+async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let group_id = parse_id(strip_json(&raw_group), "assignment_group_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(existing) = store::find_active_assignment_group(pool, course.id, group_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let (can_delete, is_account_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let del = p.grants(c, me.map(UserId), "manage_assignments_delete");
+            let acct_admin = p.grants(&p.facts.accounts[&AccountId(course.account_id)], me.map(UserId), "manage_grades");
+            (del, acct_admin)
+        })
+        .await?;
+    if !can_delete {
+        return Ok(unauthorized(&call));
+    }
+
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    let active_count = store::group_active_assignment_count(pool, course.id, group_id).await?;
+    if active_count > 0 && !is_account_admin && store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
+        return Err(Fallback("assignment_group destroy closed grading period check"));
+    }
+
+    let move_to: Option<i64> = if active_count > 0 {
+        let plugins = adb::active_plugin_names(pool, &["assignment_freezer"]).await?;
+        if !plugins.is_empty() {
+            return Err(Fallback("assignment_group destroy assignment_freezer"));
+        }
+        if let Some(raw_target) = call.params.get("move_assignments_to").filter(|s| !s.is_empty()) {
+            let tid = parse_id(raw_target, "move_assignments_to")?;
+            if store::find_active_assignment_group(pool, course.id, tid).await?.is_none() {
+                return Ok(call.error(ApiError::NotFound));
+            }
+            if store::course_has_student_enrollments(pool, course.id).await? {
+                return Err(Fallback("assignment_group destroy recompute_student_scores"));
+            }
+            Some(tid)
+        } else {
+            return Err(Fallback("assignment_group destroy cascading active assignments"));
+        }
+    } else {
+        None
+    };
+
+    store::move_assignments_and_destroy_group(pool, course.id, group_id, move_to, now).await?;
+    render_group_row(&call, &existing)
+}
+
+async fn reorder_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "manage_assignments_edit"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let raw_order = call.params.get("order").ok_or(Fallback("assignment_groups reorder missing order"))?;
+    let mut ids = Vec::new();
+    for part in raw_order.split(',') {
+        let p = part.trim();
+        if p.is_empty() {
+            continue;
+        }
+        ids.push(parse_id(p, "order id")?);
+    }
+    let new_order = store::reorder_assignment_groups(pool, course.id, &ids, now).await?;
+    Ok(call.json(json!({ "reorder": true, "order": new_order })))
+}

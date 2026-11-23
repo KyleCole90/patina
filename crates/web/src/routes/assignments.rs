@@ -1,7 +1,15 @@
-//! Proof routes on the assignment/submission/group serializers:
-//! - `GET /api/v1/courses/:course_id/assignment_groups` (`assignment_groups#index`)
-//! - `GET /api/v1/courses/:course_id/assignments` (`assignments_api#index`)
-//! - `GET /api/v1/courses/:course_id/assignment_groups/:assignment_group_id/assignments`
+//! Route group `assignments`:
+//! - `assignment_groups#index` (`GET /api/v1/courses/:course_id/assignment_groups(.json)`)
+//! - `assignment_groups_api#{show,create,update,destroy}` and `assignment_groups#reorder`
+//! - `assignments_api#{index,show,create,update}`, `assignments#destroy`
+//! - `assignment_extensions#create`
+//! - `assignment_overrides#{index,show,group_alias,section_alias,create,update,destroy,batch_retrieve,batch_create,batch_update}`
+//! - `learning_object_dates#{show,update}` across assignments, pages, discussion_topics, quizzes
+
+mod api_crud;
+mod date_details;
+mod groups_api;
+mod overrides;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -9,7 +17,7 @@ use std::sync::OnceLock;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use canvas_core::id::GlobalId;
 use canvas_db::serializer_assignment_rows as adb;
@@ -22,29 +30,142 @@ use canvas_policy::Policy;
 use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentSubmission, AssignmentView};
 use canvas_serializers::assignment_group::AssignmentGroupArgs;
 use canvas_serializers::Unported;
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Timelike};
 use serde_json::{Value, json};
 
 use super::courses::{
     Outcome, accept_language, english, english_context, find_course, require_user, ruby_array, unauthorized, view,
 };
 use super::ported;
-use crate::api::{self, Call, Fallback, Page, Params};
+use crate::api::{self, Call, Fallback, Page, Param, Params};
 use crate::policy_flags::PolicyFlags;
 use crate::{AppState, Source};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        // Assignment groups API (+ .json)
         .route(
             "/api/v1/courses/{course_id}/assignment_groups",
-            ported(get(assignment_groups_index)),
+            ported(get(assignment_groups_index).post(groups_api::create)),
         )
         .route(
-            "/api/v1/courses/{course_id}/assignments",
-            ported(get(assignments_index)),
+            "/api/v1/courses/{course_id}/assignment_groups.json",
+            ported(get(assignment_groups_index).post(groups_api::create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignment_groups/{assignment_group_id}",
+            ported(get(groups_api::show).put(groups_api::update).delete(groups_api::destroy)),
         )
         .route(
             "/api/v1/courses/{course_id}/assignment_groups/{assignment_group_id}/assignments",
             ported(get(group_assignments_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignment_groups/{assignment_group_id}/assignments.json",
+            ported(get(group_assignments_index)),
+        )
+        .route(
+            "/courses/{course_id}/assignment_groups/reorder",
+            ported(post(groups_api::reorder)),
+        )
+        // Assignments API (+ .json) & Extensions
+        .route(
+            "/api/v1/courses/{course_id}/assignments",
+            ported(get(assignments_index).post(api_crud::create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments.json",
+            ported(get(assignments_index).post(api_crud::create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/overrides",
+            ported(
+                get(overrides::batch_retrieve)
+                    .post(overrides::batch_create)
+                    .put(overrides::batch_update),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/overrides.json",
+            ported(
+                get(overrides::batch_retrieve)
+                    .post(overrides::batch_create)
+                    .put(overrides::batch_update),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}",
+            ported(get(api_crud::show).put(api_crud::update).delete(api_crud::destroy)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/extensions",
+            ported(post(api_crud::create_extensions)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/extensions.json",
+            ported(post(api_crud::create_extensions)),
+        )
+        // Assignment overrides API (+ .json)
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/overrides",
+            ported(get(overrides::index).post(overrides::create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/overrides.json",
+            ported(get(overrides::index).post(overrides::create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/overrides/{id}",
+            ported(get(overrides::show).put(overrides::update).delete(overrides::destroy)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/assignments/{assignment_id}/override",
+            ported(get(overrides::group_alias)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/assignments/{assignment_id}/override.json",
+            ported(get(overrides::group_alias)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/override",
+            ported(get(overrides::section_alias)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/override.json",
+            ported(get(overrides::section_alias)),
+        )
+        // Learning object dates API (`date_details`, + .json)
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/date_details",
+            ported(get(date_details::show_assignment).put(date_details::update_assignment)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/date_details.json",
+            ported(get(date_details::show_assignment).put(date_details::update_assignment)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/pages/{url_or_id}/date_details",
+            ported(get(date_details::show_page).put(date_details::update_page)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/pages/{url_or_id}/date_details.json",
+            ported(get(date_details::show_page).put(date_details::update_page)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{discussion_topic_id}/date_details",
+            ported(get(date_details::show_discussion).put(date_details::update_discussion)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{discussion_topic_id}/date_details.json",
+            ported(get(date_details::show_discussion).put(date_details::update_discussion)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/date_details",
+            ported(get(date_details::show_quiz).put(date_details::update_quiz)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/date_details.json",
+            ported(get(date_details::show_quiz).put(date_details::update_quiz)),
         )
 }
 
@@ -76,15 +197,19 @@ async fn group_assignments_index(
 }
 
 /// Policy loader with coursework facts (`load_groups` + `coursework_facts::load`).
-struct CwPerm<'a> {
-    facts: Facts,
+pub(super) struct CwPerm<'a> {
+    pub facts: Facts,
     flags: PolicyFlags<'a>,
     env: Env<'a>,
-    now: chrono::NaiveDateTime,
+    now: NaiveDateTime,
 }
 
 impl<'a> CwPerm<'a> {
-    async fn load(call: &'a Call, scope: &GroupScope, cw: &CourseworkScope) -> Result<CwPerm<'a>, Fallback> {
+    pub(super) async fn load(
+        call: &'a Call,
+        scope: &GroupScope,
+        cw: &CourseworkScope,
+    ) -> Result<CwPerm<'a>, Fallback> {
         let app = &call.ctx.app;
         let pool = app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
@@ -111,7 +236,7 @@ impl<'a> CwPerm<'a> {
         })
     }
 
-    async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
+    pub(super) async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
         let (facts, now) = (&self.facts, self.now);
         Ok(self
             .flags
@@ -120,8 +245,213 @@ impl<'a> CwPerm<'a> {
     }
 }
 
+/// Strip optional `.json` suffix from a path segment.
+pub(super) fn strip_json(raw: &str) -> &str {
+    raw.strip_suffix(".json").unwrap_or(raw)
+}
+
+/// Parse a local-shard numeric global ID; non-numeric or cross-shard IDs fall back to Rails.
+pub(super) fn parse_id(raw: &str, _what: &'static str) -> Result<i64, Fallback> {
+    let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
+    if id.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    Ok(id.0)
+}
+
+pub(super) fn param_to_bool(p: &Param) -> bool {
+    match p {
+        Param::Bool(b) => *b,
+        Param::Null => false,
+        _ => match p.text().map(str::to_ascii_lowercase).as_deref() {
+            None => false,
+            Some("yes" | "y" | "true" | "t" | "on" | "1") => true,
+            Some("no" | "n" | "false" | "f" | "off" | "0" | "") => false,
+            Some(other) => other.trim().parse::<i64>().unwrap_or(0) != 0,
+        },
+    }
+}
+
+pub(super) fn param_to_f64(p: &Param) -> Option<f64> {
+    p.text()?.trim().parse::<f64>().ok()
+}
+
+pub(super) fn param_to_i32(p: &Param) -> Option<i32> {
+    p.text()?.trim().parse::<i32>().ok()
+}
+
+pub(super) fn parse_iso8601_utc(raw: &str) -> Option<NaiveDateTime> {
+    let s = raw.trim();
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.naive_utc());
+    }
+    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%z") {
+        return Some(dt.naive_utc());
+    }
+    if let Ok(dt) = DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %Z") {
+        return Some(dt.naive_utc());
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Some(dt);
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt);
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return d.and_hms_opt(0, 0, 0);
+    }
+    None
+}
+
+/// `CanvasTime.fancy_midnight` in UTC: `00:00:00` becomes `23:59:59`.
+pub(super) fn fancy_midnight(dt: NaiveDateTime) -> NaiveDateTime {
+    if dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0 && dt.nanosecond() == 0 {
+        dt.date().and_hms_opt(23, 59, 59).unwrap_or(dt)
+    } else {
+        dt
+    }
+}
+
+/// `AbstractAssignment.all_day_interpretation` in UTC.
+pub(super) fn all_day_interpretation(
+    due_at: Option<NaiveDateTime>,
+    due_at_was: Option<NaiveDateTime>,
+    all_day_was: bool,
+    all_day_date_was: Option<NaiveDate>,
+) -> (bool, Option<NaiveDate>) {
+    match due_at {
+        Some(d) => {
+            if Some(d) == due_at_was {
+                (all_day_was, all_day_date_was)
+            } else {
+                (d.hour() == 23 && d.minute() == 59, Some(d.date()))
+            }
+        }
+        None => (false, None),
+    }
+}
+
+pub(super) fn singularize_en(name: &str) -> String {
+    if let Some(stem) = name.strip_suffix("ies") {
+        if stem.len() > 1 {
+            return format!("{stem}y");
+        }
+    }
+    if let Some(stem) = name.strip_suffix("zes") {
+        if stem.ends_with('z') {
+            return stem.to_string();
+        }
+    }
+    if let Some(stem) = name.strip_suffix('s') {
+        if !stem.ends_with('s') && !stem.is_empty() {
+            return stem.to_string();
+        }
+    }
+    name.to_string()
+}
+
+pub(super) fn param_to_json(p: &Param) -> Result<Value, Fallback> {
+    match p {
+        Param::Null => Ok(Value::Null),
+        Param::Bool(b) => Ok(Value::Bool(*b)),
+        Param::Str(s) => Ok(Value::String(s.clone())),
+        Param::Num(s) => {
+            if let Ok(i) = s.parse::<i64>() {
+                Ok(Value::Number(i.into()))
+            } else if let Ok(f) = s.parse::<f64>() {
+                Ok(serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number))
+            } else {
+                Ok(Value::String(s.clone()))
+            }
+        }
+        Param::List(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(param_to_json(item)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Param::Hash(h) => {
+            let mut m = serde_json::Map::new();
+            for (k, v) in h {
+                m.insert(k.clone(), param_to_json(v)?);
+            }
+            Ok(Value::Object(m))
+        }
+    }
+}
+
+pub(super) fn yaml_encode_param_hash(
+    h: &indexmap::IndexMap<String, Param>,
+) -> Result<String, Fallback> {
+    let mut m = serde_json::Map::new();
+    for (k, v) in h {
+        m.insert(k.clone(), param_to_json(v)?);
+    }
+    yaml_encode_json_map(&m)
+}
+
+pub(super) fn yaml_encode_json_map(
+    m: &serde_json::Map<String, Value>,
+) -> Result<String, Fallback> {
+    let mut out = String::from("---\n");
+    for (k, v) in m {
+        let key_s = serde_json::to_string(k).map_err(|_| Fallback("yaml key encode"))?;
+        let val_s = match v {
+            Value::Null => "null".to_string(),
+            Value::Bool(b) => b.to_string(),
+            Value::Number(n) => n.to_string(),
+            Value::String(s) => serde_json::to_string(s).map_err(|_| Fallback("yaml val encode"))?,
+            _ => return Err(Fallback("nested YAML integration_data")),
+        };
+        out.push_str(&format!("{key_s}: {val_s}\n"));
+    }
+    Ok(out)
+}
+
+fn simple_val_to_json(v: adb::SimpleVal) -> Value {
+    match v {
+        adb::SimpleVal::Null => Value::Null,
+        adb::SimpleVal::Bool(b) => Value::Bool(b),
+        adb::SimpleVal::Int(i) => Value::Number(i.into()),
+        adb::SimpleVal::Float(f) => serde_json::Number::from_f64(f).map_or(Value::Null, Value::Number),
+        adb::SimpleVal::Str(s) => Value::String(s),
+        adb::SimpleVal::Array(arr) => Value::Array(arr.into_iter().map(simple_val_to_json).collect()),
+        adb::SimpleVal::Map(pairs) => {
+            let mut m = serde_json::Map::new();
+            for (k, val) in pairs {
+                m.insert(k, simple_val_to_json(val));
+            }
+            Value::Object(m)
+        }
+    }
+}
+
+/// Convert a Rails serialized YAML hash string into a JSON object (empty `{}` on NULL).
+pub(super) fn yaml_hash_to_json(raw: Option<&str>) -> Result<Value, Fallback> {
+    let pairs = adb::parse_yaml_hash(raw).map_err(|_| Fallback("yaml hash parse"))?;
+    let mut m = serde_json::Map::new();
+    for (k, v) in pairs {
+        m.insert(k, simple_val_to_json(v));
+    }
+    Ok(Value::Object(m))
+}
+
+/// Generate a random UUIDv4 string without extra crate dependencies.
+pub(super) fn random_uuid_v4() -> Result<String, Fallback> {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).map_err(|_| Fallback("getrandom failed"))?;
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Ok(format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    ))
+}
+
 /// First `jwt_encryption_keys` entry from `config/security.yml`.
-fn jwt_encryption_key() -> Result<&'static str, Fallback> {
+pub(super) fn jwt_encryption_key() -> Result<&'static str, Fallback> {
     static KEY: OnceLock<Option<String>> = OnceLock::new();
     let opt = KEY.get_or_init(|| {
         let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
@@ -150,7 +480,7 @@ fn jwt_encryption_key() -> Result<&'static str, Fallback> {
     opt.as_deref().ok_or(Fallback("jwt_encryption_key missing"))
 }
 
-fn encryption_key(call: &Call) -> Result<&str, Fallback> {
+pub(super) fn encryption_key(call: &Call) -> Result<&str, Fallback> {
     call.ctx
         .app
         .encryption_keys
@@ -201,7 +531,7 @@ fn is_new_quizzes_ungraded_survey(settings: Option<&str>) -> bool {
         == Some("ungraded_survey")
 }
 
-fn has_str(list: &[String], name: &str) -> bool {
+pub(super) fn has_str(list: &[String], name: &str) -> bool {
     list.iter().any(|s| s == name)
 }
 
@@ -280,14 +610,10 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     if observed_users && me.is_none() {
         return Err(Fallback("observed_users without current_user"));
     }
-    // Note: in `AssignmentGroupsController#index_groups_json`, `overwritten_includes`
-    // is copied before `assignment_visibilities` deletes `"assignment_visibility"` from
-    // `params[:include]`. When `can_include_vis` is true, visible-to-everyone assignments
-    // get `[]`; when false, `assignment_json` falls back to `students_with_visibility`.
     let include_visibility = include_assignments && has_str(&includes, "assignment_visibility");
 
     // Select candidate assignments belonging to `page_groups`.
-    let mut candidate_asgs: Vec<adb::CourseAssignmentRef> = if include_assignments && !page_groups.is_empty() {
+    let candidate_asgs: Vec<adb::CourseAssignmentRef> = if include_assignments && !page_groups.is_empty() {
         let mut list = adb::course_active_assignments(pool, course.id).await?;
         list.retain(|a| {
             let in_group = a.assignment_group_id.is_some_and(|gid| page_groups.contains(&gid));
@@ -319,7 +645,6 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
             }
             true
         });
-        // Match `Course#active_assignments` default order: `assignments.title, assignments.position`.
         list.sort_by(|a, b| {
             a.title
                 .as_deref()
@@ -368,7 +693,6 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     };
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
 
-    // Check master course restrictions (fallback if master/child course and admin).
     if !candidate_asgs.is_empty() && can_manage_asgs {
         if let Some(ce) = rows.course_extras.get(&course.id) {
             if ce.is_master_course || ce.is_child_course {
@@ -393,8 +717,6 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                 jwt_key,
             };
 
-            // Filter by differentiated-assignment visibility for enrolled non-admin users.
-            // `DifferentiableAssignment.teacher_or_public_user?` returns true when `!context.includes_user?(user)`.
             let enrolled_in_course = me.is_some_and(|uid| {
                 p.facts.coursework.cw_enrollments.iter().any(|e| {
                     e.course_id == CourseId(course.id)
@@ -406,11 +728,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                 candidate_asgs
                     .iter()
                     .filter(|a| {
-                        p.facts
-                            .coursework
-                            .assignments
-                            .get(&a.id)
-                            .is_some()
+                        p.facts.coursework.assignments.get(&a.id).is_some()
                             && av.assignment_visible_to_user(&rows.assignments[&a.id], me)
                     })
                     .collect()
@@ -454,8 +772,6 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
         })
         .await??;
 
-    // Suppress unused_mut warning cleanly.
-    let _ = &mut candidate_asgs;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 
@@ -466,8 +782,11 @@ async fn assignments_action(
     lang: Option<String>,
 ) -> Outcome {
     let params = &call.params;
-    if params.get("search_term").is_some_and(|t| !t.is_empty()) {
-        return Err(Fallback("assignments_api search_term"));
+    let search_term = params.get("search_term").filter(|t| !t.is_empty());
+    if let Some(t) = search_term {
+        if !t.is_ascii() {
+            return Err(Fallback("assignments_api non-ASCII search_term"));
+        }
     }
     if params.has("bucket") {
         return Err(Fallback("assignments_api bucket"));
@@ -475,7 +794,8 @@ async fn assignments_action(
     if params.has("new_quizzes") {
         return Err(Fallback("assignments_api new_quizzes"));
     }
-    if params.get("order_by").is_some_and(|o| !o.is_empty() && o != "position") {
+    let order_by = params.get("order_by").filter(|o| !o.is_empty());
+    if order_by.is_some_and(|o| o != "position" && o != "name") {
         return Err(Fallback("assignments_api order_by"));
     }
     english(&call, lang.as_deref()).await?;
@@ -488,7 +808,6 @@ async fn assignments_action(
     };
     english_context(&call, &course).await?;
 
-    // `log_api_asset_access` writes `asset_user_accesses` on token requests.
     let token = call
         .ctx
         .login
@@ -552,9 +871,16 @@ async fn assignments_action(
 
     let can_see_unpublished = read_as_admin || can_manage_asgs;
     let mut list = adb::course_active_assignments(pool, course.id).await?;
+    let search_lower = search_term.map(str::to_ascii_lowercase);
     list.retain(|a| {
         if !can_see_unpublished && a.workflow_state != "published" {
             return false;
+        }
+        if let Some(ref needle) = search_lower {
+            let title = a.title.as_deref().unwrap_or("").to_ascii_lowercase();
+            if !title.contains(needle.as_str()) {
+                return false;
+            }
         }
         if params.has("post_to_sis") && a.post_to_sis != params.boolean("post_to_sis") {
             return false;
@@ -574,10 +900,25 @@ async fn assignments_action(
         }
         true
     });
-    // Order: `assignment_groups.position, assignments.position, assignments.id`
-    list.sort_by_key(|a| (a.group_position.unwrap_or(i32::MAX), a.position.unwrap_or(i32::MAX), a.id));
 
-    // Filter visibility for non-admins before pagination (matching `DifferentiableAssignment.scope_filter`).
+    if order_by == Some("name") {
+        if list.iter().any(|a| !a.title.as_deref().unwrap_or("").is_ascii()) {
+            return Err(Fallback("assignments_api order_by=name non-ASCII"));
+        }
+        list.sort_by(|a, b| {
+            a.title
+                .as_deref()
+                .unwrap_or("")
+                .to_ascii_lowercase()
+                .cmp(&b.title.as_deref().unwrap_or("").to_ascii_lowercase())
+                .then_with(|| a.group_position.unwrap_or(i32::MAX).cmp(&b.group_position.unwrap_or(i32::MAX)))
+                .then_with(|| a.position.unwrap_or(i32::MAX).cmp(&b.position.unwrap_or(i32::MAX)))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    } else {
+        list.sort_by_key(|a| (a.group_position.unwrap_or(i32::MAX), a.position.unwrap_or(i32::MAX), a.id));
+    }
+
     let all_ids: Vec<i64> = list.iter().map(|a| a.id).collect();
     let visible_ids: Vec<i64> = if !can_see_unpublished && !all_ids.is_empty() {
         let vis_need = AssignmentNeed {

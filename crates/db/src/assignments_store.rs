@@ -7,6 +7,23 @@ use sqlx::{FromRow, PgPool};
 
 use crate::serializer_assignment_rows::{AssignmentGroup, AssignmentOverride};
 
+/// Extra course columns (`time_zone`, `enrollment_term_id`) not on `serializer_rows::Course`.
+#[derive(Debug, Clone, FromRow)]
+pub struct CourseWriteMeta {
+    pub time_zone: Option<String>,
+    pub enrollment_term_id: Option<i64>,
+}
+
+pub async fn course_write_meta(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<CourseWriteMeta, sqlx::Error> {
+    sqlx::query_as("SELECT time_zone, enrollment_term_id FROM courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_one(pool)
+        .await
+}
+
 /// Look up an active assignment group in a course.
 pub async fn find_active_assignment_group(
     pool: &PgPool,

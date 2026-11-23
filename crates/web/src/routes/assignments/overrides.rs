@@ -1,0 +1,1583 @@
+//! `AssignmentOverridesController`:
+//! `index`, `show`, `group_alias`, `section_alias`, `create`, `update`,
+//! `destroy`, `batch_retrieve`, `batch_create`, `batch_update`.
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use canvas_db::assignments_store as store;
+use canvas_db::serializer_assignment_rows as adb;
+use canvas_policy::coursework_facts::CourseworkScope;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::Unported;
+use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
+use chrono::NaiveDateTime;
+use serde_json::{Value, json};
+
+use super::super::courses::{
+    Outcome, accept_language, english, english_context, find_course, require_user, unauthorized, view,
+};
+use super::{
+    CwPerm, all_day_interpretation, encryption_key, fancy_midnight, jwt_encryption_key,
+    param_to_bool, parse_id, parse_iso8601_utc, strip_json,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+
+pub async fn index(
+    State(app): State<AppState>,
+    Path((course, asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| index_action(call, course, asg, lang)).await
+}
+
+pub async fn show(
+    State(app): State<AppState>,
+    Path((course, asg, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| show_action(call, course, asg, id, lang)).await
+}
+
+pub async fn group_alias(
+    State(app): State<AppState>,
+    Path((group, asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| group_alias_action(call, group, asg, lang)).await
+}
+
+pub async fn section_alias(
+    State(app): State<AppState>,
+    Path((section, asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| section_alias_action(call, section, asg, lang)).await
+}
+
+pub async fn create(
+    State(app): State<AppState>,
+    Path((course, asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| create_action(call, course, asg, lang)).await
+}
+
+pub async fn update(
+    State(app): State<AppState>,
+    Path((course, asg, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| update_action(call, course, asg, id, lang)).await
+}
+
+pub async fn destroy(
+    State(app): State<AppState>,
+    Path((course, asg, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| destroy_action(call, course, asg, id, lang)).await
+}
+
+pub async fn batch_retrieve(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| batch_retrieve_action(call, course, lang)).await
+}
+
+pub async fn batch_create(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| batch_edit_action(call, course, false, lang)).await
+}
+
+pub async fn batch_update(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| batch_edit_action(call, course, true, lang)).await
+}
+
+/// Filter `all_assignment_overrides` for a user matching `AssignmentOverrideApplicator.overrides_for_assignment_and_user`.
+fn visible_overrides_for_user<'a>(
+    av: &AssignmentView<'a>,
+    course_id: i64,
+    asg_id: i64,
+    user_id: i64,
+) -> Result<Vec<&'a adb::AssignmentOverride>, Unported> {
+    let a = av
+        .rows
+        .assignments
+        .get(&asg_id)
+        .ok_or(Unported("assignment not loaded"))?;
+    let c = &av.view.p.facts.courses[&CourseId(course_id)];
+    let cw = &av.view.p.facts.coursework;
+    let uid = UserId(user_id);
+
+    let all_ovs: Vec<&adb::AssignmentOverride> = av
+        .rows
+        .overrides
+        .iter()
+        .filter(|o| o.assignment_id == Some(asg_id) && o.workflow_state == "active")
+        .collect();
+    if all_ovs.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let user_enrs: Vec<_> = cw
+        .cw_enrollments
+        .iter()
+        .filter(|e| e.course_id == CourseId(course_id) && e.user_id == uid)
+        .collect();
+    let has_been_admin = user_enrs.iter().any(|e| {
+        matches!(
+            e.kind,
+            canvas_policy::facts::EnrollmentType::Teacher
+                | canvas_policy::facts::EnrollmentType::Ta
+                | canvas_policy::facts::EnrollmentType::Designer
+        )
+    });
+    let has_no_enrs = user_enrs
+        .iter()
+        .all(|e| matches!(e.workflow_state.as_str(), "deleted" | "rejected"));
+    let read_as_admin = av.view.p.grants(c, Some(uid), "read_as_admin");
+
+    if (has_been_admin || has_no_enrs) && read_as_admin {
+        let visible_users = visible_user_ids_for(av, course_id, user_id);
+        let cond_release = av
+            .view
+            .p
+            .feature_enabled(AccountId(c.account.0), "conditional_release");
+        let mut non_adhoc = Vec::new();
+        let mut adhoc = Vec::new();
+        for o in all_ovs {
+            if o.set_type.as_deref() == Some("Noop") && !cond_release {
+                continue;
+            }
+            if o.set_type.as_deref() == Some("ADHOC") {
+                let sids = av.rows.override_students.get(&o.id);
+                if sids.is_some_and(|list| list.iter().any(|id| visible_users.contains(id))) {
+                    adhoc.push(o);
+                }
+            } else {
+                non_adhoc.push(o);
+            }
+        }
+        non_adhoc.extend(adhoc);
+        return Ok(non_adhoc);
+    }
+
+    // Non-admin user: check observer fallback first.
+    let is_observer = user_enrs.iter().any(|e| {
+        e.kind == canvas_policy::facts::EnrollmentType::Observer
+            && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+            && e.associated_user_id.is_some()
+    });
+    if is_observer {
+        return Err(Unported("overrides_for_assignment_and_user observer"));
+    }
+
+    let mut out: Vec<&adb::AssignmentOverride> = Vec::new();
+    // 1. ADHOC
+    for o in &all_ovs {
+        if o.set_type.as_deref() == Some("ADHOC")
+            && av
+                .rows
+                .override_students
+                .get(&o.id)
+                .is_some_and(|s| s.contains(&user_id))
+        {
+            out.push(*o);
+            break;
+        }
+    }
+    // 2. Group (collaborative)
+    if let Some(gc_id) = a.group_category_id {
+        let user_groups: HashSet<i64> = cw
+            .group_memberships
+            .iter()
+            .filter(|gm| gm.user_id == uid)
+            .filter_map(|gm| {
+                let g = cw.groups.get(&gm.group_id)?;
+                if !g.deleted() && g.group_category_id == Some(gc_id) {
+                    Some(g.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for o in &all_ovs {
+            if o.set_type.as_deref() == Some("Group") && o.set_id.is_some_and(|gid| user_groups.contains(&gid)) {
+                out.push(*o);
+            }
+        }
+    }
+    // 3. Section
+    let my_sections: HashSet<i64> = user_enrs
+        .iter()
+        .filter(|e| e.workflow_state != "deleted")
+        .map(|e| e.course_section_id)
+        .collect();
+    for o in &all_ovs {
+        if o.set_type.as_deref() == Some("CourseSection")
+            && o.set_id.is_some_and(|sid| my_sections.contains(&sid))
+        {
+            out.push(*o);
+        }
+    }
+    // 4. Course
+    let has_active_enr = user_enrs.iter().any(|e| e.workflow_state == "active");
+    if has_active_enr {
+        for o in &all_ovs {
+            if o.set_type.as_deref() == Some("Course") && o.set_id == Some(course_id) {
+                out.push(*o);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Visible user IDs for `Course#enrollments_visible_to(user)` (same logic as `assignment_override_json`).
+pub(super) fn visible_user_ids_for(av: &AssignmentView<'_>, course_id: i64, user_id: i64) -> HashSet<i64> {
+    let cw = &av.view.p.facts.coursework;
+    let viewer_enrs: Vec<_> = cw
+        .cw_enrollments
+        .iter()
+        .filter(|e| {
+            e.course_id == CourseId(course_id)
+                && e.user_id == UserId(user_id)
+                && !matches!(
+                    e.workflow_state.as_str(),
+                    "deleted" | "rejected" | "inactive" | "completed"
+                )
+        })
+        .collect();
+    let has_read_roster = av.view.course_can(course_id, "read_roster");
+    let has_admin = [
+        "read_as_admin",
+        "view_all_grades",
+        "manage_grades",
+        "manage_students",
+        "allow_course_admin_actions",
+    ]
+    .iter()
+    .any(|r| av.view.course_can(course_id, r));
+    let limited_sec = !viewer_enrs.is_empty()
+        && viewer_enrs.iter().all(|e| e.limit_privileges_to_course_section);
+    let current_enrs = cw.cw_enrollments.iter().filter(|e| {
+        e.course_id == CourseId(course_id)
+            && !matches!(
+                e.workflow_state.as_str(),
+                "deleted" | "rejected" | "inactive" | "completed"
+            )
+    });
+    let is_limited_kind = |k: canvas_policy::facts::EnrollmentType| {
+        matches!(
+            k,
+            canvas_policy::facts::EnrollmentType::Student
+                | canvas_policy::facts::EnrollmentType::Teacher
+                | canvas_policy::facts::EnrollmentType::Ta
+                | canvas_policy::facts::EnrollmentType::StudentView
+        )
+    };
+    if !has_read_roster && !has_admin {
+        let mut allowed: HashSet<i64> = viewer_enrs
+            .iter()
+            .filter_map(|e| e.associated_user_id.map(|u| u.0))
+            .collect();
+        allowed.insert(user_id);
+        current_enrs
+            .filter(|e| allowed.contains(&e.user_id.0))
+            .map(|e| e.user_id.0)
+            .collect()
+    } else if limited_sec {
+        let my_secs: HashSet<_> = viewer_enrs.iter().map(|e| e.course_section_id).collect();
+        current_enrs
+            .filter(|e| my_secs.contains(&e.course_section_id) && (has_admin || is_limited_kind(e.kind)))
+            .map(|e| e.user_id.0)
+            .collect()
+    } else if has_admin {
+        current_enrs.map(|e| e.user_id.0).collect()
+    } else {
+        current_enrs
+            .filter(|e| is_limited_kind(e.kind))
+            .map(|e| e.user_id.0)
+            .collect()
+    }
+}
+
+async fn index_action(call: Call, raw_course: String, raw_asg: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+    let now = call.ctx.clock.now_naive();
+
+    // `require_course` checks `authorized_action(@course, @current_user, :read)` BEFORE `require_assignment`.
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm0 = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let can_read_course = perm0
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "read"))
+        .await?;
+    if !can_read_course {
+        return Ok(unauthorized(&call));
+    }
+
+    if store::find_active_assignment_id(pool, course.id, asg_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let body = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let ovs = visible_overrides_for_user(&av, course.id, asg_id, me)?;
+            let out = av.assignment_overrides_json(&ovs)?;
+            Ok::<Vec<Value>, Unported>(out)
+        })
+        .await??;
+
+    Ok(call.json(Value::Array(body)))
+}
+
+async fn show_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let ov_id = parse_id(strip_json(&raw_id), "override_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm0 = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let can_read_course = perm0
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "read"))
+        .await?;
+    if !can_read_course {
+        return Ok(unauthorized(&call));
+    }
+
+    if store::find_active_assignment_id(pool, course.id, asg_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let found = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let ovs = visible_overrides_for_user(&av, course.id, asg_id, me)?;
+            let Some(ov) = ovs.into_iter().find(|o| o.id == ov_id) else {
+                return Ok(None);
+            };
+            Ok::<Option<Value>, Unported>(Some(Value::Object(av.assignment_override_json(ov)?)))
+        })
+        .await??;
+
+    match found {
+        Some(v) => Ok(call.json(v)),
+        None => Ok(call.error(ApiError::NotFound)),
+    }
+}
+
+fn redirect_response(location: &str) -> Response {
+    let body = format!(
+        "<html><body>You are being <a href=\"{location}\">redirected</a>.</body></html>"
+    );
+    let mut res = Response::new(axum::body::Body::from(body));
+    *res.status_mut() = StatusCode::FOUND;
+    if let Ok(v) = HeaderValue::from_str(location) {
+        res.headers_mut().insert(header::LOCATION, v);
+    }
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    res
+}
+
+async fn group_alias_action(
+    call: Call,
+    raw_group: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let group_id = parse_id(strip_json(&raw_group), "group_id")?;
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+    let now = call.ctx.clock.now_naive();
+
+    let Some(group) = store::find_active_group_for_course(pool, group_id, None).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let course_id = group.context_id;
+    let course = match find_course(&call, &course_id.to_string()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course_id)],
+        groups: vec![group_id],
+        ..Default::default()
+    };
+    let mut perm0 = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let (can_read_group, can_read_course) = perm0
+        .ask(|p| {
+            let g_ok = p
+                .facts
+                .group_facts
+                .groups
+                .get(&group_id)
+                .is_some_and(|pg| p.grants(pg, Some(UserId(me)), "read"));
+            let c_ok = p.grants(&p.facts.courses[&CourseId(course_id)], Some(UserId(me)), "read");
+            (g_ok, c_ok)
+        })
+        .await?;
+    if !can_read_group {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    if !can_read_course {
+        return Ok(unauthorized(&call));
+    }
+
+    if store::find_active_assignment_id(pool, course_id, asg_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: vec![asg_id],
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let ov_id = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let ovs = visible_overrides_for_user(&av, course_id, asg_id, me)?;
+            Ok::<Option<i64>, Unported>(
+                ovs.into_iter()
+                    .find(|o| o.set_type.as_deref() == Some("Group") && o.set_id == Some(group_id))
+                    .map(|o| o.id),
+            )
+        })
+        .await??;
+
+    let Some(oid) = ov_id else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let loc = format!("{}/api/v1/courses/{course_id}/assignments/{asg_id}/overrides/{oid}", call.origin);
+    Ok(redirect_response(&loc))
+}
+
+async fn section_alias_action(
+    call: Call,
+    raw_sec: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let sec_id = parse_id(strip_json(&raw_sec), "course_section_id")?;
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+    let now = call.ctx.clock.now_naive();
+
+    let Some(sec) = store::find_active_section(pool, sec_id, None).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let course_id = sec.course_id;
+    let course = match find_course(&call, &course_id.to_string()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course_id)],
+        course_sections: vec![sec_id],
+        ..Default::default()
+    };
+    let mut perm0 = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let (can_read_sec, can_read_course) = perm0
+        .ask(|p| {
+            let sec_ok = p
+                .facts
+                .group_facts
+                .course_sections
+                .get(&sec_id)
+                .is_some_and(|ps| p.grants(ps, Some(UserId(me)), "read"));
+            let c_ok = p.grants(&p.facts.courses[&CourseId(course_id)], Some(UserId(me)), "read");
+            (sec_ok, c_ok)
+        })
+        .await?;
+    if !can_read_sec {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    if !can_read_course {
+        return Ok(unauthorized(&call));
+    }
+
+    if store::find_active_assignment_id(pool, course_id, asg_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: vec![asg_id],
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let ov_id = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let ovs = visible_overrides_for_user(&av, course_id, asg_id, me)?;
+            Ok::<Option<i64>, Unported>(
+                ovs.into_iter()
+                    .find(|o| o.set_type.as_deref() == Some("CourseSection") && o.set_id == Some(sec_id))
+                    .map(|o| o.id),
+            )
+        })
+        .await??;
+
+    let Some(oid) = ov_id else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let loc = format!("{}/api/v1/courses/{course_id}/assignments/{asg_id}/overrides/{oid}", call.origin);
+    Ok(redirect_response(&loc))
+}
+
+/// Deserialize `params[:assignment_overrides]` matching `Api::V1::AssignmentOverride#deserialize_overrides`.
+fn deserialize_overrides_param(param: Option<&Param>) -> Option<Vec<&Param>> {
+    match param? {
+        Param::List(items) => Some(items.iter().collect()),
+        Param::Hash(map) => {
+            if map.is_empty() {
+                return Some(vec![]);
+            }
+            let mut pairs: Vec<(usize, &Param)> = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let idx = k.parse::<usize>().ok()?;
+                if idx.to_string() != *k {
+                    return None;
+                }
+                pairs.push((idx, v));
+            }
+            pairs.sort_by_key(|(i, _)| *i);
+            for (expected, (actual, _)) in pairs.iter().enumerate() {
+                if *actual != expected {
+                    return None;
+                }
+            }
+            Some(pairs.into_iter().map(|(_, v)| v).collect())
+        }
+        _ => None,
+    }
+}
+
+async fn batch_retrieve_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm0 = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let can_read_course = perm0
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "read"))
+        .await?;
+    if !can_read_course {
+        return Ok(unauthorized(&call));
+    }
+
+    let raw_param = call.params.value("assignment_overrides");
+    let Some(items) = deserialize_overrides_param(raw_param) else {
+        if raw_param.is_none() || matches!(raw_param, Some(Param::Null)) {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": ["no assignment_overrides values present"] }),
+            ));
+        }
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": ["must specify an array with entry format { id, assignment_id }"] }),
+        ));
+    };
+    if items.is_empty() {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": ["no assignment_overrides values present"] }),
+        ));
+    }
+
+    let mut reqs: Vec<(i64, i64)> = Vec::with_capacity(items.len());
+    let mut asg_id_set: HashSet<i64> = HashSet::new();
+    for item in &items {
+        let Param::Hash(h) = item else {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": ["must specify an array with entry format { id, assignment_id }"] }),
+            ));
+        };
+        if !h.contains_key("assignment_id") || !h.contains_key("id") {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": ["must specify an array with entry format { id, assignment_id }"] }),
+            ));
+        }
+        let aid = h.get("assignment_id").and_then(Param::text).unwrap_or("").parse::<i64>().unwrap_or(0);
+        let oid = h.get("id").and_then(Param::text).unwrap_or("").parse::<i64>().unwrap_or(0);
+        reqs.push((aid, oid));
+        if aid > 0 {
+            asg_id_set.insert(aid);
+        }
+    }
+
+    let mut valid_asg_ids: Vec<i64> = Vec::new();
+    for &aid in &asg_id_set {
+        if store::find_active_assignment_id(pool, course.id, aid).await?.is_some() {
+            valid_asg_ids.push(aid);
+        }
+    }
+
+    if valid_asg_ids.is_empty() {
+        let nulls = vec![Value::Null; reqs.len()];
+        return Ok(call.json(Value::Array(nulls)));
+    }
+
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: valid_asg_ids.clone(),
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let body = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let mut visible_by_oid: HashMap<(i64, i64), Value> = HashMap::new();
+            for &aid in &valid_asg_ids {
+                let ovs = visible_overrides_for_user(&av, course.id, aid, me)?;
+                for ov in ovs {
+                    visible_by_oid.insert((aid, ov.id), Value::Object(av.assignment_override_json(ov)?));
+                }
+            }
+            let out: Vec<Value> = reqs
+                .iter()
+                .map(|&(aid, oid)| visible_by_oid.get(&(aid, oid)).cloned().unwrap_or(Value::Null))
+                .collect();
+            Ok::<Vec<Value>, Unported>(out)
+        })
+        .await??;
+
+    Ok(call.json(Value::Array(body)))
+}
+
+struct ParsedOverrideInput {
+    set_type: String,
+    set_id: Option<i64>,
+    title: String,
+    student_ids: Option<Vec<i64>>,
+    due_at_overridden: bool,
+    due_at: Option<NaiveDateTime>,
+    unlock_at_overridden: bool,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at_overridden: bool,
+    lock_at: Option<NaiveDateTime>,
+    unassign_item: bool,
+}
+
+fn title_from_student_count(n: usize) -> String {
+    if n == 0 {
+        "No Students".into()
+    } else if n == 1 {
+        "1 student".into()
+    } else {
+        format!("{n} students")
+    }
+}
+
+async fn interpret_override_input(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    asg: &store::AssignmentWriteMeta,
+    existing_set_type: Option<&str>,
+    existing_title: Option<&str>,
+    data_param: Option<&Param>,
+    perm: &mut CwPerm<'_>,
+    me: i64,
+) -> Result<Result<ParsedOverrideInput, Vec<String>>, Fallback> {
+    let data = match data_param {
+        None | Some(Param::Null) => return Ok(Err(vec!["one of student_ids, group_id, or course_section_id is required".into()])),
+        Some(Param::Hash(h)) => h,
+        _ => return Ok(Err(vec!["invalid override data".into()])),
+    };
+
+    let mut errors: Vec<String> = Vec::new();
+    let mut set_type: Option<String> = existing_set_type.map(str::to_string);
+    let mut set_id: Option<i64> = None;
+    let mut set_name: Option<String> = None;
+    let mut student_ids: Option<Vec<i64>> = None;
+
+    if set_type.is_none() && data.get("student_ids").is_some_and(|v| !matches!(v, Param::Null)) {
+        set_type = Some("ADHOC".into());
+    }
+
+    if set_type.as_deref() == Some("ADHOC") && data.get("student_ids").is_some_and(|v| !matches!(v, Param::Null)) {
+        match data.get("student_ids") {
+            Some(Param::List(list)) if !list.is_empty() => {
+                let mut raw_strs: Vec<String> = Vec::with_capacity(list.len());
+                let mut numeric_ids: Vec<i64> = Vec::new();
+                for item in list {
+                    let s = item.text().unwrap_or("").to_string();
+                    if s.starts_with("sis_") || s.starts_with("hex:") {
+                        return Err(Fallback("override student_ids SIS lookup"));
+                    }
+                    if let Ok(n) = s.parse::<i64>() {
+                        numeric_ids.push(n);
+                    }
+                    raw_strs.push(s);
+                }
+                let found = store::course_all_student_ids(pool, course_id, &numeric_ids).await?;
+                let found_set: HashSet<String> = found.iter().map(|id| id.to_string()).collect();
+                let bad: Vec<String> = raw_strs
+                    .iter()
+                    .filter(|s| !found_set.contains(s.as_str()))
+                    .cloned()
+                    .collect();
+                if !bad.is_empty() {
+                    let formatted: Vec<String> = bad.iter().map(|b| format!("\"{b}\"")).collect();
+                    errors.push(format!("unknown student ids: [{}]", formatted.join(", ")));
+                }
+                // Deduplicate preserving order.
+                let mut uniq = Vec::new();
+                for id in numeric_ids {
+                    if found.contains(&id) && !uniq.contains(&id) {
+                        uniq.push(id);
+                    }
+                }
+                student_ids = Some(uniq);
+            }
+            other => {
+                let repr = match other {
+                    Some(Param::List(_)) => "[]".to_string(),
+                    Some(p) => format!("{:?}", p.text().unwrap_or("")),
+                    None => "nil".to_string(),
+                };
+                errors.push(format!("invalid student_ids {repr}"));
+                student_ids = Some(vec![]);
+            }
+        }
+    }
+
+    if set_type.is_none() && data.get("group_id").and_then(Param::text).is_some_and(|s| !s.is_empty()) {
+        let raw_gid = data["group_id"].text().unwrap();
+        let parsed_gid = raw_gid.parse::<i64>().ok();
+        let group_opt = match parsed_gid {
+            Some(gid) => store::find_active_group_for_course(pool, gid, Some(course_id)).await?,
+            None => None,
+        };
+        match group_opt {
+            Some(g) => {
+                if g.non_collaborative {
+                    return Err(Fallback("override create/update non_collaborative group"));
+                }
+                if asg.group_category_id.is_some() && g.group_category_id == asg.group_category_id {
+                    set_type = Some("Group".into());
+                    set_id = Some(g.id);
+                    set_name = g.name;
+                } else {
+                    errors.push("group_id is not valid".into());
+                }
+            }
+            None => {
+                errors.push(format!("unknown group id \"{raw_gid}\""));
+            }
+        }
+    }
+
+    if set_type.is_none() && data.get("course_section_id").and_then(Param::text).is_some_and(|s| !s.is_empty()) {
+        set_type = Some("CourseSection".into());
+        let raw_sid = data["course_section_id"].text().unwrap();
+        if raw_sid.starts_with("sis_") || raw_sid.starts_with("hex:") {
+            return Err(Fallback("override course_section_id SIS lookup"));
+        }
+        let sec_opt = match raw_sid.parse::<i64>() {
+            Ok(sid) => store::find_active_section(pool, sid, Some(course_id)).await?,
+            Err(_) => None,
+        };
+        let can_read_sec = match &sec_opt {
+            Some(sec) => perm
+                .ask(|p| {
+                    p.facts
+                        .group_facts
+                        .course_sections
+                        .get(&sec.id)
+                        .is_some_and(|ps| p.grants(ps, Some(UserId(me)), "read"))
+                })
+                .await?,
+            None => false,
+        };
+        if let (Some(sec), true) = (sec_opt, can_read_sec) {
+            set_id = Some(sec.id);
+            set_name = Some(sec.name);
+        } else {
+            errors.push(format!("unknown section id \"{raw_sid}\""));
+        }
+    }
+
+    if set_type.is_none() && data.get("course_id").and_then(Param::text).is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("override Course set_type"));
+    }
+
+    if set_type.is_none() && data.contains_key("noop_id") {
+        return Err(Fallback("override Noop set_type"));
+    }
+
+    if set_type.is_none() && errors.is_empty() {
+        errors.push("one of student_ids, group_id, or course_section_id is required".into());
+    }
+
+    let parse_ov_date = |field: &str, errs: &mut Vec<String>| -> (bool, Option<NaiveDateTime>) {
+        if !data.contains_key(field) {
+            return (false, None);
+        }
+        match data.get(field) {
+            None | Some(Param::Null) => (true, None),
+            Some(p) => match p.text() {
+                None | Some("") => (true, None),
+                Some(s) => match parse_iso8601_utc(s) {
+                    Some(dt) => (true, Some(dt)),
+                    None => {
+                        errs.push(format!("invalid {field} \"{s}\""));
+                        (true, None)
+                    }
+                },
+            },
+        }
+    };
+
+    let (due_at_overridden, due_at) = parse_ov_date("due_at", &mut errors);
+    let (unlock_at_overridden, unlock_at) = parse_ov_date("unlock_at", &mut errors);
+    let (lock_at_overridden, lock_at) = parse_ov_date("lock_at", &mut errors);
+
+    if !errors.is_empty() {
+        return Ok(Err(errors));
+    }
+
+    let st = set_type.unwrap();
+    let title = if st == "ADHOC" {
+        if let Some(t) = data.get("title").and_then(Param::text) {
+            if t.is_empty() {
+                return Err(Fallback("override blank title validation"));
+            }
+            t.to_string()
+        } else if let Some(ref sids) = student_ids {
+            title_from_student_count(sids.len())
+        } else if let Some(prev) = existing_title {
+            prev.to_string()
+        } else {
+            "No Title".into()
+        }
+    } else {
+        set_name
+            .or_else(|| existing_title.map(str::to_string))
+            .unwrap_or_else(|| "No Title".into())
+    };
+    if title.chars().count() > 255 {
+        return Err(Fallback("override title length validation"));
+    }
+
+    let unassign_item = data.get("unassign_item").is_some_and(param_to_bool);
+
+    Ok(Ok(ParsedOverrideInput {
+        set_type: st,
+        set_id,
+        title,
+        student_ids,
+        due_at_overridden,
+        due_at,
+        unlock_at_overridden,
+        unlock_at,
+        lock_at_overridden,
+        lock_at,
+        unassign_item,
+    }))
+}
+
+async fn serialize_one_override(call: &Call, course_id: i64, asg_id: i64, ov_id: i64) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: vec![asg_id],
+        viewer: me,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+    let val = perm
+        .ask(|p| {
+            let v = view(call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let ov = rows
+                .overrides
+                .iter()
+                .find(|o| o.id == ov_id)
+                .ok_or(Unported("created/updated override not reloaded"))?;
+            Ok::<Value, Unported>(Value::Object(av.assignment_override_json(ov)?))
+        })
+        .await??;
+    Ok(val)
+}
+
+async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+        return Err(Fallback("override create non-UTC course time zone"));
+    }
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm0 = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    if !perm0
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "read"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(asg) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    if !perm
+        .ask(|p| p.grants(&p.facts.coursework.assignments[&asg_id], Some(UserId(me)), "update"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    if asg.has_sub_assignments || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
+        return Err(Fallback("override create sub-assignments or grading periods"));
+    }
+    if store::any_notifications_exist(pool).await? {
+        return Err(Fallback("override create broadcast notifications"));
+    }
+    if asg.only_visible_to_overrides && store::course_has_student_enrollments(pool, course.id).await? {
+        return Err(Fallback("override create only_visible_to_overrides SLM"));
+    }
+
+    let parsed = match interpret_override_input(
+        pool,
+        course.id,
+        &asg,
+        None,
+        None,
+        call.params.value("assignment_override"),
+        &mut perm,
+        me,
+    )
+    .await?
+    {
+        Ok(p) => p,
+        Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
+    };
+
+    if parsed.due_at_overridden && store::assignment_has_any_submissions(pool, asg_id).await? {
+        return Err(Fallback("override create due_at with submissions SLM"));
+    }
+
+    // Uniqueness checks -> fallback to Rails for exact ActiveModel error hash format.
+    if matches!(parsed.set_type.as_str(), "CourseSection" | "Group" | "Course") {
+        if let Some(sid) = parsed.set_id {
+            if store::active_override_exists_for_set(pool, asg_id, &parsed.set_type, sid, None).await? {
+                return Err(Fallback("override create duplicate set validation"));
+            }
+        }
+    }
+    if let Some(ref sids) = parsed.student_ids {
+        if store::active_override_student_conflict(pool, asg_id, sids, None).await? {
+            return Err(Fallback("override create duplicate adhoc student validation"));
+        }
+    }
+
+    let due_at = parsed.due_at.map(fancy_midnight);
+    let lock_at = parsed.lock_at.map(fancy_midnight);
+    let (all_day, all_day_date) = if parsed.due_at_overridden {
+        let (ad, add) = all_day_interpretation(due_at, None, false, None);
+        (Some(ad), add)
+    } else {
+        (Some(false), None)
+    };
+
+    let ov = store::create_assignment_override(
+        pool,
+        &store::OverrideWrite {
+            assignment_id: asg_id,
+            assignment_version: asg.version_number.unwrap_or(0),
+            quiz_id: None,
+            quiz_version: None,
+            root_account_id: asg.root_account_id.or(Some(course.root_account_id)),
+            set_type: &parsed.set_type,
+            set_id: parsed.set_id,
+            title: &parsed.title,
+            due_at_overridden: parsed.due_at_overridden,
+            due_at,
+            all_day,
+            all_day_date,
+            unlock_at_overridden: parsed.unlock_at_overridden,
+            unlock_at: parsed.unlock_at,
+            lock_at_overridden: parsed.lock_at_overridden,
+            lock_at,
+            unassign_item: parsed.unassign_item,
+            student_ids: parsed.student_ids.as_deref(),
+            now,
+        },
+    )
+    .await?;
+
+    let body = serialize_one_override(&call, course.id, asg_id, ov.id).await?;
+    Ok(call.enc.render(StatusCode::CREATED, body))
+}
+
+async fn update_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+        return Err(Fallback("override update non-UTC course time zone"));
+    }
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let ov_id = parse_id(strip_json(&raw_id), "override_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm0 = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    if !perm0
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "read"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(asg) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let (can_edit, existing_ov) = perm
+        .ask(|p| {
+            let can = p.grants(&p.facts.coursework.assignments[&asg_id], Some(UserId(me)), "update");
+            if !can {
+                return Ok((false, None));
+            }
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let ovs = visible_overrides_for_user(&av, course.id, asg_id, me)?;
+            let found = ovs.into_iter().find(|o| o.id == ov_id).cloned();
+            Ok::<(bool, Option<adb::AssignmentOverride>), Unported>((true, found))
+        })
+        .await??;
+
+    if !can_edit {
+        return Ok(unauthorized(&call));
+    }
+    let Some(existing_ov) = existing_ov else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    if asg.has_sub_assignments
+        || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
+        || store::any_notifications_exist(pool).await?
+    {
+        return Err(Fallback("override update sub-assignments/grading_periods/notifications"));
+    }
+
+    let existing_st = existing_ov.set_type.as_deref().unwrap_or("ADHOC");
+    let parsed = match interpret_override_input(
+        pool,
+        course.id,
+        &asg,
+        Some(existing_st),
+        Some(&existing_ov.title),
+        call.params.value("assignment_override"),
+        &mut perm,
+        me,
+    )
+    .await?
+    {
+        Ok(p) => p,
+        Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
+    };
+
+    if let Some(ref sids) = parsed.student_ids {
+        if store::active_override_student_conflict(pool, asg_id, sids, Some(ov_id)).await? {
+            return Err(Fallback("override update duplicate adhoc student validation"));
+        }
+    }
+
+    let due_at = parsed.due_at.map(fancy_midnight);
+    let lock_at = parsed.lock_at.map(fancy_midnight);
+    let due_changed = parsed.due_at_overridden != existing_ov.due_at_overridden
+        || (parsed.due_at_overridden && due_at != existing_ov.due_at);
+    if (due_changed || parsed.student_ids.is_some())
+        && store::assignment_has_any_submissions(pool, asg_id).await?
+    {
+        return Err(Fallback("override update submissions SLM"));
+    }
+
+    let (all_day, all_day_date) = if parsed.due_at_overridden {
+        let (ad, add) = all_day_interpretation(
+            due_at,
+            existing_ov.due_at,
+            existing_ov.all_day.unwrap_or(false),
+            existing_ov.all_day_date,
+        );
+        (Some(ad), add)
+    } else {
+        (Some(false), None)
+    };
+
+    store::update_assignment_override(
+        pool,
+        ov_id,
+        &store::OverrideWrite {
+            assignment_id: asg_id,
+            assignment_version: asg.version_number.unwrap_or(0),
+            quiz_id: existing_ov.quiz_id,
+            quiz_version: None,
+            root_account_id: asg.root_account_id.or(Some(course.root_account_id)),
+            set_type: existing_st,
+            set_id: existing_ov.set_id,
+            title: &parsed.title,
+            due_at_overridden: parsed.due_at_overridden,
+            due_at,
+            all_day,
+            all_day_date,
+            unlock_at_overridden: parsed.unlock_at_overridden,
+            unlock_at: parsed.unlock_at,
+            lock_at_overridden: parsed.lock_at_overridden,
+            lock_at,
+            unassign_item: parsed.unassign_item,
+            student_ids: parsed.student_ids.as_deref(),
+            now,
+        },
+    )
+    .await?;
+
+    let body = serialize_one_override(&call, course.id, asg_id, ov_id).await?;
+    Ok(call.json(body))
+}
+
+async fn destroy_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let ov_id = parse_id(strip_json(&raw_id), "override_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm0 = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    if !perm0
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "read"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    if store::find_active_assignment_id(pool, course.id, asg_id).await?.is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: Some(me),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let (can_edit, rendered_before) = perm
+        .ask(|p| {
+            let can = p.grants(&p.facts.coursework.assignments[&asg_id], Some(UserId(me)), "update");
+            if !can {
+                return Ok((false, None));
+            }
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let ovs = visible_overrides_for_user(&av, course.id, asg_id, me)?;
+            let Some(ov) = ovs.into_iter().find(|o| o.id == ov_id) else {
+                return Ok((true, None));
+            };
+            Ok::<(bool, Option<Value>), Unported>((true, Some(Value::Object(av.assignment_override_json(ov)?))))
+        })
+        .await??;
+
+    if !can_edit {
+        return Ok(unauthorized(&call));
+    }
+    let Some(mut body) = rendered_before else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    if store::override_has_children(pool, ov_id).await?
+        || store::assignment_has_any_submissions(pool, asg_id).await?
+    {
+        return Err(Fallback("override destroy children or submissions SLM"));
+    }
+
+    store::destroy_assignment_override(pool, ov_id, asg_id, now).await?;
+    // After destroy in Rails, `assignment_override_students` are destroyed so
+    // `assignment_override_json(@override)` returns `student_ids: []` for ADHOC overrides.
+    if let Value::Object(ref mut m) = body {
+        if m.contains_key("student_ids") {
+            m.insert("student_ids".into(), Value::Array(vec![]));
+        }
+    }
+    Ok(call.json(body))
+}
+
+async fn batch_edit_action(
+    call: Call,
+    raw_course: String,
+    is_update: bool,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).unwrap();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let (can_read, can_edit_all) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            (
+                p.grants(c, Some(UserId(me)), "read"),
+                p.grants(c, Some(UserId(me)), "manage_assignments_edit"),
+            )
+        })
+        .await?;
+    if !can_read || !can_edit_all {
+        return Ok(unauthorized(&call));
+    }
+
+    // Validate batch request envelope (most check-suite batch_create/batch_update calls test error cases!).
+    let raw_param = call.params.value("assignment_overrides");
+    let Some(items) = deserialize_overrides_param(raw_param) else {
+        if raw_param.is_none() || matches!(raw_param, Some(Param::Null)) {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": ["no assignment override data present"] }),
+            ));
+        }
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": ["must specify an array of overrides"] }),
+        ));
+    };
+    if items.is_empty() {
+        return Ok(call.enc.render(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": ["no assignment override data present"] }),
+        ));
+    }
+
+    let mut per_item_errors: Vec<Option<Vec<String>>> = vec![None; items.len()];
+    for (i, item) in items.iter().enumerate() {
+        let Param::Hash(h) = item else {
+            return Err(Fallback("batch override non-hash element"));
+        };
+        let has_aid = h.get("assignment_id").and_then(Param::text).is_some_and(|s| !s.is_empty());
+        let has_id = h.get("id").and_then(Param::text).is_some_and(|s| !s.is_empty());
+        if !has_aid {
+            per_item_errors[i]
+                .get_or_insert_with(Vec::new)
+                .push("must specify an assignment id".into());
+        }
+        if is_update && !has_id {
+            per_item_errors[i]
+                .get_or_insert_with(Vec::new)
+                .push("must specify an override id".into());
+        } else if !is_update && has_id {
+            per_item_errors[i]
+                .get_or_insert_with(Vec::new)
+                .push("may not specify an override id".into());
+        }
+    }
+    if per_item_errors.iter().any(Option::is_some) {
+        let err_vals: Vec<Value> = per_item_errors
+            .into_iter()
+            .map(|e| match e {
+                Some(list) => Value::Array(list.into_iter().map(Value::String).collect()),
+                None => Value::Null,
+            })
+            .collect();
+        return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": err_vals })));
+    }
+
+    // Valid multi-assignment transactional batch write -> delegate to Rails so
+    // `SubmissionLifecycleManager` and multi-override validations stay atomic.
+    Err(Fallback(if is_update {
+        "assignment_overrides batch_update write"
+    } else {
+        "assignment_overrides batch_create write"
+    }))
+}
