@@ -144,6 +144,68 @@ impl View<'_> {
         Ok(json)
     }
 
+    /// `user_json(user, @current_user, session, includes, account, nil, excludes)`
+    /// for an Account context (e.g. `@domain_root_account` in audit compound JSON).
+    pub fn user_json_in_account(
+        &self,
+        user: i64,
+        account: i64,
+        includes: &[String],
+        excludes: &[String],
+    ) -> Json {
+        if let Some((_, why)) = UNPORTED_INCLUDES.iter().find(|(i, _)| has(includes, i)) {
+            return Err(Unported(why));
+        }
+        if !includes.is_empty() {
+            return Err(Unported("user_json_in_account with includes"));
+        }
+        let u = self.user(user);
+        let mut json = Map::new();
+        json.insert("id".into(), u.id.into());
+        json.insert("name".into(), opt(u.name.clone()));
+        json.insert("created_at".into(), time(Some(u.created_at)));
+        json.insert("sortable_name".into(), sortable_name(u).into());
+        json.insert("short_name".into(), opt(u.short_name.clone().or_else(|| u.name.clone())));
+
+        let not_pseudonym = !has(excludes, "pseudonym");
+        let admin = self.user_json_is_admin_account(account);
+        if not_pseudonym && admin {
+            let p = self.implicit_sis(u.id, None);
+            if self.account_can(account, "read_sis") || self.account_can(self.domain_root, "manage_sis") {
+                json.insert("sis_user_id".into(), opt(p.and_then(|p| p.sis_user_id.clone())));
+                json.insert("integration_id".into(), opt(p.and_then(|p| p.integration_id.clone())));
+            }
+            if self.account_can(self.domain_root, "manage_sis") {
+                json.insert("sis_import_id".into(), opt(p.and_then(|p| p.sis_batch_id)));
+            }
+            if let Some(p) = p.filter(|_| self.account_can(account, "view_user_logins")) {
+                json.insert("login_id".into(), p.unique_id.clone().into());
+            }
+        }
+        if let Some(pronouns) = self.pronouns(u) {
+            json.insert("pronouns".into(), pronouns.into());
+        }
+        if u.workflow_state == "deleted" {
+            if let Some(m) = u.merged_into_user_id {
+                json.insert("merged_into_user_id".into(), m.into());
+            }
+        }
+        Ok(json)
+    }
+
+    fn user_json_is_admin_account(&self, account: i64) -> bool {
+        let Some(me) = self.viewer else {
+            return false;
+        };
+        ["manage_students", "read_sis", "view_user_logins"]
+            .iter()
+            .any(|r| self.account_can(account, r))
+            || self.p.facts.account_users.iter().any(|au| {
+                au.active && au.user == UserId(me) && au.account == AccountId(account)
+            })
+            || self.account_can(self.root_of(account), "manage_sis")
+    }
+
     /// `user_display_json(user, parent_context, includes)`.
     pub fn user_display_json(&self, user: i64, course: Option<i64>, includes: &[String]) -> Json {
         let u = self.user(user);
