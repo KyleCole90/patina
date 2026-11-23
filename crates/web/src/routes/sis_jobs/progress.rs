@@ -1,0 +1,269 @@
+//! `ProgressController#show` (`GET /api/v1/progress/:id`).
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::get;
+use canvas_core::yaml::{self, Value as YVal};
+use canvas_db::sis_jobs_rows as db;
+use canvas_policy::coursework_facts::{self, CourseworkScope};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+
+use super::{Outcome, Perm, parse_id, unauthorized, yaml_to_json};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback};
+use crate::routes::ported;
+
+const GRANULAR_FILE_PERMS: &[&str] = &["manage_files_add", "manage_files_edit", "manage_files_delete"];
+const GRANULAR_TAG_PERMS: &[&str] = &["manage_tags_add", "manage_tags_manage", "manage_tags_delete"];
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/v1/progress/{id}", ported(get(show)))
+}
+
+async fn show(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| show_action(call, id)).await
+}
+
+async fn context_grants_any(
+    call: &Call,
+    context_type: &str,
+    context_id: i64,
+    rights: &[&'static str],
+) -> Result<bool, Fallback> {
+    let me = call.ctx.login.as_ref().map(|l| l.user.id).map(UserId);
+    let mut scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    match context_type {
+        "Account" => scope.accounts.push(AccountId(context_id)),
+        "Course" => scope.courses.push(CourseId(context_id)),
+        "User" => scope.users.push(UserId(context_id)),
+        _ => return Err(Fallback("progress nested context_type not ported")),
+    }
+    let mut perm = Perm::load(call, &scope).await?;
+    match context_type {
+        "Account" => {
+            if !perm.facts.accounts.contains_key(&AccountId(context_id)) {
+                return Err(Fallback("progress missing account context"));
+            }
+            perm.ask(|p| {
+                let a = p.account(AccountId(context_id));
+                rights.iter().any(|r| p.grants(a, me, r))
+            })
+            .await
+        }
+        "Course" => {
+            if !perm.facts.courses.contains_key(&CourseId(context_id)) {
+                return Err(Fallback("progress missing course context"));
+            }
+            perm.ask(|p| {
+                let c = &p.facts.courses[&CourseId(context_id)];
+                rights.iter().any(|r| p.grants(c, me, r))
+            })
+            .await
+        }
+        "User" => {
+            if !perm.facts.users.contains_key(&UserId(context_id)) {
+                return Err(Fallback("progress missing user context"));
+            }
+            perm.ask(|p| {
+                let u = &p.facts.users[&UserId(context_id)];
+                rights.iter().any(|r| p.grants(u, me, r))
+            })
+            .await
+        }
+        _ => Err(Fallback("progress nested context_type not ported")),
+    }
+}
+
+async fn can_read_progress_context(call: &Call, context_type: &str, context_id: i64) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    let me = me_id.map(UserId);
+
+    match context_type {
+        "Account" | "Course" | "User" => context_grants_any(call, context_type, context_id, &["read"]).await,
+        "SisBatch" => {
+            let Some(account_id) = db::sis_batch_account_id(pool, context_id).await? else {
+                return Err(Fallback("progress missing SisBatch context"));
+            };
+            context_grants_any(call, "Account", account_id, &["manage_sis", "import_sis"]).await
+        }
+        "Group" => {
+            let scope = GroupScope {
+                users: me.into_iter().collect(),
+                groups: vec![context_id],
+                ..Default::default()
+            };
+            let mut perm = Perm::load(call, &scope).await?;
+            if !perm.facts.group_facts.groups.contains_key(&context_id) {
+                return Err(Fallback("progress missing Group context"));
+            }
+            perm.ask(|p| p.grants(&p.facts.group_facts.groups[&context_id], me, "read"))
+                .await
+        }
+        "Assignment" => {
+            let Some(course_id) = db::assignment_course_id(pool, context_id).await? else {
+                return Err(Fallback("progress missing Assignment context"));
+            };
+            let scope = GroupScope {
+                users: me.into_iter().collect(),
+                courses: vec![CourseId(course_id)],
+                ..Default::default()
+            };
+            let mut perm = Perm::load(call, &scope).await?;
+            coursework_facts::load(
+                pool,
+                &mut perm.facts,
+                &CourseworkScope {
+                    assignments: vec![context_id],
+                    ..Default::default()
+                },
+            )
+            .await?;
+            if !perm.facts.coursework.assignments.contains_key(&context_id) {
+                return Err(Fallback("progress missing Assignment policy row"));
+            }
+            perm.ask(|p| p.grants(&p.facts.coursework.assignments[&context_id], me, "read"))
+                .await
+        }
+        "Submission" => {
+            let Some((course_id, assignment_id)) = db::submission_course_and_assignment(pool, context_id).await? else {
+                return Err(Fallback("progress missing Submission context"));
+            };
+            let scope = GroupScope {
+                users: me.into_iter().collect(),
+                courses: vec![CourseId(course_id)],
+                ..Default::default()
+            };
+            let mut perm = Perm::load(call, &scope).await?;
+            coursework_facts::load(
+                pool,
+                &mut perm.facts,
+                &CourseworkScope {
+                    assignments: vec![assignment_id],
+                    submissions: vec![context_id],
+                    ..Default::default()
+                },
+            )
+            .await?;
+            if !perm.facts.coursework.submissions.contains_key(&context_id) {
+                return Err(Fallback("progress missing Submission policy row"));
+            }
+            perm.ask(|p| p.grants(&p.facts.coursework.submissions[&context_id], me, "read"))
+                .await
+        }
+        "ContentMigration" => {
+            let Some(ctx) = db::content_migration_context(pool, context_id).await? else {
+                return Err(Fallback("progress missing ContentMigration context"));
+            };
+            let (Some(ct), Some(cid)) = (ctx.context_type.as_deref(), ctx.context_id) else {
+                return Err(Fallback("progress ContentMigration without context"));
+            };
+            context_grants_any(call, ct, cid, GRANULAR_FILE_PERMS).await
+        }
+        "ContentExport" => {
+            let Some(row) = db::content_export_row(pool, context_id).await? else {
+                return Err(Fallback("progress missing ContentExport context"));
+            };
+            let (Some(ct), Some(cid)) = (row.context_type.as_deref(), row.context_id) else {
+                return Err(Fallback("progress ContentExport without context"));
+            };
+            let is_zip_or_user = matches!(row.export_type.as_deref(), Some("zip" | "user_data"));
+            if !is_zip_or_user && context_grants_any(call, ct, cid, GRANULAR_FILE_PERMS).await? {
+                return Ok(true);
+            }
+            let same_user = me_id.is_some() && me_id == row.user_id;
+            if same_user && context_grants_any(call, ct, cid, &["read_as_admin"]).await? {
+                return Ok(true);
+            }
+            if same_user && is_zip_or_user && context_grants_any(call, ct, cid, &["read"]).await? {
+                return Ok(true);
+            }
+            if let Some(uid) = me_id {
+                if db::user_has_content_share(pool, uid, context_id).await? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "CoursePace" => {
+            let Some(course_id) = db::course_pace_course_id(pool, context_id).await? else {
+                return Err(Fallback("progress missing CoursePace context"));
+            };
+            context_grants_any(call, "Course", course_id, &["manage"]).await
+        }
+        "GroupCategory" => {
+            let Some(row) = db::group_category_row(pool, context_id).await? else {
+                return Err(Fallback("progress missing GroupCategory context"));
+            };
+            let (Some(ct), Some(cid)) = (row.context_type.as_deref(), row.context_id) else {
+                return Err(Fallback("progress GroupCategory without context"));
+            };
+            if row.non_collaborative && !context_grants_any(call, ct, cid, GRANULAR_TAG_PERMS).await? {
+                return Ok(false);
+            }
+            context_grants_any(call, ct, cid, &["read"]).await
+        }
+        "CourseReport" => {
+            let Some(uid) = db::course_report_user_id(pool, context_id).await? else {
+                return Err(Fallback("progress missing CourseReport context"));
+            };
+            Ok(me_id == Some(uid))
+        }
+        "EpubExport" => {
+            let Some(row) = db::epub_export_row(pool, context_id).await? else {
+                return Err(Fallback("progress missing EpubExport context"));
+            };
+            if me_id.is_some() && me_id == row.user_id {
+                return Ok(true);
+            }
+            let Some(course_id) = row.course_id else {
+                return Ok(false);
+            };
+            context_grants_any(call, "Course", course_id, &["read_as_admin"]).await
+        }
+        "ContextExternalTool" => {
+            let Some(ctx) = db::external_tool_context(pool, context_id).await? else {
+                return Err(Fallback("progress missing ContextExternalTool context"));
+            };
+            let (Some(ct), Some(cid)) = (ctx.context_type.as_deref(), ctx.context_id) else {
+                return Err(Fallback("progress ContextExternalTool without context"));
+            };
+            context_grants_any(call, ct, cid, &["manage_lti_edit", "manage_lti_delete"]).await
+        }
+        _ => Err(Fallback("progress context_type not ported")),
+    }
+}
+
+async fn show_action(call: Call, raw_id: String) -> Outcome {
+    let id = parse_id(&raw_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let mut conn = pool.acquire().await?;
+    let Some(progress) = canvas_jobs::progress::find(&mut conn, id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    drop(conn);
+
+    if !can_read_progress_context(&call, &progress.context_type, progress.context_id).await? {
+        return Ok(unauthorized(&call));
+    }
+
+    let results = if !progress.pending() {
+        match progress.results.as_deref().filter(|s| !s.trim().is_empty()) {
+            Some(raw) => match yaml::decode(raw) {
+                Ok(YVal::Nil) => None,
+                Ok(v) => Some(yaml_to_json(&v)?),
+                Err(_) => return Err(Fallback("progress results yaml")),
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    Ok(call.json(progress.json(results, &call.origin)))
+}
