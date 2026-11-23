@@ -1,23 +1,69 @@
-//! HTML routes (`WikiPagesController`) and `PageCommentsController`
-//! (`create`, `destroy`).
+//! HTML routes (`WikiPagesController`: `index`, `show`, `front_page`, `edit`,
+//! `revisions`, `show_redirect`) and `PageCommentsController` (`create`, `destroy`).
 
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use canvas_core::id::GlobalId;
 use canvas_db::feature_flags::ContextRef;
-use canvas_db::pages_store::{self as db, PageCommentRow};
+use canvas_db::page_env_store::{self as pedb, BlueprintStatus};
+use canvas_db::pages_store::{self as db, CourseRow, PageCommentRow, WikiPageRow, WikiRow};
 use canvas_flags::{Env, Target};
+use canvas_policy::Policy;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::wiki_page::{WikiScope, load_wiki};
-use canvas_policy::Policy;
+use canvas_serializers::{Need, Rows};
 use serde_json::{Map, Value, json};
 
-use super::{find_wiki_page, iso8601, titleize_ascii};
+use super::json::{PageJsonOpts, build_wiki_page_json_raw, escape_url_segment};
+use super::{PageContext, find_wiki_page, iso8601};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
-use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
+use crate::page::env_helpers::{
+    ConditionalReleaseOpts, insert_conditional_release_js_env,
+    insert_conditional_release_service_env, insert_js_rights, insert_tutorial_js_env,
+    render_mark_as_done,
+};
+use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
+use crate::page::wiki_env::{
+    EditorFeature, WikiDataInputs, WikiPageData, WikiPagesEnvInputs, insert_js_wiki_data,
+    insert_wiki_pages_js_env,
+};
+use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
+
+/// Extra course rights needed across `wiki_pages` HTML actions.
+const WIKI_HTML_EXTRA_RIGHTS: &[&str] = &[
+    "manage",
+    "manage_content",
+    "manage_tags_add",
+    "manage_tags_manage",
+    "manage_tags_delete",
+    "view_unpublished_items",
+];
+
+/// `Wiki#set_policy` right order for `WIKI_RIGHTS`.
+const WIKI_POLICY_RIGHTS: &[&str] = &[
+    "read",
+    "view_unpublished_items",
+    "create_page",
+    "update_page",
+    "delete_page",
+    "update",
+    "publish_page",
+    "manage_assign_to",
+];
+
+/// `WikiPage#set_policy` right order for `PAGE_RIGHTS`.
+const PAGE_POLICY_RIGHTS: &[&str] = &[
+    "read",
+    "update_content",
+    "read_revisions",
+    "create",
+    "update",
+    "delete",
+    "manage_assign_to",
+];
 
 // ============================================================================
 // WikiPagesController HTML redirects & pages
@@ -32,7 +78,11 @@ pub(crate) async fn course_show_redirect(
     page::serve(app, req, move |req| show_redirect_inner(req, course, id)).await
 }
 
-async fn show_redirect_inner(req: Req, raw_course: String, raw_id: String) -> Result<Response, Fallback> {
+async fn show_redirect_inner(
+    req: Req,
+    raw_course: String,
+    raw_id: String,
+) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
@@ -67,27 +117,12 @@ async fn show_redirect_inner(req: Req, raw_course: String, raw_id: String) -> Re
         domain_root_account_id: Some(req.ctx.domain_root_account.id),
         local: req.ctx.app.test_mode,
     };
-    let perm_links = match Target::load(&fenv, ContextRef::Account(site_admin)).await? {
-        Some(t) => fenv.feature_enabled(&t, "permanent_page_links").await?,
-        None => false,
-    };
+    let perm_links = flag_on(&fenv, ContextRef::Account(site_admin), "permanent_page_links").await?;
     let slug = match find_wiki_page(pool, wiki_id, &raw_id, perm_links).await? {
-        Some(pg) => {
-            if perm_links {
-                if let Some(lid) = pg.current_lookup_id {
-                    db::lookup_slugs(pool, &[lid])
-                        .await?
-                        .pop()
-                        .map(|(_, s)| s)
-                        .or(pg.url)
-                        .unwrap_or(raw_id)
-                } else {
-                    pg.url.unwrap_or(raw_id)
-                }
-            } else {
-                pg.url.unwrap_or(raw_id)
-            }
-        }
+        Some(pg) => resolve_effective_url(pool, &pg, perm_links)
+            .await?
+            .filter(|s| !s.is_empty())
+            .unwrap_or(raw_id),
         None => raw_id,
     };
 
@@ -124,38 +159,11 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
     if course.workflow_state == "deleted" || course.horizon_course || course.homeroom_course {
         return Err(Fallback("course state or horizon/homeroom"));
     }
-    let wiki = match course.wiki_id {
-        Some(wid) => db::find_wiki(pool, wid).await?.ok_or(Fallback("wiki row"))?,
-        None => {
-            db::ensure_wiki_for_context(
-                pool,
-                "Course",
-                course.id,
-                course.name.as_deref().unwrap_or(""),
-                course.root_account_id,
-                req.ctx.clock.now_naive(),
-            )
-            .await?
-        }
-    };
-    let me = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
         .ok_or(Fallback("no site admin"))?
         .id;
-    let scope = WikiScope {
-        users: me.into_iter().collect(),
-        accounts: vec![
-            AccountId(site_admin),
-            AccountId(req.ctx.domain_root_account.id),
-            AccountId(course.account_id),
-            AccountId(course.root_account_id),
-        ],
-        courses: vec![CourseId(course.id)],
-        wikis: vec![wiki.id],
-        ..Default::default()
-    };
-    let facts = load_wiki(pool, &scope).await?;
     let fenv = Env {
         pool,
         registry: &req.ctx.app.flags,
@@ -163,54 +171,248 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
         domain_root_account_id: Some(req.ctx.domain_root_account.id),
         local: req.ctx.app.test_mode,
     };
-    let now = req.ctx.clock.now_naive();
-    let (can_read, rad) = PolicyFlags::new(&req.ctx.app.flags)
-        .settle(&fenv, |fl| {
-            let p = Policy::new(&facts, fl, now);
-            (
-                p.grants(p.wiki(wiki.id), me, "read"),
-                p.grants(&p.facts.courses[&CourseId(course.id)], me, "read_as_admin"),
-            )
-        })
-        .await?;
-    if !can_read {
-        return Err(Fallback("front_page not authorized"));
-    }
-    // Check tab enabled
-    if !super::is_pages_tab_enabled(&super::PageContext::Course(course.clone()), rad)? {
-        return Err(Fallback("pages tab disabled"));
-    }
-
-    let perm_links = match Target::load(&fenv, ContextRef::Account(site_admin)).await? {
-        Some(t) => fenv.feature_enabled(&t, "permanent_page_links").await?,
-        None => false,
-    };
+    let perm_links = flag_on(&fenv, ContextRef::Account(site_admin), "permanent_page_links").await?;
     let front_page = match wiki.get_front_page_url() {
         Some(fu) => find_wiki_page(pool, wiki.id, fu, perm_links).await?,
         None => None,
     };
-    if front_page.is_none() {
+    // If there is no front page, check read auth + tab enabled and 302 to /pages
+    let Some(pg) = front_page else {
+        let me = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
+        let facts = load_course_wiki_facts(pool, me, site_admin, req.ctx.domain_root_account.id, &course, wiki.id, &[]).await?;
+        let now = req.ctx.clock.now_naive();
+        let (can_read, rad) = PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&fenv, |fl| {
+                let p = Policy::new(&facts, fl, now);
+                (
+                    p.grants(p.wiki(wiki.id), me, "read"),
+                    p.grants(&p.facts.courses[&CourseId(course.id)], me, "read_as_admin"),
+                )
+            })
+            .await?;
+        if !can_read {
+            return Err(Fallback("front_page not authorized"));
+        }
+        if !super::is_pages_tab_enabled(&PageContext::Course(course.clone()), rad)? {
+            return Err(Fallback("pages tab disabled"));
+        }
         let loc = format!("{}/courses/{}/pages", req.base_url(), course.id);
         return Ok(redirect(StatusCode::FOUND, &loc));
+    };
+
+    // Front page exists: render wiki_pages/show HTML
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    guard_blueprint(pool, cid).await?;
+    guard_page_unported(pool, &pg).await?;
+    guard_show_flags(&fenv, &shell, &course, false).await?;
+
+    let me = UserId(shell.user.id);
+    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[pg.id]).await?;
+    let now = req.ctx.clock.now_naive();
+    let (wiki_rights, page_rights, can_read_wiki) = eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, Some(pg.id), me, now).await?;
+    if !can_read_wiki || !ctx.tab_enabled(page::nav::TAB_PAGES) {
+        return Err(Fallback("front_page not authorized or tab disabled"));
     }
-    Err(Fallback("wiki_pages#front_page HTML view (wiki_pages_js_env)"))
+
+    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+    let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
+    let sections = pedb::active_course_sections(pool, cid).await?;
+    let editor_feature = determine_editor_feature(&fenv, &course).await?;
+    if editor_feature == EditorFeature::BlockEditor {
+        return Err(Fallback("block_editor feature flag"));
+    }
+
+    let (page_json, effective_url) = build_html_wiki_page_json(
+        &req,
+        &shell,
+        &fenv,
+        &facts,
+        &course,
+        &wiki,
+        &pg,
+        perm_links,
+        editor_feature,
+    )
+    .await?;
+    let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
+
+    let mut env = Map::new();
+    insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    insert_js_rights(&mut env, "PAGE_RIGHTS", &page_rights.expect("page rights"));
+    insert_js_wiki_data(
+        &mut env,
+        &WikiDataInputs {
+            course_id: cid,
+            course_name: course.name.as_deref().unwrap_or(""),
+            default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
+            can_read_course: ctx.can("read"),
+            course_home: false,
+            page: Some(WikiPageData {
+                page_json,
+                effective_url: &effective_url,
+                latest_revision,
+            }),
+        },
+    );
+    insert_wiki_pages_js_env(
+        &mut env,
+        &WikiPagesEnvInputs {
+            pool,
+            base_url: &shell.base_url,
+            course: &course_env,
+            account_chain: &account_chain,
+            sections: &sections,
+            pages_tab_enabled: ctx.tab_enabled(page::nav::TAB_PAGES),
+            can_set_todo_date: ctx.can("manage_content") || ctx.can("manage_course_content_edit"),
+            can_manage_differentiation_tags: can_manage_tags(&ctx),
+            editor_feature,
+            text_editor_preference: None,
+            permanent_page_links: perm_links,
+            ai_alt_text_enabled: false,
+        },
+        |r| ctx.try_can(r),
+    )
+    .await?;
+
+    let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(page::nav::TAB_PAGES))
+        .then(|| format!("/courses/{cid}/student_view/1"));
+    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let title = join_title(pg.title.as_deref().unwrap_or(""), course.name.as_deref().unwrap_or(""));
+    let page = ctx.page(Page {
+        title: Some(title),
+        js_bundles: vec!["wiki_page_show"],
+        css_bundles: vec!["wiki_page"],
+        env,
+        crumbs: vec![pages_crumb],
+        active_tab: Some("pages"),
+        content: "<div id=\"wiki_page_show\"></div>\n<div id=\"module_navigation_target\"></div>".into(),
+        padless: true,
+        student_view_button,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
 
 /// `GET /courses/:course_id/pages` (`wiki_pages#index`).
 pub(crate) async fn course_index(
     State(app): State<AppState>,
-    Path(_course): Path<String>,
+    Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |_req| async {
-        // Needs rce_js_env + wiki_pages_js_env + ConditionalRelease + tutorial_js_env
-        Err(Fallback("wiki_pages#index HTML view (rce_js_env)"))
-    })
-    .await
+    page::serve(app, req, move |req| course_index_inner(req, course)).await
+}
+
+async fn course_index_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    let cid = parse_id(&raw_course)?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(course) = db::find_course(pool, cid).await? else {
+        return Err(Fallback("course not found"));
+    };
+    if course.locale.is_some() {
+        return Err(Fallback("course locale"));
+    }
+    guard_blueprint(pool, cid).await?;
+    let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
+    let fenv = flag_env(&req, &shell);
+    let me = UserId(shell.user.id);
+    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[]).await?;
+    let now = req.ctx.clock.now_naive();
+    let (wiki_rights, _, can_read_wiki) = eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, None, me, now).await?;
+    if !can_read_wiki || !ctx.tab_enabled(page::nav::TAB_PAGES) {
+        return Err(Fallback("wiki_pages#index not authorized or tab disabled"));
+    }
+
+    let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
+    let editor_feature = determine_editor_feature(&fenv, &course).await?;
+    if editor_feature == EditorFeature::BlockEditor {
+        return Err(Fallback("block_editor feature flag"));
+    }
+    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+    let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
+    let sections = pedb::active_course_sections(pool, cid).await?;
+
+    let mut env = Map::new();
+    // 1. before_action :set_js_rights
+    insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    // 2. before_action :set_js_wiki_data
+    insert_js_wiki_data(
+        &mut env,
+        &WikiDataInputs {
+            course_id: cid,
+            course_name: course.name.as_deref().unwrap_or(""),
+            default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
+            can_read_course: ctx.can("read"),
+            course_home: false,
+            page: None,
+        },
+    );
+    // 3. before_action :rce_js_env
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+            },
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    // 4. js_env(ConditionalRelease::Service.env_for(@context))
+    insert_conditional_release_service_env(&mut env, &course_env, &account_chain);
+    // 5. wiki_pages_js_env(@context)
+    insert_wiki_pages_js_env(
+        &mut env,
+        &WikiPagesEnvInputs {
+            pool,
+            base_url: &shell.base_url,
+            course: &course_env,
+            account_chain: &account_chain,
+            sections: &sections,
+            pages_tab_enabled: ctx.tab_enabled(page::nav::TAB_PAGES),
+            can_set_todo_date: ctx.can("manage_content") || ctx.can("manage_course_content_edit"),
+            can_manage_differentiation_tags: can_manage_tags(&ctx),
+            editor_feature,
+            text_editor_preference: None,
+            permanent_page_links: perm_links,
+            ai_alt_text_enabled: false,
+        },
+        |r| ctx.try_can(r),
+    )
+    .await?;
+    // 6. set_tutorial_js_env
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+
+    let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(page::nav::TAB_PAGES))
+        .then(|| format!("/courses/{cid}/student_view/1"));
+    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let title = join_title(course.name.as_deref().unwrap_or(""), "Pages");
+    let page = ctx.page(Page {
+        title: Some(title),
+        js_bundles: vec!["wiki_page_index"],
+        css_bundles: vec!["wiki_page", "tinymce"],
+        env,
+        crumbs: vec![pages_crumb],
+        active_tab: Some("pages"),
+        content: String::new(),
+        padless: true,
+        student_view_button,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
 
 /// `GET /courses/:course_id/pages/:id` (`wiki_pages#show`).
-/// Serves the non-canonical URL 302 redirect natively; hands HTML render & flash redirects to Rails.
 pub(crate) async fn course_show(
     State(app): State<AppState>,
     Path((course, id)): Path<(String, String)>,
@@ -219,17 +421,24 @@ pub(crate) async fn course_show(
     page::serve(app, req, move |req| course_show_inner(req, course, id)).await
 }
 
-async fn course_show_inner(req: Req, raw_course: String, raw_id: String) -> Result<Response, Fallback> {
+async fn course_show_inner(
+    req: Req,
+    raw_course: String,
+    raw_id: String,
+) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
-    if course.workflow_state == "deleted" {
-        return Err(Fallback("deleted course"));
+    if course.workflow_state == "deleted" || course.horizon_course || course.homeroom_course {
+        return Err(Fallback("course state or horizon/homeroom"));
+    }
+    if course.locale.is_some() {
+        return Err(Fallback("course locale"));
     }
     let Some(wid) = course.wiki_id else {
-        return Err(Fallback("wiki_pages#show HTML view"));
+        return Err(Fallback("wiki_pages#show missing wiki"));
     };
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
@@ -242,77 +451,318 @@ async fn course_show_inner(req: Req, raw_course: String, raw_id: String) -> Resu
         domain_root_account_id: Some(req.ctx.domain_root_account.id),
         local: req.ctx.app.test_mode,
     };
-    let perm_links = match Target::load(&fenv, ContextRef::Account(site_admin)).await? {
-        Some(t) => fenv.feature_enabled(&t, "permanent_page_links").await?,
-        None => false,
+    let perm_links = flag_on(&fenv, ContextRef::Account(site_admin), "permanent_page_links").await?;
+    let Some(pg) = find_wiki_page(pool, wid, &raw_id, perm_links).await? else {
+        // Non-existent page triggers Rails redirect + flash[:info]/[:warning]
+        return Err(Fallback("wiki_pages#show non-existent page redirect"));
     };
-    if let Some(pg) = find_wiki_page(pool, wid, &raw_id, perm_links).await? {
-        let canonical = if perm_links {
-            if let Some(lid) = pg.current_lookup_id {
-                db::lookup_slugs(pool, &[lid])
-                    .await?
-                    .pop()
-                    .map(|(_, s)| s)
-                    .or(pg.url.clone())
-                    .unwrap_or_default()
-            } else {
-                pg.url.clone().unwrap_or_default()
-            }
-        } else {
-            pg.url.clone().unwrap_or_default()
-        };
-        // Non-canonical URL redirect (e.g. /courses/:id/pages/:numeric_id -> /courses/:id/pages/:url)
-        if raw_id != canonical && !canonical.is_empty() {
-            // Only redirect if user can read and no DA restriction
-            let has_da = pg.only_visible_to_overrides
-                || pg.assignment_id.is_some()
-                || db::page_has_active_overrides(pool, pg.id).await?;
-            if !has_da {
-                let me = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
-                let scope = WikiScope {
-                    users: me.into_iter().collect(),
-                    accounts: vec![
-                        AccountId(site_admin),
-                        AccountId(req.ctx.domain_root_account.id),
-                        AccountId(course.account_id),
-                        AccountId(course.root_account_id),
-                    ],
-                    courses: vec![CourseId(course.id)],
-                    wikis: vec![wid],
-                    wiki_pages: vec![pg.id],
-                    ..Default::default()
-                };
-                let facts = load_wiki(pool, &scope).await?;
-                let now = req.ctx.clock.now_naive();
-                let can_read = PolicyFlags::new(&req.ctx.app.flags)
-                    .settle(&fenv, |fl| {
-                        let p = Policy::new(&facts, fl, now);
-                        p.grants(p.wiki_page(pg.id), me, "read")
-                    })
-                    .await?;
-                if can_read {
-                    let mut loc = format!("{}/courses/{}/pages/{}", req.base_url(), course.id, canonical);
-                    if let Some(t) = req.params.get("titleize") {
-                        loc.push_str(&format!("?titleize={}", api::params::cgi_escape(t)));
-                    }
-                    return Ok(redirect(StatusCode::FOUND, &loc));
+    let canonical = resolve_effective_url(pool, &pg, perm_links)
+        .await?
+        .unwrap_or_default();
+
+    // Non-canonical URL redirect (e.g. /courses/:id/pages/:numeric_id -> /courses/:id/pages/:url)
+    if raw_id != canonical && !canonical.is_empty() {
+        let has_da = pg.only_visible_to_overrides
+            || pg.assignment_id.is_some()
+            || db::page_has_active_overrides(pool, pg.id).await?;
+        if !has_da {
+            let me = req.ctx.login.as_ref().map(|l| UserId(l.user.id));
+            let facts = load_course_wiki_facts(pool, me, site_admin, req.ctx.domain_root_account.id, &course, wid, &[pg.id]).await?;
+            let now = req.ctx.clock.now_naive();
+            let can_read = PolicyFlags::new(&req.ctx.app.flags)
+                .settle(&fenv, |fl| {
+                    let p = Policy::new(&facts, fl, now);
+                    p.grants(p.wiki_page(pg.id), me, "read")
+                })
+                .await?;
+            if can_read {
+                let mut loc = format!("{}/courses/{}/pages/{}", req.base_url(), course.id, canonical);
+                if let Some(t) = req.params.get("titleize") {
+                    loc.push_str(&format!("?titleize={}", api::params::cgi_escape(t)));
                 }
+                return Ok(redirect(StatusCode::FOUND, &loc));
             }
         }
+        return Err(Fallback("wiki_pages#show non-canonical fallback"));
     }
-    Err(Fallback("wiki_pages#show HTML view (wiki_pages_js_env)"))
+
+    // Canonical HTML render
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    guard_blueprint(pool, cid).await?;
+    guard_page_unported(pool, &pg).await?;
+    let is_student = ctx.can("participate_as_student");
+    guard_show_flags(&fenv, &shell, &course, is_student).await?;
+
+    let wiki = db::find_wiki(pool, wid).await?.ok_or(Fallback("wiki row"))?;
+    let me = UserId(shell.user.id);
+    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
+    let now = req.ctx.clock.now_naive();
+    let (wiki_rights, page_rights, _) = eval_wiki_and_page_rights(&req, &fenv, &facts, wid, Some(pg.id), me, now).await?;
+    let page_rights = page_rights.expect("page rights");
+    let can_read_page = page_rights.iter().any(|&(k, v)| k == "read" && v);
+    if !can_read_page {
+        return Err(Fallback("wiki_pages#show not authorized"));
+    }
+
+    let editor_feature = determine_editor_feature(&fenv, &course).await?;
+    if editor_feature == EditorFeature::BlockEditor {
+        return Err(Fallback("block_editor feature flag"));
+    }
+    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+    let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
+    let sections = pedb::active_course_sections(pool, cid).await?;
+
+    let (page_json, effective_url) = build_html_wiki_page_json(
+        &req,
+        &shell,
+        &fenv,
+        &facts,
+        &course,
+        &wiki,
+        &pg,
+        perm_links,
+        editor_feature,
+    )
+    .await?;
+    let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
+
+    let mut env = Map::new();
+    // 1. before_action :set_js_rights
+    insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    insert_js_rights(&mut env, "PAGE_RIGHTS", &page_rights);
+    // 2. before_action :set_js_wiki_data
+    insert_js_wiki_data(
+        &mut env,
+        &WikiDataInputs {
+            course_id: cid,
+            course_name: course.name.as_deref().unwrap_or(""),
+            default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
+            can_read_course: ctx.can("read"),
+            course_home: false,
+            page: Some(WikiPageData {
+                page_json,
+                effective_url: &effective_url,
+                latest_revision,
+            }),
+        },
+    );
+    // 3. conditional_release_js_env (no-op when disabled)
+    insert_conditional_release_js_env(
+        &mut env,
+        pool,
+        &course_env,
+        &account_chain,
+        true,
+        &ConditionalReleaseOpts::default(),
+    )
+    .await?;
+    // 4. wiki_pages_js_env(@context)
+    insert_wiki_pages_js_env(
+        &mut env,
+        &WikiPagesEnvInputs {
+            pool,
+            base_url: &shell.base_url,
+            course: &course_env,
+            account_chain: &account_chain,
+            sections: &sections,
+            pages_tab_enabled: ctx.tab_enabled(page::nav::TAB_PAGES),
+            can_set_todo_date: ctx.can("manage_content") || ctx.can("manage_course_content_edit"),
+            can_manage_differentiation_tags: can_manage_tags(&ctx),
+            editor_feature,
+            text_editor_preference: None,
+            permanent_page_links: perm_links,
+            ai_alt_text_enabled: false,
+        },
+        |r| ctx.try_can(r),
+    )
+    .await?;
+
+    let mark_done = render_mark_as_done(
+        pool,
+        cid,
+        "WikiPage",
+        pg.id,
+        req.params.get("module_item_id"),
+        shell.user.id,
+        ctx.can("participate_as_student"),
+        ctx.can("view_unpublished_items"),
+    )
+    .await?;
+    let content = format!(
+        "{mark_done}<div id=\"wiki_page_show\"></div>\n<div id=\"module_navigation_target\"></div>"
+    );
+
+    let student_view_button = ctx
+        .can("use_student_view")
+        .then(|| format!("/courses/{cid}/student_view/1"));
+    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let page_title = pg.title.as_deref().unwrap_or("");
+    let title = join_title(page_title, course.name.as_deref().unwrap_or(""));
+    let page = ctx.page(Page {
+        title: Some(title),
+        js_bundles: vec!["wiki_page_show"],
+        css_bundles: vec!["wiki_page"],
+        env,
+        crumbs: vec![pages_crumb, Crumb::text(page_title)],
+        active_tab: Some("pages"),
+        content,
+        padless: true,
+        student_view_button,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
 
 /// `GET /courses/:course_id/pages/:id/edit` (`wiki_pages#edit`).
 pub(crate) async fn course_edit(
     State(app): State<AppState>,
-    Path(_path): Path<(String, String)>,
+    Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |_req| async {
-        Err(Fallback("wiki_pages#edit HTML view (rce_js_env)"))
-    })
-    .await
+    page::serve(app, req, move |req| course_edit_inner(req, course, id)).await
+}
+
+async fn course_edit_inner(
+    req: Req,
+    raw_course: String,
+    raw_id: String,
+) -> Result<Response, Fallback> {
+    let cid = parse_id(&raw_course)?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(course) = db::find_course(pool, cid).await? else {
+        return Err(Fallback("course not found"));
+    };
+    if course.locale.is_some() {
+        return Err(Fallback("course locale"));
+    }
+    guard_blueprint(pool, cid).await?;
+    let Some(wid) = course.wiki_id else {
+        return Err(Fallback("wiki_pages#edit missing wiki"));
+    };
+    let wiki = db::find_wiki(pool, wid).await?.ok_or(Fallback("wiki row"))?;
+    let fenv = flag_env(&req, &shell);
+    let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
+    let Some(pg) = find_wiki_page(pool, wid, &raw_id, perm_links).await? else {
+        // New page edit via URL builds unsaved WikiPage record
+        return Err(Fallback("wiki_pages#edit new unsaved page"));
+    };
+    guard_page_unported(pool, &pg).await?;
+
+    let me = UserId(shell.user.id);
+    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
+    let now = req.ctx.clock.now_naive();
+    let (wiki_rights, page_rights, _) = eval_wiki_and_page_rights(&req, &fenv, &facts, wid, Some(pg.id), me, now).await?;
+    let page_rights = page_rights.expect("page rights");
+    let can_edit = page_rights
+        .iter()
+        .any(|&(k, v)| (k == "update" || k == "update_content") && v);
+    if !can_edit {
+        // Rails redirects with flash[:warning] or renders 401
+        return Err(Fallback("wiki_pages#edit not authorized"));
+    }
+
+    let editor_feature = determine_editor_feature(&fenv, &course).await?;
+    if editor_feature == EditorFeature::BlockEditor {
+        return Err(Fallback("block_editor feature flag"));
+    }
+    let course_env = pedb::course_env(pool, cid).await?.ok_or(Fallback("course env row"))?;
+    let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
+    let sections = pedb::active_course_sections(pool, cid).await?;
+
+    let (page_json, effective_url) = build_html_wiki_page_json(
+        &req,
+        &shell,
+        &fenv,
+        &facts,
+        &course,
+        &wiki,
+        &pg,
+        perm_links,
+        editor_feature,
+    )
+    .await?;
+    let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
+
+    let mut env = Map::new();
+    // 1. before_action :set_js_rights
+    insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    insert_js_rights(&mut env, "PAGE_RIGHTS", &page_rights);
+    // 2. before_action :set_js_wiki_data
+    insert_js_wiki_data(
+        &mut env,
+        &WikiDataInputs {
+            course_id: cid,
+            course_name: course.name.as_deref().unwrap_or(""),
+            default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
+            can_read_course: ctx.can("read"),
+            course_home: false,
+            page: Some(WikiPageData {
+                page_json,
+                effective_url: &effective_url,
+                latest_revision,
+            }),
+        },
+    );
+    // 3. before_action :rce_js_env
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+            },
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    // 4. js_env(ConditionalRelease::Service.env_for(@context))
+    insert_conditional_release_service_env(&mut env, &course_env, &account_chain);
+    // 5. wiki_pages_js_env(@context)
+    insert_wiki_pages_js_env(
+        &mut env,
+        &WikiPagesEnvInputs {
+            pool,
+            base_url: &shell.base_url,
+            course: &course_env,
+            account_chain: &account_chain,
+            sections: &sections,
+            pages_tab_enabled: ctx.tab_enabled(page::nav::TAB_PAGES),
+            can_set_todo_date: ctx.can("manage_content") || ctx.can("manage_course_content_edit"),
+            can_manage_differentiation_tags: can_manage_tags(&ctx),
+            editor_feature,
+            text_editor_preference: None,
+            permanent_page_links: perm_links,
+            ai_alt_text_enabled: false,
+        },
+        |r| ctx.try_can(r),
+    )
+    .await?;
+
+    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let page_title = pg.title.as_deref().unwrap_or("");
+    let title = join_title(page_title, course.name.as_deref().unwrap_or(""));
+    let page = ctx.page(Page {
+        title: Some(title),
+        js_bundles: vec!["wiki_page_edit"],
+        css_bundles: vec!["wiki_page", "tinymce"],
+        env,
+        crumbs: vec![pages_crumb, Crumb::text(page_title)],
+        active_tab: Some("pages"),
+        content: String::new(),
+        padless: true,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
 
 /// `GET /courses/:course_id/pages/:wiki_page_id/revisions` (`wiki_pages#revisions`).
@@ -331,85 +781,103 @@ async fn course_revisions_inner(
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, &["read"]).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
+    if course.locale.is_some() {
+        return Err(Fallback("course locale"));
+    }
+    guard_blueprint(pool, cid).await?;
     let Some(wid) = course.wiki_id else {
         return Err(Fallback("wiki_pages#revisions missing wiki"));
     };
-    let fenv = Env {
-        pool,
-        registry: &req.ctx.app.flags,
-        site_admin_id: Some(shell.site_admin),
-        domain_root_account_id: Some(shell.root.id),
-        local: req.ctx.app.test_mode,
-    };
-    let perm_links = match Target::load(&fenv, ContextRef::Account(shell.site_admin)).await? {
-        Some(t) => fenv.feature_enabled(&t, "permanent_page_links").await?,
-        None => false,
-    };
+    let wiki = db::find_wiki(pool, wid).await?.ok_or(Fallback("wiki row"))?;
+    let fenv = flag_env(&req, &shell);
+    let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
     let Some(pg) = find_wiki_page(pool, wid, &raw_page, perm_links).await? else {
         return Err(Fallback("wiki_pages#revisions page not found"));
     };
-    // Guard against features that add extra ENV keys (master courses, pandapub, DA, block editor, etc.)
-    if pg.only_visible_to_overrides
-        || pg.assignment_id.is_some()
-        || db::page_has_active_overrides(pool, pg.id).await?
-        || db::course_has_master_course(pool, cid).await?
-        || !db::pages_with_module_tags(pool, &[pg.id]).await?.is_empty()
-    {
-        return Err(Fallback("wiki_pages#revisions extra env"));
-    }
+    guard_page_unported(pool, &pg).await?;
+
     let me = UserId(shell.user.id);
-    let scope = WikiScope {
-        users: vec![me],
-        accounts: vec![
-            AccountId(shell.site_admin),
-            AccountId(shell.root.id),
-            AccountId(course.account_id),
-            AccountId(course.root_account_id),
-        ],
-        courses: vec![CourseId(cid)],
-        wikis: vec![wid],
-        wiki_pages: vec![pg.id],
-        ..Default::default()
-    };
-    let facts = load_wiki(pool, &scope).await?;
+    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
     let now = req.ctx.clock.now_naive();
-    let (can_rev, wiki_rights, page_rights) = PolicyFlags::new(&req.ctx.app.flags)
-        .settle(&fenv, |fl| {
-            let p = Policy::new(&facts, fl, now);
-            let wp = p.wiki_page(pg.id);
-            let w = p.wiki(wid);
-            let can_rev = p.grants(wp, Some(me), "read_revisions");
-            let wr: Map<String, Value> = ["read", "create_page", "update", "update_page", "delete_page", "publish_page", "view_unpublished_items", "manage_assign_to"]
-                .iter()
-                .map(|r| ((*r).to_string(), json!(p.grants(w, Some(me), r))))
-                .collect();
-            let pr: Map<String, Value> = ["read", "create", "update", "update_content", "delete", "read_revisions", "manage_assign_to"]
-                .iter()
-                .map(|r| ((*r).to_string(), json!(p.grants(wp, Some(me), r))))
-                .collect();
-            (can_rev, wr, pr)
-        })
-        .await?;
+    let (wiki_rights, page_rights, _) = eval_wiki_and_page_rights(&req, &fenv, &facts, wid, Some(pg.id), me, now).await?;
+    let page_rights = page_rights.expect("page rights");
+    let can_rev = page_rights.iter().any(|&(k, v)| k == "read_revisions" && v);
     if !can_rev {
         return Err(Fallback("wiki_pages#revisions not authorized"));
     }
-    // Check if pandapub or block editor flags are on (they add ENV keys)
-    if perm_links
-        || Target::load(&fenv, ContextRef::Account(course.account_id))
-            .await?
-            .is_some_and(|_| false)
-    {
-        return Err(Fallback("wiki_pages#revisions permanent_page_links"));
+
+    let editor_feature = determine_editor_feature(&fenv, &course).await?;
+    if editor_feature == EditorFeature::BlockEditor {
+        return Err(Fallback("block_editor feature flag"));
     }
-    let _ = (wiki_rights, page_rights, titleize_ascii);
-    // Keep revisions HTML behind named fallback unless full set_js_wiki_data ENV is diffed
-    let _ = (ctx, Crumb::text(""), Page::default());
-    Err(Fallback("wiki_pages#revisions HTML view (set_js_wiki_data)"))
+    let (page_json, effective_url) = build_html_wiki_page_json(
+        &req,
+        &shell,
+        &fenv,
+        &facts,
+        &course,
+        &wiki,
+        &pg,
+        perm_links,
+        editor_feature,
+    )
+    .await?;
+    let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
+
+    let mut env = Map::new();
+    // 1. before_action :set_js_rights
+    insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+    insert_js_rights(&mut env, "PAGE_RIGHTS", &page_rights);
+    // 2. before_action :set_js_wiki_data
+    insert_js_wiki_data(
+        &mut env,
+        &WikiDataInputs {
+            course_id: cid,
+            course_name: course.name.as_deref().unwrap_or(""),
+            default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
+            can_read_course: ctx.can("read"),
+            course_home: false,
+            page: Some(WikiPageData {
+                page_json,
+                effective_url: &effective_url,
+                latest_revision,
+            }),
+        },
+    );
+
+    let pages_crumb = pages_crumb_for(&ctx, cid);
+    let page_title = pg.title.as_deref().unwrap_or("");
+    let page_url = format!(
+        "{}/courses/{cid}/pages/{}",
+        shell.base_url,
+        escape_url_segment(&effective_url)
+    );
+    let title = format!(
+        "{} revisions: {}",
+        page_title,
+        course.name.as_deref().unwrap_or("")
+    );
+    let page = ctx.page(Page {
+        title: Some(title),
+        js_bundles: vec!["wiki_page_revisions"],
+        css_bundles: vec![],
+        env,
+        crumbs: vec![
+            pages_crumb,
+            Crumb::link(page_title, page_url),
+            Crumb::text("Revisions"),
+        ],
+        active_tab: Some("pages"),
+        content: "<div id=\"wiki_page_revisions\" class=\"clearfix\">\n</div>".into(),
+        padless: true,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
 
 pub(crate) async fn group_html_fallback(State(app): State<AppState>, req: Request) -> Response {
@@ -417,6 +885,271 @@ pub(crate) async fn group_html_fallback(State(app): State<AppState>, req: Reques
         Err(Fallback("group page shell not ported"))
     })
     .await
+}
+
+// ============================================================================
+// Shared HTML helpers for WikiPagesController
+// ============================================================================
+
+fn flag_env<'a>(req: &'a Req, shell: &Shell) -> Env<'a> {
+    Env {
+        pool: req.ctx.app.db.default_pool(),
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    }
+}
+
+async fn flag_on(fenv: &Env<'_>, target: ContextRef, name: &str) -> Result<bool, Fallback> {
+    match Target::load(fenv, target).await? {
+        Some(t) => Ok(fenv.feature_enabled(&t, name).await?),
+        None => Ok(false),
+    }
+}
+
+async fn ensure_course_wiki(
+    pool: &canvas_db::PgPool,
+    course: &CourseRow,
+    now: chrono::NaiveDateTime,
+) -> Result<WikiRow, Fallback> {
+    if let Some(wid) = course.wiki_id {
+        if let Some(w) = db::find_wiki(pool, wid).await? {
+            return Ok(w);
+        }
+    }
+    Ok(db::ensure_wiki_for_context(
+        pool,
+        "Course",
+        course.id,
+        course.name.as_deref().unwrap_or(""),
+        course.root_account_id,
+        now,
+    )
+    .await?)
+}
+
+async fn resolve_effective_url(
+    pool: &canvas_db::PgPool,
+    pg: &WikiPageRow,
+    perm_links: bool,
+) -> Result<Option<String>, Fallback> {
+    if perm_links {
+        if let Some(lid) = pg.current_lookup_id {
+            if let Some((_, slug)) = db::lookup_slugs(pool, &[lid]).await?.pop() {
+                return Ok(Some(slug));
+            }
+        }
+    }
+    Ok(pg.url.clone())
+}
+
+async fn guard_blueprint(pool: &canvas_db::PgPool, course_id: i64) -> Result<(), Fallback> {
+    if pedb::course_blueprint_status(pool, course_id).await? != BlueprintStatus::None {
+        return Err(Fallback("blueprint course UI"));
+    }
+    Ok(())
+}
+
+async fn guard_page_unported(pool: &canvas_db::PgPool, pg: &WikiPageRow) -> Result<(), Fallback> {
+    if pg.only_visible_to_overrides
+        || pg.assignment_id.is_some()
+        || db::page_has_active_overrides(pool, pg.id).await?
+    {
+        return Err(Fallback("differentiated assignments visibility"));
+    }
+    Ok(())
+}
+
+async fn guard_show_flags(
+    fenv: &Env<'_>,
+    shell: &Shell,
+    course: &CourseRow,
+    is_student: bool,
+) -> Result<(), Fallback> {
+    if flag_on(fenv, ContextRef::Account(shell.root.id), "outcome_alignment_non_scoring_content").await? {
+        return Err(Fallback("outcome_alignment_non_scoring_content"));
+    }
+    if flag_on(fenv, ContextRef::Account(shell.root.id), "immersive_reader_wiki_pages").await?
+        || flag_on(fenv, ContextRef::User(shell.user.id), "user_immersive_reader_wiki_pages").await?
+    {
+        return Err(Fallback("immersive_reader_wiki_pages"));
+    }
+    if is_student {
+        if flag_on(fenv, ContextRef::Course(course.id), "study_assist").await?
+            || flag_on(fenv, ContextRef::Account(course.account_id), "notebook").await?
+        {
+            return Err(Fallback("study_assist or notebook"));
+        }
+    }
+    Ok(())
+}
+
+async fn determine_editor_feature(
+    fenv: &Env<'_>,
+    course: &CourseRow,
+) -> Result<EditorFeature, Fallback> {
+    let bce_acct = flag_on(fenv, ContextRef::Account(course.account_id), "block_content_editor").await?;
+    let bce = bce_acct && flag_on(fenv, ContextRef::Course(course.id), "block_content_editor_eap").await?;
+    if bce {
+        return Ok(EditorFeature::BlockContentEditor);
+    }
+    let be = flag_on(fenv, ContextRef::Account(course.account_id), "block_editor").await?;
+    if be {
+        return Ok(EditorFeature::BlockEditor);
+    }
+    Ok(EditorFeature::None)
+}
+
+async fn load_course_wiki_facts(
+    pool: &canvas_db::PgPool,
+    me: Option<UserId>,
+    site_admin: i64,
+    domain_root: i64,
+    course: &CourseRow,
+    wiki_id: i64,
+    page_ids: &[i64],
+) -> Result<canvas_policy::facts::Facts, Fallback> {
+    let scope = WikiScope {
+        users: me.into_iter().collect(),
+        accounts: vec![
+            AccountId(site_admin),
+            AccountId(domain_root),
+            AccountId(course.account_id),
+            AccountId(course.root_account_id),
+        ],
+        courses: vec![CourseId(course.id)],
+        wikis: vec![wiki_id],
+        wiki_pages: page_ids.to_vec(),
+        ..Default::default()
+    };
+    Ok(load_wiki(pool, &scope).await?)
+}
+
+type RightsVec = Vec<(&'static str, bool)>;
+
+async fn eval_wiki_and_page_rights(
+    req: &Req,
+    fenv: &Env<'_>,
+    facts: &canvas_policy::facts::Facts,
+    wiki_id: i64,
+    page_id: Option<i64>,
+    me: UserId,
+    now: chrono::NaiveDateTime,
+) -> Result<(RightsVec, Option<RightsVec>, bool), Fallback> {
+    let res = PolicyFlags::new(&req.ctx.app.flags)
+        .settle(fenv, |fl| {
+            let p = Policy::new(facts, fl, now);
+            let w = p.wiki(wiki_id);
+            let wr: RightsVec = WIKI_POLICY_RIGHTS
+                .iter()
+                .map(|&r| (r, p.grants(w, Some(me), r)))
+                .collect();
+            let can_read_wiki = wr.iter().any(|&(k, v)| k == "read" && v);
+            let pr = page_id.map(|pid| {
+                let wp = p.wiki_page(pid);
+                PAGE_POLICY_RIGHTS
+                    .iter()
+                    .map(|&r| (r, p.grants(wp, Some(me), r)))
+                    .collect()
+            });
+            (wr, pr, can_read_wiki)
+        })
+        .await?;
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_html_wiki_page_json(
+    req: &Req,
+    shell: &Shell,
+    fenv: &Env<'_>,
+    facts: &canvas_policy::facts::Facts,
+    course: &CourseRow,
+    wiki: &WikiRow,
+    pg: &WikiPageRow,
+    perm_links: bool,
+    editor_feature: EditorFeature,
+) -> Result<(Value, String), Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let lookup_slug = if perm_links {
+        if let Some(lid) = pg.current_lookup_id {
+            db::lookup_slugs(pool, &[lid]).await?.pop().map(|(_, s)| s)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let effective_url = if perm_links {
+        lookup_slug.clone().or_else(|| pg.url.clone()).unwrap_or_default()
+    } else {
+        pg.url.clone().unwrap_or_default()
+    };
+    let block_editor = if editor_feature != EditorFeature::None {
+        db::find_block_editor(pool, "WikiPage", pg.id).await?
+    } else {
+        None
+    };
+    let user_ids: Vec<i64> = pg.user_id.into_iter().collect();
+    let need = Need {
+        course: Some(course.id),
+        users: user_ids,
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, shell.root.id).await?;
+    let has_brand_overrides = db::account_has_brand_config(pool, course.root_account_id).await?;
+    let opts = PageJsonOpts {
+        include_body: true,
+        block_editor_flag: editor_feature == EditorFeature::BlockEditor,
+        block_content_editor_enabled: editor_feature == EditorFeature::BlockContentEditor,
+        permanent_page_links: perm_links,
+        has_brand_overrides,
+    };
+    let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
+    let ctx_wrap = PageContext::Course(course.clone());
+    let now = req.ctx.clock.now_naive();
+    let page_json = PolicyFlags::new(&req.ctx.app.flags)
+        .settle(fenv, |fl| {
+            let p = Policy::new(facts, fl, now);
+            build_wiki_page_json_raw(
+                Some(shell.user.id),
+                shell.root.id,
+                &shell.base_url,
+                cdn_origin.as_deref(),
+                &ctx_wrap,
+                wiki,
+                pg,
+                lookup_slug.as_deref(),
+                block_editor.as_ref(),
+                &p,
+                &rows,
+                opts,
+            )
+        })
+        .await??;
+    Ok((page_json, effective_url))
+}
+
+fn can_manage_tags(ctx: &CourseShell) -> bool {
+    ctx.can("manage_tags_add") || ctx.can("manage_tags_manage") || ctx.can("manage_tags_delete")
+}
+
+fn pages_crumb_for(ctx: &CourseShell, course_id: i64) -> Crumb {
+    if ctx.can("read") {
+        Crumb::link("Pages", format!("/courses/{course_id}/pages"))
+    } else {
+        Crumb::text("Pages")
+    }
+}
+
+fn join_title(a: &str, b: &str) -> String {
+    match (a.trim().is_empty(), b.trim().is_empty()) {
+        (true, true) => String::new(),
+        (true, false) => b.to_string(),
+        (false, true) => a.to_string(),
+        (false, false) => format!("{a}: {b}"),
+    }
 }
 
 // ============================================================================

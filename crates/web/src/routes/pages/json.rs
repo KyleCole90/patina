@@ -111,12 +111,44 @@ pub(crate) fn build_wiki_page_json(
     opts: PageJsonOpts,
 ) -> Result<Value, Fallback> {
     let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    build_wiki_page_json_raw(
+        viewer,
+        call.ctx.domain_root_account.id,
+        &call.origin,
+        None,
+        ctx,
+        wiki,
+        page,
+        lookup_slug,
+        block_editor,
+        policy,
+        rows,
+        opts,
+    )
+}
+
+/// Shared implementation of `wiki_page_json` usable by both API (`Call`) and HTML (`Req`/`Shell`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_wiki_page_json_raw(
+    viewer: Option<i64>,
+    domain_root: i64,
+    origin: &str,
+    cdn_origin: Option<&str>,
+    ctx: &PageContext,
+    wiki: &WikiRow,
+    page: &WikiPageRow,
+    lookup_slug: Option<&str>,
+    block_editor: Option<&BlockEditorRow>,
+    policy: &Policy<'_>,
+    rows: &Rows,
+    opts: PageJsonOpts,
+) -> Result<Value, Fallback> {
     let view = View {
         p: policy,
         rows,
         viewer,
-        domain_root: call.ctx.domain_root_account.id,
-        origin: &call.origin,
+        domain_root,
+        origin,
     };
     let effective_url = if opts.permanent_page_links {
         lookup_slug.or(page.url.as_deref()).unwrap_or("")
@@ -158,10 +190,20 @@ pub(crate) fn build_wiki_page_json(
             let mut ud = view
                 .user_display_json(uid, ctx.course().map(|c| c.id), &[])
                 .map_err(|Unported(why)| Fallback(why))?;
+            if let Some(cdn) = cdn_origin {
+                let default_local = format!("{origin}/images/messages/avatar-50.png");
+                if ud.get("avatar_image_url").and_then(Value::as_str) == Some(default_local.as_str())
+                {
+                    ud.insert(
+                        "avatar_image_url".into(),
+                        Value::String(format!("{cdn}/images/messages/avatar-50.png")),
+                    );
+                }
+            }
             if let PageContext::Group(g) = ctx {
                 ud.insert(
                     "html_url".into(),
-                    Value::String(format!("{}/groups/{}/users/{uid}", call.origin, g.id)),
+                    Value::String(format!("{origin}/groups/{}/users/{uid}", g.id)),
                 );
             }
             h.insert("last_edited_by".into(), Value::Object(ud));
@@ -176,7 +218,7 @@ pub(crate) fn build_wiki_page_json(
         "html_url".into(),
         Value::String(format!(
             "{}/{}/{}/pages/{}",
-            call.origin,
+            origin,
             ctx.path_prefix(),
             ctx.id(),
             escape_url_segment(effective_url)
@@ -492,7 +534,7 @@ pub(crate) fn lookup_map(rows: Vec<(i64, String)>) -> HashMap<i64, String> {
 }
 
 /// Percent-encodes a URL path segment matching Rails `ActionDispatch::Journey::Router::Utils.escape_segment`.
-fn escape_url_segment(seg: &str) -> String {
+pub(crate) fn escape_url_segment(seg: &str) -> String {
     let mut out = String::with_capacity(seg.len());
     for b in seg.bytes() {
         let safe = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'!' | b'$' | b'&' | b'\'' | b'(' | b')' | b'*' | b'+' | b',' | b';' | b'=' | b':' | b'@');
