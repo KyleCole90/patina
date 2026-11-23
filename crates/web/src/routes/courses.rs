@@ -4,6 +4,7 @@
 //! `get_context` on a course and one request's permissions ([`Perm`]).
 
 mod a11y_rules;
+mod html;
 mod misc;
 mod settings;
 mod show_index;
@@ -209,6 +210,12 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/courses/{course_id}/syllabus/accessibility/queue_scan",
             ported(post(misc::syllabus_accessibility_queue_scan)),
+        )
+        // HTML pages (`context#roster`, `courses#link_validator`)
+        .route("/courses/{course_id}/users", ported(get(html::course_roster)))
+        .route(
+            "/courses/{course_id}/link_validator",
+            ported(get(html::link_validator)),
         )
 }
 

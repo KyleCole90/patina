@@ -1,0 +1,549 @@
+//! HTML pages owned by the `courses` route group:
+//! - `GET /courses/{course_id}/users` (`context#roster`, 180 check-suite reqs)
+//! - `GET /courses/{course_id}/link_validator` (`courses#link_validator`, 3 reqs)
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use canvas_core::id::GlobalId;
+use canvas_db::courses_rows as cdb;
+use canvas_db::page_env_store as pedb;
+use canvas_flags::Env as FlagEnv;
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::Policy;
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::env_helpers::{
+    account_inherited_bool, insert_student_context_cards_js_env, insert_tutorial_js_env,
+};
+use crate::page::nav::{Crumb, TAB_PEOPLE};
+use crate::page::rce::ToolContext;
+use crate::page::{self, CourseShell, Owner, Page, Req, Shell};
+use crate::policy_flags::PolicyFlags;
+
+const LINK_VALIDATOR_RIGHTS: &[&str] = &[
+    "manage_course_content_add",
+    "manage_course_content_edit",
+    "manage_course_content_delete",
+];
+
+const ROSTER_RIGHTS: &[&str] = &[
+    "read_roster",
+    "manage",
+    "manage_students",
+    "read_sis",
+    "manage_sis",
+    "view_user_logins",
+    "read_reports",
+    "manage_groups_add",
+    "participate_as_student",
+    "allow_course_admin_actions",
+    "manage_tags_add",
+    "manage_tags_manage",
+    "manage_tags_delete",
+    "generate_observer_pairing_code",
+    "read_prior_roster",
+    "view_all_grades",
+    "read_as_admin",
+    "add_teacher_to_course",
+    "remove_teacher_from_course",
+    "add_ta_to_course",
+    "remove_ta_from_course",
+    "add_designer_to_course",
+    "remove_designer_from_course",
+    "add_student_to_course",
+    "remove_student_from_course",
+    "add_observer_to_course",
+    "remove_observer_from_course",
+];
+
+const BUILTIN_ROLES: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "StudentEnrollment",
+        "Student",
+        "Students",
+        "add_student_to_course",
+        "remove_student_from_course",
+    ),
+    (
+        "TeacherEnrollment",
+        "Teacher",
+        "Teachers",
+        "add_teacher_to_course",
+        "remove_teacher_from_course",
+    ),
+    (
+        "TaEnrollment",
+        "TA",
+        "TAs",
+        "add_ta_to_course",
+        "remove_ta_from_course",
+    ),
+    (
+        "DesignerEnrollment",
+        "Designer",
+        "Designers",
+        "add_designer_to_course",
+        "remove_designer_from_course",
+    ),
+    (
+        "ObserverEnrollment",
+        "Observer",
+        "Observers",
+        "add_observer_to_course",
+        "remove_observer_from_course",
+    ),
+];
+
+pub async fn link_validator(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| link_validator_page(req, course_id)).await
+}
+
+pub async fn course_roster(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| course_roster_page(req, course_id)).await
+}
+
+fn parse_course_id(raw: &str) -> Result<i64, Fallback> {
+    let Some(gid) = GlobalId::parse(raw) else {
+        return Err(Fallback("non-numeric course_id"));
+    };
+    if gid.shard() != 0 {
+        return Err(Fallback("cross-shard course_id"));
+    }
+    Ok(gid.0)
+}
+
+async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    let cid = parse_course_id(&raw_course)?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, LINK_VALIDATOR_RIGHTS).await?;
+    let allowed = LINK_VALIDATOR_RIGHTS.iter().any(|r| ctx.can(r));
+    if !allowed {
+        return Err(Fallback("not authorized"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let poll_timeout: f64 = canvas_db::settings::get(pool, "link_validator_poll_timeout")
+        .await?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(10000.0);
+    let poll_timeout_initial: f64 =
+        canvas_db::settings::get(pool, "link_validator_poll_timeout_initial")
+            .await?
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(2000.0);
+
+    let course_name = ctx.course.name.clone().unwrap_or_default();
+    let mut env = Map::new();
+    env.insert(
+        "validation_api_url".into(),
+        json!(format!("{}/api/v1/courses/{cid}/link_validation", req.base_url())),
+    );
+    env.insert("validation_poll_timeout".into(), json!(poll_timeout));
+    env.insert("validation_poll_timeout_initial".into(), json!(poll_timeout_initial));
+    env.insert(
+        "VALIDATION_CONFETTI_ENABLED".into(),
+        json!(shell.flag(Owner::Root, "confetti_for_valid_links")),
+    );
+
+    let content = concat!(
+        "<div id=\"link_validator\">\n",
+        "  <h1>\n",
+        "    Course Link Validator\n",
+        "  </h1>\n",
+        "  <div>\n",
+        "    The course link validator searches course content for invalid or unreachable links and images.\n",
+        "  </div>\n",
+        "  <div id=\"link_validator_wrapper\"></div>\n",
+        "</div>",
+    )
+    .to_string();
+
+    let page = ctx.page(Page {
+        title: Some(format!("Course Link Validator: {course_name}")),
+        js_bundles: vec!["course_link_validator"],
+        css_bundles: vec!["course_link_validator"],
+        env,
+        content,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    let cid = parse_course_id(&raw_course)?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, cid, ROSTER_RIGHTS).await?;
+    if !ctx.can("read_roster") {
+        return Err(Fallback("not authorized"));
+    }
+    if !ctx.tab_enabled(TAB_PEOPLE) {
+        return Err(Fallback("people tab disabled"));
+    }
+    if shell.flag(Owner::Root, "people_page_modernization") {
+        return Err(Fallback("people_page_modernization"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let Some(course) = cdb::course_by_id(pool, cid).await? else {
+        return Err(Fallback("course not found"));
+    };
+
+    // Bail on concluded/completed/date-restricted courses (let Rails compute section conclusion & soft_concluded)
+    if course.workflow_state == "completed"
+        || (course.restrict_enrollments_to_course_dates.unwrap_or(false)
+            && course.conclude_at.is_some())
+    {
+        return Err(Fallback("concluded or date-restricted course roster"));
+    }
+    if !cdb::master_course_ids(pool, &[cid]).await?.is_empty() {
+        return Err(Fallback("blueprint course roster"));
+    }
+    if cdb::course_has_active_groups(pool, cid).await? {
+        return Err(Fallback("course roster with groups"));
+    }
+    if cdb::course_has_section_restricted_enrollment(pool, cid, me).await? {
+        return Err(Fallback("section restricted course roster"));
+    }
+
+    let roles = cdb::course_roles_for_account(pool, course.root_account_id).await?;
+    if roles.iter().any(|r| r.workflow_state != "built_in") {
+        return Err(Fallback("custom course roles on roster"));
+    }
+    let builtin_role_ids: HashMap<&str, i64> = roles
+        .iter()
+        .filter(|r| r.workflow_state == "built_in")
+        .map(|r| (r.base_role_type.as_str(), r.id))
+        .collect();
+    if BUILTIN_ROLES
+        .iter()
+        .any(|(name, _, _, _, _)| !builtin_role_ids.contains_key(*name))
+    {
+        return Err(Fallback("missing built-in role row"));
+    }
+
+    // Check if viewer can see full roster for accurate role counts and CONTEXTS
+    let read_as_admin = ctx.can("read_as_admin");
+    if !read_as_admin && !ctx.can("view_all_grades") && !ctx.can("manage_students") {
+        // Student/observer visibility filters may hide invited enrollments from counts
+        return Err(Fallback("non-admin course roster counts"));
+    }
+
+    let role_counts: HashMap<String, i64> =
+        cdb::course_builtin_role_counts(pool, cid, course.root_account_id)
+            .await?
+            .into_iter()
+            .collect();
+
+    let all_roles: Vec<Value> = BUILTIN_ROLES
+        .iter()
+        .map(|&(base, label, plural, add_right, del_right)| {
+            json!({
+                "base_role_name": base,
+                "name": base,
+                "label": label,
+                "plural_label": plural,
+                "id": builtin_role_ids[base],
+                "count": role_counts.get(base).copied().unwrap_or(0),
+                "addable_by_user": ctx.can(add_right),
+                "deleteable_by_user": ctx.can(del_right),
+            })
+        })
+        .collect();
+
+    let sections = cdb::course_active_sections(pool, cid).await?;
+    let default_section_id = cdb::course_default_section_id(pool, cid).await?;
+    let sections_env: Vec<Value> = sections
+        .iter()
+        .map(|s| json!({ "id": s.id.to_string(), "name": s.name }))
+        .collect();
+
+    let chain_rows = pedb::account_chain_settings(pool, course.account_id).await?;
+    let allow_assign_to_diff_tags =
+        account_inherited_bool(&chain_rows, "allow_assign_to_differentiation_tags", false);
+
+    let course_name = course.name.clone().unwrap_or_default();
+    let base_url = req.base_url();
+    let available = course.workflow_state == "available";
+    let mut contexts_courses = Map::new();
+    contexts_courses.insert(
+        cid.to_string(),
+        json!({
+            "id": cid,
+            "url": format!("{base_url}/courses/{cid}"),
+            "name": course_name,
+            "type": "course",
+            "term": Value::Null,
+            "state": "active",
+            "available": available,
+            "default_section_id": default_section_id,
+            "allow_differentiation_tags": allow_assign_to_diff_tags,
+            "permissions": {},
+        }),
+    );
+    let mut contexts_sections = Map::new();
+    for s in &sections {
+        contexts_sections.insert(
+            s.id.to_string(),
+            json!({
+                "id": s.id,
+                "name": s.name,
+                "type": "section",
+                "term": Value::Null,
+                "state": "active",
+                "parent": { "course": cid },
+                "context_name": course_name,
+            }),
+        );
+    }
+    let contexts_val = json!({
+        "courses": contexts_courses,
+        "groups": {},
+        "sections": contexts_sections,
+        "differentiation_tags": {},
+    });
+
+    let active_granular: Vec<&str> = [
+        ("add_teacher_to_course", "TeacherEnrollment"),
+        ("add_ta_to_course", "TaEnrollment"),
+        ("add_designer_to_course", "DesignerEnrollment"),
+        ("add_student_to_course", "StudentEnrollment"),
+        ("add_observer_to_course", "ObserverEnrollment"),
+    ]
+    .iter()
+    .filter(|(r, _)| ctx.can(r))
+    .map(|(_, role)| *role)
+    .collect();
+    let can_add_enrollments = !active_granular.is_empty();
+    let can_manage_tags = ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"]
+        .iter()
+        .any(|r| ctx.can(r));
+    let can_add_groups = ctx.can("manage_groups_add")
+        || (ctx.can("participate_as_student")
+            && course.allow_student_organized_groups.unwrap_or(true));
+    let user_is_instructor = cdb::course_user_is_instructor(pool, cid, me).await?;
+    let self_registration = shell.root_settings.get("self_registration").is_some_and(|v| {
+        matches!(
+            v.as_str(),
+            Some("all" | "observer")
+        )
+    });
+
+    let course_settings = Settings::parse(course.settings.as_deref());
+    let hide_sections_flag = course_settings.truthy("hide_sections_on_course_users_page");
+    let user_active_types = cdb::course_user_active_enrollment_types(pool, cid, me).await?;
+    let hide_sections_on_roster = sections.len() > 1
+        && hide_sections_flag
+        && !user_active_types.is_empty()
+        && user_active_types
+            .iter()
+            .all(|t| t == "StudentEnrollment" || t == "StudentViewEnrollment");
+
+    let pending_invitations = cdb::course_invited_distinct_user_count(pool, cid).await?;
+    let student_count = if allow_assign_to_diff_tags {
+        Some(cdb::course_student_enrollment_count(pool, cid).await?)
+    } else {
+        None
+    };
+
+    let js_permissions = json!({
+        "read_sis": ctx.can("read_sis") || ctx.can("manage_sis"),
+        "view_user_logins": ctx.can("view_user_logins"),
+        "manage_students": ctx.can("manage_students"),
+        "add_users_to_course": can_add_enrollments,
+        "active_granular_enrollment_permissions": active_granular,
+        "read_reports": ctx.can("read_reports"),
+        "can_add_groups": can_add_groups,
+        "can_allow_course_admin_actions": ctx.can("allow_course_admin_actions"),
+        "can_manage_differentiation_tags": can_manage_tags,
+        "can_generate_observer_pairing_code": ctx.can("generate_observer_pairing_code"),
+        "can_read_prior_roster": ctx.can("read_prior_roster"),
+        "can_read_roster": ctx.can("read_roster"),
+        "can_view_all_grades": ctx.can("view_all_grades"),
+        "self_registration": self_registration,
+        "user_is_instructor": user_is_instructor,
+        "allow_assign_to_differentiation_tags": allow_assign_to_diff_tags,
+    });
+
+    let mut env = Map::new();
+    env.insert("ALL_ROLES".into(), Value::Array(all_roles));
+    env.insert("SECTIONS".into(), Value::Array(sections_env));
+    env.insert("CONCLUDED_SECTIONS".into(), json!([]));
+    env.insert("SEARCH_URL".into(), json!(format!("{base_url}/api/v1/search/recipients")));
+    env.insert("COURSE_ROOT_URL".into(), json!(format!("/courses/{cid}")));
+    env.insert("CONTEXTS".into(), contexts_val);
+    env.insert(
+        "resend_invitations_url".into(),
+        json!(format!("{base_url}/courses/{cid}/re_send_invitations")),
+    );
+    env.insert("permissions".into(), js_permissions);
+    env.insert(
+        "course".into(),
+        json!({
+            "id": cid,
+            "completed": false,
+            "soft_concluded": false,
+            "concluded": false,
+            "available": available,
+            "pendingInvitationsCount": pending_invitations,
+            "hideSectionsOnCourseUsersPage": hide_sections_on_roster,
+            "groups_url": format!("{base_url}/courses/{cid}/groups"),
+            "prior_enrollments_url": format!("/courses/{cid}/users/prior"),
+            "interactions_report_url": format!("{base_url}/users/{me}/teacher_activity/course/{cid}"),
+            "user_services_url": format!("{base_url}/courses/{cid}/user_services"),
+            "observer_pairing_codes_url": format!("{base_url}/courses/{cid}/observer_pairing_codes.csv"),
+            "course_student_count": student_count,
+            "max_differentiation_tag_per_course": if allow_assign_to_diff_tags { json!(40) } else { Value::Null },
+            "max_variants_per_tag_category": if allow_assign_to_diff_tags { json!(10) } else { Value::Null },
+        }),
+    );
+
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+
+    if can_add_enrollments {
+        env.insert("ROOT_ACCOUNT_NAME".into(), json!(shell.root.name));
+        let open_reg = shell.root_settings.truthy("open_registration");
+        let can_manage_logins = if open_reg {
+            true
+        } else {
+            let scope = GroupScope {
+                users: vec![UserId(me)],
+                accounts: vec![AccountId(course.root_account_id), AccountId(shell.site_admin)],
+                ..Default::default()
+            };
+            let facts = load_groups(pool, &scope).await?;
+            let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+            let now = req.ctx.clock.now_naive();
+            pflags
+                .settle(&fenv, |features| {
+                    let pol = Policy::new(&facts, features, now);
+                    pol.grants(
+                        &facts.accounts[&AccountId(course.root_account_id)],
+                        Some(UserId(me)),
+                        "manage_user_logins",
+                    )
+                })
+                .await?
+        };
+        if open_reg || can_manage_logins {
+            env.insert(
+                "INVITE_USERS_URL".into(),
+                json!(format!("{base_url}/courses/{cid}/invite_users")),
+            );
+        }
+    }
+
+    if read_as_admin {
+        let chain_ids: Vec<i64> = chain_rows.iter().map(|a| a.id).collect();
+        insert_student_context_cards_js_env(
+            &mut env,
+            pool,
+            &base_url,
+            ToolContext::Course(cid),
+            &chain_ids,
+            |r| ctx.try_can(r),
+        )
+        .await?;
+    }
+
+    // `roster.html.erb:40`
+    env.insert("canManageCourse".into(), json!(ctx.can("manage")));
+
+    // `log_asset_access(["roster", @context], "roster", "other")`
+    let membership_type = cdb::first_course_enrollment_type(pool, cid, me).await?;
+    let _ = cdb::log_course_asset_access(
+        pool,
+        me,
+        cid,
+        course.root_account_id,
+        &format!("roster:course_{cid}"),
+        "roster",
+        "other",
+        membership_type.as_deref(),
+        Some(&course_name),
+        req.ctx.clock.now_naive(),
+    )
+    .await;
+
+    // Render `app/views/context/roster.html.erb` + `_roster_right_side.html.erb`
+    let mut menu = String::new();
+    if ctx.can("allow_course_admin_actions")
+        && ctx.can("manage_students")
+        && ctx.can("read_prior_roster")
+    {
+        menu.push_str(&format!(
+            "        <li role=\"presentation\">\n        <a href=\"/courses/{cid}/users/prior\"><i class=\"icon-clock\"></i>View Prior Enrollments</a>\n        </li>\n"
+        ));
+    }
+    if user_is_instructor && ctx.can("read_reports") && ctx.can("view_all_grades") {
+        menu.push_str(&format!(
+            "        <li role=\"presentation\">\n        <a href=\"{base_url}/users/{me}/teacher_activity/course/{cid}\"><i class=\"icon-user\"></i>Student Interactions Report</a>\n        </li>\n"
+        ));
+    }
+    if ctx.can("read_roster") {
+        menu.push_str(&format!(
+            "      <li role=\"presentation\">\n      <a href=\"{base_url}/courses/{cid}/user_services\"><i class=\"icon-link\"></i>View Registered Services</a>\n      </li>\n"
+        ));
+    }
+    if self_registration && ctx.can("generate_observer_pairing_code") {
+        menu.push_str(&format!(
+            "      <li role=\"presentation\">\n      <a href=\"{base_url}/courses/{cid}/observer_pairing_codes.csv\"><i class=\"icon-export\"></i>Export Pairing Codes</a>\n      </li>\n"
+        ));
+    }
+
+    let content = format!(
+        concat!(
+            "<div class=\"ic-Action-header\">\n",
+            "  <div class=\"ic-Action-header__Primary\">\n",
+            "    <h1 class=\"screenreader-only\">People</h1>\n",
+            "  </div>\n",
+            "  <div class=\"ic-Action-header__Secondary\">\n",
+            "    <div id=\"people-options\" class=\"al-dropdown__container\" style=\"position: relative;\">\n",
+            "  <button type=\"button\" class=\"al-trigger Button\">\n",
+            "    <i class=\"icon-more\" aria-hidden=\"true\"></i>\n",
+            "    <span class=\"screenreader-only\">More Options</span>\n",
+            "  </button>\n",
+            "  <ul class=\"al-options\" role=\"menu\" tabindex=\"0\" aria-hidden=\"true\">\n",
+            "{menu}",
+            "  </ul>\n",
+            "</div>\n",
+            "  </div>\n",
+            "</div>"
+        ),
+        menu = menu,
+    );
+
+    let page = ctx.page(Page {
+        title: Some(format!("Course Roster: {course_name}")),
+        js_bundles: vec!["roster"],
+        css_bundles: vec!["roster", "addpeople"],
+        env,
+        crumbs: vec![Crumb::link("People", format!("{base_url}/courses/{cid}/users"))],
+        active_tab: Some("people"),
+        content,
+        instui_topnav: true,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}

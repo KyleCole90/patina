@@ -308,4 +308,121 @@ for label, pa, pb, who, norm in [
         wsame += 1
 
 print(f"WRITES: {wsame} same, {wdiffs} differ, {wsame + wdiffs} total")
-sys.exit(1 if (diffs + wdiffs) > 0 else 0)
+
+# ============================================================================
+# HTML page parity (`context#roster`, `courses#link_validator`)
+# ============================================================================
+import difflib, html.parser, re
+
+HTML_HEADERS = [
+    "content-type", "cache-control", "pragma", "content-security-policy",
+    "x-frame-options", "x-xss-protection", "x-content-type-options",
+    "x-download-options", "x-permitted-cross-domain-policies",
+    "referrer-policy", "strict-transport-security", "x-canvas-user-id",
+]
+ENV_RE = re.compile(r"\n\s*ENV = (\{.*?\});\n", re.S)
+VOLATILE_ATTRS = {("meta", "content"): re.compile(r"^[A-Za-z0-9+/=]{40,}$")}
+
+def fetch_html(base, path, who):
+    h = {
+        "Host": "127.0.0.1:3000",
+        "Accept": "text/html,application/xhtml+xml",
+        "X-Canvas-Test-Reset": "1",
+        "X-Canvas-Test-Pseudonym": str(U[who]["pseudonym"]),
+    }
+    req = urllib.request.Request(base + path, headers=h)
+    try:
+        r = urllib.request.urlopen(req, timeout=20)
+    except urllib.error.HTTPError as e:
+        r = e
+    return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode("utf-8", "replace")
+
+def env_of(page):
+    m = ENV_RE.search(page)
+    return json.loads(m.group(1)) if m else None
+
+def env_diff(a, b, path="ENV"):
+    out = []
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in list(a) + [k for k in b if k not in a]:
+            if k not in b:
+                out.append(f"{path}.{k}: only in rails = {json.dumps(a[k])[:200]}")
+            elif k not in a:
+                out.append(f"{path}.{k}: only in rust = {json.dumps(b[k])[:200]}")
+            else:
+                out += env_diff(a[k], b[k], f"{path}.{k}")
+    elif a != b:
+        out.append(f"{path}: rails={json.dumps(a)[:200]} rust={json.dumps(b)[:200]}")
+    return out
+
+class DomTree(html.parser.HTMLParser):
+    VOID = {"meta", "link", "br", "img", "input", "hr", "source", "area", "base", "col", "embed", "wbr"}
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.lines, self.depth, self.in_script = [], 0, None
+    def handle_starttag(self, tag, attrs):
+        parts = []
+        for k, v in sorted(attrs):
+            v = " ".join((v or "").split())
+            if (tag, k) in VOLATILE_ATTRS and VOLATILE_ATTRS[(tag, k)].match(v):
+                v = "<volatile>"
+            parts.append(f'{k}="{v}"')
+        self.lines.append("  " * self.depth + f"<{tag} {' '.join(parts)}>".replace(" >", ">"))
+        if tag not in self.VOID:
+            self.depth += 1
+        self.in_script = tag if tag in ("script", "style") else None
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag not in self.VOID:
+            self.depth -= 1
+    def handle_endtag(self, tag):
+        if tag not in self.VOID:
+            self.depth = max(0, self.depth - 1)
+        self.in_script = None
+    def handle_data(self, data):
+        text = " ".join(data.split())
+        if not text:
+            return
+        if self.in_script == "script" and "ENV = {" in text:
+            text = ENV_RE.sub("\nENV = <checked-as-json>;\n", "\n" + text + "\n").strip()
+        self.lines.append("  " * self.depth + text)
+
+def dom_lines(html_text):
+    t = DomTree()
+    t.feed(html_text)
+    return t.lines
+
+HTML_CASES = [
+    ("teacher", f"/courses/{C['c1']}/link_validator"),
+    ("admin", f"/courses/{C['c1']}/link_validator"),
+    ("student1", f"/courses/{C['c1']}/link_validator"),
+    ("teacher", f"/courses/{C['c2']}/users"),
+    ("admin", f"/courses/{C['c2']}/users"),
+    ("student1", f"/courses/{C['c2']}/users"),
+]
+
+hsame = hdiffs = 0
+for who, path in HTML_CASES:
+    a = fetch_html(rails_url, path, who)
+    b = fetch_html(rust_url, path, who)
+    probs = []
+    if a[0] != b[0]:
+        probs.append(f"status rails={a[0]} rust={b[0]}")
+    for h in HTML_HEADERS:
+        if a[1].get(h) != b[1].get(h):
+            probs.append(f"header {h}: rails={a[1].get(h)!r} rust={b[1].get(h)!r}")
+    ea, eb = env_of(a[2]), env_of(b[2])
+    if ea is not None or eb is not None:
+        probs += env_diff(ea, eb)
+    da, db = dom_lines(a[2]), dom_lines(b[2])
+    if da != db:
+        diff = list(difflib.unified_diff(da, db, fromfile="rails", tofile="rust", n=2, lineterm=""))
+        probs.append("DOM differs:\n    " + "\n    ".join(diff[:30]))
+    if probs:
+        hdiffs += 1
+        print(f"HDIFF GET {path} who={who}\n  " + "\n  ".join(probs))
+    else:
+        hsame += 1
+
+print(f"HTML: {hsame} same, {hdiffs} differ, {hsame + hdiffs} total")
+sys.exit(1 if (diffs + wdiffs + hdiffs) > 0 else 0)

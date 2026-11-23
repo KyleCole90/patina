@@ -1595,7 +1595,7 @@ pub async fn list_active_syllabus_issues(
     scan_id: i64,
 ) -> Result<Vec<SyllabusA11yIssueRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, rule_type, node_path, COALESCE(metadata, '{}') AS metadata
+        "SELECT id, rule_type, node_path, COALESCE(metadata::text, '{}') AS metadata
          FROM public.accessibility_issues
          WHERE accessibility_resource_scan_id = $1 AND workflow_state = 'active'
          ORDER BY id ASC",
@@ -1879,6 +1879,131 @@ pub async fn context_external_tools_for_tabs(
     )
     .bind(context_type)
     .bind(context_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_has_active_groups(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.groups
+            WHERE context_type = 'Course' AND context_id = $1
+              AND workflow_state <> 'deleted'
+        )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_has_section_restricted_enrollment(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.enrollments
+            WHERE course_id = $1 AND user_id = $2
+              AND workflow_state <> 'deleted'
+              AND limit_privileges_to_course_section = true
+        )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_builtin_role_counts(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+) -> Result<Vec<(String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.type, COUNT(DISTINCT e.user_id)
+         FROM public.enrollments e
+         JOIN public.roles r ON r.id = e.role_id
+         JOIN public.users u ON u.id = e.user_id
+         WHERE e.course_id = $1
+           AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive')
+           AND r.workflow_state = 'built_in'
+           AND r.root_account_id = $2
+           AND u.workflow_state <> 'deleted'
+           AND NOT EXISTS (
+             SELECT 1 FROM public.enrollments e2
+             WHERE e2.id = e.id AND e2.type = 'StudentViewEnrollment'
+           )
+         GROUP BY e.type",
+    )
+    .bind(course_id)
+    .bind(root_account_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_user_is_instructor(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.enrollments
+            WHERE course_id = $1 AND user_id = $2
+              AND workflow_state = 'active'
+              AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
+        )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_default_section_id(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.course_sections
+         WHERE course_id = $1 AND default_section = true AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn course_invited_distinct_user_count(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT e.user_id)
+         FROM public.enrollments e
+         JOIN public.users u ON u.id = e.user_id
+         WHERE e.course_id = $1
+           AND e.workflow_state IN ('invited', 'creation_pending')
+           AND e.type <> 'StudentViewEnrollment'
+           AND u.workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_user_active_enrollment_types(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT type FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2 AND workflow_state = 'active'",
+    )
+    .bind(course_id)
+    .bind(user_id)
     .fetch_all(pool)
     .await
 }
