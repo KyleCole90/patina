@@ -35,6 +35,7 @@ pub struct Facts {
     pub custom_site_admin_roles: Vec<String>,
     /// Plugins with an enabled `plugin_settings` row.
     pub enabled_plugins: Vec<String>,
+    pub coursework: crate::coursework_facts::CourseworkFacts,
     pub group_facts: crate::enrollment_facts::GroupFacts,
 }
 
