@@ -11,6 +11,7 @@ use std::collections::HashMap;
 use chrono::NaiveDateTime;
 
 pub mod facts;
+pub mod enrollment_facts;
 pub mod ids;
 pub mod load;
 mod overrides;
