@@ -155,14 +155,6 @@ pub fn routes() -> Router<AppState> {
             ),
         )
         .route(
-            "/api/v1/courses/{course_id}/modules/{module_id}.json",
-            ported(
-                get(api_modules::show)
-                    .put(api_modules::update)
-                    .delete(api_modules::destroy),
-            ),
-        )
-        .route(
             "/api/v1/courses/{course_id}/modules/{module_id}/duplicate",
             ported(post(api_modules::duplicate)),
         )
@@ -197,14 +189,6 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/modules/{module_id}/items/{id}",
-            ported(
-                get(api_items::show)
-                    .put(api_items::update)
-                    .delete(api_items::destroy),
-            ),
-        )
-        .route(
-            "/api/v1/courses/{course_id}/modules/{module_id}/items/{id}.json",
             ported(
                 get(api_items::show)
                     .put(api_items::update)
@@ -290,7 +274,8 @@ pub(crate) fn wants_json(accept: Option<&str>) -> bool {
 }
 
 pub(crate) fn parse_id(raw: &str, what: &'static str) -> Result<i64, Fallback> {
-    let Some(id) = GlobalId::parse(raw) else {
+    let clean = raw.strip_suffix(".json").unwrap_or(raw);
+    let Some(id) = GlobalId::parse(clean) else {
         return Err(Fallback(what));
     };
     if id.shard() != 0 {

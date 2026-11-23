@@ -10,9 +10,15 @@ srand(seed)
 
 # Clean tables
 conn = ActiveRecord::Base.connection
-tables = conn.tables - %w[schema_migrations ar_internal_metadata switchman_shards]
+tables = conn.tables - %w[schema_migrations ar_internal_metadata switchman_shards roles]
 conn.execute("TRUNCATE #{tables.map { |t| conn.quote_table_name(t) }.join(', ')} RESTART IDENTITY CASCADE")
-
+Account.ensure_dummy_root_account
+Rails.cache.clear
+LocalCache.reset
+MultiCache.reset
+Setting.reset_cache!
+Account.clear_special_account_cache!(force: true)
+Account.site_admin
 root = Account.default
 root.update!(name: "Modules Diff Root")
 
@@ -53,15 +59,15 @@ asg_with_sub = course.assignments.create!(
 )
 asg_with_sub.submit_homework(student1, submission_type: "online_text_entry", body: "done")
 
-wp_front = course.wiki.wiki_pages.create!(title: "Front Page", body: "<p>Welcome</p>", workflow_state: "active")
+wp_front = course.wiki_pages.create!(title: "Front Page", body: "<p>Welcome</p>", workflow_state: "active")
 course.wiki.update!(front_page_url: wp_front.url)
-wp_other = course.wiki.wiki_pages.create!(
+wp_other = course.wiki_pages.create!(
   title: "Lesson Notes",
   body: "<p>Notes</p>",
   workflow_state: "active",
   unlock_at: 2.days.ago.change(usec: 0)
 )
-wp_unpub = course.wiki.wiki_pages.create!(title: "Draft Page", body: "<p>Draft</p>", workflow_state: "unpublished")
+wp_unpub = course.wiki_pages.create!(title: "Draft Page", body: "<p>Draft</p>", workflow_state: "unpublished")
 
 att_ok = course.attachments.create!(
   display_name: "syllabus.txt",

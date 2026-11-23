@@ -4,6 +4,13 @@
 
 require "json"
 
+Account.ensure_dummy_root_account
+Rails.cache.clear
+LocalCache.reset
+MultiCache.reset
+Setting.reset_cache!
+Account.clear_special_account_cache!(force: true)
+Account.site_admin
 root = Account.default
 root.update!(name: "Modules HTTP Root")
 
@@ -60,9 +67,9 @@ asg_target = course.assignments.create!(
   submission_types: "online_text_entry"
 )
 
-wp1 = course.wiki.wiki_pages.create!(title: "Welcome Page", body: "<p>Hello</p>", workflow_state: "active")
+wp1 = course.wiki_pages.create!(title: "Welcome Page", body: "<p>Hello</p>", workflow_state: "active")
 course.wiki.update!(front_page_url: wp1.url)
-wp2 = course.wiki.wiki_pages.create!(title: "Notes Page", body: "<p>Notes</p>", workflow_state: "active", todo_date: 2.days.from_now.change(usec: 0))
+wp2 = course.wiki_pages.create!(title: "Notes Page", body: "<p>Notes</p>", workflow_state: "active", todo_date: 2.days.from_now.change(usec: 0))
 
 att1 = course.attachments.create!(
   display_name: "guide.txt",
