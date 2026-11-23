@@ -16,7 +16,7 @@ use std::sync::OnceLock;
 
 use axum::Router;
 use axum::extract::Request;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use canvas_core::id::GlobalId;
@@ -398,10 +398,10 @@ pub(crate) fn no_content() -> Response {
 }
 
 pub(crate) fn redirect_302(loc: &str) -> Result<Response, Fallback> {
-    let hv = HeaderValue::from_str(loc).map_err(|_| Fallback("invalid redirect header"))?;
-    let mut res = StatusCode::FOUND.into_response();
-    res.headers_mut().insert(header::LOCATION, hv);
-    Ok(res)
+    if axum::http::HeaderValue::from_str(loc).is_err() {
+        return Err(Fallback("invalid redirect header"));
+    }
+    Ok(crate::redirect::found(loc))
 }
 
 pub(crate) fn ruby_array(params: &Params, key: &str) -> Vec<String> {
