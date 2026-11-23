@@ -14,6 +14,7 @@ def host_for(controller_class, string_ids)
   host.set_request!(ActionDispatch::Request.new(env))
   host.set_response!(ActionDispatch::Response.new)
   host.instance_variable_set(:@domain_root_account, Account.default)
+  host.params[:include] = []
   host
 end
 

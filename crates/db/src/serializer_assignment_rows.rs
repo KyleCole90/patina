@@ -1090,7 +1090,7 @@ pub async fn user_profile_pic_attachments(
     }
     sqlx::query_as(
         "SELECT a.id, f.context_id, a.display_name,
-                EXISTS(SELECT 1 FROM public.thumbnails t WHERE t.attachment_id = a.id) AS has_thumbnail
+                EXISTS(SELECT 1 FROM public.thumbnails t WHERE t.parent_id = a.id) AS has_thumbnail
          FROM public.folders f
          JOIN public.attachments a ON a.folder_id = f.id
          WHERE f.context_type = 'User' AND f.context_id = ANY($1)
