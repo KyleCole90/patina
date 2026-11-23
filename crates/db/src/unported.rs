@@ -12,17 +12,6 @@ async fn exists(pool: &PgPool, sql: &str, id: Option<i64>) -> Result<bool, sqlx:
     }
 }
 
-/// Any LTI tool that isn't deleted: global, user and top navigation
-/// placements, editor buttons, and course tabs all read them.
-pub async fn external_tools(pool: &PgPool) -> Result<bool, sqlx::Error> {
-    exists(
-        pool,
-        "SELECT EXISTS (SELECT 1 FROM public.context_external_tools WHERE workflow_state <> 'deleted')",
-        None,
-    )
-    .await
-}
-
 /// `NavMenuLink` rows, which add user and course navigation tabs.
 pub async fn nav_menu_links(pool: &PgPool) -> Result<bool, sqlx::Error> {
     exists(pool, "SELECT EXISTS (SELECT 1 FROM public.nav_menu_links)", None).await

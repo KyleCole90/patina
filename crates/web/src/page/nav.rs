@@ -1,6 +1,8 @@
 //! The navigation chrome a page supplies: breadcrumbs (`add_crumb`) and the
 //! left side's section tabs (`section_tabs`, `SectionTabTag`), plus the tab
-//! lists of the contexts the port renders.
+//! lists themselves: `UserProfile#tabs_available`, `Account#tabs_available`
+//! and `Course#tabs_available`, as pure functions over what
+//! [`super::context`] loads.
 
 use super::Shell;
 
@@ -21,19 +23,115 @@ impl Crumb {
     }
 }
 
-/// A section tab as `SectionTabTag` renders it: a plain internal link.
-#[derive(Clone, Debug, serde::Serialize)]
+/// A tab's `id`: a `TAB_*` constant, or an LTI tool's asset string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TabId {
+    Builtin(i64),
+    Tool(i64),
+}
+
+/// A tab hash from `tabs_available`, with its href already resolved.
+#[derive(Clone, Debug)]
 pub struct Tab {
-    pub label: &'static str,
-    pub css_class: &'static str,
-    pub href: &'static str,
+    pub id: TabId,
+    pub label: String,
+    pub css_class: String,
+    pub href: String,
+    /// `windowTarget: _blank`.
+    pub target: Option<String>,
+    /// `visibility`: `admins` or `members`.
+    pub visibility: Option<String>,
+    pub external: bool,
+    /// `hidden`: the teacher hid it, or a tool's `default: disabled`.
+    pub hidden: bool,
+    /// `hidden_unused`: the course has none of this content.
+    pub unused: bool,
 }
 
 impl Tab {
-    /// `SectionTabTag#a_id`.
-    pub fn a_id(&self) -> String {
-        format!("{}-link", self.label.to_lowercase().replace(' ', "-"))
+    /// A plain internal tab.
+    pub fn link(id: i64, label: &str, css_class: &str, href: impl Into<String>) -> Tab {
+        Tab {
+            id: TabId::Builtin(id),
+            label: label.into(),
+            css_class: css_class.into(),
+            href: href.into(),
+            target: None,
+            visibility: None,
+            external: false,
+            hidden: false,
+            unused: false,
+        }
     }
+
+    fn is(&self, id: i64) -> bool {
+        self.id == TabId::Builtin(id)
+    }
+
+    /// `SectionTabTag#to_html`.
+    pub fn html(&self, active_tab: Option<&str>) -> String {
+        let active = active_tab == Some(self.css_class.as_str());
+        let off = self.hidden || self.unused;
+        let title = if self.hidden {
+            "Disabled. Not visible to students"
+        } else {
+            "No content. Not visible to students"
+        };
+        let id = match &self.id {
+            TabId::Tool(id) if self.external => format!("context_external_tool_{id}-link"),
+            _ => format!("{}-link", self.label.to_lowercase().replace(' ', "-")),
+        };
+        let mut class = self.css_class.to_lowercase().split_whitespace().collect::<Vec<_>>().join("-");
+        if active {
+            class.push_str(" active");
+        }
+        let mut a = format!(r#"<a id="{}" href="{}""#, esc(&id), esc(&self.href));
+        if off {
+            a += &format!(r#" aria-label="{}. {title}""#, esc(&self.label));
+        }
+        if active {
+            a += r#" aria-current="page""#;
+        }
+        a += &format!(r#" class="{}""#, esc(&class));
+        if self.target.as_deref() == Some("_blank") && self.href.contains("external_tools") {
+            a += r#" rel="opener""#;
+        }
+        if let Some(t) = &self.target {
+            a += &format!(r#" target="{}""#, esc(t));
+        }
+        if off {
+            a += &format!(r#" data-tooltip="" data-html-tooltip-title="{title}""#);
+        }
+        a.push('>');
+        if NEW_TABS.contains(&self.css_class.as_str()) {
+            a += &format!(r#"<span class="new-tab-indicator nav-icon" data-tabname="{}"></span>"#, self.css_class);
+        }
+        a += &esc(&self.label);
+        if off {
+            a += r#"<i class="nav-icon icon-off" aria-hidden="true" role="presentation"></i>"#;
+        }
+        a += "</a>";
+        format!(r#"<li class="section{}">{a}</li>"#, if off { " section-hidden" } else { "" })
+    }
+}
+
+/// `SectionTabTag::NEW_TABS`: tabs with a "new" pill.
+const NEW_TABS: &[&str] = &["account_calendars", "account_reports"];
+
+/// ERB's `html_escape`.
+pub fn esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// `UserProfile#tabs_available(user, root_account:)`, for a user the shell
@@ -41,9 +139,9 @@ impl Tab {
 /// profiles setting).
 pub fn profile_tabs(shell: &Shell) -> Vec<Tab> {
     let mut tabs = vec![
-        Tab { label: "Notifications", css_class: "notifications", href: "/profile/communication" },
-        Tab { label: "Files", css_class: "files", href: "/files" },
-        Tab { label: "Settings", css_class: "profile_settings", href: "/profile/settings" },
+        Tab::link(0, "Notifications", "notifications", "/profile/communication"),
+        Tab::link(0, "Files", "files", "/files"),
+        Tab::link(0, "Settings", "profile_settings", "/profile/settings"),
     ];
     if shell.eportfolios_enabled() {
         let label = if shell.flag(super::Owner::Root, "eportfolio_deprecation_notice") {
@@ -51,18 +149,373 @@ pub fn profile_tabs(shell: &Shell) -> Vec<Tab> {
         } else {
             "ePortfolios"
         };
-        tabs.push(Tab { label, css_class: "eportfolios", href: "/dashboard/eportfolios" });
+        tabs.push(Tab::link(0, label, "eportfolios", "/dashboard/eportfolios"));
     }
     if shell.non_student_enrollment() || shell.account_membership() {
-        tabs.push(Tab { label: "Shared Content", css_class: "content_shares", href: "/profile/content_shares" });
+        tabs.push(Tab::link(0, "Shared Content", "content_shares", "/profile/content_shares"));
     }
     if shell.fake_student() {
         tabs.truncate(2);
     }
-    tabs.push(Tab {
-        label: "Global Announcements",
-        css_class: "past_global_announcements",
-        href: "/account_notifications",
+    tabs.push(Tab::link(0, "Global Announcements", "past_global_announcements", "/account_notifications"));
+    tabs
+}
+
+/// An LTI tool's tab for one placement (`Lti::ExternalToolTab#tabs`).
+#[derive(Clone, Debug)]
+pub struct ToolTab {
+    pub tool_id: i64,
+    /// `label_for(placement)`.
+    pub label: String,
+    pub visibility: Option<String>,
+    /// `default: disabled`.
+    pub hidden: bool,
+    pub blank: bool,
+}
+
+impl ToolTab {
+    fn tab(&self, context: &str, context_id: i64) -> Tab {
+        let id = self.tool_id;
+        Tab {
+            id: TabId::Tool(id),
+            label: self.label.clone(),
+            css_class: format!("context_external_tool_{id}"),
+            href: format!(
+                "/{context}/{context_id}/external_tools/{id}{}",
+                if self.blank { "?display=borderless" } else { "" }
+            ),
+            target: self.blank.then(|| "_blank".into()),
+            visibility: self.visibility.clone(),
+            external: true,
+            hidden: self.hidden,
+            unused: false,
+        }
+    }
+}
+
+/// What `Account#tabs_available` reads, besides the user's rights on the
+/// account (`can`).
+pub struct AccountFacts {
+    pub id: i64,
+    pub root: bool,
+    pub allow_sis_import: bool,
+    /// `feature_enabled?(:new_account_reports_ui)`.
+    pub new_reports_ui: bool,
+    /// `Account.site_admin.feature_enabled?(:grading_scheme_updates)`.
+    pub grading_scheme_updates: bool,
+    /// `a11y_checker_account_statistics?`.
+    pub a11y_statistics: bool,
+    /// `branding_allowed?`.
+    pub branding_allowed: bool,
+    /// The root's `canvas_apps_sub_account_access` and
+    /// `lti_registrations_usage_data`, both on.
+    pub sub_account_apps: bool,
+    /// `can_see_admin_tools_tab?`.
+    pub admin_tools: bool,
+    pub eportfolios_deprecated: bool,
+    /// The account chain's `account_navigation` tools the user may see.
+    pub tools: Vec<ToolTab>,
+}
+
+pub mod rights {
+    pub const GRANULAR_MANAGE_ASSIGNMENT: &[&str] =
+        &["manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete"];
+    pub const GRANULAR_MANAGE_COURSE_CONTENT: &[&str] =
+        &["manage_course_content_add", "manage_course_content_edit", "manage_course_content_delete"];
+    pub const GRANULAR_FILE: &[&str] = &["manage_files_add", "manage_files_edit", "manage_files_delete"];
+    pub const GRANULAR_MANAGE_USER: &[&str] = &[
+        "allow_course_admin_actions", "add_student_to_course", "add_teacher_to_course", "add_ta_to_course",
+        "add_observer_to_course", "add_designer_to_course", "remove_student_from_course",
+        "remove_teacher_from_course", "remove_ta_from_course", "remove_observer_from_course",
+        "remove_designer_from_course",
+    ];
+
+    /// Every right `account_tabs` asks for.
+    pub const ACCOUNT: &[&str] = &[
+        "manage_account_settings", "read_course_list", "read_roster", "view_statistics", "read_reports",
+        "manage_role_overrides", "manage_outcomes", "manage_rubrics", "manage_grades",
+        "manage_assignments_add", "manage_assignments_edit", "manage_assignments_delete",
+        "manage_account_calendar_visibility", "manage_rate_limiting", "manage_sis", "import_sis",
+        "manage_developer_keys", "view_analytics_hub", "manage_lti_registrations",
+        "moderate_user_content", "manage", "undelete_courses", "view_course_changes",
+        "view_grade_changes", "view_notifications",
+    ];
+
+    /// Every right `course_tabs` asks for.
+    pub fn course() -> Vec<&'static str> {
+        let mut all = vec![
+            "read", "read_syllabus", "read_as_admin", "participate_as_student", "read_grades",
+            "view_all_grades", "manage_grades", "read_roster", "read_forum", "post_to_forum",
+            "create_forum", "moderate_forum", "read_announcements", "read_rubrics", "manage_rubrics",
+            "read_files", "create_conferences",
+        ];
+        for group in [GRANULAR_MANAGE_ASSIGNMENT, GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_FILE, GRANULAR_MANAGE_USER] {
+            all.extend_from_slice(group);
+        }
+        all
+    }
+}
+
+/// `Account#tabs_available(user)` for an account below site admin, after
+/// `AvailableSectionTabs` (which removes nothing from an account's list).
+pub fn account_tabs(a: &AccountFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    let base = format!("/accounts/{}", a.id);
+    let p = |suffix: &str| format!("{base}{suffix}");
+    let manage_settings = can("manage_account_settings");
+    let mut tabs = vec![];
+    let mut add = |when: bool, id: i64, label: &str, css: &str, href: String| {
+        if when {
+            tabs.push(Tab::link(id, label, css, href));
+        }
+    };
+    add(can("read_course_list"), 0, "Courses", "courses", base.clone());
+    add(can("read_roster"), 6, "People", "users", p("/users"));
+    add(can("view_statistics"), 1, "Statistics", "statistics", p("/statistics"));
+    add(a.new_reports_ui && can("read_reports"), 23, "Reports", "account_reports", p("/reports"));
+    add(can("manage_role_overrides"), 2, "Permissions", "permissions", p("/permissions"));
+    add(can("manage_outcomes"), 7, "Outcomes", "outcomes", p("/outcomes"));
+    add(can("manage_rubrics"), 8, "Rubrics", "rubrics", p("/rubrics"));
+    let grading = if a.grading_scheme_updates { "/grading_settings" } else { "/grading_standards" };
+    add(can("manage_grades"), 12, "Grading", "grading_standards", p(grading));
+    add(
+        rights::GRANULAR_MANAGE_ASSIGNMENT.iter().any(|r| can(r)),
+        13, "Question Banks", "question_banks", p("/question_banks"),
+    );
+    add(can("read_course_list") && a.a11y_statistics, 25, "Accessibility", "accessibility", p("/accessibility"));
+    add(manage_settings, 3, "Sub-Accounts", "sub_accounts", p("/sub_accounts"));
+    add(can("manage_account_calendar_visibility"), 22, "Account Calendars", "account_calendars", p("/calendar_settings"));
+    add(a.root && manage_settings, 4, "Terms", "terms", p("/terms"));
+    add(a.root && manage_settings, 5, "Authentication", "authentication", p("/authentication_providers"));
+    add(can("manage_rate_limiting"), 24, "Rate Limiting", "rate_limiting", p("/rate_limiting"));
+    add(
+        a.root && a.allow_sis_import && (can("manage_sis") || can("import_sis")),
+        11, "SIS Import", "sis_import", p("/sis_import"),
+    );
+    add(manage_settings && a.branding_allowed, 20, "Themes", "brand_configs", p("/brand_configs"));
+    let keys = a.root && can("manage_developer_keys");
+    add(keys, 16, "Developer Keys", "developer_keys", p("/developer_keys"));
+    add(can("view_analytics_hub"), 17, "Analytics Hub", "analytics_hub", p("/analytics_hub"));
+    add(
+        keys || (a.sub_account_apps && !a.root && can("manage_lti_registrations")),
+        18, "Apps", "apps", p("/apps"),
+    );
+    tabs.extend(a.tools.iter().map(|t| t.tab("accounts", a.id)));
+    let mut add = |when: bool, id: i64, label: &str, css: &str, href: String| {
+        if when {
+            tabs.push(Tab::link(id, label, css, href));
+        }
+    };
+    add(a.admin_tools, 18, "Admin Tools", "admin_tools", p("/admin_tools"));
+    let moderation = if a.eportfolios_deprecated { "ePortfolio Moderation (Legacy)" } else { "ePortfolio Moderation" };
+    add(can("moderate_user_content"), 21, moderation, "eportfolio_moderation", p("/eportfolio_moderation"));
+    add(true, 9, "Settings", "settings", p("/settings"));
+    if !can("manage") {
+        tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
+    }
+    tabs
+}
+
+pub const TAB_HOME: i64 = 0;
+pub const TAB_SYLLABUS: i64 = 1;
+pub const TAB_PAGES: i64 = 2;
+pub const TAB_ASSIGNMENTS: i64 = 3;
+pub const TAB_QUIZZES: i64 = 4;
+pub const TAB_GRADES: i64 = 5;
+pub const TAB_PEOPLE: i64 = 6;
+pub const TAB_DISCUSSIONS: i64 = 8;
+pub const TAB_MODULES: i64 = 10;
+pub const TAB_FILES: i64 = 11;
+pub const TAB_CONFERENCES: i64 = 12;
+pub const TAB_SETTINGS: i64 = 13;
+pub const TAB_ANNOUNCEMENTS: i64 = 14;
+pub const TAB_OUTCOMES: i64 = 15;
+pub const TAB_COLLABORATIONS: i64 = 16;
+pub const TAB_COLLABORATIONS_NEW: i64 = 17;
+pub const TAB_RUBRICS: i64 = 18;
+pub const TAB_COURSE_PACES: i64 = 20;
+pub const TAB_ACCESSIBILITY: i64 = 22;
+pub const TAB_AI_EXPERIENCES: i64 = 25;
+pub const TAB_NOTEBOOK: i64 = 26;
+
+/// What `Course#tabs_available` reads for a course that isn't K-5,
+/// Horizon, or searchable, besides the user's rights on it (`can`).
+pub struct CourseFacts {
+    pub id: i64,
+    /// `tab_configuration`: each saved tab's id and `hidden`.
+    pub config: Vec<(TabId, bool)>,
+    pub course_paces: bool,
+    pub a11y_checker: bool,
+    /// The course's `ai_experiences` flag.
+    pub ai_experiences: bool,
+    /// The account's `notebook` flag.
+    pub notebook: bool,
+    /// The course's `new_collaborations` flag.
+    pub new_collaborations: bool,
+    pub template: bool,
+    pub allow_student_discussion_topics: bool,
+    pub content: canvas_db::nav_tabs::CourseContent,
+    /// The course and account chain's `course_navigation` tools the user may see.
+    pub tools: Vec<ToolTab>,
+}
+
+/// `Course.default_tabs`, hrefs resolved.
+fn course_defaults(id: i64) -> Vec<Tab> {
+    let b = format!("/courses/{id}");
+    let p = |s: &str| format!("{b}{s}");
+    let mut rubrics = Tab::link(TAB_RUBRICS, "Rubrics", "rubrics", p("/rubrics"));
+    rubrics.visibility = Some("admins".into());
+    vec![
+        Tab::link(TAB_HOME, "Home", "home", b.clone()),
+        Tab::link(TAB_ANNOUNCEMENTS, "Announcements", "announcements", p("/announcements")),
+        Tab::link(TAB_ASSIGNMENTS, "Assignments", "assignments", p("/assignments")),
+        Tab::link(TAB_DISCUSSIONS, "Discussions", "discussions", p("/discussion_topics")),
+        Tab::link(TAB_GRADES, "Grades", "grades", p("/grades")),
+        Tab::link(TAB_PEOPLE, "People", "people", p("/users")),
+        Tab::link(TAB_PAGES, "Pages", "pages", p("/wiki")),
+        Tab::link(TAB_FILES, "Files", "files", p("/files")),
+        Tab::link(TAB_SYLLABUS, "Syllabus", "syllabus", p("/assignments/syllabus")),
+        Tab::link(TAB_OUTCOMES, "Outcomes", "outcomes", p("/outcomes")),
+        rubrics,
+        Tab::link(TAB_QUIZZES, "Quizzes", "quizzes", p("/quizzes")),
+        Tab::link(TAB_MODULES, "Modules", "modules", p("/modules")),
+        Tab::link(TAB_CONFERENCES, "Conferences", "conferences", p("/conferences")),
+        Tab::link(TAB_COLLABORATIONS, "Collaborations", "collaborations", p("/collaborations")),
+        Tab::link(TAB_COLLABORATIONS_NEW, "Collaborations", "collaborations", p("/lti_collaborations")),
+        Tab::link(TAB_SETTINGS, "Settings", "settings", p("/settings")),
+    ]
+}
+
+/// `Course#tabs_available(user, include_external: true,
+/// include_hidden_unused: true)`, then `AvailableSectionTabs`' filter.
+pub fn course_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    use rights::*;
+    let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
+    let p = |s: &str| format!("/courses/{}{s}", c.id);
+    let mut defaults = course_defaults(c.id);
+    if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        let at = defaults.iter().position(|t| t.is(TAB_MODULES)).expect("modules tab") + 1;
+        defaults.insert(at, Tab::link(TAB_COURSE_PACES, "Course Pacing", "course_paces", p("/course_pacing")));
+    }
+    if c.a11y_checker && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        defaults.push(Tab::link(TAB_ACCESSIBILITY, "Accessibility", "accessibility", p("/accessibility")));
+    }
+    let ai = Tab::link(TAB_AI_EXPERIENCES, "AI Experiences", "ai_experiences", p("/ai_experiences"));
+    if c.ai_experiences {
+        let at = defaults.iter().position(|t| t.is(TAB_SETTINGS)).unwrap_or(defaults.len());
+        defaults.insert(at, ai);
+    }
+    if c.notebook {
+        let mut t = Tab::link(TAB_NOTEBOOK, "Notebook", "notebook", p("/notebook"));
+        t.visibility = Some("members".into());
+        defaults.push(t);
+    }
+    let home = defaults.iter().find(|t| t.is(TAB_HOME)).cloned();
+    let settings = defaults.iter().find(|t| t.is(TAB_SETTINGS)).cloned();
+    let mut external: Vec<Tab> = c.tools.iter().map(|t| t.tab("courses", c.id)).collect();
+
+    // the saved order, each entry filled in from its default or tool tab
+    let mut tabs = vec![];
+    for (id, hidden) in &c.config {
+        let found = defaults.iter().chain(external.iter()).find(|t| &t.id == id).cloned();
+        let Some(mut tab) = found else { continue };
+        tab.hidden = *hidden;
+        defaults.retain(|t| &t.id != id);
+        external.retain(|t| &t.id != id);
+        tabs.push(tab);
+    }
+    if let Some(at) = defaults.iter().position(|t| t.is(TAB_AI_EXPERIENCES))
+        && !tabs.is_empty()
+    {
+        let ai = defaults.remove(at);
+        let at = tabs.iter().position(|t| t.is(TAB_SETTINGS)).unwrap_or(tabs.len());
+        tabs.insert(at, ai);
+    }
+    tabs.append(&mut defaults);
+    tabs.append(&mut external);
+    tabs.retain(|t| !t.is(TAB_SETTINGS));
+    tabs.extend(settings);
+    tabs.retain(|t| !t.is(TAB_HOME));
+    if let Some(home) = home {
+        tabs.insert(0, home);
+    }
+
+    let content = &c.content;
+    let unused = [
+        (TAB_MODULES, content.modules),
+        (TAB_FILES, content.files),
+        (TAB_QUIZZES, content.quizzes),
+        (TAB_ASSIGNMENTS, content.assignments),
+        (TAB_ANNOUNCEMENTS, content.announcements),
+        (TAB_OUTCOMES, content.outcomes),
+        // `allow_student_wiki_edits` is unset on a loaded course
+        (TAB_PAGES, content.pages),
+        (TAB_CONFERENCES, can("create_conferences")),
+        (TAB_DISCUSSIONS, content.discussions || c.allow_student_discussion_topics),
+    ];
+    for (id, has) in unused {
+        if !has && let Some(t) = tabs.iter_mut().find(|t| t.is(id)) {
+            t.unused = true;
+        }
+    }
+
+    let delete_unless = |tabs: &mut Vec<Tab>, ids: &[i64], rights: &[&[&str]]| {
+        if tabs.iter().any(|t| ids.iter().any(|&i| t.is(i))) && !any(rights) {
+            tabs.retain(|t| !ids.iter().any(|&i| t.is(i)));
+        }
+    };
+    let read = &["read"][..];
+    delete_unless(
+        &mut tabs,
+        &[TAB_HOME, TAB_ANNOUNCEMENTS, TAB_PAGES, TAB_OUTCOMES, TAB_CONFERENCES, TAB_COLLABORATIONS, TAB_MODULES],
+        &[read, GRANULAR_MANAGE_COURSE_CONTENT],
+    );
+    if !any(&[&["participate_as_student", "read_as_admin"]]) {
+        tabs.retain(|t| t.visibility.as_deref() != Some("members"));
+    }
+    delete_unless(&mut tabs, &[TAB_ASSIGNMENTS, TAB_QUIZZES], &[read, GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_MANAGE_ASSIGNMENT]);
+    delete_unless(
+        &mut tabs,
+        &[TAB_SYLLABUS],
+        &[&["read", "read_syllabus"], GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_MANAGE_ASSIGNMENT],
+    );
+    if !can("read_as_admin") {
+        tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
+    }
+    // hidden tools never show in the nav
+    tabs.retain(|t| !(t.external && t.hidden));
+    delete_unless(&mut tabs, &[TAB_GRADES], &[&["read_grades", "view_all_grades", "manage_grades"]]);
+    delete_unless(&mut tabs, &[TAB_PEOPLE], &[&["read_roster"]]);
+    delete_unless(&mut tabs, &[TAB_DISCUSSIONS], &[&["read_forum", "post_to_forum", "create_forum", "moderate_forum"]]);
+    delete_unless(&mut tabs, &[TAB_NOTEBOOK], &[&["participate_as_student"]]);
+    delete_unless(&mut tabs, &[TAB_SETTINGS], &[&["read_as_admin"]]);
+    delete_unless(&mut tabs, &[TAB_ANNOUNCEMENTS], &[&["read_announcements"]]);
+    delete_unless(&mut tabs, &[TAB_RUBRICS], &[&["read_rubrics", "manage_rubrics"]]);
+    delete_unless(&mut tabs, &[TAB_FILES], &[&["read_files"], GRANULAR_FILE]);
+    if !any(&[GRANULAR_MANAGE_COURSE_CONTENT, &["participate_as_student", "read_as_admin"]]) {
+        tabs.retain(|t| !t.is(TAB_OUTCOMES));
+    }
+    let staff = any(&[GRANULAR_MANAGE_COURSE_CONTENT, &["read_as_admin"]]);
+    tabs.retain(|t| {
+        let extra: &[&[&str]] = match t.id {
+            TabId::Builtin(TAB_ASSIGNMENTS | TAB_SYLLABUS | TAB_QUIZZES) => {
+                &[GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_MANAGE_ASSIGNMENT]
+            }
+            TabId::Builtin(TAB_GRADES) => &[&["view_all_grades", "manage_grades"]],
+            TabId::Builtin(TAB_FILES) => &[GRANULAR_FILE],
+            TabId::Builtin(TAB_DISCUSSIONS) => &[&["moderate_forum"]],
+            TabId::Builtin(TAB_PEOPLE) => &[GRANULAR_MANAGE_USER],
+            _ => &[],
+        };
+        !((t.hidden || t.unused) && !staff && (extra.is_empty() || !any(extra)))
+    });
+
+    // AvailableSectionTabs: no collaboration plugins or tools, no conference
+    // plugins (the loader checks)
+    tabs.retain(|t| match t.id {
+        TabId::Builtin(TAB_COLLABORATIONS | TAB_CONFERENCES) => false,
+        TabId::Builtin(TAB_COLLABORATIONS_NEW) => c.new_collaborations,
+        TabId::Builtin(TAB_PEOPLE) => !c.template,
+        _ => true,
     });
     tabs
 }
@@ -86,5 +539,57 @@ pub fn hide_menu_text(fullpath: &str) -> &'static str {
         _ if fullpath.starts_with("/profile") => "Hide Account Navigation Menu",
         _ if fullpath.starts_with("/courses") => "Hide Courses Navigation Menu",
         _ => "Hide Navigation Menu",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn course(config: Vec<(TabId, bool)>) -> CourseFacts {
+        CourseFacts {
+            id: 7,
+            config,
+            course_paces: false,
+            a11y_checker: false,
+            ai_experiences: false,
+            notebook: false,
+            new_collaborations: false,
+            template: false,
+            allow_student_discussion_topics: true,
+            content: canvas_db::nav_tabs::CourseContent { assignments: true, ..Default::default() },
+            tools: vec![ToolTab { tool_id: 9, label: "Tool".into(), visibility: None, hidden: false, blank: false }],
+        }
+    }
+
+    fn labels(tabs: &[Tab]) -> Vec<&str> {
+        tabs.iter().map(|t| t.label.as_str()).collect()
+    }
+
+    #[test]
+    fn students_lose_hidden_unused_and_admin_tabs() {
+        let c = course(vec![(TabId::Tool(9), false), (TabId::Builtin(TAB_ASSIGNMENTS), true)]);
+        let student = |r: &str| matches!(r, "read" | "participate_as_student" | "read_grades" | "read_roster" | "read_forum" | "post_to_forum" | "read_announcements" | "read_files");
+        assert_eq!(labels(&course_tabs(&c, &student)), ["Home", "Tool", "Discussions", "Grades", "People", "Syllabus"]);
+        let teacher = |r: &str| r != "manage_rubrics";
+        let tabs = course_tabs(&c, &teacher);
+        assert_eq!(&labels(&tabs)[..3], ["Home", "Tool", "Assignments"]);
+        assert!(tabs[2].hidden && tabs.iter().find(|t| t.label == "Pages").unwrap().unused);
+        assert_eq!(labels(&tabs).last(), Some(&"Settings"));
+    }
+
+    #[test]
+    fn renders_hidden_and_blank_tabs_like_section_tab_tag() {
+        let mut t = Tab::link(TAB_PAGES, "Pages", "pages", "/courses/7/wiki");
+        t.hidden = true;
+        assert_eq!(
+            t.html(None),
+            r#"<li class="section section-hidden"><a id="pages-link" href="/courses/7/wiki" aria-label="Pages. Disabled. Not visible to students" class="pages" data-tooltip="" data-html-tooltip-title="Disabled. Not visible to students">Pages<i class="nav-icon icon-off" aria-hidden="true" role="presentation"></i></a></li>"#
+        );
+        let tool = ToolTab { tool_id: 5, label: "T".into(), visibility: None, hidden: false, blank: true }.tab("courses", 7);
+        assert_eq!(
+            tool.html(Some("x")),
+            r#"<li class="section"><a id="context_external_tool_5-link" href="/courses/7/external_tools/5?display=borderless" class="context_external_tool_5" rel="opener" target="_blank">T</a></li>"#
+        );
     }
 }

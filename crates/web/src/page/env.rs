@@ -18,6 +18,44 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What a course or account `@context` changes in the base `ENV`.
+pub struct ContextEnv {
+    pub asset_string: String,
+    /// `current_user_is_student`.
+    pub is_student: bool,
+    /// `SETTINGS.enable_content_a11y_checker`.
+    pub a11y_checker: bool,
+    pub direct_share: bool,
+    /// `FEATURES.canvas_k6_theme`, `FEATURES.lti_asset_processor_course`.
+    pub k6_theme: Value,
+    pub asset_processor_course: Value,
+    /// `ACCOUNT_ID`: the account, or the course's account.
+    pub account_id: i64,
+    /// The crumbs' `ic-app-crumbs-enhanced-rubrics` class.
+    pub enhanced_rubrics: bool,
+    pub course: Option<CourseEnv>,
+    pub account: Option<AccountEnv>,
+    /// `current_context`, for a user who can read the context.
+    pub current_context: Option<Value>,
+}
+
+pub struct CourseEnv {
+    /// `IN_PACED_COURSE`.
+    pub paced: bool,
+    /// `current_user_is_admin`.
+    pub is_admin: bool,
+    pub ping_url: String,
+    /// The course's `FEATURES`, after `new_math_equation_handling`.
+    pub features: Vec<(&'static str, Value)>,
+    /// `badge_counts.submissions`.
+    pub badge: i32,
+}
+
+pub struct AccountEnv {
+    pub has_courses: bool,
+    pub horizon_locked: bool,
+}
+
 pub struct Inputs<'a> {
     pub shell: &'a Shell,
     pub assets: &'a Assets,
@@ -26,6 +64,7 @@ pub struct Inputs<'a> {
     pub rails_env: &'static str,
     /// `Setting.get("rce_auto_save_max_age_ms", 1.day in ms)`.
     pub rce_auto_save_max_age_ms: i64,
+    pub context: Option<&'a ContextEnv>,
 }
 
 pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
@@ -50,8 +89,9 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     for f in BRAND_ACCOUNT_FEATURES {
         features.insert(f.to_string(), json!(s.flag(Owner::Root, f)));
     }
-    features.insert("canvas_k6_theme".into(), Value::Null);
-    features.insert("lti_asset_processor_course".into(), Value::Null);
+    let cx = i.context;
+    features.insert("canvas_k6_theme".into(), cx.map_or(Value::Null, |c| c.k6_theme.clone()));
+    features.insert("lti_asset_processor_course".into(), cx.map_or(Value::Null, |c| c.asset_processor_course.clone()));
 
     let underage = s.potentially_underage();
     let mut current_user = json!({
@@ -88,7 +128,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("current_user_uuid", json!(uuid));
     put("current_user_usage_metrics_id", json!(hex(&Sha256::digest(uuid.as_bytes()))));
     put("current_user_roles", json!(s.roles()));
-    put("current_user_is_student", json!(false));
+    put("current_user_is_student", json!(cx.is_some_and(|c| c.is_student)));
     put("current_user_types", json!(s.account_user_types()));
     put("current_user_disabled_inbox", json!(s.prefs.truthy("disable_inbox")));
     put("current_user_visited_tabs", Value::Null);
@@ -118,7 +158,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
             "release_notes_badge_disabled": false,
             "can_add_pronouns": s.root_settings.truthy("can_add_pronouns"),
             "show_sections_in_course_tray": s.root_settings.not_false("show_sections_in_course_tray"),
-            "enable_content_a11y_checker": false,
+            "enable_content_a11y_checker": cx.is_some_and(|c| c.a11y_checker),
             "suppress_assignments": s.root_settings.truthy("suppress_assignments"),
         }),
     );
@@ -126,18 +166,28 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     if s.can_see_dyslexic {
         put("use_dyslexic_font", json!(user_flag("use_dyslexic_font")));
     }
+    if let Some(c) = cx.and_then(|c| c.course.as_ref()) {
+        put("IN_PACED_COURSE", json!(c.paced));
+    }
     if user_flag("disable_alert_timeouts") {
         put("flashAlertTimeout", json!(86_400_000));
     }
-    put("DIRECT_SHARE_ENABLED", json!(false));
+    put("DIRECT_SHARE_ENABLED", json!(cx.is_some_and(|c| c.direct_share)));
     put("CAN_VIEW_CONTENT_SHARES", json!(s.non_student_enrollment() || s.account_membership()));
     put("FEATURES", Value::Object(features));
     put("PRE_COOKIE_CONSENT", json!(if underage { "false" } else { "null" }));
     put("EXPECTED_USAGE_METRICS_BEHAVIOR", json!("no_track_usage"));
     put("current_user", current_user);
-    put("context_asset_string", Value::Null);
+    let course = cx.and_then(|c| c.course.as_ref());
+    if let Some(c) = course {
+        put("current_user_is_admin", json!(c.is_admin));
+    }
+    put("context_asset_string", cx.map_or(Value::Null, |c| json!(c.asset_string)));
+    if let Some(c) = course {
+        put("ping_url", json!(c.ping_url));
+    }
     put("TIMEZONE", json!("Etc/UTC"));
-    put("CONTEXT_TIMEZONE", Value::Null);
+    put("CONTEXT_TIMEZONE", if cx.is_some() { json!("Etc/UTC") } else { Value::Null });
     put("LOCALES", json!(["en"]));
     put("BIGEASY_LOCALE", json!("en_US"));
     put("FULLCALENDAR_LOCALE", json!("en"));
@@ -151,7 +201,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         "LOCALE_TRANSLATION_FILE",
         json!(a.url_for("javascripts/translations/en.json").ok_or("no translation file")?),
     );
-    put("ACCOUNT_ID", json!(s.root.id));
+    put("ACCOUNT_ID", json!(cx.map_or(s.root.id, |c| c.account_id)));
     let mut mac = Hmac::<Sha512>::new_from_slice(i.encryption_key.as_bytes()).expect("any key length");
     mac.update(uuid.as_bytes());
     put("user_cache_key", json!(hex(&mac.finalize().into_bytes())));
@@ -159,7 +209,14 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         put("top_navigation_tools", json!([]));
     }
     put("horizon_course", json!(false));
-    put("HORIZON_ACCOUNT", Value::Null);
+    if let Some(a) = cx.and_then(|c| c.account.as_ref()) {
+        put("has_courses", json!(a.has_courses));
+        put("horizon_account_locked", json!(a.horizon_locked));
+    }
+    put("HORIZON_ACCOUNT", if cx.is_some() { json!(false) } else { Value::Null });
+    if let Some(c) = cx.and_then(|c| c.current_context.clone()) {
+        put("current_context", c);
+    }
     // set after the action's keys, by `use_new_math_equation_handling?`
     if let Some(Value::Object(f)) = env.get_mut("FEATURES") {
         f.insert("new_math_equation_handling".into(), json!(true));

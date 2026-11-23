@@ -21,6 +21,7 @@ use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 
+pub use context::{AccountShell, CourseShell};
 pub use nav::{Crumb, Tab};
 pub use shell::{Owner, Shell};
 pub(crate) use shell::english_only;
@@ -100,6 +101,9 @@ pub struct Page {
     pub right_side: Option<String>,
     /// `@show_footer`.
     pub show_footer: bool,
+    /// The course or account `@context`, set by [`CourseShell::page`] or
+    /// [`AccountShell::page`].
+    pub context: Option<env::ContextEnv>,
     /// The action calls `page_has_instui_topnav`: with `instui_nav` on, the
     /// crumbs move into `ENV.breadcrumbs` and a React top nav.
     pub instui_topnav: bool,

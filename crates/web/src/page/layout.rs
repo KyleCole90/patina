@@ -96,6 +96,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         encryption_key: key,
         rails_env: if req.ctx.app.test_mode { "test" } else { "production" },
         rce_auto_save_max_age_ms: rce_age,
+        context: page.context.as_ref(),
     })
     .map_err(Fallback)?;
     let instui_topnav = page.instui_topnav && shell.flag(Owner::Root, "instui_nav");
@@ -112,8 +113,15 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         js_env.insert(k, v);
     }
     js_env["FEATURES"]["new_math_equation_handling"] = math;
+    let course = page.context.as_ref().and_then(|c| c.course.as_ref());
+    for (k, v) in course.iter().flat_map(|c| c.features.iter()) {
+        js_env["FEATURES"][*k] = v.clone();
+    }
     if top_nav {
         js_env.insert("INIT_DRAWER_LAYOUT_MUTEX".into(), json!("init-drawer-layout"));
+    }
+    if let Some(c) = course {
+        js_env.insert("badge_counts".into(), json!({ "submissions": c.badge }));
     }
     js_env.insert("notices".into(), json!([]));
     js_env.insert("active_context_tab".into(), json!(page.active_tab));
@@ -144,11 +152,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .iter()
         .map(|w| a.url_for(&format!("fonts/lato/extended/Lato-{w}.woff2")).ok_or(missing("font")))
         .collect::<Result<Vec<_>, _>>()?;
-    let head_scripts = vec![
-        a.default_brand_url("js", hc),
-        a.url_for("timezone/Etc/UTC.js").ok_or(missing("timezone js"))?,
-        a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?,
-    ];
+    let zone = a.url_for("timezone/Etc/UTC.js").ok_or(missing("timezone js"))?;
+    let mut head_scripts = vec![a.default_brand_url("js", hc), zone.clone()];
+    // CONTEXT_TIMEZONE's file, the same zone again
+    if page.context.is_some() {
+        head_scripts.push(zone);
+    }
+    head_scripts.push(a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?);
 
     let right_side = page.right_side.filter(|r| !r.trim().is_empty());
     let mut body = vec![];
@@ -179,13 +189,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .tabs
         .iter()
         .flatten()
-        .map(|t| {
-            context! {
-                id => t.a_id(), href => t.href, label => t.label, css_class => t.css_class,
-                active => Some(t.css_class) == page.active_tab,
-            }
-        })
+        .map(|t| Tpl::from_safe_string(t.html(page.active_tab)))
         .collect();
+    let enhanced_rubrics = page.context.as_ref().is_some_and(|c| c.enhanced_rubrics);
     let crumbs: Vec<Tpl> = page.crumbs.iter().map(|c| context! { name => c.name, url => c.url }).collect();
     let path = shell.fullpath.as_str();
     let title = page.title.unwrap_or_else(|| "Canvas LMS".into());
@@ -225,6 +231,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 top_nav,
                 instui_topnav,
                 crumbs,
+                enhanced_rubrics,
                 tabs => (!tabs.is_empty()).then_some(tabs),
                 nav_name => nav::nav_name(path),
                 hide_menu_text => nav::hide_menu_text(path),

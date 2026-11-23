@@ -44,6 +44,8 @@ pub struct Shell {
     /// `Account.site_admin.lookup_feature_flag("use_dyslexic_font")` on the
     /// user, as `can_see_dyslexic_font_feature_flag?` reads it.
     pub can_see_dyslexic: bool,
+    /// Every active LTI tool; [`super::context`] reads their tabs.
+    pub tools: Vec<canvas_db::nav_tabs::NavTool>,
 }
 
 /// Whose flag: `Account.site_admin`, `@domain_root_account`, or `@current_user`.
@@ -177,12 +179,16 @@ impl Shell {
         }
         if accounts::any_brand_config(pool).await?
             || accounts::any_k5(pool).await?
-            || unported::external_tools(pool).await?
             || unported::nav_menu_links(pool).await?
             || unported::group_memberships(pool, me).await?
             || unported::user_preference_values(pool, me).await?
         {
             return Err(Fallback("unported rows"));
+        }
+        // LTI tools: only course and account tabs read the ones allowed here
+        let tools = canvas_db::nav_tabs::active_tools(pool).await?;
+        if !super::context::tools_supported(&tools) {
+            return Err(Fallback("LTI tools"));
         }
         let site_admin = accounts::special(pool, "site_admin")
             .await?
@@ -266,6 +272,7 @@ impl Shell {
             root,
             flags,
             can_see_dyslexic,
+            tools,
         })
     }
 
