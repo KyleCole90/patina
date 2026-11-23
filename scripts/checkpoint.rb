@@ -125,4 +125,7 @@ puts "examples with a time window: #{seen.size} of #{suite.size}"
 groups.sort_by { -_2.size }.each do |g, ids|
   puts "#{g}\t#{ids.size}\t(selenium #{ids.count { kind.(_1) == "selenium" }}, api #{ids.count { kind.(_1) == "api" }})"
 end
-groups.fetch("only Rust", []).group_by { _1[/\A[^\[]+/] }.each { |f, ids| puts "\t#{ids.size}\t#{f}" }
+["only Rust", "no request seen"].each do |g|
+  puts "#{g}, top files:"
+  groups.fetch(g, []).group_by { _1[/\A[^\[]+/] }.sort_by { -_2.size }.first(8).each { |f, ids| puts "\t#{ids.size}\t#{f}" }
+end
