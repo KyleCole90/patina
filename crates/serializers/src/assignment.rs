@@ -2076,14 +2076,39 @@ impl AssignmentView<'_> {
         }
         match o.set_type.as_deref() {
             Some("ADHOC") => {
-                let sids: Vec<Value> = self
+                let raw_sids: Vec<i64> = self
                     .rows
                     .override_students
                     .get(&o.id)
-                    .into_iter()
-                    .flatten()
-                    .map(|id| (*id).into())
-                    .collect();
+                    .cloned()
+                    .unwrap_or_default();
+                let course_id = o
+                    .assignment_id
+                    .and_then(|aid| self.rows.assignments.get(&aid).map(|a| a.context_id));
+                let filtered = if let (Some(uid), Some(cid)) = (self.view.viewer, course_id) {
+                    let cw = &self.view.p.facts.coursework;
+                    let viewer_enrs: Vec<_> = cw
+                        .cw_enrollments
+                        .iter()
+                        .filter(|e| {
+                            e.course_id == CourseId(cid)
+                                && e.user_id == UserId(uid)
+                                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                        })
+                        .collect();
+                    let is_only_fake_student = !viewer_enrs.is_empty()
+                        && viewer_enrs
+                            .iter()
+                            .all(|e| e.kind == canvas_policy::facts::EnrollmentType::StudentView);
+                    if is_only_fake_student && !self.view.course_can(cid, "read_as_admin") {
+                        raw_sids.into_iter().filter(|&id| id == uid).collect()
+                    } else {
+                        raw_sids
+                    }
+                } else {
+                    raw_sids
+                };
+                let sids: Vec<Value> = filtered.into_iter().map(Into::into).collect();
                 m.insert("student_ids".into(), Value::Array(sids));
             }
             Some("Group") => {

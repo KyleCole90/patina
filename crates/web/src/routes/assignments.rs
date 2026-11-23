@@ -271,10 +271,14 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     let include_assignments = has_str(&includes, "assignments");
     let include_submission = include_assignments && has_str(&includes, "submission");
     let observed_users = include_submission && has_str(&includes, "observed_users");
-    let include_visibility = include_assignments && can_include_vis && has_str(&includes, "assignment_visibility");
-    if !include_visibility {
-        includes.retain(|i| i != "assignment_visibility");
+    if observed_users && me.is_none() {
+        return Err(Fallback("observed_users without current_user"));
     }
+    // Note: in `AssignmentGroupsController#index_groups_json`, `overwritten_includes`
+    // is copied before `assignment_visibilities` deletes `"assignment_visibility"` from
+    // `params[:include]`. When `can_include_vis` is true, visible-to-everyone assignments
+    // get `[]`; when false, `assignment_json` falls back to `students_with_visibility`.
+    let include_visibility = include_assignments && has_str(&includes, "assignment_visibility");
 
     // Select candidate assignments belonging to `page_groups`.
     let mut candidate_asgs: Vec<adb::CourseAssignmentRef> = if include_assignments && !page_groups.is_empty() {
@@ -308,6 +312,15 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                 return false;
             }
             true
+        });
+        // Match `Course#active_assignments` default order: `assignments.title, assignments.position`.
+        list.sort_by(|a, b| {
+            a.title
+                .as_deref()
+                .unwrap_or("")
+                .cmp(b.title.as_deref().unwrap_or(""))
+                .then_with(|| a.position.unwrap_or(i32::MAX).cmp(&b.position.unwrap_or(i32::MAX)))
+                .then_with(|| a.id.cmp(&b.id))
         });
         list
     } else {
@@ -374,8 +387,16 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                 jwt_key,
             };
 
-            // Filter by differentiated-assignment visibility for students/observers.
-            let visible_asgs: Vec<&adb::CourseAssignmentRef> = if !can_read_all_asgs && me.is_some() {
+            // Filter by differentiated-assignment visibility for enrolled non-admin users.
+            // `DifferentiableAssignment.teacher_or_public_user?` returns true when `!context.includes_user?(user)`.
+            let enrolled_in_course = me.is_some_and(|uid| {
+                p.facts.coursework.cw_enrollments.iter().any(|e| {
+                    e.course_id == CourseId(course.id)
+                        && e.user_id == UserId(uid)
+                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                })
+            });
+            let visible_asgs: Vec<&adb::CourseAssignmentRef> = if !can_read_all_asgs && enrolled_in_course {
                 candidate_asgs
                     .iter()
                     .filter(|a| {
@@ -419,7 +440,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                     master_course_status: None,
                     submissions: include_submission.then_some(&subs_by_asg),
                     observed_users,
-                    empty_visibility_when_everyone: true,
+                    empty_visibility_when_everyone: can_include_vis,
                 })?;
                 out.push(Value::Object(gj));
             }
@@ -565,6 +586,16 @@ async fn assignments_action(
         let ek = encryption_key(&call)?.to_string();
         let jk = jwt_encryption_key()?;
         vp.ask(|p| {
+            let enrolled_in_course = me.is_some_and(|uid| {
+                p.facts.coursework.cw_enrollments.iter().any(|e| {
+                    e.course_id == CourseId(course.id)
+                        && e.user_id == UserId(uid)
+                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                })
+            });
+            if !enrolled_in_course {
+                return all_ids.clone();
+            }
             let v = view(&call, p, &vis_rows.base);
             let av = AssignmentView {
                 view: &v,
