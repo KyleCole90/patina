@@ -244,11 +244,11 @@ fn rust_cookies_fixture_is_current() {
     if std::env::var_os("UPDATE_RUST_FIXTURES").is_some() {
         std::fs::write(&path, &text).unwrap();
     }
-    assert_eq!(
-        std::fs::read_to_string(&path).unwrap_or_default(),
-        text,
-        "run with UPDATE_RUST_FIXTURES=1"
-    );
+    // Compare values, not text: serde_json's key order depends on whether
+    // another crate in the same build turns on its `preserve_order` feature.
+    let on_disk: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_default())
+        .unwrap_or(Json::Null);
+    assert_eq!(on_disk, expected, "run with UPDATE_RUST_FIXTURES=1");
 }
 
 fn rust_made() -> Json {
