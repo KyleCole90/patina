@@ -13,7 +13,7 @@ def setup():
     out = subprocess.run(
         ["docker", "exec", "-e", "RAILS_ENV=test", "-e", "DISABLE_SPRING=1",
          "-e", f"CANVAS_DATABASE_TEST=canvas_test_{SLOT}", "-e", "PARALLEL_INDEX=9",
-         "canvas-lms-web-1", "bash", "-c",
+         f"canvas-test-server-{SLOT}", "bash", "-c",
          "cd /usr/src/app && bin/rails runner rust/scripts/files/http_setup.rb"],
         capture_output=True, text=True, check=True).stdout
     return json.loads(out.strip().splitlines()[-1])
@@ -154,13 +154,20 @@ def reads(s):
         ok = compare(f"GET string-ids {path}", a, b)
         same += ok
         diffs += not ok
-    # Binary download with verifier
+    # Binary download with verifier on the file host (direct 200 bytes) + non-file host (302 redirect)
     dl_path = f"/files/{av}/download?download_frd=1&verifier={s['a_vis_uuid']}"
-    a = send(rails, s, "GET", dl_path, None)
-    b = send(rust, s, "GET", dl_path, None)
-    ok = compare(f"GET download {dl_path}", a, b, binary=True)
+    a = send(rails, s, "GET", dl_path, None, extra={"Host": "localhost"}, follow_redirects=False)
+    b = send(rust, s, "GET", dl_path, None, extra={"Host": "localhost"}, follow_redirects=False)
+    ok = compare(f"GET download direct {dl_path}", a, b, binary=True)
     same += ok
     diffs += not ok
+    a2 = send(rails, s, "GET", dl_path, None, follow_redirects=False)
+    b2 = send(rust, s, "GET", dl_path, None, follow_redirects=False)
+    ok2 = (a2[0] == b2[0] == 302) and ("sf_verifier=" in a2[1].get("location", "")) and ("sf_verifier=" in b2[1].get("location", ""))
+    if not ok2:
+        print(f"DIFF GET download redirect: rails={a2[0]} {a2[1].get('location')} rust={b2[0]} {b2[1].get('location')}")
+    same += ok2
+    diffs += not ok2
     return same, diffs
 
 
@@ -228,7 +235,8 @@ def writes(base, s):
             out.append(("GET create_success", (st3, hdr3, body3)))
             if st3 == 200:
                 up_id = json.loads(body3)["id"]
-                st4, hdr4, body4 = send(base, s, "GET", f"/files/{up_id}/download?download_frd=1", who="teacher")
+                st4, hdr4, body4 = send(base, s, "GET", f"/files/{up_id}/download?download_frd=1",
+                                        session="teacher", extra={"Host": "localhost"}, follow_redirects=False)
                 out.append(("GET download uploaded", (st4, hdr4, body4)))
     return out
 
@@ -237,6 +245,8 @@ def normalizer():
     def norm(text):
         text = re.sub(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", "<t>", text)
         text = re.sub(r'"uuid":"[^"]*"', '"uuid":"<uuid>"', text)
+        text = re.sub(r'"filename":"\d+_\d+__', '"filename":"<ts>__', text)
+        text = re.sub(r'"file_ids":\[\d+(?:,\d+)*\]', '"file_ids":[0]', text)
         text = re.sub(r'"upload_params":\{[^}]*\}', '"upload_params":"<params>"', text)
         text = re.sub(r'"id":\d+', '"id":0', text)
         text = re.sub(r'"folder_id":\d+', '"folder_id":0', text)

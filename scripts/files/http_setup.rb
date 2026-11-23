@@ -48,7 +48,7 @@ c_pub.enroll_student(users["student"]).accept!
 
 c_ur = root.courses.create!(name: "Copyright Course")
 c_ur.offer!
-c_ur.settings[:usage_rights_required] = true
+c_ur.settings = { usage_rights_required: true }
 c_ur.save!
 c_ur.enroll_teacher(users["teacher"]).accept!
 c_ur.enroll_student(users["student"]).accept!

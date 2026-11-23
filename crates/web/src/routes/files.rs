@@ -339,11 +339,16 @@ fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
 }
 
 fn unauthorized(call: &Call) -> Response {
-    call.error(if call.ctx.login.is_some() {
+    let mut res = call.error(if call.ctx.login.is_some() {
         ApiError::Unauthorized
     } else {
         ApiError::Unauthenticated
-    })
+    });
+    // `render_unauthorized_action` calls `set_no_cache_headers` for both 401 and 403.
+    let h = res.headers_mut();
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res
 }
 
 fn viewer_id(call: &Call) -> Option<i64> {
@@ -425,7 +430,7 @@ async fn resolve_context(
             let id = if raw_id == "self" {
                 match viewer_id(call) {
                     Some(uid) => uid,
-                    None => return Ok(Err(call.error(ApiError::Unauthenticated))),
+                    None => return Ok(Err(call.error(ApiError::NotFound))),
                 }
             } else {
                 parse_numeric_id(raw_id)?
@@ -881,7 +886,7 @@ async fn folder_list_folders_and_files(
     api::serve(app, req, |call| async move {
         // Bookmark pagination strings go to Rails; numeric/default pages served by Rust.
         if let Some(p) = call.params.get("page") {
-            if !p.is_empty() && !p.chars().all(|c| c.is_ascii_digit()) {
+            if !p.is_empty() && p != "first" && !p.chars().all(|c| c.is_ascii_digit()) {
                 return Err(Fallback("bookmarked pagination page"));
             }
         }
@@ -979,7 +984,7 @@ async fn list_all_folders_and_files_ctx(
     raw_cid: String,
 ) -> Outcome {
     if let Some(p) = call.params.get("page") {
-        if !p.is_empty() && !p.chars().all(|c| c.is_ascii_digit()) {
+        if !p.is_empty() && p != "first" && !p.chars().all(|c| c.is_ascii_digit()) {
             return Err(Fallback("bookmarked pagination page"));
         }
     }
@@ -1109,7 +1114,7 @@ async fn render_combined_folders_and_files(
         .map_or(25i64, crate::api::paginate::ruby_to_i)
         .clamp(1, 100);
     let page_num: i128 = match call.params.get("page") {
-        None | Some("") => 1,
+        None | Some("") | Some("first") => 1,
         Some(p) => {
             let n = crate::api::paginate::ruby_to_i(p) as i128;
             if n < 1 {
@@ -1117,11 +1122,6 @@ async fn render_combined_folders_and_files(
             }
             n
         }
-    };
-    let page = Page {
-        current: page_num,
-        per_page,
-        total: total as i64,
     };
     // If there are multiple pages, Rails uses BookmarkedCollection opaque bookmarks in `Link`!
     // Serve directly when it fits on 1 page; fall back for multi-page bookmark Link headers.
@@ -1156,7 +1156,19 @@ async fn render_combined_folders_and_files(
         resp.headers_mut()
             .insert(header::HeaderName::from_static("x-total-items"), hv);
     }
-    let link = page.link_header(base_url, &call.params);
+    // Single-page `BookmarkedCollection` uses `page=first` in current/first/last Link rels.
+    let mut base = format!("{base_url}?");
+    let query = call
+        .params
+        .to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    let first_url = format!("{base}page=first&per_page={per_page}");
+    let link = format!(
+        "<{first_url}>; rel=\"current\",<{first_url}>; rel=\"first\",<{first_url}>; rel=\"last\""
+    );
     Ok(api::with_link(resp, &link))
 }
 
@@ -3013,9 +3025,14 @@ async fn files_public_url(
             (Some("ContentExport"), _) => String::new(),
             _ => return Err(Fallback("public_url context prefix")),
         };
+        let scheme = if call.origin.starts_with("https://") {
+            "https"
+        } else {
+            "http"
+        };
+        let host = default_canvas_host();
         let url = format!(
-            "{}{prefix}/files/{}/download?verifier={}",
-            call.origin,
+            "{scheme}://{host}{prefix}/files/{}/download?verifier={}",
             att.id,
             att.uuid.as_deref().unwrap_or("")
         );
@@ -3280,15 +3297,20 @@ async fn file_download_action(
         },
     )
     .await?;
-    // Check `safer_domain_available?` (files_domain) — if a separate files domain is configured, let Rails redirect.
-    if perm
-        .facts
-        .accounts
-        .get(&domain_root)
-        .and_then(|a| a.settings.str("files_domain"))
-        .is_some()
-    {
-        return Err(Fallback("separate files domain redirect"));
+    // Check `safer_domain_available?` — if `files_domain` or `HostUrl.file_host` differs from
+    // the request host, Rails issues a 302 redirect with an `sf_verifier` JWT.
+    let fhost = default_file_host(
+        perm.facts
+            .accounts
+            .get(&domain_root)
+            .and_then(|a| a.settings.str("files_domain")),
+    );
+    let req_host = call.origin
+        .strip_prefix("https://")
+        .or_else(|| call.origin.strip_prefix("http://"))
+        .unwrap_or(&call.origin);
+    if !req_host.eq_ignore_ascii_case(&fhost) {
+        return Err(Fallback("safer files domain redirect"));
     }
 
     let can_read = check_attachment_access(
@@ -3490,7 +3512,7 @@ async fn set_usage_rights_action(call: Call, kind: &'static str, raw_cid: String
         }
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
-            Value::Object(errs),
+            json!({ "errors": Value::Object(errs) }),
         )));
     }
     let copyright = call.params.get("usage_rights[legal_copyright]");
@@ -3736,6 +3758,22 @@ fn form_pct(s: &str) -> String {
         }
     }
     out
+}
+
+fn default_canvas_host() -> String {
+    if let Ok(h) = std::env::var("RAILS_HOST_WITH_PORT") {
+        if !h.is_empty() {
+            return h;
+        }
+    }
+    "localhost".to_string()
+}
+
+fn default_file_host(account_files_domain: Option<&str>) -> String {
+    if let Some(d) = account_files_domain.filter(|s| !s.is_empty()) {
+        return d.to_string();
+    }
+    default_canvas_host()
 }
 
 trait EmptyResp {

@@ -1582,7 +1582,7 @@ pub async fn get_quota(
         "SELECT COALESCE(SUM(COALESCE(CASE WHEN size < $3 THEN $3 ELSE size END, 0)), 0)::bigint
          FROM public.attachments
          WHERE context_type = $1 AND context_id = $2
-           AND file_state <> 'deleted'
+           AND file_state = 'available'
            AND root_attachment_id IS NULL
            AND NOT (id = ANY($4))",
     )

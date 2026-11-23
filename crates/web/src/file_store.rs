@@ -732,16 +732,19 @@ async fn receive_upload_inner(
         })
         .unwrap_or_else(|| mimetype(&fname).to_string());
 
-    // Thumbnailable images invoke MiniMagick thumbnail generation in Rails; let Rails handle images if needed?
-    // Actually in test mode local storage, writing the bytes works for all files; thumbnails are only created if requested.
+    // Match `attachment_fu.rb:373`: prefix stored filename with `"{unix_sec}_{rand(999)}__{filename}"`.
+    let mut r = [0u8; 2];
+    let _ = getrandom::fill(&mut r);
+    let rand_suffix = u16::from_le_bytes(r) % 999;
+    let stored_fname = format!("{}_{}__{fname}", now.and_utc().timestamp(), rand_suffix);
     let stored = store
-        .write(att.id, &fname, &uploaded.bytes)
+        .write(att.id, &stored_fname, &uploaded.bytes)
         .map_err(|_| Fallback("local file write error"))?;
 
     let att = fdb::update_uploaded_attachment(
         pool,
         att.id,
-        &fname,
+        &stored_fname,
         &display_name,
         &content_type,
         stored.size,
