@@ -1108,7 +1108,16 @@ fn group_as_json(g: &GroupRow, category_name: Option<&str>) -> Value {
     inner.insert("root_account_id".into(), json!(g.root_account_id));
     inner.insert("sis_source_id".into(), json!(g.sis_source_id));
     inner.insert("sis_batch_id".into(), json!(g.sis_batch_id));
-    inner.insert("stuck_sis_fields".into(), json!(g.stuck_sis_fields));
+    let stuck_val = match g.stuck_sis_fields.as_deref() {
+        Some(s) if !s.is_empty() => Value::Array(
+            s.split(',')
+                .filter(|x| !x.is_empty())
+                .map(|x| Value::String(x.to_string()))
+                .collect(),
+        ),
+        _ => Value::Null,
+    };
+    inner.insert("stuck_sis_fields".into(), stuck_val);
     inner.insert("group_category_id".into(), json!(g.group_category_id));
     inner.insert("description".into(), json!(g.description));
     inner.insert("avatar_attachment_id".into(), json!(g.avatar_attachment_id));
@@ -1283,7 +1292,12 @@ async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>
     tx.commit().await?;
 
     // Rails `render json: new_group_category` wraps with `{"group_category": {...}}`
-    Ok(call.json(json!({ "group_category": category_attributes_json(&new_cat) })))
+    let mut res = call.json(json!({ "group_category": category_attributes_json(&new_cat) }));
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(res)
 }
 
 pub async fn assign_unassigned_members(

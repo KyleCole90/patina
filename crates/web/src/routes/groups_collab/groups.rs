@@ -281,7 +281,8 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
         return Ok(unauthorized(&call));
     }
     let includes = params_array(&call, "include");
-    let mut rendered = render_groups_json(&call, &[group], &includes, false, None).await?;
+    let course_ctx = (group.context_type == "Course").then_some(group.context_id);
+    let mut rendered = render_groups_json(&call, &[group], &includes, false, course_ctx).await?;
     Ok(call.json(Value::Object(rendered.pop().unwrap())))
 }
 
@@ -1038,7 +1039,8 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         "group_category".to_string(),
         "permissions".to_string(),
     ];
-    let mut rendered = render_groups_json(&call, &[updated], &includes, false, None).await?;
+    let course_ctx = (updated.context_type == "Course").then_some(updated.context_id);
+    let mut rendered = render_groups_json(&call, &[updated], &includes, false, course_ctx).await?;
     Ok(call.json(Value::Object(rendered.pop().unwrap())))
 }
 

@@ -185,7 +185,7 @@ pub struct WebConferenceRow {
     pub user_id: i64,
     pub started_at: Option<NaiveDateTime>,
     pub description: Option<String>,
-    pub duration: Option<i32>,
+    pub duration: Option<f64>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
     pub ended_at: Option<NaiveDateTime>,

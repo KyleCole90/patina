@@ -826,20 +826,14 @@ async fn render_conferences_json(
     for c in confs {
         // BigBlueButton / Wimba may define `user_setting_fields` or `admin_settings_url`;
         // Wimba has no user_setting_fields and no admin_settings_url.
-        let has_advanced = matches!(c.kind.as_deref(), Some("AdobeConnectConference"));
+        let has_advanced = matches!(c.conference_type.as_deref(), Some("Wimba" | "AdobeConnect"));
         let long_running = c.duration.is_none();
         let mut m = Map::new();
-        // API_CONFERENCE_JSON_OPTS[:only]:
-        // id title conference_type description duration ended_at started_at user_ids join_url
-        // conference_key context_type context_id start_at end_at
-        // + WebConference#as_json methods: has_advanced_settings invitees_ids attendees_ids
-        //   has_calendar_event long_running user_settings recordings
-        // + api_conference_json deletes user_ids/invitees_ids/attendees_ids and appends users/invitees/attendees/url
         m.insert("id".into(), json!(c.id));
         m.insert("title".into(), json!(c.title));
         m.insert("conference_type".into(), json!(c.conference_type));
         m.insert("description".into(), json!(c.description));
-        m.insert("duration".into(), json!(c.duration));
+        m.insert("duration".into(), json!(c.duration.map(|d| d as i64)));
         m.insert("ended_at".into(), canvas_serializers::time(c.ended_at));
         m.insert("started_at".into(), canvas_serializers::time(c.started_at));
         m.insert("join_url".into(), Value::Null);
@@ -853,13 +847,6 @@ async fn render_conferences_json(
         m.insert("long_running".into(), Value::Bool(long_running));
         m.insert("user_settings".into(), json!({}));
         m.insert("recordings".into(), json!([]));
-        let url_prefix = match c.context_type.as_str() {
-            "Course" => format!("/courses/{}/conferences/{}", c.context_id, c.id),
-            "Group" => format!("/groups/{}/conferences/{}", c.context_id, c.id),
-            "Account" => format!("/accounts/{}/conferences/{}", c.context_id, c.id),
-            _ => return Err(Fallback("conference unknown context_type")),
-        };
-        m.insert("url".into(), Value::String(format!("{}{url_prefix}", call.origin)));
         if lti_placement {
             m.insert("lti_settings".into(), Value::Null);
         }
@@ -869,6 +856,13 @@ async fn render_conferences_json(
         m.insert("users".into(), json!(u));
         m.insert("invitees".into(), json!(inv));
         m.insert("attendees".into(), json!(att));
+        let url_prefix = match c.context_type.as_str() {
+            "Course" => format!("/courses/{}/conferences/{}", c.context_id, c.id),
+            "Group" => format!("/groups/{}/conferences/{}", c.context_id, c.id),
+            "Account" => format!("/accounts/{}/conferences/{}", c.context_id, c.id),
+            _ => return Err(Fallback("conference unknown context_type")),
+        };
+        m.insert("url".into(), Value::String(format!("{}{url_prefix}", call.origin)));
         out.push(Value::Object(m));
     }
     Ok(out)
