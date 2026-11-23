@@ -1,7 +1,7 @@
 //! Route group `chrome` (rust/docs/route-groups.md): the polls and the
 //! forwarder iframe the layout loads on every page.
 //! `release_notes#unread_count` and `#latest`, `conversations#unread_count`,
-//! `content_shares#unread_count`, and
+//! `content_shares#unread_count`, `info#help_links`, and
 //! `lti/platform_storage#post_message_forwarding`.
 
 use std::sync::OnceLock;
@@ -23,7 +23,13 @@ use sha2::Sha512;
 
 use super::ported;
 use crate::api::{self, ApiError, Call, Encoding, Fallback, Params};
+use canvas_db::accounts;
+use canvas_db::feature_flags::ContextRef;
+use canvas_flags::{Env, Target};
+
 use crate::auth::Login;
+use crate::ctx::{Ctx, CtxError};
+use crate::page::english_only;
 use crate::{AppState, page, proxy};
 
 pub fn routes() -> Router<AppState> {
@@ -36,6 +42,7 @@ pub fn routes() -> Router<AppState> {
             ported(get(content_shares_unread_count)),
         )
         .route("/post_message_forwarding", ported(get(post_message_forwarding)))
+        .route("/help_links", ported(get(help_links)))
 }
 
 type Outcome = Result<Response, Fallback>;
@@ -157,9 +164,6 @@ async fn forwarding(app: &AppState, parts: &Parts) -> Outcome {
     if parts.headers.contains_key("x-requested-with") {
         return Err(Fallback("xhr"));
     }
-    if test_header("x-canvas-test-cdn-host").is_some() {
-        return Err(Fallback("cdn host"));
-    }
     // `HostUrl.context_host`: the default host, `config/domain.yml`'s test domain
     let current = test_header("x-canvas-test-host").unwrap_or("localhost").to_string();
     let params = Params::from_query(parts.uri.query().unwrap_or(""));
@@ -203,12 +207,154 @@ async fn forwarding(app: &AppState, parts: &Parts) -> Outcome {
     if varies_on_accept(parts, &params) {
         set(header::VARY, "Accept")?;
     }
-    set(header::CONTENT_SECURITY_POLICY, &format!("frame-ancestors 'self' {};", ancestors.join(" ")))?;
-    set(header::X_CONTENT_TYPE_OPTIONS, "nosniff")?;
-    set(header::X_XSS_PROTECTION, "1; mode=block")?;
-    set(header::REFERRER_POLICY, "no-referrer-when-downgrade")?;
-    set(header::HeaderName::from_static("x-download-options"), "noopen")?;
-    set(header::HeaderName::from_static("x-permitted-cross-domain-policies"), "none")?;
+    shared_headers(h, &ancestors.join(" "))?;
+    Ok(res)
+}
+
+/// `set_response_headers`' frame-ancestors, and the fixed headers Rails puts
+/// on every response.
+fn shared_headers(h: &mut axum::http::HeaderMap, ancestors: &str) -> Result<(), Fallback> {
+    let csp = format!("frame-ancestors 'self' {ancestors};");
+    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_str(&csp).map_err(|_| Fallback("header value"))?);
+    for (k, v) in [
+        ("x-content-type-options", "nosniff"),
+        ("x-xss-protection", "1; mode=block"),
+        ("referrer-policy", "no-referrer-when-downgrade"),
+        ("x-download-options", "noopen"),
+        ("x-permitted-cross-domain-policies", "none"),
+    ] {
+        h.insert(k, HeaderValue::from_static(v));
+    }
+    Ok(())
+}
+
+/// `InfoController#help_links`: the root account's default help links
+/// (`Account::HelpLinks`) a user's roles can see. Custom links, other
+/// locales, and session state the port doesn't model go to Rails.
+pub async fn help_links(State(app): State<AppState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let outcome = match Ctx::build(&app, &parts).await {
+        Ok(ctx) => help_links_for(ctx, &parts).await,
+        Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
+        Err(e) => return e.into_response(),
+    };
+    match outcome {
+        Ok(res) => res,
+        Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
+    }
+}
+
+async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
+    let params = Params::from_query(parts.uri.query().unwrap_or(""));
+    if ctx.session.as_ref().is_some_and(|s| s.pending_otp || s.unported_page_state) {
+        return Err(Fallback("session state"));
+    }
+    if params.get("session_token").is_some() {
+        return Err(Fallback("initiate_session_from_token"));
+    }
+    let header = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let accept = header("accept").filter(|a| !a.trim().is_empty());
+    let xhr = header("x-requested-with") == Some("XMLHttpRequest");
+    // fix_xhr_requests turns an XHR that negotiated HTML into JS
+    if xhr && accept.is_none_or(|a| a.contains("html") || a.contains("*/*")) {
+        return Err(Fallback("xhr format"));
+    }
+    let pool = ctx.app.db.default_pool();
+    let root = accounts::layout(pool, ctx.domain_root_account.id).await?.ok_or(Fallback("root account row"))?;
+    let settings = Settings::parse(root.settings.as_deref());
+    // respect_account_privacy
+    if settings.truthy("require_user") {
+        return Err(Fallback("account privacy"));
+    }
+    if settings.get("custom_help_links").is_some() {
+        return Err(Fallback("custom help links"));
+    }
+    // set_locale: English only
+    if root.default_locale.is_some() {
+        return Err(Fallback("root locale"));
+    }
+    let accept_language = header("accept-language");
+    let me = match &ctx.login {
+        None => {
+            english_only(accept_language, None)?;
+            None
+        }
+        Some(login) => {
+            let id = login.user.id;
+            let user = canvas_db::users::profile(pool, id).await?.ok_or(Fallback("user row"))?;
+            if user.locale.is_some() {
+                return Err(Fallback("user locale"));
+            }
+            if english_only(accept_language, user.browser_locale.as_deref())?
+                && !canvas_db::users::set_browser_locale(pool, id, "en", ctx.clock.now_naive()).await?
+            {
+                return Err(Fallback("browser_locale save with callbacks"));
+            }
+            Some(id)
+        }
+    };
+    let pool = ctx.app.db.default_pool();
+    let site_admin = accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let env = Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(root.id),
+        local: ctx.app.test_mode,
+    };
+    let target = Target::load(&env, ContextRef::Account(root.id)).await?.ok_or(Fallback("flag target"))?;
+    let ada = env.feature_enabled(&target, "ada_chatbot").await?;
+    let feedback = canvas_db::settings::get(pool, "show_feedback_link").await?.as_deref() == Some("true");
+    // `instructor_question` is the one link not available_to "user"
+    let student = match me {
+        Some(id) if feedback => chrome_counts::student_in_root(pool, id, root.id).await?,
+        _ => false,
+    };
+    let everyone = json!(["user", "student", "teacher", "admin", "observer", "unenrolled"]);
+    let link = |available_to: Value, text: &str, subtext: &str, url: &str, id: &str, featured: bool, headline: &str| {
+        json!({
+            "available_to": available_to, "text": text, "subtext": subtext, "url": url,
+            "type": "default", "id": id, "is_featured": featured, "is_new": false,
+            "feature_headline": headline,
+        })
+    };
+    // `instantiate_links` puts the featured link (the guides) first
+    let mut links = vec![link(
+        everyone.clone(), "Search the Canvas Guides", "Find answers to common questions.",
+        "https://community.instructure.com/en/all-guides", "search_the_canvas_guides", true,
+        "Little lost? Try here first!",
+    )];
+    if feedback && student {
+        links.push(link(
+            json!(["student"]), "Ask Your Instructor a Question",
+            "Questions are submitted to your instructor.", "#teacher_feedback", "instructor_question",
+            false, "",
+        ));
+    }
+    if feedback {
+        links.push(link(
+            everyone.clone(), "Report a Problem", "If Canvas misbehaves, tell us about it.",
+            "#create_ticket", "report_a_problem", false, "",
+        ));
+    }
+    if ada {
+        links.push(link(
+            everyone, "Ask Panda Bot", "Get instant help from our Virtual Assistant.", "#ada_chatbot",
+            "ada_chatbot", false, "",
+        ));
+    }
+    let mut res = Encoding::default().render(StatusCode::OK, Value::Array(links));
+    let h = res.headers_mut();
+    // cache_buster, which skips XHRs
+    if !xhr {
+        h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    if (xhr && params.get("format").is_none()) || varies_on_accept(parts, &params) {
+        h.insert(header::VARY, HeaderValue::from_static("Accept"));
+    }
+    // `HostUrl.context_hosts`: the default host
+    shared_headers(h, header("x-canvas-test-host").filter(|_| ctx.app.test_mode).unwrap_or("localhost"))?;
     Ok(res)
 }
 

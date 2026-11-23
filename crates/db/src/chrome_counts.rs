@@ -39,3 +39,17 @@ pub async fn fake_student_facts(
     .fetch_one(pool)
     .await
 }
+
+/// Whether `User#roles(root)` has `student`: an active student or student
+/// view enrollment in the root account.
+pub async fn student_in_root(pool: &PgPool, user_id: i64, root_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.enrollments
+           WHERE user_id = $1 AND root_account_id = $2 AND workflow_state = 'active'
+             AND type IN ('StudentEnrollment', 'StudentViewEnrollment'))",
+    )
+    .bind(user_id)
+    .bind(root_id)
+    .fetch_one(pool)
+    .await
+}

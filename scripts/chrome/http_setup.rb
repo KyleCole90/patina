@@ -1,7 +1,8 @@
 # Runs under `rails runner` (test env, a slot's DB) for http_diff.py.
 # Empties the DB, then builds users with logins and tokens, unread content
 # shares and conversation counters, and a student view student. Prints the
-# ids and tokens as JSON.
+# ids and tokens as JSON. With `feedback`, also turns on the feedback help
+# links and the ada_chatbot flag.
 require "json"
 require Rails.root.join("spec/support/test_database_utils").to_s
 
@@ -42,6 +43,11 @@ student.received_content_shares.last.update!(read_state: "read")
 export3 = course.content_exports.create!(user: sharer, export_type: "common_cartridge", workflow_state: "exported")
 sharer.sent_content_shares.create!(name: "c", content_export: export3, read_state: "read").clone_for(student)
 User.where(id: student).update_all(unread_conversations_count: 7)
+
+if ARGV[0] == "feedback"
+  Setting.set("show_feedback_link", "true")
+  root.enable_feature!(:ada_chatbot)
+end
 
 fake = course.student_view_student
 fake_p = fake.pseudonyms.first || fake.pseudonyms.create!(unique_id: "fake@example.com", account: root)

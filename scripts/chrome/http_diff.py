@@ -11,7 +11,8 @@ import base64, hashlib, hmac, json, sys, urllib.error, urllib.request
 rails, rust, s, key = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
 HEADERS = ["content-type", "cache-control", "pragma", "www-authenticate", "vary", "etag"]
 # The forwarder is a document in an iframe, so the browser enforces its
-# frame-ancestors. On a JSON poll it has no effect, and the API layer omits it.
+# frame-ancestors. On a JSON poll it has no effect, and the API layer omits
+# it; help_links sets it, being outside /api/.
 DOC_HEADERS = ["content-security-policy", "x-content-type-options"]
 
 
@@ -69,8 +70,21 @@ browser = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;
 cases.append(("/post_message_forwarding?rev=abc-123&token=" + jwt({"parent_domain": host}),
               "fwd browser accept", {**fwd, **browser}))
 cases.append(("/post_message_forwarding", "fwd accept any", {**fwd, "Accept": "*/*"}))
+# the harness sends a CDN host; `HostUrl.cdn_host` doesn't reach javascript_path
+cases.append(("/post_message_forwarding", "fwd cdn host", {**fwd, **browser, "X-Canvas-Test-Cdn-Host": "cdn.example.com"}))
 cases.append(("/post_message_forwarding", "fwd xhr", {**fwd, **browser, "X-Requested-With": "XMLHttpRequest"}))
 cases.append(("/post_message_forwarding?format=html", "fwd format param", {**fwd, "Accept": "*/*"}))
+
+json_xhr = {"Accept": "application/json", "X-Requested-With": "XMLHttpRequest"}
+for who in ["anon", "student", "sharer", "fake", "student_tok"]:
+    for name, h in [("json xhr", json_xhr), ("json", {"Accept": "application/json"}),
+                    ("any", {"Accept": "*/*"}), ("none", {}), ("browser", browser),
+                    ("html xhr", {**browser, "X-Requested-With": "XMLHttpRequest"}),
+                    ("french", {**json_xhr, "Accept-Language": "fr-CA,fr;q=0.9"}),
+                    ("english", {**json_xhr, "Accept-Language": "en-US,en;q=0.9"}),
+                    ("test host", {**json_xhr, "X-Canvas-Test-Host": host})]:
+        cases.append(("/help_links", f"help {who} {name}", {**WHO[who], **h}))
+cases.append(("/help_links?format=json", "help format param", {**WHO["student"], "Accept": "*/*"}))
 
 same = fallback = diffs = 0
 for path, who, headers in cases:
@@ -82,7 +96,7 @@ for path, who, headers in cases:
     problems = []
     if a[0] != b[0]:
         problems.append(f"status rails {a[0]} rust {b[0]}")
-    for h in HEADERS + (DOC_HEADERS if path.startswith("/post_message") else []):
+    for h in HEADERS + (DOC_HEADERS if not path.startswith("/api/") else []):
         if a[1].get(h) != b[1].get(h):
             problems.append(f"{h}: rails {a[1].get(h)!r} rust {b[1].get(h)!r}")
     if a[2] != b[2]:
