@@ -23,6 +23,7 @@ pub struct AssignmentGroupArgs<'a> {
     /// `assignment_id` -> submission id(s), when `include[]=submission`.
     pub submissions: Option<&'a HashMap<i64, Vec<i64>>>,
     pub observed_users: bool,
+    pub empty_visibility_when_everyone: bool,
 }
 
 impl Default for AssignmentGroupArgs<'_> {
@@ -40,6 +41,7 @@ impl Default for AssignmentGroupArgs<'_> {
             master_course_status: None,
             submissions: None,
             observed_users: false,
+            empty_visibility_when_everyone: false,
         }
     }
 }
@@ -167,6 +169,7 @@ impl AssignmentView<'_> {
                     include_checkpoints: has_i("checkpoints"),
                     include_has_rubric: has_i("has_rubric"),
                     include_peer_review: has_i("peer_review"),
+                    empty_visibility_when_everyone: args.empty_visibility_when_everyone,
                     ..AssignmentArgs::default()
                 })?;
 

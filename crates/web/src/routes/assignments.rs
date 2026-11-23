@@ -419,6 +419,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                     master_course_status: None,
                     submissions: include_submission.then_some(&subs_by_asg),
                     observed_users,
+                    empty_visibility_when_everyone: true,
                 })?;
                 out.push(Value::Object(gj));
             }

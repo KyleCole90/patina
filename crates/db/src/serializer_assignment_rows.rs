@@ -948,11 +948,13 @@ pub async fn accounts_have_brand_overrides(
 /// Active students in a course (for `include[]=assignment_visibility`).
 pub async fn course_student_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     let rows: Vec<i64> = sqlx::query_scalar(
-        "SELECT user_id FROM public.enrollments
-         WHERE course_id = $1
-           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
-           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
-         ORDER BY id",
+        "SELECT users.id
+         FROM public.users
+         INNER JOIN public.enrollments ON users.id = enrollments.user_id
+         WHERE enrollments.course_id = $1
+           AND (enrollments.workflow_state <> 'deleted'
+                AND enrollments.type IN ('StudentEnrollment', 'StudentViewEnrollment'))
+           AND (enrollments.workflow_state NOT IN ('inactive', 'rejected'))",
     )
     .bind(course_id)
     .fetch_all(pool)

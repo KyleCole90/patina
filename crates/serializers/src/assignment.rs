@@ -422,6 +422,7 @@ pub struct AssignmentArgs<'a> {
     pub include_has_rubric: bool,
     pub include_can_submit: bool,
     pub include_ab_guid: bool,
+    pub empty_visibility_when_everyone: bool,
     pub bucket: Option<&'a str>,
     /// Single submission id or array of submission ids (observed_users).
     pub submission: Option<AssignmentSubmission<'a>>,
@@ -464,6 +465,7 @@ impl Default for AssignmentArgs<'_> {
             include_has_rubric: false,
             include_can_submit: false,
             include_ab_guid: false,
+            empty_visibility_when_everyone: false,
             bucket: None,
             submission: None,
             submission_includes: &[],
@@ -1064,10 +1066,12 @@ impl AssignmentView<'_> {
 
         if args.include_visibility {
             let mut vis_ids: Vec<Value> = Vec::new();
-            if let Some(students) = self.rows.course_students.get(&course_id) {
-                for &uid in students {
-                    if self.assignment_visible_to_user(a, Some(uid)) {
-                        vis_ids.push(Value::String(uid.to_string()));
+            if !(args.empty_visibility_when_everyone && self.assignment_visible_to_everyone(a)) {
+                if let Some(students) = self.rows.course_students.get(&course_id) {
+                    for &uid in students {
+                        if self.assignment_visible_to_user(a, Some(uid)) {
+                            vis_ids.push(Value::String(uid.to_string()));
+                        }
                     }
                 }
             }
@@ -1635,7 +1639,7 @@ impl AssignmentView<'_> {
                     lock_at: None,
                     can_view: Some(true),
                     context_module: None,
-                    manually_locked: Some(true),
+                    manually_locked: None,
                     missing_permission: None,
                 }));
             }
