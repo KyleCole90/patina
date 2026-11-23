@@ -77,7 +77,7 @@ async fn world(test_mode: bool) -> World {
     );
     sqlx::raw_sql(&seed).execute(&pool).await.unwrap();
     let app = Arc::new(App {
-        db: Shards::from_default_pool(pool.clone()).await.unwrap(),
+        db: Shards::from_default_pool(pool.clone()),
         cookie_key: Some(CookieKey::new(fx["secret"].as_str().unwrap()).unwrap()),
         encryption_keys: vec![fx["encryption_key"].as_str().unwrap().to_string()],
         test_mode,
@@ -319,6 +319,20 @@ async fn masquerade() {
         rejection(other).await.0,
         StatusCode::NOT_IMPLEMENTED,
         "needs the permission check"
+    );
+
+    // shard rows aren't cached: with the row gone, that shard is unknown
+    w.sql("DELETE FROM public.switchman_shards").await;
+    let unknown = w
+        .ctx(
+            Method::GET,
+            "/",
+            &[("cookie", w.cookie("masquerade_other")), w.at(60)],
+        )
+        .await;
+    assert_eq!(
+        user_ids(&unknown.unwrap()),
+        Some((USER, Some(PSEUDONYM), None))
     );
 
     let auth = ("authorization", w.token());

@@ -49,6 +49,9 @@ module CanvasTestMode
     TermsOfService.skip_automatic_terms_creation = true
     LiveEvents.clear_context!
     PageView.reset_cache! if PageView.respond_to?(:reset_cache!)
+    # specs create and delete switchman_shards rows; a cached shard outlives them
+    Switchman::Shard.clear_cache
+    Switchman::Shard.default(reload: true)
   end
 
   class Middleware

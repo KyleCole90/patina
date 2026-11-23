@@ -265,7 +265,7 @@ async fn masquerade(
     target: &str,
 ) -> Result<Option<Login>, CtxError> {
     let id = GlobalId::parse(target).ok_or(CtxError::Unsupported("non-numeric as_user_id"))?;
-    let target = match app.db.locate(id) {
+    let target = match app.db.locate(id).await? {
         Some(shard) => users::find(shard.pool, shard.local_id).await?,
         None => None,
     };

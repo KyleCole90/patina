@@ -1,6 +1,8 @@
 //! Shard routing. With no `switchman_shards` row marked default, Switchman's
 //! `DefaultShard` owns every id and a global id equals its local id. Only that
 //! shard is wired; another shard slots in as one more entry in `pools`.
+//! Nothing read from `switchman_shards` is cached, so a row specs create or
+//! delete takes effect on the next lookup (test-mode contract, Reset).
 
 use std::collections::HashMap;
 
@@ -12,8 +14,6 @@ use crate::DbConfig;
 
 #[derive(Clone)]
 pub struct Shards {
-    /// The `switchman_shards.id` of the default shard, when it has a row.
-    default_id: Option<i64>,
     /// Key 0 is the default shard.
     pools: HashMap<i64, PgPool>,
 }
@@ -31,18 +31,13 @@ impl Shards {
             .max_connections(10)
             .connect(&cfg.url)
             .await?;
-        Self::from_default_pool(pool).await
+        Ok(Self::from_default_pool(pool))
     }
 
-    pub async fn from_default_pool(pool: PgPool) -> Result<Shards, sqlx::Error> {
-        let default_id: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM public.switchman_shards WHERE \"default\" LIMIT 1")
-                .fetch_optional(&pool)
-                .await?;
-        Ok(Shards {
-            default_id,
+    pub fn from_default_pool(pool: PgPool) -> Shards {
+        Shards {
             pools: HashMap::from([(0, pool)]),
-        })
+        }
     }
 
     pub fn default_pool(&self) -> &PgPool {
@@ -50,14 +45,21 @@ impl Shards {
     }
 
     /// `None` for an id on a shard this process has no pool for.
-    pub fn locate(&self, id: GlobalId) -> Option<Shard<'_>> {
+    pub async fn locate(&self, id: GlobalId) -> Result<Option<Shard<'_>>, sqlx::Error> {
         let shard = match id.shard() {
-            s if Some(s) == self.default_id => 0,
-            s => s,
+            0 => 0,
+            s => {
+                let default_id: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM public.switchman_shards WHERE \"default\" LIMIT 1",
+                )
+                .fetch_optional(self.default_pool())
+                .await?;
+                if Some(s) == default_id { 0 } else { s }
+            }
         };
-        self.pools.get(&shard).map(|pool| Shard {
+        Ok(self.pools.get(&shard).map(|pool| Shard {
             pool,
             local_id: id.local(),
-        })
+        }))
     }
 }

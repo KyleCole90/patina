@@ -22,7 +22,7 @@ put on an in-process app. A missing header means the server's normal behavior.
 
 | Header | Semantics |
 |---|---|
-| `X-Canvas-Test-Reset: 1` | Before handling, drop every process cache that can shadow a DB write: settings, feature flags, special accounts (`Account.default`, site admin), notifications, folder paths, dynamic settings, request store. Sent on every request, because specs flip settings and flags mid-example. |
+| `X-Canvas-Test-Reset: 1` | Before handling, drop every process cache that can shadow a DB write: settings, feature flags, special accounts (`Account.default`, site admin), notifications, folder paths, dynamic settings, request store, and the shard list (`switchman_shards`, including which row is the default shard). Sent on every request, because specs flip settings and flags mid-example. |
 | `X-Canvas-Test-Pseudonym: <id>` | Authenticate the request as a browser session for pseudonym `<id>`, as if it had logged in, with no login side effects. Applies whenever the app would look for a session; token auth in the same request still wins. |
 | `X-Canvas-Test-Forgery: 0\|1` | Turn CSRF verification off or on for this request. The server's own default is off. |
 | `X-Canvas-Test-Domain-Root-Account: <id>` | Use account `<id>` as the domain root account instead of `Account.default`. |
