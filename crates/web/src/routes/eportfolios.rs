@@ -390,7 +390,7 @@ struct Env<'a> {
     call: &'a Call,
     pool: &'a PgPool,
     shard: i64,
-    root_settings: Settings,
+    check_verified: bool,
 }
 
 impl<'a> Env<'a> {
@@ -398,13 +398,9 @@ impl<'a> Env<'a> {
         if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
             return Err(Fallback("masquerading"));
         }
-        let root_settings = Settings::parse(call.ctx.domain_root_account.settings.as_deref());
-        if check_verified && root_settings.is_true("require_confirmed_email") {
-            return Err(Fallback("require_confirmed_email"));
-        }
         let pool = call.ctx.app.db.default_pool();
         let shard = canvas_db::default_shard_id(pool).await?;
-        Ok(Env { call, pool, shard, root_settings })
+        Ok(Env { call, pool, shard, check_verified })
     }
 
     fn me(&self) -> Option<i64> {
@@ -445,6 +441,11 @@ impl<'a> Env<'a> {
             courses: vec![],
         };
         let facts = load(self.pool, &scope).await?;
+        if self.check_verified
+            && self.root_settings(&facts).is_some_and(|s| s.truthy("require_confirmed_email"))
+        {
+            return Err(Fallback("require_confirmed_email"));
+        }
         if let Some(me) = self.me() {
             let features = NoFlags { registry: &self.call.ctx.app.flags, asked: Cell::new(false) };
             let policy = Policy::new(&facts, &features, self.now());
@@ -453,6 +454,13 @@ impl<'a> Env<'a> {
             }
         }
         Ok(facts)
+    }
+
+    fn root_settings<'f>(&self, facts: &'f Facts) -> Option<&'f Settings> {
+        facts
+            .accounts
+            .get(&AccountId(self.call.ctx.domain_root_account.id))
+            .map(|a| &a.settings)
     }
 
     fn eportfolios_enabled(&self, facts: &Facts, user_id: i64) -> bool {
@@ -466,7 +474,10 @@ impl<'a> Env<'a> {
             .map(|&(_, a, _)| a)
             .collect();
         roots.is_empty()
-            || (roots.contains(&root_id) && self.root_settings.not_false("enable_eportfolios"))
+            || (roots.contains(&root_id)
+                && self
+                    .root_settings(facts)
+                    .is_none_or(|s| s.not_false("enable_eportfolios")))
     }
 
     fn user_grants_right(&self, facts: &Facts, target_user_id: i64, right: &'static str) -> Result<bool, Fallback> {
@@ -845,7 +856,7 @@ async fn web_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
     let owner_url = match e.me() {
         None => None,
         Some(me) => {
-            if e.root_settings.is_true("enable_profiles") {
+            if e.root_settings(&facts).is_some_and(|s| s.truthy("enable_profiles")) {
                 if me == ep.user_id {
                     Some(format!("{}/about/{}", e.call.origin, ep.user_id))
                 } else {
@@ -1615,10 +1626,13 @@ impl canvas_policy::Features for NoFlags<'_> {
         false
     }
 
-    fn site_admin_default(&self, flag: &str) -> bool {
-        self.registry
-            .get(flag)
-            .is_some_and(|d| d.default_state == "on")
+    fn allowed(&self, _account: AccountId, _flag: &str) -> bool {
+        self.asked.set(true);
+        false
+    }
+
+    fn exists(&self, flag: &str) -> bool {
+        self.registry.exists(flag)
     }
 }
 
