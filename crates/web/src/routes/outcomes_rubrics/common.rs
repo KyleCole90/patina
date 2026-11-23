@@ -74,13 +74,6 @@ impl ContextObj {
         }
     }
 
-    pub fn account(&self) -> Option<&AccountRow> {
-        match self {
-            ContextObj::Account(a) => Some(a),
-            _ => None,
-        }
-    }
-
     pub fn name(&self) -> &str {
         match self {
             ContextObj::Account(a) => a.name.as_deref().unwrap_or("ROOT"),
@@ -754,22 +747,6 @@ pub fn json_number_f64(v: f64) -> Value {
     serde_json::Number::from_f64(v)
         .map(Value::Number)
         .unwrap_or(Value::Null)
-}
-
-pub fn rating_to_json(r: &OutcomeRating, percent: Option<i64>) -> Value {
-    let mut m = Map::new();
-    m.insert("description".into(), Value::String(r.description.clone()));
-    m.insert("points".into(), json_number_f64(r.points));
-    if let Some(mastery) = r.mastery {
-        m.insert("mastery".into(), json!(mastery));
-    }
-    if let Some(color) = &r.color {
-        m.insert("color".into(), Value::String(color.clone()));
-    }
-    if let Some(pct) = percent {
-        m.insert("percent".into(), json!(pct));
-    }
-    Value::Object(m)
 }
 
 // ============================================================================

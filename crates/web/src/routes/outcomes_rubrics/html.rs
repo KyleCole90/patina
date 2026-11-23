@@ -21,7 +21,7 @@ use crate::api::Fallback;
 use crate::page::env_helpers::insert_tutorial_js_env;
 use crate::page::nav::{self, TabId};
 use crate::page::rce::{RceContext, RceInputs, insert_rce_js_env};
-use crate::page::{self, AccountShell, CourseShell, Crumb, Owner, Page, Req, Shell};
+use crate::page::{self, AccountShell, CourseShell, Crumb, Page, Req, Shell};
 
 const COURSE_OUTCOMES_RIGHTS: &[&str] = &[
     "read",
@@ -101,6 +101,18 @@ fn flag_env<'a>(req: &'a Req, shell: &'a Shell) -> FlagEnv<'a> {
     }
 }
 
+async fn load_account_target(fenv: &FlagEnv<'_>, id: i64) -> Result<Target, Fallback> {
+    Target::account(fenv, id)
+        .await
+        .map_err(|_| Fallback("feature flag target load error"))
+}
+
+async fn flag_on_target(fenv: &FlagEnv<'_>, target: &Target, name: &str) -> Result<bool, Fallback> {
+    fenv.feature_enabled(target, name)
+        .await
+        .map_err(|_| Fallback("feature flag query error"))
+}
+
 async fn flag_on(fenv: &FlagEnv<'_>, target_ref: ContextRef, name: &str) -> Result<bool, Fallback> {
     let Some(target) = Target::load(fenv, target_ref)
         .await
@@ -108,9 +120,7 @@ async fn flag_on(fenv: &FlagEnv<'_>, target_ref: ContextRef, name: &str) -> Resu
     else {
         return Ok(false);
     };
-    fenv.feature_enabled(&target, name)
-        .await
-        .map_err(|_| Fallback("feature flag query error"))
+    flag_on_target(fenv, &target, name).await
 }
 
 async fn ensure_root_outcome_group(
@@ -169,13 +179,12 @@ fn calc_method_as_json(m: &OutcomeCalculationMethodRow) -> Value {
 async fn insert_mastery_scales_js_env(
     env: &mut Map<String, Value>,
     req: &Req,
-    shell: &Shell,
-    fenv: &FlagEnv<'_>,
+    mastery_scales: bool,
     context_type: &str,
     context_id: i64,
     account_id: i64,
 ) -> Result<(), Fallback> {
-    if !shell.flag(Owner::Root, "account_level_mastery_scales") {
+    if !mastery_scales {
         return Ok(());
     }
     let pool = req.ctx.app.db.default_pool();
@@ -218,7 +227,6 @@ async fn insert_mastery_scales_js_env(
         }
     }
     if calc_json.is_null() {
-        let _ = fenv;
         return Err(Fallback("OutcomeCalculationMethod.find_or_create_default!"));
     }
 
@@ -317,46 +325,48 @@ async fn course_outcomes_page(req: Req, raw_course: String) -> Result<Response, 
             "manage_proficiency_calculations": ctx.can("manage_proficiency_calculations"),
         }),
     );
+    let site_admin_t = load_account_target(&fenv, shell.site_admin).await?;
+    let root_t = load_account_target(&fenv, ctx.course.root_account_id).await?;
     env.insert(
         "OUTCOMES_FRIENDLY_DESCRIPTION".into(),
-        json!(shell.flag(Owner::SiteAdmin, "outcomes_friendly_description")),
+        json!(flag_on_target(&fenv, &site_admin_t, "outcomes_friendly_description").await?),
     );
     env.insert(
         "OUTCOME_AVERAGE_CALCULATION".into(),
-        json!(shell.flag(Owner::Root, "outcome_average_calculation")),
+        json!(flag_on_target(&fenv, &root_t, "outcome_average_calculation").await?),
     );
     env.insert(
         "MENU_OPTION_FOR_OUTCOME_DETAILS_PAGE".into(),
-        json!(shell.flag(Owner::SiteAdmin, "menu_option_for_outcome_details_page")),
+        json!(flag_on_target(&fenv, &site_admin_t, "menu_option_for_outcome_details_page").await?),
     );
     env.insert(
         "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
-        json!(shell.flag(Owner::Root, "outcomes_new_decaying_average_calculation")),
+        json!(flag_on_target(&fenv, &root_t, "outcomes_new_decaying_average_calculation").await?),
     );
     env.insert(
         "ARCHIVE_OUTCOMES".into(),
-        json!(shell.flag(Owner::SiteAdmin, "archive_outcomes")),
+        json!(flag_on_target(&fenv, &site_admin_t, "archive_outcomes").await?),
     );
     env.insert(
         "PREVENT_DELETION_OUTCOMES_WITH_OS_ALIGNMENTS".into(),
-        json!(shell.flag(Owner::SiteAdmin, "prevent_deletion_outcomes_with_os_alignments")),
+        json!(flag_on_target(&fenv, &site_admin_t, "prevent_deletion_outcomes_with_os_alignments").await?),
     );
     env.insert("LMGB_STUDENT_REPORTING".into(), json!(lmgb_student_reporting));
+
+    let mastery_scales = flag_on_target(&fenv, &root_t, "account_level_mastery_scales").await?;
+    let improved = flag_on_target(&fenv, &root_t, "improved_outcomes_management").await?;
 
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
     insert_mastery_scales_js_env(
         &mut env,
         &req,
-        &shell,
-        &fenv,
+        mastery_scales,
         "Course",
         course_id,
         ctx.course.account_id,
     )
     .await?;
 
-    let improved = shell.flag(Owner::Root, "improved_outcomes_management");
-    let mastery_scales = shell.flag(Owner::Root, "account_level_mastery_scales");
     env.insert("IMPROVED_OUTCOMES_MANAGEMENT".into(), json!(improved));
 
     let (css_bundles, js_bundles, content) = outcomes_index_content(improved, mastery_scales);
@@ -390,16 +400,19 @@ async fn account_outcomes_page(req: Req, raw_account: String) -> Result<Response
     let pool = req.ctx.app.db.default_pool();
     let fenv = flag_env(&req, &shell);
 
+    let root_acct_id = ctx.account.root_account_id.filter(|&r| r != 0).unwrap_or(account_id);
+    let site_admin_t = load_account_target(&fenv, shell.site_admin).await?;
+    let root_t = load_account_target(&fenv, root_acct_id).await?;
+
     // If account_level_mastery_scales is on and user can manage proficiency roles,
     // proficiency_roles_js_env embeds `role_json` arrays; hand off to Rails.
-    let mastery_scales = shell.flag(Owner::Root, "account_level_mastery_scales");
+    let mastery_scales = flag_on_target(&fenv, &root_t, "account_level_mastery_scales").await?;
     if mastery_scales
         && (ctx.can("manage_proficiency_calculations") || ctx.can("manage_proficiency_scales"))
     {
         return Err(Fallback("account outcomes proficiency_roles_js_env"));
     }
 
-    let root_acct_id = ctx.account.root_account_id.filter(|&r| r != 0).unwrap_or(account_id);
     let root_group = ensure_root_outcome_group(
         &req,
         "Account",
@@ -471,39 +484,39 @@ async fn account_outcomes_page(req: Req, raw_account: String) -> Result<Response
     );
     env.insert(
         "OUTCOMES_FRIENDLY_DESCRIPTION".into(),
-        json!(shell.flag(Owner::SiteAdmin, "outcomes_friendly_description")),
+        json!(flag_on_target(&fenv, &site_admin_t, "outcomes_friendly_description").await?),
     );
     env.insert(
         "OUTCOME_AVERAGE_CALCULATION".into(),
-        json!(shell.flag(Owner::Root, "outcome_average_calculation")),
+        json!(flag_on_target(&fenv, &root_t, "outcome_average_calculation").await?),
     );
     env.insert(
         "MENU_OPTION_FOR_OUTCOME_DETAILS_PAGE".into(),
-        json!(shell.flag(Owner::SiteAdmin, "menu_option_for_outcome_details_page")),
+        json!(flag_on_target(&fenv, &site_admin_t, "menu_option_for_outcome_details_page").await?),
     );
     env.insert(
         "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
-        json!(shell.flag(Owner::Root, "outcomes_new_decaying_average_calculation")),
+        json!(flag_on_target(&fenv, &root_t, "outcomes_new_decaying_average_calculation").await?),
     );
     env.insert(
         "ARCHIVE_OUTCOMES".into(),
-        json!(shell.flag(Owner::SiteAdmin, "archive_outcomes")),
+        json!(flag_on_target(&fenv, &site_admin_t, "archive_outcomes").await?),
     );
     env.insert(
         "PREVENT_DELETION_OUTCOMES_WITH_OS_ALIGNMENTS".into(),
-        json!(shell.flag(Owner::SiteAdmin, "prevent_deletion_outcomes_with_os_alignments")),
+        json!(flag_on_target(&fenv, &site_admin_t, "prevent_deletion_outcomes_with_os_alignments").await?),
     );
     env.insert("LMGB_STUDENT_REPORTING".into(), json!(lmgb_student_reporting));
 
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, false, false).await?;
     if mastery_scales {
-        insert_mastery_scales_js_env(&mut env, &req, &shell, &fenv, "Account", account_id, account_id)
+        insert_mastery_scales_js_env(&mut env, &req, true, "Account", account_id, account_id)
             .await?;
         env.insert("PROFICIENCY_CALCULATION_METHOD_ENABLED_ROLES".into(), json!([]));
         env.insert("PROFICIENCY_SCALES_ENABLED_ROLES".into(), json!([]));
     }
 
-    let improved = shell.flag(Owner::Root, "improved_outcomes_management");
+    let improved = flag_on_target(&fenv, &root_t, "improved_outcomes_management").await?;
     env.insert("IMPROVED_OUTCOMES_MANAGEMENT".into(), json!(improved));
 
     let (css_bundles, js_bundles, content) = outcomes_index_content(improved, mastery_scales);
@@ -550,6 +563,11 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
     .await?;
     let root_group_json = outcome_group_json(&root_group, None, ctx.can("manage_outcomes"), false);
 
+    let site_admin_t = load_account_target(&fenv, shell.site_admin).await?;
+    let domain_root_t = load_account_target(&fenv, shell.root.id).await?;
+    let ctx_root_t = load_account_target(&fenv, ctx.course.root_account_id).await?;
+    let mastery_scales = flag_on_target(&fenv, &ctx_root_t, "account_level_mastery_scales").await?;
+
     let mut env = Map::new();
     env.insert("ROOT_OUTCOME_GROUP".into(), root_group_json);
     if is_show {
@@ -567,18 +585,17 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
         );
         env.insert(
             "NON_SCORING_RUBRICS".into(),
-            json!(shell.flag(Owner::Root, "non_scoring_rubrics")),
+            json!(flag_on_target(&fenv, &domain_root_t, "non_scoring_rubrics").await?),
         );
     }
     env.insert(
         "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
-        json!(shell.flag(Owner::Root, "outcomes_new_decaying_average_calculation")),
+        json!(flag_on_target(&fenv, &domain_root_t, "outcomes_new_decaying_average_calculation").await?),
     );
     insert_mastery_scales_js_env(
         &mut env,
         &req,
-        &shell,
-        &fenv,
+        mastery_scales,
         "Course",
         course_id,
         ctx.course.account_id,
@@ -605,7 +622,7 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
     env.insert("enhanced_rubrics_enabled".into(), json!(true));
     env.insert(
         "enhanced_rubric_assignments_enabled".into(),
-        json!(shell.flag(Owner::SiteAdmin, "enhanced_rubrics_assignments")),
+        json!(flag_on_target(&fenv, &site_admin_t, "enhanced_rubrics_assignments").await?),
     );
 
     let page_spec = ctx.page(Page {
@@ -643,6 +660,11 @@ async fn account_rubrics_page(req: Req, raw_account: String) -> Result<Response,
     .await?;
     let root_group_json = outcome_group_json(&root_group, None, ctx.can("manage_outcomes"), false);
 
+    let site_admin_t = load_account_target(&fenv, shell.site_admin).await?;
+    let domain_root_t = load_account_target(&fenv, shell.root.id).await?;
+    let ctx_root_t = load_account_target(&fenv, root_acct_id).await?;
+    let mastery_scales = flag_on_target(&fenv, &ctx_root_t, "account_level_mastery_scales").await?;
+
     let mut env = Map::new();
     env.insert("ROOT_OUTCOME_GROUP".into(), root_group_json);
     env.insert(
@@ -654,13 +676,13 @@ async fn account_rubrics_page(req: Req, raw_account: String) -> Result<Response,
     );
     env.insert(
         "NON_SCORING_RUBRICS".into(),
-        json!(shell.flag(Owner::Root, "non_scoring_rubrics")),
+        json!(flag_on_target(&fenv, &domain_root_t, "non_scoring_rubrics").await?),
     );
     env.insert(
         "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
-        json!(shell.flag(Owner::Root, "outcomes_new_decaying_average_calculation")),
+        json!(flag_on_target(&fenv, &domain_root_t, "outcomes_new_decaying_average_calculation").await?),
     );
-    insert_mastery_scales_js_env(&mut env, &req, &shell, &fenv, "Account", account_id, account_id)
+    insert_mastery_scales_js_env(&mut env, &req, mastery_scales, "Account", account_id, account_id)
         .await?;
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, false, false).await?;
 
@@ -675,7 +697,7 @@ async fn account_rubrics_page(req: Req, raw_account: String) -> Result<Response,
     env.insert("enhanced_rubrics_enabled".into(), json!(true));
     env.insert(
         "enhanced_rubric_assignments_enabled".into(),
-        json!(shell.flag(Owner::SiteAdmin, "enhanced_rubrics_assignments")),
+        json!(flag_on_target(&fenv, &site_admin_t, "enhanced_rubrics_assignments").await?),
     );
 
     let page_spec = ctx.page(Page {
