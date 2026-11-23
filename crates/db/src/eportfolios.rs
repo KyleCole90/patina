@@ -47,6 +47,16 @@ const EP_COLS: &str = "id, user_id, name, public, created_at, updated_at, uuid, 
 const CAT_COLS: &str = "id, eportfolio_id, name, position, slug, created_at, updated_at";
 const ENTRY_COLS: &str = "id, eportfolio_id, eportfolio_category_id, position, name, allow_comments, show_comments, slug, content, created_at, updated_at";
 
+/// Raw YAML `settings` column of an account (`None` if the account row does not exist).
+pub async fn account_settings(pool: &PgPool, account_id: i64) -> Result<Option<Option<String>>, Error> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT settings FROM public.accounts WHERE id = $1")
+            .bind(account_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.map(|(s,)| s))
+}
+
 pub async fn find_eportfolio(pool: &PgPool, id: i64) -> Result<Option<EportfolioRow>, Error> {
     let sql = format!("SELECT {EP_COLS} FROM eportfolios WHERE id = $1");
     sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
