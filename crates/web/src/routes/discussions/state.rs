@@ -398,7 +398,13 @@ pub(crate) async fn set_subscribed(
         let Some(child_id) = target_child else {
             return Ok(call.enc.render(
                 StatusCode::BAD_REQUEST,
-                json!({ "discussion_topic_id": [{ "attribute": "discussion_topic_id", "type": "no child topic found", "message": "no child topic found" }] }),
+                json!({
+                    "errors": {
+                        "discussion_topic_id": [
+                            { "attribute": "discussion_topic_id", "message": "no child topic found", "type": "no child topic found" }
+                        ]
+                    }
+                }),
             ));
         };
         let child_unread = ddb::subentry_counts_by_topic(pool, &[child_id])

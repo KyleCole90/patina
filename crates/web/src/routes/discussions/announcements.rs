@@ -367,5 +367,14 @@ pub(crate) async fn web_show(
     };
     let id = parse_local_id(&id_raw, "non-numeric announcement id")?;
     let loc = format!("{}/courses/{}/discussion_topics/{id}", call.origin, ctx.id());
-    Ok(crate::redirect::found(&loc))
+    let mut res = crate::redirect::found(&loc);
+    res.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store"),
+    );
+    res.headers_mut().insert(
+        axum::http::header::PRAGMA,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    Ok(res)
 }

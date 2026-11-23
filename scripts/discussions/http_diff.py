@@ -1,0 +1,209 @@
+#!/usr/bin/env python3
+"""HTTP parity diff for the `discussions` route group: sends the same API & redirect
+requests to Rails and Rust on identical DB state and compares status, headers, ETag/304,
+and exact JSON body bytes.
+Usage: http_diff.py RAILS_URL RUST_URL SETUP_JSON"""
+import json, sys, urllib.request, urllib.error, urllib.parse
+
+rails, rust = sys.argv[1], sys.argv[2]
+s = json.load(sys.stdin if sys.argv[3] == "-" else open(sys.argv[3]))
+HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate", "location"]
+NOW = s["now"]
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+opener = urllib.request.build_opener(NoRedirect)
+
+def req(base, method, path, token, body=None, content_type=None, extra=None):
+    h = {
+        "Host": "www.example.com",
+        "X-Canvas-Test-Reset": "1",
+        "X-Canvas-Test-Now": NOW,
+        "X-Canvas-Test-Time-Frozen": "1",
+    }
+    if token:
+        h["Authorization"] = "Bearer " + s[token]
+    if content_type:
+        h["Content-Type"] = content_type
+    h.update(extra or {})
+    data = body.encode() if isinstance(body, str) else body
+    r = urllib.request.Request(base + path, data=data, headers=h, method=method)
+    try:
+        resp = opener.open(r)
+    except urllib.error.HTTPError as e:
+        resp = e
+    return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+
+c = s["course_id"]
+g = s["group_id"]
+tp, tr, td, tl, tu, tg = s["t_plain"], s["t_req"], s["t_delayed"], s["t_locked"], s["t_unpub"], s["t_graded"]
+tgr, tgc, tgo = s["t_group_root"], s["t_group_child"], s["t_group_own"]
+e1, e1_r1, e2, e_del = s["e1"], s["e1_r1"], s["e2"], s["e_del"]
+ag, asec, afut = s["a_gen"], s["a_sec"], s["a_future"]
+efc, efg = s["ef_course"], s["ef_group"]
+
+read_cases = [
+    # 1. announcements_api#index
+    ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}"),
+    ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}&start_date=2026-11-20&end_date=2026-11-30"),
+    ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}&active_only=true"),
+    ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}&latest_only=true"),
+    ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}&include[]=sections&include[]=sections_user_count"),
+    ("student1", f"/api/v1/announcements?context_codes[]=course_{c}&include[]=sections"),
+    ("student2", f"/api/v1/announcements?context_codes[]=course_{c}"),
+    ("observer", f"/api/v1/announcements?context_codes[]=course_{c}"),
+    ("outsider", f"/api/v1/announcements?context_codes[]=course_{c}"),
+    ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}&start_date=not-a-date"),
+    ("teacher", "/api/v1/announcements"),
+    (None, f"/api/v1/announcements?context_codes[]=course_{c}"),
+    # 2. discussion_topics#index (Course & Group)
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?order_by=recent_activity"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?order_by=title"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?scope=pinned"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?scope=unpinned"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?filter_by=unread"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?only_announcements=true&include[]=sections&include[]=sections_user_count"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?per_page=2&page=1"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?per_page=2&page=2"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?include[]=all_dates&include[]=overrides&plain_message=true"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics?only_announcements=true"),
+    ("student2", f"/api/v1/courses/{c}/discussion_topics?only_announcements=true"),
+    ("student2", f"/api/v1/courses/{c}/discussion_topics?filter_by=unread"),
+    ("observer", f"/api/v1/courses/{c}/discussion_topics"),
+    ("outsider", f"/api/v1/courses/{c}/discussion_topics"),
+    (None, f"/api/v1/courses/{c}/discussion_topics"),
+    ("student1", f"/api/v1/groups/{g}/discussion_topics"),
+    ("teacher", f"/api/v1/groups/{g}/discussion_topics"),
+    ("outsider", f"/api/v1/groups/{g}/discussion_topics"),
+    # 3. discussion_topics_api#show
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tp}"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{tp}"),
+    ("student2", f"/api/v1/courses/{c}/discussion_topics/{tr}"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{td}"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tl}"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tu}"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{tu}"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tg}?include[]=all_dates&include[]=overrides"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{tgr}"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{ag}?include[]=sections"),
+    ("student1", f"/api/v1/groups/{g}/discussion_topics/{tgc}"),
+    ("student1", f"/api/v1/groups/{g}/discussion_topics/{tgo}"),
+    ("outsider", f"/api/v1/courses/{c}/discussion_topics/{tp}"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/9999999"),
+    # 4. discussion_topics_api#entries, #replies, #entry_list, #view
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries?per_page=1&page=1"),
+    ("student2", f"/api/v1/courses/{c}/discussion_topics/{tr}/entries"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{tr}/entries"),
+    ("student1", f"/api/v1/groups/{g}/discussion_topics/{tgc}/entries"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{e1}/replies"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{e1}/replies"),
+    ("student2", f"/api/v1/courses/{c}/discussion_topics/{tr}/entries/{e1}/replies"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/9999999/replies"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tp}/entry_list?ids[]={e1}&ids[]={e2}"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{tp}/entry_list?ids[]={e1}&ids[]={e_del}"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tp}/entry_list?ids[]=9999999"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tp}/view"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{tp}/view"),
+    ("student2", f"/api/v1/courses/{c}/discussion_topics/{tr}/view"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{tr}/view"),
+    ("student1", f"/api/v1/groups/{g}/discussion_topics/{tgc}/view"),
+    # 5. external_feeds#index
+    ("teacher", f"/api/v1/courses/{c}/external_feeds"),
+    ("student1", f"/api/v1/courses/{c}/external_feeds"),
+    ("student1", f"/api/v1/groups/{g}/external_feeds"),
+    ("outsider", f"/api/v1/groups/{g}/external_feeds"),
+    # 6. announcements#show redirect
+    ("teacher", f"/courses/{c}/announcements/{ag}"),
+    ("student1", f"/courses/{c}/announcements/{ag}"),
+]
+
+diffs = same = 0
+for who, path in read_cases:
+    is_html = not path.startswith("/api/")
+    if is_html:
+        pid = s.get(f"{who}_pid")
+        extras = [{"X-Canvas-Test-Pseudonym": str(pid)}] if pid else [None]
+        tok = None
+    else:
+        extras = [None, {"Accept": "application/json+canvas-string-ids"}]
+        tok = who
+    for extra in extras:
+        a = req(rails, "GET", path, tok, extra=extra)
+        b = req(rust, "GET", path, tok, extra=extra)
+        problems = []
+        if a[0] != b[0]:
+            problems.append(f"status rails={a[0]} rust={b[0]}")
+        for h in HEADERS:
+            if a[1].get(h) != b[1].get(h):
+                problems.append(f"hdr {h}: rails={a[1].get(h)!r} rust={b[1].get(h)!r}")
+        if is_html:
+            if a[2] != b[2]:
+                problems.append(f"redirect/html body differs:\n    rails: {a[2][:300]!r}\n    rust:  {b[2][:300]!r}")
+        else:
+            if ("etag" in a[1]) != ("etag" in b[1]):
+                problems.append(f"etag presence: rails={a[1].get('etag')} rust={b[1].get('etag')}")
+            try:
+                ja, jb = json.loads(a[2] or b"null"), json.loads(b[2] or b"null")
+            except ValueError:
+                ja, jb = a[2], b[2]
+            if ja != jb:
+                problems.append(f"body differs:\n    rails: {a[2][:600]!r}\n    rust:  {b[2][:600]!r}")
+            elif a[2] != b[2]:
+                problems.append(f"body bytes differ:\n    rails: {a[2][:400]!r}\n    rust:  {b[2][:400]!r}")
+            if "etag" in b[1]:
+                c304 = req(rust, "GET", path, who, extra={**(extra or {}), "If-None-Match": b[1]["etag"]})
+                if c304[0] != 304:
+                    problems.append(f"ETag 304 check failed: status={c304[0]}")
+        if problems:
+            diffs += 1
+            print(f"DIFF {who} {path} extra={extra}:")
+            for p in problems:
+                print(f"  {p}")
+        else:
+            same += 1
+
+# Write parity checks (idempotent or paired state mutations verified identically against Rails & Rust)
+write_cases = [
+    ("PUT", "student2", f"/api/v1/courses/{c}/discussion_topics/{tp}/read", None),
+    ("DELETE", "student2", f"/api/v1/courses/{c}/discussion_topics/{tp}/read", None),
+    ("PUT", "student2", f"/api/v1/courses/{c}/discussion_topics/{tp}/read_all", None),
+    ("DELETE", "student2", f"/api/v1/courses/{c}/discussion_topics/{tp}/read_all", None),
+    ("PUT", "student2", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{e1}/read", None),
+    ("DELETE", "student2", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{e1}/read", None),
+    ("PUT", "student1", f"/api/v1/courses/{c}/discussion_topics/{tp}/subscribed", None),
+    ("DELETE", "student1", f"/api/v1/courses/{c}/discussion_topics/{tp}/subscribed", None),
+    ("PUT", "student2", f"/api/v1/courses/{c}/discussion_topics/{tr}/subscribed", None),
+    ("POST", "student1", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{e2}/rating", "rating=1"),
+    ("POST", "student1", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{e2}/rating", "rating=0"),
+    ("POST", "student2", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{e2}/rating", "rating=99"),
+    ("POST", "teacher", f"/api/v1/courses/{c}/discussion_topics/reorder", f"order[]={tp}"),
+    ("POST", "student1", f"/api/v1/courses/{c}/discussion_topics/reorder", f"order[]={tp}"),
+    ("POST", "teacher", f"/api/v1/courses/{c}/external_feeds", "url="),
+    ("POST", "student1", f"/api/v1/courses/{c}/external_feeds", "url=https://example.org/x.xml"),
+    ("DELETE", "student1", f"/api/v1/courses/{c}/external_feeds/{efc}", None),
+]
+
+for method, who, path, body in write_cases:
+    ct = "application/x-www-form-urlencoded" if body else None
+    a = req(rails, method, path, who, body=body, content_type=ct)
+    b = req(rust, method, path, who, body=body, content_type=ct)
+    problems = []
+    if a[0] != b[0]:
+        problems.append(f"status rails={a[0]} rust={b[0]}")
+    if a[2] != b[2]:
+        problems.append(f"body differs:\n    rails: {a[2][:400]!r}\n    rust:  {b[2][:400]!r}")
+    if problems:
+        diffs += 1
+        print(f"WRITE DIFF {method} {who} {path}:")
+        for p in problems:
+            print(f"  {p}")
+    else:
+        same += 1
+
+print(f"\nHTTP parity: {same} identical, {diffs} differ")
+sys.exit(1 if diffs else 0)

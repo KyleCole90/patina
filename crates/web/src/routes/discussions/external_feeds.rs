@@ -127,7 +127,14 @@ pub(crate) async fn create(call: Call, ctx_param: ContextParam, lang: Option<Str
         None | Some("") => {
             return Ok(call.enc.render(
                 StatusCode::BAD_REQUEST,
-                json!({ "url": [{ "attribute": "url", "type": "blank", "message": "can't be blank" }] }),
+                json!({
+                    "errors": {
+                        "url": [
+                            { "attribute": "url", "message": "can't be blank", "type": "blank" },
+                            { "attribute": "url", "message": "is not a valid URL", "type": "is not a valid URL" }
+                        ]
+                    }
+                }),
             ));
         }
         Some(u) => match normalize_feed_url(u) {
@@ -135,7 +142,13 @@ pub(crate) async fn create(call: Call, ctx_param: ContextParam, lang: Option<Str
             Err(()) => {
                 return Ok(call.enc.render(
                     StatusCode::BAD_REQUEST,
-                    json!({ "url": [{ "attribute": "url", "type": "is not a valid URL", "message": "is not a valid URL" }] }),
+                    json!({
+                        "errors": {
+                            "url": [
+                                { "attribute": "url", "message": "is not a valid URL", "type": "is not a valid URL" }
+                            ]
+                        }
+                    }),
                 ));
             }
         },
@@ -167,7 +180,13 @@ pub(crate) async fn create(call: Call, ctx_param: ContextParam, lang: Option<Str
     {
         return Ok(call.enc.render(
             StatusCode::BAD_REQUEST,
-            json!({ "url": [{ "attribute": "url", "type": "taken", "message": "has already been taken" }] }),
+            json!({
+                "errors": {
+                    "url": [
+                        { "attribute": "url", "message": "has already been taken", "type": "taken" }
+                    ]
+                }
+            }),
         ));
     }
 

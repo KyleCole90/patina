@@ -1210,7 +1210,7 @@ pub async fn list_context_topics(
             "dt.last_reply_at DESC, dt.created_at DESC, dt.id DESC"
         }
         TopicOrderBy::Title => {
-            "LOWER(COALESCE(dt.title, '')) ASC, dt.position ASC, dt.created_at DESC, dt.id DESC"
+            "LOWER(COALESCE(dt.title, '')) ASC, dt.position ASC NULLS LAST, dt.id ASC"
         }
         TopicOrderBy::PostedAt => {
             "COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) DESC, dt.created_at DESC, dt.id DESC"

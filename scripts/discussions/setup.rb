@@ -1,0 +1,220 @@
+# frozen_string_literal: true
+# Seeds a discussions test world in the current DB (slot 10) and prints JSON
+# with tokens and IDs for rust/scripts/discussions/http_diff.py.
+
+require "json"
+require Rails.root.join("spec/support/test_database_utils").to_s
+
+conn = ActiveRecord::Base.connection
+probe = TestDatabaseUtils.send(:get_table_names, conn).map do |t|
+  "SELECT #{conn.quote(t)} WHERE EXISTS (SELECT 1 FROM #{conn.quote_table_name(t)})"
+end
+dirty = conn.select_values(probe.join(" UNION ALL "))
+conn.transaction do
+  conn.execute("SET LOCAL session_replication_role = replica")
+  dirty.each { |t| conn.execute("DELETE FROM #{conn.quote_table_name(t)}") }
+end
+if Role.count == 0
+  Role.seed_built_in_roles if Role.respond_to?(:seed_built_in_roles)
+end
+Account.ensure_dummy_root_account
+Rails.cache.clear
+LocalCache.reset
+MultiCache.reset
+Setting.reset_cache!
+Account.clear_special_account_cache!(force: true)
+RequestCache.clear
+
+now = Time.utc(2026, 11, 23, 12, 0, 0)
+root = Account.default
+root.settings[:can_add_pronouns] = true
+root.save!
+
+def make_user(root, name, email, pronouns: nil)
+  u = User.create!(name: name, short_name: name, sortable_name: name, pronouns: pronouns)
+  p = u.pseudonyms.create!(unique_id: email, account: root, workflow_state: "active")
+  u.communication_channels.create!(path: email, path_type: "email", workflow_state: "active")
+  tok = u.access_tokens.create!(purpose: "disc_diff", developer_key: DeveloperKey.default)
+  [u, tok.full_token, p.id]
+end
+
+admin, admin_tok, admin_pid = make_user(root, "Disc Admin", "disc_admin@example.com")
+root.account_users.create!(user: admin)
+teacher, teacher_tok, teacher_pid = make_user(root, "Disc Teacher", "disc_teacher@example.com", pronouns: "she_her")
+student1, student1_tok, student1_pid = make_user(root, "Disc Student One", "disc_student1@example.com", pronouns: "they_them")
+student2, student2_tok, _ = make_user(root, "Disc Student Two", "disc_student2@example.com")
+observer, observer_tok, _ = make_user(root, "Disc Observer", "disc_observer@example.com")
+outsider, outsider_tok, _ = make_user(root, "Disc Outsider", "disc_outsider@example.com")
+
+course = Course.create!(name: "Discussions 101", account: root, workflow_state: "available")
+sec1 = course.course_sections.create!(name: "Section A")
+sec2 = course.course_sections.create!(name: "Section B")
+course.enroll_teacher(teacher, enrollment_state: "active", section: sec1)
+course.enroll_student(student1, enrollment_state: "active", section: sec1)
+course.enroll_student(student2, enrollment_state: "active", section: sec2)
+obs_enr = course.enroll_user(observer, "ObserverEnrollment", enrollment_state: "active", section: sec1)
+obs_enr.update!(associated_user: student1)
+
+gc = course.group_categories.create!(name: "Study Groups")
+group = gc.groups.create!(name: "Team Alpha", context: course)
+group.add_user(student1)
+
+# Topics
+t_plain = course.discussion_topics.create!(
+  title: "Plain Topic",
+  message: "<p>Hello class</p>",
+  user: teacher,
+  discussion_type: "threaded",
+  pinned: true,
+  position: 1,
+  allow_rating: true
+)
+e1 = t_plain.reply_from(user: teacher, text: "<p>First root entry</p>")
+e1_r1 = t_plain.reply_from(user: student1, text: "<p>First reply</p>", parent: e1)
+e2 = t_plain.reply_from(user: student2, text: "<p>Second root entry</p>")
+e_del = t_plain.reply_from(user: student1, text: "<p>Deleted entry</p>")
+e_del.update!(workflow_state: "deleted", editor: teacher)
+t_plain.change_read_state("read", teacher)
+t_plain.change_read_state("read", student1)
+e1.change_read_state("read", student1)
+e1.change_rating(1, teacher)
+
+t_req = course.discussion_topics.create!(
+  title: "Initial Post Required",
+  message: "Post before reading",
+  user: teacher,
+  discussion_type: "threaded",
+  require_initial_post: true,
+  allow_rating: true,
+  only_graders_can_rate: true
+)
+t_req.reply_from(user: student1, text: "Student 1 initial post")
+
+t_delayed = course.discussion_topics.create!(
+  title: "Future Delayed",
+  message: "Hidden until future",
+  user: teacher,
+  delayed_post_at: now + 3 * 86_400
+)
+
+t_locked = course.discussion_topics.create!(
+  title: "Manually Locked",
+  message: "No more replies",
+  user: teacher,
+  locked: true
+)
+
+t_unpub = course.discussion_topics.create!(
+  title: "Unpublished Draft",
+  message: "Teacher draft",
+  user: teacher,
+  workflow_state: "unpublished"
+)
+
+t_graded = course.discussion_topics.create!(
+  title: "Graded Discussion",
+  message: "<p>Graded prompt</p>",
+  user: teacher,
+  discussion_type: "threaded"
+)
+asg = course.assignments.create!(
+  title: "Graded Discussion",
+  points_possible: 10,
+  submission_types: "discussion_topic",
+  workflow_state: "published",
+  due_at: now + 5 * 86_400
+)
+t_graded.update!(assignment: asg)
+
+t_group_root = course.discussion_topics.create!(
+  title: "Group Discussion",
+  message: "Discuss in teams",
+  user: teacher,
+  group_category: gc
+)
+t_group_child = t_group_root.child_topics.find_by!(context: group)
+t_group_child.reply_from(user: student1, text: "Group team reply")
+
+t_group_own = group.discussion_topics.create!(
+  title: "Group Standalone",
+  message: "Standalone group topic",
+  user: student1
+)
+
+# Announcements
+a_gen = course.announcements.create!(
+  title: "General Announcement",
+  message: "<p>Welcome everyone</p>",
+  user: teacher,
+  posted_at: now - 86_400,
+  position: 1
+)
+a_sec = course.announcements.create!(
+  title: "Section A Announcement",
+  message: "Only for section A",
+  user: teacher,
+  posted_at: now - 2 * 86_400,
+  position: 2
+)
+a_sec.is_section_specific = true
+a_sec.course_sections = [sec1]
+a_sec.save!
+
+a_future = course.announcements.create!(
+  title: "Future Announcement",
+  message: "Next week",
+  user: teacher,
+  delayed_post_at: now + 5 * 86_400,
+  position: 3
+)
+
+# External feeds
+ef_course = course.external_feeds.create!(
+  user: teacher,
+  url: "https://example.org/course-feed.xml",
+  verbosity: "full"
+)
+ef_group = group.external_feeds.create!(
+  user: student1,
+  url: "https://example.org/group-feed.xml",
+  verbosity: "truncate"
+)
+
+puts JSON.generate(
+  now: now.iso8601,
+  root_id: root.id,
+  course_id: course.id,
+  group_id: group.id,
+  sec1_id: sec1.id,
+  sec2_id: sec2.id,
+  admin: admin_tok,
+  teacher: teacher_tok,
+  student1: student1_tok,
+  student2: student2_tok,
+  observer: observer_tok,
+  outsider: outsider_tok,
+  teacher_id: teacher.id,
+  teacher_pid: teacher_pid,
+  student1_id: student1.id,
+  student1_pid: student1_pid,
+  admin_pid: admin_pid,
+  student2_id: student2.id,
+  t_plain: t_plain.id,
+  t_req: t_req.id,
+  t_delayed: t_delayed.id,
+  t_locked: t_locked.id,
+  t_unpub: t_unpub.id,
+  t_graded: t_graded.id,
+  t_group_root: t_group_root.id,
+  t_group_child: t_group_child.id,
+  t_group_own: t_group_own.id,
+  e1: e1.id,
+  e1_r1: e1_r1.id,
+  e2: e2.id,
+  e_del: e_del.id,
+  a_gen: a_gen.id,
+  a_sec: a_sec.id,
+  a_future: a_future.id,
+  ef_course: ef_course.id,
+  ef_group: ef_group.id
+)
