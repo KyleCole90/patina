@@ -3,7 +3,8 @@
 # front of the Rails test server (rails-test-server.sh), which serves every
 # route Rust doesn't. Safe to rerun: it restarts only when the binary
 # or its secrets changed. Prints the value to export for spec runs. `--stop` removes it.
-# CANVAS_RUST_SERVER_NAME and CANVAS_RUST_UPSTREAM override the defaults.
+# CANVAS_RUST_SERVER_NAME and CANVAS_RUST_UPSTREAM override the defaults;
+# CANVAS_RUST_SERVER_ARGS adds `docker compose run` args (a slot's DB env).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 name=${CANVAS_RUST_SERVER_NAME:-canvas-rust-test-server}
@@ -20,7 +21,7 @@ target=x86_64-unknown-linux-musl
 (cd rust && CC_x86_64_unknown_linux_musl=gcc LIBZ_SYS_STATIC=1 \
   mise exec rust@stable -- cargo build --quiet --release --target $target -p canvas-server)
 bin=rust/target/$target/release/canvas-server
-sha=$(cat "$bin" rust/config/test-mode.env | sha256sum | cut -c1-16)
+sha=$( (cat "$bin" rust/config/test-mode.env; echo "${CANVAS_RUST_SERVER_ARGS:-}") | sha256sum | cut -c1-16)
 
 upstream=${CANVAS_RUST_UPSTREAM:-$(rust/scripts/rails-test-server.sh | tail -1 | cut -d= -f2)}
 
@@ -29,7 +30,8 @@ if [[ "$running" != "true $sha $upstream" ]]; then
   docker rm -f "$name" >/dev/null 2>&1 || true
   # the web service's env and network: same DB password and compose network
   # as the Rails test server, and the same fixed secrets
-  docker compose run -d --rm --no-deps --name "$name" \
+  # shellcheck disable=SC2086
+  docker compose run -d --rm --no-deps --name "$name" ${CANVAS_RUST_SERVER_ARGS:-} \
     --label "canvas.rust.sha=$sha" --label "canvas.rust.upstream=$upstream" \
     -v "$PWD/$bin:/usr/local/bin/canvas-server:ro" \
     -e CANVAS_TEST_SERVER_MODE=1 -e CANVAS_UPSTREAM="$upstream" -e PORT=$port \
