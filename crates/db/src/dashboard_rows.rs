@@ -1930,7 +1930,7 @@ pub async fn dashboard_html_facts(
            ) AS has_pending_invitations,
            EXISTS (
              SELECT 1 FROM public.web_conferences wc
-             WHERE wc.workflow_state <> 'deleted' AND wc.ended_at IS NULL
+             WHERE wc.started_at IS NOT NULL AND wc.ended_at IS NULL
            ) AS has_active_conferences,
            (SELECT login_count FROM public.pseudonyms WHERE id = $2) AS pseudonym_login_count",
     )

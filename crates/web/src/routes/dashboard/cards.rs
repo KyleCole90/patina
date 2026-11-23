@@ -161,12 +161,13 @@ pub(crate) async fn map_courses_for_menu(
     courses: &[MenuCourseRow],
     fav_set: &HashSet<i64>,
     include_tabs: bool,
+    pages_origin: &str,
 ) -> Result<Vec<Value>, Fallback> {
     map_courses_for_menu_parts(
         &call.ctx.app,
         call.ctx.domain_root_account.id,
         call.ctx.clock.now_naive(),
-        &call.origin,
+        pages_origin,
         user_id,
         courses,
         fav_set,
@@ -286,9 +287,9 @@ pub(crate) async fn map_courses_for_menu_parts(
         };
 
         let label_prefix = if c.primary_enrollment_state == "invited" {
-            "invited as"
+            "invited as:"
         } else {
-            "enrolled as"
+            "enrolled as:"
         };
         let subtitle = format!("{label_prefix} {}", role_label(c.primary_enrollment_role_name.as_deref()));
 
@@ -417,7 +418,7 @@ async fn build_card_tab_links(
         let mut m = Map::new();
         m.insert("css_class".into(), json!(tab.css_class));
         m.insert("icon".into(), json!(icon));
-        m.insert("hidden".into(), json!(false));
+        m.insert("hidden".into(), Value::Null);
         m.insert("path".into(), json!(tab.href));
         m.insert("label".into(), json!(tab.label));
         links.push(Value::Object(m));
@@ -462,10 +463,18 @@ fn parse_tab_configuration(raw: Option<&str>) -> Result<Vec<(TabId, bool)>, Fall
 // ============================================================================
 
 pub async fn dashboard_cards(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, dashboard_cards_action).await
+    let test_host = if app.test_mode {
+        req.headers()
+            .get("x-canvas-test-host")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    } else {
+        None
+    };
+    api::serve(app, req, move |call| dashboard_cards_action(call, test_host)).await
 }
 
-async fn dashboard_cards_action(call: Call) -> Outcome {
+async fn dashboard_cards_action(call: Call, test_host: Option<String>) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -483,7 +492,9 @@ async fn dashboard_cards_action(call: Call) -> Outcome {
         }
     };
     let (courses, fav_set) = load_menu_courses(&call, me, observee, Some(50)).await?;
-    let json = map_courses_for_menu(&call, me, &courses, &fav_set, true).await?;
+    let host = test_host.as_deref().unwrap_or("localhost");
+    let pages_origin = format!("http://{host}");
+    let json = map_courses_for_menu(&call, me, &courses, &fav_set, true, &pages_origin).await?;
     Ok(call.json(Value::Array(json)))
 }
 
@@ -1068,13 +1079,24 @@ async fn list_favorite_courses_action(call: Call) -> Outcome {
                     } else {
                         Some(enrollments_by_course.get(&c.id).map(Vec::as_slice).unwrap_or(&[]))
                     };
-                    view.course_json(&CourseArgs {
+                    let mut obj = view.course_json(&CourseArgs {
                         course: c.id,
                         includes: &includes,
                         enrollments: enr,
                         prefer_friendly_name: true,
-                    })
-                    .map(Value::Object)
+                    })?;
+                    let c_tz_none = rows
+                        .course_details
+                        .get(&c.id)
+                        .is_none_or(|cd| cd.time_zone.is_none());
+                    let root_tz_none = rows
+                        .account_details
+                        .get(&c.root_account_id)
+                        .is_none_or(|ad| ad.default_time_zone.is_none());
+                    if c_tz_none && root_tz_none {
+                        obj.insert("time_zone".into(), json!("Etc/UTC"));
+                    }
+                    Ok(Value::Object(obj))
                 })
                 .collect()
         })
@@ -1260,10 +1282,12 @@ async fn list_favorite_groups_action(call: Call) -> Outcome {
         m.insert("name".into(), json!(g.name));
         m.insert("description".into(), json!(g.description));
         m.insert("is_public".into(), json!(g.is_public.unwrap_or(false)));
-        m.insert("followed_by_user".into(), json!(false));
         m.insert("join_level".into(), json!(g.join_level));
+        m.insert("group_category_id".into(), json!(g.group_category_id));
+        m.insert("max_membership".into(), json!(g.max_membership));
+        m.insert("created_at".into(), json!(fmt_time(g.created_at)));
         m.insert("members_count".into(), json!(members.get(&g.id).copied().unwrap_or(0)));
-        m.insert("avatar_url".into(), Value::Null);
+        m.insert("storage_quota_mb".into(), json!(g.storage_quota.unwrap_or(52_428_800) / 1_048_576));
         m.insert("context_type".into(), json!(g.context_type));
         if g.context_type == "Course" {
             m.insert("course_id".into(), json!(g.context_id));
@@ -1276,21 +1300,18 @@ async fn list_favorite_groups_action(call: Call) -> Outcome {
         } else {
             return Err(Fallback("group context_type"));
         }
+        m.insert("avatar_url".into(), Value::Null);
         let role = g
             .group_category_id
             .and_then(|cid| cat_roles.get(&cid).cloned().flatten());
         m.insert("role".into(), json!(role));
-        m.insert("group_category_id".into(), json!(g.group_category_id));
+        m.insert("leader".into(), Value::Null);
         if read_sis {
             m.insert("sis_group_id".into(), json!(g.sis_source_id));
         }
         if manage_sis {
             m.insert("sis_import_id".into(), json!(g.sis_batch_id));
         }
-        m.insert("storage_quota_mb".into(), json!(g.storage_quota.unwrap_or(52_428_800) / 1_048_576));
-        m.insert("max_membership".into(), json!(g.max_membership));
-        m.insert("created_at".into(), json!(fmt_time(g.created_at)));
-        m.insert("leader".into(), Value::Null);
         m.insert("has_submission".into(), json!(has_sub.contains(&g.id)));
         m.insert("concluded".into(), json!(concluded));
         m.insert("non_collaborative".into(), json!(g.non_collaborative));

@@ -15,7 +15,7 @@ mod planner;
 
 use axum::Router;
 use axum::response::Response;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::dashboard_rows as db;
@@ -39,7 +39,7 @@ pub fn routes() -> Router<AppState> {
         .route("/dashboard", ported(get(page_views::dashboard_redirect)))
         .route("/dashboard-sidebar", ported(get(page_views::dashboard_sidebar)))
         .route("/dashboard/stream_items", ported(get(page_views::dashboard_stream_items)))
-        .route("/dashboard/view", ported(get(page_views::dashboard_view).put(page_views::dashboard_view)))
+        .route("/dashboard/view", ported(put(page_views::dashboard_view)))
         .route("/dashboard/dashboard_cards", ported(get(cards::dashboard_cards)))
         .route("/dashboard/ignore_stream_item/{id}", ported(delete(activity::ignore_stream_item)))
         .route("/api/v1/show_k5_dashboard", ported(get(page_views::show_k5_dashboard)))

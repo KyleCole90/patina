@@ -314,7 +314,7 @@ async fn planner_items_action(call: Call, path_user_id: Option<String>) -> Outco
         .params
         .get("per_page")
         .and_then(|s| s.trim().parse::<i64>().ok())
-        .unwrap_or(50)
+        .unwrap_or(10)
         .clamp(1, 100) as usize;
     let descending = call.params.get("order") == Some("desc");
 
@@ -333,7 +333,7 @@ async fn planner_items_action(call: Call, path_user_id: Option<String>) -> Outco
             format!("{base_url}?{query}&")
         };
         format!(
-            "<{prefix}page=first&per_page={per_page}>; rel=\"current\",<{prefix}page=first&per_page={per_page}>; rel=\"first\""
+            "<{prefix}page=first&per_page={per_page}>; rel=\"current\",<{prefix}page=first&per_page={per_page}>; rel=\"first\",<{prefix}page=first&per_page={per_page}>; rel=\"last\""
         )
     };
 
@@ -427,10 +427,6 @@ async fn planner_items_action(call: Call, path_user_id: Option<String>) -> Outco
     let mut out = Vec::with_capacity(notes.len());
     for n in &notes {
         let mut item = Map::new();
-        if let Some(cid) = n.course_id {
-            item.insert("context_type".into(), json!("Course"));
-            item.insert("course_id".into(), json!(cid));
-        }
         item.insert("plannable_id".into(), json!(n.id));
         let ov_val = overrides
             .get(&n.id)

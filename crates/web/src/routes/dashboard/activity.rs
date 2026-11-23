@@ -550,12 +550,21 @@ async fn history_index_action(call: Call, raw_uid: String) -> Outcome {
         links.push(format!("<{prefix}page={}&per_page={per_page}>; rel=\"prev\"", current_page - 1));
     }
     links.push(format!("<{prefix}page=1&per_page={per_page}>; rel=\"first\""));
+    if !has_next {
+        links.push(format!("<{prefix}page={current_page}&per_page={per_page}>; rel=\"last\""));
+    }
     let link = links.join(",");
 
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
 fn include_history_url(raw: &str) -> bool {
+    // Reject strings Ruby's URI.parse rejects (whitespace, control chars, invalid URI chars).
+    if raw.bytes().any(|b| {
+        b <= 0x20 || b >= 0x7f || matches!(b, b'<' | b'>' | b'"' | b'{' | b'}' | b'|' | b'\\' | b'^' | b'`')
+    }) {
+        return false;
+    }
     // Extract path component from URL (absolute or relative).
     let path = if let Some(rest) = raw.strip_prefix("http://").or_else(|| raw.strip_prefix("https://")) {
         match rest.find('/') {

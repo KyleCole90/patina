@@ -50,11 +50,7 @@ async fn dashboard_redirect_action(req: Req) -> Outcome {
     }
     let _ = pool;
     let location = format!("{}/", shell.base_url);
-    let mut res = (
-        StatusCode::MOVED_PERMANENTLY,
-        format!("<html><body>You are being <a href=\"{location}\">redirected</a>.</body></html>"),
-    )
-        .into_response();
+    let mut res = (StatusCode::MOVED_PERMANENTLY, "").into_response();
     let h = res.headers_mut();
     h.insert(header::LOCATION, HeaderValue::from_str(&location).map_err(|_| Fallback("header"))?);
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
@@ -260,11 +256,12 @@ async fn user_dashboard_action(req: Req) -> Outcome {
                         )
                     })
             });
+            let pages_origin = format!("http://{}", shell.default_host);
             let mapped = map_courses_for_menu_parts(
                 &req.ctx.app,
                 root_id,
                 now,
-                &req.base_url(),
+                &pages_origin,
                 me,
                 &sorted_pc,
                 &fav_set,
@@ -279,7 +276,10 @@ async fn user_dashboard_action(req: Req) -> Outcome {
         groups_for_planner_json = json!([]);
     }
 
+    // `check_incomplete_registration` (`ApplicationController`):
     let mut env = Map::new();
+    env.insert("INCOMPLETE_REGISTRATION".into(), Value::Null);
+    env.insert("USER_EMAIL".into(), json!(shell.email));
     env.insert("K5_USER".into(), json!(false));
     env.insert(
         "PREFERENCES".into(),
@@ -301,7 +301,53 @@ async fn user_dashboard_action(req: Req) -> Outcome {
             "VIEWABLE_ACCOUNT_IDS": viewable_account_ids,
         }),
     );
-    env.insert("OBSERVED_USERS_LIST".into(), json!([]));
+
+    // `observed_users(@current_user, session)`: observer_enrollments is already checked empty;
+    // when user has own active/pending enrollments, prepend `@current_user` via `user_json`.
+    let observed_list = if facts.has_active_enrollment || facts.has_future_enrollment {
+        let need = canvas_serializers::Need {
+            users: vec![me],
+            viewer: Some(me),
+            ..canvas_serializers::Need::default()
+        };
+        let srows = canvas_serializers::Rows::load(pool, &need, root_id).await?;
+        let sscope = srows.policy_scope(Some(me), root_id);
+        let sfacts = load_groups(pool, &sscope).await?;
+        let mut sflags = PolicyFlags::new(&req.ctx.app.flags);
+        let senv = Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(root_id),
+            local: req.ctx.app.test_mode,
+        };
+        let includes = vec!["avatar_url".to_string()];
+        let excludes = vec!["pseudonym".to_string()];
+        let origin = req.base_url();
+        let ujson: Result<Map<String, Value>, canvas_serializers::Unported> = sflags
+            .settle(&senv, |f| {
+                let p = Policy::new(&sfacts, f, now);
+                let view = canvas_serializers::View {
+                    p: &p,
+                    rows: &srows,
+                    viewer: Some(me),
+                    domain_root: root_id,
+                    origin: &origin,
+                };
+                view.user_json(&canvas_serializers::user::UserArgs {
+                    user: me,
+                    includes: &includes,
+                    course: None,
+                    enrollments: None,
+                    excludes: &excludes,
+                })
+            })
+            .await?;
+        Value::Array(vec![Value::Object(ujson?)])
+    } else {
+        json!([])
+    };
+    env.insert("OBSERVED_USERS_LIST".into(), observed_list);
     env.insert("CAN_ADD_OBSERVEE".into(), json!(false));
 
     // CSS and JS bundles (in Rails order!)
@@ -366,7 +412,7 @@ async fn user_dashboard_action(req: Req) -> Outcome {
         } else {
             "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes.\n"
         };
-        content.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      Information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        ");
+        content.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        ");
         content.push_str(msg);
         content.push_str("\n      <span>\n    </div>\n  </div>\n</div>\n");
     }
@@ -730,17 +776,19 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
 
     let mut html = String::new();
     if planner_enabled && render_student_todo {
-        html.push_str("  <div class=\"Sidebar__TodoListContainer\"></div>\n");
+        html.push_str("\n  <div class=\"Sidebar__TodoListContainer\"></div>\n");
     }
     if render_teacher_todo {
-        html.push_str("<div class=\"todo-list-header\">\n  <h2 class=\"h2 shared-space\">To Do</h2>\n</div>\n<ul class=\"right-side-list to-do-list\">\n  <li class=\"nothing-to-do\">\n    Nothing for now\n  </li>\n</ul>\n");
-        html.push_str("<div class=\"events_list coming_up\">\n  <div class=\"h2-container\">\n    <h2 class=\"h2 shared-space\">Coming Up</h2>\n    <a class=\"event-list-view-calendar icon-calendar-day standalone-icon\" href=\"/calendar\">View Calendar</a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li class=\"no-events\">\n      Nothing for the next week\n    </li>\n  </ul>\n</div>\n");
+        let cal_url = format!("{}/calendar", call.origin);
+        html.push_str(&format!(
+            "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n  </ul>\n</div>\n"
+        ));
     }
     if facts.has_active_student_enrollment {
-        html.push_str("<div class=\"events_list recent_feedback\">\n  <div class=\"h2-container\">\n    <h2 class=\"h2 shared-space\">Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li class=\"no-events\">\n      Nothing for now\n    </li>\n  </ul>\n</div>\n");
+        html.push_str("\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n");
     }
     if !instui_header {
-        html.push_str("<div>\n");
+        html.push_str("\n\n<div>\n\n");
         if show_create_btn {
             html.push_str("    <button type=\"button\"\n            id=\"start_new_course\"\n            class=\"element_toggler element_toggler_inst_focus_ring btn button-sidebar-wide\"\n            aria-controls=\"new_course_form\">Start a New Course</button>\n      <div id=\"create_course_modal_container\"></div>\n");
         }
@@ -775,7 +823,25 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
     if db::has_visible_stream_items(pool, me, None, None).await? {
         return Err(Fallback("dashboard_stream_items non-empty partial"));
     }
-    let html = "<div class=\"recent-activity-header\">\n  <h2 class=\"recent-activity-header-title\">Recent Activity</h2>\n</div>\n<ul class=\"stream-list\">\n  <li class=\"no-recent-messages\">\n    There are no recent notifications.\n  </li>\n</ul>\n";
+    let root_id = call.ctx.domain_root_account.id;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let fenv = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(root_id),
+        local: call.ctx.app.test_mode,
+    };
+    let target = Target::account(&fenv, root_id).await?;
+    let instui_nav = fenv.feature_enabled(&target, "instui_nav").await?;
+    let html = if instui_nav {
+        "<div class=\"page_header_container\">\n    <h1 class=\"page_header\">\n        Recent Activity\n    </h1>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n</ul>\n\n  \n\n"
+    } else {
+        "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity\n    </h2>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n</ul>\n\n  \n\n"
+    };
     let mut res = (StatusCode::OK, html).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -785,34 +851,26 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
 }
 
 // ============================================================================
-// GET / PUT /dashboard/view (`users#dashboard_view`)
+// PUT /dashboard/view (`users#dashboard_view`)
 // ============================================================================
 
 pub async fn dashboard_view(State(app): State<AppState>, req: Request) -> Response {
-    let is_put = req.method() == axum::http::Method::PUT;
-    api::serve_json(app, req, move |call| dashboard_view_action(call, is_put)).await
+    api::serve_json(app, req, dashboard_view_action).await
 }
 
-async fn dashboard_view_action(call: Call, is_put: bool) -> Outcome {
-    let me = match require_user(&call).await? {
-        Ok(id) => id,
-        Err(res) => return Ok(res),
+async fn dashboard_view_action(call: Call) -> Outcome {
+    // Non-API web route: requires a session user (not Bearer token); if unauthenticated,
+    // fall back to Rails so it redirects to login.
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Err(Fallback("dashboard_view unauthenticated web redirect"));
     };
+    if !matches!(login.source, crate::auth::Source::Session) {
+        return Err(Fallback("dashboard_view non-api bearer auth"));
+    }
+    let me = login.user.id;
     let pool = call.ctx.app.db.default_pool();
     let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
     let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
-
-    if !is_put {
-        let root = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
-            .await?
-            .ok_or(Fallback("root account row"))?;
-        let root_settings = canvas_policy::facts::Settings::parse(root.settings.as_deref());
-        let view = pref_hash_get(&prefs, "dashboard_view")
-            .and_then(|v| v.as_str())
-            .or_else(|| root_settings.get("default_dashboard_view").and_then(|v| v.as_str()))
-            .unwrap_or("cards");
-        return Ok(call.json(json!({ "dashboard_view": view })));
-    }
 
     let val = call.params.get("dashboard_view").map(str::to_string);
     let Some(view) = val.filter(|v| matches!(v.as_str(), "activity" | "cards" | "planner")) else {
