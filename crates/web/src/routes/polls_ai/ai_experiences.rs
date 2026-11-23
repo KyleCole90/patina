@@ -528,8 +528,12 @@ async fn handle_json_create(e: &Env<'_>, course_id_raw: &str) -> Outcome {
     if !matches!(exp_param, Param::Hash(_)) {
         return Err(Fallback("non-hash ai_experience param"));
     }
-    if ctx.context_file_upload && exp_param.get("context_file_ids").is_some() {
-        return Err(Fallback("ai_experience context_file_ids"));
+    if ctx.context_file_upload {
+        match exp_param.get("context_file_ids") {
+            None | Some(Param::Null) => {}
+            Some(Param::List(v)) if v.is_empty() => {}
+            Some(_) => return Err(Fallback("ai_experience context_file_ids")),
+        }
     }
     if llm_base_url_configured(e.pool).await? {
         return Err(Fallback("llm_conversation_base_url configured"));
@@ -611,8 +615,18 @@ async fn handle_json_update(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> O
     if !matches!(exp_param, Param::Hash(_)) {
         return Err(Fallback("non-hash ai_experience param"));
     }
-    if ctx.context_file_upload && exp_param.get("context_file_ids").is_some() {
-        return Err(Fallback("ai_experience context_file_ids"));
+    if ctx.context_file_upload {
+        let non_empty_incoming = match exp_param.get("context_file_ids") {
+            None | Some(Param::Null) => false,
+            Some(Param::List(v)) if v.is_empty() => false,
+            Some(_) => true,
+        };
+        if non_empty_incoming
+            || (exp_param.get("context_file_ids").is_some()
+                && db::has_context_files(e.pool, exp.id).await?)
+        {
+            return Err(Fallback("ai_experience context_file_ids"));
+        }
     }
     if exp.llm_conversation_context_id.is_some() && llm_base_url_configured(e.pool).await? {
         return Err(Fallback("llm_conversation_base_url configured"));
