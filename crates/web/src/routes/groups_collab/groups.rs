@@ -1194,10 +1194,6 @@ async fn permissions_action(call: Call, raw_id: String, lang: Option<String>) ->
     Ok(call.json(Value::Object(map)))
 }
 
-pub async fn create_file(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "attachment upload preflight").await
-}
-
 pub async fn preview_html(State(app): State<AppState>, req: Request) -> Response {
     proxy_with_reason(app, req, "CanvasSanitize HTML sanitization").await
 }
