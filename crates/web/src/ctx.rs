@@ -94,7 +94,7 @@ impl IntoResponse for CtxError {
                 body,
                 www_authenticate,
             } => {
-                let mut res = (StatusCode::UNAUTHORIZED, axum::Json(body)).into_response();
+                let mut res = crate::api::Encoding::default().render(StatusCode::UNAUTHORIZED, body);
                 if www_authenticate {
                     res.headers_mut().insert(
                         header::WWW_AUTHENTICATE,
