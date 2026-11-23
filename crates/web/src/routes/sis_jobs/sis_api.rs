@@ -160,9 +160,9 @@ fn assignment_group_json(g: &SisAssignmentGroupRow) -> Result<Value, Fallback> {
     let mut m = Map::new();
     m.insert("id".into(), json!(g.id));
     m.insert("name".into(), json!(g.name));
-    m.insert("group_weight".into(), json!(g.group_weight));
     m.insert("sis_source_id".into(), json!(g.sis_source_id));
     m.insert("integration_data".into(), decode_integration_data(g.integration_data.as_deref())?);
+    m.insert("group_weight".into(), json!(g.group_weight));
     Ok(Value::Object(m))
 }
 
@@ -358,11 +358,11 @@ async fn sis_assignments_action(call: Call, kind: ContextKind) -> Outcome {
 
         let mut m = Map::new();
         m.insert("id".into(), json!(a.id));
+        m.insert("created_at".into(), iso8601_opt(a.created_at));
         m.insert("due_at".into(), iso8601_opt(due_at));
         m.insert("unlock_at".into(), iso8601_opt(a.unlock_at));
         m.insert("lock_at".into(), iso8601_opt(a.lock_at));
         m.insert("points_possible".into(), json!(a.points_possible));
-        m.insert("created_at".into(), iso8601_opt(a.created_at));
         m.insert("integration_id".into(), json!(a.integration_id));
         m.insert("integration_data".into(), decode_integration_data(a.integration_data.as_deref())?);
         m.insert("name".into(), json!(a.title));

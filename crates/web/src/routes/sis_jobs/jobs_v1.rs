@@ -19,10 +19,10 @@ const DEFAULT_LIMIT: i64 = 100;
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/jobs_v1", ported(get(index_v1)))
-        .route("/jobs_v1.json", ported(get(index_api)))
-        .route("/jobs_v1/batch_update", ported(post(batch_update)))
-        .route("/jobs_v1/batch_update.json", ported(post(batch_update)))
-        .route("/jobs_v1/{id}", ported(get(show)))
+        .route("/jobs_v1.json", ported(get(index_v1_json)))
+        .route("/jobs_v1/batch_update", ported(post(batch_update_v1)))
+        .route("/jobs_v1/batch_update.json", ported(post(batch_update_v1)))
+        .route("/jobs_v1/{id}", ported(get(show_v1)))
         .route("/api/v1/jobs", ported(get(index_api)))
         .route("/api/v1/jobs.json", ported(get(index_api)))
         .route("/api/v1/jobs/batch_update", ported(post(batch_update)))
@@ -47,19 +47,31 @@ async fn index_v1(State(app): State<AppState>, req: Request) -> Response {
         let (parts, body) = req.into_parts();
         return crate::proxy::forward_parts(&app, parts, body, "jobs#index HTML page (site_admin layout)").await;
     }
-    api::serve(app, req, index_action).await
+    api::serve(app, req, |call| index_action(call, false)).await
+}
+
+async fn index_v1_json(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, |call| index_action(call, false)).await
 }
 
 async fn index_api(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, index_action).await
+    api::serve(app, req, |call| index_action(call, true)).await
+}
+
+async fn show_v1(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| show_action(call, id, false)).await
 }
 
 async fn show(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
-    api::serve(app, req, move |call| show_action(call, id)).await
+    api::serve(app, req, move |call| show_action(call, id, true)).await
+}
+
+async fn batch_update_v1(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, |call| batch_update_action(call, false)).await
 }
 
 async fn batch_update(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, batch_update_action).await
+    api::serve_json(app, req, |call| batch_update_action(call, true)).await
 }
 
 fn delayed_job_as_json(j: &DelayedJobRow, include_large: bool) -> Value {
@@ -131,7 +143,10 @@ fn parse_v1_flavor(s: &str) -> Option<V1Flavor> {
     }
 }
 
-async fn index_action(call: Call) -> Outcome {
+async fn index_action(call: Call, is_api: bool) -> Outcome {
+    if !is_api && call.ctx.login.is_none() {
+        return Err(Fallback("jobs_v1 unauthenticated browser route"));
+    }
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
     }
@@ -213,7 +228,10 @@ async fn index_action(call: Call) -> Outcome {
     }
 }
 
-async fn show_action(call: Call, raw_id: String) -> Outcome {
+async fn show_action(call: Call, raw_id: String, is_api: bool) -> Outcome {
+    if !is_api && call.ctx.login.is_none() {
+        return Err(Fallback("jobs_v1 unauthenticated browser route"));
+    }
     if let Some(res) = require_site_admin_permission(&call, "view_jobs").await? {
         return Ok(res);
     }
@@ -232,7 +250,10 @@ async fn show_action(call: Call, raw_id: String) -> Outcome {
     }
 }
 
-async fn batch_update_action(call: Call) -> Outcome {
+async fn batch_update_action(call: Call, is_api: bool) -> Outcome {
+    if !is_api && call.ctx.login.is_none() {
+        return Err(Fallback("jobs_v1 unauthenticated browser route"));
+    }
     if let Some(res) = require_site_admin_permission(&call, "manage_jobs").await? {
         return Ok(res);
     }

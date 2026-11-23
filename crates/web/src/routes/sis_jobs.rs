@@ -90,11 +90,17 @@ pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
 }
 
 pub(crate) fn unauthorized(call: &Call) -> Response {
-    call.error(if call.ctx.login.is_some() {
-        ApiError::Unauthorized
+    if call.ctx.login.is_some() {
+        call.error(ApiError::Unauthorized)
     } else {
-        ApiError::Unauthenticated
-    })
+        // `authorized_action` with no user calls `render_unauthorized_action`,
+        // which also calls `set_no_cache_headers` (`Pragma: no-cache`, `Cache-Control: no-store`).
+        let mut res = call.error(ApiError::Unauthenticated);
+        let h = res.headers_mut();
+        h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        res
+    }
 }
 
 /// `require_site_admin_with_permission(permission)` for JSON endpoints.
@@ -113,7 +119,15 @@ pub(crate) async fn require_site_admin_permission(call: &Call, permission: &'sta
         .ask(|p| p.grants(p.account(AccountId(sa)), me.map(UserId), permission))
         .await?;
     if !allowed {
-        return Ok(Some(unauthorized(call)));
+        // `require_site_admin_with_permission` calls `render_json_unauthorized`
+        // (no `set_no_cache_headers`, unlike `render_unauthorized_action`).
+        return Ok(Some(call.error(ApiError::Json(
+            axum::http::StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "status": "unauthorized",
+                "errors": [{"message": "user not authorized to perform that action"}]
+            }),
+        ))));
     }
     Ok(None)
 }

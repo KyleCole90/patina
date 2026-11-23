@@ -10,11 +10,15 @@ use axum::routing::{get, post, put};
 use canvas_db::sis_jobs_rows::{
     self as db, Bucket, DelayedJobRow, FailedJobRow, GroupBy, UnblockResult, V2ListFilter, V2Scope,
 };
+use canvas_jobs::progress;
+use canvas_jobs::queue::priority;
+use canvas_jobs::ruby::{RubyOptions, RubyValue, Target, progress_process_job, shard_id_from_default};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::{
-    Outcome, iso8601, iso8601_opt, parse_id, parse_iso8601_strict, require_site_admin_permission, strip_json,
+    Outcome, iso8601, iso8601_opt, parse_id, parse_iso8601_strict, require_site_admin_permission, ruby_array,
+    strip_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
@@ -301,7 +305,7 @@ async fn search_action(call: Call, bucket_raw: String, group: GroupBy) -> Outcom
         return Err(Fallback("jobs2 invalid bucket"));
     };
     let Some(term) = call.params.get("term").filter(|s| !s.trim().is_empty()) else {
-        return Ok(call.error(ApiError::Status(StatusCode::BAD_REQUEST)));
+        return Err(Fallback("jobs2 ActionController::BadRequest"));
     };
     let scope = build_scope(&call, bucket).await?;
     let pool = call.ctx.app.db.default_pool();
@@ -393,7 +397,43 @@ async fn unstuck_action(call: Call) -> Outcome {
             UnblockResult::Unblocked(count) => Ok(call.json(json!({ "status": "OK", "count": count }))),
         };
     }
-    Err(Fallback("jobs2 unstuck async job"))
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Err(Fallback("jobs2 unstuck without user"));
+    };
+    let shard_ids: Vec<RubyValue> = ruby_array(&call.params, "job_shards")
+        .unwrap_or_default()
+        .into_iter()
+        .map(RubyValue::Str)
+        .collect();
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+    let mut tx = pool.begin().await?;
+    let p = progress::create(&mut tx, "JobsV2Controller::run_unstucker!", "User", me, None, now).await?;
+    let opts = RubyOptions {
+        priority: priority::HIGH,
+        max_attempts: 1,
+        shard_id,
+        ..RubyOptions::default()
+    };
+    progress_process_job(
+        &mut tx,
+        &p,
+        Target::Class("JobsV2Controller".into()),
+        "run_unstucker!",
+        vec![],
+        vec![("shard_ids".into(), RubyValue::Array(shard_ids))],
+        opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("jobs2 unstuck enqueue error"))?;
+    tx.commit().await?;
+    Ok(call.json(json!({
+        "status": "pending",
+        "progress": p.json(None, &call.origin)
+    })))
 }
 
 async fn throttle_check_action(call: Call) -> Outcome {
@@ -401,7 +441,7 @@ async fn throttle_check_action(call: Call) -> Outcome {
         return Ok(res);
     }
     let Some(term) = call.params.get("term").filter(|s| !s.trim().is_empty()) else {
-        return Ok(call.error(ApiError::Status(StatusCode::BAD_REQUEST)));
+        return Err(Fallback("jobs2 ActionController::BadRequest"));
     };
     let shard_id = match call.params.get("shard_id").filter(|s| !s.trim().is_empty()) {
         Some(s) => Some(s.parse::<i64>().map_err(|_| Fallback("jobs2 non-numeric shard_id"))?),
@@ -430,7 +470,7 @@ async fn throttle_action(call: Call) -> Outcome {
         return Ok(res);
     }
     let Some(term) = call.params.get("term").filter(|s| !s.trim().is_empty()) else {
-        return Ok(call.error(ApiError::Status(StatusCode::BAD_REQUEST)));
+        return Err(Fallback("jobs2 ActionController::BadRequest"));
     };
     let shard_id = match call.params.get("shard_id").filter(|s| !s.trim().is_empty()) {
         Some(s) => Some(s.parse::<i64>().map_err(|_| Fallback("jobs2 non-numeric shard_id"))?),

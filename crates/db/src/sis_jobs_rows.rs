@@ -1147,6 +1147,174 @@ pub async fn sis_batch_has_active_term(pool: &PgPool, term_id: i64) -> Result<bo
         .await
 }
 
+pub async fn find_active_enrollment_term_id(
+    pool: &PgPool,
+    root_account_id: i64,
+    term_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM enrollment_terms \
+         WHERE root_account_id = $1 AND id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(root_account_id)
+    .bind(term_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub struct NewSisBatch<'a> {
+    pub account_id: i64,
+    pub workflow_state: &'a str,
+    pub data: &'a str,
+    pub options: &'a str,
+    pub user_id: Option<i64>,
+    pub batch_mode: Option<bool>,
+    pub batch_mode_term_id: Option<i64>,
+    pub diffing_data_set_identifier: Option<&'a str>,
+    pub diffing_remaster: Option<bool>,
+    pub change_threshold: Option<i32>,
+    pub now: NaiveDateTime,
+}
+
+pub async fn insert_sis_batch(pool: &PgPool, batch: &NewSisBatch<'_>) -> Result<SisBatchRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO sis_batches \
+         (account_id, workflow_state, progress, data, options, user_id, \
+          batch_mode, batch_mode_term_id, diffing_data_set_identifier, \
+          diffing_remaster, change_threshold, created_at, updated_at) \
+         VALUES ($1, $2, 0, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11) \
+         RETURNING {SIS_BATCH_COLS}"
+    ))
+    .bind(batch.account_id)
+    .bind(batch.workflow_state)
+    .bind(batch.data)
+    .bind(batch.options)
+    .bind(batch.user_id)
+    .bind(batch.batch_mode)
+    .bind(batch.batch_mode_term_id)
+    .bind(batch.diffing_data_set_identifier)
+    .bind(batch.diffing_remaster)
+    .bind(batch.change_threshold)
+    .bind(batch.now)
+    .fetch_one(pool)
+    .await
+}
+
+pub struct UpdateSisBatch<'a> {
+    pub id: i64,
+    pub attachment_id: Option<i64>,
+    pub workflow_state: &'a str,
+    pub options: &'a str,
+    pub batch_mode: Option<bool>,
+    pub batch_mode_term_id: Option<i64>,
+    pub diffing_data_set_identifier: Option<&'a str>,
+    pub diffing_remaster: Option<bool>,
+    pub change_threshold: Option<i32>,
+    pub now: NaiveDateTime,
+}
+
+pub async fn update_sis_batch(pool: &PgPool, u: &UpdateSisBatch<'_>) -> Result<SisBatchRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE sis_batches SET \
+         attachment_id = $2, workflow_state = $3, options = $4, batch_mode = $5, \
+         batch_mode_term_id = $6, diffing_data_set_identifier = $7, diffing_remaster = $8, \
+         change_threshold = $9, updated_at = $10 \
+         WHERE id = $1 RETURNING {SIS_BATCH_COLS}"
+    ))
+    .bind(u.id)
+    .bind(u.attachment_id)
+    .bind(u.workflow_state)
+    .bind(u.options)
+    .bind(u.batch_mode)
+    .bind(u.batch_mode_term_id)
+    .bind(u.diffing_data_set_identifier)
+    .bind(u.diffing_remaster)
+    .bind(u.change_threshold)
+    .bind(u.now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn account_current_sis_batch_importing(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+           SELECT 1 FROM accounts a \
+           JOIN sis_batches sb ON sb.id = a.current_sis_batch_id \
+           WHERE a.id = $1 AND sb.workflow_state IN ('importing', 'cleanup_batch') \
+         )",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn set_account_current_sis_batch(
+    pool: &PgPool,
+    account_id: i64,
+    batch_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE accounts SET current_sis_batch_id = $2, updated_at = $3 WHERE id = $1")
+        .bind(account_id)
+        .bind(batch_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn abort_sis_batch_in_tx(
+    tx: &mut sqlx::PgConnection,
+    account_id: i64,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<Option<(SisBatchRow, bool)>, sqlx::Error> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM sis_batches \
+         WHERE account_id = $1 AND id = $2 \
+           AND workflow_state IN ('initializing', 'created', 'importing', 'cleanup_batch') \
+         FOR UPDATE",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if found.is_none() {
+        return Ok(None);
+    }
+    let row: SisBatchRow = sqlx::query_as(&format!(
+        "UPDATE sis_batches SET workflow_state = 'aborted', updated_at = $3 \
+         WHERE id = $1 AND account_id = $2 RETURNING {SIS_BATCH_COLS}"
+    ))
+    .bind(id)
+    .bind(account_id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+    let other_pending: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM sis_batches \
+         WHERE account_id = $1 AND id <> $2 AND workflow_state = 'created')",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(Some((row, other_pending)))
+}
+
+pub async fn set_progress_completion(
+    conn: &mut sqlx::PgConnection,
+    progress_id: i64,
+    completion: f64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE progresses SET completion = $2 WHERE id = $1")
+        .bind(progress_id)
+        .bind(completion)
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
 pub enum AbortOutcome {
     NotFound,
     NeedsQueueJob,
