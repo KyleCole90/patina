@@ -1,0 +1,6 @@
+ok: no Runner.Worker process
+FAIL: other containers running (CI jobs or stray work):
+  canvas-cortex-test-5330386318c2	postgres:16	Up 39 hours
+FAIL: load average 9.40 8.12 5.42 (1-min must be < 2)
+FAIL: host CPU 15.8% busy over 5s (must be < 5%)
+NOT QUIET

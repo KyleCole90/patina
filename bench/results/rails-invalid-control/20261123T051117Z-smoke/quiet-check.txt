@@ -1,0 +1,9 @@
+FAIL: GitHub Actions jobs running:
+  3795019 /scratch/runners/SEnsei-Panda-1/bin/Runner.Worker spawnclient 156 159
+  3795044 /scratch/runners/SEnsei-Panda-4/bin/Runner.Worker spawnclient 156 159
+  3796911 /scratch/runners/SEnsei-Panda-3/bin/Runner.Worker spawnclient 158 161
+FAIL: other containers running (CI jobs or stray work):
+  canvas-cortex-test-5330386318c2	postgres:16	Up 39 hours
+FAIL: load average 24.23 14.75 8.25 (1-min must be < 2)
+FAIL: host CPU 49.1% busy over 5s (must be < 5%)
+NOT QUIET

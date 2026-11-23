@@ -1,0 +1,50 @@
+## date
+Mon Nov 23 05:11:22 AM UTC 2026
+## git
+38a84f909534b9dc517142ac9ad727ee65784c84
+ M rust/bench/compare-probe.rb
+ M rust/bench/rails.sh
+?? rust/bench/README.md
+?? rust/bench/config/credentials/
+?? rust/bench/quiet-check.sh
+?? rust/bench/report.rb
+?? rust/bench/results/
+?? rust/bench/run.sh
+## uptime / load average
+ 00:11:22 up 4 days,  5:49,  1 user,  load average: 23.97, 14.85, 8.32
+23.97 14.85 8.32 16/3034 3802472
+## cpu
+32
+CPU(s):                                  32
+Model name:                              AMD RYZEN AI MAX+ 395 w/ Radeon 8060S
+Thread(s) per core:                      2
+CPU(s) scaling MHz:                      93%
+CPU max MHz:                             5187.5000
+CPU min MHz:                             625.0000
+## governor
+     32 performance
+## memory
+               total        used        free      shared  buff/cache   available
+Mem:             125          54           8           6          76          70
+Swap:            250          12         237
+## kernel
+Linux omarchy 7.2.15-1-omarchy #1 SMP PREEMPT_DYNAMIC Mon, 02 Nov 2026 10:32:17 +0000 x86_64 GNU/Linux
+## docker containers
+bench-server	canvas-lms-web	Up About a minute
+canvas-rust-test-server	canvas-lms-web	Up 2 hours
+canvas-test-server	canvas-lms-web	Up 2 hours
+bench-redis	7958cfbb9d15	Up About a minute
+bench-postgres	canvas-bench/postgres:14	Up About a minute
+canvas-lms-selenium-hub-1	selenium/standalone-chromium:145.0	Up 15 hours
+canvas-lms-web-1	canvas-lms-web	Up 15 hours
+canvas-lms-postgres-1	canvas-lms-postgres	Up 13 hours
+canvas-lms-redis-1	redis:alpine	Up 15 hours
+canvas-cortex-test-5330386318c2	postgres:16	Up 39 hours
+## runner jobs
+3795044 /scratch/runners/SEnsei-Panda-4/bin/Runner.Worker spawnclient 156 159
+3796911 /scratch/runners/SEnsei-Panda-3/bin/Runner.Worker spawnclient 158 161
+## images
+pg=canvas-bench/postgres:14 redis=redis@sha256:7958cfbb9d152f87dadfbc89f1b0b15938f0b81ff8982feb327476f4911935c3 k6=grafana/k6@sha256:3d8e5c7f1d53ec59408c2ffbd9943602a0985ffcbd4a2430ec00f3ffca89796e
+## dump
+fc4e136cad52f7a54d1e67f2a3e3e7ffb4682d581e9c2bed9eb0e6727712b9e0  canvas_bench.dump
+96958717e6733d5328215c44902d54b075f0ec9743a7cc1ef84f8d4e47a074fc  fixtures.json

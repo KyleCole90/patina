@@ -1,0 +1,6 @@
+time="2026-11-23T05:13:03Z" level=warning msg="course_sections: status 404 http://bench-server:3000/api/v1/courses/999999999/sections" source=console
+time="2026-11-23T05:13:03Z" level=warning msg="course_sections: status 404 http://bench-server:3000/api/v1/courses/999999999/sections" source=console
+time="2026-11-23T05:13:04Z" level=warning msg="course_sections: status 404 http://bench-server:3000/api/v1/courses/999999999/sections" source=console
+time="2026-11-23T05:13:05Z" level=warning msg="course_sections: status 404 http://bench-server:3000/api/v1/courses/999999999/sections" source=console
+time="2026-11-23T05:13:06Z" level=warning msg="course_sections: status 404 http://bench-server:3000/api/v1/courses/999999999/sections" source=console
+time="2026-11-23T05:13:06Z" level=warning msg="course_sections: status 404 http://bench-server:3000/api/v1/courses/999999999/sections" source=console

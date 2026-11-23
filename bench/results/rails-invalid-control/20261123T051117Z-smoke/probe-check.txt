@@ -1,0 +1,6 @@
+course_sections as student: status 404, reference 200
+course_sections as teacher: status 404
+course_sections as teacher: status 404, reference 200
+course_sections as admin: status 404, reference 200
+reference: results/rails/20261123T050909Z-smoke/probe.tsv
+FAIL (4 problems in 75 requests)
