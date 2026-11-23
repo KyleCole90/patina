@@ -59,7 +59,6 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/groups/{group_id}/users.json", ported(get(groups::users).delete(memberships::destroy_bulk)))
         .route("/api/v1/groups/{group_id}/permissions", ported(get(groups::permissions)))
         .route("/api/v1/groups/{group_id}/permissions.json", ported(get(groups::permissions)))
-        .route("/api/v1/groups/{group_id}/files", ported(post(groups::create_file)))
         .route("/api/v1/groups/{group_id}/files.json", ported(post(groups::create_file)))
         .route("/api/v1/groups/{group_id}/preview_html", ported(post(groups::preview_html)))
         .route("/api/v1/groups/{group_id}/invite", ported(post(groups::invite)))
