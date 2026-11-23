@@ -1351,6 +1351,36 @@ pub(crate) fn html_needs_ruby_rewrite(html: &str) -> bool {
         || html.contains("{{")
         || html.contains("http://")
         || html.contains("https://")
+        || html.contains("/files/")
+}
+
+/// Ruby `String#to_i`: parses leading signed base-10 digits, ignoring single `_` between digits.
+pub(crate) fn ruby_to_i_underscores(raw: &str) -> i64 {
+    let s = raw.trim_start();
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let mut digits = String::new();
+    let bytes = rest.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            digits.push(b as char);
+        } else if b == b'_' && !digits.is_empty() && bytes.get(i + 1).is_some_and(u8::is_ascii_digit)
+        {
+            // Ruby allows underscores between digits
+        } else {
+            break;
+        }
+        i += 1;
+    }
+    let val = digits.parse::<i64>().unwrap_or(if digits.is_empty() { 0 } else { i64::MAX });
+    if neg { val.saturating_neg() } else { val }
 }
 
 /// `Array(params[name])` (scalar or list).

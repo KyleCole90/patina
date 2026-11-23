@@ -908,26 +908,13 @@ async fn render_events_for_user(
     // 4. Dispatch by `type` (Rails runs Api.paginate before checking @errors!)
     if event_type == "assignment" || event_type == "sub_assignment" {
         let sub_assignment = event_type == "sub_assignment";
-        let mut course_ids: Vec<i64> = selected_contexts
+        let course_ids: Vec<i64> = selected_contexts
             .iter()
             .filter_map(|c| match c {
                 ContextRef::Course(id) => Some(*id),
                 _ => None,
             })
             .collect();
-        if sub_assignment && !course_ids.is_empty() {
-            let perm = CalPerm::load(call, &GroupScope::default()).await?;
-            let mut cp_courses = Vec::new();
-            for cid in course_ids {
-                if perm
-                    .feature_enabled_course(cid, "discussion_checkpoints")
-                    .await?
-                {
-                    cp_courses.push(cid);
-                }
-            }
-            course_ids = cp_courses;
-        }
         if !course_ids.is_empty()
             && cdb::any_active_assignments_in_courses(pool, &course_ids, sub_assignment).await?
         {
@@ -1280,7 +1267,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     let dup_count = call
         .params
         .get("calendar_event[duplicate][count]")
-        .map(api::paginate::ruby_to_i)
+        .map(super::ruby_to_i_underscores)
         .unwrap_or(0);
     if dup_count > 200 {
         return Ok(call.error(ApiError::Json(
@@ -1358,7 +1345,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     let dup_interval = call
         .params
         .get("calendar_event[duplicate][interval]")
-        .map(api::paginate::ruby_to_i)
+        .map(super::ruby_to_i_underscores)
         .unwrap_or(1);
     let dup_append = call
         .params
@@ -2388,6 +2375,7 @@ async fn visible_contexts_action(call: Call, lang: Option<String>) -> Outcome {
         .collect();
     let course_ids: Vec<i64> = courses.iter().map(|c| c.id).collect();
     let all_secs = cdb::active_sections_for_courses(pool, &course_ids).await?;
+    let all_sec_ids: Vec<i64> = all_secs.iter().map(|s| s.id).collect();
     let mut secs_by_course: HashMap<i64, Vec<_>> = HashMap::new();
     for s in all_secs {
         secs_by_course.entry(s.course_id).or_default().push(s);
@@ -2396,6 +2384,7 @@ async fn visible_contexts_action(call: Call, lang: Option<String>) -> Outcome {
     let scope = GroupScope {
         users: vec![UserId(user_id)],
         courses: course_ids.iter().copied().map(CourseId).collect(),
+        course_sections: all_sec_ids,
         groups: groups.iter().map(|g| g.id).collect(),
         accounts: courses.iter().map(|c| AccountId(c.account_id)).collect(),
         ..GroupScope::default()
