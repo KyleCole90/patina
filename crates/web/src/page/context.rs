@@ -1,0 +1,551 @@
+//! Course and account page shells: what `get_context` and the layout add
+//! for a page whose `@context` is a course or an account. A handler loads
+//! one with [`CourseShell::load`] or [`AccountShell::load`], checks its own
+//! rights with `can`, and hands its [`Page`] to `page` for the tabs, crumbs
+//! and context `ENV`. See rust/docs/page-shell.md.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::nav_tabs::{self as db, NavAccount, NavCourse, NavTool};
+use canvas_flags::{Env, Target};
+use canvas_policy::facts::{EnrollmentType, Facts, Settings};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::load::{Scope, load};
+use canvas_policy::{Features, Model, Policy};
+use serde_json::json;
+use yaml_rust2::Yaml;
+
+use super::env::ContextEnv;
+use super::nav::{self, AccountFacts, CourseFacts, Crumb, Tab, TabId, ToolTab};
+use super::{Owner, Page, Req, Shell};
+use crate::api::Fallback;
+
+/// A course page's `@context`.
+pub struct CourseShell {
+    pub course: NavCourse,
+    rights: HashMap<&'static str, bool>,
+    tabs: Vec<Tab>,
+    crumb: Crumb,
+    env: ContextEnv,
+}
+
+/// An account page's `@context`.
+pub struct AccountShell {
+    pub account: NavAccount,
+    rights: HashMap<&'static str, bool>,
+    tabs: Vec<Tab>,
+    crumbs: Vec<Crumb>,
+    env: ContextEnv,
+}
+
+impl CourseShell {
+    /// `course.grants_right?(user, right)`, for a right in
+    /// `nav::rights::course()` or `extra` of [`CourseShell::load`].
+    pub fn can(&self, right: &str) -> bool {
+        *self.rights.get(right).unwrap_or_else(|| panic!("course right {right} was not loaded"))
+    }
+
+    /// The tabs `tab_enabled?` reads.
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    /// `page` with the course's tabs, its crumb first, and its `ENV`.
+    pub fn page(self, mut page: Page) -> Page {
+        page.crumbs.insert(0, self.crumb);
+        page.tabs = Some(self.tabs);
+        page.context_asset = Some(self.env.asset_string.clone());
+        page.context = Some(self.env);
+        page
+    }
+
+    pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
+        let pool = req.ctx.app.db.default_pool();
+        let me = shell.user.id;
+        let course = db::course(pool, id).await?.ok_or(Fallback("course row"))?;
+        // `Course.active`, on this root account
+        if course.workflow_state == "deleted" || course.root_account_id != shell.root.id {
+            return Err(Fallback("course state or root"));
+        }
+        if course.horizon_course || course.homeroom_course {
+            return Err(Fallback("horizon or homeroom course"));
+        }
+        if course.time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
+            return Err(Fallback("course time zone"));
+        }
+        if db::unported_tab_sources(pool).await? {
+            return Err(Fallback("LTI 2 apps or plugin settings"));
+        }
+        let config = tab_configuration(course.tab_configuration.as_deref())?;
+
+        let facts = load(
+            pool,
+            &Scope {
+                users: vec![UserId(me)],
+                accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin), AccountId(course.account_id)],
+                courses: vec![CourseId(id)],
+            },
+        )
+        .await?;
+        let env = flag_env(req, shell);
+        let mut flags = Flags::new(&env).await?;
+        let account = ContextRef::Account(course.account_id);
+        let ctx = ContextRef::Course(id);
+        let root = ContextRef::Account(shell.root.id);
+        for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "new_quizzes_native_experience"), (ctx, "canvas_k6_theme"), (ctx, "a11y_checker_eap"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
+            if flags.get(c, f).await? {
+                return Err(Fallback("course navigation flag"));
+            }
+        }
+        if chain_has(&facts, course.account_id, "horizon_account") {
+            return Err(Fallback("horizon account"));
+        }
+        let sa = ContextRef::Account(shell.site_admin);
+        let a11y_checker = flags.get(account, "a11y_checker_ga1").await?;
+
+        let mut names = nav::rights::course();
+        names.extend_from_slice(&["direct_share", "use_student_view"]);
+        names.extend_from_slice(extra);
+        let c = &facts.courses[&CourseId(id)];
+        let rights = flags.rights(&facts, c, me, &names, req.ctx.clock.now_naive()).await?;
+        let can = |r: &str| rights[r];
+
+        let tools = tool_tabs(&shell.tools, "course_navigation", |t| {
+            (t.context_type == "Course" && t.context_id == id)
+                || (t.context_type == "Account" && chain(&facts, course.account_id).contains(&t.context_id))
+        })?;
+        let settings = &c.settings;
+        let content = db::course_content(pool, id).await?;
+        let cf = CourseFacts {
+            id,
+            config,
+            course_paces: settings.truthy("enable_course_paces"),
+            a11y_checker,
+            ai_experiences: flags.get(ctx, "ai_experiences").await?,
+            notebook: flags.get(account, "notebook").await?,
+            new_collaborations: flags.get(ctx, "new_collaborations").await?,
+            template: course.template,
+            allow_student_discussion_topics: settings.not_false("allow_student_discussion_topics"),
+            content,
+            tools,
+        };
+        let tabs = nav::course_tabs(&cf, &can);
+
+        let is_student = c.state == canvas_policy::facts::CourseState::Available
+            && facts.enrollments.iter().any(|e| {
+                e.user == UserId(me) && e.course == CourseId(id) && e.kind == EnrollmentType::Student && e.active_by_date()
+            });
+        // set_badge_counts_for: Rails creates the row on a first visit
+        let now = req.ctx.clock.now_naive();
+        let badge = match db::badge_count(pool, id, me).await? {
+            Some(b) if b.unread_count == 0 || (now - b.updated_at).num_seconds() < 1800 => b.unread_count,
+            Some(_) => return Err(Fallback("stale badge count")),
+            None if is_student => return Err(Fallback("first badge count for a student")),
+            None => {
+                db::create_badge_count(pool, id, me, shell.root.id, now).await?;
+                0
+            }
+        };
+        let account_chain = chain(&facts, course.account_id);
+        let is_admin = facts.account_users.iter().any(|au| {
+            au.active && au.user == UserId(me) && account_chain.contains(&au.account.0)
+        });
+        let account_a11y = flags.get(account, "a11y_checker").await?;
+        let mut features = vec![
+            ("youtube_overlay", json!(flags.get(account, "youtube_overlay").await?)),
+            ("rce_studio_embed_improvements", json!(flags.get(ctx, "rce_studio_embed_improvements").await?)),
+        ];
+        let ignite = flags.get(root, "a11y_checker_ignite_ai").await?;
+        for f in ["a11y_checker_ai_features", "a11y_checker_ga2_features", "a11y_checker_ai_table_caption_generation", "a11y_checker_ai_alt_text_generation", "a11y_checker_close_issues", "a11y_checker_additional_resources"] {
+            flags.get(sa, f).await?;
+        }
+        let peer_review = flags.get(ctx, "peer_review_allocation_and_grading").await?;
+        let sa_on: HashMap<&str, bool> = ["a11y_checker_ai_features", "a11y_checker_ga2_features", "a11y_checker_ai_table_caption_generation", "a11y_checker_ai_alt_text_generation", "a11y_checker_close_issues", "a11y_checker_additional_resources"]
+            .into_iter()
+            .map(|f| (f, flags.known(sa, f)))
+            .collect();
+        let ai = account_a11y || sa_on["a11y_checker_ai_features"];
+        let ga2 = account_a11y || sa_on["a11y_checker_ga2_features"];
+        features.push(("a11y_checker_ai_table_caption_generation", json!(sa_on["a11y_checker_ai_table_caption_generation"] && ignite && ai)));
+        features.push(("a11y_checker_ai_alt_text_generation", json!(sa_on["a11y_checker_ai_alt_text_generation"] && ignite && ai)));
+        features.push(("a11y_checker_close_issues", json!(sa_on["a11y_checker_close_issues"] && ga2)));
+        features.push(("a11y_checker_additional_resources", json!(sa_on["a11y_checker_additional_resources"] && ga2)));
+        features.push(("peer_review_allocation_and_grading", json!(peer_review)));
+        let name = course.name.clone().unwrap_or_default();
+        let env = ContextEnv {
+            asset_string: format!("course_{id}"),
+            is_student,
+            a11y_checker,
+            direct_share: can("direct_share"),
+            k6_theme: json!(false),
+            asset_processor_course: json!(flags.get(ctx, "lti_asset_processor_course").await?),
+            account_id: course.account_id,
+            enhanced_rubrics: flags.get(ctx, "enhanced_rubrics").await?,
+            course: Some(super::env::CourseEnv {
+                paced: cf.course_paces,
+                is_admin,
+                ping_url: format!("{}/api/v1/courses/{id}/ping", shell.base_url),
+                features,
+                badge,
+            }),
+            account: None,
+            current_context: (can("read") || can("read_as_admin")).then(|| {
+                json!({ "id": id, "name": name, "type": "Course", "url": format!("{}/courses/{id}", shell.base_url) })
+            }),
+        };
+        let crumb_name = course.course_code.clone().unwrap_or_default();
+        let crumb = if can("read") {
+            Crumb::link(crumb_name, format!("/courses/{id}"))
+        } else {
+            Crumb::text(crumb_name)
+        };
+        if course.term_name.as_deref().is_some_and(|n| n != "Default Term") {
+            return Err(Fallback("term subtitle"));
+        }
+        Ok(CourseShell { course, rights, tabs, crumb, env })
+    }
+}
+
+impl AccountShell {
+    /// `account.grants_right?(user, right)`, for a right in
+    /// `nav::rights::ACCOUNT` or `extra` of [`AccountShell::load`].
+    pub fn can(&self, right: &str) -> bool {
+        *self.rights.get(right).unwrap_or_else(|| panic!("account right {right} was not loaded"))
+    }
+
+    pub fn tabs(&self) -> &[Tab] {
+        &self.tabs
+    }
+
+    /// `page` with the account's tabs, its crumbs first, and its `ENV`.
+    pub fn page(self, mut page: Page) -> Page {
+        let mut crumbs = self.crumbs;
+        crumbs.append(&mut page.crumbs);
+        page.crumbs = crumbs;
+        page.tabs = Some(self.tabs);
+        page.context_asset = Some(self.env.asset_string.clone());
+        page.context = Some(self.env);
+        page
+    }
+
+    pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
+        let pool = req.ctx.app.db.default_pool();
+        let me = shell.user.id;
+        let account = db::account(pool, id).await?.ok_or(Fallback("account row"))?;
+        if account.workflow_state != "active" {
+            return Err(Fallback("account state"));
+        }
+        let root = account.root_account_id.filter(|&r| r != 0).unwrap_or(account.id);
+        if root != shell.root.id || id == shell.site_admin {
+            return Err(Fallback("account outside the domain root"));
+        }
+        if account.default_time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
+            return Err(Fallback("account time zone"));
+        }
+        if db::unported_tab_sources(pool).await? {
+            return Err(Fallback("LTI 2 apps or plugin settings"));
+        }
+        let is_root = root == id;
+        let facts = load(
+            pool,
+            &Scope {
+                users: vec![UserId(me)],
+                accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin), AccountId(id)],
+                courses: vec![],
+            },
+        )
+        .await?;
+        if chain_has(&facts, id, "horizon_account") {
+            return Err(Fallback("horizon account"));
+        }
+        let env = flag_env(req, shell);
+        let mut flags = Flags::new(&env).await?;
+        let ctx = ContextRef::Account(id);
+        let sa = ContextRef::Account(shell.site_admin);
+        let rootc = ContextRef::Account(shell.root.id);
+        if flags.get(ctx, "new_quizzes_native_experience").await? {
+            return Err(Fallback("account navigation flag"));
+        }
+        let mut names: Vec<&'static str> = nav::rights::ACCOUNT.to_vec();
+        names.extend_from_slice(&["read", "read_as_admin"]);
+        names.extend_from_slice(extra);
+        let a = &facts.accounts[&AccountId(id)];
+        let rights = flags.rights(&facts, a, me, &names, req.ctx.clock.now_naive()).await?;
+        let can = |r: &str| rights[r];
+
+        let account_chain = chain(&facts, id);
+        let tools = tool_tabs(&shell.tools, "account_navigation", |t| {
+            t.context_type == "Account" && account_chain.contains(&t.context_id)
+        })?;
+        if !is_root && !tools.is_empty() {
+            return Err(Fallback("tools on a sub-account page"));
+        }
+        let a11y = flags.get(ctx, "a11y_checker").await? || flags.get(sa, "a11y_checker_ga2_features").await?;
+        let stats = flags.get(sa, "a11y_checker_account_statistics").await? && a11y;
+        let af = AccountFacts {
+            id,
+            root: is_root,
+            allow_sis_import: account.allow_sis_import,
+            new_reports_ui: flags.get(ctx, "new_account_reports_ui").await?,
+            grading_scheme_updates: flags.get(sa, "grading_scheme_updates").await?,
+            a11y_statistics: stats,
+            branding_allowed: branding_allowed(&facts, id, is_root),
+            sub_account_apps: flags.get(rootc, "canvas_apps_sub_account_access").await?
+                && flags.get(rootc, "lti_registrations_usage_data").await?,
+            admin_tools: ["undelete_courses", "view_course_changes", "view_grade_changes", "view_notifications"]
+                .iter()
+                .any(|p| manageable(&facts, &flags, id, is_root, p) && can(p)),
+            eportfolios_deprecated: shell.root_settings.get("enable_eportfolios") == Some(&Yaml::Boolean(true))
+                && shell.flag(Owner::Root, "eportfolio_deprecation_notice"),
+            tools,
+        };
+        let tabs = nav::account_tabs(&af, &can);
+
+        // get_context's crumbs: the readable ancestors, then the account
+        let mut crumbs = vec![];
+        if !is_root {
+            return Err(Fallback("sub-account crumbs"));
+        }
+        let name = account.name.clone().unwrap_or_default();
+        crumbs.push(if can("read") { Crumb::link(name.clone(), format!("/accounts/{id}")) } else { Crumb::text(name.clone()) });
+        let env = ContextEnv {
+            asset_string: format!("account_{id}"),
+            is_student: false,
+            a11y_checker: false,
+            direct_share: false,
+            k6_theme: json!(flags.get(ctx, "canvas_k6_theme").await?),
+            asset_processor_course: json!(flags.get(ctx, "lti_asset_processor_course").await?),
+            account_id: id,
+            enhanced_rubrics: flags.get(ctx, "enhanced_rubrics").await?,
+            course: None,
+            account: Some(super::env::AccountEnv {
+                has_courses: db::account_has_courses(pool, id, is_root).await?,
+                horizon_locked: false,
+            }),
+            current_context: (can("read") || can("read_as_admin")).then(|| {
+                json!({ "id": id, "name": name, "type": "Account", "url": format!("{}/accounts/{id}", shell.base_url) })
+            }),
+        };
+        Ok(AccountShell { account, rights, tabs, crumbs, env })
+    }
+}
+
+fn flag_env<'a>(req: &'a Req, shell: &Shell) -> Env<'a> {
+    Env {
+        pool: req.ctx.app.db.default_pool(),
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    }
+}
+
+/// The account and its parents, as raw ids.
+fn chain(facts: &Facts, id: i64) -> Vec<i64> {
+    let mut out = vec![id];
+    while let Some(p) = facts.accounts.get(&AccountId(*out.last().unwrap())).and_then(|a| a.parent) {
+        out.push(p.0);
+    }
+    out
+}
+
+fn chain_has(facts: &Facts, id: i64, setting: &str) -> bool {
+    chain(facts, id).iter().any(|a| facts.accounts.get(&AccountId(*a)).is_some_and(|a| a.settings.get(setting).is_some()))
+}
+
+/// `Account#branding_allowed?`: a root, or a sub-account whose root lets
+/// sub-accounts brand.
+fn branding_allowed(facts: &Facts, id: i64, root: bool) -> bool {
+    root || {
+        let r = facts.accounts[&AccountId(id)].root.expect("sub-account root");
+        facts.accounts[&r].settings.truthy("sub_account_includes")
+    }
+}
+
+/// `RoleOverride.manageable_permissions(account)` includes `name`.
+fn manageable(facts: &Facts, flags: &Flags, id: i64, root: bool, name: &str) -> bool {
+    use canvas_policy::registry::AccountOnly;
+    let Some(p) = canvas_policy::registry::get(name) else { return false };
+    match p.account_only {
+        Some(AccountOnly::SiteAdmin) => return false,
+        Some(AccountOnly::Root) if !root => return false,
+        _ => {}
+    }
+    p.account_allows.is_none_or(|allows| {
+        let policy = Policy::new(facts, flags, chrono::Utc::now().naive_utc());
+        allows(&policy, AccountId(id))
+    })
+}
+
+/// `tab_configuration`: each entry's id and `hidden`.
+fn tab_configuration(text: Option<&str>) -> Result<Vec<(TabId, bool)>, Fallback> {
+    let Some(text) = text.filter(|t| !t.trim().is_empty()) else { return Ok(vec![]) };
+    let doc = yaml_rust2::YamlLoader::load_from_str(text).map_err(|_| Fallback("tab_configuration yaml"))?;
+    let Some(Yaml::Array(items)) = doc.into_iter().next() else {
+        return Err(Fallback("tab_configuration shape"));
+    };
+    let key = |h: &yaml_rust2::yaml::Hash, k: &str| {
+        h.get(&Yaml::String(format!(":{k}"))).or_else(|| h.get(&Yaml::String(k.into()))).cloned()
+    };
+    let mut out = vec![];
+    for item in items {
+        // `compact`
+        let Yaml::Hash(h) = item else {
+            if item.is_null() {
+                continue;
+            }
+            return Err(Fallback("tab_configuration entry"));
+        };
+        let id = match key(&h, "id") {
+            Some(Yaml::Integer(i)) => TabId::Builtin(i),
+            Some(Yaml::String(s)) => match s.strip_prefix("context_external_tool_").and_then(|n| n.parse().ok()) {
+                Some(n) => TabId::Tool(n),
+                None => return Err(Fallback("tab_configuration id")),
+            },
+            _ => return Err(Fallback("tab_configuration id")),
+        };
+        let hidden = !matches!(key(&h, "hidden"), None | Some(Yaml::Null) | Some(Yaml::Boolean(false)));
+        out.push((id, hidden));
+    }
+    Ok(out)
+}
+
+/// The placements a tool may have and the port still render every page
+/// with: the course and account tabs read them, nothing else does.
+const NAV_PLACEMENTS: &[&str] = &["course_navigation", "account_navigation"];
+
+/// Whether the layout can render with these tools: LTI 1.1, no other
+/// placement, and none the tab code treats specially.
+pub(super) fn tools_supported(tools: &[NavTool]) -> bool {
+    tools.iter().all(|t| {
+        t.lti_version == "1.1"
+            && t.developer_key_id.is_none()
+            && t.tool_id.is_none()
+            && t.placements.iter().all(|p| NAV_PLACEMENTS.contains(&p.as_str()))
+    })
+}
+
+/// `Lti::ExternalToolTab#tabs` for the tools `scope` keeps that have the
+/// placement, sorted by id.
+fn tool_tabs(tools: &[NavTool], placement: &str, scope: impl Fn(&NavTool) -> bool) -> Result<Vec<ToolTab>, Fallback> {
+    let mut out = vec![];
+    for t in tools.iter().filter(|t| scope(t) && t.placements.iter().any(|p| p == placement)) {
+        let s = Settings::parse(t.settings.as_deref());
+        let Some(Yaml::Hash(p)) = s.get(placement) else { return Err(Fallback("tool placement settings")) };
+        let get = |k: &str| p.get(&Yaml::String(k.into())).filter(|v| !v.is_null());
+        if get("labels").is_some() || s.get("labels").is_some() || get("required_permissions").is_some() || s.get("required_permissions").is_some() {
+            return Err(Fallback("tool labels or permissions"));
+        }
+        if get("root_account_only").is_some() {
+            return Err(Fallback("tool root_account_only"));
+        }
+        let str_of = |v: Option<&Yaml>| v.and_then(Yaml::as_str).map(str::to_string);
+        let prop = |k: &str| str_of(get(k)).or_else(|| str_of(s.get(k)));
+        let label = str_of(get("text"))
+            .filter(|t| !t.is_empty())
+            .or_else(|| str_of(s.get("text")).filter(|t| !t.is_empty()))
+            .unwrap_or_else(|| t.name.clone());
+        if label == "Item Banks" {
+            return Err(Fallback("item banks tool"));
+        }
+        out.push(ToolTab {
+            tool_id: t.id,
+            label,
+            visibility: prop("visibility"),
+            hidden: prop("default").as_deref() == Some("disabled"),
+            blank: prop("windowTarget").as_deref() == Some("_blank"),
+        });
+    }
+    out.sort_by_key(|t| t.tool_id);
+    Ok(out)
+}
+
+/// Flag answers for a page: loaded on demand, and the sync `Features`
+/// policy asks through, which answers from what's loaded and records what
+/// it missed so [`Flags::rights`] can load it and ask again.
+struct Flags<'a> {
+    env: &'a Env<'a>,
+    targets: HashMap<ContextRef, Target>,
+    known: HashMap<(ContextRef, String), (bool, bool)>,
+    missed: RefCell<HashSet<(i64, String)>>,
+}
+
+impl<'a> Flags<'a> {
+    async fn new(env: &'a Env<'a>) -> Result<Flags<'a>, Fallback> {
+        Ok(Flags { env, targets: HashMap::new(), known: HashMap::new(), missed: RefCell::default() })
+    }
+
+    async fn load(&mut self, ctx: ContextRef, flag: &str) -> Result<(bool, bool), Fallback> {
+        if let Some(&v) = self.known.get(&(ctx, flag.to_string())) {
+            return Ok(v);
+        }
+        if !self.targets.contains_key(&ctx) {
+            let t = Target::load(self.env, ctx).await?.ok_or(Fallback("flag target"))?;
+            self.targets.insert(ctx, t);
+        }
+        let t = &self.targets[&ctx];
+        let v = (self.env.feature_enabled(t, flag).await?, self.env.feature_allowed(t, flag).await?);
+        self.known.insert((ctx, flag.to_string()), v);
+        Ok(v)
+    }
+
+    /// `context.feature_enabled?(flag)`.
+    async fn get(&mut self, ctx: ContextRef, flag: &str) -> Result<bool, Fallback> {
+        Ok(self.load(ctx, flag).await?.0)
+    }
+
+    /// An answer [`Flags::get`] already loaded.
+    fn known(&self, ctx: ContextRef, flag: &str) -> bool {
+        self.known[&(ctx, flag.to_string())].0
+    }
+
+    /// `obj.grants_right?(user, right)` for each of `names`. The rules run
+    /// until they ask for no flag the last round didn't load.
+    async fn rights<M: Model>(
+        &mut self,
+        facts: &Facts,
+        obj: &M,
+        me: i64,
+        names: &[&'static str],
+        now: chrono::NaiveDateTime,
+    ) -> Result<HashMap<&'static str, bool>, Fallback> {
+        for _ in 0..5 {
+            let answers: HashMap<&'static str, bool> = {
+                let p = Policy::new(facts, &*self, now);
+                names.iter().map(|&r| (r, M::right(r).is_some() && p.grants(obj, Some(UserId(me)), r))).collect()
+            };
+            let missed: Vec<_> = self.missed.get_mut().drain().collect();
+            if missed.is_empty() {
+                return Ok(answers);
+            }
+            for (account, flag) in missed {
+                self.load(ContextRef::Account(account), &flag).await?;
+            }
+        }
+        Err(Fallback("policy flags did not settle"))
+    }
+
+    fn ask(&self, account: AccountId, flag: &str) -> (bool, bool) {
+        match self.known.get(&(ContextRef::Account(account.0), flag.to_string())) {
+            Some(&v) => v,
+            None => {
+                self.missed.borrow_mut().insert((account.0, flag.to_string()));
+                (false, false)
+            }
+        }
+    }
+}
+
+impl Features for Flags<'_> {
+    fn enabled(&self, account: AccountId, flag: &str) -> bool {
+        self.ask(account, flag).0
+    }
+    fn allowed(&self, account: AccountId, flag: &str) -> bool {
+        self.ask(account, flag).1
+    }
+    fn exists(&self, flag: &str) -> bool {
+        self.env.registry.exists(flag)
+    }
+}
