@@ -1,0 +1,2116 @@
+//! Database rows and batch queries for the `modules` route group and
+//! `canvas_serializers::context_module`.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use canvas_core::yaml::{self, Value as YamlVal};
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgPool};
+
+pub fn uniq_i64(it: impl IntoIterator<Item = i64>) -> Vec<i64> {
+    it.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+// ============================================================================
+// Parsed YAML structures
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Prerequisite {
+    pub id: i64,
+    pub kind: String,
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompletionRequirement {
+    pub id: i64,
+    pub kind: String,
+    pub min_score: Option<f64>,
+    pub min_percentage: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct RequirementMet {
+    pub id: i64,
+    pub kind: String,
+    pub min_score: Option<f64>,
+    pub min_percentage: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct IncompleteRequirement {
+    pub id: i64,
+    pub kind: String,
+    pub min_score: Option<f64>,
+    pub min_percentage: Option<f64>,
+    pub score: Option<f64>,
+}
+
+fn yaml_hash_pairs(v: &YamlVal) -> Option<&[(YamlVal, YamlVal)]> {
+    match v {
+        YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => Some(p),
+        _ => None,
+    }
+}
+
+fn yaml_get<'a>(pairs: &'a [(YamlVal, YamlVal)], key: &str) -> Option<&'a YamlVal> {
+    pairs.iter().find_map(|(k, v)| match k {
+        YamlVal::Symbol(s) | YamlVal::Str(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+fn yaml_to_i64(v: &YamlVal) -> Option<i64> {
+    match v {
+        YamlVal::Int(n) => Some(*n),
+        YamlVal::Str(s) => s.parse().ok(),
+        _ => None,
+    }
+}
+
+fn yaml_to_str(v: &YamlVal) -> Option<String> {
+    match v {
+        YamlVal::Str(s) | YamlVal::Symbol(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+pub fn parse_prerequisites(raw: Option<&str>) -> Result<Vec<Prerequisite>, String> {
+    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    let val = yaml::load(text).map_err(|e| e.to_string())?;
+    match val {
+        YamlVal::Nil => Ok(vec![]),
+        YamlVal::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(pairs) = yaml_hash_pairs(&item) else {
+                    return Err("prerequisite entry not a hash".into());
+                };
+                let id = yaml_get(pairs, "id").and_then(yaml_to_i64).unwrap_or(0);
+                let kind = yaml_get(pairs, "type")
+                    .and_then(yaml_to_str)
+                    .unwrap_or_default();
+                let name = yaml_get(pairs, "name").and_then(yaml_to_str);
+                out.push(Prerequisite { id, kind, name });
+            }
+            Ok(out)
+        }
+        _ => Err("prerequisites not an array".into()),
+    }
+}
+
+pub fn parse_completion_requirements(
+    raw: Option<&str>,
+) -> Result<Vec<CompletionRequirement>, String> {
+    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    let val = yaml::load(text).map_err(|e| e.to_string())?;
+    match val {
+        YamlVal::Nil => Ok(vec![]),
+        YamlVal::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(pairs) = yaml_hash_pairs(&item) else {
+                    return Err("completion_requirement entry not a hash".into());
+                };
+                let id = yaml_get(pairs, "id").and_then(yaml_to_i64).unwrap_or(0);
+                let kind = yaml_get(pairs, "type")
+                    .and_then(yaml_to_str)
+                    .unwrap_or_default();
+                let min_score = yaml_get(pairs, "min_score").and_then(|v| match v {
+                    YamlVal::Nil => None,
+                    YamlVal::Str(s) => s.parse().ok(),
+                    other => other.as_f64(),
+                });
+                let min_percentage = yaml_get(pairs, "min_percentage").and_then(|v| match v {
+                    YamlVal::Nil => None,
+                    YamlVal::Str(s) => s.parse().ok(),
+                    other => other.as_f64(),
+                });
+                out.push(CompletionRequirement {
+                    id,
+                    kind,
+                    min_score,
+                    min_percentage,
+                });
+            }
+            Ok(out)
+        }
+        _ => Err("completion_requirements not an array".into()),
+    }
+}
+
+pub fn parse_requirements_met(raw: Option<&str>) -> Result<Vec<RequirementMet>, String> {
+    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    let val = yaml::load(text).map_err(|e| e.to_string())?;
+    match val {
+        YamlVal::Nil => Ok(vec![]),
+        YamlVal::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(pairs) = yaml_hash_pairs(&item) else {
+                    return Err("requirements_met entry not a hash".into());
+                };
+                let id = yaml_get(pairs, "id").and_then(yaml_to_i64).unwrap_or(0);
+                let kind = yaml_get(pairs, "type")
+                    .and_then(yaml_to_str)
+                    .unwrap_or_default();
+                let min_score = yaml_get(pairs, "min_score").and_then(|v| v.as_f64());
+                let min_percentage = yaml_get(pairs, "min_percentage").and_then(|v| v.as_f64());
+                out.push(RequirementMet {
+                    id,
+                    kind,
+                    min_score,
+                    min_percentage,
+                });
+            }
+            Ok(out)
+        }
+        _ => Err("requirements_met not an array".into()),
+    }
+}
+
+pub fn parse_incomplete_requirements(
+    raw: Option<&str>,
+) -> Result<Vec<IncompleteRequirement>, String> {
+    let Some(text) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    let val = yaml::load(text).map_err(|e| e.to_string())?;
+    match val {
+        YamlVal::Nil => Ok(vec![]),
+        YamlVal::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(pairs) = yaml_hash_pairs(&item) else {
+                    return Err("incomplete_requirements entry not a hash".into());
+                };
+                let id = yaml_get(pairs, "id").and_then(yaml_to_i64).unwrap_or(0);
+                let kind = yaml_get(pairs, "type")
+                    .and_then(yaml_to_str)
+                    .unwrap_or_default();
+                let min_score = yaml_get(pairs, "min_score").and_then(|v| v.as_f64());
+                let min_percentage = yaml_get(pairs, "min_percentage").and_then(|v| v.as_f64());
+                let score = yaml_get(pairs, "score").and_then(|v| v.as_f64());
+                out.push(IncompleteRequirement {
+                    id,
+                    kind,
+                    min_score,
+                    min_percentage,
+                    score,
+                });
+            }
+            Ok(out)
+        }
+        _ => Err("incomplete_requirements not an array".into()),
+    }
+}
+
+pub fn dump_prerequisites(prereqs: &[Prerequisite]) -> String {
+    let arr: Vec<YamlVal> = prereqs
+        .iter()
+        .map(|p| {
+            let mut pairs = vec![
+                (YamlVal::Symbol("id".into()), YamlVal::Int(p.id)),
+                (
+                    YamlVal::Symbol("type".into()),
+                    YamlVal::Str(p.kind.clone()),
+                ),
+            ];
+            if let Some(name) = &p.name {
+                pairs.push((YamlVal::Symbol("name".into()), YamlVal::Str(name.clone())));
+            }
+            YamlVal::Hash(pairs)
+        })
+        .collect();
+    yaml::dump(&YamlVal::Array(arr))
+}
+
+pub fn dump_completion_requirements(reqs: &[CompletionRequirement]) -> String {
+    let arr: Vec<YamlVal> = reqs
+        .iter()
+        .map(|r| {
+            let mut pairs = vec![
+                (YamlVal::Symbol("id".into()), YamlVal::Int(r.id)),
+                (
+                    YamlVal::Symbol("type".into()),
+                    YamlVal::Str(r.kind.clone()),
+                ),
+            ];
+            if let Some(ms) = r.min_score {
+                pairs.push((YamlVal::Symbol("min_score".into()), YamlVal::Float(ms)));
+            }
+            if let Some(mp) = r.min_percentage {
+                pairs.push((
+                    YamlVal::Symbol("min_percentage".into()),
+                    YamlVal::Float(mp),
+                ));
+            }
+            YamlVal::Hash(pairs)
+        })
+        .collect();
+    yaml::dump(&YamlVal::Array(arr))
+}
+
+// ============================================================================
+// Core Row Structs
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub name: Option<String>,
+    pub workflow_state: String,
+    pub wiki_id: Option<i64>,
+    pub settings: Option<String>,
+    pub enable_course_paces: Option<bool>,
+    pub horizon_course: Option<bool>,
+    pub locale: Option<String>,
+    pub time_zone: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ContextModuleRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub name: Option<String>,
+    pub position: Option<i32>,
+    pub prerequisites: Option<String>,
+    pub completion_requirements: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub workflow_state: String,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub require_sequential_progress: Option<bool>,
+    pub completion_events: Option<String>,
+    pub requirement_count: Option<i32>,
+    pub root_account_id: Option<i64>,
+}
+
+impl ContextModuleRow {
+    pub fn active(&self) -> bool {
+        self.workflow_state == "active"
+    }
+
+    pub fn unpublished(&self) -> bool {
+        self.workflow_state == "unpublished"
+    }
+
+    pub fn deleted(&self) -> bool {
+        self.workflow_state == "deleted"
+    }
+
+    pub fn publish_final_grade(&self) -> bool {
+        self.completion_events
+            .as_deref()
+            .unwrap_or("")
+            .split(',')
+            .any(|s| s == "publish_final_grade")
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ContentTagRow {
+    pub id: i64,
+    pub content_id: Option<i64>,
+    pub content_type: Option<String>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub title: Option<String>,
+    pub tag: Option<String>,
+    pub url: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub comments: Option<String>,
+    pub tag_type: Option<String>,
+    pub context_module_id: Option<i64>,
+    pub position: Option<i32>,
+    pub indent: Option<i32>,
+    pub learning_outcome_id: Option<i64>,
+    pub context_code: Option<String>,
+    pub workflow_state: String,
+    pub associated_asset_id: Option<i64>,
+    pub associated_asset_type: Option<String>,
+    pub new_tab: Option<bool>,
+    pub link_settings: Option<String>,
+    pub root_account_id: i64,
+    pub external_data: Option<String>,
+}
+
+impl ContentTagRow {
+    pub fn active(&self) -> bool {
+        self.workflow_state == "active"
+    }
+
+    pub fn unpublished(&self) -> bool {
+        self.workflow_state == "unpublished"
+    }
+
+    pub fn deleted(&self) -> bool {
+        self.workflow_state == "deleted"
+    }
+
+    pub fn content_type_str(&self) -> &str {
+        self.content_type.as_deref().unwrap_or("")
+    }
+
+    pub fn can_set_estimated_duration(&self) -> bool {
+        matches!(
+            self.content_type_str(),
+            "Attachment"
+                | "Assignment"
+                | "WikiPage"
+                | "Quizzes::Quiz"
+                | "DiscussionTopic"
+                | "ContextExternalTool"
+                | "ExternalUrl"
+        )
+    }
+
+    pub fn can_have_assignment(&self) -> bool {
+        matches!(
+            self.content_type_str(),
+            "Assignment" | "DiscussionTopic" | "Quizzes::Quiz" | "WikiPage"
+        )
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ProgressionRow {
+    pub id: i64,
+    pub context_module_id: Option<i64>,
+    pub user_id: Option<i64>,
+    pub requirements_met: Option<String>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub collapsed: Option<bool>,
+    pub current_position: Option<i32>,
+    pub completed_at: Option<NaiveDateTime>,
+    pub current: Option<bool>,
+    pub lock_version: i32,
+    pub evaluated_at: Option<NaiveDateTime>,
+    pub incomplete_requirements: Option<String>,
+    pub root_account_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct WikiPageMeta {
+    pub id: i64,
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub workflow_state: String,
+    pub wiki_id: i64,
+    pub publish_at: Option<NaiveDateTime>,
+    pub todo_date: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub assignment_id: Option<i64>,
+    pub could_be_locked: Option<bool>,
+    pub only_visible_to_overrides: bool,
+    pub current_lookup_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AttachmentMeta {
+    pub id: i64,
+    pub display_name: Option<String>,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub file_state: Option<String>,
+    pub locked: Option<bool>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub hidden: Option<bool>,
+    pub visibility_level: Option<String>,
+    pub folder_id: Option<i64>,
+    pub usage_rights_id: Option<i64>,
+    pub workflow_state: String,
+    pub uuid: Option<String>,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct QuizMeta {
+    pub id: i64,
+    pub title: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub workflow_state: String,
+    pub quiz_type: Option<String>,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+    pub could_be_locked: Option<bool>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DiscussionMeta {
+    pub id: i64,
+    pub title: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub workflow_state: String,
+    pub group_category_id: Option<i64>,
+    pub todo_date: Option<NaiveDateTime>,
+    pub delayed_post_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub reply_to_entry_required_count: Option<i32>,
+    pub could_be_locked: Option<bool>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ExternalToolMeta {
+    pub id: i64,
+    pub tool_id: Option<String>,
+    pub url: Option<String>,
+    pub name: Option<String>,
+    pub workflow_state: String,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct EstimatedDurationRow {
+    pub id: i64,
+    pub duration_secs: Option<i64>,
+    pub has_ym: bool,
+    pub content_tag_id: Option<i64>,
+    pub assignment_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub quiz_id: Option<i64>,
+    pub wiki_page_id: Option<i64>,
+    pub discussion_topic_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentBasicMeta {
+    pub id: i64,
+    pub context_id: i64,
+    pub title: Option<String>,
+    pub submission_types: Option<String>,
+    pub workflow_state: String,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+    pub peer_reviews: Option<bool>,
+    pub has_sub_assignments: bool,
+    pub parent_assignment_id: Option<i64>,
+    pub sub_assignment_tag: Option<String>,
+    pub peer_review_count: Option<i32>,
+    pub quiz_lti: bool,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ModuleOverrideRow {
+    pub id: i64,
+    pub context_module_id: Option<i64>,
+    pub title: Option<String>,
+    pub set_type: String,
+    pub set_id: Option<i64>,
+    pub workflow_state: String,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ConditionalReleaseRuleRow {
+    pub id: i64,
+    pub course_id: Option<i64>,
+    pub trigger_assignment_id: Option<i64>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ScoringRangeRow {
+    pub id: i64,
+    pub rule_id: i64,
+    pub lower_bound: Option<f64>,
+    pub upper_bound: Option<f64>,
+    pub position: Option<i32>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentSetRow {
+    pub id: i64,
+    pub scoring_range_id: i64,
+    pub position: Option<i32>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentSetAssocRow {
+    pub id: i64,
+    pub assignment_set_id: Option<i64>,
+    pub assignment_id: Option<i64>,
+    pub position: Option<i32>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentSetActionRow {
+    pub id: i64,
+    pub action: String,
+    pub source: String,
+    pub student_id: i64,
+    pub actor_id: i64,
+    pub assignment_set_id: Option<i64>,
+    pub created_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct MasterContentTagRow {
+    pub content_tag_id: i64,
+    pub restrictions: Option<String>,
+    pub is_restricted: bool,
+}
+
+// ============================================================================
+// Core Read Queries
+// ============================================================================
+
+pub async fn find_course(pool: &PgPool, course_id: i64) -> Result<Option<CourseRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, account_id, root_account_id, name, workflow_state, wiki_id, settings,
+                enable_course_paces, horizon_course, locale, time_zone
+         FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn course_modules(
+    pool: &PgPool,
+    course_id: i64,
+    include_unpublished: bool,
+) -> Result<Vec<ContextModuleRow>, sqlx::Error> {
+    let sql = if include_unpublished {
+        "SELECT id, context_id, context_type, name, position, prerequisites,
+                completion_requirements, created_at, updated_at, workflow_state, deleted_at,
+                unlock_at, require_sequential_progress, completion_events, requirement_count,
+                root_account_id
+         FROM public.context_modules
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY position, id"
+    } else {
+        "SELECT id, context_id, context_type, name, position, prerequisites,
+                completion_requirements, created_at, updated_at, workflow_state, deleted_at,
+                unlock_at, require_sequential_progress, completion_events, requirement_count,
+                root_account_id
+         FROM public.context_modules
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active'
+         ORDER BY position, id"
+    };
+    sqlx::query_as(sql).bind(course_id).fetch_all(pool).await
+}
+
+pub async fn context_modules_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<ContextModuleRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, name, position, prerequisites,
+                completion_requirements, created_at, updated_at, workflow_state, deleted_at,
+                unlock_at, require_sequential_progress, completion_events, requirement_count,
+                root_account_id
+         FROM public.context_modules WHERE id = ANY($1)
+         ORDER BY position, id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn context_module_names_not_deleted(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, name FROM public.context_modules
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, name)| (id, name.unwrap_or_default()))
+        .collect())
+}
+
+pub async fn context_module_tags_for_modules(
+    pool: &PgPool,
+    module_ids: &[i64],
+    include_unpublished: bool,
+) -> Result<Vec<ContentTagRow>, sqlx::Error> {
+    if module_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let sql = if include_unpublished {
+        "SELECT id, content_id, content_type, context_id, context_type, title, tag, url,
+                created_at, updated_at, comments, tag_type, context_module_id, position, indent,
+                learning_outcome_id, context_code, workflow_state, associated_asset_id,
+                associated_asset_type, new_tab, link_settings::text, root_account_id,
+                external_data::text
+         FROM public.content_tags
+         WHERE context_module_id = ANY($1) AND workflow_state <> 'deleted'
+         ORDER BY position, title"
+    } else {
+        "SELECT id, content_id, content_type, context_id, context_type, title, tag, url,
+                created_at, updated_at, comments, tag_type, context_module_id, position, indent,
+                learning_outcome_id, context_code, workflow_state, associated_asset_id,
+                associated_asset_type, new_tab, link_settings::text, root_account_id,
+                external_data::text
+         FROM public.content_tags
+         WHERE context_module_id = ANY($1) AND workflow_state = 'active'
+         ORDER BY position, title"
+    };
+    sqlx::query_as(sql).bind(module_ids).fetch_all(pool).await
+}
+
+pub async fn course_context_module_tags(
+    pool: &PgPool,
+    course_id: i64,
+    include_unpublished: bool,
+) -> Result<Vec<ContentTagRow>, sqlx::Error> {
+    let sql = if include_unpublished {
+        "SELECT ct.id, ct.content_id, ct.content_type, ct.context_id, ct.context_type,
+                ct.title, ct.tag, ct.url, ct.created_at, ct.updated_at, ct.comments,
+                ct.tag_type, ct.context_module_id, ct.position, ct.indent,
+                ct.learning_outcome_id, ct.context_code, ct.workflow_state,
+                ct.associated_asset_id, ct.associated_asset_type, ct.new_tab,
+                ct.link_settings::text, ct.root_account_id, ct.external_data::text
+         FROM public.content_tags ct
+         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         WHERE ct.context_type = 'Course' AND ct.context_id = $1
+           AND ct.tag_type = 'context_module'
+           AND ct.workflow_state <> 'deleted'
+           AND cm.workflow_state <> 'deleted'
+         ORDER BY ct.position, ct.id"
+    } else {
+        "SELECT ct.id, ct.content_id, ct.content_type, ct.context_id, ct.context_type,
+                ct.title, ct.tag, ct.url, ct.created_at, ct.updated_at, ct.comments,
+                ct.tag_type, ct.context_module_id, ct.position, ct.indent,
+                ct.learning_outcome_id, ct.context_code, ct.workflow_state,
+                ct.associated_asset_id, ct.associated_asset_type, ct.new_tab,
+                ct.link_settings::text, ct.root_account_id, ct.external_data::text
+         FROM public.content_tags ct
+         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         WHERE ct.context_type = 'Course' AND ct.context_id = $1
+           AND ct.tag_type = 'context_module'
+           AND ct.workflow_state = 'active'
+           AND cm.workflow_state = 'active'
+         ORDER BY ct.position, ct.id"
+    };
+    sqlx::query_as(sql).bind(course_id).fetch_all(pool).await
+}
+
+pub async fn content_tags_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<ContentTagRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, content_id, content_type, context_id, context_type, title, tag, url,
+                created_at, updated_at, comments, tag_type, context_module_id, position, indent,
+                learning_outcome_id, context_code, workflow_state, associated_asset_id,
+                associated_asset_type, new_tab, link_settings::text, root_account_id,
+                external_data::text
+         FROM public.content_tags WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Exact SQL for `Course#sequential_module_item_ids`.
+pub async fn sequential_module_item_ids(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT ct.id
+         FROM public.content_tags ct
+         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         WHERE ct.context_type = 'Course' AND ct.context_id = $1
+           AND ct.tag_type = 'context_module'
+           AND ct.workflow_state <> 'deleted'
+           AND cm.workflow_state <> 'deleted'
+           AND ct.content_type <> 'ContextModuleSubHeader'
+         ORDER BY COALESCE(cm.position, 0), cm.id, ct.position NULLS LAST",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+// ============================================================================
+// Differentiated Assignment / Selective Release Visibility Queries
+// ============================================================================
+
+/// Exact union of `ModuleVisibleToStudentRepository`'s 4 queries.
+pub async fn visible_module_ids_for_students(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT o.id
+         FROM public.context_modules o
+         JOIN public.enrollments e
+           ON e.course_id = o.context_id AND o.context_type = 'Course'
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         LEFT JOIN public.assignment_overrides ao
+           ON ao.context_module_id = o.id AND ao.workflow_state = 'active'
+         WHERE e.user_id = ANY($1) AND e.course_id = $2
+           AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           AND ao.context_module_id IS NULL
+         UNION
+         SELECT DISTINCT o.id
+         FROM public.context_modules o
+         JOIN public.enrollments e
+           ON e.course_id = o.context_id AND o.context_type = 'Course'
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         INNER JOIN public.assignment_overrides ao
+           ON e.course_section_id = ao.set_id AND ao.set_type = 'CourseSection'
+           AND ao.context_module_id = o.id AND ao.workflow_state = 'active'
+         WHERE e.user_id = ANY($1) AND e.course_id = $2
+           AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           AND ao.unassign_item = FALSE
+         UNION
+         SELECT DISTINCT o.id
+         FROM public.context_modules o
+         JOIN public.enrollments e
+           ON e.course_id = o.context_id AND o.context_type = 'Course'
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         INNER JOIN public.assignment_overrides ao
+           ON ao.set_type = 'Group' AND ao.context_module_id = o.id
+           AND ao.workflow_state = 'active'
+         INNER JOIN public.groups g ON g.id = ao.set_id
+         INNER JOIN public.group_memberships gm ON gm.group_id = g.id AND gm.user_id = e.user_id
+         WHERE e.user_id = ANY($1) AND e.course_id = $2
+           AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           AND g.workflow_state <> 'deleted' AND g.non_collaborative IS TRUE
+           AND gm.workflow_state <> 'deleted'
+         UNION
+         SELECT DISTINCT o.id
+         FROM public.context_modules o
+         JOIN public.enrollments e
+           ON e.course_id = o.context_id AND o.context_type = 'Course'
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         INNER JOIN public.assignment_overrides ao
+           ON ao.context_module_id = o.id AND ao.set_type = 'ADHOC'
+           AND ao.workflow_state = 'active'
+         INNER JOIN public.assignment_override_students aos
+           ON ao.id = aos.assignment_override_id AND aos.user_id = e.user_id
+           AND aos.workflow_state <> 'deleted'
+         WHERE e.user_id = ANY($1) AND e.course_id = $2
+           AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           AND ao.unassign_item = FALSE",
+    )
+    .bind(user_ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Checks if a course has any active `assignment_overrides` on modules, assignments,
+/// wiki pages, quizzes, or discussions (fast-path check for DA filtering).
+pub async fn course_has_selective_release_overrides(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let exists: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.assignment_overrides ao
+         LEFT JOIN public.context_modules cm ON cm.id = ao.context_module_id
+         LEFT JOIN public.assignments a ON a.id = ao.assignment_id
+         LEFT JOIN public.quizzes q ON q.id = ao.quiz_id
+         LEFT JOIN public.wiki_pages wp ON wp.id = ao.wiki_page_id
+         LEFT JOIN public.discussion_topics dt ON dt.id = ao.discussion_topic_id
+         WHERE ao.workflow_state = 'active'
+           AND (
+             (cm.context_type = 'Course' AND cm.context_id = $1)
+             OR (a.context_type = 'Course' AND a.context_id = $1 AND (a.only_visible_to_overrides = TRUE OR ao.unassign_item = TRUE))
+             OR (q.context_type = 'Course' AND q.context_id = $1 AND (q.only_visible_to_overrides = TRUE OR ao.unassign_item = TRUE))
+             OR (wp.context_type = 'Course' AND wp.context_id = $1 AND (wp.only_visible_to_overrides = TRUE OR ao.unassign_item = TRUE))
+             OR (dt.context_type = 'Course' AND dt.context_id = $1)
+           )
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    if exists.is_some() {
+        return Ok(true);
+    }
+    // Also check if any item has only_visible_to_overrides = TRUE (even with 0 overrides -> hidden from students!)
+    let only_ov: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' AND only_visible_to_overrides = TRUE
+         UNION ALL
+         SELECT 1 FROM public.quizzes
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' AND only_visible_to_overrides = TRUE
+         UNION ALL
+         SELECT 1 FROM public.wiki_pages
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' AND only_visible_to_overrides = TRUE
+         UNION ALL
+         SELECT 1 FROM public.discussion_topics
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' AND is_section_specific = TRUE
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(only_ov.is_some())
+}
+
+/// Active `assignment_overrides` on modules in a course.
+pub async fn active_module_override_ids_for_course(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<HashSet<i64>, sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT ao.context_module_id
+         FROM public.assignment_overrides ao
+         JOIN public.context_modules cm ON cm.id = ao.context_module_id
+         WHERE cm.context_type = 'Course' AND cm.context_id = $1
+           AND ao.workflow_state = 'active'
+           AND ao.context_module_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Visible assignment IDs for students in a course (exact DA SQL: everyone, section, group, adhoc, minus unassigned).
+pub async fn visible_assignment_ids_for_students(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "WITH user_enr AS (
+           SELECT e.user_id, e.course_id, e.course_section_id
+           FROM public.enrollments e
+           WHERE e.course_id = $2 AND e.user_id = ANY($1)
+             AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+             AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         ),
+         asg_mod AS (
+           SELECT ct.content_id AS assignment_id, cm.id AS module_id
+           FROM public.content_tags ct
+           JOIN public.context_modules cm ON cm.id = ct.context_module_id AND cm.workflow_state <> 'deleted'
+           WHERE ct.context_type = 'Course' AND ct.context_id = $2
+             AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
+             AND ct.content_type = 'Assignment'
+           UNION
+           SELECT dt.assignment_id, cm.id AS module_id
+           FROM public.content_tags ct
+           JOIN public.context_modules cm ON cm.id = ct.context_module_id AND cm.workflow_state <> 'deleted'
+           JOIN public.discussion_topics dt ON dt.id = ct.content_id AND dt.assignment_id IS NOT NULL
+           WHERE ct.context_type = 'Course' AND ct.context_id = $2
+             AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
+             AND ct.content_type = 'DiscussionTopic'
+           UNION
+           SELECT q.assignment_id, cm.id AS module_id
+           FROM public.content_tags ct
+           JOIN public.context_modules cm ON cm.id = ct.context_module_id AND cm.workflow_state <> 'deleted'
+           JOIN public.quizzes q ON q.id = ct.content_id AND q.assignment_id IS NOT NULL
+           WHERE ct.context_type = 'Course' AND ct.context_id = $2
+             AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
+             AND ct.content_type = 'Quizzes::Quiz'
+         ),
+         vis AS (
+           -- everyone
+           SELECT o.id, e.user_id
+           FROM public.assignments o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN asg_mod am ON am.assignment_id = o.id
+           LEFT JOIN public.assignment_overrides ao
+             ON ao.context_module_id = am.module_id AND ao.workflow_state = 'active'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND o.only_visible_to_overrides = FALSE
+             AND (am.module_id IS NULL OR ao.context_module_id IS NULL)
+           UNION
+           -- Course override
+           SELECT o.id, e.user_id
+           FROM public.assignments o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON ao.assignment_id = o.id AND ao.set_type = 'Course' AND ao.set_id = e.course_id
+             AND ao.workflow_state = 'active'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           UNION
+           -- Section override (assignment or module)
+           SELECT o.id, e.user_id
+           FROM public.assignments o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN asg_mod am ON am.assignment_id = o.id
+           JOIN public.assignment_overrides ao
+             ON ao.set_type = 'CourseSection' AND ao.set_id = e.course_section_id
+             AND (ao.assignment_id = o.id OR ao.context_module_id = am.module_id)
+             AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           UNION
+           -- Group override (assignment or module)
+           SELECT o.id, e.user_id
+           FROM public.assignments o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN asg_mod am ON am.assignment_id = o.id
+           JOIN public.assignment_overrides ao
+             ON ao.set_type = 'Group'
+             AND (ao.assignment_id = o.id OR ao.context_module_id = am.module_id)
+             AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+           JOIN public.groups g ON g.id = ao.set_id AND g.workflow_state <> 'deleted'
+           JOIN public.group_memberships gm ON gm.group_id = g.id AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           UNION
+           -- ADHOC override (assignment or module)
+           SELECT o.id, e.user_id
+           FROM public.assignments o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN asg_mod am ON am.assignment_id = o.id
+           JOIN public.assignment_overrides ao
+             ON ao.set_type = 'ADHOC'
+             AND (ao.assignment_id = o.id OR ao.context_module_id = am.module_id)
+             AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+           JOIN public.assignment_override_students aos
+             ON aos.assignment_override_id = ao.id AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+         ),
+         unassigned AS (
+           SELECT o.id, e.user_id
+           FROM public.assignments o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON ao.assignment_id = o.id AND ao.workflow_state = 'active' AND ao.unassign_item = TRUE
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND (
+               (ao.set_type = 'CourseSection' AND ao.set_id = e.course_section_id)
+               OR (ao.set_type = 'ADHOC' AND EXISTS (
+                 SELECT 1 FROM public.assignment_override_students aos
+                 WHERE aos.assignment_override_id = ao.id AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted'
+               ))
+               OR (ao.set_type = 'Group' AND EXISTS (
+                 SELECT 1 FROM public.groups g
+                 JOIN public.group_memberships gm ON gm.group_id = g.id
+                 WHERE g.id = ao.set_id AND g.non_collaborative = TRUE AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
+               ))
+             )
+         )
+         SELECT DISTINCT vis.id FROM vis
+         WHERE NOT EXISTS (SELECT 1 FROM unassigned u WHERE u.id = vis.id AND u.user_id = vis.user_id)",
+    )
+    .bind(user_ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Visible wiki page IDs for students in a course.
+pub async fn visible_wiki_page_ids_for_students(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "WITH user_enr AS (
+           SELECT e.user_id, e.course_id, e.course_section_id
+           FROM public.enrollments e
+           WHERE e.course_id = $2 AND e.user_id = ANY($1)
+             AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+             AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         )
+         SELECT DISTINCT o.id
+         FROM public.wiki_pages o
+         JOIN user_enr e ON e.course_id = o.context_id
+         LEFT JOIN public.content_tags t
+           ON t.content_id = o.id AND t.content_type = 'WikiPage'
+           AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+         LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+         LEFT JOIN public.assignment_overrides ao
+           ON m.id = ao.context_module_id AND ao.workflow_state = 'active'
+         WHERE o.context_type = 'Course' AND o.context_id = $2
+           AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           AND o.only_visible_to_overrides = FALSE
+           AND (m.id IS NULL OR ao.context_module_id IS NULL)
+         UNION
+         SELECT DISTINCT o.id
+         FROM public.wiki_pages o
+         JOIN user_enr e ON e.course_id = o.context_id
+         LEFT JOIN public.content_tags t
+           ON t.content_id = o.id AND t.content_type = 'WikiPage'
+           AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+         LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+         JOIN public.assignment_overrides ao
+           ON (ao.wiki_page_id = o.id OR ao.context_module_id = m.id)
+           AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+         WHERE o.context_type = 'Course' AND o.context_id = $2
+           AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           AND (
+             (ao.set_type = 'CourseSection' AND ao.set_id = e.course_section_id)
+             OR (ao.set_type = 'Course' AND ao.set_id = e.course_id)
+             OR (ao.set_type = 'ADHOC' AND EXISTS (
+               SELECT 1 FROM public.assignment_override_students aos
+               WHERE aos.assignment_override_id = ao.id AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted'
+             ))
+             OR (ao.set_type = 'Group' AND EXISTS (
+               SELECT 1 FROM public.groups g
+               JOIN public.group_memberships gm ON gm.group_id = g.id
+               WHERE g.id = ao.set_id AND g.non_collaborative = TRUE AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
+             ))
+           )",
+    )
+    .bind(user_ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Check if user has any non-deleted enrollment in the course (`Course#includes_user?`).
+pub async fn course_includes_user(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let hit: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(hit.is_some())
+}
+
+/// `Course#user_has_been_observer?(user)`
+pub async fn course_user_has_been_observer(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let hit: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2 AND type = 'ObserverEnrollment'
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(hit.is_some())
+}
+
+/// `ObserverEnrollment.observed_student_ids(course, user)`
+pub async fn observed_student_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT associated_user_id FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2 AND type = 'ObserverEnrollment'
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+           AND associated_user_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active student enrollments for a user in a course (returns enrollment ids).
+pub async fn student_enrollment_ids_for_user(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+// ============================================================================
+// Progressions Queries
+// ============================================================================
+
+pub async fn progressions_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    module_ids: &[i64],
+) -> Result<Vec<ProgressionRow>, sqlx::Error> {
+    if module_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, context_module_id, user_id, requirements_met, workflow_state,
+                created_at, updated_at, collapsed, current_position, completed_at,
+                current, lock_version, evaluated_at, incomplete_requirements, root_account_id
+         FROM public.context_module_progressions
+         WHERE user_id = $1 AND context_module_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(module_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn progressions_for_modules(
+    pool: &PgPool,
+    module_ids: &[i64],
+) -> Result<Vec<ProgressionRow>, sqlx::Error> {
+    if module_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, context_module_id, user_id, requirements_met, workflow_state,
+                created_at, updated_at, collapsed, current_position, completed_at,
+                current, lock_version, evaluated_at, incomplete_requirements, root_account_id
+         FROM public.context_module_progressions
+         WHERE context_module_id = ANY($1)
+         ORDER BY id",
+    )
+    .bind(module_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_has_any_enrollment_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let hit: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.enrollments WHERE course_id = $1 AND user_id = $2 LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(hit.is_some())
+}
+
+pub async fn user_all_enrollments_completed_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT COALESCE(es.state, e.workflow_state)
+         FROM public.enrollments e
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.user_id = $2",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(!rows.is_empty() && rows.iter().all(|(s,)| s == "completed"))
+}
+
+// ============================================================================
+// Content Metadata Queries (WikiPage, Attachment, Quiz, Discussion, Tool, etc.)
+// ============================================================================
+
+pub async fn wiki_pages_meta(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, WikiPageMeta>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<WikiPageMeta> = sqlx::query_as(
+        "SELECT id, url, title, workflow_state, wiki_id, publish_at, todo_date,
+                unlock_at, lock_at, assignment_id, could_be_locked,
+                only_visible_to_overrides, current_lookup_id
+         FROM public.wiki_pages WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+pub async fn wiki_front_page_urls(
+    pool: &PgPool,
+    wiki_ids: &[i64],
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if wiki_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, front_page_url FROM public.wikis WHERE id = ANY($1)")
+            .bind(wiki_ids)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, u)| u.map(|s| (id, s)))
+        .collect())
+}
+
+pub async fn wiki_page_id_by_url(
+    pool: &PgPool,
+    wiki_id: i64,
+    url: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.wiki_pages
+         WHERE wiki_id = $1 AND url = $2 AND workflow_state <> 'deleted'
+         LIMIT 1",
+    )
+    .bind(wiki_id)
+    .bind(url)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn attachments_meta(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, AttachmentMeta>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<AttachmentMeta> = sqlx::query_as(
+        "SELECT id, display_name, filename, content_type, file_state, locked,
+                unlock_at, lock_at, hidden, visibility_level, folder_id,
+                usage_rights_id, workflow_state, uuid, context_id, context_type
+         FROM public.attachments WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+pub async fn quizzes_meta(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, QuizMeta>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<QuizMeta> = sqlx::query_as(
+        "SELECT id, title, assignment_id, workflow_state, quiz_type, points_possible,
+                due_at, unlock_at, lock_at, only_visible_to_overrides, could_be_locked
+         FROM public.quizzes WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+pub async fn discussions_meta(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, DiscussionMeta>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<DiscussionMeta> = sqlx::query_as(
+        "SELECT id, title, assignment_id, workflow_state, group_category_id, todo_date,
+                delayed_post_at, lock_at, reply_to_entry_required_count, could_be_locked
+         FROM public.discussion_topics WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+pub async fn external_tools_meta(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, ExternalToolMeta>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<ExternalToolMeta> = sqlx::query_as(
+        "SELECT id, tool_id, url, name, workflow_state
+         FROM public.context_external_tools WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+pub async fn assignments_basic_meta(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, AssignmentBasicMeta>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<AssignmentBasicMeta> = sqlx::query_as(
+        "SELECT a.id, a.context_id, a.title, a.submission_types, a.workflow_state,
+                a.points_possible, a.due_at, a.unlock_at, a.lock_at,
+                a.only_visible_to_overrides, a.peer_reviews,
+                EXISTS (
+                  SELECT 1 FROM public.assignments sub
+                  WHERE sub.parent_assignment_id = a.id AND sub.workflow_state <> 'deleted'
+                ) AS has_sub_assignments,
+                a.parent_assignment_id, a.sub_assignment_tag, a.peer_review_count,
+                (
+                  a.submission_types = 'external_tool'
+                  AND EXISTS (
+                    SELECT 1 FROM public.content_tags ct
+                    JOIN public.context_external_tools cet ON cet.id = ct.content_id
+                    WHERE ct.context_type = 'Assignment' AND ct.context_id = a.id
+                      AND ct.tag_type = 'external_tool' AND ct.workflow_state <> 'deleted'
+                      AND cet.tool_id = 'Quizzes 2'
+                  )
+                ) AS quiz_lti
+         FROM public.assignments a WHERE a.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+/// Assignment IDs with student submissions (matching `Assignment.assignment_ids_with_submissions`).
+pub async fn assignment_ids_with_submissions(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let out: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT s.assignment_id
+         FROM public.submissions s
+         WHERE s.assignment_id = ANY($1)
+           AND s.workflow_state <> 'deleted'
+           AND (s.submitted_at IS NOT NULL OR s.grade IS NOT NULL OR s.excused IS TRUE
+                OR s.submission_type IS NOT NULL OR s.workflow_state NOT IN ('unsubmitted', 'deleted'))
+           AND NOT EXISTS (
+             SELECT 1 FROM public.enrollments e
+             WHERE e.course_id = s.course_id AND e.user_id = s.user_id
+               AND e.type = 'StudentViewEnrollment'
+           )",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    let sub_parents: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT a.parent_assignment_id
+         FROM public.assignments a
+         JOIN public.submissions s ON s.assignment_id = a.id
+         WHERE a.parent_assignment_id = ANY($1)
+           AND a.workflow_state <> 'deleted'
+           AND s.workflow_state <> 'deleted'
+           AND (s.submitted_at IS NOT NULL OR s.grade IS NOT NULL OR s.excused IS TRUE
+                OR s.submission_type IS NOT NULL OR s.workflow_state NOT IN ('unsubmitted', 'deleted'))",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(out.into_iter().chain(sub_parents).collect())
+}
+
+pub async fn quiz_ids_with_submissions(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let out: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT qs.quiz_id
+         FROM public.quiz_submissions qs
+         WHERE qs.quiz_id = ANY($1)
+           AND qs.workflow_state <> 'settings_only'
+           AND qs.user_id IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(out.into_iter().collect())
+}
+
+pub async fn discussion_ids_with_student_entries(
+    pool: &PgPool,
+    course_id: i64,
+    ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let out: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT COALESCE(dt.root_topic_id, dt.id)
+         FROM public.discussion_entries de
+         JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+         WHERE (dt.id = ANY($2) OR dt.root_topic_id = ANY($2))
+           AND de.workflow_state <> 'deleted'
+           AND EXISTS (
+             SELECT 1 FROM public.enrollments e
+             WHERE e.course_id = $1 AND e.user_id = de.user_id
+               AND e.type = 'StudentEnrollment' AND e.workflow_state <> 'deleted'
+           )",
+    )
+    .bind(course_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(out.into_iter().collect())
+}
+
+pub async fn estimated_durations_batch(
+    pool: &PgPool,
+    tag_ids: &[i64],
+    assignment_ids: &[i64],
+    attachment_ids: &[i64],
+    wiki_page_ids: &[i64],
+    discussion_ids: &[i64],
+    quiz_ids: &[i64],
+) -> Result<Vec<EstimatedDurationRow>, sqlx::Error> {
+    if tag_ids.is_empty()
+        && assignment_ids.is_empty()
+        && attachment_ids.is_empty()
+        && wiki_page_ids.is_empty()
+        && discussion_ids.is_empty()
+        && quiz_ids.is_empty()
+    {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id,
+                EXTRACT(EPOCH FROM duration)::bigint AS duration_secs,
+                (EXTRACT(YEAR FROM duration) <> 0 OR EXTRACT(MONTH FROM duration) <> 0) AS has_ym,
+                content_tag_id, assignment_id, attachment_id, quiz_id, wiki_page_id, discussion_topic_id
+         FROM public.estimated_durations
+         WHERE content_tag_id = ANY($1)
+            OR assignment_id = ANY($2)
+            OR attachment_id = ANY($3)
+            OR wiki_page_id = ANY($4)
+            OR discussion_topic_id = ANY($5)
+            OR quiz_id = ANY($6)",
+    )
+    .bind(tag_ids)
+    .bind(assignment_ids)
+    .bind(attachment_ids)
+    .bind(wiki_page_ids)
+    .bind(discussion_ids)
+    .bind(quiz_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Submitted assignment IDs for a user (`Submission.having_submission`).
+pub async fn submitted_assignment_ids_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    assignment_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let out: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT assignment_id FROM public.submissions
+         WHERE user_id = $1 AND assignment_id = ANY($2)
+           AND workflow_state <> 'deleted'
+           AND (submitted_at IS NOT NULL OR submission_type IS NOT NULL)",
+    )
+    .bind(user_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(out.into_iter().collect())
+}
+
+pub async fn excused_assignment_ids_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    assignment_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let out: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT assignment_id FROM public.submissions
+         WHERE user_id = $1 AND assignment_id = ANY($2)
+           AND excused IS TRUE",
+    )
+    .bind(user_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(out.into_iter().collect())
+}
+
+pub async fn submitted_quiz_ids_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    quiz_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if quiz_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let out: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT quiz_id FROM public.quiz_submissions
+         WHERE user_id = $1 AND quiz_id = ANY($2)
+           AND workflow_state IN ('complete', 'pending_review')",
+    )
+    .bind(user_id)
+    .bind(quiz_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(out.into_iter().collect())
+}
+
+/// Active `assignment_overrides` for a set of assignments or quizzes (count per id).
+pub async fn override_counts_for_assignments(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<HashMap<i64, i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT assignment_id, COUNT(*)
+         FROM public.assignment_overrides
+         WHERE assignment_id = ANY($1) AND workflow_state = 'active'
+         GROUP BY assignment_id",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn override_counts_for_quizzes(
+    pool: &PgPool,
+    quiz_ids: &[i64],
+) -> Result<HashMap<i64, i64>, sqlx::Error> {
+    if quiz_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT quiz_id, COUNT(*)
+         FROM public.assignment_overrides
+         WHERE quiz_id = ANY($1) AND workflow_state = 'active'
+         GROUP BY quiz_id",
+    )
+    .bind(quiz_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn assignment_external_data(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT context_id, external_data::text
+         FROM public.content_tags
+         WHERE context_type = 'Assignment' AND context_id = ANY($1)
+           AND tag_type = 'external_tool' AND workflow_state <> 'deleted'
+           AND external_data IS NOT NULL",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+// ============================================================================
+// Master Courses (Blueprint) Queries
+// ============================================================================
+
+pub async fn is_master_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    let hit: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.master_courses_master_templates
+         WHERE course_id = $1 AND workflow_state <> 'deleted' LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(hit.is_some())
+}
+
+pub async fn is_child_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    let hit: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.master_courses_child_subscriptions
+         WHERE child_course_id = $1 AND workflow_state <> 'deleted' LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(hit.is_some())
+}
+
+// ============================================================================
+// Module Assignment Overrides Queries
+// ============================================================================
+
+pub async fn module_overrides_active(
+    pool: &PgPool,
+    module_id: i64,
+) -> Result<Vec<ModuleOverrideRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_module_id, title, set_type, set_id, workflow_state
+         FROM public.assignment_overrides
+         WHERE context_module_id = $1 AND workflow_state = 'active'
+         ORDER BY id",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn override_students_for_overrides(
+    pool: &PgPool,
+    override_ids: &[i64],
+) -> Result<HashMap<i64, Vec<i64>>, sqlx::Error> {
+    if override_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT assignment_override_id, user_id
+         FROM public.assignment_override_students
+         WHERE assignment_override_id = ANY($1) AND workflow_state <> 'deleted'
+         ORDER BY id",
+    )
+    .bind(override_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (oid, uid) in rows {
+        map.entry(oid).or_default().push(uid);
+    }
+    Ok(map)
+}
+
+pub async fn section_names_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String)> =
+        sqlx::query_as("SELECT id, name FROM public.course_sections WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn group_non_collaborative_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, bool>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, bool)> =
+        sqlx::query_as("SELECT id, non_collaborative FROM public.groups WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn user_names_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, Option<String>>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, Option<String>)> =
+        sqlx::query_as("SELECT id, name FROM public.users WHERE id = ANY($1)")
+            .bind(ids)
+            .fetch_all(pool)
+            .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Active student user_ids visible to viewer in a course (for override student visibility).
+pub async fn course_student_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+    limit_to_sections: Option<&[i64]>,
+) -> Result<HashSet<i64>, sqlx::Error> {
+    let ids: Vec<i64> = if let Some(secs) = limit_to_sections {
+        sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM public.enrollments
+             WHERE course_id = $1 AND course_section_id = ANY($2)
+               AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')",
+        )
+        .bind(course_id)
+        .bind(secs)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM public.enrollments
+             WHERE course_id = $1
+               AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await?
+    };
+    Ok(ids.into_iter().collect())
+}
+
+// ============================================================================
+// Conditional Release (Mastery Paths) Queries
+// ============================================================================
+
+pub async fn conditional_release_rules_for_course(
+    pool: &PgPool,
+    course_id: i64,
+    trigger_assignment_id: Option<i64>,
+) -> Result<Vec<ConditionalReleaseRuleRow>, sqlx::Error> {
+    if let Some(tid) = trigger_assignment_id {
+        sqlx::query_as(
+            "SELECT id, course_id, trigger_assignment_id, created_at, updated_at
+             FROM public.conditional_release_rules
+             WHERE course_id = $1 AND deleted_at IS NULL AND trigger_assignment_id = $2
+             ORDER BY id",
+        )
+        .bind(course_id)
+        .bind(tid)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT id, course_id, trigger_assignment_id, created_at, updated_at
+             FROM public.conditional_release_rules
+             WHERE course_id = $1 AND deleted_at IS NULL
+             ORDER BY id",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+pub async fn conditional_release_rule_by_id(
+    pool: &PgPool,
+    course_id: i64,
+    rule_id: i64,
+) -> Result<Option<ConditionalReleaseRuleRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, trigger_assignment_id, created_at, updated_at
+         FROM public.conditional_release_rules
+         WHERE course_id = $1 AND id = $2 AND deleted_at IS NULL",
+    )
+    .bind(course_id)
+    .bind(rule_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn scoring_ranges_for_rules(
+    pool: &PgPool,
+    rule_ids: &[i64],
+) -> Result<Vec<ScoringRangeRow>, sqlx::Error> {
+    if rule_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, rule_id, lower_bound::float8, upper_bound::float8, position, created_at, updated_at
+         FROM public.conditional_release_scoring_ranges
+         WHERE rule_id = ANY($1) AND deleted_at IS NULL
+         ORDER BY position ASC, id ASC",
+    )
+    .bind(rule_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assignment_sets_for_ranges(
+    pool: &PgPool,
+    range_ids: &[i64],
+) -> Result<Vec<AssignmentSetRow>, sqlx::Error> {
+    if range_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, scoring_range_id, position, created_at, updated_at
+         FROM public.conditional_release_assignment_sets
+         WHERE scoring_range_id = ANY($1) AND deleted_at IS NULL
+         ORDER BY position ASC, id ASC",
+    )
+    .bind(range_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assignment_set_assocs_for_sets(
+    pool: &PgPool,
+    set_ids: &[i64],
+) -> Result<Vec<AssignmentSetAssocRow>, sqlx::Error> {
+    if set_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_set_id, assignment_id, position, created_at, updated_at
+         FROM public.conditional_release_assignment_set_associations
+         WHERE assignment_set_id = ANY($1) AND deleted_at IS NULL
+         ORDER BY position ASC, id ASC",
+    )
+    .bind(set_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conditional_release_rule_count_for_course(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.conditional_release_rules
+         WHERE course_id = $1 AND deleted_at IS NULL",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+// ============================================================================
+// Write Queries
+// ============================================================================
+
+pub async fn touch_course(
+    pool: &PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(course_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn touch_context_modules(
+    pool: &PgPool,
+    module_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if module_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE public.context_modules SET updated_at = $1 WHERE id = ANY($2)")
+        .bind(now)
+        .bind(module_ids)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn max_module_position(pool: &PgPool, course_id: i64) -> Result<i32, sqlx::Error> {
+    let max: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.context_modules
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(max.unwrap_or(0))
+}
+
+pub async fn max_tag_position(pool: &PgPool, module_id: i64) -> Result<i32, sqlx::Error> {
+    let max: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.content_tags
+         WHERE context_module_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(module_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(max.unwrap_or(0))
+}
+
+pub async fn insert_context_module(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    name: &str,
+    position: i32,
+    unlock_at: Option<NaiveDateTime>,
+    require_sequential_progress: Option<bool>,
+    prerequisites: Option<&str>,
+    completion_requirements: Option<&str>,
+    completion_events: Option<&str>,
+    requirement_count: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<ContextModuleRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.context_modules
+         (context_id, context_type, root_account_id, name, position, unlock_at,
+          require_sequential_progress, prerequisites, completion_requirements,
+          completion_events, requirement_count, workflow_state, created_at, updated_at)
+         VALUES ($1, 'Course', $2, $3, $4, $5, $6, $7, $8, $9, $10, 'unpublished', $11, $11)
+         RETURNING id, context_id, context_type, name, position, prerequisites,
+                   completion_requirements, created_at, updated_at, workflow_state, deleted_at,
+                   unlock_at, require_sequential_progress, completion_events, requirement_count,
+                   root_account_id",
+    )
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(name)
+    .bind(position)
+    .bind(unlock_at)
+    .bind(require_sequential_progress)
+    .bind(prerequisites)
+    .bind(completion_requirements)
+    .bind(completion_events)
+    .bind(requirement_count)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_progression_collapsed(
+    pool: &PgPool,
+    progression_id: i64,
+    collapsed: bool,
+    now: NaiveDateTime,
+) -> Result<ProgressionRow, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.context_module_progressions
+         SET collapsed = $1, updated_at = $2, lock_version = lock_version + 1
+         WHERE id = $3
+         RETURNING id, context_module_id, user_id, requirements_met, workflow_state,
+                   created_at, updated_at, collapsed, current_position, completed_at,
+                   current, lock_version, evaluated_at, incomplete_requirements, root_account_id",
+    )
+    .bind(collapsed)
+    .bind(now)
+    .bind(progression_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn touch_user(pool: &PgPool, user_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(user_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn has_active_progressions_for_module(
+    pool: &PgPool,
+    module_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let hit: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.context_module_progressions
+         WHERE context_module_id = $1 AND current = TRUE LIMIT 1",
+    )
+    .bind(module_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(hit.is_some())
+}
+
+pub async fn soft_delete_conditional_release_rule(
+    pool: &PgPool,
+    rule_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.conditional_release_rules SET deleted_at = $1, updated_at = $1 WHERE id = $2",
+    )
+    .bind(now)
+    .bind(rule_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE public.conditional_release_scoring_ranges SET deleted_at = $1, updated_at = $1
+         WHERE rule_id = $2 AND deleted_at IS NULL",
+    )
+    .bind(now)
+    .bind(rule_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE public.conditional_release_assignment_sets SET deleted_at = $1, updated_at = $1
+         WHERE scoring_range_id IN (
+           SELECT id FROM public.conditional_release_scoring_ranges WHERE rule_id = $2
+         ) AND deleted_at IS NULL",
+    )
+    .bind(now)
+    .bind(rule_id)
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE public.conditional_release_assignment_set_associations SET deleted_at = $1, updated_at = $1
+         WHERE assignment_set_id IN (
+           SELECT s.id FROM public.conditional_release_assignment_sets s
+           JOIN public.conditional_release_scoring_ranges sr ON sr.id = s.scoring_range_id
+           WHERE sr.rule_id = $2
+         ) AND deleted_at IS NULL",
+    )
+    .bind(now)
+    .bind(rule_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

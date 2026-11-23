@@ -1,0 +1,1238 @@
+//! `Api::V1::ContextModule#module_json`, `#module_item_json`, `#content_details`,
+//! and `Api::V1::ModuleAssignmentOverride#module_assignment_overrides_json`
+//! (`lib/api/v1/context_module.rb`, `lib/api/v1/module_assignment_override.rb`).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use canvas_db::modules_rows::{
+    self as mdb, AssignmentBasicMeta, AttachmentMeta, CompletionRequirement, ContentTagRow,
+    ContextModuleRow, DiscussionMeta, ExternalToolMeta, ProgressionRow, QuizMeta, WikiPageMeta,
+    uniq_i64,
+};
+use canvas_policy::Policy;
+use canvas_policy::ids::{CourseId, UserId};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value};
+
+use crate::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
+use crate::attachment::{AttachmentNeed, AttachmentRows};
+use crate::locked_for::{ContextModuleLock, LockInfo, locked_json};
+use crate::{Json, Unported, opt, time};
+
+pub const MAX_INLINE_ITEMS: usize = 100;
+
+/// Maps Canvas model class names to API type names (`Api::API_DATA_TYPE`).
+pub fn api_data_type(content_type: &str) -> &str {
+    match content_type {
+        "Attachment" => "File",
+        "WikiPage" => "Page",
+        "DiscussionTopic" => "Discussion",
+        "Assignment" => "Assignment",
+        "Quizzes::Quiz" => "Quiz",
+        "ContextModuleSubHeader" => "SubHeader",
+        "ExternalUrl" => "ExternalUrl",
+        "ContextExternalTool" => "ExternalTool",
+        "ContextModule" => "Module",
+        "ContentTag" => "ModuleItem",
+        other => other,
+    }
+}
+
+/// Inverse of `api_data_type` (case-insensitive, `Api.api_type_to_canvas_name`).
+pub fn api_type_to_canvas_name(api_type: &str) -> Option<&'static str> {
+    match api_type.to_ascii_lowercase().as_str() {
+        "file" => Some("Attachment"),
+        "page" => Some("WikiPage"),
+        "discussion" => Some("DiscussionTopic"),
+        "assignment" => Some("Assignment"),
+        "quiz" => Some("Quizzes::Quiz"),
+        "subheader" => Some("ContextModuleSubHeader"),
+        "externalurl" => Some("ExternalUrl"),
+        "externaltool" => Some("ContextExternalTool"),
+        "module" => Some("ContextModule"),
+        "moduleitem" => Some("ContentTag"),
+        _ => None,
+    }
+}
+
+/// Formats a non-negative integer duration in seconds as Ruby ActiveSupport::Duration#iso8601.
+pub fn format_iso8601_duration(total_secs: i64) -> String {
+    if total_secs == 0 {
+        return "PT0S".into();
+    }
+    let neg = total_secs < 0;
+    let mut rem = total_secs.unsigned_abs();
+    let days = rem / 86_400;
+    rem %= 86_400;
+    let hours = rem / 3_600;
+    rem %= 3_600;
+    let mins = rem / 60;
+    let secs = rem % 60;
+    let mut s = String::new();
+    if neg {
+        s.push('-');
+    }
+    s.push('P');
+    if days > 0 {
+        s.push_str(&format!("{days}D"));
+    }
+    if hours > 0 || mins > 0 || secs > 0 {
+        s.push('T');
+        if hours > 0 {
+            s.push_str(&format!("{hours}H"));
+        }
+        if mins > 0 {
+            s.push_str(&format!("{mins}M"));
+        }
+        if secs > 0 {
+            s.push_str(&format!("{secs}S"));
+        }
+    }
+    s
+}
+
+/// What a `module_json` / `module_item_json` batch needs loaded from Postgres.
+#[derive(Clone, Debug, Default)]
+pub struct ModuleNeed {
+    pub course_id: i64,
+    pub modules: Vec<i64>,
+    pub tags: Vec<i64>,
+    pub viewer: Option<i64>,
+    pub include_content_details: bool,
+    pub include_estimated_durations: bool,
+    /// Load `content_tags` belonging to `modules` automatically.
+    pub load_module_tags: bool,
+    pub include_unpublished_tags: bool,
+    /// When `viewer` is a student/observer, compute DA-filtered tag visibility.
+    pub filter_da: bool,
+    /// User IDs used for DA visibility (typically `[viewer]` or `[viewer] + observed_student_ids`).
+    pub da_user_ids: Vec<i64>,
+}
+
+/// Preloaded rows for `module_json` and `module_item_json`.
+#[derive(Default)]
+pub struct ModuleRows {
+    pub course_id: i64,
+    pub modules: HashMap<i64, ContextModuleRow>,
+    /// All non-deleted module names in the course (for `prerequisite_module_ids` filtering).
+    pub module_names: HashMap<i64, String>,
+    pub tags: HashMap<i64, ContentTagRow>,
+    /// `module_id` -> tag IDs in `ORDER BY position, title`.
+    pub module_tag_ids: HashMap<i64, Vec<i64>>,
+    pub wiki_pages: HashMap<i64, WikiPageMeta>,
+    pub wiki_front_pages: HashMap<i64, String>,
+    pub attachments: HashMap<i64, AttachmentMeta>,
+    pub quizzes: HashMap<i64, QuizMeta>,
+    pub discussions: HashMap<i64, DiscussionMeta>,
+    pub external_tools: HashMap<i64, ExternalToolMeta>,
+    pub assignments_basic: HashMap<i64, AssignmentBasicMeta>,
+    pub assignment_ids_with_subs: HashSet<i64>,
+    pub quiz_ids_with_subs: HashSet<i64>,
+    pub discussion_ids_with_entries: HashSet<i64>,
+    /// `content_tag_id` -> `(secs, has_ym)`
+    pub tag_durations: HashMap<i64, (i64, bool)>,
+    /// Content-level durations keyed by `(content_type, content_id)`.
+    pub content_durations: HashMap<(&'static str, i64), (i64, bool)>,
+    /// DA-filtered visible IDs when `filter_da` was requested.
+    pub da_filtered: bool,
+    pub da_has_selective_release: bool,
+    pub visible_assignment_ids: HashSet<i64>,
+    pub visible_wiki_page_ids: HashSet<i64>,
+    /// Reused shared serializer rows for `content_details` on Assignments and Attachments.
+    pub assignment_rows: Option<AssignmentRows>,
+    pub attachment_rows: Option<AttachmentRows>,
+    /// Progressions for `viewer` across loaded modules (used by `locked_for?`).
+    pub viewer_progressions: HashMap<i64, ProgressionRow>,
+}
+
+impl ModuleRows {
+    pub async fn load(
+        pool: &canvas_db::PgPool,
+        need: &ModuleNeed,
+        domain_root: i64,
+        now: NaiveDateTime,
+    ) -> Result<ModuleRows, canvas_db::Error> {
+        let mut r = ModuleRows {
+            course_id: need.course_id,
+            ..ModuleRows::default()
+        };
+
+        let mut mod_ids = uniq_i64(need.modules.iter().copied());
+        let explicit_tags = mdb::content_tags_by_ids(pool, &uniq_i64(need.tags.iter().copied())).await?;
+        for t in &explicit_tags {
+            if let Some(mid) = t.context_module_id {
+                mod_ids.push(mid);
+            }
+        }
+        mod_ids = uniq_i64(mod_ids);
+
+        let mods = mdb::context_modules_by_ids(pool, &mod_ids).await?;
+        for m in mods {
+            r.modules.insert(m.id, m);
+        }
+        r.module_names = mdb::context_module_names_not_deleted(pool, need.course_id).await?;
+
+        let mut all_tags = explicit_tags;
+        if need.load_module_tags && !mod_ids.is_empty() {
+            let mod_tags =
+                mdb::context_module_tags_for_modules(pool, &mod_ids, need.include_unpublished_tags)
+                    .await?;
+            for t in &mod_tags {
+                if let Some(mid) = t.context_module_id {
+                    r.module_tag_ids.entry(mid).or_default().push(t.id);
+                }
+            }
+            all_tags.extend(mod_tags);
+        }
+
+        for t in all_tags {
+            r.tags.insert(t.id, t);
+        }
+
+        // Collect content IDs by type
+        let mut wp_ids = Vec::new();
+        let mut att_ids = Vec::new();
+        let mut quiz_ids = Vec::new();
+        let mut disc_ids = Vec::new();
+        let mut tool_ids = Vec::new();
+        let mut asg_ids = Vec::new();
+
+        for t in r.tags.values() {
+            let Some(cid) = t.content_id else { continue };
+            if cid <= 0 {
+                continue;
+            }
+            match t.content_type_str() {
+                "WikiPage" => wp_ids.push(cid),
+                "Attachment" => att_ids.push(cid),
+                "Quizzes::Quiz" | "Quiz" => quiz_ids.push(cid),
+                "DiscussionTopic" => disc_ids.push(cid),
+                "ContextExternalTool" => tool_ids.push(cid),
+                "Assignment" => asg_ids.push(cid),
+                _ => {}
+            }
+        }
+
+        wp_ids = uniq_i64(wp_ids);
+        att_ids = uniq_i64(att_ids);
+        quiz_ids = uniq_i64(quiz_ids);
+        disc_ids = uniq_i64(disc_ids);
+        tool_ids = uniq_i64(tool_ids);
+        asg_ids = uniq_i64(asg_ids);
+
+        r.wiki_pages = mdb::wiki_pages_meta(pool, &wp_ids).await?;
+        let wiki_ids = uniq_i64(r.wiki_pages.values().map(|w| w.wiki_id));
+        r.wiki_front_pages = mdb::wiki_front_page_urls(pool, &wiki_ids).await?;
+        r.attachments = mdb::attachments_meta(pool, &att_ids).await?;
+        r.quizzes = mdb::quizzes_meta(pool, &quiz_ids).await?;
+        r.discussions = mdb::discussions_meta(pool, &disc_ids).await?;
+        r.external_tools = mdb::external_tools_meta(pool, &tool_ids).await?;
+
+        // Include linked assignment_ids from quizzes/discussions/wiki_pages for `unpublishable`
+        let linked_asg_ids = uniq_i64(
+            asg_ids
+                .iter()
+                .copied()
+                .chain(r.quizzes.values().filter_map(|q| q.assignment_id))
+                .chain(r.discussions.values().filter_map(|d| d.assignment_id))
+                .chain(r.wiki_pages.values().filter_map(|w| w.assignment_id)),
+        );
+        r.assignments_basic = mdb::assignments_basic_meta(pool, &linked_asg_ids).await?;
+        r.assignment_ids_with_subs =
+            mdb::assignment_ids_with_submissions(pool, &linked_asg_ids).await?;
+        r.quiz_ids_with_subs = mdb::quiz_ids_with_submissions(pool, &quiz_ids).await?;
+        r.discussion_ids_with_entries =
+            mdb::discussion_ids_with_student_entries(pool, need.course_id, &disc_ids).await?;
+
+        if need.include_estimated_durations {
+            let tag_ids: Vec<i64> = r.tags.keys().copied().collect();
+            let durs = mdb::estimated_durations_batch(
+                pool,
+                &tag_ids,
+                &asg_ids,
+                &att_ids,
+                &wp_ids,
+                &disc_ids,
+                &quiz_ids,
+            )
+            .await?;
+            for d in durs {
+                let Some(secs) = d.duration_secs else { continue };
+                if let Some(tid) = d.content_tag_id {
+                    r.tag_durations.insert(tid, (secs, d.has_ym));
+                }
+                if let Some(id) = d.assignment_id {
+                    r.content_durations.insert(("Assignment", id), (secs, d.has_ym));
+                }
+                if let Some(id) = d.attachment_id {
+                    r.content_durations.insert(("Attachment", id), (secs, d.has_ym));
+                }
+                if let Some(id) = d.wiki_page_id {
+                    r.content_durations.insert(("WikiPage", id), (secs, d.has_ym));
+                }
+                if let Some(id) = d.discussion_topic_id {
+                    r.content_durations
+                        .insert(("DiscussionTopic", id), (secs, d.has_ym));
+                }
+                if let Some(id) = d.quiz_id {
+                    r.content_durations
+                        .insert(("Quizzes::Quiz", id), (secs, d.has_ym));
+                }
+            }
+        }
+
+        if need.filter_da && !need.da_user_ids.is_empty() {
+            r.da_filtered = true;
+            r.da_has_selective_release =
+                mdb::course_has_selective_release_overrides(pool, need.course_id).await?;
+            if r.da_has_selective_release {
+                if !asg_ids.is_empty() {
+                    r.visible_assignment_ids = mdb::visible_assignment_ids_for_students(
+                        pool,
+                        need.course_id,
+                        &need.da_user_ids,
+                    )
+                    .await?;
+                }
+                if !wp_ids.is_empty() {
+                    r.visible_wiki_page_ids = mdb::visible_wiki_page_ids_for_students(
+                        pool,
+                        need.course_id,
+                        &need.da_user_ids,
+                    )
+                    .await?;
+                }
+            }
+        }
+
+        if need.include_content_details {
+            if !asg_ids.is_empty() {
+                let aneed = AssignmentNeed {
+                    course: Some(need.course_id),
+                    assignments: asg_ids.clone(),
+                    viewer: need.viewer,
+                    ..AssignmentNeed::default()
+                };
+                r.assignment_rows = Some(AssignmentRows::load(pool, &aneed, domain_root, now).await?);
+            }
+            if !att_ids.is_empty() {
+                let fneed = AttachmentNeed {
+                    attachments: att_ids.clone(),
+                    now: Some(now),
+                    ..AttachmentNeed::default()
+                };
+                r.attachment_rows = Some(AttachmentRows::load(pool, &fneed, domain_root).await?);
+            }
+            if let Some(uid) = need.viewer {
+                for p in mdb::progressions_for_user(pool, uid, &mod_ids).await? {
+                    if let Some(mid) = p.context_module_id {
+                        r.viewer_progressions.insert(mid, p);
+                    }
+                }
+            }
+        }
+
+        Ok(r)
+    }
+
+    pub fn estimated_duration_secs(&self, tag: &ContentTagRow) -> Result<Option<i64>, Unported> {
+        let ct = tag.content_type_str();
+        let content_dur = match ct {
+            "Attachment" | "Assignment" | "WikiPage" | "Quizzes::Quiz" | "DiscussionTopic" => {
+                tag.content_id
+                    .and_then(|cid| self.content_durations.get(&(ct, cid)).copied())
+            }
+            _ => None,
+        };
+        let dur = content_dur.or_else(|| self.tag_durations.get(&tag.id).copied());
+        match dur {
+            None => Ok(None),
+            Some((_, true)) => Err(Unported("estimated_duration year/month interval")),
+            Some((secs, false)) => Ok(Some(secs)),
+        }
+    }
+}
+
+/// Arguments for `module_json`.
+#[derive(Clone, Debug, Default)]
+pub struct ModuleArgs<'a> {
+    pub module_id: i64,
+    pub progression: Option<&'a ProgressionRow>,
+    pub includes: &'a [String],
+    pub can_view_published: bool,
+    pub can_have_estimated_time: bool,
+    pub can_have_requirement_count: bool,
+    pub search_term: Option<&'a str>,
+    pub frame_external_urls: bool,
+    pub only: Option<&'a [String]>,
+}
+
+/// Arguments for `module_item_json`.
+#[derive(Clone, Debug, Default)]
+pub struct ModuleItemArgs<'a> {
+    pub tag_id: i64,
+    pub module_id: Option<i64>,
+    pub progression: Option<&'a ProgressionRow>,
+    pub includes: &'a [String],
+    pub can_view_published: Option<bool>,
+    pub can_have_estimated_time: bool,
+    pub frame_external_urls: bool,
+    pub only: Option<&'a [String]>,
+    pub for_admin: bool,
+}
+
+/// One request's serializer context for `module_json` / `module_item_json`.
+pub struct ModuleView<'a> {
+    pub p: &'a Policy<'a>,
+    pub rows: &'a ModuleRows,
+    pub assignment_view: Option<AssignmentView<'a>>,
+    pub viewer: Option<i64>,
+    pub domain_root: i64,
+    pub origin: &'a str,
+    pub now: NaiveDateTime,
+}
+
+impl<'a> ModuleView<'a> {
+    fn me(&self) -> Option<UserId> {
+        self.viewer.map(UserId)
+    }
+
+    fn cm_can(&self, module_id: i64, right: &str) -> bool {
+        self.p
+            .grants(self.p.context_module(module_id), self.me(), right)
+    }
+
+    fn visible_tags_for_module(&self, module_id: i64) -> Result<Vec<&'a ContentTagRow>, Unported> {
+        let is_teacher = self.cm_can(module_id, "read_as_admin");
+        let ids = self
+            .rows
+            .module_tag_ids
+            .get(&module_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut tags: Vec<&'a ContentTagRow> = ids
+            .iter()
+            .filter_map(|id| self.rows.tags.get(id))
+            .filter(|t| if is_teacher { !t.deleted() } else { t.active() })
+            .collect();
+
+        if !is_teacher && self.viewer.is_some() && self.rows.da_filtered && self.rows.da_has_selective_release {
+            // Check if any tag is a quiz or discussion when selective release is active
+            for t in &tags {
+                if matches!(t.content_type_str(), "Quizzes::Quiz" | "Quiz" | "DiscussionTopic") {
+                    return Err(Unported("DA filter for quiz/discussion module item"));
+                }
+            }
+            tags.retain(|t| match t.content_type_str() {
+                "Assignment" => t
+                    .content_id
+                    .is_some_and(|cid| self.rows.visible_assignment_ids.contains(&cid)),
+                "WikiPage" => t
+                    .content_id
+                    .is_some_and(|cid| self.rows.visible_wiki_page_ids.contains(&cid)),
+                _ => true,
+            });
+        }
+        Ok(tags)
+    }
+
+    /// `Api::V1::ContextModule#module_json`.
+    /// Returns `Ok(None)` when `include[]=items` + `search_term` matches neither the
+    /// module name nor any item title (matching Ruby's `return nil if tags.count == 0`).
+    pub fn module_json(
+        &self,
+        args: &ModuleArgs<'_>,
+    ) -> Result<Option<Map<String, Value>>, Unported> {
+        let cm = self
+            .rows
+            .modules
+            .get(&args.module_id)
+            .ok_or(Unported("context_module not loaded"))?;
+
+        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
+            .map_err(|_| Unported("context_module prerequisites yaml"))?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+            .map_err(|_| Unported("context_module completion_requirements yaml"))?;
+
+        let mut h = Map::new();
+        // MODULE_JSON_ATTRS = %w[id position name unlock_at] -> DB column order: id, name, position, unlock_at
+        h.insert("id".into(), cm.id.into());
+        h.insert("name".into(), opt(cm.name.clone()));
+        h.insert("position".into(), opt(cm.position));
+        h.insert("unlock_at".into(), time(cm.unlock_at));
+        h.insert(
+            "require_sequential_progress".into(),
+            cm.require_sequential_progress.unwrap_or(false).into(),
+        );
+        let req_type = if !reqs.is_empty() && cm.requirement_count == Some(1) {
+            "one"
+        } else {
+            "all"
+        };
+        h.insert("requirement_type".into(), req_type.into());
+        if args.can_have_requirement_count {
+            h.insert("requirement_count".into(), opt(cm.requirement_count));
+        }
+        h.insert("publish_final_grade".into(), cm.publish_final_grade().into());
+
+        // ContextModule#prerequisites filters against Course's non-deleted modules
+        let prereq_ids: Vec<Value> = prereqs
+            .iter()
+            .filter(|p| p.kind == "context_module" && self.rows.module_names.contains_key(&p.id))
+            .map(|p| Value::from(p.id))
+            .collect();
+        h.insert("prerequisite_module_ids".into(), Value::Array(prereq_ids));
+
+        if let Some(prog) = args.progression {
+            h.insert("state".into(), prog.workflow_state.clone().into());
+            h.insert("completed_at".into(), time(prog.completed_at));
+        }
+
+        let can_view_published = self.cm_can(cm.id, "update") || args.can_view_published;
+        if can_view_published {
+            h.insert("published".into(), cm.active().into());
+        }
+
+        let mut tags = self.visible_tags_for_module(cm.id)?;
+        let count = tags.len();
+        h.insert("items_count".into(), (count as i64).into());
+        h.insert(
+            "items_url".into(),
+            Value::String(format!(
+                "{}/api/v1/courses/{}/modules/{}/items",
+                self.origin, cm.context_id, cm.id
+            )),
+        );
+
+        let inc_durations = args.includes.iter().any(|s| s == "estimated_durations");
+        if inc_durations && args.can_have_estimated_time {
+            let mut sum: i64 = 0;
+            for t in &tags {
+                if let Some(s) = self.rows.estimated_duration_secs(t)? {
+                    sum += s;
+                }
+            }
+            h.insert(
+                "estimated_duration".into(),
+                if sum == 0 {
+                    Value::Null
+                } else {
+                    Value::String(format_iso8601_duration(sum))
+                },
+            );
+        }
+
+        let inc_items = args.includes.iter().any(|s| s == "items");
+        if inc_items && count <= MAX_INLINE_ITEMS {
+            if let Some(st) = args.search_term.filter(|s| !s.is_empty()) {
+                let name_matches = cm
+                    .name
+                    .as_deref()
+                    .is_some_and(|n| matches_search_term(n, st));
+                if !name_matches {
+                    tags.retain(|t| {
+                        t.title
+                            .as_deref()
+                            .is_some_and(|title| matches_search_term(title, st))
+                    });
+                    if tags.is_empty() {
+                        return Ok(None);
+                    }
+                }
+            }
+            let item_includes: Vec<String> = args
+                .includes
+                .iter()
+                .filter(|s| s.as_str() == "content_details" || s.as_str() == "estimated_durations")
+                .cloned()
+                .collect();
+            let mut items_out = Vec::with_capacity(tags.len());
+            for tag in tags {
+                let item_json = self.module_item_json(&ModuleItemArgs {
+                    tag_id: tag.id,
+                    module_id: Some(cm.id),
+                    progression: args.progression,
+                    includes: &item_includes,
+                    can_view_published: Some(args.can_view_published),
+                    can_have_estimated_time: args.can_have_estimated_time,
+                    frame_external_urls: args.frame_external_urls,
+                    only: args.only,
+                    for_admin: false,
+                })?;
+                items_out.push(Value::Object(item_json));
+            }
+            h.insert("items".into(), Value::Array(items_out));
+        }
+
+        Ok(Some(h))
+    }
+
+    /// `Api::V1::ContextModule#module_item_json`.
+    pub fn module_item_json(&self, args: &ModuleItemArgs<'_>) -> Json {
+        let tag = self
+            .rows
+            .tags
+            .get(&args.tag_id)
+            .ok_or(Unported("content_tag not loaded"))?;
+        let mid = args
+            .module_id
+            .or(tag.context_module_id)
+            .ok_or(Unported("content_tag missing context_module_id"))?;
+        let cm = self
+            .rows
+            .modules
+            .get(&mid)
+            .ok_or(Unported("context_module not loaded"))?;
+
+        let ct = tag.content_type_str();
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+            .map_err(|_| Unported("context_module completion_requirements yaml"))?;
+
+        // Check `params[:only]` early? No, Rails builds hash then slices, but only needs id, title, type.
+        if let Some(only) = args.only {
+            let mut h = Map::new();
+            h.insert("id".into(), tag.id.into());
+            h.insert("title".into(), opt(tag.title.clone()));
+            if only.iter().any(|s| s == "type") {
+                h.insert("type".into(), self.content_type_class(tag).into());
+            }
+            return Ok(h);
+        }
+
+        let mut h = Map::new();
+        // MODULE_ITEM_JSON_ATTRS = %w[id position title indent] + ContentTag#as_json `methods: :quiz_lti`
+        // DB column order: id, title, position, indent, then method quiz_lti
+        h.insert("id".into(), tag.id.into());
+        h.insert("title".into(), opt(tag.title.clone()));
+        h.insert("position".into(), opt(tag.position));
+        h.insert("indent".into(), tag.indent.unwrap_or(0).into());
+        h.insert("quiz_lti".into(), self.tag_quiz_lti(tag).into());
+        h.insert("type".into(), api_data_type(ct).into());
+        h.insert("module_id".into(), mid.into());
+
+        // html_url
+        if ct != "ContextModuleSubHeader" {
+            let html_url = if ct == "ExternalUrl" && !args.frame_external_urls {
+                format!(
+                    "{}/api/v1/courses/{}/module_item_redirect/{}",
+                    self.origin, cm.context_id, tag.id
+                )
+            } else {
+                format!(
+                    "{}/courses/{}/modules/items/{}",
+                    self.origin, cm.context_id, tag.id
+                )
+            };
+            h.insert("html_url".into(), Value::String(html_url));
+        }
+
+        // content_id
+        if !matches!(ct, "WikiPage" | "ContextModuleSubHeader" | "ExternalUrl") {
+            h.insert("content_id".into(), opt(tag.content_id));
+        }
+
+        // page_url + publish_at (WikiPage only has publish_at)
+        let mut wiki_url_opt: Option<&str> = None;
+        if ct == "WikiPage" {
+            let cid = tag.content_id.ok_or(Unported("wiki_page tag missing content_id"))?;
+            let wp = self
+                .rows
+                .wiki_pages
+                .get(&cid)
+                .ok_or(Unported("wiki_page not loaded"))?;
+            if wp.current_lookup_id.is_some() {
+                return Err(Unported("wiki_page permanent_page_links lookup"));
+            }
+            let url = wp.url.as_deref().unwrap_or("");
+            wiki_url_opt = Some(url);
+            h.insert("page_url".into(), Value::String(url.to_string()));
+            h.insert("publish_at".into(), time(wp.publish_at));
+        }
+
+        // url (API endpoint)
+        let api_url = match ct {
+            "Quizzes::Quiz" | "Quiz" => {
+                let cid = tag.content_id.ok_or(Unported("quiz tag missing content_id"))?;
+                Some(format!(
+                    "{}/api/v1/courses/{}/quizzes/{}",
+                    self.origin, cm.context_id, cid
+                ))
+            }
+            "DiscussionTopic" => {
+                let cid = tag
+                    .content_id
+                    .ok_or(Unported("discussion tag missing content_id"))?;
+                Some(format!(
+                    "{}/api/v1/courses/{}/discussion_topics/{}",
+                    self.origin, cm.context_id, cid
+                ))
+            }
+            "Assignment" => {
+                let cid = tag
+                    .content_id
+                    .ok_or(Unported("assignment tag missing content_id"))?;
+                Some(format!(
+                    "{}/api/v1/courses/{}/assignments/{}",
+                    self.origin, cm.context_id, cid
+                ))
+            }
+            "WikiPage" => {
+                let page_url = wiki_url_opt.unwrap_or("");
+                Some(format!(
+                    "{}/api/v1/courses/{}/pages/{}",
+                    self.origin, cm.context_id, page_url
+                ))
+            }
+            "Attachment" => {
+                let cid = tag
+                    .content_id
+                    .ok_or(Unported("attachment tag missing content_id"))?;
+                Some(format!(
+                    "{}/api/v1/courses/{}/files/{}",
+                    self.origin, cm.context_id, cid
+                ))
+            }
+            "ContextExternalTool" => {
+                let base = format!(
+                    "{}/api/v1/courses/{}/external_tools/sessionless_launch",
+                    self.origin, cm.context_id
+                );
+                let tool = tag
+                    .content_id
+                    .and_then(|cid| self.rows.external_tools.get(&cid));
+                let query = if let Some(t) = tool {
+                    if t.tool_id.is_some() {
+                        let u = tag.url.as_deref().or(t.url.as_deref()).unwrap_or("");
+                        format!("id={}&url={}", t.id, rails_query_escape(u))
+                    } else if tag.content_id.is_some() {
+                        format!("launch_type=module_item&module_item_id={}", tag.id)
+                    } else {
+                        let u = tag.url.as_deref().or(t.url.as_deref()).unwrap_or("");
+                        format!("url={}", rails_query_escape(u))
+                    }
+                } else {
+                    match tag.url.as_deref() {
+                        Some(u) => format!("url={}", rails_query_escape(u)),
+                        None => "url=".to_string(),
+                    }
+                };
+                Some(format!("{base}?{query}"))
+            }
+            _ => None,
+        };
+        if let Some(u) = api_url {
+            h.insert("url".into(), Value::String(u));
+        }
+
+        if matches!(ct, "ExternalUrl" | "ContextExternalTool") {
+            h.insert("external_url".into(), opt(tag.url.clone()));
+            h.insert("new_tab".into(), opt(tag.new_tab));
+        }
+
+        // completion_requirement
+        if let Some(criterion) = reqs.iter().find(|r| r.id == tag.id) {
+            let mut ch = Map::new();
+            ch.insert("type".into(), criterion.kind.clone().into());
+            if criterion.kind == "min_score" {
+                ch.insert("min_score".into(), float_or_null(criterion.min_score));
+            }
+            if criterion.kind == "min_percentage" {
+                ch.insert(
+                    "min_percentage".into(),
+                    float_or_null(criterion.min_percentage),
+                );
+            }
+            if let Some(prog) = args.progression {
+                let met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
+                    .map_err(|_| Unported("progression requirements_met yaml"))?;
+                let completed = met
+                    .iter()
+                    .any(|r| r.id == tag.id && r.kind == criterion.kind);
+                ch.insert("completed".into(), completed.into());
+            }
+            h.insert("completion_requirement".into(), Value::Object(ch));
+        }
+
+        // published & unpublishable
+        let can_view_published = args
+            .can_view_published
+            .unwrap_or_else(|| self.cm_can(cm.id, "update"));
+        if can_view_published {
+            h.insert("published".into(), tag.active().into());
+            h.insert("unpublishable".into(), self.module_item_unpublishable(tag).into());
+        }
+
+        // content_details
+        if args.includes.iter().any(|s| s == "content_details") {
+            let details = self.content_details(tag, cm, args.for_admin)?;
+            h.insert("content_details".into(), Value::Object(details));
+        }
+
+        // estimated_duration
+        if args.can_have_estimated_time
+            && args.includes.iter().any(|s| s == "estimated_durations")
+        {
+            let dur = match self.rows.estimated_duration_secs(tag)? {
+                Some(s) if s != 0 => Value::String(format_iso8601_duration(s)),
+                _ => Value::Null,
+            };
+            h.insert("estimated_duration".into(), dur);
+        }
+
+        // mastery_paths
+        if args.includes.iter().any(|s| s == "mastery_paths") {
+            return Err(Unported("module_item_json mastery_paths"));
+        }
+
+        Ok(h)
+    }
+
+    /// `Api::V1::ContextModule#content_details(content_tag, current_user, opts)`.
+    pub fn content_details(
+        &self,
+        tag: &ContentTagRow,
+        cm: &ContextModuleRow,
+        for_admin: bool,
+    ) -> Json {
+        let mut details = Map::new();
+        let ct = tag.content_type_str();
+        match ct {
+            "Assignment" => {
+                let cid = tag
+                    .content_id
+                    .ok_or(Unported("assignment tag missing content_id"))?;
+                let av = self
+                    .assignment_view
+                    .as_ref()
+                    .ok_or(Unported("assignment_view not provided"))?;
+                let a = av
+                    .rows
+                    .assignments
+                    .get(&cid)
+                    .ok_or(Unported("assignment not loaded"))?;
+                // Reuse assignment_json's overridden dates via assignment_json? Even better:
+                // check if assignment has overrides; if none, use base fields directly, else use
+                // assignment_json with minimal fields or delegate to assignment_lock_info.
+                let has_overrides = av
+                    .rows
+                    .overrides
+                    .iter()
+                    .any(|o| o.assignment_id == Some(cid) && o.workflow_state == "active");
+                let (due_at, unlock_at, lock_at) = if !has_overrides {
+                    (a.due_at, a.unlock_at, a.lock_at)
+                } else {
+                    // Use assignment_json to get exact overridden_for dates (reusing existing serializer)
+                    let aj = av.assignment_json(&crate::assignment::AssignmentArgs {
+                        assignment: cid,
+                        include_discussion_topic: false,
+                        override_dates: true,
+                        ..Default::default()
+                    })?;
+                    let parse_t = |k: &str| {
+                        aj.get(k)
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok())
+                    };
+                    (parse_t("due_at"), parse_t("unlock_at"), parse_t("lock_at"))
+                };
+                if let Some(d) = due_at {
+                    details.insert("due_at".into(), time(Some(d)));
+                }
+                if let Some(u) = unlock_at {
+                    details.insert("unlock_at".into(), time(Some(u)));
+                }
+                if let Some(l) = lock_at {
+                    details.insert("lock_at".into(), time(Some(l)));
+                }
+                if let Some(pp) = a.points_possible {
+                    details.insert("points_possible".into(), float_or_null(Some(pp)));
+                }
+                if !for_admin {
+                    let lock_info = av.assignment_lock_info(a)?;
+                    locked_json(
+                        &mut details,
+                        lock_info.as_ref(),
+                        "assignment",
+                        Some(cm.context_id),
+                        self.origin,
+                        self.now,
+                    )?;
+                }
+            }
+            "Attachment" => {
+                let cid = tag
+                    .content_id
+                    .ok_or(Unported("attachment tag missing content_id"))?;
+                let att = self
+                    .rows
+                    .attachments
+                    .get(&cid)
+                    .ok_or(Unported("attachment not loaded"))?;
+                if att.usage_rights_id.is_some() {
+                    return Err(Unported("content_details attachment usage_rights"));
+                }
+                if att.locked == Some(true) {
+                    details.insert("locked".into(), Value::Bool(true));
+                }
+                if att.hidden == Some(true) {
+                    details.insert("hidden".into(), Value::Bool(true));
+                }
+                if let Some(dn) = att.display_name.as_deref() {
+                    details.insert("display_name".into(), Value::String(dn.to_string()));
+                }
+                if let Some(u) = att.unlock_at {
+                    details.insert("unlock_at".into(), time(Some(u)));
+                }
+                if let Some(l) = att.lock_at {
+                    details.insert("lock_at".into(), time(Some(l)));
+                }
+                if !for_admin {
+                    if crate::attachment::is_thumbnailable(att.content_type.as_deref()) {
+                        return Err(Unported("content_details attachment thumbnail_url"));
+                    }
+                    details.insert("thumbnail_url".into(), Value::Null);
+                    // Check file lock (attachment locked/hidden/unlock_at/lock_at or module lock)
+                    if att.locked == Some(true)
+                        || att.hidden == Some(true)
+                        || att.unlock_at.is_some()
+                        || att.lock_at.is_some()
+                        || att.folder_id.is_some()
+                    {
+                        // Delegate complex attachment lock_info if potentially locked for non-admin
+                        if !self.cm_can(cm.id, "read_as_admin") {
+                            return Err(Unported("content_details attachment lock_for non-admin"));
+                        }
+                    }
+                    let lock_info = if self.cm_can(cm.id, "read_as_admin") {
+                        None
+                    } else {
+                        self.content_tag_lock_info(tag, cm)?
+                    };
+                    locked_json(
+                        &mut details,
+                        lock_info.as_ref(),
+                        "file",
+                        Some(cm.context_id),
+                        self.origin,
+                        self.now,
+                    )?;
+                }
+            }
+            "WikiPage" => {
+                let cid = tag
+                    .content_id
+                    .ok_or(Unported("wiki_page tag missing content_id"))?;
+                let wp = self
+                    .rows
+                    .wiki_pages
+                    .get(&cid)
+                    .ok_or(Unported("wiki_page not loaded"))?;
+                if wp.assignment_id.is_some() || wp.only_visible_to_overrides {
+                    return Err(Unported("content_details wiki_page overrides/graded"));
+                }
+                if let Some(u) = wp.unlock_at {
+                    details.insert("unlock_at".into(), time(Some(u)));
+                }
+                if let Some(l) = wp.lock_at {
+                    details.insert("lock_at".into(), time(Some(l)));
+                }
+                if !for_admin {
+                    let lock_info = if self.cm_can(cm.id, "read_as_admin") {
+                        None
+                    } else if wp.unlock_at.is_some_and(|u| u > self.now)
+                        || wp.lock_at.is_some_and(|l| l < self.now)
+                        || wp.could_be_locked == Some(true)
+                    {
+                        return Err(Unported("content_details wiki_page locked_for non-admin"));
+                    } else {
+                        None
+                    };
+                    locked_json(
+                        &mut details,
+                        lock_info.as_ref(),
+                        "page",
+                        Some(cm.context_id),
+                        self.origin,
+                        self.now,
+                    )?;
+                }
+            }
+            "Quizzes::Quiz" | "Quiz" | "DiscussionTopic" => {
+                return Err(Unported("content_details for quiz/discussion"));
+            }
+            _ => {
+                // SubHeader, ExternalUrl, ContextExternalTool: lock_item = content_tag
+                if !for_admin {
+                    let lock_info = self.content_tag_lock_info(tag, cm)?;
+                    locked_json(
+                        &mut details,
+                        lock_info.as_ref(),
+                        "",
+                        Some(cm.context_id),
+                        self.origin,
+                        self.now,
+                    )?;
+                }
+            }
+        }
+        Ok(details)
+    }
+
+    fn content_tag_lock_info(
+        &self,
+        tag: &ContentTagRow,
+        cm: &ContextModuleRow,
+    ) -> Result<Option<LockInfo>, Unported> {
+        if cm.deleted() {
+            return Ok(None);
+        }
+        if self.cm_can(cm.id, "read_as_admin") {
+            return Ok(None);
+        }
+        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
+            .map_err(|_| Unported("context_module prerequisites yaml"))?;
+        let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+            .map_err(|_| Unported("context_module completion_requirements yaml"))?;
+        let to_be_unlocked = cm.unlock_at.is_some_and(|u| u > self.now);
+        let active_prereqs = prereqs
+            .iter()
+            .any(|p| p.kind == "context_module" && self.rows.module_names.contains_key(&p.id));
+        let simple_available = cm.active()
+            && !to_be_unlocked
+            && !active_prereqs
+            && (reqs.is_empty() || !cm.require_sequential_progress.unwrap_or(false));
+        if simple_available {
+            return Ok(None);
+        }
+        if !cm.active() {
+            return Ok(Some(LockInfo {
+                asset_string: format!("context_module_{}", cm.id),
+                unlock_at: None,
+                lock_at: None,
+                can_view: None,
+                context_module: Some(ContextModuleLock {
+                    id: cm.id,
+                    name: cm.name.clone(),
+                    context_type: cm.context_type.clone(),
+                    context_id: cm.context_id,
+                    workflow_state: cm.workflow_state.clone(),
+                    unlock_at: cm.unlock_at,
+                }),
+                manually_locked: None,
+                missing_permission: None,
+            }));
+        }
+        // Module is active but has unlock_at / prerequisites / sequential progress:
+        // progression evaluation may be needed, hand to Rails to avoid stale progression diffs.
+        Err(Unported("content_tag locked_for progression check"))
+    }
+
+    fn tag_quiz_lti(&self, tag: &ContentTagRow) -> bool {
+        if tag.content_type_str() != "Assignment" {
+            return false;
+        }
+        tag.content_id
+            .and_then(|cid| self.rows.assignments_basic.get(&cid))
+            .is_some_and(|a| a.quiz_lti)
+    }
+
+    fn content_type_class(&self, tag: &ContentTagRow) -> String {
+        match tag.content_type_str() {
+            "Assignment" => {
+                if let Some(a) = tag
+                    .content_id
+                    .and_then(|cid| self.rows.assignments_basic.get(&cid))
+                {
+                    if a.submission_types.as_deref() == Some("online_quiz") {
+                        return "quiz".into();
+                    }
+                    if a.submission_types.as_deref() == Some("discussion_topic") {
+                        return "discussion_topic".into();
+                    }
+                    if a.quiz_lti {
+                        return "lti-quiz".into();
+                    }
+                }
+                "assignment".into()
+            }
+            "Quizzes::Quiz" | "Quiz" => "quiz".into(),
+            "WikiPage" => "wiki_page".into(),
+            "DiscussionTopic" => "discussion_topic".into(),
+            "Attachment" => "attachment".into(),
+            "ContextExternalTool" => "context_external_tool".into(),
+            "ExternalUrl" => "external_url".into(),
+            "ContextModuleSubHeader" => "context_module_sub_header".into(),
+            other => other.to_ascii_lowercase(),
+        }
+    }
+
+    /// `ContextModulesHelper#module_item_unpublishable?(item)`.
+    pub fn module_item_unpublishable(&self, tag: &ContentTagRow) -> bool {
+        let Some(cid) = tag.content_id else {
+            return true;
+        };
+        match tag.content_type_str() {
+            "Assignment" => !self.rows.assignment_ids_with_subs.contains(&cid),
+            "WikiPage" => {
+                let Some(wp) = self.rows.wiki_pages.get(&cid) else {
+                    return true;
+                };
+                match self.rows.wiki_front_pages.get(&wp.wiki_id) {
+                    Some(fp) => wp.url.as_deref() != Some(fp.as_str()),
+                    None => true,
+                }
+            }
+            "Attachment" => {
+                let Some(att) = self.rows.attachments.get(&cid) else {
+                    return true;
+                };
+                if att.locked == Some(true) {
+                    return false;
+                }
+                let file_state = att.file_state.as_deref().unwrap_or("available");
+                let has_complex = file_state != "available"
+                    || att.lock_at.is_some()
+                    || att.unlock_at.is_some()
+                    || att
+                        .visibility_level
+                        .as_deref()
+                        .is_some_and(|v| !v.is_empty() && v != "inherit");
+                !has_complex
+            }
+            "DiscussionTopic" => {
+                let Some(dt) = self.rows.discussions.get(&cid) else {
+                    return true;
+                };
+                if let Some(aid) = dt.assignment_id {
+                    !self.rows.assignment_ids_with_subs.contains(&aid)
+                } else {
+                    !self.rows.discussion_ids_with_entries.contains(&cid)
+                }
+            }
+            "Quizzes::Quiz" | "Quiz" => {
+                if self.rows.quiz_ids_with_subs.contains(&cid) {
+                    return false;
+                }
+                if let Some(q) = self.rows.quizzes.get(&cid) {
+                    if let Some(aid) = q.assignment_id {
+                        return !self.rows.assignment_ids_with_subs.contains(&aid);
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+}
+
+/// `Api::V1::ModuleAssignmentOverride#module_assignment_overrides_json`.
+pub fn module_assignment_overrides_json(
+    overrides: &[mdb::ModuleOverrideRow],
+    override_students: &HashMap<i64, Vec<i64>>,
+    visible_user_ids: &HashSet<i64>,
+    user_names: &HashMap<i64, Option<String>>,
+    section_names: &HashMap<i64, String>,
+    group_non_collab: &HashMap<i64, bool>,
+) -> Vec<Value> {
+    overrides
+        .iter()
+        .map(|o| {
+            let mut m = Map::new();
+            m.insert("id".into(), o.id.into());
+            m.insert("context_module_id".into(), opt(o.context_module_id));
+            m.insert("title".into(), opt(o.title.clone()));
+            match o.set_type.as_str() {
+                "ADHOC" => {
+                    let sids = override_students
+                        .get(&o.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[]);
+                    // Preserve deduplicated visible student ids
+                    let mut seen = BTreeSet::new();
+                    let students: Vec<Value> = sids
+                        .iter()
+                        .copied()
+                        .filter(|uid| visible_user_ids.contains(uid) && seen.insert(*uid))
+                        .map(|uid| {
+                            let mut sm = Map::new();
+                            sm.insert("id".into(), uid.into());
+                            sm.insert(
+                                "name".into(),
+                                opt(user_names.get(&uid).and_then(|n| n.clone())),
+                            );
+                            Value::Object(sm)
+                        })
+                        .collect();
+                    m.insert("students".into(), Value::Array(students));
+                }
+                "CourseSection" => {
+                    if let Some(sid) = o.set_id {
+                        let mut cm = Map::new();
+                        cm.insert("id".into(), sid.into());
+                        cm.insert("name".into(), opt(section_names.get(&sid).cloned()));
+                        m.insert("course_section".into(), Value::Object(cm));
+                    }
+                }
+                "Group" => {
+                    if let Some(gid) = o.set_id {
+                        let mut gm = Map::new();
+                        gm.insert("id".into(), gid.into());
+                        gm.insert(
+                            "non_collaborative".into(),
+                            group_non_collab.get(&gid).copied().unwrap_or(false).into(),
+                        );
+                        m.insert("group".into(), Value::Object(gm));
+                    }
+                }
+                _ => {}
+            }
+            Value::Object(m)
+        })
+        .collect()
+}
+
+fn float_or_null(v: Option<f64>) -> Value {
+    match v {
+        Some(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+/// Case-insensitive substring match for `SearchTermHelper#matches_attribute?`.
+pub fn matches_search_term(haystack: &str, needle: &str) -> bool {
+    let n = needle.trim().to_lowercase();
+    if n.is_empty() {
+        return true;
+    }
+    let h = haystack.to_lowercase();
+    n.split_whitespace().all(|tok| h.contains(tok))
+}
+
+/// Matches Ruby `CGI.escape` used by `Hash#to_query`.
+fn rails_query_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                use std::fmt::Write;
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Helper to check whether `viewer` has `read_as_admin` on `course_id`.
+pub fn course_read_as_admin(p: &Policy<'_>, course_id: i64, viewer: Option<i64>) -> bool {
+    p.grants(
+        &p.facts.courses[&CourseId(course_id)],
+        viewer.map(UserId),
+        "read_as_admin",
+    )
+}
