@@ -134,7 +134,7 @@ fn term_web_json(t: &TermRow, overrides: Option<&[TermOverrideRow]>, with_extras
         let list = overrides.unwrap_or(&[]).iter().map(override_web_json).collect();
         m.insert("enrollment_dates_overrides".into(), Value::Array(list));
     }
-    Value::Object(m)
+    json!({"enrollment_term": Value::Object(m)})
 }
 
 fn override_web_json(o: &TermOverrideRow) -> Value {
