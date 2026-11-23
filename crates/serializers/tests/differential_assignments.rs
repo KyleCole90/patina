@@ -348,6 +348,35 @@ struct Tally {
     mismatched: Vec<String>,
 }
 
+/// Byte equality, except `assignment_visibility`: Rails builds it with
+/// `students_with_visibility.pluck(:id)` and no ORDER BY, so its order is
+/// whatever plan Postgres picks and isn't stable even between Rails runs.
+fn same_json(rust: &str, ruby: &str) -> bool {
+    fn canon(v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                for (k, x) in m.iter_mut() {
+                    match x {
+                        Value::Array(a) if k == "assignment_visibility" => a.sort_by_key(|e| e.to_string()),
+                        _ => canon(x),
+                    }
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(canon),
+            _ => {}
+        }
+    }
+    if rust == ruby {
+        return true;
+    }
+    let (Ok(mut a), Ok(mut b)) = (serde_json::from_str::<Value>(rust), serde_json::from_str::<Value>(ruby)) else {
+        return false;
+    };
+    canon(&mut a);
+    canon(&mut b);
+    a == b
+}
+
 async fn compare(s: &Setup, tamper: bool, limit_per_kind: usize) -> BTreeMap<String, Tally> {
     let mut by_kind: BTreeMap<String, Tally> = BTreeMap::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -359,7 +388,7 @@ async fn compare(s: &Setup, tamper: bool, limit_per_kind: usize) -> BTreeMap<Str
         *n += 1;
         let t = by_kind.entry(c.kind.clone()).or_default();
         match rebuild(s, c, tamper).await {
-            Ok(body) if body == c.json => t.matched += 1,
+            Ok(body) if same_json(&body, &c.json) => t.matched += 1,
             Ok(body) => t.mismatched.push(format!(
                 "viewer={:?} string_ids={} args={}\n  ruby {}\n  rust {}",
                 c.viewer, c.string_ids, c.args, c.json, body
