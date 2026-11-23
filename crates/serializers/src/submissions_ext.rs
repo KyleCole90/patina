@@ -1291,3 +1291,13 @@ fn can_read_submission_user_name(
         || s.user_id == viewer
         || av.view.course_can(a.context_id, "view_all_grades")
 }
+
+/// Public wrapper exposing `AssignmentView::assignment_post_manually` to `canvas-web`.
+pub fn assignment_post_manually(av: &AssignmentView<'_>, a: &adb::Assignment) -> bool {
+    av.assignment_post_manually(a)
+}
+
+/// Public wrapper exposing `AssignmentView::assignment_anonymize_students` to `canvas-web`.
+pub fn assignment_anonymize_students(av: &AssignmentView<'_>, a: &adb::Assignment) -> bool {
+    av.assignment_anonymize_students(a)
+}

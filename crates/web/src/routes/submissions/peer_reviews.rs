@@ -1,0 +1,643 @@
+//! `PeerReviewsApiController`:
+//! - `GET /api/v1/{courses,sections}/:id/assignments/:assignment_id/peer_reviews`
+//! - `GET /api/v1/{courses,sections}/:id/assignments/:assignment_id/submissions/:submission_id/peer_reviews`
+//! - `POST /api/v1/{courses,sections}/:id/assignments/:assignment_id/submissions/:submission_id/peer_reviews`
+//! - `DELETE /api/v1/{courses,sections}/:id/assignments/:assignment_id/submissions/:submission_id/peer_reviews`
+//! - `POST /api/v1/courses/:course_id/assignments/:assignment_id/allocate`
+
+use std::collections::BTreeSet;
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_db::submissions_rows as sdb;
+use canvas_policy::coursework_facts::CourseworkScope;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{CourseId, UserId};
+use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
+use canvas_serializers::submissions_ext::{
+    SubmissionExtrasNeed, SubmissionExtrasRows, assessment_request_json,
+};
+use serde_json::{Value, json};
+
+use super::{
+    StudentScopeKind, SubPerm, has_str, includes_param, parse_local_id, resolve_course_or_section,
+    sub_encryption_key, sub_jwt_key, unique_user_ids, visible_student_enrollments,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback};
+use crate::routes::courses::{
+    Outcome, accept_language, english, english_context, require_user, unauthorized, view,
+};
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+pub(super) async fn course_index(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        index_action(call, Some(course_id), None, assignment_id, None, lang)
+    })
+    .await
+}
+
+pub(super) async fn section_index(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        index_action(call, None, Some(section_id), assignment_id, None, lang)
+    })
+    .await
+}
+
+pub(super) async fn course_submission_index(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        index_action(
+            call,
+            Some(course_id),
+            None,
+            assignment_id,
+            Some(submission_id),
+            lang,
+        )
+    })
+    .await
+}
+
+pub(super) async fn section_submission_index(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        index_action(
+            call,
+            None,
+            Some(section_id),
+            assignment_id,
+            Some(submission_id),
+            lang,
+        )
+    })
+    .await
+}
+
+pub(super) async fn course_create(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, Some(course_id), None, assignment_id, submission_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn section_create(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, None, Some(section_id), assignment_id, submission_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn course_destroy(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        destroy_action(call, Some(course_id), None, assignment_id, submission_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn section_destroy(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        destroy_action(call, None, Some(section_id), assignment_id, submission_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn allocate(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        allocate_action(call, course_id, assignment_id, lang)
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// 1. `peer_reviews_api#index`
+// ---------------------------------------------------------------------------
+
+async fn index_action(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: Option<String>,
+    raw_asg: String,
+    raw_sub: Option<String>,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+        .await?
+    {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let sub_filter = match raw_sub {
+        Some(ref s) => parse_local_id(s)?,
+        None => None,
+    };
+
+    // Check `@assignment.grants_any_right?(@current_user, session, :grade)`
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let cw = CourseworkScope {
+        assignments: vec![asg.id],
+        ..CourseworkScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &cw, None).await?;
+    let can_grade = perm
+        .ask(|p| {
+            p.facts
+                .coursework
+                .assignments
+                .get(&asg.id)
+                .is_some_and(|pa| p.grants(pa, Some(UserId(viewer)), "grade"))
+        })
+        .await?;
+
+    let assessee_filter = if can_grade { None } else { Some(viewer) };
+    let ars = sdb::assessment_requests_for_assignment(pool, asg.id, sub_filter, assessee_filter)
+        .await?;
+
+    if ars.is_empty() {
+        return Ok(call.json(Value::Array(vec![])));
+    }
+
+    let includes = includes_param(&call.params);
+    let rendered =
+        render_assessment_requests(&call, ctx.course.id, asg.id, &ars, &includes, domain_root, now)
+            .await?;
+    Ok(call.json(Value::Array(rendered)))
+}
+
+// ---------------------------------------------------------------------------
+// 2. `peer_reviews_api#create`
+// ---------------------------------------------------------------------------
+
+async fn create_action(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: Option<String>,
+    raw_asg: String,
+    raw_sub: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+        .await?
+    {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(sub_id) = parse_local_id(&raw_sub)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some((_, student_id)) = sdb::submission_by_id_in_assignment(pool, asg.id, sub_id).await?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(raw_reviewer) = call.params.get("user_id") else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(reviewer_id) = parse_local_id(raw_reviewer)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    // Check `peer_review_assets`: both reviewer & student must be in `students_visible_to(viewer)`
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let cw = CourseworkScope {
+        assignments: vec![asg.id],
+        ..CourseworkScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &cw, None).await?;
+    let (can_grade, is_acct_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            let g = p
+                .facts
+                .coursework
+                .assignments
+                .get(&asg.id)
+                .is_some_and(|pa| p.grants(pa, me, "grade"));
+            let adm = p.grants(c, me, "read_as_admin") || p.grants(c, me, "manage_admin_users");
+            (g, adm)
+        })
+        .await?;
+
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let vis = visible_student_enrollments(
+        &all_enrolls,
+        viewer,
+        is_acct_admin,
+        None,
+        StudentScopeKind::Current,
+    );
+    let vis_ids = unique_user_ids(&vis);
+    if !vis_ids.contains(&reviewer_id) || !vis_ids.contains(&student_id) {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    if reviewer_id == student_id {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": { "base": "Create failed" } }),
+        )));
+    }
+    if !can_grade {
+        return Ok(unauthorized(&call));
+    }
+
+    // `assign_peer_review` calls `send_reminder!` (BroadcastPolicy) + `on_create_send_to_streams`.
+    // Hand the actual creation to Rails so notifications and stream items stay exact.
+    Err(Fallback("peer_reviews#create sends reminder and stream item"))
+}
+
+// ---------------------------------------------------------------------------
+// 3. `peer_reviews_api#destroy`
+// ---------------------------------------------------------------------------
+
+async fn destroy_action(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: Option<String>,
+    raw_asg: String,
+    raw_sub: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+        .await?
+    {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(sub_id) = parse_local_id(&raw_sub)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some((_, student_id)) = sdb::submission_by_id_in_assignment(pool, asg.id, sub_id).await?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(raw_reviewer) = call.params.get("user_id") else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(reviewer_id) = parse_local_id(raw_reviewer)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let cw = CourseworkScope {
+        assignments: vec![asg.id],
+        ..CourseworkScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &cw, None).await?;
+    let (can_grade, is_acct_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            let g = p
+                .facts
+                .coursework
+                .assignments
+                .get(&asg.id)
+                .is_some_and(|pa| p.grants(pa, me, "grade"));
+            let adm = p.grants(c, me, "read_as_admin") || p.grants(c, me, "manage_admin_users");
+            (g, adm)
+        })
+        .await?;
+
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let vis = visible_student_enrollments(
+        &all_enrolls,
+        viewer,
+        is_acct_admin,
+        None,
+        StudentScopeKind::Current,
+    );
+    let vis_ids = unique_user_ids(&vis);
+    if !vis_ids.contains(&reviewer_id) || !vis_ids.contains(&student_id) {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    if !can_grade {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(ar) = sdb::assessment_request_by_keys(pool, sub_id, reviewer_id, student_id).await?
+    else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": { "base": "Delete failed" } }),
+        )));
+    };
+
+    // If completed and linked to a peer_review_sub_assignment, after_destroy updates the peer review submission.
+    if ar.peer_review_sub_assignment_id.is_some() && ar.workflow_state == "completed" {
+        return Err(Fallback(
+            "peer_reviews#destroy completed peer_review_sub_assignment update",
+        ));
+    }
+
+    let rendered =
+        render_assessment_requests(&call, ctx.course.id, asg.id, &[ar.clone()], &[], domain_root, now)
+            .await?;
+    sdb::delete_assessment_request(pool, ar.id).await?;
+
+    Ok(call.json(rendered.into_iter().next().unwrap_or(Value::Null)))
+}
+
+// ---------------------------------------------------------------------------
+// 4. `peer_reviews_api#allocate`
+// ---------------------------------------------------------------------------
+
+async fn allocate_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    // Fast-path all validation rejections (403/400) in Rust; actual allocation creates
+    // AssessmentRequests with reminders & streams, so hand the write path to Rails.
+    let need = AssignmentNeed {
+        course: Some(ctx.course.id),
+        assignments: vec![asg.id],
+        users: vec![viewer],
+        viewer: Some(viewer),
+        ..AssignmentNeed::default()
+    };
+    let arows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let (gs, cw) = arows.policy_scopes(Some(viewer), domain_root);
+    let mut perm = SubPerm::load(&call, &gs, &cw, None).await?;
+
+    let ek = sub_encryption_key(&call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let (visible, flag_on) = perm
+        .ask(|p| {
+            let v = view(&call, p, &arows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &arows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            let a = &arows.assignments[&asg.id];
+            let vis = av.assignment_visible_to_user(a, Some(viewer));
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let fl = p.feature_enabled(c.account, "peer_review_allocation_and_grading");
+            (vis, fl)
+        })
+        .await?;
+
+    if !visible {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "errors": { "base": "Assignment is not assigned to you" } }),
+        )));
+    }
+    if !flag_on {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "errors": { "base": "Peer review allocation and grading feature is not enabled" } }),
+        )));
+    }
+    if !asg.peer_reviews {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "errors": { "base": "Assignment does not have peer reviews enabled" } }),
+        )));
+    }
+
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let active_student = all_enrolls.iter().any(|e| {
+        e.user_id == viewer && e.kind == "StudentEnrollment" && e.workflow_state == "active"
+    });
+    if !active_student {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "errors": { "base": "You cannot receive new peer review allocations because your enrollment is not active" } }),
+        )));
+    }
+
+    let existing = sdb::assessment_requests_for_assessor_in_assignment(pool, asg.id, viewer).await?;
+    if let Some(limit) = asg.peer_review_count {
+        if existing.len() as i32 >= limit {
+            // Check submission / lock errors first only if needed; hand remaining validation + allocation to Rails
+            // so error precedence (not_submitted vs locked vs limit_reached) stays 100% identical.
+            return Err(Fallback("peer_reviews#allocate validation/write"));
+        }
+    }
+
+    Err(Fallback("peer_reviews#allocate creates assessment requests with reminders"))
+}
+
+// ---------------------------------------------------------------------------
+// Helper: batch render `assessment_requests_json`
+// ---------------------------------------------------------------------------
+
+async fn render_assessment_requests(
+    call: &Call,
+    course_id: i64,
+    asg_id: i64,
+    ars: &[sdb::AssessmentRequestRow],
+    includes: &[String],
+    domain_root: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<Vec<Value>, Fallback> {
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    let pool = call.ctx.app.db.default_pool();
+
+    let sub_ids: Vec<i64> = ars
+        .iter()
+        .map(|a| a.asset_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut user_ids: Vec<i64> = ars
+        .iter()
+        .flat_map(|a| [a.user_id, a.assessor_id])
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: vec![asg_id],
+        submissions: sub_ids.clone(),
+        users: user_ids.clone(),
+        viewer,
+        ..AssignmentNeed::default()
+    };
+    let tmp_rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+
+    let extras_need = SubmissionExtrasNeed {
+        submissions: sub_ids,
+        assignments: vec![asg_id],
+        include_comments: has_str(includes, "submission_comments"),
+        include_attachments: has_str(includes, "submission_comments"),
+        viewer,
+        ..SubmissionExtrasNeed::default()
+    };
+    let extras =
+        SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root).await?;
+
+    let rows = if extras.extra_user_ids.is_empty() {
+        tmp_rows
+    } else {
+        user_ids.extend(extras.extra_user_ids.iter().copied());
+        let mut need2 = need;
+        need2.users = user_ids;
+        AssignmentRows::load(pool, &need2, domain_root, now).await?
+    };
+
+    let (gscope, cw_scope) = rows.policy_scopes(viewer, domain_root);
+    let fscope = extras.files_scope(viewer, domain_root);
+    let mut perm = SubPerm::load(call, &gscope, &cw_scope, Some(&fscope)).await?;
+
+    let ek = sub_encryption_key(call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let out = perm
+        .ask(|p| {
+            let v = view(call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            let a = &rows.assignments[&asg_id];
+            let mut arr = Vec::with_capacity(ars.len());
+            for ar in ars {
+                let s = &rows.submissions[&ar.asset_id];
+                arr.push(Value::Object(assessment_request_json(
+                    &av, &extras, ar, s, a, includes,
+                )?));
+            }
+            Ok::<_, canvas_serializers::Unported>(arr)
+        })
+        .await??;
+
+    Ok(out)
+}

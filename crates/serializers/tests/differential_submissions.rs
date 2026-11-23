@@ -25,6 +25,9 @@ use canvas_web::api::Encoding;
 use serde_json::Value;
 use sqlx::PgPool;
 
+const TEST_ENC_KEY: &str = "facdd3a131ddd8988b14f6e4e01039c93cfa0160";
+const TEST_JWT_KEY: &str = "68ddd5576efad4bc90eed3ab0543a1112b0f51ec9425573a80a96cbc4a9e12b6";
+
 struct Flags<'r> {
     registry: &'r Registry,
     known: HashMap<(AccountId, String), (bool, bool)>,
@@ -173,7 +176,7 @@ async fn run_case(
     let fscope = extras.files_scope(c.viewer, domain_root);
     let mut facts = load_groups(pool, &gscope).await.unwrap();
     coursework_facts::load(pool, &mut facts, &cw_scope).await.unwrap();
-    load_files(pool, &mut facts, &fscope).await.unwrap();
+    facts.files = load_files(pool, &fscope).await.unwrap().files;
 
     let env = Env {
         pool,
@@ -200,6 +203,8 @@ async fn run_case(
         let av = AssignmentView {
             view: &view,
             rows: &rows,
+            encryption_key: TEST_ENC_KEY,
+            jwt_key: TEST_JWT_KEY,
         };
         let res = match c.kind.as_str() {
             "submission" => full_submission_json(
@@ -234,21 +239,19 @@ async fn run_case(
             break res?;
         }
         for (aid, fname) in missed {
-            let ev = canvas_flags::evaluate(&env, Target::Account(aid.0), &fname)
-                .await
-                .unwrap();
-            known.insert((aid, fname), (ev.enabled, ev.allowed));
+            let t = Target::account(&env, aid.0).await.unwrap();
+            let ev = (
+                env.feature_enabled(&t, &fname).await.unwrap(),
+                env.feature_allowed(&t, &fname).await.unwrap(),
+            );
+            known.insert((aid, fname), ev);
         }
     };
 
-    let enc = if c.string_ids {
-        Encoding::StringIds
-    } else {
-        Encoding::Normal
+    let enc = Encoding {
+        string_ids: c.string_ids,
     };
-    let mut v = Value::Object(json_map);
-    enc.apply(&mut v);
-    Ok(serde_json::to_string(&v).unwrap())
+    Ok(enc.encode(Value::Object(json_map)))
 }
 
 #[tokio::test]
@@ -260,7 +263,7 @@ async fn matches_rails_and_catches_tampering() {
     let cases_dir = std::env::var("CANVAS_SUBMISSIONS_SER_CASES").expect("CASES env");
     let pool = PgPool::connect(&url).await.expect("connect db");
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let reg = Registry::load(&root.join("config/feature_flags"), Environment::Ci).unwrap();
+    let reg = Registry::load(&[&root.join("config/feature_flags")], Environment::Ci).unwrap();
     let site_admin = canvas_db::accounts::special(&pool, "site_admin").await.unwrap().unwrap().id;
     let domain_root = canvas_db::accounts::special(&pool, "default").await.unwrap().unwrap().id;
 

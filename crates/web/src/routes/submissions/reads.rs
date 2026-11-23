@@ -1,0 +1,1644 @@
+//! Read-only API handlers for `submissions_api`:
+//! - `for_students` (`GET /api/v1/{courses,sections}/:id/students/submissions`)
+//! - `index` (`GET /api/v1/{courses,sections}/:id/assignments/:assignment_id/submissions`)
+//! - `show` & `show_anonymous`
+//! - `gradeable_students` & `multiple_gradeable_students`
+//! - `submission_summary`
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_db::submissions_rows as sdb;
+use canvas_policy::coursework_facts::CourseworkScope;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{CourseId, UserId};
+use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
+use canvas_serializers::submission::SubmissionArgs;
+use canvas_serializers::submissions_ext::{
+    SubmissionExtrasNeed, SubmissionExtrasRows, anonymous_user_display_json,
+    assignment_anonymize_students, assignment_post_manually, full_submission_json,
+};
+use canvas_serializers::{Need, Rows};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value, json};
+
+use super::{
+    StudentScopeKind, SubPerm, enrollment_state_rank, get_user_considering_section,
+    has_str, includes_param, observer_student_ids, parse_local_id, parse_student_ids,
+    resolve_course_or_section, sub_encryption_key, sub_jwt_key, unique_user_ids, value_to_boolean,
+    visible_student_enrollments,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::routes::courses::{
+    Outcome, accept_language, english, english_context, require_user, ruby_array, unauthorized,
+    view,
+};
+
+// ---------------------------------------------------------------------------
+// Entry points
+// ---------------------------------------------------------------------------
+
+pub(super) async fn course_for_students(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        for_students_action(call, Some(course_id), None, lang)
+    })
+    .await
+}
+
+pub(super) async fn section_for_students(
+    State(app): State<AppState>,
+    Path(section_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        for_students_action(call, None, Some(section_id), lang)
+    })
+    .await
+}
+
+pub(super) async fn course_index(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        index_action(call, Some(course_id), None, assignment_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn section_index(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        index_action(call, None, Some(section_id), assignment_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn course_show(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, user_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        show_action(call, Some(course_id), None, assignment_id, user_id, false, lang)
+    })
+    .await
+}
+
+pub(super) async fn section_show(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id, user_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        show_action(call, None, Some(section_id), assignment_id, user_id, false, lang)
+    })
+    .await
+}
+
+pub(super) async fn course_show_anonymous(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, anonymous_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        show_action(
+            call,
+            Some(course_id),
+            None,
+            assignment_id,
+            anonymous_id,
+            true,
+            lang,
+        )
+    })
+    .await
+}
+
+pub(super) async fn section_show_anonymous(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id, anonymous_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        show_action(
+            call,
+            None,
+            Some(section_id),
+            assignment_id,
+            anonymous_id,
+            true,
+            lang,
+        )
+    })
+    .await
+}
+
+pub(super) async fn gradeable_students(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        gradeable_students_action(call, course_id, assignment_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn multiple_gradeable_students(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        multiple_gradeable_students_action(call, course_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn course_submission_summary(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        submission_summary_action(call, Some(course_id), None, assignment_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn section_submission_summary(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        submission_summary_action(call, None, Some(section_id), assignment_id, lang)
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Helper: ISO8601 parsing matching `Api::ISO8601_REGEX`
+// ---------------------------------------------------------------------------
+
+fn parse_api_iso8601(raw: &str) -> Option<NaiveDateTime> {
+    // Matches YYYY-MM-DDTHH:MM:SS(.fff)?(Z|[+-]HH:?MM)
+    let dt = chrono::DateTime::parse_from_rfc3339(raw)
+        .ok()
+        .or_else(|| chrono::DateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%z").ok())
+        .or_else(|| chrono::DateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S%.f%z").ok())?;
+    Some(dt.naive_utc())
+}
+
+fn bookmarked_single_page_link(base_url: &str, params: &api::Params, per_page: i64) -> String {
+    let mut base = format!("{base_url}?");
+    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    let url = format!("{base}page=first&per_page={per_page}");
+    format!("<{url}>; rel=\"current\",<{url}>; rel=\"first\"")
+}
+
+// ---------------------------------------------------------------------------
+// 1. `submissions_api#for_students`
+// ---------------------------------------------------------------------------
+
+async fn for_students_action(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: Option<String>,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+        .await?
+    {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+
+    // `grading_period_id` filter requires grading period assignment scope.
+    if let Some(gp) = call.params.get("grading_period_id") {
+        if !gp.is_empty() {
+            return Err(Fallback("for_students grading_period_id"));
+        }
+    }
+    if call.params.has("grading_period_id") && call.params.get("grading_period_id").is_none() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "grading_period_id is invalid, verify the parameter and type are correct" }),
+        )));
+    }
+
+    let raw_student_ids = ruby_array(&call.params, "student_ids").unwrap_or_default();
+    let is_all = raw_student_ids.iter().any(|s| s == "all");
+    let mut requested_student_ids: Vec<i64> = if is_all {
+        vec![]
+    } else {
+        let mut ids = parse_student_ids(&call, &raw_student_ids)?;
+        if ids.is_empty() {
+            ids.push(viewer);
+        }
+        ids
+    };
+
+    // Load base policy for viewer + course
+    let base_gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &base_gscope, &CourseworkScope::default(), None).await?;
+    let (can_view_all, can_read_grades, can_read_as_admin, can_manage_grades, is_acct_admin, show_sis_info) =
+        perm.ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            let manage = p.grants(c, me, "manage_grades");
+            let view_all = p.grants(c, me, "view_all_grades");
+            let read_g = p.grants(c, me, "read_grades");
+            let read_admin = p.grants(c, me, "read_as_admin");
+            let acct_admin = p.grants(c, me, "read_as_admin") || p.grants(c, me, "manage_admin_users");
+            let sis = p.grants(c, me, "read_sis") || p.grants(c, me, "manage_sis");
+            (manage || view_all, read_g, read_admin, manage, acct_admin, sis)
+        })
+        .await?;
+
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let mut student_ids: Vec<i64>;
+    if is_all && can_view_all {
+        let vis = visible_student_enrollments(
+            &all_enrolls,
+            viewer,
+            is_acct_admin,
+            ctx.section_id,
+            StudentScopeKind::All,
+        );
+        student_ids = unique_user_ids(&vis);
+    } else if can_view_all {
+        let vis = visible_student_enrollments(
+            &all_enrolls,
+            viewer,
+            is_acct_admin,
+            ctx.section_id,
+            StudentScopeKind::All,
+        );
+        let vis_set: HashSet<i64> = vis.iter().map(|e| e.user_id).collect();
+        if requested_student_ids.iter().any(|id| !vis_set.contains(id)) {
+            return Ok(unauthorized(&call));
+        }
+        student_ids = std::mem::take(&mut requested_student_ids);
+    } else {
+        let mut allowed = observer_student_ids(&all_enrolls, viewer);
+        if can_read_grades {
+            allowed.push(viewer);
+        }
+        if allowed.is_empty() {
+            return Ok(unauthorized(&call));
+        }
+        let allowed_set: HashSet<i64> = allowed.iter().copied().collect();
+        if is_all {
+            student_ids = allowed_set.into_iter().collect();
+        } else {
+            if requested_student_ids.iter().any(|id| !allowed_set.contains(id)) {
+                return Ok(unauthorized(&call));
+            }
+            student_ids = std::mem::take(&mut requested_student_ids);
+        }
+    }
+
+    if !is_all && student_ids.len() > 100 {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "too many students" }),
+        )));
+    }
+
+    // Filter enrollments for `enrollment_state` and `post_to_sis`
+    let mut matching_enrolls: Vec<&sdb::CourseEnrollmentRow> = all_enrolls
+        .iter()
+        .filter(|e| {
+            matches!(e.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
+                && e.workflow_state != "deleted"
+                && ctx.section_id.map_or(true, |sid| e.course_section_id == sid)
+        })
+        .collect();
+
+    if let Some(es) = call.params.get("enrollment_state").filter(|s| !s.is_empty()) {
+        let by_date = call
+            .params
+            .get("state_based_on_date")
+            .map_or(true, |v| value_to_boolean(Some(v)));
+        match (es, by_date) {
+            ("active", true) => {
+                matching_enrolls.retain(|e| e.effective_state.as_deref() == Some("active"));
+            }
+            ("concluded", true) => {
+                matching_enrolls.retain(|e| e.effective_state.as_deref() == Some("completed"));
+            }
+            ("active", false) => {
+                matching_enrolls.retain(|e| e.workflow_state == "active");
+            }
+            ("concluded", false) => {
+                matching_enrolls.retain(|e| e.workflow_state == "completed");
+            }
+            _ => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "invalid enrollment_state" }),
+                )));
+            }
+        }
+        let allowed_set: HashSet<i64> = matching_enrolls.iter().map(|e| e.user_id).collect();
+        student_ids.retain(|id| allowed_set.contains(id));
+    }
+
+    let post_to_sis = value_to_boolean(call.params.get("post_to_sis"));
+    if post_to_sis {
+        let sis_set: HashSet<i64> = matching_enrolls
+            .iter()
+            .filter(|e| e.sis_batch_id.is_some())
+            .map(|e| e.user_id)
+            .collect();
+        student_ids.retain(|id| sis_set.contains(id));
+    }
+
+    let mut includes = includes_param(&call.params);
+    let raw_asg_ids = ruby_array(&call.params, "assignment_ids").unwrap_or_default();
+    let requested_asg_ids: Vec<i64> = raw_asg_ids
+        .iter()
+        .map(|s| api::paginate::ruby_to_i(s))
+        .collect();
+    let filter_asg = (!requested_asg_ids.is_empty()).then_some(requested_asg_ids.as_slice());
+
+    let mut assignment_ids =
+        sdb::published_course_assignment_ids(pool, ctx.course.id, filter_asg, post_to_sis).await?;
+
+    if !requested_asg_ids.is_empty() {
+        let found: HashSet<i64> = assignment_ids.iter().copied().collect();
+        if requested_asg_ids.iter().any(|id| !found.contains(id)) {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "invalid assignment ids requested" }),
+            )));
+        }
+    }
+
+    let submitted_since = match call.params.get("submitted_since").filter(|s| !s.is_empty()) {
+        Some(raw) => match parse_api_iso8601(raw) {
+            Some(dt) => Some(dt),
+            None => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "submitted_since": "Invalid datetime for submitted_since" } }),
+                )));
+            }
+        },
+        None => None,
+    };
+
+    let graded_since = match call.params.get("graded_since").filter(|s| !s.is_empty()) {
+        Some(raw) => match parse_api_iso8601(raw) {
+            Some(dt) => Some(dt),
+            None => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "errors": { "graded_since": "Invalid datetime for graded_since" } }),
+                )));
+            }
+        },
+        None => None,
+    };
+
+    let workflow_state = call.params.get("workflow_state").filter(|s| !s.is_empty());
+    let grouped = call
+        .params
+        .get("grouped")
+        .is_some_and(|s| !s.trim().is_empty());
+    if grouped {
+        includes.push("has_postable_comments".into());
+    }
+
+    let exclude_response_fields =
+        ruby_array(&call.params, "exclude_response_fields").unwrap_or_default();
+    let response_fields = ruby_array(&call.params, "response_fields");
+
+    // Preload assignments to compute assignment visibility for student_ids.
+    let now = call.ctx.clock.now_naive();
+    let vis_need = AssignmentNeed {
+        course: Some(ctx.course.id),
+        assignments: assignment_ids.clone(),
+        users: student_ids.clone(),
+        viewer: Some(viewer),
+        ..AssignmentNeed::default()
+    };
+    let vis_rows = AssignmentRows::load(pool, &vis_need, domain_root, now).await?;
+    let (vis_gscope, vis_cw) = vis_rows.policy_scopes(Some(viewer), domain_root);
+    let mut vis_perm = SubPerm::load(&call, &vis_gscope, &vis_cw, None).await?;
+    let ek = sub_encryption_key(&call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let vis_map: HashMap<i64, HashSet<i64>> = vis_perm
+        .ask(|p| {
+            let v = view(&call, p, &vis_rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &vis_rows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            let mut m: HashMap<i64, HashSet<i64>> = HashMap::new();
+            for &aid in &assignment_ids {
+                if let Some(a) = vis_rows.assignments.get(&aid) {
+                    let mut set = HashSet::new();
+                    for &uid in &student_ids {
+                        if av.assignment_visible_to_user(a, Some(uid)) {
+                            set.insert(uid);
+                        }
+                    }
+                    m.insert(aid, set);
+                }
+            }
+            m
+        })
+        .await?;
+
+    if !(can_read_as_admin || can_manage_grades) {
+        assignment_ids.retain(|aid| {
+            vis_map
+                .get(aid)
+                .is_some_and(|s| student_ids.iter().any(|u| s.contains(u)))
+        });
+    }
+
+    let base_url = format!("{}{}/students/submissions", call.origin, ctx.context_prefix());
+
+    if grouped {
+        // Deduplicate & sort student_ids like `User.where(id: student_ids).order(:id)`
+        let ordered_students: Vec<i64> = student_ids
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let Some(page) = Page::from_params(&call.params, ordered_students.len()) else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let page_students = page.slice(&ordered_students);
+        let link = page.link_header(&base_url, &call.params);
+
+        let subs = sdb::submissions_for_students(
+            pool,
+            ctx.course.id,
+            &assignment_ids,
+            page_students,
+            workflow_state,
+            submitted_since,
+            graded_since,
+            false,
+            false,
+        )
+        .await?;
+        let sub_ids: Vec<i64> = subs.iter().map(|s| s.id).collect();
+        let asg_ids_used: Vec<i64> = subs
+            .iter()
+            .map(|s| s.assignment_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        // Pick best enrollment per student (`state_by_date_rank_sql`)
+        let mut best_enroll_by_user: HashMap<i64, &sdb::CourseEnrollmentRow> = HashMap::new();
+        for &e in &matching_enrolls {
+            if !page_students.contains(&e.user_id) {
+                continue;
+            }
+            best_enroll_by_user
+                .entry(e.user_id)
+                .and_modify(|cur| {
+                    if enrollment_state_rank(e) < enrollment_state_rank(cur) {
+                        *cur = e;
+                    }
+                })
+                .or_insert(e);
+        }
+
+        let include_total_scores = has_str(&includes, "total_scores");
+        let scores_map = if include_total_scores {
+            let eids: Vec<i64> = best_enroll_by_user.values().map(|e| e.id).collect();
+            sdb::course_scores_for_enrollments(pool, &eids).await?
+        } else {
+            HashMap::new()
+        };
+
+        // Render all page submissions in one batch
+        let rendered = render_submissions_batch(
+            &call,
+            ctx.course.id,
+            &sub_ids,
+            &asg_ids_used,
+            page_students,
+            &includes,
+            response_fields.as_deref(),
+            &exclude_response_fields,
+            false,
+        )
+        .await?;
+
+        let mut subs_by_user: HashMap<i64, Vec<&sdb::FlatSubmissionRef>> = HashMap::new();
+        for s in &subs {
+            subs_by_user.entry(s.user_id).or_default().push(s);
+        }
+
+        // Load pseudonyms if `show_sis_info`
+        let sis_rows = if show_sis_info {
+            let need = Need {
+                course: Some(ctx.course.id),
+                users: page_students.to_vec(),
+                enrollments: best_enroll_by_user.values().map(|e| e.id).collect(),
+                viewer: Some(viewer),
+                ..Need::default()
+            };
+            Some(Rows::load(pool, &need, domain_root).await?)
+        } else {
+            None
+        };
+
+        let mut result = Vec::with_capacity(page_students.len());
+        for &uid in page_students {
+            let Some(&enr) = best_enroll_by_user.get(&uid) else {
+                continue;
+            };
+            let mut obj = Map::new();
+            obj.insert("user_id".into(), uid.into());
+            obj.insert("section_id".into(), enr.course_section_id.into());
+            if show_sis_info {
+                if let Some(ref sr) = sis_rows {
+                    let pseudo = enr
+                        .sis_pseudonym_id
+                        .and_then(|pid| sr.pseudonyms_by_id.get(&pid))
+                        .or_else(|| {
+                            sr.pseudonyms.get(&uid).and_then(|ps| {
+                                ps.iter().find(|p| p.account_id == ctx.course.root_account_id)
+                            })
+                        });
+                    if let Some(p) = pseudo {
+                        obj.insert("integration_id".into(), p.integration_id.clone().into());
+                        obj.insert("sis_user_id".into(), p.sis_user_id.clone().into());
+                    }
+                }
+            }
+            let mut student_subs_json = Vec::new();
+            if let Some(list) = subs_by_user.get(&uid) {
+                for s in list {
+                    let visible = can_view_all
+                        || vis_map
+                            .get(&s.assignment_id)
+                            .is_some_and(|set| set.contains(&s.user_id));
+                    if visible {
+                        if let Some(val) = rendered.get(&s.id) {
+                            student_subs_json.push(val.clone());
+                        }
+                    }
+                }
+            }
+            obj.insert("submissions".into(), Value::Array(student_subs_json));
+            if include_total_scores {
+                let sc = scores_map.get(&enr.id);
+                obj.insert(
+                    "computed_final_score".into(),
+                    sc.and_then(|x| x.final_score).into(),
+                );
+                obj.insert(
+                    "computed_current_score".into(),
+                    sc.and_then(|x| x.current_score).into(),
+                );
+                if can_view_all {
+                    obj.insert(
+                        "unposted_final_score".into(),
+                        sc.and_then(|x| x.unposted_final_score).into(),
+                    );
+                    obj.insert(
+                        "unposted_current_score".into(),
+                        sc.and_then(|x| x.unposted_current_score).into(),
+                    );
+                }
+            }
+            result.push(Value::Object(obj));
+        }
+
+        return Ok(api::with_link(call.json(Value::Array(result)), &link));
+    }
+
+    // --- Flat (non-grouped) `for_students` ---
+    let order_by_graded_at = call.params.get("order") == Some("graded_at");
+    let descending = call.params.get("order_direction") == Some("descending");
+    let use_bookmarked = !descending;
+
+    if use_bookmarked {
+        if let Some(p) = call.params.get("page").filter(|s| !s.is_empty()) {
+            if p != "first" && p != "1" {
+                return Err(Fallback("for_students bookmarked pagination page"));
+            }
+        }
+    }
+
+    let all_subs = sdb::submissions_for_students(
+        pool,
+        ctx.course.id,
+        &assignment_ids,
+        &student_ids,
+        workflow_state,
+        submitted_since,
+        graded_since,
+        order_by_graded_at,
+        descending,
+    )
+    .await?;
+
+    let per_page = call
+        .params
+        .get("per_page")
+        .map_or(api::paginate::PER_PAGE, api::paginate::ruby_to_i)
+        .clamp(1, api::paginate::MAX_PER_PAGE);
+
+    let (page_subs, link) = if use_bookmarked {
+        if all_subs.len() as i64 > per_page {
+            return Err(Fallback("for_students bookmarked multi-page Link"));
+        }
+        (
+            all_subs.as_slice(),
+            bookmarked_single_page_link(&base_url, &call.params, per_page),
+        )
+    } else {
+        let Some(page) = Page::from_params(&call.params, all_subs.len()) else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        (page.slice(&all_subs), page.link_header(&base_url, &call.params))
+    };
+
+    let kept_subs: Vec<&sdb::FlatSubmissionRef> = page_subs
+        .iter()
+        .filter(|s| {
+            can_view_all
+                || vis_map
+                    .get(&s.assignment_id)
+                    .is_some_and(|set| set.contains(&s.user_id))
+        })
+        .collect();
+    let sub_ids: Vec<i64> = kept_subs.iter().map(|s| s.id).collect();
+    let asg_ids_used: Vec<i64> = kept_subs
+        .iter()
+        .map(|s| s.assignment_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let rendered = render_submissions_batch(
+        &call,
+        ctx.course.id,
+        &sub_ids,
+        &asg_ids_used,
+        &[],
+        &includes,
+        response_fields.as_deref(),
+        &exclude_response_fields,
+        false,
+    )
+    .await?;
+
+    let out: Vec<Value> = kept_subs
+        .iter()
+        .filter_map(|s| rendered.get(&s.id).cloned())
+        .collect();
+
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+// ---------------------------------------------------------------------------
+// 2. `submissions_api#index`
+// ---------------------------------------------------------------------------
+
+async fn index_action(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: Option<String>,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+        .await?
+    {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &CourseworkScope::default(), None).await?;
+    let (authorized, is_acct_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            let ok = p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades");
+            let adm = p.grants(c, me, "read_as_admin") || p.grants(c, me, "manage_admin_users");
+            (ok, adm)
+        })
+        .await?;
+    if !authorized {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, true).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    if value_to_boolean(call.params.get("grouped")) && asg.group_category_id.is_some() && !asg.grade_group_students_individually {
+        return Err(Fallback("submissions index grouped representatives"));
+    }
+
+    let includes = includes_param(&call.params);
+    let exclude_response_fields =
+        ruby_array(&call.params, "exclude_response_fields").unwrap_or_default();
+    let response_fields = ruby_array(&call.params, "response_fields");
+
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let vis = visible_student_enrollments(
+        &all_enrolls,
+        viewer,
+        is_acct_admin,
+        ctx.section_id,
+        StudentScopeKind::Current,
+    );
+    let student_ids = unique_user_ids(&vis);
+
+    let sub_pairs = sdb::assignment_submissions_ordered_by_user(pool, asg.id, &student_ids).await?;
+
+    // Note: when `include[]=visibility`, Rails uses `find_in_batches` (unpaginated, ordered by id)!
+    if has_str(&includes, "visibility") {
+        let mut by_id = sub_pairs;
+        by_id.sort_by_key(|(sid, _)| *sid);
+        let sub_ids: Vec<i64> = by_id.iter().map(|(sid, _)| *sid).collect();
+        let rendered = render_submissions_batch(
+            &call,
+            ctx.course.id,
+            &sub_ids,
+            &[asg.id],
+            &[],
+            &includes,
+            response_fields.as_deref(),
+            &exclude_response_fields,
+            false,
+        )
+        .await?;
+        let out: Vec<Value> = sub_ids
+            .iter()
+            .filter_map(|id| rendered.get(id).cloned())
+            .collect();
+        return Ok(call.json(Value::Array(out)));
+    }
+
+    let Some(page) = Page::from_params(&call.params, sub_pairs.len()) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let page_slice = page.slice(&sub_pairs);
+    let sub_ids: Vec<i64> = page_slice.iter().map(|(sid, _)| *sid).collect();
+
+    let rendered = render_submissions_batch(
+        &call,
+        ctx.course.id,
+        &sub_ids,
+        &[asg.id],
+        &[],
+        &includes,
+        response_fields.as_deref(),
+        &exclude_response_fields,
+        false,
+    )
+    .await?;
+
+    let out: Vec<Value> = sub_ids
+        .iter()
+        .filter_map(|id| rendered.get(id).cloned())
+        .collect();
+    let base_url = format!(
+        "{}{}/assignments/{}/submissions",
+        call.origin,
+        ctx.context_prefix(),
+        asg.id
+    );
+    let link = page.link_header(&base_url, &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+// ---------------------------------------------------------------------------
+// 3. `submissions_api#show` and `#show_anonymous`
+// ---------------------------------------------------------------------------
+
+async fn show_action(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: Option<String>,
+    raw_asg: String,
+    raw_target: String,
+    anonymous: bool,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+        .await?
+    {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, true).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let (sub_id, _target_uid) = if anonymous {
+        let anon_clean = super::strip_json_suffix(&raw_target);
+        let Some((sid, uid)) =
+            sdb::submission_by_assignment_and_anon_id(pool, asg.id, anon_clean).await?
+        else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if let Some(sec_id) = ctx.section_id {
+            let all = sdb::course_enrollments(pool, ctx.course.id).await?;
+            if !all.iter().any(|e| e.course_section_id == sec_id && e.user_id == uid) {
+                return Ok(call.error(ApiError::NotFound));
+            }
+        }
+        (sid, uid)
+    } else {
+        let uid = match get_user_considering_section(&call, &ctx, &raw_target).await? {
+            Ok(u) => u,
+            Err(r) => return Ok(r),
+        };
+        let Some(sid) = sdb::submission_id_for_assignment_and_user(pool, asg.id, uid).await? else {
+            // `submission_for_student` can create a placeholder submission in memory (`Submission.new`)
+            // when no row exists yet. Hand that edge case to Rails cleanly.
+            return Err(Fallback("submissions#show missing submission row"));
+        };
+        (sid, uid)
+    };
+
+    let includes = includes_param(&call.params);
+    let exclude_response_fields =
+        ruby_array(&call.params, "exclude_response_fields").unwrap_or_default();
+    let response_fields = ruby_array(&call.params, "response_fields");
+
+    // Load rows + policy for authorization (`@submission.grants_right?(:read)` and assignment visibility)
+    let now = call.ctx.clock.now_naive();
+    let need = AssignmentNeed {
+        course: Some(ctx.course.id),
+        assignments: vec![asg.id],
+        submissions: vec![sub_id],
+        viewer: Some(viewer),
+        include_needs_grading: has_str(&includes, "assignment"),
+        ..AssignmentNeed::default()
+    };
+    let tmp_rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let extras_need = SubmissionExtrasNeed {
+        submissions: vec![sub_id],
+        assignments: vec![asg.id],
+        include_comments: true,
+        include_attachments: true,
+        include_canvadoc_id: has_str(&includes, "canvadoc_document_id"),
+        include_rubric_assessment: has_str(&includes, "rubric_assessment"),
+        include_full_rubric_assessment: has_str(&includes, "full_rubric_assessment"),
+        include_history: has_str(&includes, "submission_history"),
+        include_read_state: has_str(&includes, "read_state"),
+        viewer: Some(viewer),
+        ..SubmissionExtrasNeed::default()
+    };
+    let extras = SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root)
+        .await?;
+
+    let rows = if extras.extra_user_ids.is_empty() {
+        tmp_rows
+    } else {
+        let mut need2 = need;
+        need2.users.extend(extras.extra_user_ids.iter().copied());
+        AssignmentRows::load(pool, &need2, domain_root, now).await?
+    };
+
+    let (gscope, cw_scope) = rows.policy_scopes(Some(viewer), domain_root);
+    let fscope = extras.files_scope(Some(viewer), domain_root);
+    let mut perm = SubPerm::load(&call, &gscope, &cw_scope, Some(&fscope)).await?;
+
+    let ek = sub_encryption_key(&call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let check = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            let ps = p.facts.coursework.submissions.get(&sub_id);
+            let can_read = ps.is_some_and(|s| p.grants(s, me, "read"));
+            if !can_read {
+                return Ok::<_, canvas_serializers::Unported>(Err(false));
+            }
+            let admin_or_grade = p.grants(c, me, "read_as_admin") || p.grants(c, me, "manage_grades");
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            let a_row = &rows.assignments[&asg.id];
+            let visible = admin_or_grade || av.assignment_visible_to_user(a_row, Some(viewer));
+            if !visible {
+                return Ok(Err(true));
+            }
+            let (json_map, mark_read) = full_submission_json(
+                &av,
+                &extras,
+                &SubmissionArgs {
+                    submission: sub_id,
+                    assignment: asg.id,
+                    includes: &includes,
+                    response_fields: response_fields.as_deref(),
+                    exclude_response_fields: &exclude_response_fields,
+                    anonymize_user_id: anonymous,
+                },
+            )?;
+            Ok(Ok((Value::Object(json_map), mark_read, assignment_post_manually(&av, a_row))))
+        })
+        .await??;
+
+    match check {
+        Err(false) => Ok(unauthorized(&call)),
+        Err(true) => Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({
+                "status": "unauthorized",
+                "errors": [{ "message": "You cannot access this submission." }]
+            }),
+        ))),
+        Ok((val, mark_read, post_manually)) => {
+            if mark_read {
+                let s = &rows.submissions[&sub_id];
+                let content_posted = if post_manually { s.posted_at.is_some() } else { true };
+                sdb::update_stream_item_instances_read_state(pool, sub_id, viewer, "read").await?;
+                sdb::participate_submission(
+                    pool,
+                    sub_id,
+                    ctx.course.id,
+                    viewer,
+                    ctx.course.root_account_id,
+                    "grade",
+                    "read",
+                    content_posted,
+                    now,
+                )
+                .await?;
+            }
+            Ok(call.json(val))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. `submissions_api#gradeable_students` & `#multiple_gradeable_students`
+// ---------------------------------------------------------------------------
+
+async fn gradeable_students_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let includes = includes_param(&call.params);
+    if has_str(&includes, "provisional_grades") {
+        return Err(Fallback("gradeable_students provisional_grades"));
+    }
+
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &CourseworkScope::default(), None).await?;
+    let (authorized, is_acct_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            (
+                p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades"),
+                p.grants(c, me, "read_as_admin") || p.grants(c, me, "manage_admin_users"),
+            )
+        })
+        .await?;
+    if !authorized {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let allow_new_anonymous_id = value_to_boolean(call.params.get("allow_new_anonymous_id"));
+    let can_view_student_names = if allow_new_anonymous_id && asg.anonymous_grading.unwrap_or(false) {
+        // Check `Assignment#can_view_student_names?(viewer)` via `assignment_anonymize_students`:
+        let need = AssignmentNeed {
+            course: Some(ctx.course.id),
+            assignments: vec![asg.id],
+            viewer: Some(viewer),
+            ..AssignmentNeed::default()
+        };
+        let arows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+        let (gs, cw) = arows.policy_scopes(Some(viewer), domain_root);
+        let ek = sub_encryption_key(&call)?.to_string();
+        let jk = sub_jwt_key()?;
+        let mut aperm = SubPerm::load(&call, &gs, &cw, None).await?;
+        aperm
+            .ask(|p| {
+                let v = view(&call, p, &arows.base);
+                let av = AssignmentView {
+                    view: &v,
+                    rows: &arows,
+                    encryption_key: &ek,
+                    jwt_key: jk,
+                };
+                !assignment_anonymize_students(&av, &arows.assignments[&asg.id])
+            })
+            .await?
+    } else {
+        true
+    };
+
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let vis = visible_student_enrollments(
+        &all_enrolls,
+        viewer,
+        is_acct_admin,
+        None,
+        StudentScopeKind::Accepted {
+            include_inactive: true,
+            include_completed: false,
+        },
+    );
+    let student_ids = unique_user_ids(&vis);
+
+    let sort_by_name = call.params.get("sort") == Some("name");
+    let descending = call
+        .params
+        .get("order")
+        .is_some_and(|o| o.eq_ignore_ascii_case("desc"));
+
+    let sub_rows = sdb::gradeable_student_submissions(
+        pool,
+        asg.id,
+        &student_ids,
+        sort_by_name,
+        can_view_student_names,
+        descending,
+    )
+    .await?;
+
+    let Some(page) = Page::from_params(&call.params, sub_rows.len()) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let slice = page.slice(&sub_rows);
+
+    let out: Vec<Value> = if can_view_student_names {
+        let uids: Vec<i64> = slice.iter().map(|(_, uid, _)| *uid).collect();
+        let need = Need {
+            course: Some(ctx.course.id),
+            users: uids.clone(),
+            viewer: Some(viewer),
+            ..Need::default()
+        };
+        let rows = Rows::load(pool, &need, domain_root).await?;
+        let gs = rows.policy_scope(Some(viewer), domain_root);
+        let mut uperm = SubPerm::load(&call, &gs, &CourseworkScope::default(), None).await?;
+        uperm
+            .ask(|p| {
+                let v = view(&call, p, &rows);
+                let mut arr = Vec::with_capacity(slice.len());
+                for (_, uid, _) in slice {
+                    arr.push(Value::Object(v.user_display_json(
+                        *uid,
+                        Some(ctx.course.id),
+                        &[],
+                    )?));
+                }
+                Ok::<_, canvas_serializers::Unported>(arr)
+            })
+            .await??
+    } else {
+        let extras_need = SubmissionExtrasNeed {
+            assignments: vec![asg.id],
+            include_anonymous_identities: true,
+            ..SubmissionExtrasNeed::default()
+        };
+        let extras =
+            SubmissionExtrasRows::load(pool, &extras_need, &HashMap::new(), domain_root).await?;
+        let mut arr = Vec::with_capacity(slice.len());
+        for (_, uid, anon) in slice {
+            arr.push(Value::Object(anonymous_user_display_json(
+                &extras,
+                asg.id,
+                *uid,
+                anon.as_deref(),
+            )?));
+        }
+        arr
+    };
+
+    let base_url = format!(
+        "{}/api/v1/courses/{}/assignments/{}/gradeable_students",
+        call.origin, ctx.course.id, asg.id
+    );
+    let link = page.link_header(&base_url, &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+async fn multiple_gradeable_students_action(
+    call: Call,
+    raw_course: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &CourseworkScope::default(), None).await?;
+    let (authorized, is_acct_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            (
+                p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades"),
+                p.grants(c, me, "read_as_admin") || p.grants(c, me, "manage_admin_users"),
+            )
+        })
+        .await?;
+    if !authorized {
+        return Ok(unauthorized(&call));
+    }
+
+    let raw_asgs = ruby_array(&call.params, "assignment_ids").unwrap_or_default();
+    let req_asg_ids: Vec<i64> = raw_asgs
+        .iter()
+        .filter_map(|s| s.parse::<i64>().ok())
+        .collect();
+
+    let asg_ids = if req_asg_ids.is_empty() {
+        sdb::published_course_assignment_ids(pool, ctx.course.id, None, false).await?
+    } else {
+        sdb::published_course_assignment_ids(pool, ctx.course.id, Some(&req_asg_ids), false).await?
+    };
+
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let vis = visible_student_enrollments(
+        &all_enrolls,
+        viewer,
+        is_acct_admin,
+        None,
+        StudentScopeKind::Accepted {
+            include_inactive: true,
+            include_completed: false,
+        },
+    );
+    let candidate_students = unique_user_ids(&vis);
+
+    // Compute per-student visible assignment IDs
+    let vis_need = AssignmentNeed {
+        course: Some(ctx.course.id),
+        assignments: asg_ids.clone(),
+        users: candidate_students.clone(),
+        viewer: Some(viewer),
+        ..AssignmentNeed::default()
+    };
+    let arows = AssignmentRows::load(pool, &vis_need, domain_root, now).await?;
+    let (gs, cw) = arows.policy_scopes(Some(viewer), domain_root);
+    let ek = sub_encryption_key(&call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let mut vperm = SubPerm::load(&call, &gs, &cw, None).await?;
+    let (eligible_students, vis_by_user): (Vec<i64>, HashMap<i64, Vec<i64>>) = vperm
+        .ask(|p| {
+            let v = view(&call, p, &arows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &arows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            let mut eligible = Vec::new();
+            let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+            for &uid in &candidate_students {
+                let mut visible_aids = Vec::new();
+                for &aid in &asg_ids {
+                    if let Some(a) = arows.assignments.get(&aid) {
+                        if av.assignment_visible_to_user(a, Some(uid)) {
+                            visible_aids.push(aid);
+                        }
+                    }
+                }
+                if !visible_aids.is_empty() {
+                    eligible.push(uid);
+                    map.insert(uid, visible_aids);
+                }
+            }
+            (eligible, map)
+        })
+        .await?;
+
+    let Some(page) = Page::from_params(&call.params, eligible_students.len()) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let page_students = page.slice(&eligible_students);
+
+    let out: Vec<Value> = vperm
+        .ask(|p| {
+            let v = view(&call, p, &arows.base);
+            let mut arr = Vec::with_capacity(page_students.len());
+            for &uid in page_students {
+                let mut disp = v.user_display_json(uid, Some(ctx.course.id), &[])?;
+                let aids = vis_by_user.get(&uid).cloned().unwrap_or_default();
+                disp.insert("assignment_ids".into(), json!(aids));
+                arr.push(Value::Object(disp));
+            }
+            Ok::<_, canvas_serializers::Unported>(arr)
+        })
+        .await??;
+
+    let base_url = format!(
+        "{}/api/v1/courses/{}/assignments/gradeable_students",
+        call.origin, ctx.course.id
+    );
+    let link = page.link_header(&base_url, &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+// ---------------------------------------------------------------------------
+// 5. `submissions_api#submission_summary`
+// ---------------------------------------------------------------------------
+
+async fn submission_summary_action(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: Option<String>,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+        .await?
+    {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &CourseworkScope::default(), None).await?;
+    let (authorized, is_acct_admin) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            (
+                p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades"),
+                p.grants(c, me, "read_as_admin") || p.grants(c, me, "manage_admin_users"),
+            )
+        })
+        .await?;
+    if !authorized {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let should_group = value_to_boolean(call.params.get("grouped"))
+        && asg.group_category_id.is_some()
+        && !asg.grade_group_students_individually;
+    if should_group {
+        return Err(Fallback("submission_summary grouped representatives"));
+    }
+
+    let include_deactivated = value_to_boolean(call.params.get("include_deactivated"));
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+
+    let student_ids: Vec<i64> = if include_deactivated {
+        let vis = visible_student_enrollments(
+            &all_enrolls,
+            viewer,
+            is_acct_admin,
+            None,
+            StudentScopeKind::Accepted {
+                include_inactive: true,
+                include_completed: false,
+            },
+        );
+        vis.iter()
+            .filter(|e| {
+                e.kind != "StudentViewEnrollment"
+                    && matches!(e.workflow_state.as_str(), "active" | "inactive")
+            })
+            .map(|e| e.user_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        let vis = visible_student_enrollments(
+            &all_enrolls,
+            viewer,
+            is_acct_admin,
+            None,
+            StudentScopeKind::Current,
+        );
+        let active_real: Vec<i64> = vis
+            .iter()
+            .filter(|e| e.kind != "StudentViewEnrollment" && e.workflow_state == "active")
+            .map(|e| e.user_id)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+
+        // Filter by `@assignment.students_with_visibility`
+        let need = AssignmentNeed {
+            course: Some(ctx.course.id),
+            assignments: vec![asg.id],
+            users: active_real.clone(),
+            viewer: Some(viewer),
+            ..AssignmentNeed::default()
+        };
+        let arows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+        let (gs, cw) = arows.policy_scopes(Some(viewer), domain_root);
+        let ek = sub_encryption_key(&call)?.to_string();
+        let jk = sub_jwt_key()?;
+        let mut vperm = SubPerm::load(&call, &gs, &cw, None).await?;
+        vperm
+            .ask(|p| {
+                let v = view(&call, p, &arows.base);
+                let av = AssignmentView {
+                    view: &v,
+                    rows: &arows,
+                    encryption_key: &ek,
+                    jwt_key: jk,
+                };
+                let a = &arows.assignments[&asg.id];
+                active_real
+                    .iter()
+                    .copied()
+                    .filter(|&uid| av.assignment_visible_to_user(a, Some(uid)))
+                    .collect()
+            })
+            .await?
+    };
+
+    let (graded, ungraded) =
+        sdb::submission_summary_counts(pool, ctx.course.id, asg.id, &student_ids).await?;
+    let total = student_ids.len() as i64;
+    let not_submitted = total - graded - ungraded;
+
+    Ok(call.json(json!({
+        "graded": graded,
+        "ungraded": ungraded,
+        "not_submitted": not_submitted
+    })))
+}
+
+// ---------------------------------------------------------------------------
+// Shared batch submission renderer (with `read_state` mark-read support)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+async fn render_submissions_batch(
+    call: &Call,
+    course_id: i64,
+    sub_ids: &[i64],
+    asg_ids: &[i64],
+    extra_users: &[i64],
+    includes: &[String],
+    response_fields: Option<&[String]>,
+    exclude_response_fields: &[String],
+    anonymize_user_id: bool,
+) -> Result<HashMap<i64, Value>, Fallback> {
+    if sub_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: asg_ids.to_vec(),
+        submissions: sub_ids.to_vec(),
+        users: extra_users.to_vec(),
+        viewer,
+        include_needs_grading: has_str(includes, "assignment"),
+        include_peer_review: has_str(includes, "peer_review_submissions"),
+        ..AssignmentNeed::default()
+    };
+    let tmp_rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+
+    let extras_need = SubmissionExtrasNeed {
+        submissions: sub_ids.to_vec(),
+        assignments: asg_ids.to_vec(),
+        include_comments: has_str(includes, "submission_comments")
+            || has_str(includes, "submission_html_comments")
+            || has_str(includes, "has_postable_comments")
+            || has_str(includes, "read_state"),
+        include_attachments: !has_str(exclude_response_fields, "attachments"),
+        include_canvadoc_id: has_str(includes, "canvadoc_document_id"),
+        include_rubric_assessment: has_str(includes, "rubric_assessment"),
+        include_full_rubric_assessment: has_str(includes, "full_rubric_assessment"),
+        include_history: has_str(includes, "submission_history"),
+        include_read_state: has_str(includes, "read_state"),
+        viewer,
+        ..SubmissionExtrasNeed::default()
+    };
+    let extras =
+        SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root).await?;
+
+    let rows = if extras.extra_user_ids.is_empty() {
+        tmp_rows
+    } else {
+        let mut need2 = need;
+        need2.users.extend(extras.extra_user_ids.iter().copied());
+        AssignmentRows::load(pool, &need2, domain_root, now).await?
+    };
+
+    let (gscope, cw_scope) = rows.policy_scopes(viewer, domain_root);
+    let fscope = extras.files_scope(viewer, domain_root);
+    let mut perm = SubPerm::load(call, &gscope, &cw_scope, Some(&fscope)).await?;
+
+    let ek = sub_encryption_key(call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let (rendered, to_mark_read): (HashMap<i64, Value>, Vec<(i64, bool)>) = perm
+        .ask(|p| {
+            let v = view(call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            let mut out = HashMap::with_capacity(sub_ids.len());
+            let mut mark_ids = Vec::new();
+            for &sid in sub_ids {
+                let s = &rows.submissions[&sid];
+                let a = &rows.assignments[&s.assignment_id];
+                let (m, mark_read) = full_submission_json(
+                    &av,
+                    &extras,
+                    &SubmissionArgs {
+                        submission: sid,
+                        assignment: s.assignment_id,
+                        includes,
+                        response_fields,
+                        exclude_response_fields,
+                        anonymize_user_id,
+                    },
+                )?;
+                if mark_read {
+                    let posted = if assignment_post_manually(&av, a) {
+                        s.posted_at.is_some()
+                    } else {
+                        true
+                    };
+                    mark_ids.push((sid, posted));
+                }
+                out.insert(sid, Value::Object(m));
+            }
+            Ok::<_, canvas_serializers::Unported>((out, mark_ids))
+        })
+        .await??;
+
+    if let Some(uid) = viewer {
+        for (sid, content_posted) in to_mark_read {
+            let root_acct = rows
+                .assignments
+                .get(&rows.submissions[&sid].assignment_id)
+                .map_or(domain_root, |a| a.root_account_id);
+            sdb::update_stream_item_instances_read_state(pool, sid, uid, "read").await?;
+            sdb::participate_submission(
+                pool,
+                sid,
+                course_id,
+                uid,
+                root_acct,
+                "grade",
+                "read",
+                content_posted,
+                now,
+            )
+            .await?;
+        }
+    }
+
+    Ok(rendered)
+}

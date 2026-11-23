@@ -1857,3 +1857,11 @@ pub fn parse_submission_version_yaml(
     }
     Ok(s)
 }
+
+pub async fn course_name(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(|opt| opt.flatten())
+}

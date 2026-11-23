@@ -1,0 +1,766 @@
+//! Route group `submissions`:
+//! - `submissions_api`: `for_students`, `index`, `show`, `show_anonymous`,
+//!   `gradeable_students`, `multiple_gradeable_students`, `submission_summary`,
+//!   `create_file`, read-state endpoints (`mark_submission_read`,
+//!   `mark_submission_unread`, `mark_submission_item_read`,
+//!   `mark_bulk_submissions_as_read`, `submissions_clear_unread`,
+//!   `document_annotations_read_state`, `mark_document_annotations_read`,
+//!   `rubric_assessments_read_state`, `mark_rubric_assessments_read`),
+//!   plus named-reason fallbacks for grading writes (`update`, `update_anonymous`,
+//!   `bulk_update`) until Ruby job enqueueing for score recomputation lands.
+//! - `peer_reviews_api`: `index`, `create`, `destroy`, `allocate`.
+//! - `submission_comments_api` & `submission_comments`: `create_file`, `update`,
+//!   `destroy`, plus named-reason fallback for `annotation_notification`.
+//! - `submissions#create`: named-reason fallback for `submit_homework`.
+
+mod files_and_comments;
+mod peer_reviews;
+mod read_state;
+mod reads;
+
+use std::collections::{BTreeSet, HashSet};
+use std::sync::OnceLock;
+
+use axum::Router;
+use axum::routing::{get, patch, post, put};
+use canvas_core::id::GlobalId;
+use canvas_db::serializer_rows as db;
+use canvas_db::submissions_rows::{self as sdb, CourseEnrollmentRow};
+use canvas_flags::Env;
+use canvas_policy::Policy;
+use canvas_policy::coursework_facts::{self, CourseworkScope};
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::facts::Facts;
+use canvas_policy::files_facts::{FilesScope, load_files};
+use canvas_policy::ids::AccountId;
+
+use super::courses::{find_course, ruby_array};
+use super::ported;
+use crate::AppState;
+use crate::api::{ApiError, Call, Fallback, Params};
+use crate::policy_flags::PolicyFlags;
+
+/// Notice parameter naming:
+/// - `/api/v1/sections/{id}/...` matches `enrollments.rs` (`{id}`).
+/// - `/submissions/{user_id}/...` is shared across `show`, `update`, `files`,
+///   `read`, `comments`, and `peer_reviews` (where the segment is `submission_id`)
+///   so axum/matchit never sees conflicting parameter names at the same depth.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // --- submissions_api: for_students (999 reqs) ---
+        .route(
+            "/api/v1/courses/{course_id}/students/submissions",
+            ported(get(reads::course_for_students)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/students/submissions.json",
+            ported(get(reads::course_for_students)),
+        )
+        .route(
+            "/api/v1/sections/{id}/students/submissions",
+            ported(get(reads::section_for_students)),
+        )
+        .route(
+            "/api/v1/sections/{id}/students/submissions.json",
+            ported(get(reads::section_for_students)),
+        )
+        // --- submissions_api: gradeable_students (66 reqs) ---
+        .route(
+            "/api/v1/courses/{course_id}/assignments/gradeable_students",
+            ported(get(reads::multiple_gradeable_students)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/gradeable_students.json",
+            ported(get(reads::multiple_gradeable_students)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/gradeable_students",
+            ported(get(reads::gradeable_students)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/gradeable_students.json",
+            ported(get(reads::gradeable_students)),
+        )
+        // --- submissions_api: submission_summary (24 reqs) ---
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submission_summary",
+            ported(get(reads::course_submission_summary)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submission_summary.json",
+            ported(get(reads::course_submission_summary)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submission_summary",
+            ported(get(reads::section_submission_summary)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submission_summary.json",
+            ported(get(reads::section_submission_summary)),
+        )
+        // --- submissions_api: index & submissions#create ---
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions",
+            ported(get(reads::course_index).post(files_and_comments::course_create_submission)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions.json",
+            ported(get(reads::course_index).post(files_and_comments::course_create_submission)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions",
+            ported(get(reads::section_index).post(files_and_comments::section_create_submission)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions.json",
+            ported(get(reads::section_index).post(files_and_comments::section_create_submission)),
+        )
+        // --- submissions_api: bulk_update ---
+        .route(
+            "/api/v1/courses/{course_id}/submissions/update_grades",
+            ported(post(files_and_comments::bulk_update_fallback)),
+        )
+        .route(
+            "/api/v1/sections/{id}/submissions/update_grades",
+            ported(post(files_and_comments::bulk_update_fallback)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/update_grades",
+            ported(post(files_and_comments::bulk_update_fallback)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/update_grades",
+            ported(post(files_and_comments::bulk_update_fallback)),
+        )
+        // --- submissions_api: show & update ---
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}",
+            ported(get(reads::course_show).put(files_and_comments::update_fallback)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}",
+            ported(get(reads::section_show).put(files_and_comments::update_fallback)),
+        )
+        // --- submissions_api: anonymous show & update ---
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}",
+            ported(get(reads::course_show_anonymous).put(files_and_comments::update_anonymous_fallback)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}",
+            ported(get(reads::section_show_anonymous).put(files_and_comments::update_anonymous_fallback)),
+        )
+        // --- submissions_api: create_file ---
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/files",
+            ported(post(files_and_comments::course_create_file)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/files",
+            ported(post(files_and_comments::section_create_file)),
+        )
+        // --- submissions_api: read-state endpoints ---
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/read",
+            ported(
+                put(read_state::course_mark_read).delete(read_state::course_mark_unread),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/read.json",
+            ported(
+                put(read_state::course_mark_read).delete(read_state::course_mark_unread),
+            ),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/read",
+            ported(
+                put(read_state::section_mark_read).delete(read_state::section_mark_unread),
+            ),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/read.json",
+            ported(
+                put(read_state::section_mark_read).delete(read_state::section_mark_unread),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/read/{item}",
+            ported(put(read_state::course_mark_item_read)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/read/{item}",
+            ported(put(read_state::section_mark_item_read)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/submissions/bulk_mark_read",
+            ported(put(read_state::course_bulk_mark_read)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/submissions/bulk_mark_read.json",
+            ported(put(read_state::course_bulk_mark_read)),
+        )
+        .route(
+            "/api/v1/sections/{id}/submissions/bulk_mark_read",
+            ported(put(read_state::section_bulk_mark_read)),
+        )
+        .route(
+            "/api/v1/sections/{id}/submissions/bulk_mark_read.json",
+            ported(put(read_state::section_bulk_mark_read)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/submissions/{user_id}/clear_unread",
+            ported(put(read_state::course_clear_unread)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/submissions/{user_id}/clear_unread.json",
+            ported(put(read_state::course_clear_unread)),
+        )
+        .route(
+            "/api/v1/sections/{id}/submissions/{user_id}/clear_unread",
+            ported(put(read_state::section_clear_unread)),
+        )
+        .route(
+            "/api/v1/sections/{id}/submissions/{user_id}/clear_unread.json",
+            ported(put(read_state::section_clear_unread)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/document_annotations/read",
+            ported(
+                get(read_state::course_doc_annotations_read_state)
+                    .put(read_state::course_mark_doc_annotations_read),
+            ),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/document_annotations/read",
+            ported(
+                get(read_state::section_doc_annotations_read_state)
+                    .put(read_state::section_mark_doc_annotations_read),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/rubric_assessments/read",
+            ported(
+                get(read_state::course_rubric_read_state).put(read_state::course_mark_rubric_read),
+            ),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/rubric_assessments/read",
+            ported(
+                get(read_state::section_rubric_read_state).put(read_state::section_mark_rubric_read),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/rubric_comments/read",
+            ported(
+                get(read_state::course_rubric_read_state).put(read_state::course_mark_rubric_read),
+            ),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/rubric_comments/read",
+            ported(
+                get(read_state::section_rubric_read_state).put(read_state::section_mark_rubric_read),
+            ),
+        )
+        // --- peer_reviews_api ---
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/peer_reviews",
+            ported(get(peer_reviews::course_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/peer_reviews.json",
+            ported(get(peer_reviews::course_index)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/peer_reviews",
+            ported(get(peer_reviews::section_index)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/peer_reviews.json",
+            ported(get(peer_reviews::section_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/peer_reviews",
+            ported(
+                get(peer_reviews::course_submission_index)
+                    .post(peer_reviews::course_create)
+                    .delete(peer_reviews::course_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/peer_reviews.json",
+            ported(
+                get(peer_reviews::course_submission_index)
+                    .post(peer_reviews::course_create)
+                    .delete(peer_reviews::course_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/peer_reviews",
+            ported(
+                get(peer_reviews::section_submission_index)
+                    .post(peer_reviews::section_create)
+                    .delete(peer_reviews::section_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/peer_reviews.json",
+            ported(
+                get(peer_reviews::section_submission_index)
+                    .post(peer_reviews::section_create)
+                    .delete(peer_reviews::section_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/allocate",
+            ported(post(peer_reviews::allocate)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/allocate.json",
+            ported(post(peer_reviews::allocate)),
+        )
+        // --- submission_comments_api & submission_comments ---
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/comments/files",
+            ported(post(files_and_comments::comment_create_file)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/comments/{id}",
+            ported(
+                put(files_and_comments::comment_api_update)
+                    .delete(files_and_comments::comment_api_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/annotation_notification",
+            ported(post(files_and_comments::annotation_notification_fallback)),
+        )
+        .route(
+            "/submission_comments/{id}",
+            ported(
+                patch(files_and_comments::web_comment_update)
+                    .delete(files_and_comments::web_comment_destroy),
+            ),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Shared context, policy, and visibility helpers
+// ---------------------------------------------------------------------------
+
+pub(crate) struct CourseOrSection {
+    pub course: db::Course,
+    pub section_id: Option<i64>,
+}
+
+impl CourseOrSection {
+    pub fn context_prefix(&self) -> String {
+        if let Some(sid) = self.section_id {
+            format!("/api/v1/sections/{sid}")
+        } else {
+            format!("/api/v1/courses/{}", self.course.id)
+        }
+    }
+}
+
+pub(crate) async fn resolve_course_or_section(
+    call: &Call,
+    raw_course: Option<&str>,
+    raw_section: Option<&str>,
+) -> Result<Result<CourseOrSection, axum::response::Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if let Some(sec_raw) = raw_section {
+        let Some(sid) = parse_local_id(sec_raw)? else {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        };
+        let Some(sec) = sdb::section_by_id(pool, sid).await? else {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        };
+        let course_id_str = sec.course_id.to_string();
+        let course = match find_course(call, &course_id_str).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(Err(r)),
+        };
+        Ok(Ok(CourseOrSection {
+            course,
+            section_id: Some(sec.id),
+        }))
+    } else if let Some(cid_raw) = raw_course {
+        let course = match find_course(call, cid_raw).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(Err(r)),
+        };
+        Ok(Ok(CourseOrSection {
+            course,
+            section_id: None,
+        }))
+    } else {
+        Err(Fallback("missing course or section id"))
+    }
+}
+
+/// Strips an optional trailing `.json` format suffix from a final path segment.
+pub(crate) fn strip_json_suffix(raw: &str) -> &str {
+    raw.strip_suffix(".json").unwrap_or(raw)
+}
+
+/// Parses a numeric local-shard ID (bails to Rails on SIS/non-numeric or cross-shard IDs).
+pub(crate) fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
+    let raw = strip_json_suffix(raw);
+    let Some(id) = GlobalId::parse(raw) else {
+        return Err(Fallback("api_find with a non-numeric id"));
+    };
+    if id.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    Ok(Some(id.0))
+}
+
+/// Resolves `params[:user_id]` (`"self"` -> viewer, else local numeric ID).
+pub(crate) fn parse_user_id_param(call: &Call, raw: &str) -> Result<i64, Fallback> {
+    let raw = strip_json_suffix(raw);
+    if raw == "self" {
+        return call
+            .ctx
+            .login
+            .as_ref()
+            .map(|l| l.user.id)
+            .ok_or(Fallback("self without login"));
+    }
+    let Some(id) = parse_local_id(raw)? else {
+        return Err(Fallback("invalid user_id"));
+    };
+    Ok(id)
+}
+
+/// Maps `params[:student_ids]` (`self` -> viewer, numeric IDs -> i64; bails on SIS IDs).
+pub(crate) fn parse_student_ids(call: &Call, raw_ids: &[String]) -> Result<Vec<i64>, Fallback> {
+    let mut out = Vec::with_capacity(raw_ids.len());
+    for raw in raw_ids {
+        if raw == "self" {
+            let uid = call
+                .ctx
+                .login
+                .as_ref()
+                .map(|l| l.user.id)
+                .ok_or(Fallback("self without login"))?;
+            out.push(uid);
+        } else if let Some(gid) = GlobalId::parse(raw) {
+            if gid.shard() != 0 {
+                return Err(Fallback("cross-shard student_id"));
+            }
+            out.push(gid.0);
+        } else {
+            return Err(Fallback("non-numeric student_id (e.g. sis_user_id)"));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn value_to_boolean(raw: Option<&str>) -> bool {
+    match raw.map(str::trim) {
+        Some(s) => matches!(
+            s.to_ascii_lowercase().as_str(),
+            "1" | "true" | "t" | "yes" | "y" | "on"
+        ),
+        None => false,
+    }
+}
+
+pub(crate) fn includes_param(params: &Params) -> Vec<String> {
+    ruby_array(params, "include").unwrap_or_default()
+}
+
+pub(crate) fn has_str(list: &[String], name: &str) -> bool {
+    list.iter().any(|s| s == name)
+}
+
+/// Policy loader with coursework + files facts for submission endpoints.
+pub(crate) struct SubPerm<'a> {
+    pub facts: Facts,
+    flags: PolicyFlags<'a>,
+    env: Env<'a>,
+    pub now: chrono::NaiveDateTime,
+}
+
+impl<'a> SubPerm<'a> {
+    pub async fn load(
+        call: &'a Call,
+        scope: &GroupScope,
+        cw: &CourseworkScope,
+        files: Option<&FilesScope>,
+    ) -> Result<SubPerm<'a>, Fallback> {
+        let app = &call.ctx.app;
+        let pool = app.db.default_pool();
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("no site admin"))?
+            .id;
+        let mut scope = scope.clone();
+        scope
+            .accounts
+            .extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+        let mut facts = load_groups(pool, &scope).await?;
+        coursework_facts::load(pool, &mut facts, cw).await?;
+        if let Some(fs) = files {
+            facts.files = load_files(pool, fs).await?.files;
+        }
+        Ok(SubPerm {
+            facts,
+            flags: PolicyFlags::new(&app.flags),
+            env: Env {
+                pool,
+                registry: &app.flags,
+                site_admin_id: Some(site_admin),
+                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                local: app.test_mode,
+            },
+            now: call.ctx.clock.now_naive(),
+        })
+    }
+
+    pub async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
+        let (facts, now) = (&self.facts, self.now);
+        Ok(self
+            .flags
+            .settle(&self.env, |features| ask(&Policy::new(facts, features, now)))
+            .await?)
+    }
+}
+
+pub(crate) fn sub_encryption_key(call: &Call) -> Result<&str, Fallback> {
+    call.ctx
+        .app
+        .encryption_keys
+        .first()
+        .map(String::as_str)
+        .ok_or(Fallback("encryption_key missing"))
+}
+
+pub(crate) fn sub_jwt_key() -> Result<&'static str, Fallback> {
+    static KEY: OnceLock<Option<String>> = OnceLock::new();
+    let opt = KEY.get_or_init(|| {
+        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+        let path = std::path::Path::new(&root).join("config/security.yml");
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut in_keys = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("jwt_encryption_keys:") {
+                in_keys = true;
+                continue;
+            }
+            if in_keys {
+                if let Some(rest) = trimmed.strip_prefix("- ") {
+                    let k = rest.trim().trim_matches('\'').trim_matches('"');
+                    if k.len() == 64 {
+                        return Some(k.to_string());
+                    }
+                } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    in_keys = false;
+                }
+            }
+        }
+        None
+    });
+    opt.as_deref()
+        .ok_or(Fallback("jwt_encryption_key missing"))
+}
+
+/// Student enrollment scope filter matching `Course#student_enrollments`,
+/// `Course#all_student_enrollments`, `Course#all_accepted_student_enrollments`, etc.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StudentScopeKind {
+    /// `student_enrollments` (`workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')`)
+    Current,
+    /// `all_student_enrollments` (`workflow_state <> 'deleted'`)
+    All,
+    /// `all_accepted_student_enrollments` with optional `inactive` / `completed` inclusion
+    Accepted { include_inactive: bool, include_completed: bool },
+}
+
+/// Computes `Course#apply_enrollment_visibility(scope, viewer, section_ids)` in memory over
+/// the course's non-deleted enrollments.
+pub(crate) fn visible_student_enrollments<'a>(
+    all_enrollments: &'a [CourseEnrollmentRow],
+    viewer_id: i64,
+    viewer_is_account_admin: bool,
+    section_filter: Option<i64>,
+    scope: StudentScopeKind,
+) -> Vec<&'a CourseEnrollmentRow> {
+    // 1. Determine viewer's visibility level in the course (`section_visibilities_for`).
+    let viewer_enrolls: Vec<&CourseEnrollmentRow> = all_enrollments
+        .iter()
+        .filter(|e| {
+            e.user_id == viewer_id
+                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected")
+        })
+        .collect();
+
+    let has_full_admin_enroll = viewer_enrolls.iter().any(|e| {
+        matches!(
+            e.kind.as_str(),
+            "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+        ) && !e.limit_privileges_to_course_section
+            && matches!(e.workflow_state.as_str(), "active" | "invited" | "creation_pending" | "completed")
+    });
+    let is_full = viewer_is_account_admin || has_full_admin_enroll;
+
+    let admin_sections: HashSet<i64> = viewer_enrolls
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind.as_str(),
+                "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+            ) && matches!(e.workflow_state.as_str(), "active" | "invited" | "creation_pending" | "completed")
+        })
+        .map(|e| e.course_section_id)
+        .collect();
+
+    let is_sections = !is_full && !admin_sections.is_empty();
+    let has_student_view = viewer_enrolls
+        .iter()
+        .any(|e| e.kind == "StudentViewEnrollment");
+    let non_admin_sections: HashSet<i64> = viewer_enrolls
+        .iter()
+        .filter(|e| e.limit_privileges_to_course_section)
+        .map(|e| e.course_section_id)
+        .collect();
+    let any_unlimited = viewer_enrolls
+        .iter()
+        .any(|e| !e.limit_privileges_to_course_section);
+
+    let mut out = Vec::new();
+    for e in all_enrollments {
+        // Must be student enrollment type
+        if !matches!(e.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment") {
+            continue;
+        }
+        // Scope filter
+        match scope {
+            StudentScopeKind::Current => {
+                if matches!(
+                    e.workflow_state.as_str(),
+                    "rejected" | "completed" | "deleted" | "inactive"
+                ) {
+                    continue;
+                }
+            }
+            StudentScopeKind::All => {
+                if e.workflow_state == "deleted" {
+                    continue;
+                }
+            }
+            StudentScopeKind::Accepted {
+                include_inactive,
+                include_completed,
+            } => {
+                if matches!(e.workflow_state.as_str(), "rejected" | "deleted") {
+                    continue;
+                }
+                if !include_inactive && e.workflow_state == "inactive" {
+                    continue;
+                }
+                if !include_completed && e.workflow_state == "completed" {
+                    continue;
+                }
+                // `apply_enrollment_visibility` drops inactive/completed unless `:full` or `:sections`
+                if include_inactive && !(is_full || is_sections) && e.workflow_state == "inactive" {
+                    continue;
+                }
+                if include_completed && !(is_full || is_sections) && e.workflow_state == "completed"
+                {
+                    continue;
+                }
+            }
+        }
+        // Section route filter
+        if let Some(sec_id) = section_filter {
+            if e.course_section_id != sec_id {
+                continue;
+            }
+        }
+        // StudentViewEnrollment visibility
+        if e.kind == "StudentViewEnrollment" && !(is_full || is_sections || has_student_view) {
+            continue;
+        }
+        // Section-limited visibility
+        if is_full {
+            out.push(e);
+        } else if is_sections {
+            if admin_sections.contains(&e.course_section_id) {
+                out.push(e);
+            }
+        } else if !any_unlimited && !non_admin_sections.is_empty() {
+            if non_admin_sections.contains(&e.course_section_id) {
+                out.push(e);
+            }
+        } else {
+            out.push(e);
+        }
+    }
+    out
+}
+
+pub(crate) fn unique_user_ids(enrollments: &[&CourseEnrollmentRow]) -> Vec<i64> {
+    enrollments
+        .iter()
+        .map(|e| e.user_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// Active observer enrollments in `course` for `viewer_id` -> distinct associated student IDs.
+pub(crate) fn observer_student_ids(
+    all_enrollments: &[CourseEnrollmentRow],
+    viewer_id: i64,
+) -> Vec<i64> {
+    all_enrollments
+        .iter()
+        .filter(|e| {
+            e.user_id == viewer_id
+                && e.kind == "ObserverEnrollment"
+                && e.workflow_state == "active"
+        })
+        .filter_map(|e| e.associated_user_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
+}
+
+/// `Enrollment.state_by_date_rank_sql` ranking (lower is preferred: active > invited > completed > inactive > rest).
+pub(crate) fn enrollment_state_rank(e: &CourseEnrollmentRow) -> u8 {
+    match e.effective_state.as_deref().unwrap_or(e.workflow_state.as_str()) {
+        "active" => 0,
+        "invited" => 1,
+        "creation_pending" => 2,
+        "completed" => 3,
+        "inactive" => 4,
+        _ => 5,
+    }
+}
+
+/// `Submissions::ShowHelper#get_user_considering_section`:
+/// Returns `Ok(user_id)` if the user is valid (and in `@section` when section-scoped),
+/// or `Err(404 Response)` if not found.
+pub(crate) async fn get_user_considering_section(
+    call: &Call,
+    ctx: &CourseOrSection,
+    raw_user_id: &str,
+) -> Result<Result<i64, axum::response::Response>, Fallback> {
+    let uid = parse_user_id_param(call, raw_user_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    if let Some(sec_id) = ctx.section_id {
+        let all = sdb::course_enrollments(pool, ctx.course.id).await?;
+        let in_sec = all
+            .iter()
+            .any(|e| e.course_section_id == sec_id && e.user_id == uid);
+        if !in_sec {
+            return Ok(Err(call.error(ApiError::NotFound)));
+        }
+    } else if !sdb::user_exists(pool, uid).await? {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    }
+    Ok(Ok(uid))
+}

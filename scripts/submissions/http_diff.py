@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Gate 1 HTTP parity diff for route group `submissions`.
+Sends read & write requests to both Rails and Rust test servers on the same DB state
+and compares status, relevant headers, ETag/304, and exact body bytes."""
+import json
+import os
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+RAILS_URL = sys.argv[1]
+RUST_URL = sys.argv[2]
+SLOT = int(os.environ.get("SLOT", "12"))
+WEB_CONTAINER = os.environ.get("CANVAS_WEB_CONTAINER", "canvas-lms-web-1")
+HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate"]
+
+
+def seed():
+    cmd = [
+        "docker", "exec",
+        "-e", "RAILS_ENV=test",
+        "-e", "DISABLE_SPRING=1",
+        "-e", f"PARALLEL_INDEX={SLOT + 1}",
+        "-e", f"CANVAS_DATABASE_TEST=canvas_test_{SLOT}",
+        WEB_CONTAINER,
+        "bash", "-c", "cd /usr/src/app && bin/rails runner rust/scripts/submissions/http_setup.rb",
+    ]
+    out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
+    for line in reversed(out.splitlines()):
+        if line.startswith("{"):
+            return json.loads(line)
+    raise RuntimeError(f"http_setup.rb produced no JSON:\n{out}")
+
+
+def req(base, method, path, token, data=None, extra=None):
+    h = {"Host": "www.example.com", "X-Canvas-Test-Reset": "1"}
+    if token:
+        h["Authorization"] = "Bearer " + token
+    if data is not None and not isinstance(data, bytes):
+        data = urllib.parse.urlencode(data, doseq=True).encode()
+        h.setdefault("Content-Type", "application/x-www-form-urlencoded")
+    h.update(extra or {})
+    r = urllib.request.Request(base + path, data=data, headers=h, method=method)
+    try:
+        resp = urllib.request.urlopen(r)
+    except urllib.error.HTTPError as e:
+        resp = e
+    return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+
+
+def norm_upload(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in ("upload_params", "file_param", "upload_url"):
+                if k == "upload_params" and isinstance(v, dict):
+                    out[k] = sorted(v.keys())
+                else:
+                    out[k] = v
+            else:
+                out[k] = norm_upload(v)
+        return out
+    return obj
+
+
+def compare(label, a, b, normalize=None):
+    problems = []
+    if a[0] != b[0]:
+        problems.append(f"status rails={a[0]} rust={b[0]}")
+    for h in HEADERS:
+        if a[1].get(h) != b[1].get(h):
+            problems.append(f"header {h}: rails={a[1].get(h)!r} rust={b[1].get(h)!r}")
+    if ("etag" in a[1]) != ("etag" in b[1]):
+        problems.append(f"etag presence: rails={a[1].get('etag')!r} rust={b[1].get('etag')!r}")
+    if normalize:
+        ja = normalize(json.loads(a[2] or b"null"))
+        jb = normalize(json.loads(b[2] or b"null"))
+        if ja != jb:
+            problems.append(f"normalized body differs:\n  rails={ja}\n  rust ={jb}")
+    else:
+        if a[2] != b[2]:
+            try:
+                ja, jb = json.loads(a[2] or b"null"), json.loads(b[2] or b"null")
+                if ja == jb:
+                    problems.append(f"body bytes differ (key order/formatting):\n  rails={a[2][:300]!r}\n  rust ={b[2][:300]!r}")
+                else:
+                    problems.append(f"body differs:\n  rails={a[2][:400]!r}\n  rust ={b[2][:400]!r}")
+            except ValueError:
+                problems.append(f"raw body differs:\n  rails={a[2][:300]!r}\n  rust ={b[2][:300]!r}")
+    return problems
+
+
+def main():
+    s = seed()
+    tok = s["tokens"]
+    c = s["course_id"]
+    sec1 = s["sec1_id"]
+    a1, a2, a3 = s["a1_id"], s["a2_id"], s["a3_id"]
+    u1, u2, u3 = s["student1_id"], s["student2_id"], s["student3_id"]
+    s1, s2_1 = s["s1_id"], s["s2_1_id"]
+    anon_s2_1 = s["s2_1_anon_id"]
+
+    read_cases = [
+        # --- for_students ---
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]={u1}&assignment_ids[]={a1}"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&include[]=submission_comments&include[]=rubric_assessment"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&include[]=submission_html_comments&include[]=full_rubric_assessment"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&include[]=submission_history&include[]=user&include[]=assignment"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&include[]=course&include[]=visibility&include[]=group"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&grouped=true&include[]=total_scores&include[]=submission_comments"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&order=graded_at&order_direction=descending"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&workflow_state=graded"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&enrollment_state=active"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&enrollment_state=active&state_based_on_date=false"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&enrollment_state=bogus"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&submitted_since=2020-01-01T00:00:00Z"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&submitted_since=notadate"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&graded_since=2020-01-01T00:00:00Z"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&graded_since=notadate"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&assignment_ids[]=999999"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&post_to_sis=true"),
+        ("teacher", f"/api/v1/sections/{sec1}/students/submissions?student_ids[]=all"),
+        ("student1", f"/api/v1/courses/{c}/students/submissions"),
+        ("student1", f"/api/v1/courses/{c}/students/submissions?student_ids[]=self&include[]=submission_comments"),
+        ("student1", f"/api/v1/courses/{c}/students/submissions?student_ids[]={u2}"),
+        ("observer", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all"),
+        ("observer", f"/api/v1/courses/{c}/students/submissions?student_ids[]={u2}"),
+        ("admin", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all"),
+        (None, f"/api/v1/courses/{c}/students/submissions"),
+        # --- index ---
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/submissions"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/submissions?include[]=submission_comments&include[]=user"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/submissions?include[]=visibility"),
+        ("teacher", f"/api/v1/sections/{sec1}/assignments/{a1}/submissions"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submissions"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/999999/submissions"),
+        # --- show & show_anonymous ---
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}?include[]=submission_comments&include[]=rubric_assessment&include[]=submission_history"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}?include[]=full_rubric_assessment&include[]=visibility&include[]=user"),
+        ("teacher", f"/api/v1/sections/{sec1}/assignments/{a1}/submissions/{u1}"),
+        ("teacher", f"/api/v1/sections/{sec1}/assignments/{a1}/submissions/{u2}"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}?include[]=submission_comments"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submissions/self"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u2}"),
+        ("observer", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}"),
+        ("admin", f"/api/v1/courses/{c}/assignments/{a2}/anonymous_submissions/{anon_s2_1}"),
+        ("admin", f"/api/v1/courses/{c}/assignments/{a2}/anonymous_submissions/nope"),
+        # --- gradeable_students & multiple_gradeable_students ---
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/gradeable_students"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/gradeable_students?sort=name&order=asc"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/gradeable_students?sort=name&order=desc"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a2}/gradeable_students?allow_new_anonymous_id=true"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a1}/gradeable_students"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/gradeable_students?assignment_ids[]={a1}&assignment_ids[]={a2}"),
+        ("student1", f"/api/v1/courses/{c}/assignments/gradeable_students?assignment_ids[]={a1}"),
+        # --- submission_summary ---
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/submission_summary"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/submission_summary?include_deactivated=true"),
+        ("teacher", f"/api/v1/sections/{sec1}/assignments/{a1}/submission_summary"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submission_summary"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/999999/submission_summary"),
+        # --- peer_reviews#index ---
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a2}/peer_reviews"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a2}/peer_reviews?include[]=user&include[]=submission_comments"),
+        ("teacher", f"/api/v1/sections/{sec1}/assignments/{a2}/peer_reviews"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a2}/submissions/{s2_1}/peer_reviews?include[]=user"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a2}/peer_reviews?include[]=user"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a3}/peer_reviews?include[]=user"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a3}/peer_reviews?include[]=user"),
+        # --- read state GETs ---
+        ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}/document_annotations/read"),
+        ("student2", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}/document_annotations/read"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}/document_annotations/read"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}/rubric_assessments/read"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}/rubric_comments/read"),
+        ("student2", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}/rubric_assessments/read"),
+    ]
+
+    same_r = diff_r = 0
+    for who, path in read_cases:
+        token = tok.get(who) if who else None
+        for extra in [None, {"Accept": "application/json+canvas-string-ids"}]:
+            a = req(RAILS_URL, "GET", path, token, extra=extra)
+            b = req(RUST_URL, "GET", path, token, extra=extra)
+            problems = compare(f"GET {who} {path}", a, b)
+            if "etag" in b[1]:
+                c304 = req(RUST_URL, "GET", path, token, extra={**(extra or {}), "If-None-Match": b[1]["etag"]})
+                if c304[0] != 304:
+                    problems.append(f"If-None-Match gave {c304[0]}")
+            if problems:
+                diff_r += 1
+                print(f"READ DIFF: GET {who} {path} {extra or ''}\n  " + "\n  ".join(problems))
+            else:
+                same_r += 1
+
+    print(f"READS: {same_r} identical, {diff_r} differ")
+
+    # --- Write parity tests (re-seed before Rails and before Rust for identical DB state) ---
+    write_tests = [
+        ("mark_doc_annotations_read", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/document_annotations/read", "student1", {}, None),
+        ("mark_doc_annotations_read_403", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/document_annotations/read", "student2", {}, None),
+        ("mark_rubric_read", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/rubric_assessments/read", "student1", {}, None),
+        ("mark_item_read_grade", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/read/grade", "student1", {}, None),
+        ("mark_item_read_comment", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/read/comment", "student1", {}, None),
+        ("mark_item_read_403", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/read/grade", "student2", {}, None),
+        ("mark_sub_read", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/read", "student1", {}, None),
+        ("mark_sub_unread", "DELETE", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/read", "student1", {}, None),
+        ("bulk_mark_read", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/submissions/bulk_mark_read", "student1", {"submissionIds[]": lambda x: str(x["s1_id"])}, None),
+        ("clear_unread_403", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/submissions/{x['student1_id']}/clear_unread", "teacher", {}, None),
+        ("peer_review_destroy", "DELETE", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a2_id']}/submissions/{x['s2_1_id']}/peer_reviews", "teacher", {"user_id": lambda x: str(x["student2_id"])}, None),
+        ("peer_review_destroy_400", "DELETE", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a2_id']}/submissions/{x['s2_1_id']}/peer_reviews", "teacher", {"user_id": lambda x: str(x["student1_id"])}, None),
+        ("peer_review_create_self_400", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a2_id']}/submissions/{x['s2_1_id']}/peer_reviews", "teacher", {"user_id": lambda x: str(x["student1_id"])}, None),
+        ("peer_review_create_403", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a2_id']}/submissions/{x['s2_1_id']}/peer_reviews", "student1", {"user_id": lambda x: str(x["student2_id"])}, None),
+        ("peer_review_allocate_flag_off_403", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a2_id']}/allocate", "student1", {}, None),
+        ("sub_create_file_bad_ext_400", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/files", "student1", {"name": "bad.exe"}, None),
+        ("sub_create_file_no_ext_400", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/files", "student1", {"name": "noext"}, None),
+        ("sub_create_file_preflight", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/files", "student1", {"name": "paper.txt", "size": "12", "content_type": "text/plain"}, norm_upload),
+        ("comment_create_file_preflight", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/comments/files", "teacher", {"name": "note.txt", "size": "10", "content_type": "text/plain"}, norm_upload),
+        ("comment_api_update", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/comments/{x['c1_id']}", "teacher", {"comment": "Updated comment!"}, lambda o: {k: ("TS" if k == "edited_at" and v else v) for k, v in o.items()}),
+        ("comment_api_update_403", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/comments/{x['c1_id']}", "student1", {"comment": "Nope"}, None),
+        ("comment_api_destroy", "DELETE", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/comments/{x['c1_id']}", "teacher", {}, None),
+        ("comment_api_destroy_403", "DELETE", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/comments/{x['c1_id']}", "student1", {}, None),
+    ]
+
+    same_w = diff_w = 0
+    for name, method, path_fn, who, data_spec, norm in write_tests:
+        sx = seed()
+        d_a = {k: (v(sx) if callable(v) else v) for k, v in data_spec.items()}
+        a = req(RAILS_URL, method, path_fn(sx), sx["tokens"][who], data=d_a)
+
+        sy = seed()
+        d_b = {k: (v(sy) if callable(v) else v) for k, v in data_spec.items()}
+        b = req(RUST_URL, method, path_fn(sy), sy["tokens"][who], data=d_b)
+
+        # Normalize generated IDs across separate seeds
+        def norm_ids(val, base_seed):
+            text = json.dumps(val, sort_keys=True)
+            for key in ("course_id", "sec1_id", "sec2_id", "teacher_id", "student1_id", "student2_id",
+                        "student3_id", "observer_id", "admin_id", "a1_id", "a2_id", "a3_id",
+                        "s1_id", "s1_2_id", "s2_1_id", "s2_2_id", "s3_1_id", "c1_id", "c2_id",
+                        "c_draft_id", "ar1_id", "ar2_id"):
+                text = text.replace(str(base_seed[key]), f"<{key}>")
+            out = json.loads(text)
+            if isinstance(out, dict):
+                for ts_k in ("created_at", "updated_at", "edited_at"):
+                    if ts_k in out and out[ts_k]:
+                        out[ts_k] = "<ts>"
+                if isinstance(out.get("author"), dict) and "anonymous_id" in out["author"]:
+                    out["author"]["anonymous_id"] = "<anon>"
+            return out
+
+        def make_norm(base_seed):
+            def _f(o):
+                o = norm(o) if norm else o
+                return norm_ids(o, base_seed)
+            return _f
+
+        problems = []
+        if a[0] != b[0]:
+            problems.append(f"status rails={a[0]} rust={b[0]}")
+        for h in HEADERS:
+            if a[1].get(h) != b[1].get(h):
+                problems.append(f"header {h}: rails={a[1].get(h)!r} rust={b[1].get(h)!r}")
+        ja = make_norm(sx)(json.loads(a[2] or b"null"))
+        jb = make_norm(sy)(json.loads(b[2] or b"null"))
+        if ja != jb:
+            problems.append(f"body differs:\n  rails={ja}\n  rust ={jb}")
+        if problems:
+            diff_w += 1
+            print(f"WRITE DIFF [{name}]:\n  " + "\n  ".join(problems))
+        else:
+            same_w += 1
+
+    print(f"WRITES: {same_w} identical, {diff_w} differ")
+    print(f"TOTAL: {same_r + same_w} identical, {diff_r + diff_w} differ")
+    sys.exit(1 if (diff_r + diff_w) > 0 else 0)
+
+
+if __name__ == "__main__":
+    main()
