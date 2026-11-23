@@ -383,7 +383,7 @@ for c in world["courses"][:6]:
 
 html_same = html_diffs = 0
 for who, path in html_cases:
-    ps = logins[who]["pseudonym"]
+    ps = logins[who]
     a = fetch_html(rails, path, pseudonym=ps)
     b = fetch_html(rust, path, pseudonym=ps)
     probs = []

@@ -658,7 +658,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     };
     let (all_day, all_day_date) = all_day_interpretation(due_at, None, false, None);
     let post_to_sis = ap.get("post_to_sis").is_some_and(param_to_bool) && grading_type != "not_graded";
-    let muted = store::course_post_policy_manual(pool, course.id).await?;
+    let muted = true;
     let lti_context_id = super::random_uuid_v4()?;
     let time_zone_edited = due_at.map(|_| "UTC");
     let description = ap.get("description").and_then(Param::text);

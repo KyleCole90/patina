@@ -22,7 +22,7 @@ use crate::page::env_helpers::{
     insert_conditional_release_js_env, insert_tutorial_js_env, section_list_json,
 };
 use crate::page::rce::{ToolContext, external_tools_display_hashes};
-use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
+use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 const EXTRA_RIGHTS: &[&'static str] = &[
@@ -125,6 +125,12 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
     let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
         .await?
         .ok_or(Fallback("assignments#index account flag target"))?;
+    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?
+        .ok_or(Fallback("assignments#index root flag target"))?;
+    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
+        .await?
+        .ok_or(Fallback("assignments#index site_admin flag target"))?;
 
     let post_grades_flag = fenv.feature_enabled(&course_target, "post_grades").await?;
     let post_to_sis = post_grades_flag
@@ -142,8 +148,12 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
     let new_sis_integrations = fenv
         .feature_enabled(&account_target, "new_sis_integrations")
         .await?;
-    let newquizzes_on_quiz_page = shell.flag(Owner::Root, "newquizzes_on_quiz_page");
-    let show_additional_sg = shell.flag(Owner::SiteAdmin, "additional_speedgrader_links");
+    let newquizzes_on_quiz_page = fenv
+        .feature_enabled(&root_target, "newquizzes_on_quiz_page")
+        .await?;
+    let show_additional_sg = fenv
+        .feature_enabled(&site_admin_target, "additional_speedgrader_links")
+        .await?;
     let new_quizzes_by_default = fenv
         .feature_enabled(&course_target, "new_quizzes_by_default")
         .await?;
