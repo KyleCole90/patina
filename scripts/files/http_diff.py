@@ -2,17 +2,17 @@
 """Gate 1 HTTP parity for `files`: sends reads and writes (including local
 upload preflight -> POST /files_api -> create_success and verifier download)
 to Rails and Rust on slot 8, comparing status, API headers, and body."""
-import json, re, subprocess, sys, urllib.request, urllib.error, urllib.parse
+import json, os, re, subprocess, sys, urllib.request, urllib.error, urllib.parse
 
 rails, rust = sys.argv[1], sys.argv[2]
-SLOT = "8"
+SLOT = os.environ.get("SLOT", "8")
 HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate"]
 
 
 def setup():
     out = subprocess.run(
         ["docker", "exec", "-e", "RAILS_ENV=test", "-e", "DISABLE_SPRING=1",
-         "-e", f"CANVAS_DATABASE_TEST=canvas_test_{SLOT}", "-e", "PARALLEL_INDEX=9",
+         "-e", f"CANVAS_DATABASE_TEST=canvas_test_{SLOT}", "-e", f"PARALLEL_INDEX={int(SLOT) + 1}",
          f"canvas-test-server-{SLOT}", "bash", "-c",
          "cd /usr/src/app && bin/rails runner rust/scripts/files/http_setup.rb"],
         capture_output=True, text=True, check=True).stdout
@@ -132,7 +132,15 @@ def reads(s):
         f"/api/v1/folders/{rf}/files?sort=size&order=asc",
         f"/api/v1/courses/{cp}/folders/media",
         f"/api/v1/courses/{cp}/folders/icon_maker",
+        f"/api/v1/courses/{cp}/folders/by_path/",
+        f"/api/v1/groups/{grp}/folders/by_path/",
+        f"/api/v1/users/self/folders/by_path/",
         f"/api/v1/courses/{cp}/folders/by_path/NoSuchFolder",
+        f"/api/v1/folders/{rf}/all?per_page=2",
+        f"/api/v1/folders/{rf}/all?per_page=2&page=2",
+        f"/api/v1/courses/{cp}/folders_and_files?per_page=2",
+        f"/api/v1/courses/{cp}/folders_and_files?per_page=2&page=2",
+        f"/api/v1/files/{av}?view=true",
         f"/api/v1/files/999999",
         f"/api/v1/folders/999999",
         f"/api/v1/users/{uid_t}/files/{auser}",
@@ -146,6 +154,17 @@ def reads(s):
         ok = compare(f"GET {who} {path}", a, b)
         same += ok
         diffs += not ok
+    # Follow bookmarked pagination Link rel="next" on /all and /folders_and_files
+    for first_path in [f"/api/v1/folders/{rf}/all?per_page=2", f"/api/v1/courses/{cp}/folders_and_files?per_page=2"]:
+        ra = send(rails, s, "GET", first_path, "teacher")
+        m_next = re.search(r'<http://[^/]+(/[^>]+)>;\s*rel="next"', ra[1].get("link", ""))
+        if m_next:
+            next_path = m_next.group(1)
+            a = send(rails, s, "GET", next_path, "teacher")
+            b = send(rust, s, "GET", next_path, "teacher")
+            ok = compare(f"GET bookmark {next_path}", a, b)
+            same += ok
+            diffs += not ok
     # String IDs check
     for path in [f"/api/v1/courses/{cp}/folders/{rf}", f"/api/v1/files/{av}"]:
         extra = {"Accept": "application/json+canvas-string-ids"}
@@ -205,6 +224,16 @@ def writes(base, s):
     copied_id = json.loads(body)["id"] if st == 200 else 0
     w("POST reset_verifier", "POST", f"/api/v1/files/{copied_id}/reset_verifier", who="teacher")
     w("DELETE destroy copied file", "DELETE", f"/api/v1/files/{copied_id}", who="teacher")
+    # File destroy with replace=true (teacher -> 401, admin -> 200 replaced with file_removed.pdf)
+    st_r, hdr_r, body_r = send(base, s, "POST", f"/api/v1/folders/{sv}/copy_file", who="teacher",
+                               form={"source_file_id": str(av), "on_duplicate": "rename"})
+    out.append(("POST copy_file for replace", (st_r, hdr_r, body_r)))
+    rep_id = json.loads(body_r)["id"] if st_r == 200 else 0
+    w("DELETE destroy replace=true (teacher 401)", "DELETE", f"/api/v1/files/{rep_id}?replace=true", who="teacher")
+    w("DELETE destroy replace=true (admin 200)", "DELETE", f"/api/v1/files/{rep_id}?replace=true", who="admin")
+    # Folder copy_folder
+    w("POST copy_folder", "POST", f"/api/v1/folders/{s['sub_hid']}/copy_folder", who="teacher",
+      form={"source_folder_id": str(s["sub_nested"])})
     # Usage rights set & remove
     w("PUT set_usage_rights", "PUT", f"/api/v1/courses/{cur}/usage_rights", who="teacher",
       form={"file_ids[]": [str(s["a_ur"])], "usage_rights[use_justification]": "public_domain",
@@ -275,6 +304,7 @@ def main():
         if label == "POST files_api":
             # Redirect status 302 + Location to /api/v1/files/<id>/create_success
             ok = (a[0] == b[0] == 302) and ("/create_success" in a[1].get("location", "")) and ("/create_success" in b[1].get("location", ""))
+            print(f"INFO {label} redirect bodies: rails={a[2]!r} rust={b[2]!r}")
             if not ok:
                 print(f"DIFF {label}: rails={a[0]} {a[1].get('location')} rust={b[0]} {b[1].get('location')}")
         elif label == "GET download uploaded":

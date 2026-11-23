@@ -123,6 +123,14 @@ def run_reads(rails, rust, s):
     reads += [
         ("admin", False, f"/api/v1/courses/{c1}/enrollments?sis_section_id=SEC-A"),
         ("student1", False, f"/api/v1/courses/{c1}/enrollments?sis_section_id=SEC-A"),
+        ("teacher", False, f"/api/v1/courses/{s['course_ovr_id']}/enrollments"),
+        ("student1", False, f"/api/v1/courses/{s['course_ovr_id']}/enrollments"),
+        ("teacher", False, f"/api/v1/courses/{s['course_ovr_id']}/enrollments?grading_period_id={s['gp1_id']}"),
+        ("student1", False, f"/api/v1/courses/{s['course_ovr_id']}/enrollments?grading_period_id={s['gp1_id']}"),
+        ("teacher", False, f"/api/v1/courses/{s['course_ovr_id']}/enrollments?grading_period_id=999999"),
+        ("admin", False, f"/api/v1/users/{s['student2_id']}/enrollments?temporary_enrollments_for_recipient=true&include[]=temporary_enrollment_providers"),
+        ("admin", False, f"/api/v1/users/{u_t}/enrollments?temporary_enrollment_recipients_for_provider=true"),
+        ("admin", False, f"/api/v1/courses/{s['course3_id']}/enrollments?include[]=temporary_enrollment_providers"),
     ]
 
     # 4. Temporary enrollment status & pairings
@@ -141,6 +149,11 @@ def run_reads(rails, rust, s):
             # Query Rust first so Rails' last_activity_at DB update doesn't skew Rust.
             b = send(rust, s, "GET", path, who, extra=extra, session=sess)
             a = send(rails, s, "GET", path, who, extra=extra, session=sess)
+            # bulk_temporary_enrollment_status queries `User.where(id: user_ids)` without
+            # ORDER BY, so top-level user-id map keys are in arbitrary Postgres heap order.
+            if path.startswith("/api/v1/temporary_enrollment_status") and a[0] == 200 and b[0] == 200:
+                a = (a[0], a[1], json.dumps(json.loads(a[2]), sort_keys=True, separators=(",", ":")).encode())
+                b = (b[0], b[1], json.dumps(json.loads(b[2]), sort_keys=True, separators=(",", ":")).encode())
             probs = compare_read(a, b)
             if probs:
                 diffs += 1
@@ -288,6 +301,19 @@ def run_writes(target, s, out_path):
     # 6. Temporary enrollment pairing create
     step("pairing_create", "POST", f"/api/v1/accounts/{root}/temporary_enrollment_pairings", "admin", {
         "ending_enrollment_state": "deleted"
+    })
+
+    # 7. Enroll into course without default section (auto-creates default_section)
+    step("enrollment_create_default_section", "POST", f"/api/v1/courses/{s['course_nosec_id']}/enrollments", "admin", {
+        "enrollment": {"user_id": u_out, "type": "StudentEnrollment", "enrollment_state": "active"}
+    })
+
+    # 8. Self-enrollment (invalid code error + valid code)
+    step("self_enrollment_bad_code", "POST", f"/api/v1/courses/{s['course_self_id']}/enrollments", "outsider", {
+        "enrollment": {"user_id": "self", "self_enrollment_code": "WRONG"}
+    })
+    step("self_enrollment_ok", "POST", f"/api/v1/courses/{s['course_self_id']}/enrollments", "outsider", {
+        "enrollment": {"user_id": "self", "self_enrollment_code": s["self_enrollment_code"]}
     })
 
     with open(out_path, "w") as f:

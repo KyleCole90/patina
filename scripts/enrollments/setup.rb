@@ -92,6 +92,37 @@ e_teacher2 = course2.enroll_user(teacher, "TeacherEnrollment", enrollment_state:
 root.enable_feature!(:temporary_enrollments)
 pairing = TemporaryEnrollmentPairing.create!(root_account: root, created_by: admin, ending_enrollment_state: "completed")
 
+# Final grade override + grading period + temporary enrollment + self-enrollment + default-section course
+root.enable_feature!(:final_grades_override)
+gpg = root.grading_period_groups.create!(title: "GP Group")
+gpg.enrollment_terms << term1
+gp1 = gpg.grading_periods.create!(title: "Period 1", start_date: Time.utc(2026, 9, 1), end_date: Time.utc(2026, 11, 1), close_date: Time.utc(2026, 11, 5))
+
+course_ovr = root.courses.create!(name: "Override 401", workflow_state: "available", enrollment_term: term1)
+course_ovr.enable_feature!(:final_grades_override)
+course_ovr.update!(allow_final_grade_override: true)
+sec_ovr = course_ovr.default_section
+course_ovr.enroll_user(teacher, "TeacherEnrollment", enrollment_state: "active", section: sec_ovr)
+e_ovr = course_ovr.enroll_user(student1, "StudentEnrollment", enrollment_state: "active", section: sec_ovr)
+Score.where(enrollment: e_ovr, grading_period_id: nil).first_or_create!(course_score: true).update!(current_score: 88.0, final_score: 88.0, override_score: 95.0)
+Score.create!(enrollment: e_ovr, grading_period: gp1, current_score: 91.0, final_score: 91.0)
+
+e_temp = course3.enroll_user(
+  student2,
+  "TeacherEnrollment",
+  enrollment_state: "active",
+  temporary_enrollment_source_user_id: teacher.id,
+  temporary_enrollment_pairing_id: pairing.id
+)
+
+root.allow_self_enrollment!
+course_self = root.courses.create!(name: "Self Enroll 101", workflow_state: "available", open_enrollment: true)
+course_self.update_attribute(:self_enrollment, true)
+course_self.default_section
+
+course_nosec = root.courses.create!(name: "No Section 101", workflow_state: "available")
+course_nosec.course_sections.each(&:destroy)
+
 # Tokens & pseudonyms
 tokens = {}
 pseudonyms = {}
@@ -140,6 +171,13 @@ puts({
   e_inactive_id: e_inactive.id,
   e_teacher2_id: e_teacher2.id,
   pairing_id: pairing.id,
+  gp1_id: gp1.id,
+  course_ovr_id: course_ovr.id,
+  e_ovr_id: e_ovr.id,
+  e_temp_id: e_temp.id,
+  course_self_id: course_self.id,
+  self_enrollment_code: course_self.self_enrollment_code,
+  course_nosec_id: course_nosec.id,
   tokens: tokens,
   pseudonyms: pseudonyms,
 }.to_json)

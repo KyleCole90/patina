@@ -194,10 +194,18 @@ def reads(s):
     for who in ["admin", "teacher", "ta", "student1", "outsider", None]:
         cases.append((who, f"/api/v1/groups/{grp1}/users"))
     for q in [
-        ".json", "?search_term=student1", "?include[]=sections&exclude[]=pseudonym",
+        ".json", "?search_term=student1", "?search_term=stu1_sis", "?search_term=a",
+        "?include[]=sections&exclude[]=pseudonym",
         "?include[]=avatar_url", "?exclude_inactive=true", "?per_page=1",
     ]:
         cases.append(("teacher", f"/api/v1/groups/{grp1}/users{q}"))
+
+    # 4b. groups#activity_stream & activity_stream_summary
+    for who in ["teacher", "student1", "outsider", None]:
+        cases.append((who, f"/api/v1/groups/{grp1}/activity_stream"))
+        cases.append((who, f"/api/v1/groups/{grp1}/activity_stream/summary"))
+    for who in ["teacher", "student1"]:
+        cases.append((who, f"/api/v1/groups/{grp_tag1}/activity_stream/summary"))
 
     # 5. groups#bulk_user_tags
     for who in ["teacher", "student1", "outsider", None]:

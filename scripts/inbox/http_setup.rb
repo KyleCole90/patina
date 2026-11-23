@@ -117,6 +117,45 @@ cp_del = c_del.conversation_participants.find_by!(user_id: student1[:id])
 cp_del.remove_messages(:all)
 cp_del.update!(message_count: 0, last_message_at: nil)
 
+# Seed a conversation with an attachment and a media_comment
+att_folder = teacher[:user].conversation_attachments_folder
+att1 = teacher[:user].attachments.create!(
+  folder: att_folder,
+  user: teacher[:user],
+  filename: "notes.txt",
+  display_name: "notes.txt",
+  content_type: "text/plain",
+  size: 12,
+  file_state: "available",
+  workflow_state: "processed"
+)
+att2 = teacher[:user].attachments.create!(
+  folder: att_folder,
+  user: teacher[:user],
+  filename: "extra.pdf",
+  display_name: "extra.pdf",
+  content_type: "application/pdf",
+  size: 42,
+  file_state: "available",
+  workflow_state: "processed"
+)
+mo1 = MediaObject.create!(
+  media_id: "m-123456",
+  media_type: "audio",
+  title: "Voice Memo",
+  user: teacher[:user],
+  context: teacher[:user],
+  root_account_id: root.id
+)
+c_media = teacher[:user].initiate_conversation([student1[:user]], false, subject: "Media Thread", context: course1).conversation
+m_media = c_media.add_message(
+  teacher[:user],
+  "Check out the attachment and audio",
+  attachment_ids: [att1.id],
+  media_comment_id: mo1.media_id,
+  media_comment_type: "audio"
+)
+
 # Seed a conversation batch for teacher
 m_batch = ConversationMessage.create!(author: teacher[:user], body: "Batch Body")
 batch = ConversationBatch.new(
@@ -158,5 +197,9 @@ puts JSON.generate({
   m_grp3: m_grp3.id,
   conv_del: c_del.id,
   m_del: m_del.id,
+  conv_media: c_media.id,
+  m_media: m_media.id,
+  att1_id: att1.id,
+  att2_id: att2.id,
   batch_id: batch.id,
 })

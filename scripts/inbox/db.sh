@@ -12,6 +12,9 @@ CREATE TABLE inbox_snap.msgs AS SELECT * FROM public.conversation_messages;
 CREATE TABLE inbox_snap.mparts AS SELECT * FROM public.conversation_message_participants;
 CREATE TABLE inbox_snap.batches AS SELECT * FROM public.conversation_batches;
 CREATE TABLE inbox_snap.folders AS SELECT * FROM public.folders;
+CREATE TABLE inbox_snap.attachments AS SELECT * FROM public.attachments;
+CREATE TABLE inbox_snap.att_assocs AS SELECT * FROM public.attachment_associations;
+CREATE TABLE inbox_snap.media_objs AS SELECT * FROM public.media_objects;
 CREATE TABLE inbox_snap.users AS SELECT id, unread_conversations_count, preferences FROM public.users;
 CREATE TABLE inbox_snap.seqs AS
   SELECT 'conversations_id_seq'::text AS s, last_value, is_called FROM public.conversations_id_seq
@@ -19,7 +22,10 @@ CREATE TABLE inbox_snap.seqs AS
   UNION ALL SELECT 'conversation_messages_id_seq', last_value, is_called FROM public.conversation_messages_id_seq
   UNION ALL SELECT 'conversation_message_participants_id_seq', last_value, is_called FROM public.conversation_message_participants_id_seq
   UNION ALL SELECT 'conversation_batches_id_seq', last_value, is_called FROM public.conversation_batches_id_seq
-  UNION ALL SELECT 'folders_id_seq', last_value, is_called FROM public.folders_id_seq;
+  UNION ALL SELECT 'folders_id_seq', last_value, is_called FROM public.folders_id_seq
+  UNION ALL SELECT 'attachments_id_seq', last_value, is_called FROM public.attachments_id_seq
+  UNION ALL SELECT 'attachment_associations_id_seq', last_value, is_called FROM public.attachment_associations_id_seq
+  UNION ALL SELECT 'media_objects_id_seq', last_value, is_called FROM public.media_objects_id_seq;
 SQL
 ;;
 restore) psql <<'SQL'
@@ -29,6 +35,9 @@ DELETE FROM public.conversation_messages;
 DELETE FROM public.conversation_participants;
 DELETE FROM public.conversations;
 DELETE FROM public.conversation_batches;
+DELETE FROM public.attachment_associations;
+DELETE FROM public.attachments;
+DELETE FROM public.media_objects;
 DELETE FROM public.folders;
 INSERT INTO public.conversations SELECT * FROM inbox_snap.convs;
 INSERT INTO public.conversation_participants SELECT * FROM inbox_snap.parts;
@@ -36,6 +45,9 @@ INSERT INTO public.conversation_messages SELECT * FROM inbox_snap.msgs;
 INSERT INTO public.conversation_message_participants SELECT * FROM inbox_snap.mparts;
 INSERT INTO public.conversation_batches SELECT * FROM inbox_snap.batches;
 INSERT INTO public.folders SELECT * FROM inbox_snap.folders;
+INSERT INTO public.attachments SELECT * FROM inbox_snap.attachments;
+INSERT INTO public.attachment_associations SELECT * FROM inbox_snap.att_assocs;
+INSERT INTO public.media_objects SELECT * FROM inbox_snap.media_objs;
 UPDATE public.users u
   SET unread_conversations_count = s.unread_conversations_count,
       preferences = s.preferences
@@ -62,6 +74,11 @@ SELECT 'mpart', mp.conversation_message_id, mp.conversation_participant_id, mp.u
 FROM public.conversation_message_participants mp ORDER BY mp.conversation_message_id, mp.user_id;
 SELECT 'folder', f.context_type, f.context_id, f.name, f.full_name, f.workflow_state
 FROM public.folders f WHERE f.name = 'conversation attachments' ORDER BY f.context_type, f.context_id;
+SELECT 'att_assoc', aa.context_type, aa.context_id, aa.attachment_id
+FROM public.attachment_associations aa WHERE aa.context_type = 'ConversationMessage'
+ORDER BY aa.context_id, aa.attachment_id;
+SELECT 'media_obj', mo.media_id, COALESCE(mo.media_type, ''), COALESCE(mo.title, ''), COALESCE(mo.user_id, 0)
+FROM public.media_objects mo ORDER BY mo.media_id;
 SELECT 'uunread', u.id, COALESCE(u.unread_conversations_count, 0)
 FROM public.users u ORDER BY u.id;
 SQL

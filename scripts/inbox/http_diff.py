@@ -129,6 +129,8 @@ read_cases = [
     # GET /api/v1/conversations/:id (with auto_mark_as_read=false for pure reads)
     ("GET", f"/api/v1/conversations/{cp}?auto_mark_as_read=false", "teacher", "token", None),
     ("GET", f"/api/v1/conversations/{cp}?auto_mark_as_read=false", "student1", "token", None),
+    ("GET", f"/api/v1/conversations/{s['conv_media']}?auto_mark_as_read=false", "teacher", "token", None),
+    ("GET", f"/api/v1/conversations/{s['conv_media']}?auto_mark_as_read=false", "student1", "token", None),
     ("GET", f"/api/v1/conversations/{cg}?auto_mark_as_read=false&include[]=participant_avatars", "teacher", "token", None),
     ("GET", f"/api/v1/conversations/{cg}?auto_mark_as_read=false&filter[]=course_{c1}", "teacher", "token", None),
     ("GET", f"/api/v1/conversations/{cp}?auto_mark_as_read=false", "student3", "token", None),
@@ -306,6 +308,12 @@ write_cases = [
     # POST /api/v1/conversations/:id/add_message
     ("POST", f"/api/v1/conversations/{cp}/add_message", "teacher", "token",
      {"body": "Follow up message"}, None),
+    ("POST", f"/api/v1/conversations/{cp}/add_message", "teacher", "token",
+     {"body": "Follow up with attachment", "attachment_ids": [s["att2_id"]]}, None),
+    ("POST", f"/api/v1/conversations/{cp}/add_message", "teacher", "token",
+     {"body": "Follow up with media", "media_comment_id": "m-new999", "media_comment_type": "video"}, None),
+    ("POST", f"/api/v1/conversations/{cp}/add_message", "teacher", "token",
+     {"body": "Forwarded media msg", "forwarded_message_ids": [s["m_media"]]}, None),
     ("POST", f"/api/v1/conversations/{cg}/add_message", "student1", "token",
      {"body": "Reply with included", "included_messages": [s["m_grp1"]]}, None),
     ("POST", f"/api/v1/conversations/{cp}/add_message", "teacher", "token",
