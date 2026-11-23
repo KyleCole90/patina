@@ -1,0 +1,1671 @@
+//! Route group `eportfolios` (`rust/docs/route-groups.md`):
+//! `EportfoliosApiController`, and the JSON actions of `EportfoliosController`,
+//! `EportfolioCategoriesController`, and `EportfolioEntriesController`.
+//! HTML page views (`user_index`, `show`, `named_category`, `named_category_entry`,
+//! `submission`) and `export` (which enqueues `ContentZipper`) fall back to Rails
+//! with named reasons.
+
+use std::cell::Cell;
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::http::{StatusCode, header};
+use axum::response::Response;
+use axum::routing::{get, patch, post, put};
+use canvas_core::id::GlobalId;
+use canvas_db::PgPool;
+use canvas_db::eportfolios::{self as store, EportfolioCategoryRow, EportfolioEntryRow, EportfolioRow};
+use canvas_policy::Policy;
+use canvas_policy::facts::{Facts, Settings};
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::load::{Scope, load};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde_json::{Map, Value, json};
+use yaml_rust2::{Yaml, YamlLoader};
+
+use super::ported;
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::proxy;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // EportfoliosApiController
+        .route("/api/v1/users/{user_id}/eportfolios", ported(get(api_index).put(api_moderate_all)))
+        .route("/api/v1/eportfolios/{id}", ported(get(api_show).delete(api_delete)))
+        .route("/api/v1/eportfolios/{eportfolio_id}/pages", ported(get(api_pages)))
+        .route("/api/v1/eportfolios/{eportfolio_id}/moderate", ported(put(api_moderate)))
+        .route("/api/v1/eportfolios/{eportfolio_id}/restore", ported(put(api_restore)))
+        // EportfoliosController
+        .route("/dashboard/eportfolios", ported(get(html_user_index)))
+        .route("/eportfolios", ported(post(web_create)))
+        .route("/eportfolios/{id}", ported(get(web_show).put(web_update).delete(web_destroy)))
+        .route("/eportfolios/{eportfolio_id}/recent_submissions", ported(get(web_recent_submissions)))
+        .route("/eportfolios/{eportfolio_id}/export", ported(get(web_export)))
+        // EportfolioCategoriesController
+        .route("/eportfolios/{eportfolio_id}/categories", ported(get(cat_index).post(cat_create)))
+        .route(
+            "/eportfolios/{eportfolio_id}/categories/{id}",
+            ported(get(cat_show).put(cat_update).patch(cat_update).delete(cat_destroy)),
+        )
+        .route(
+            "/eportfolios/{eportfolio_id}/categories/{category_id}/pages",
+            ported(get(cat_pages)),
+        )
+        // EportfolioEntriesController
+        .route("/eportfolios/{eportfolio_id}/entries", ported(post(entry_create)))
+        .route(
+            "/eportfolios/{eportfolio_id}/entries/{id}",
+            ported(patch(entry_update).put(entry_update).delete(entry_destroy)),
+        )
+        .route(
+            "/eportfolios/{eportfolio_id}/entries/{entry_id}/submissions/{submission_id}",
+            ported(get(html_entry_submission)),
+        )
+        // Named HTML routes (fall back to Rails with named reasons)
+        .route("/eportfolios/{eportfolio_id}/{category_name}", ported(get(html_named_category)))
+        .route(
+            "/eportfolios/{eportfolio_id}/{category_name}/{entry_name}",
+            ported(get(html_named_entry)),
+        )
+}
+
+type Outcome = Result<Response, Fallback>;
+
+/// True when the request prefers JSON (`respond_to { format.json }` wins over `format.html`).
+fn wants_json(req: &Request) -> bool {
+    if req.uri().path().ends_with(".json") {
+        return true;
+    }
+    let accept = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if let Some(json_pos) = accept.find("application/json") {
+        match accept.find("text/html") {
+            Some(html_pos) => json_pos < html_pos,
+            None => true,
+        }
+    } else {
+        false
+    }
+}
+
+async fn fallback_req(app: AppState, req: Request, why: &'static str) -> Response {
+    let (parts, body) = req.into_parts();
+    proxy::forward_parts(&app, parts, body, why).await
+}
+
+async fn html_user_index(State(app): State<AppState>, req: Request) -> Response {
+    fallback_req(app, req, "eportfolio HTML page (user_index + rce_js_env)").await
+}
+
+async fn web_export(State(app): State<AppState>, req: Request) -> Response {
+    fallback_req(app, req, "ContentZipper delayed job").await
+}
+
+async fn html_entry_submission(State(app): State<AppState>, req: Request) -> Response {
+    fallback_req(app, req, "submissions/show_preview HTML template").await
+}
+
+async fn html_named_category(State(app): State<AppState>, req: Request) -> Response {
+    fallback_req(app, req, "eportfolio HTML page (show + rce_js_env)").await
+}
+
+async fn html_named_entry(State(app): State<AppState>, req: Request) -> Response {
+    fallback_req(app, req, "eportfolio HTML page (show + rce_js_env)").await
+}
+
+// --- API handlers ---
+
+macro_rules! api_handler {
+    ($name:ident, $serve:ident, $action:ident) => {
+        async fn $name(
+            State(app): State<AppState>,
+            Path(params): Path<Vec<(String, String)>>,
+            req: Request,
+        ) -> Response {
+            api::$serve(app, req, move |call| async move {
+                if call.ctx.login.is_none() {
+                    return Ok(call.error(ApiError::Unauthenticated));
+                }
+                let e = Env::new(&call, true).await?;
+                $action(&e, params).await
+            })
+            .await
+        }
+    };
+}
+
+api_handler!(api_index, serve, api_index_action);
+api_handler!(api_show, serve, api_show_action);
+api_handler!(api_delete, serve, api_delete_action);
+api_handler!(api_pages, serve, api_pages_action);
+api_handler!(api_moderate, serve_json, api_moderate_action);
+api_handler!(api_moderate_all, serve_json, api_moderate_all_action);
+api_handler!(api_restore, serve_json, api_restore_action);
+
+// --- Web JSON handlers ---
+
+async fn web_create(State(app): State<AppState>, req: Request) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, true).await?;
+        web_create_action(&e).await
+    })
+    .await
+}
+
+async fn web_show(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML page (show + rce_js_env)").await;
+    }
+    api::serve(app, req, move |call| async move {
+        let e = Env::new(&call, false).await?;
+        web_show_action(&e, params).await
+    })
+    .await
+}
+
+async fn web_update(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        web_update_action(&e, params).await
+    })
+    .await
+}
+
+async fn web_destroy(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        web_destroy_action(&e, params).await
+    })
+    .await
+}
+
+async fn web_recent_submissions(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = Env::new(&call, false).await?;
+        web_recent_submissions_action(&e, params).await
+    })
+    .await
+}
+
+async fn cat_index(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "categories HTML redirect").await;
+    }
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        cat_index_action(&e, params).await
+    })
+    .await
+}
+
+async fn cat_create(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        cat_create_action(&e, params).await
+    })
+    .await
+}
+
+async fn cat_show(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML page (show + rce_js_env)").await;
+    }
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        cat_show_action(&e, params).await
+    })
+    .await
+}
+
+async fn cat_update(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        cat_update_action(&e, params).await
+    })
+    .await
+}
+
+async fn cat_destroy(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        cat_destroy_action(&e, params).await
+    })
+    .await
+}
+
+async fn cat_pages(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        cat_pages_action(&e, params).await
+    })
+    .await
+}
+
+async fn entry_create(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        entry_create_action(&e, params).await
+    })
+    .await
+}
+
+async fn entry_update(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        entry_update_action(&e, params).await
+    })
+    .await
+}
+
+async fn entry_destroy(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    api::serve(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Ok(call.error(ApiError::Unauthenticated));
+        }
+        let e = Env::new(&call, false).await?;
+        entry_destroy_action(&e, params).await
+    })
+    .await
+}
+
+// --- Shared environment & policy evaluation ---
+
+struct Env<'a> {
+    call: &'a Call,
+    pool: &'a PgPool,
+    shard: i64,
+    root_settings: Settings,
+}
+
+impl<'a> Env<'a> {
+    async fn new(call: &'a Call, check_verified: bool) -> Result<Env<'a>, Fallback> {
+        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
+            return Err(Fallback("masquerading"));
+        }
+        let root_settings = Settings::parse(call.ctx.domain_root_account.settings.as_deref());
+        if check_verified && root_settings.is_true("require_confirmed_email") {
+            return Err(Fallback("require_confirmed_email"));
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let shard = canvas_db::default_shard_id(pool).await?;
+        Ok(Env { call, pool, shard, root_settings })
+    }
+
+    fn me(&self) -> Option<i64> {
+        self.call.ctx.login.as_ref().map(|l| l.user.id)
+    }
+
+    fn now(&self) -> NaiveDateTime {
+        self.call.ctx.clock.now_naive()
+    }
+
+    fn local_id(&self, raw: &str) -> Result<i64, Fallback> {
+        let id = GlobalId::parse(raw).ok_or(Fallback("non-numeric id"))?;
+        if id.shard() != 0 && id.shard() != self.shard {
+            return Err(Fallback("cross-shard id"));
+        }
+        Ok(id.local())
+    }
+
+    async fn resolve_user_id(&self, raw: &str) -> Result<Option<i64>, Fallback> {
+        if raw == "self" {
+            return Ok(self.me());
+        }
+        let id = self.local_id(raw)?;
+        let u = canvas_db::users::find(self.pool, id).await?;
+        Ok(u.map(|r| r.id))
+    }
+
+    async fn load_facts(&self, users: &[i64]) -> Result<Facts, Fallback> {
+        let mut uids: Vec<UserId> = users.iter().copied().map(UserId).collect();
+        if let Some(me) = self.me() {
+            if !users.contains(&me) {
+                uids.push(UserId(me));
+            }
+        }
+        let scope = Scope {
+            users: uids,
+            accounts: vec![AccountId(self.call.ctx.domain_root_account.id)],
+            courses: vec![],
+        };
+        let facts = load(self.pool, &scope).await?;
+        if let Some(me) = self.me() {
+            let features = NoFlags { registry: &self.call.ctx.app.flags, asked: Cell::new(false) };
+            let policy = Policy::new(&facts, &features, self.now());
+            if policy.fake_student(UserId(me)) {
+                return Err(Fallback("student view user"));
+            }
+        }
+        Ok(facts)
+    }
+
+    fn eportfolios_enabled(&self, facts: &Facts, user_id: i64) -> bool {
+        let root_id = AccountId(self.call.ctx.domain_root_account.id);
+        let roots: Vec<AccountId> = facts
+            .user_accounts
+            .iter()
+            .filter(|&&(u, a, _)| {
+                u == UserId(user_id) && facts.accounts.get(&a).is_some_and(|acc| acc.root.is_none())
+            })
+            .map(|&(_, a, _)| a)
+            .collect();
+        roots.is_empty()
+            || (roots.contains(&root_id) && self.root_settings.not_false("enable_eportfolios"))
+    }
+
+    fn user_grants_right(&self, facts: &Facts, target_user_id: i64, right: &'static str) -> Result<bool, Fallback> {
+        let Some(me) = self.me() else {
+            return Ok(false);
+        };
+        let features = NoFlags { registry: &self.call.ctx.app.flags, asked: Cell::new(false) };
+        let policy = Policy::new(facts, &features, self.now());
+        let Some(target) = facts.users.get(&UserId(target_user_id)) else {
+            return Ok(false);
+        };
+        let granted = policy.grants(target, Some(UserId(me)), right);
+        if features.asked.get() {
+            return Err(Fallback("feature flag in a permission rule"));
+        }
+        Ok(granted)
+    }
+
+    fn can_moderate_owner(&self, facts: &Facts, owner_id: i64) -> Result<bool, Fallback> {
+        let Some(me) = self.me() else {
+            return Ok(false);
+        };
+        if owner_id == me {
+            return Ok(false);
+        }
+        self.user_grants_right(facts, owner_id, "moderate_user_content")
+    }
+
+    async fn can_create_eportfolio(&self, facts: &Facts) -> Result<bool, Fallback> {
+        let Some(me) = self.me() else {
+            return Ok(false);
+        };
+        if !self.eportfolios_enabled(facts, me) {
+            return Ok(false);
+        }
+        if store::user_has_active_spam_eportfolio(self.pool, me).await? {
+            return Ok(false);
+        }
+        let has_enrollment = facts
+            .enrollments
+            .iter()
+            .any(|e| e.user == UserId(me) && e.workflow_state == "active");
+        let has_account = facts
+            .account_users
+            .iter()
+            .any(|au| au.user == UserId(me) && au.active);
+        Ok(has_enrollment || has_account)
+    }
+
+    fn ep_grants(&self, facts: &Facts, ep: &EportfolioRow, right: &str) -> Result<bool, Fallback> {
+        let active = ep.workflow_state != "deleted";
+        let deleted = ep.workflow_state == "deleted";
+        let spam = is_spam(ep);
+        let me = self.me();
+        let is_owner = me == Some(ep.user_id);
+        let enabled = self.eportfolios_enabled(facts, ep.user_id);
+
+        match right {
+            "read" => {
+                if !active {
+                    return Ok(false);
+                }
+                if is_owner && enabled {
+                    return Ok(true);
+                }
+                if ep.public == Some(true) && !spam && enabled {
+                    return Ok(true);
+                }
+                if self.can_moderate_owner(facts, ep.user_id)? {
+                    return Ok(true);
+                }
+                // Private portfolio with a session cookie may carry `session[:eportfolio_ids]`
+                if !spam && enabled && self.call.ctx.session.is_some() {
+                    return Err(Fallback("session eportfolio_ids"));
+                }
+                Ok(false)
+            }
+            "delete" => {
+                if !active {
+                    return Ok(false);
+                }
+                if is_owner && enabled {
+                    return Ok(true);
+                }
+                self.can_moderate_owner(facts, ep.user_id)
+            }
+            "update" | "manage" => Ok(active && is_owner && enabled && !spam),
+            "moderate" => {
+                if !active {
+                    return Ok(false);
+                }
+                self.can_moderate_owner(facts, ep.user_id)
+            }
+            "restore" => {
+                if !active && !deleted {
+                    return Ok(false);
+                }
+                self.can_moderate_owner(facts, ep.user_id)
+            }
+            _ => Err(Fallback("unknown eportfolio right")),
+        }
+    }
+
+    async fn ep_permissions_json(&self, facts: &Facts, ep: &EportfolioRow) -> Result<Value, Fallback> {
+        Ok(json!({
+            "create": self.can_create_eportfolio(facts).await?,
+            "read": self.ep_grants(facts, ep, "read")?,
+            "delete": self.ep_grants(facts, ep, "delete")?,
+            "update": self.ep_grants(facts, ep, "update")?,
+            "manage": self.ep_grants(facts, ep, "manage")?,
+            "moderate": self.ep_grants(facts, ep, "moderate")?,
+            "restore": self.ep_grants(facts, ep, "restore")?,
+        }))
+    }
+
+    fn unauthorized(&self) -> Response {
+        if self.me().is_some() {
+            self.call.error(ApiError::Unauthorized)
+        } else {
+            self.call.error(ApiError::Unauthenticated)
+        }
+    }
+
+    async fn check_spam_settings_empty(&self, content: bool) -> Result<(), Fallback> {
+        let title_kw = canvas_db::settings::get(self.pool, "eportfolio_title_spam_keywords")
+            .await?
+            .unwrap_or_default();
+        if title_kw.split(',').any(|s| !s.trim().is_empty()) {
+            return Err(Fallback("spam keyword check"));
+        }
+        if content {
+            let content_kw = canvas_db::settings::get(self.pool, "eportfolio_content_spam_keywords")
+                .await?
+                .unwrap_or_default();
+            if content_kw.split(',').any(|s| !s.trim().is_empty()) {
+                return Err(Fallback("spam keyword check"));
+            }
+        }
+        Ok(())
+    }
+
+    async fn ensure_defaults(&self, ep: &EportfolioRow) -> Result<EportfolioCategoryRow, Fallback> {
+        let cats = store::list_categories(self.pool, ep.id).await?;
+        let cat = match cats.into_iter().next() {
+            Some(c) => c,
+            None => {
+                if ep.workflow_state != "deleted" && ep.spam_status.is_none() {
+                    self.check_spam_settings_empty(false).await?;
+                }
+                let now = self.now();
+                store::create_category(self.pool, ep.id, "Home", 1, "home", now).await?
+            }
+        };
+        let entries = store::list_entries_for_category(self.pool, cat.id).await?;
+        if entries.is_empty() {
+            if ep.workflow_state != "deleted" && ep.spam_status.is_none() {
+                self.check_spam_settings_empty(true).await?;
+            }
+            let now = self.now();
+            store::create_entry(
+                self.pool,
+                ep.id,
+                cat.id,
+                1,
+                "Welcome",
+                None,
+                Some(false),
+                "welcome",
+                Some("--- Nothing entered yet\n"),
+                now,
+            )
+            .await?;
+            store::touch_eportfolio(self.pool, ep.id, now).await?;
+        }
+        Ok(cat)
+    }
+
+    fn nested_param(&self, prefix: &str, key: &str) -> Option<String> {
+        let form_key = format!("{prefix}[{key}]");
+        if let Some(v) = self.call.params.get(&form_key) {
+            return Some(v.to_string());
+        }
+        self.call
+            .json
+            .as_ref()
+            .and_then(|m| m.get(prefix))
+            .and_then(|v| v.as_object())
+            .and_then(|o| o.get(key))
+            .and_then(json_val_to_string)
+    }
+
+    fn top_param(&self, key: &str) -> Option<String> {
+        if let Some(v) = self.call.params.get(key) {
+            return Some(v.to_string());
+        }
+        self.call
+            .json
+            .as_ref()
+            .and_then(|m| m.get(key))
+            .and_then(json_val_to_string)
+    }
+}
+
+fn json_val_to_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Bool(b) => Some(b.to_string()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Null => None,
+        _ => None,
+    }
+}
+
+fn parse_bool(s: &str) -> bool {
+    match s.to_ascii_lowercase().as_str() {
+        "yes" | "y" | "true" | "t" | "on" | "1" => true,
+        "no" | "n" | "false" | "f" | "off" | "0" | "" => false,
+        other => other.trim().parse::<i64>().unwrap_or(0) != 0,
+    }
+}
+
+fn is_spam(ep: &EportfolioRow) -> bool {
+    matches!(
+        ep.spam_status.as_deref(),
+        Some("marked_as_spam" | "flagged_as_possible_spam")
+    )
+}
+
+// --- API actions ---
+
+async fn api_index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let raw_uid = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
+    let Some(target_uid) = e.resolve_user_id(raw_uid).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let me = e.me().expect("require_user");
+    let facts = e.load_facts(&[target_uid]).await?;
+    let is_self = target_uid == me;
+    if !is_self && !e.user_grants_right(&facts, target_uid, "moderate_user_content")? {
+        return Ok(e.unauthorized());
+    }
+    let include = e.call.params.array("include");
+    let include_deleted = !is_self && include.iter().any(|s| s == "deleted");
+    let rows = store::list_user_eportfolios(e.pool, target_uid, include_deleted).await?;
+    let Some(page) = Page::from_params(&e.call.params, rows.len()) else {
+        return Ok(e.call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let items: Vec<Value> = page.slice(&rows).iter().map(eportfolio_api_json).collect();
+    let base = format!("{}/api/v1/users/{raw_uid}/eportfolios", e.call.origin);
+    let link = page.link_header(&base, &e.call.params);
+    Ok(api::with_link(e.call.json(Value::Array(items)), &link))
+}
+
+async fn api_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "read")? {
+        return Ok(e.unauthorized());
+    }
+    Ok(e.call.json(eportfolio_api_json(&ep)))
+}
+
+async fn api_delete_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "delete")? {
+        return Ok(e.unauthorized());
+    }
+    let deleted = store::soft_delete_eportfolio(e.pool, ep.id, e.now()).await?;
+    Ok(e.call.json(eportfolio_api_json(&deleted)))
+}
+
+async fn api_pages_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let raw_id = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
+    let id = e.local_id(raw_id)?;
+    let Some(ep) = store::find_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "read")? {
+        return Ok(e.unauthorized());
+    }
+    let rows = store::list_entries_for_eportfolio(e.pool, ep.id).await?;
+    let Some(page) = Page::from_params(&e.call.params, rows.len()) else {
+        return Ok(e.call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let mut items = Vec::new();
+    for entry in page.slice(&rows) {
+        items.push(eportfolio_entry_api_json(entry)?);
+    }
+    let base = format!("{}/api/v1/eportfolios/{raw_id}/pages", e.call.origin);
+    let link = page.link_header(&base, &e.call.params);
+    Ok(api::with_link(e.call.json(Value::Array(items)), &link))
+}
+
+async fn api_moderate_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "moderate")? {
+        return Ok(e.unauthorized());
+    }
+    let spam_status = e.top_param("spam_status");
+    let Some(status) = spam_status.as_deref().filter(|s| matches!(*s, "marked_as_safe" | "marked_as_spam")) else {
+        return Ok(e.call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "spam_status must be one of [\"marked_as_safe\", \"marked_as_spam\"]"}),
+        )));
+    };
+    let updated = store::moderate_eportfolio(e.pool, ep.id, status, e.now()).await?;
+    Ok(e.call.json(eportfolio_api_json(&updated)))
+}
+
+async fn api_moderate_all_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let raw_uid = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
+    let Some(target_uid) = e.resolve_user_id(raw_uid).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[target_uid]).await?;
+    if !e.user_grants_right(&facts, target_uid, "moderate_user_content")? {
+        return Ok(e.unauthorized());
+    }
+    let spam_status = e.top_param("spam_status");
+    let Some(status) = spam_status.as_deref().filter(|s| matches!(*s, "marked_as_safe" | "marked_as_spam")) else {
+        return Ok(e.call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "spam_status must be one of [\"marked_as_safe\", \"marked_as_spam\"]"}),
+        )));
+    };
+    store::moderate_all_user_eportfolios(e.pool, target_uid, status, e.now()).await?;
+    Ok(e.call.json(Value::String("success".into())))
+}
+
+async fn api_restore_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "restore")? {
+        return Ok(e.unauthorized());
+    }
+    if ep.spam_status.is_none() {
+        e.check_spam_settings_empty(false).await?;
+    }
+    let restored = store::restore_eportfolio(e.pool, ep.id, e.now()).await?;
+    Ok(e.call.json(eportfolio_api_json(&restored)))
+}
+
+// --- Web EportfoliosController JSON actions ---
+
+async fn web_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    if e.call.params.get("verifier").is_some() && e.call.params.get("verifier") == ep.uuid.as_deref() {
+        return Err(Fallback("verifier writes session"));
+    }
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "read")? {
+        return Ok(e.unauthorized());
+    }
+    e.ensure_defaults(&ep).await?;
+    let ep = store::find_active_eportfolio(e.pool, ep.id)
+        .await?
+        .unwrap_or(ep);
+    let owner_url = match e.me() {
+        None => None,
+        Some(me) => {
+            if e.root_settings.is_true("enable_profiles") {
+                if me == ep.user_id {
+                    Some(format!("{}/about/{}", e.call.origin, ep.user_id))
+                } else {
+                    return Err(Fallback("address_book known_user check"));
+                }
+            } else if me == ep.user_id {
+                Some(format!("{}/profile", e.call.origin))
+            } else if e.user_grants_right(&facts, ep.user_id, "view_statistics")? {
+                Some(format!("{}/users/{}", e.call.origin, ep.user_id))
+            } else {
+                None
+            }
+        }
+    };
+    let mut val = eportfolio_api_json(&ep);
+    if let Value::Object(ref mut m) = val {
+        m.insert(
+            "profile_url".into(),
+            owner_url.map_or(Value::Null, Value::String),
+        );
+    }
+    Ok(e.call.json(val))
+}
+
+async fn web_create_action(e: &Env<'_>) -> Outcome {
+    let me = e.me().expect("require_user");
+    let facts = e.load_facts(&[me]).await?;
+    if !e.can_create_eportfolio(&facts).await? {
+        return Ok(e.unauthorized());
+    }
+    let name = e.nested_param("eportfolio", "name");
+    if name.as_deref().is_some_and(|n| n.chars().count() > 255) {
+        return Err(Fallback("eportfolio validation error"));
+    }
+    let public = e.nested_param("eportfolio", "public").map(|v| parse_bool(&v));
+    e.check_spam_settings_empty(true).await?;
+    let uuid = generate_securish_uuid();
+    let now = e.now();
+    let ep = store::create_eportfolio(e.pool, me, name.as_deref(), public, &uuid, now).await?;
+    e.ensure_defaults(&ep).await?;
+    let ep = store::find_active_eportfolio(e.pool, ep.id)
+        .await?
+        .unwrap_or(ep);
+    let perms = e.ep_permissions_json(&facts, &ep).await?;
+    let mut inner = eportfolio_as_json_map(&ep);
+    inner.insert("permissions".into(), perms);
+    let mut outer = Map::new();
+    outer.insert("eportfolio".into(), Value::Object(inner));
+    if e.top_param("include_redirect").is_some() {
+        outer.insert(
+            "eportfolio_url".into(),
+            Value::String(format!("{}/eportfolios/{}", e.call.origin, ep.id)),
+        );
+    }
+    Ok(e.call.json(Value::Object(outer)))
+}
+
+async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    let (new_name, new_public, new_spam) = if e.ep_grants(&facts, &ep, "update")? {
+        let name = e.nested_param("eportfolio", "name").or_else(|| ep.name.clone());
+        if name.as_deref().is_some_and(|n| n.chars().count() > 255) {
+            return Err(Fallback("eportfolio validation error"));
+        }
+        let public = match e.nested_param("eportfolio", "public") {
+            Some(v) => Some(parse_bool(&v)),
+            None => ep.public,
+        };
+        (name, public, ep.spam_status.clone())
+    } else if e.ep_grants(&facts, &ep, "moderate")? {
+        let spam = e.nested_param("eportfolio", "spam_status");
+        if let Some(ref s) = spam {
+            if !matches!(s.as_str(), "flagged_as_possible_spam" | "marked_as_safe" | "marked_as_spam") {
+                return Err(Fallback("eportfolio validation error"));
+            }
+        }
+        (ep.name.clone(), ep.public, spam.or_else(|| ep.spam_status.clone()))
+    } else {
+        return Ok(e.unauthorized());
+    };
+    if new_spam.is_none() {
+        e.check_spam_settings_empty(false).await?;
+    }
+    let updated = store::update_eportfolio(
+        e.pool,
+        ep.id,
+        new_name.as_deref(),
+        new_public,
+        new_spam.as_deref(),
+        e.now(),
+    )
+    .await?;
+    e.ensure_defaults(&updated).await?;
+    let updated = store::find_active_eportfolio(e.pool, updated.id)
+        .await?
+        .unwrap_or(updated);
+    let perms = e.ep_permissions_json(&facts, &updated).await?;
+    let mut inner = eportfolio_as_json_map(&updated);
+    inner.insert("permissions".into(), perms);
+    let mut outer = Map::new();
+    outer.insert("eportfolio".into(), Value::Object(inner));
+    Ok(e.call.json(Value::Object(outer)))
+}
+
+async fn web_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "delete")? {
+        return Ok(e.unauthorized());
+    }
+    let deleted = store::soft_delete_eportfolio(e.pool, ep.id, e.now()).await?;
+    let mut outer = Map::new();
+    outer.insert("eportfolio".into(), Value::Object(eportfolio_as_json_map(&deleted)));
+    Ok(e.call.json(Value::Object(outer)))
+}
+
+async fn web_recent_submissions_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let raw_id = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
+    let id = e.local_id(raw_id)?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "read")? {
+        return Ok(e.unauthorized());
+    }
+    if e.ep_grants(&facts, &ep, "manage")? && e.me() == Some(ep.user_id) {
+        if store::user_has_recent_submissions(e.pool, ep.user_id).await? {
+            return Err(Fallback("submission_json serializer"));
+        }
+        let Some(page) = Page::from_params(&e.call.params, 0) else {
+            return Ok(e.call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        let base = format!("{}/eportfolios/{raw_id}/recent_submissions", e.call.origin);
+        let link = page.link_header(&base, &e.call.params);
+        Ok(api::with_link(e.call.json(Value::Array(vec![])), &link))
+    } else {
+        Ok(e.call.json(Value::Array(vec![])))
+    }
+}
+
+// --- EportfolioCategoriesController JSON actions ---
+
+async fn cat_index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "read")? {
+        return Ok(e.unauthorized());
+    }
+    let cats = store::list_categories(e.pool, ep.id).await?;
+    let items: Vec<Value> = cats.iter().map(eportfolio_category_api_json).collect();
+    Ok(e.call.json(Value::Array(items)))
+}
+
+async fn cat_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    if e.call.params.get("verifier").is_some() && e.call.params.get("verifier") == ep.uuid.as_deref() {
+        return Err(Fallback("verifier writes session"));
+    }
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "read")? {
+        return Ok(e.unauthorized());
+    }
+    let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
+        return Err(Fallback("category missing redirect"));
+    };
+    let entries = store::list_entries_for_category(e.pool, cat.id).await?;
+    if entries.is_empty() {
+        if e.ep_grants(&facts, &ep, "update")? {
+            if ep.spam_status.is_none() {
+                e.check_spam_settings_empty(false).await?;
+            }
+            let now = e.now();
+            store::create_entry(
+                e.pool,
+                ep.id,
+                cat.id,
+                1,
+                "New Page",
+                Some(true),
+                Some(true),
+                "new-page",
+                None,
+                now,
+            )
+            .await?;
+            store::touch_eportfolio(e.pool, ep.id, now).await?;
+        } else {
+            return Err(Fallback("category missing page redirect"));
+        }
+    }
+    Ok(e.call.json(eportfolio_category_api_json(&cat)))
+}
+
+async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "update")? {
+        return Ok(e.unauthorized());
+    }
+    let name = e
+        .nested_param("eportfolio_category", "name")
+        .unwrap_or_else(|| "Section Name".into());
+    if name.chars().count() > 255 {
+        return Err(Fallback("category validation error"));
+    }
+    let base_slug = to_url_ascii(&name).ok_or(Fallback("non-ASCII or special char slug"))?;
+    let match_cnt = store::count_category_slug(e.pool, ep.id, &base_slug, None).await?;
+    let slug = if match_cnt > 0 {
+        format!("{base_slug}_{}", match_cnt + 1)
+    } else {
+        base_slug
+    };
+    if ep.spam_status.is_none() {
+        e.check_spam_settings_empty(false).await?;
+    }
+    let pos = store::next_category_position(e.pool, ep.id).await?;
+    let now = e.now();
+    let cat = store::create_category(e.pool, ep.id, &name, pos, &slug, now).await?;
+    store::create_entry(
+        e.pool,
+        ep.id,
+        cat.id,
+        1,
+        "New Page",
+        Some(true),
+        Some(true),
+        "new-page",
+        None,
+        now,
+    )
+    .await?;
+    store::touch_eportfolio(e.pool, ep.id, now).await?;
+    Ok(e.call.json(eportfolio_category_as_json(&cat)))
+}
+
+async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "update")? {
+        return Ok(e.unauthorized());
+    }
+    let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let new_name = e
+        .nested_param("eportfolio_category", "name")
+        .or_else(|| cat.name.clone())
+        .unwrap_or_else(|| "Section Name".into());
+    if new_name.chars().count() > 255 {
+        return Err(Fallback("category validation error"));
+    }
+    let slug = if cat.slug.as_deref().unwrap_or("").is_empty() || cat.name.as_deref() != Some(&new_name) {
+        let base_slug = to_url_ascii(&new_name).ok_or(Fallback("non-ASCII or special char slug"))?;
+        let match_cnt = store::count_category_slug(e.pool, ep.id, &base_slug, Some(cat.id)).await?;
+        if match_cnt > 0 {
+            format!("{base_slug}_{}", match_cnt + 1)
+        } else {
+            base_slug
+        }
+    } else {
+        cat.slug.clone().unwrap_or_default()
+    };
+    if ep.spam_status.is_none() {
+        e.check_spam_settings_empty(false).await?;
+    }
+    let updated = store::update_category(e.pool, cat.id, &new_name, &slug, e.now()).await?;
+    Ok(e.call.json(eportfolio_category_as_json(&updated)))
+}
+
+async fn cat_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "update")? {
+        return Ok(e.unauthorized());
+    }
+    let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    store::delete_category(e.pool, &cat).await?;
+    Ok(e.call.json(eportfolio_category_as_json(&cat)))
+}
+
+async fn cat_pages_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let raw_ep = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
+    let ep_id = e.local_id(raw_ep)?;
+    let cat_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "read")? {
+        return Ok(e.unauthorized());
+    }
+    let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let entries = store::list_entries_for_category(e.pool, cat.id).await?;
+    let Some(page) = Page::from_params(&e.call.params, entries.len()) else {
+        return Ok(e.call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let mut items = Vec::new();
+    for entry in page.slice(&entries) {
+        let mut obj = eportfolio_entry_api_json(entry)?;
+        let entry_url = match (cat.slug.as_deref(), entry.slug.as_deref()) {
+            (Some(cs), Some(es)) if !cs.is_empty() && !es.is_empty() => {
+                Some(format!("/eportfolios/{}/{cs}/{es}", ep.id))
+            }
+            _ => None,
+        };
+        if let Value::Object(ref mut m) = obj {
+            m.insert("entry_url".into(), entry_url.map_or(Value::Null, Value::String));
+        }
+        items.push(obj);
+    }
+    // Rails passes `api_v1_eportfolio_pages_url` here!
+    let base = format!("{}/api/v1/eportfolios/{raw_ep}/pages", e.call.origin);
+    let link = page.link_header(&base, &e.call.params);
+    Ok(api::with_link(e.call.json(Value::Array(items)), &link))
+}
+
+// --- EportfolioEntriesController JSON actions ---
+
+async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "update")? {
+        return Ok(e.unauthorized());
+    }
+    let raw_cat_id = e
+        .nested_param("eportfolio_entry", "eportfolio_category_id")
+        .ok_or(Fallback("missing eportfolio_category_id"))?;
+    let cat_id = e.local_id(&raw_cat_id)?;
+    let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let name = e
+        .nested_param("eportfolio_entry", "name")
+        .unwrap_or_else(|| "Page Name".into());
+    if name.chars().count() > 255 {
+        return Err(Fallback("entry validation error"));
+    }
+    let allow_comments = e
+        .nested_param("eportfolio_entry", "allow_comments")
+        .map(|v| parse_bool(&v));
+    let show_comments = if allow_comments == Some(true) {
+        e.nested_param("eportfolio_entry", "show_comments")
+            .map(|v| parse_bool(&v))
+    } else {
+        Some(false)
+    };
+    let content_yaml = parse_content(e, &ep).await?;
+    let base_slug = to_url_ascii(&name).ok_or(Fallback("non-ASCII or special char slug"))?;
+    let match_cnt = store::count_entry_slug(e.pool, cat.id, &base_slug, None).await?;
+    let slug = if match_cnt > 0 {
+        format!("{base_slug}_{}", match_cnt + 1)
+    } else {
+        base_slug
+    };
+    if slug.chars().count() > 255 {
+        return Err(Fallback("entry validation error"));
+    }
+    if ep.spam_status.is_none() {
+        e.check_spam_settings_empty(true).await?;
+    }
+    let pos = store::next_entry_position(e.pool, cat.id).await?;
+    let now = e.now();
+    let entry = store::create_entry(
+        e.pool,
+        ep.id,
+        cat.id,
+        pos,
+        &name,
+        allow_comments,
+        show_comments,
+        &slug,
+        Some(&content_yaml),
+        now,
+    )
+    .await?;
+    store::touch_eportfolio(e.pool, ep.id, now).await?;
+    let mut obj = eportfolio_entry_api_json(&entry)?;
+    let entry_url = match (cat.slug.as_deref(), entry.slug.as_deref()) {
+        (Some(cs), Some(es)) if !cs.is_empty() && !es.is_empty() => {
+            Some(format!("/eportfolios/{}/{cs}/{es}", ep.id))
+        }
+        _ => None,
+    };
+    if let Value::Object(ref mut m) = obj {
+        m.insert("entry_url".into(), entry_url.map_or(Value::Null, Value::String));
+    }
+    Ok(e.call.json(obj))
+}
+
+async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let entry_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "update")? {
+        return Ok(e.unauthorized());
+    }
+    let Some(entry) = store::find_entry(e.pool, ep.id, entry_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let content_yaml = if e.top_param("section_count").is_some() {
+        Some(parse_content(e, &ep).await?)
+    } else {
+        entry.content.clone()
+    };
+    let mut target_cat_id = entry.eportfolio_category_id;
+    if let Some(raw_cat) = e.nested_param("eportfolio_entry", "eportfolio_category_id") {
+        let cid = e.local_id(&raw_cat)?;
+        if cid != target_cat_id {
+            if store::find_category(e.pool, ep.id, cid).await?.is_none() {
+                return Ok(e.call.error(ApiError::NotFound));
+            }
+            target_cat_id = cid;
+        }
+    }
+    let new_name = e
+        .nested_param("eportfolio_entry", "name")
+        .or_else(|| entry.name.clone())
+        .unwrap_or_else(|| "Page Name".into());
+    if new_name.chars().count() > 255 {
+        return Err(Fallback("entry validation error"));
+    }
+    let allow_comments = match e.nested_param("eportfolio_entry", "allow_comments") {
+        Some(v) => Some(parse_bool(&v)),
+        None => entry.allow_comments,
+    };
+    let show_comments = if allow_comments == Some(true) {
+        match e.nested_param("eportfolio_entry", "show_comments") {
+            Some(v) => Some(parse_bool(&v)),
+            None => entry.show_comments,
+        }
+    } else {
+        Some(false)
+    };
+    let slug = if entry.slug.as_deref().unwrap_or("").is_empty()
+        || entry.name.as_deref() != Some(&new_name)
+    {
+        let base_slug = to_url_ascii(&new_name).ok_or(Fallback("non-ASCII or special char slug"))?;
+        let match_cnt =
+            store::count_entry_slug(e.pool, target_cat_id, &base_slug, Some(entry.id)).await?;
+        if match_cnt > 0 {
+            format!("{base_slug}_{}", match_cnt + 1)
+        } else {
+            base_slug
+        }
+    } else {
+        entry.slug.clone().unwrap_or_default()
+    };
+    if slug.chars().count() > 255 {
+        return Err(Fallback("entry validation error"));
+    }
+    if ep.spam_status.is_none() {
+        e.check_spam_settings_empty(true).await?;
+    }
+    let now = e.now();
+    let updated = store::update_entry(
+        e.pool,
+        entry.id,
+        target_cat_id,
+        &new_name,
+        allow_comments,
+        show_comments,
+        &slug,
+        content_yaml.as_deref(),
+        now,
+    )
+    .await?;
+    store::touch_eportfolio(e.pool, ep.id, now).await?;
+    Ok(e.call.json(eportfolio_entry_as_json(&updated)?))
+}
+
+async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
+    let ep_id = e.local_id(params.first().map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let entry_id = e.local_id(params.get(1).map(|(_, v)| v.as_str()).unwrap_or_default())?;
+    let Some(ep) = store::find_active_eportfolio(e.pool, ep_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    let facts = e.load_facts(&[ep.user_id]).await?;
+    if !e.ep_grants(&facts, &ep, "update")? {
+        return Ok(e.unauthorized());
+    }
+    let Some(entry) = store::find_entry(e.pool, ep.id, entry_id).await? else {
+        return Ok(e.call.error(ApiError::NotFound));
+    };
+    store::delete_entry(e.pool, &entry).await?;
+    Ok(e.call.json(eportfolio_entry_as_json(&entry)?))
+}
+
+/// `EportfolioEntry#parse_content(params)`: builds Psych YAML for `content`.
+/// Falls back to Rails for `html`/`rich_text` sections so `CanvasSanitize::SANITIZE` runs.
+async fn parse_content(e: &Env<'_>, ep: &EportfolioRow) -> Result<String, Fallback> {
+    let cnt: usize = e
+        .top_param("section_count")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(0)
+        .max(0) as usize;
+    let mut items = Vec::new();
+    for idx in 1..=cnt {
+        let prefix = format!("section_{idx}");
+        let stype = e.nested_param(&prefix, "section_type").unwrap_or_default();
+        match stype.as_str() {
+            "rich_text" | "html" => {
+                return Err(Fallback("CanvasSanitize HTML sanitization"));
+            }
+            "submission" => {
+                if let Some(raw_sid) = e.nested_param(&prefix, "submission_id").filter(|s| !s.is_empty()) {
+                    let sid: i64 = raw_sid.trim().parse().unwrap_or(0);
+                    if store::submission_exists_for_user(e.pool, ep.user_id, sid).await? {
+                        items.push(format!("- :section_type: submission\n  :submission_id: {sid}\n"));
+                    }
+                }
+            }
+            "attachment" => {
+                if let Some(raw_aid) = e.nested_param(&prefix, "attachment_id").filter(|s| !s.is_empty()) {
+                    let aid: i64 = raw_aid.trim().parse().unwrap_or(0);
+                    if store::active_attachment_exists_for_user(e.pool, ep.user_id, aid).await? {
+                        items.push(format!("- :section_type: attachment\n  :attachment_id: {aid}\n"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if items.is_empty() {
+        Ok("---\n- No Content Added Yet\n".into())
+    } else {
+        let mut out = String::from("---\n");
+        for item in items {
+            out.push_str(&item);
+        }
+        Ok(out)
+    }
+}
+
+// --- JSON serializers ---
+
+fn fmt_time(t: NaiveDateTime) -> String {
+    let dt = DateTime::<Utc>::from_naive_utc_and_offset(t, Utc);
+    api::json::time(dt)
+}
+
+fn opt_time(t: Option<NaiveDateTime>) -> Value {
+    t.map_or(Value::Null, |v| Value::String(fmt_time(v)))
+}
+
+fn eportfolio_api_json(ep: &EportfolioRow) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(ep.id));
+    m.insert("user_id".into(), json!(ep.user_id));
+    m.insert("name".into(), json!(ep.name));
+    m.insert("public".into(), json!(ep.public.unwrap_or(false)));
+    m.insert("created_at".into(), json!(fmt_time(ep.created_at)));
+    m.insert("updated_at".into(), json!(fmt_time(ep.updated_at)));
+    m.insert("workflow_state".into(), json!(ep.workflow_state));
+    m.insert("deleted_at".into(), opt_time(ep.deleted_at));
+    m.insert("spam_status".into(), json!(ep.spam_status));
+    Value::Object(m)
+}
+
+fn eportfolio_as_json_map(ep: &EportfolioRow) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(ep.id));
+    m.insert("user_id".into(), json!(ep.user_id));
+    m.insert("name".into(), json!(ep.name));
+    m.insert("public".into(), json!(ep.public));
+    m.insert("created_at".into(), json!(fmt_time(ep.created_at)));
+    m.insert("updated_at".into(), json!(fmt_time(ep.updated_at)));
+    m.insert("workflow_state".into(), json!(ep.workflow_state));
+    m.insert("deleted_at".into(), opt_time(ep.deleted_at));
+    m.insert("spam_status".into(), json!(ep.spam_status));
+    m
+}
+
+fn eportfolio_category_api_json(cat: &EportfolioCategoryRow) -> Value {
+    let category_url = cat
+        .slug
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("/eportfolios/{}/{s}", cat.eportfolio_id));
+    let mut m = Map::new();
+    m.insert("id".into(), json!(cat.id));
+    m.insert("eportfolio_id".into(), json!(cat.eportfolio_id));
+    m.insert("position".into(), json!(cat.position));
+    m.insert("name".into(), json!(cat.name));
+    m.insert("created_at".into(), json!(fmt_time(cat.created_at)));
+    m.insert("updated_at".into(), json!(fmt_time(cat.updated_at)));
+    m.insert("category_url".into(), category_url.map_or(Value::Null, Value::String));
+    Value::Object(m)
+}
+
+fn eportfolio_category_as_json(cat: &EportfolioCategoryRow) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(cat.id));
+    m.insert("eportfolio_id".into(), json!(cat.eportfolio_id));
+    m.insert("name".into(), json!(cat.name));
+    m.insert("position".into(), json!(cat.position));
+    m.insert("slug".into(), json!(cat.slug));
+    m.insert("created_at".into(), json!(fmt_time(cat.created_at)));
+    m.insert("updated_at".into(), json!(fmt_time(cat.updated_at)));
+    let mut outer = Map::new();
+    outer.insert("eportfolio_category".into(), Value::Object(m));
+    Value::Object(outer)
+}
+
+fn eportfolio_entry_api_json(entry: &EportfolioEntryRow) -> Result<Value, Fallback> {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(entry.id));
+    m.insert("eportfolio_id".into(), json!(entry.eportfolio_id));
+    m.insert("position".into(), json!(entry.position));
+    m.insert("name".into(), json!(entry.name));
+    m.insert("content".into(), decode_entry_content(entry.content.as_deref())?);
+    m.insert("created_at".into(), json!(fmt_time(entry.created_at)));
+    m.insert("updated_at".into(), json!(fmt_time(entry.updated_at)));
+    Ok(Value::Object(m))
+}
+
+fn eportfolio_entry_as_json(entry: &EportfolioEntryRow) -> Result<Value, Fallback> {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(entry.id));
+    m.insert("eportfolio_id".into(), json!(entry.eportfolio_id));
+    m.insert("eportfolio_category_id".into(), json!(entry.eportfolio_category_id));
+    m.insert("position".into(), json!(entry.position));
+    m.insert("name".into(), json!(entry.name));
+    m.insert("allow_comments".into(), json!(entry.allow_comments));
+    m.insert("show_comments".into(), json!(entry.show_comments));
+    m.insert("slug".into(), json!(entry.slug));
+    m.insert("content".into(), decode_entry_content(entry.content.as_deref())?);
+    m.insert("created_at".into(), json!(fmt_time(entry.created_at)));
+    m.insert("updated_at".into(), json!(fmt_time(entry.updated_at)));
+    let mut outer = Map::new();
+    outer.insert("eportfolio_entry".into(), Value::Object(m));
+    Ok(Value::Object(outer))
+}
+
+/// Decodes ActiveRecord `serialize :content` (Psych YAML) to a JSON `Value`.
+fn decode_entry_content(raw: Option<&str>) -> Result<Value, Fallback> {
+    let Some(s) = raw else {
+        return Ok(Value::Null);
+    };
+    if !s.starts_with("---") {
+        return Ok(Value::String(s.to_string()));
+    }
+    let docs = YamlLoader::load_from_str(s).map_err(|_| Fallback("unparseable content YAML"))?;
+    let Some(doc) = docs.into_iter().next() else {
+        return Ok(Value::Null);
+    };
+    yaml_to_json(doc)
+}
+
+fn yaml_to_json(y: Yaml) -> Result<Value, Fallback> {
+    match y {
+        Yaml::Null => Ok(Value::Null),
+        Yaml::Boolean(b) => Ok(Value::Bool(b)),
+        Yaml::Integer(n) => Ok(json!(n)),
+        Yaml::Real(s) => s
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .ok_or(Fallback("YAML float")),
+        Yaml::String(s) => Ok(Value::String(s)),
+        Yaml::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(yaml_to_json(item)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Yaml::Hash(map) => {
+            let mut out = Map::new();
+            for (k, v) in map {
+                let key = match k {
+                    Yaml::String(s) => s.strip_prefix(':').unwrap_or(&s).to_string(),
+                    _ => return Err(Fallback("non-string YAML hash key")),
+                };
+                out.insert(key, yaml_to_json(v)?);
+            }
+            Ok(Value::Object(out))
+        }
+        _ => Err(Fallback("unsupported YAML node")),
+    }
+}
+
+/// Subset of Stringex `String#to_url` for plain ASCII names (`[a-zA-Z0-9 _#-]`).
+/// Returns `None` for characters where Stringex has special transliterations,
+/// so the caller falls back to Rails.
+fn to_url_ascii(s: &str) -> Option<String> {
+    if !s
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'-' | b'_' | b'#'))
+    {
+        return None;
+    }
+    let expanded = s.replace('#', " number ");
+    let mut out = String::new();
+    let mut prev_dash = true;
+    for b in expanded.bytes() {
+        if b.is_ascii_alphanumeric() {
+            out.push((b as char).to_ascii_lowercase());
+            prev_dash = false;
+        } else if !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_end_matches('-').to_string();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+/// `CanvasSlug.generate_securish_uuid`: 40-char base62 random token.
+fn generate_securish_uuid() -> String {
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut buf = [0u8; 40];
+    getrandom::fill(&mut buf).expect("OS randomness");
+    buf.iter()
+        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+struct NoFlags<'a> {
+    registry: &'a canvas_flags::Registry,
+    asked: Cell<bool>,
+}
+
+impl canvas_policy::Features for NoFlags<'_> {
+    fn enabled(&self, _account: AccountId, _flag: &str) -> bool {
+        self.asked.set(true);
+        false
+    }
+
+    fn site_admin_default(&self, flag: &str) -> bool {
+        self.registry
+            .get(flag)
+            .is_some_and(|d| d.default_state == "on")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn to_url_matches_stringex_examples() {
+        assert_eq!(to_url_ascii("Home").as_deref(), Some("home"));
+        assert_eq!(to_url_ascii("test page name").as_deref(), Some("test-page-name"));
+        assert_eq!(to_url_ascii("page #1").as_deref(), Some("page-number-1"));
+        assert_eq!(to_url_ascii("section #1").as_deref(), Some("section-number-1"));
+        assert_eq!(to_url_ascii("Der Section").as_deref(), Some("der-section"));
+        assert_eq!(to_url_ascii(""), None);
+        assert_eq!(to_url_ascii("a & b"), None);
+    }
+
+    #[test]
+    fn decodes_entry_content_yaml() {
+        assert_eq!(decode_entry_content(None).unwrap(), Value::Null);
+        assert_eq!(
+            decode_entry_content(Some("--- Nothing entered yet\n")).unwrap(),
+            json!("Nothing entered yet")
+        );
+        assert_eq!(
+            decode_entry_content(Some("---\n- No Content Added Yet\n")).unwrap(),
+            json!(["No Content Added Yet"])
+        );
+        assert_eq!(
+            decode_entry_content(Some(
+                "---\n- :section_type: html\n  :content: \"<strong>student</strong>\"\n"
+            ))
+            .unwrap(),
+            json!([{"section_type": "html", "content": "<strong>student</strong>"}])
+        );
+        assert_eq!(
+            decode_entry_content(Some(
+                "---\n- :section_type: attachment\n  :attachment_id: 42\n"
+            ))
+            .unwrap(),
+            json!([{"section_type": "attachment", "attachment_id": 42}])
+        );
+    }
+
+    #[test]
+    fn router_builds_without_conflicts() {
+        let _ = routes();
+    }
+}
