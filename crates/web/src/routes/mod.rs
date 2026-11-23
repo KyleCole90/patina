@@ -1,7 +1,11 @@
 //! The Rust-handled routes. A path listed here with a method it doesn't
 //! handle still goes to Rails, so a route only takes what it ports.
 
+mod accessibility;
+mod chrome;
+mod dev_keys;
 mod feature_flags;
+mod grading_config;
 mod health;
 mod profile;
 
@@ -25,8 +29,12 @@ pub fn table() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/features/flags/{feature}", ported(get(ff::account_show)))
         .route("/api/v1/courses/{course_id}/features/flags/{feature}", ported(get(ff::course_show)))
         .route("/api/v1/users/{user_id}/features/flags/{feature}", ported(get(ff::user_show)))
+        .merge(chrome::routes())
+        .merge(grading_config::routes())
+        .merge(dev_keys::routes())
+        .merge(accessibility::routes())
 }
 
-fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
+pub(crate) fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
     route.fallback(proxy::forward)
 }
