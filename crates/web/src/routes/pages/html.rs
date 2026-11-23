@@ -138,7 +138,9 @@ async fn show_redirect_inner(
         loc.push('?');
         loc.push_str(&query_parts.join("&"));
     }
-    Ok(redirect(StatusCode::MOVED_PERMANENTLY, &loc))
+    let mut res = crate::redirect::found(&loc);
+    *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    Ok(res)
 }
 
 /// `GET /courses/:course_id/wiki` (`wiki_pages#front_page`).
@@ -197,7 +199,7 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
             return Err(Fallback("pages tab disabled"));
         }
         let loc = format!("{}/courses/{}/pages", req.base_url(), course.id);
-        return Ok(redirect(StatusCode::FOUND, &loc));
+        return Ok(crate::redirect::found(&loc));
     };
 
     // Front page exists: render wiki_pages/show HTML
@@ -483,7 +485,7 @@ async fn course_show_inner(
                 if let Some(t) = req.params.get("titleize") {
                     loc.push_str(&format!("?titleize={}", api::params::cgi_escape(t)));
                 }
-                return Ok(redirect(StatusCode::FOUND, &loc));
+                return Ok(crate::redirect::found(&loc));
             }
         }
         return Err(Fallback("wiki_pages#show non-canonical fallback"));
@@ -1223,7 +1225,7 @@ async fn page_comment_create_inner(
         format!("/eportfolios/{}/{}/{}", ep.id, cat_slug, entry_slug)
     };
     let loc = format!("{}{path}", call.origin);
-    let mut res = redirect(StatusCode::FOUND, &loc);
+    let mut res = crate::redirect::found(&loc);
     set_no_store(&mut res);
     Ok(res)
 }
@@ -1297,19 +1299,4 @@ fn parse_id(raw: &str) -> Result<i64, Fallback> {
         return Err(Fallback("cross-shard id"));
     }
     Ok(g.0)
-}
-
-fn redirect(status: StatusCode, location: &str) -> Response {
-    let body = format!(
-        "<html><body>You are being <a href=\"{location}\">redirected</a>.</body></html>"
-    );
-    let mut res = (status, body).into_response();
-    if let Ok(v) = HeaderValue::from_str(location) {
-        res.headers_mut().insert(header::LOCATION, v);
-    }
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    res
 }
