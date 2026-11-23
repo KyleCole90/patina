@@ -112,6 +112,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     for (k, v) in page.env {
         js_env.insert(k, v);
     }
+    for (k, v) in page.extra_features {
+        js_env["FEATURES"][k] = v;
+    }
     js_env["FEATURES"]["new_math_equation_handling"] = math;
     let course = page.context.as_ref().and_then(|c| c.course.as_ref());
     for (k, v) in course.iter().flat_map(|c| c.features.iter()) {
@@ -161,7 +164,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     head_scripts.push(a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?);
 
     let right_side = page.right_side.filter(|r| !r.trim().is_empty());
-    let mut body = vec![];
+    let mut body: Vec<String> = page.body_classes.into_iter().map(str::to_string).collect();
     if page.tabs.is_some() {
         body.extend(["with-left-side".to_string(), "course-menu-expanded".into()]);
     }
@@ -237,6 +240,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 hide_menu_text => nav::hide_menu_text(path),
                 content => Tpl::from_safe_string(page.content),
                 right_side => Tpl::from_safe_string(right_side.unwrap_or_default()),
+                keyboard_navigation => page.keyboard_navigation.map(Tpl::from_safe_string),
                 show_footer => page.show_footer,
                 forwarding_url => format!(
                     "{}/post_message_forwarding?rev={}&token={}",

@@ -84,6 +84,12 @@ pub struct Page {
     pub css_bundles: Vec<&'static str>,
     /// The action's `js_env` keys, after the base keys.
     pub env: Map<String, Value>,
+    /// Extra entries merged into `ENV.FEATURES` before `new_math_equation_handling`.
+    pub extra_features: Vec<(&'static str, Value)>,
+    /// Extra classes added via `add_body_class` in the view (before layout classes).
+    pub body_classes: Vec<&'static str>,
+    /// `provide :keyboard_navigation, ...`.
+    pub keyboard_navigation: Option<String>,
     /// `add_crumb` calls after the home crumb.
     pub crumbs: Vec<Crumb>,
     /// The left side's section tabs; `None` renders no left side.

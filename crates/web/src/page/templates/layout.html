@@ -134,6 +134,14 @@
 {%- endif %}
   </div>
 
+{%- if keyboard_navigation %}
+    <div id="keyboard_navigation">
+      {{ keyboard_navigation }}
+      <div class='hidden-readable' tabindex='0'>
+        Press comma to close this dialog
+      </div>
+    </div>
+{%- endif %}
     <div style="display:none;"><!-- Everything inside of this should always stay hidden -->
     </div>
   <div id='aria_alerts' class='hide-text affix' role="alert" aria-live="assertive"></div>
