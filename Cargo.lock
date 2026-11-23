@@ -274,6 +274,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "base64",
+ "canvas-a11y",
  "canvas-core",
  "canvas-db",
  "canvas-flags",
