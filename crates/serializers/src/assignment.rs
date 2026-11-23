@@ -2112,34 +2112,77 @@ impl AssignmentView<'_> {
                         .filter(|e| {
                             e.course_id == CourseId(cid)
                                 && e.user_id == UserId(uid)
-                                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                                && !matches!(
+                                    e.workflow_state.as_str(),
+                                    "deleted" | "rejected" | "inactive" | "completed"
+                                )
                         })
                         .collect();
-                    let is_only_fake_student = !viewer_enrs.is_empty()
+                    let has_read_roster = self.view.course_can(cid, "read_roster");
+                    let has_admin = [
+                        "read_as_admin",
+                        "view_all_grades",
+                        "manage_grades",
+                        "manage_students",
+                        "allow_course_admin_actions",
+                    ]
+                    .iter()
+                    .any(|r| self.view.course_can(cid, r));
+                    let visibility_limited_to_section = !viewer_enrs.is_empty()
                         && viewer_enrs
                             .iter()
-                            .all(|e| e.kind == canvas_policy::facts::EnrollmentType::StudentView);
-                    let is_admin = self.view.course_can(cid, "read_as_admin");
-                    if is_only_fake_student && !is_admin {
-                        raw_sids.into_iter().filter(|&id| id == uid).collect()
-                    } else if is_admin || !viewer_enrs.is_empty() {
-                        // `Course#enrollments_visible_to` uses `current_enrollments` (excludes completed/deleted/rejected/inactive).
-                        let current_enrolled: HashSet<i64> = cw
-                            .cw_enrollments
+                            .all(|e| e.limit_privileges_to_course_section);
+                    let current_enrs = cw.cw_enrollments.iter().filter(|e| {
+                        e.course_id == CourseId(cid)
+                            && !matches!(
+                                e.workflow_state.as_str(),
+                                "deleted" | "rejected" | "inactive" | "completed"
+                            )
+                    });
+                    let is_limited_kind = |k: canvas_policy::facts::EnrollmentType| {
+                        matches!(
+                            k,
+                            canvas_policy::facts::EnrollmentType::Student
+                                | canvas_policy::facts::EnrollmentType::Teacher
+                                | canvas_policy::facts::EnrollmentType::Ta
+                                | canvas_policy::facts::EnrollmentType::StudentView
+                        )
+                    };
+                    let visible_users: HashSet<i64> = if !has_read_roster && !has_admin {
+                        // :restricted -> user + observed students
+                        let mut allowed: HashSet<i64> = viewer_enrs
                             .iter()
+                            .filter_map(|e| e.associated_user_id.map(|u| u.0))
+                            .collect();
+                        allowed.insert(uid);
+                        current_enrs
+                            .filter(|e| allowed.contains(&e.user_id.0))
+                            .map(|e| e.user_id.0)
+                            .collect()
+                    } else if visibility_limited_to_section {
+                        let my_sections: HashSet<canvas_policy::facts::SectionId> =
+                            viewer_enrs.iter().map(|e| e.course_section_id).collect();
+                        current_enrs
                             .filter(|e| {
-                                e.course_id == CourseId(cid)
-                                    && !matches!(
-                                        e.workflow_state.as_str(),
-                                        "deleted" | "rejected" | "inactive" | "completed"
-                                    )
+                                my_sections.contains(&e.course_section_id)
+                                    && (has_admin || is_limited_kind(e.kind))
                             })
                             .map(|e| e.user_id.0)
-                            .collect();
-                        raw_sids.into_iter().filter(|id| current_enrolled.contains(id)).collect()
+                            .collect()
+                    } else if has_admin {
+                        // :full
+                        current_enrs.map(|e| e.user_id.0).collect()
                     } else {
-                        raw_sids
-                    }
+                        // :limited
+                        current_enrs
+                            .filter(|e| is_limited_kind(e.kind))
+                            .map(|e| e.user_id.0)
+                            .collect()
+                    };
+                    raw_sids
+                        .into_iter()
+                        .filter(|id| visible_users.contains(id))
+                        .collect()
                 } else {
                     raw_sids
                 };
