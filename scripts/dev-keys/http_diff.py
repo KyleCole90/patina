@@ -161,7 +161,6 @@ def writes(base, s):
     w("PUT", f"/api/v1/developer_keys/999999", who="admin", form={"developer_key[name]": "gone"})
     w("PUT", f"/api/v1/developer_keys/{g('rk2')}.json", form={"developer_key[name]": "x"})
     w("PUT", f"/api/v1/developer_keys/{g('rk2')}", who="admin", form={"developer_key[require_scopes]": ""})
-    w("PUT", f"/api/v1/developer_keys/{g('default_key')}", who="siteadmin", form={"developer_key[event]": "deactivate"})
     # bindings
     b = lambda acct, key: f"/api/v1/accounts/{acct}/developer_keys/{key}/developer_key_account_bindings"
     on = lambda st: {"developer_key_account_binding": {"workflow_state": st}}
@@ -185,6 +184,8 @@ def writes(base, s):
     w("DELETE", f"/api/v1/developer_keys/{g('rk5')}", who="admin")
     w("DELETE", f"/api/v1/developer_keys/{g('rk2')}", who="plain")
     w("DELETE", f"/api/v1/developer_keys/{g('default_key')}", who="siteadmin")
+    # last: deactivating the default key turns off every token it issued
+    w("PUT", f"/api/v1/developer_keys/{g('default_key')}", who="siteadmin", form={"developer_key[event]": "deactivate"})
     rows = psql(f"""SELECT 'key', 'k' || k.id, 'a' || k.account_id, 'a' || k.root_account_id, k.name, k.email, k.icon_url, k.notes, k.redirect_uri,
                      k.redirect_uris, k.scopes, k.visible, k.auto_expire_tokens, k.require_scopes, k.workflow_state,
                      length(k.api_key), k.updated_at > '{start}'
