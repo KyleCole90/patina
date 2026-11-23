@@ -5,6 +5,8 @@ pub mod access_tokens;
 pub mod accounts;
 pub mod config;
 pub mod developer_keys;
+pub mod feature_flags;
+pub mod grants;
 pub mod pseudonyms;
 pub mod settings;
 mod shards;
