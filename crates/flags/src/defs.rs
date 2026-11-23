@@ -165,6 +165,8 @@ pub struct Definition {
     pub visible_on: Option<VisibleOn>,
     pub custom_transition: Option<Transition>,
     pub after_state_change: Option<String>,
+    /// `touch_context`: a write to the flag touches its context.
+    pub touch_context: bool,
 }
 
 impl Definition {
@@ -376,6 +378,7 @@ fn parse_definition(name: &str, attrs: &Yaml, env: Environment) -> Result<Option
             .map(|h| Transition::parse(&h).ok_or_else(|| err(&format!("unknown hook {h}"))))
             .transpose()?,
         after_state_change: hook("after_state_change_proc"),
+        touch_context: matches!(get("touch_context"), Some(Yaml::Boolean(true))),
     };
     if def.applies_to == AppliesTo::RootAccount || def.early_access_program() {
         def.root_opt_in = Some(Value::Bool(true));
