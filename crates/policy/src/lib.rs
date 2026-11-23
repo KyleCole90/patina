@@ -34,6 +34,7 @@ mod course_section;
 mod group;
 mod group_membership;
 mod folder;
+mod attachment;
 mod learning_outcome;
 mod rubric;
 mod rubric_association;
