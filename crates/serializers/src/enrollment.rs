@@ -1,7 +1,7 @@
 //! `Api::V1::User#enrollment_json` and its `grades_hash`.
 
 use canvas_db::serializer_rows::{Enrollment, Pseudonym};
-use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::ids::{AccountId, UserId};
 use serde_json::{Map, Value};
 
 use crate::user::UserArgs;
@@ -35,11 +35,12 @@ impl View<'_> {
         opts: &Opts,
         context: Option<i64>,
     ) -> Json {
-        self.enrollment_json_ext(id, includes, excludes, opts, context, None)
+        self.enrollment_json_ext(id, includes, excludes, opts, context, None, None)
     }
 
     /// Extended `enrollment_json` that also accepts a precomputed
-    /// `temporary_enrollment_display_state` for temporary enrollments.
+    /// `temporary_enrollment_display_state` and course-level `final_grades_override` flag state.
+    #[allow(clippy::too_many_arguments)]
     pub fn enrollment_json_ext(
         &self,
         id: i64,
@@ -48,6 +49,7 @@ impl View<'_> {
         opts: &Opts,
         context: Option<i64>,
         temp_display_state: Option<&str>,
+        final_grade_override_enabled: Option<bool>,
     ) -> Json {
         let e = &self.rows.enrollments[&id];
         let me = self.viewer.ok_or(Unported("enrollment_json without a viewer"))?;
@@ -91,7 +93,10 @@ impl View<'_> {
             json.insert("sis_import_id".into(), opt(e.sis_batch_id));
         }
         if is_student(&e.kind) {
-            json.insert("grades".into(), Value::Object(self.grades_hash(e, me, includes)?));
+            json.insert(
+                "grades".into(),
+                Value::Object(self.grades_hash(e, me, includes, final_grade_override_enabled)?),
+            );
         }
         if self.can_read_sis_data(Some(e.course_id)) {
             let account = self.account(course.row.account_id);
@@ -164,15 +169,28 @@ impl View<'_> {
     }
 
     /// `grades_hash(enrollment, @current_user, includes, opts)`.
-    fn grades_hash(&self, e: &Enrollment, me: i64, includes: &[String]) -> Json {
+    fn grades_hash(
+        &self,
+        e: &Enrollment,
+        me: i64,
+        includes: &[String],
+        final_grade_override_enabled: Option<bool>,
+    ) -> Json {
         let mut grades = Map::new();
         grades.insert("html_url".into(), self.url(&format!("/courses/{}/grades/{}", e.course_id, e.user_id)));
         if !self.grade_permissions(e, me)? {
             return Ok(grades);
         }
         let course = self.course(e.course_id);
-        let allow_override = self.p.feature_enabled(CourseId(e.course_id), "final_grades_override")
-            && course.settings.truthy("allow_final_grade_override");
+        let allow_override = match final_grade_override_enabled {
+            Some(flag_on) => flag_on && course.settings.truthy("allow_final_grade_override"),
+            None => {
+                if course.settings.truthy("allow_final_grade_override") {
+                    return Err(Unported("final grade override"));
+                }
+                false
+            }
+        };
         let score = self.rows.scores.get(&e.id);
         let ov_score = if allow_override { score.and_then(|s| s.override_score) } else { None };
         let standard = course.row.grading_standard_id.is_some()
