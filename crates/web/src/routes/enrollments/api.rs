@@ -3,7 +3,7 @@
 //! `#bulk_enrollment`, `#show_temporary_enrollment_status`,
 //! `#bulk_temporary_enrollment_status`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::http::StatusCode;
 use axum::response::Response;
@@ -151,16 +151,47 @@ fn bookmark_link_header(
 // Enrollment JSON rendering (with `:user` include support)
 // ---------------------------------------------------------------------------
 
+fn compute_temp_display_state(state: &str, state_valid_until: Option<NaiveDateTime>) -> &str {
+    match state {
+        "pending_active" | "pending_invited" => "future",
+        "active" | "invited" => "active",
+        "completed" => "completed",
+        "inactive" => {
+            if state_valid_until.is_some() {
+                "future"
+            } else {
+                "inactive"
+            }
+        }
+        other => other,
+    }
+}
+
+fn encode_temp_bookmark(c: &store::TempEnrollmentCandidate) -> String {
+    let fmt_dt = |dt: Option<NaiveDateTime>| -> Value {
+        match dt {
+            Some(d) => Value::String(d.and_utc().format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()),
+            None => Value::Null,
+        }
+    };
+    let json = serde_json::to_string(&json!([
+        c.kind.as_str(),
+        fmt_dt(c.start_at),
+        fmt_dt(c.end_at),
+        c.id
+    ]))
+    .expect("temp bookmark json");
+    format!("bookmark:{}", URL_SAFE_NO_PAD.encode(json.as_bytes()))
+}
+
 async fn render_enrollments_json(
     call: &Call,
     enrollment_ids: &[i64],
     context_course_id: Option<i64>,
     includes: &[String],
     include_user: bool,
+    grading_period_id: Option<i64>,
 ) -> Result<Vec<Value>, Fallback> {
-    if includes.iter().any(|i| i == "temporary_enrollment_providers") {
-        return Err(Fallback("enrollment_json temporary_enrollment_providers"));
-    }
     if includes.iter().any(|i| i == "group_ids") {
         return Err(Fallback("enrollment_json user group_ids"));
     }
@@ -168,13 +199,47 @@ async fn render_enrollments_json(
         return Err(Fallback("enrollment_json user uuid"));
     }
     let pool = call.ctx.app.db.default_pool();
-    let need = Need {
+    let include_providers = includes.iter().any(|i| i == "temporary_enrollment_providers");
+    let mut need = Need {
         course: context_course_id,
         enrollments: enrollment_ids.to_vec(),
         observed: includes.iter().any(|i| i == "observed_users"),
         ..Need::default()
     };
-    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    if include_providers {
+        let provider_ids: Vec<i64> = enrollment_ids
+            .iter()
+            .filter_map(|eid| rows.enrollments.get(eid)?.temporary_enrollment_source_user_id)
+            .filter(|uid| !rows.users.contains_key(uid))
+            .collect();
+        if !provider_ids.is_empty() {
+            need.users = provider_ids;
+            rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+        }
+    }
+    if let Some(gpid) = grading_period_id {
+        let gp_scores = store::grading_period_scores(pool, enrollment_ids, gpid).await?;
+        rows.scores = gp_scores.into_iter().map(|s| (s.enrollment_id, s)).collect();
+    }
+    let temp_eids: Vec<i64> = enrollment_ids
+        .iter()
+        .copied()
+        .filter(|eid| {
+            rows.enrollments
+                .get(eid)
+                .is_some_and(|e| e.temporary_enrollment_source_user_id.is_some())
+        })
+        .collect();
+    let temp_states: HashMap<i64, String> = if !temp_eids.is_empty() {
+        store::enrollment_states_for_display(pool, &temp_eids)
+            .await?
+            .into_iter()
+            .map(|(eid, st, until)| (eid, compute_temp_display_state(&st, until).to_string()))
+            .collect()
+    } else {
+        HashMap::new()
+    };
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let user_includes: Vec<String> = includes
         .iter()
@@ -191,7 +256,33 @@ async fn render_enrollments_json(
                 .map(|&eid| {
                     let e = &rows.enrollments[&eid];
                     let opts = Opts { user: e.user_id, sis_pseudonym: None };
-                    let base = v.enrollment_json(eid, includes, &[], &opts, context_course_id)?;
+                    let tstate = temp_states.get(&eid).map(String::as_str);
+                    let mut base =
+                        v.enrollment_json_ext(eid, includes, &[], &opts, context_course_id, tstate)?;
+                    if include_providers {
+                        if let Some(pid) = e.temporary_enrollment_source_user_id {
+                            if let Some(prov) = rows.users.get(&pid) {
+                                if prov.workflow_state != "deleted" {
+                                    let prov_json = v.user_json(&UserArgs {
+                                        user: pid,
+                                        includes: &user_includes,
+                                        course: None,
+                                        enrollments: None,
+                                        excludes: &[],
+                                    })?;
+                                    // Insert right before `temporary_enrollment_display_state` (matching `lib/api/v1/user.rb:354`).
+                                    let td = base.shift_remove("temporary_enrollment_display_state");
+                                    base.insert(
+                                        "temporary_enrollment_provider".into(),
+                                        Value::Object(prov_json),
+                                    );
+                                    if let Some(td_val) = td {
+                                        base.insert("temporary_enrollment_display_state".into(), td_val);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if !include_user {
                         return Ok(Value::Object(base));
                     }
@@ -446,15 +537,6 @@ fn check_state_param_shape(call: &Call) -> Result<Option<Vec<String>>, Fallback>
 }
 
 async fn check_index_common_guards(call: &Call) -> Result<(), Fallback> {
-    let params = &call.params;
-    if params.get("grading_period_id").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("enrollments grading_period_id"));
-    }
-    if params.has("temporary_enrollments_for_recipient")
-        || params.has("temporary_enrollment_recipients_for_provider")
-    {
-        return Err(Fallback("temporary enrollment index filters"));
-    }
     // Check `pagination_override_key_list` setting when token auth is used
     let pool = call.ctx.app.db.default_pool();
     if let Some(v) = canvas_db::settings::get(pool, "pagination_override_key_list").await? {
@@ -463,6 +545,56 @@ async fn check_index_common_guards(call: &Call) -> Result<(), Fallback> {
         }
     }
     Ok(())
+}
+
+async fn resolve_grading_period_for_course(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    course: &CourseRow,
+) -> Result<Result<Option<i64>, Response>, Fallback> {
+    let Some(raw) = call.params.get("grading_period_id").filter(|s| !s.is_empty()) else {
+        return Ok(Ok(None));
+    };
+    let Ok(gpid) = raw.parse::<i64>() else {
+        return Ok(Err(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid grading_period_id"}),
+        ))));
+    };
+    if store::grading_period_valid_for_course(pool, course.id, course.enrollment_term_id, gpid)
+        .await?
+    {
+        Ok(Ok(Some(gpid)))
+    } else {
+        Ok(Err(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid grading_period_id"}),
+        ))))
+    }
+}
+
+async fn resolve_grading_period_for_user(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+) -> Result<Result<Option<i64>, Response>, Fallback> {
+    let Some(raw) = call.params.get("grading_period_id").filter(|s| !s.is_empty()) else {
+        return Ok(Ok(None));
+    };
+    let Ok(gpid) = raw.parse::<i64>() else {
+        return Ok(Err(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid grading_period_id"}),
+        ))));
+    };
+    if store::grading_period_valid_for_user(pool, user_id, gpid).await? {
+        Ok(Ok(Some(gpid)))
+    } else {
+        Ok(Err(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid grading_period_id"}),
+        ))))
+    }
 }
 
 /// `GET /api/v1/courses/:course_id/enrollments(.json)` and
@@ -563,6 +695,10 @@ pub async fn course_or_section_index(
 
     let (sis_pseudonym_ids, sis_user_ids_resolved, sis_section_ids, sis_account_course_ids, sis_course_ids) =
         resolve_sis_filters(&call, pool).await?;
+    let grading_period_id = match resolve_grading_period_for_course(&call, pool, &course).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
 
     let mut vis_rows = canvas_db::serializer_rows::visibilities(pool, course.id, me).await?;
     vis_rows.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
@@ -657,7 +793,7 @@ pub async fn course_or_section_index(
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
     let eids: Vec<i64> = keys.iter().map(|k| k.id).collect();
-    let body = render_enrollments_json(&call, &eids, Some(course.id), &includes, true).await?;
+    let body = render_enrollments_json(&call, &eids, Some(course.id), &includes, true, grading_period_id).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 
@@ -689,6 +825,158 @@ async fn run_user_index(
 
     let is_self = target_user.id == me;
     let states = check_state_param_shape(call)?;
+
+    // Temporary enrollment index filters (`temporary_enrollments_for_recipient` /
+    // `temporary_enrollment_recipients_for_provider`) when feature flag is enabled.
+    let has_temp_param = call.params.has("temporary_enrollments_for_recipient")
+        || call.params.has("temporary_enrollment_recipients_for_provider");
+    if has_temp_param {
+        let flag_scope = GroupScope {
+            users: vec![UserId(me)],
+            accounts: vec![AccountId(domain_root)],
+            ..Default::default()
+        };
+        let temp_enabled = Perm::load(call, &flag_scope)
+            .await?
+            .ask(|p| p.feature_enabled(AccountId(domain_root), "temporary_enrollments"))
+            .await?;
+        if temp_enabled {
+            let as_recipient = call.params.boolean("temporary_enrollments_for_recipient");
+            let as_provider = call.params.boolean("temporary_enrollment_recipients_for_provider");
+            let per_page = call
+                .params
+                .get("per_page")
+                .map_or(api::paginate::PER_PAGE, api::paginate::ruby_to_i)
+                .clamp(1, api::paginate::MAX_PER_PAGE);
+            if !as_recipient && !as_provider {
+                let link = bookmark_link_header(call, base_url, per_page, "first", None);
+                return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
+            }
+            let grading_period_id = match course {
+                Some(c) => match resolve_grading_period_for_course(call, pool, c).await? {
+                    Ok(g) => g,
+                    Err(res) => return Ok(res),
+                },
+                None => match resolve_grading_period_for_user(call, pool, target_user.id).await? {
+                    Ok(g) => g,
+                    Err(res) => return Ok(res),
+                },
+            };
+            let expanded = states.as_deref().map(expand_state_param);
+            let (role_account, role_root) = match course {
+                Some(c) => (c.account_id, c.root_account_id),
+                None => (domain_root, domain_root),
+            };
+            let role_ids = match resolve_role_ids_for_index(call, role_account, role_root).await? {
+                Ok(r) => r,
+                Err(res) => return Ok(res),
+            };
+            let types = ruby_array(&call.params, "type").filter(|v| !v.is_empty());
+            let (sis_pseudonym_ids, sis_user_ids_resolved, sis_section_ids, sis_account_course_ids, sis_course_ids) =
+                resolve_sis_filters(call, pool).await?;
+            let enrollment_term_id =
+                if let Some(raw_term) = call.params.get("enrollment_term_id").filter(|s| !s.is_empty()) {
+                    match api_find_term(call, domain_root, raw_term).await? {
+                        Ok(t) if t.workflow_state != "deleted" => Some(t.id),
+                        Ok(_) => return Ok(call.error(ApiError::NotFound)),
+                        Err(res) => return Ok(res),
+                    }
+                } else {
+                    None
+                };
+            let filter = EnrollmentIndexFilter {
+                role_ids: role_ids.as_deref(),
+                types: types.as_deref(),
+                workflow_states: None,
+                section_id: section.map(|s| s.id),
+                sis_pseudonym_ids: sis_pseudonym_ids.as_deref(),
+                sis_user_ids_resolved: sis_user_ids_resolved.as_deref(),
+                sis_section_ids: sis_section_ids.as_deref(),
+                sis_account_course_ids: sis_account_course_ids.as_deref(),
+                sis_course_ids: sis_course_ids.as_deref(),
+                enrollment_term_id,
+            };
+            let candidates = store::query_temporary_enrollments(
+                pool,
+                target_user.id,
+                as_recipient,
+                expanded.as_deref(),
+                &filter,
+            )
+            .await?;
+            if candidates.is_empty() {
+                let link = bookmark_link_header(call, base_url, per_page, "first", None);
+                return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
+            }
+            let acct_ids: Vec<AccountId> = candidates
+                .iter()
+                .map(|c| AccountId(c.course_account_id))
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let perm_scope = GroupScope {
+                users: vec![UserId(me)],
+                accounts: acct_ids,
+                ..Default::default()
+            };
+            let allowed_accounts: HashSet<i64> = Perm::load(call, &perm_scope)
+                .await?
+                .ask(|p| {
+                    candidates
+                        .iter()
+                        .map(|c| c.course_account_id)
+                        .filter(|&aid| {
+                            let a = p.account(AccountId(aid));
+                            p.grants(a, Some(UserId(me)), "temporary_enrollments_add")
+                                || p.grants(a, Some(UserId(me)), "temporary_enrollments_edit")
+                                || p.grants(a, Some(UserId(me)), "temporary_enrollments_delete")
+                        })
+                        .collect()
+                })
+                .await?;
+            let authorized: Vec<_> = candidates
+                .into_iter()
+                .filter(|c| allowed_accounts.contains(&c.course_account_id))
+                .collect();
+            if authorized.is_empty() {
+                return Ok(unauthorized(call));
+            }
+            let (start_idx, current_tok) = match call.params.get("page").filter(|s| !s.is_empty()) {
+                None | Some("first") | Some("1") => (0usize, "first".to_string()),
+                Some(raw) if raw.starts_with("bookmark:") => {
+                    let tok = &raw["bookmark:".len()..];
+                    let bm_id = URL_SAFE_NO_PAD
+                        .decode(tok.trim_end_matches('='))
+                        .ok()
+                        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                        .and_then(|v| v.as_array().and_then(|a| a.get(3)).and_then(Value::as_i64));
+                    match bm_id.and_then(|id| authorized.iter().position(|c| c.id == id)) {
+                        Some(pos) => (pos + 1, raw.to_string()),
+                        None => return Err(Fallback("temporary enrollment bookmark anchor missing")),
+                    }
+                }
+                Some(raw) if raw.chars().all(|c| c.is_ascii_digit()) && api::paginate::ruby_to_i(raw) > 1 => {
+                    return Err(Fallback("bookmarked collection numeric page > 1"));
+                }
+                Some(_) => (0usize, "first".to_string()),
+            };
+            let rem = &authorized[start_idx..];
+            let take = rem.len().min(per_page as usize);
+            let page_items = &rem[..take];
+            let has_more = rem.len() > take;
+            let next_tok = if has_more {
+                page_items.last().map(encode_temp_bookmark)
+            } else {
+                None
+            };
+            let link = bookmark_link_header(call, base_url, per_page, &current_tok, next_tok.as_deref());
+            let includes = ruby_array(&call.params, "include").unwrap_or_default();
+            let eids: Vec<i64> = page_items.iter().map(|c| c.id).collect();
+            let body = render_enrollments_json(call, &eids, course.map(|c| c.id), &includes, true, grading_period_id).await?;
+            return Ok(api::with_link(call.json(Value::Array(body)), &link));
+        }
+    }
+
     let approved_root_accounts;
     let expanded_states;
 
@@ -824,6 +1112,16 @@ async fn run_user_index(
     let types = ruby_array(&call.params, "type").filter(|v| !v.is_empty());
     let (sis_pseudonym_ids, sis_user_ids_resolved, sis_section_ids, sis_account_course_ids, sis_course_ids) =
         resolve_sis_filters(call, pool).await?;
+    let grading_period_id = match course {
+        Some(c) => match resolve_grading_period_for_course(call, pool, c).await? {
+            Ok(g) => g,
+            Err(res) => return Ok(res),
+        },
+        None => match resolve_grading_period_for_user(call, pool, target_user.id).await? {
+            Ok(g) => g,
+            Err(res) => return Ok(res),
+        },
+    };
 
     let parsed_page = match parse_bookmark_page(call)? {
         Ok(p) => p,
@@ -884,7 +1182,7 @@ async fn run_user_index(
         return Err(Fallback("user enrollments include[]=observed_users"));
     }
     let eids: Vec<i64> = keys.iter().map(|k| k.id).collect();
-    let body = render_enrollments_json(call, &eids, course.map(|c| c.id), &includes, true).await?;
+    let body = render_enrollments_json(call, &eids, course.map(|c| c.id), &includes, true, grading_period_id).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
 }
 
@@ -978,7 +1276,7 @@ pub async fn show(call: Call, raw_account: String, raw_id: String, lang: Option<
         }
     }
 
-    let mut list = render_enrollments_json(&call, &[enrollment.id], None, &[], false).await?;
+    let mut list = render_enrollments_json(&call, &[enrollment.id], None, &[], false, None).await?;
     Ok(call.json(list.remove(0)))
 }
 
@@ -1184,7 +1482,7 @@ pub async fn create(
         errors.push("No parameters given");
     } else {
         if params.get("enrollment[self_enrollment_code]").is_some() {
-            return Err(Fallback("create_self_enrollment"));
+            return create_self_enrollment(&call, &course, section).await;
         }
         if params.get("root_account").is_some_and(|s| !s.is_empty()) {
             let sis = params.get("enrollment[sis_user_id]").filter(|s| !s.is_empty());
@@ -1392,7 +1690,7 @@ pub async fn create(
         Some(s) => s,
         None => match store::default_section(pool, course.id).await? {
             Some(s) => s,
-            None => return Err(Fallback("enroll_user creating default_section")),
+            None => store::create_default_section(pool, &course, now).await?,
         },
     };
 
@@ -1441,15 +1739,6 @@ pub async fn create(
         }
     } else if state == "invited" && !course_available {
         state = "creation_pending".into();
-    }
-
-    // For temporary enrollments, `enrollment_json` needs `temporary_enrollment_display_state` which
-    // depends on `EnrollmentState` date math; also if dates restrict the enrollment, compute state cleanly
-    // or fall back if temp enrollment response needs `temporary_enrollment_display_state`.
-    if temp_source.is_some() && temp_enabled {
-        // Note: `canvas_serializers::enrollment_json` currently returns `Unported("temporary_enrollment_display_state")`
-        // for temporary enrollments, so fall back before writing to avoid double writes!
-        return Err(Fallback("temporary_enrollment_display_state on create"));
     }
 
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
@@ -1562,7 +1851,224 @@ pub async fn create(
     }
     tx.commit().await?;
 
-    let mut list = render_enrollments_json(&call, &[enrollment_id], Some(course.id), &[], false).await?;
+    let mut list = render_enrollments_json(&call, &[enrollment_id], Some(course.id), &[], false, None).await?;
+    Ok(call.json(list.remove(0)))
+}
+
+async fn create_self_enrollment(
+    call: &Call,
+    course: &CourseRow,
+    mut section: Option<SectionRow>,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let params = &call.params;
+    let me = call.ctx.login.as_ref().expect("require_user").user.id;
+    let code = params.get("enrollment[self_enrollment_code]").unwrap_or("");
+
+    let mut errors: Vec<&'static str> = Vec::new();
+    let matched_course = if code.is_empty() {
+        None
+    } else {
+        store::self_enrollment_course_by_code(pool, course.root_account_id, code).await?
+    };
+    if matched_course != Some(course.id) {
+        errors.push("enrollment[self_enrollment_code] is invalid");
+    }
+    if params.get("enrollment[user_id]") != Some("self") {
+        errors.push("enrollment[user_id] must be 'self' when self-enrolling");
+    }
+    if store::is_master_course(pool, course.id).await? {
+        errors.push("course is not open for self-enrollment");
+    }
+    if !errors.is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"message": errors.join(", ")}),
+        )));
+    }
+
+    if section.is_none() {
+        if let Some(csid) = params.get("enrollment[course_section_id]").filter(|s| !s.is_empty()) {
+            section = match api_find_course_section(call, course.id, csid).await? {
+                Ok(s) if s.workflow_state == "active" => Some(s),
+                Ok(_) => return Ok(call.error(ApiError::NotFound)),
+                Err(res) => return Ok(res),
+            };
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let is_sec_concluded = |s: &SectionRow| -> bool {
+        s.restrict_enrollments_to_section_dates == Some(true)
+            && s.end_at.is_some_and(|e| e < now)
+    };
+    if section.is_none() {
+        if let Some(ds) = store::default_section(pool, course.id).await? {
+            if is_sec_concluded(&ds) {
+                let open = store::active_sections_for_course(pool, course.id)
+                    .await?
+                    .into_iter()
+                    .find(|s| !is_sec_concluded(s));
+                match open {
+                    Some(s) => section = Some(s),
+                    None => {
+                        return Ok(call.error(ApiError::Json(
+                            StatusCode::BAD_REQUEST,
+                            json!({"message": "Course does not have an open section for self-enrollment"}),
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    // `Course#self_enrollment_enabled?`
+    let acct_allowed = {
+        let chain_settings = store::account_settings_chain(pool, course.account_id).await?;
+        let mut allowed = false;
+        for yaml in chain_settings {
+            let s = Settings::parse(yaml.as_deref());
+            if let Some(v) = s.str("self_enrollment").filter(|v| !v.is_empty()) {
+                allowed = v == "any" || (course.sis_source_id.is_none() && v == "manually_created");
+                break;
+            }
+        }
+        allowed
+    };
+    let enabled = course.self_enrollment == Some(true) && acct_allowed;
+
+    let mut user_errors: Vec<&'static str> = Vec::new();
+    if !enabled {
+        user_errors.push("invalid");
+    } else {
+        if let Some(lim) = course.self_enrollment_limit {
+            if store::count_self_enrolled_students(pool, course.id).await? >= lim as i64 {
+                user_errors.push("full");
+            }
+        }
+        if is_course_concluded(course, now) {
+            user_errors.push("concluded");
+        }
+        if store::user_is_student_in_course_including_future(pool, course.id, me).await? {
+            user_errors.push("already_enrolled");
+        }
+    }
+    if !user_errors.is_empty() {
+        let errs: Vec<Value> = user_errors
+            .iter()
+            .map(|e| json!({"attribute": "self_enrollment_code", "type": e, "message": e}))
+            .collect();
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"user": {"self_enrollment_code": errs}}),
+        )));
+    }
+
+    if store::has_enrollment_write_side_effects(pool, course.id, me).await?
+        || !store::user_has_pseudonym_in_account(pool, me, course.root_account_id).await?
+    {
+        return Err(Fallback("create_self_enrollment with side effects or new pseudonym"));
+    }
+
+    let sec = match section {
+        Some(s) => s,
+        None => match store::default_section(pool, course.id).await? {
+            Some(s) => s,
+            None => store::create_default_section(pool, course, now).await?,
+        },
+    };
+    let Some(role) = store::built_in_role(pool, "StudentEnrollment", course.root_account_id).await?
+    else {
+        return Err(Fallback("missing built-in StudentEnrollment role"));
+    };
+    let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+    let term_overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let chain = store::account_chain_ids(pool, course.account_id).await?;
+
+    let mut tx = pool.begin().await?;
+    let existing = store::find_existing_enrollment(
+        &mut *tx,
+        course.id,
+        sec.id,
+        me,
+        "StudentEnrollment",
+        role.id,
+        None,
+    )
+    .await?;
+    let enrollment_id = if let Some(ex) = existing {
+        store::update_enrollment_reused(
+            &mut *tx,
+            ex.id,
+            course.id,
+            sec.id,
+            "active",
+            ex.limit_privileges_to_course_section,
+            Some(true),
+            ex.start_at,
+            ex.end_at,
+            ex.temporary_enrollment_source_user_id,
+            ex.temporary_enrollment_pairing_id,
+            false,
+            now,
+        )
+        .await?;
+        ex.id
+    } else {
+        let uuid = random_uuid();
+        store::insert_enrollment(
+            &mut *tx,
+            &NewEnrollment {
+                user_id: me,
+                course_id: course.id,
+                kind: "StudentEnrollment",
+                uuid: &uuid,
+                workflow_state: "active",
+                course_section_id: sec.id,
+                root_account_id: course.root_account_id,
+                role_id: role.id,
+                associated_user_id: None,
+                self_enrolled: Some(true),
+                limit_privileges_to_course_section: false,
+                start_at: None,
+                end_at: None,
+                temporary_enrollment_source_user_id: None,
+                temporary_enrollment_pairing_id: None,
+            },
+            now,
+        )
+        .await?
+    };
+
+    let (es_state, es_start, es_until) = compute_enrollment_state(
+        "active",
+        "StudentEnrollment",
+        None,
+        None,
+        course,
+        &sec,
+        term.as_ref(),
+        &term_overrides,
+        now,
+    );
+    store::upsert_enrollment_state(
+        &mut *tx,
+        enrollment_id,
+        course.root_account_id,
+        &es_state,
+        es_start,
+        es_until,
+        false,
+        now,
+    )
+    .await?;
+    store::ensure_user_account_associations(&mut *tx, me, &chain, course.root_account_id, now)
+        .await?;
+    store::touch_user(&mut *tx, me, now).await?;
+    tx.commit().await?;
+
+    let mut list =
+        render_enrollments_json(call, &[enrollment_id], Some(course.id), &[], false, None).await?;
     Ok(call.json(list.remove(0)))
 }
 
@@ -1755,7 +2261,7 @@ pub async fn destroy(call: Call, raw_course: String, raw_id: String, lang: Optio
     store::touch_user(&mut *tx, e.user_id, now).await?;
     tx.commit().await?;
 
-    let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false).await?;
+    let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await?;
     Ok(call.json(list.remove(0)))
 }
 
@@ -1945,7 +2451,7 @@ pub async fn reactivate(call: Call, raw_course: String, raw_id: String, lang: Op
     store::touch_user(&mut *tx, e.user_id, now).await?;
     tx.commit().await?;
 
-    let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false).await?;
+    let mut list = render_enrollments_json(&call, &[e.id], Some(course.id), &[], false, None).await?;
     Ok(call.json(list.remove(0)))
 }
 

@@ -30,11 +30,15 @@ pub struct CourseRow {
     pub enrollment_term_id: i64,
     pub template: Option<bool>,
     pub time_zone: Option<String>,
+    pub self_enrollment: Option<bool>,
+    pub self_enrollment_code: Option<String>,
+    pub self_enrollment_limit: Option<i32>,
 }
 
 const COURSE_COLS: &str = "id, account_id, root_account_id, name, course_code, sis_source_id,
     integration_id, workflow_state, grading_standard_id, settings, locale, start_at, conclude_at,
-    restrict_enrollments_to_course_dates, enrollment_term_id, template, time_zone";
+    restrict_enrollments_to_course_dates, enrollment_term_id, template, time_zone,
+    self_enrollment, self_enrollment_code, self_enrollment_limit";
 
 pub async fn course_by_id(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, sqlx::Error> {
     sqlx::query_as(&format!("SELECT {COURSE_COLS} FROM public.courses WHERE id = $1"))
@@ -2169,5 +2173,286 @@ fn push_standard_bookmark<'a>(
         qb.push_bind(bm.id);
         qb.push("))");
     }
+}
+
+/// Creates a course's default section (`Course#default_section`) when none exists.
+pub async fn create_default_section(
+    pool: &PgPool,
+    course: &CourseRow,
+    now: NaiveDateTime,
+) -> Result<SectionRow, sqlx::Error> {
+    let name = course.name.as_deref().unwrap_or("");
+    let inserted: Option<SectionRow> = sqlx::query_as(&format!(
+        "INSERT INTO public.course_sections
+            (course_id, root_account_id, name, default_section, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, TRUE, 'active', $4, $4)
+         ON CONFLICT DO NOTHING
+         RETURNING {SECTION_COLS}"
+    ))
+    .bind(course.id)
+    .bind(course.root_account_id)
+    .bind(name)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(sec) = inserted {
+        return Ok(sec);
+    }
+    default_section(pool, course.id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// Active sections for a course ordered by id (for self-enrollment open section fallback).
+pub async fn active_sections_for_course(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<SectionRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {SECTION_COLS} FROM public.course_sections
+         WHERE course_id = $1 AND workflow_state = 'active'
+         ORDER BY id ASC"
+    ))
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Checks `GradingPeriod.for(course).find_by(id: gp_id)` exists.
+pub async fn grading_period_valid_for_course(
+    pool: &PgPool,
+    course_id: i64,
+    term_id: i64,
+    gp_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let has_course_gp: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.grading_periods gp
+           JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+           WHERE gpg.course_id = $1 AND gp.workflow_state <> 'deleted' AND gpg.workflow_state <> 'deleted'
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if has_course_gp {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+               SELECT 1 FROM public.grading_periods gp
+               JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+               WHERE gpg.course_id = $1 AND gp.id = $2
+                 AND gp.workflow_state <> 'deleted' AND gpg.workflow_state <> 'deleted'
+             )",
+        )
+        .bind(course_id)
+        .bind(gp_id)
+        .fetch_one(pool)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+               SELECT 1 FROM public.grading_periods gp
+               JOIN public.enrollment_terms et ON et.grading_period_group_id = gp.grading_period_group_id
+               WHERE et.id = $1 AND gp.id = $2 AND gp.workflow_state <> 'deleted'
+             )",
+        )
+        .bind(term_id)
+        .bind(gp_id)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+/// Checks `GradingPeriod.for(course).find_by(id: gp_id)` for any active course of `user_id`.
+pub async fn grading_period_valid_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    gp_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let courses: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT DISTINCT c.id, c.enrollment_term_id
+         FROM public.courses c
+         JOIN public.enrollments e ON e.course_id = c.id
+         WHERE e.user_id = $1 AND e.workflow_state <> 'deleted' AND c.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    for (cid, tid) in courses {
+        if grading_period_valid_for_course(pool, cid, tid, gp_id).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Scores for `enrollment_ids` in a specific `grading_period_id`.
+pub async fn grading_period_scores(
+    pool: &PgPool,
+    enrollment_ids: &[i64],
+    grading_period_id: i64,
+) -> Result<Vec<crate::serializer_rows::Score>, sqlx::Error> {
+    if enrollment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT enrollment_id, current_score::float8, final_score::float8,
+                unposted_current_score::float8, unposted_final_score::float8,
+                override_score::float8, current_points::float8, unposted_current_points::float8
+         FROM public.scores
+         WHERE enrollment_id = ANY($1) AND grading_period_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(enrollment_ids)
+    .bind(grading_period_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `enrollment_states` rows (`enrollment_id`, `state`, `state_valid_until`) for
+/// `Enrollment#temporary_enrollment_display_state`.
+pub async fn enrollment_states_for_display(
+    pool: &PgPool,
+    enrollment_ids: &[i64],
+) -> Result<Vec<(i64, String, Option<NaiveDateTime>)>, sqlx::Error> {
+    if enrollment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT enrollment_id, state, state_valid_until
+         FROM public.enrollment_states
+         WHERE enrollment_id = ANY($1)",
+    )
+    .bind(enrollment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct TempEnrollmentCandidate {
+    pub id: i64,
+    pub user_id: i64,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub sortable_name: Option<String>,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub course_account_id: i64,
+}
+
+/// Queries temporary enrollments for a recipient (`as_recipient = true`) or provider
+/// (`as_recipient = false`), optionally filtered by `enrollment_states.state` and common filters,
+/// ordered by `(e.type, e.start_at, e.end_at, e.id)`.
+pub async fn query_temporary_enrollments(
+    pool: &PgPool,
+    target_user_id: i64,
+    as_recipient: bool,
+    expanded_states: Option<&[String]>,
+    filter: &EnrollmentIndexFilter<'_>,
+) -> Result<Vec<TempEnrollmentCandidate>, sqlx::Error> {
+    let mut qb = sqlx::QueryBuilder::<sqlx::Postgres>::new(
+        "SELECT e.id, e.user_id, e.type, u.sortable_name, e.start_at, e.end_at,
+                c.account_id AS course_account_id
+         FROM public.enrollments e
+         JOIN public.users u ON u.id = e.user_id
+         JOIN public.courses c ON c.id = e.course_id",
+    );
+    if expanded_states.is_some() {
+        qb.push(" JOIN public.enrollment_states es ON es.enrollment_id = e.id");
+    }
+    qb.push(" WHERE e.workflow_state = 'active' AND c.workflow_state IN ('available', 'claimed', 'created')");
+    if as_recipient {
+        qb.push(" AND e.user_id = ");
+        qb.push_bind(target_user_id);
+        qb.push(" AND e.temporary_enrollment_source_user_id IS NOT NULL");
+    } else {
+        qb.push(" AND e.temporary_enrollment_source_user_id = ");
+        qb.push_bind(target_user_id);
+    }
+    if let Some(st) = expanded_states {
+        qb.push(" AND es.state = ANY(");
+        qb.push_bind(st);
+        qb.push(")");
+    }
+    push_common_filters(&mut qb, filter, true);
+    if let Some(term_id) = filter.enrollment_term_id {
+        qb.push(" AND c.enrollment_term_id = ");
+        qb.push_bind(term_id);
+    }
+    qb.push(" ORDER BY e.type ASC, e.start_at ASC, e.end_at ASC, e.id ASC");
+    qb.build_query_as().fetch_all(pool).await
+}
+
+/// `Account#self_enrollment_course_for(code)`.
+pub async fn self_enrollment_course_by_code(
+    pool: &PgPool,
+    root_account_id: i64,
+    code: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.courses
+         WHERE root_account_id = $1 AND self_enrollment_code = $2
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(root_account_id)
+    .bind(code)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Settings YAML from `account_id` up through its parent accounts (child first).
+pub async fn account_settings_chain(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE chain AS (
+           SELECT id, parent_account_id, settings, 0 AS depth
+           FROM public.accounts WHERE id = $1
+           UNION ALL
+           SELECT a.id, a.parent_account_id, a.settings, c.depth + 1
+           FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id
+         )
+         SELECT settings FROM chain ORDER BY depth ASC",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Course#self_enrolled_students.size`.
+pub async fn count_self_enrolled_students(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.enrollments
+         WHERE course_id = $1
+           AND type = 'StudentEnrollment'
+           AND workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')
+           AND self_enrolled = TRUE",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Course#user_is_student?(user, include_future: true)`.
+pub async fn user_is_student_in_course_including_future(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.enrollments
+           WHERE course_id = $1 AND user_id = $2
+             AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+             AND workflow_state IN ('active', 'invited', 'creation_pending')
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
 }
 
