@@ -14,6 +14,7 @@ pub mod job;
 pub mod kinds;
 pub mod progress;
 pub mod queue;
+pub mod ruby;
 pub mod worker;
 
 pub use chrono;
