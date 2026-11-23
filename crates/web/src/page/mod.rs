@@ -22,6 +22,7 @@ use serde_json::{Map, Value};
 
 pub use nav::{Crumb, Tab};
 pub use shell::{Owner, Shell};
+pub(crate) use shell::english_only;
 
 use crate::api::{Fallback, Params};
 use crate::ctx::{Ctx, CtxError};

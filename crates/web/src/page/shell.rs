@@ -420,7 +420,7 @@ impl Shell {
 /// browser's `Accept-Language`, then `browser_locale`, then `en`. The port
 /// renders English only. `Ok(true)` means Rails would save
 /// `browser_locale = "en"` on this request.
-fn english_only(accept_language: Option<&str>, browser_locale: Option<&str>) -> Result<bool, Fallback> {
+pub(crate) fn english_only(accept_language: Option<&str>, browser_locale: Option<&str>) -> Result<bool, Fallback> {
     let mut inferred = None;
     if let Some(header) = accept_language.filter(|h| !h.trim().is_empty()) {
         for range in header.split(',') {
