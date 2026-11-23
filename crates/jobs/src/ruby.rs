@@ -954,7 +954,7 @@ pub fn sis_batch_queue_job_for_account(
     let opts = RubyOptions {
         priority: priority::LOW,
         max_attempts: 1,
-        singleton: Some(format!("sis_batch_process_account_{account_global_id}")),
+        singleton: Some(format!("sis_batch:account:{account_global_id}")),
         run_at,
         shard_id,
         ..RubyOptions::default()
