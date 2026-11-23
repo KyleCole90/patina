@@ -23,6 +23,7 @@ pub enum ObjKey {
     CourseSection(i64),
     Group(i64),
     GroupMembership(i64),
+    Wiki(i64),
 }
 
 pub type When<M> = fn(&Policy<'_>, &M, Option<UserId>) -> bool;
