@@ -61,14 +61,27 @@ impl Page {
     /// `Api.build_links_from_hash(build_links_hash(base_url, meta))`, joined
     /// with `,`. `base_url` is the absolute URL without a query.
     pub fn link_header(&self, base_url: &str, params: &Params) -> String {
+        let kept = self.links(base_url, params);
+        ["current", "next", "prev", "first", "last"]
+            .iter()
+            .filter_map(|r| kept.iter().find(|(k, _)| k == r))
+            .map(|(r, link)| format!("<{link}>; rel=\"{r}\""))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// `Api.build_links_hash(base_url, meta)`: each rel's URL, in the
+    /// priority order links are kept in until 6 KB (`next`, `last`, `prev`,
+    /// `current`, `first`). `Api.jsonapi_meta` prints them in this order.
+    pub fn links(&self, base_url: &str, params: &Params) -> Vec<(&'static str, String)> {
         let next = (self.current < self.last()).then(|| self.current + 1);
         let prev = (self.current > 1).then(|| self.current - 1);
         let rels = [
-            ("current", Some(self.current)),
             ("next", next),
-            ("prev", prev),
-            ("first", Some(1)),
             ("last", Some(self.last())),
+            ("prev", prev),
+            ("current", Some(self.current)),
+            ("first", Some(1)),
         ];
         let mut base = format!("{base_url}?");
         let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
@@ -76,25 +89,18 @@ impl Page {
             base.push_str(&query);
             base.push('&');
         }
-        // links go in priority order until 6 KB, then print in rels order
         let mut size = 0;
         let mut kept = Vec::new();
-        for want in ["next", "last", "prev", "current", "first"] {
-            let Some((_, Some(n))) = rels.iter().find(|(r, _)| *r == want) else {
-                continue;
-            };
+        for (rel, n) in rels {
+            let Some(n) = n else { continue };
             let link = format!("{base}page={n}&per_page={}", self.per_page);
             if size + link.len() > 6 * 1024 {
                 break;
             }
             size += link.len();
-            kept.push((want, link));
+            kept.push((rel, link));
         }
-        rels.iter()
-            .filter_map(|(r, _)| kept.iter().find(|(k, _)| k == r))
-            .map(|(r, link)| format!("<{link}>; rel=\"{r}\""))
-            .collect::<Vec<_>>()
-            .join(",")
+        kept
     }
 }
 
