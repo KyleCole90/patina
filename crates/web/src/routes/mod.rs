@@ -71,3 +71,15 @@ pub fn table() -> Router<AppState> {
 pub(crate) fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
     route.fallback(proxy::forward)
 }
+
+#[cfg(test)]
+mod table_tests {
+    /// axum panics while building the table when two groups register the
+    /// same path (both with a fallback) or the same path with different
+    /// parameter names. This runs that build so `cargo test` catches it
+    /// instead of every slot's Rust server dying at boot.
+    #[test]
+    fn route_table_builds() {
+        let _ = super::table();
+    }
+}
