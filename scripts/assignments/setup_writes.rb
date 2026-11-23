@@ -10,7 +10,8 @@ def ensure_pseudonym(user, account)
   user.pseudonyms.active.find_by(account:) || user.pseudonyms.create!(
     account:,
     unique_id: "asg_parity_#{user.id}_#{rand(100_000)}@example.com",
-    password: "password123"
+    password: "password123",
+    password_confirmation: "password123"
   )
 end
 
@@ -53,11 +54,11 @@ def build_twin(account, label)
 
   # Course with students fixtures (for extensions + student 403s + adhoc overrides):
   a_ext = course_s.assignments.create!(title: "Ext Asg", points_possible: 10, submission_types: "online_upload", workflow_state: "published", allowed_attempts: 2)
-  a_ext.submissions.find_or_create_by!(user: student1)
-  a_ext.submissions.find_or_create_by!(user: student2)
+  a_ext.find_or_create_submission(student1)
+  a_ext.find_or_create_submission(student2)
   a_adhoc = course_s.assignments.create!(title: "Adhoc Asg", points_possible: 10, submission_types: "online_upload", workflow_state: "unpublished")
   # Clear auto-created submissions on a_adhoc so adhoc override write tests run without SLM
-  a_adhoc.submissions.delete_all
+  Submission.where(assignment_id: a_adhoc.id).delete_all
 
   {
     "course_id" => course.id,
@@ -76,6 +77,7 @@ def build_twin(account, label)
     "a_del_id" => a_del.id,
     "sec1_id" => sec1.id,
     "sec2_id" => sec2.id,
+    "gc_id" => gc.id,
     "grp1_id" => grp1.id,
     "a_ov_id" => a_ov.id,
     "ov_sec_id" => ov_sec.id,

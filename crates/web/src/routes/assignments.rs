@@ -152,11 +152,11 @@ pub fn routes() -> Router<AppState> {
             ported(get(date_details::show_page).put(date_details::update_page)),
         )
         .route(
-            "/api/v1/courses/{course_id}/discussion_topics/{discussion_topic_id}/date_details",
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/date_details",
             ported(get(date_details::show_discussion).put(date_details::update_discussion)),
         )
         .route(
-            "/api/v1/courses/{course_id}/discussion_topics/{discussion_topic_id}/date_details.json",
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/date_details.json",
             ported(get(date_details::show_discussion).put(date_details::update_discussion)),
         )
         .route(

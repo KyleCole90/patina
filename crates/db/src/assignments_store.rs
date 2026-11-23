@@ -31,7 +31,8 @@ pub async fn find_active_assignment_group(
     group_id: i64,
 ) -> Result<Option<AssignmentGroup>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name, position, group_weight, sis_source_id, integration_data, rules, context_id \
+        "SELECT id, name, position, group_weight, sis_source_id, integration_data, rules, \
+                context_id, context_type, workflow_state \
          FROM assignment_groups \
          WHERE id = $1 AND context_id = $2 AND context_type = 'Course' AND workflow_state <> 'deleted'",
     )
@@ -123,14 +124,22 @@ pub async fn is_master_course_child_content(
 }
 
 /// Master course child content tag restrictions YAML (if child content).
+/// Joins through `master_courses_child_subscriptions` to `master_courses_master_content_tags`.
 pub async fn master_course_child_restrictions_raw(
     pool: &PgPool,
     content_type: &str,
     content_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     let row: Option<(Option<String>,)> = sqlx::query_as(
-        "SELECT restrictions FROM master_courses_child_content_tags \
-         WHERE content_type = $1 AND content_id = $2 LIMIT 1",
+        "SELECT COALESCE(mct.restrictions, mt.default_restrictions) \
+         FROM master_courses_child_content_tags cct \
+         JOIN master_courses_child_subscriptions cs ON cs.id = cct.child_subscription_id \
+         JOIN master_courses_master_templates mt ON mt.id = cs.master_template_id \
+         LEFT JOIN master_courses_master_content_tags mct \
+           ON mct.master_template_id = cs.master_template_id \
+          AND mct.migration_id = cct.migration_id \
+          AND mct.content_type = cct.content_type \
+         WHERE cct.content_type = $1 AND cct.content_id = $2 LIMIT 1",
     )
     .bind(content_type)
     .bind(content_id)
@@ -364,7 +373,7 @@ pub async fn reorder_assignment_groups(
     }
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM assignment_groups \
-         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted' \
+         WHERE context_id = $1 AND context_type = 'Course' \
          ORDER BY position NULLS LAST, id",
     )
     .bind(course_id)
@@ -464,7 +473,9 @@ pub async fn find_active_assignment_meta(
            graders_anonymous_to_graders, grader_names_visible_to_final_grader, \
            allowed_attempts, allowed_extensions, important_dates, sis_source_id, \
            integration_id, integration_data, annotatable_attachment_id, has_sub_assignments, \
-           version_number, muted, created_at \
+           (SELECT COALESCE(MAX(number), 0)::int FROM versions \
+            WHERE versionable_type = 'Assignment' AND versionable_id = assignments.id) AS version_number, \
+           muted, created_at \
          FROM assignments \
          WHERE id = $1 AND context_id = $2 AND context_type = 'Course' \
            AND type = 'Assignment' AND workflow_state <> 'deleted'",

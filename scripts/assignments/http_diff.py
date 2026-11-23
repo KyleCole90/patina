@@ -205,6 +205,7 @@ def normalize_write_val(v, twin):
         twin["a_del_id"]: "<A_DEL>",
         twin["sec1_id"]: "<SEC1>",
         twin["sec2_id"]: "<SEC2>",
+        twin.get("gc_id", -1): "<GC>",
         twin["grp1_id"]: "<GRP1>",
         twin["a_ov_id"]: "<A_OV>",
         twin["ov_sec_id"]: "<OV_SEC>",
@@ -214,6 +215,7 @@ def normalize_write_val(v, twin):
     }
     ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
     URL_ID_RE = re.compile(r"/(courses|assignments|assignment_groups|overrides)/\d+")
+    SG_QS_RE = re.compile(r"assignment_id=\d+")
 
     def walk(x, key=None):
         if isinstance(x, dict):
@@ -221,7 +223,7 @@ def normalize_write_val(v, twin):
             for k, val in x.items():
                 if k in ("created_at", "updated_at") and isinstance(val, str) and ISO_RE.match(val):
                     out[k] = "<TS>"
-                elif k in ("id", "assignment_id", "assignment_group_id", "course_id", "course_section_id", "group_id", "user_id"):
+                elif k in ("id", "assignment_id", "assignment_group_id", "course_id", "course_section_id", "group_id", "group_category_id", "user_id"):
                     if isinstance(val, int):
                         out[k] = id_map.get(val, "<NEW_ID>")
                     elif isinstance(val, str) and val.isdigit():
@@ -232,10 +234,12 @@ def normalize_write_val(v, twin):
                     out[k] = [id_map.get(i, "<NEW_ID>") for i in val]
                 elif k == "student_ids" and isinstance(val, list):
                     out[k] = [id_map.get(i, "<NEW_ID>") for i in val]
-                elif k in ("html_url", "submissions_download_url") and isinstance(val, str):
-                    out[k] = URL_ID_RE.sub(r"/\1/<ID>", val)
+                elif k in ("html_url", "submissions_download_url", "speed_grader_url") and isinstance(val, str):
+                    out[k] = SG_QS_RE.sub("assignment_id=<ID>", URL_ID_RE.sub(r"/\1/<ID>", val))
                 elif k == "lti_context_id" and isinstance(val, str):
                     out[k] = "<UUID>"
+                elif k == "secure_params" and isinstance(val, str) and val.count(".") == 2:
+                    out[k] = "<JWT>"
                 else:
                     out[k] = walk(val, k)
             return out
