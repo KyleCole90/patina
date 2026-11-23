@@ -24,6 +24,7 @@ pub enum ObjKey {
     Group(i64),
     GroupMembership(i64),
     Wiki(i64),
+    WikiPage(i64),
 }
 
 pub type When<M> = fn(&Policy<'_>, &M, Option<UserId>) -> bool;
