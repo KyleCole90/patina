@@ -18,6 +18,7 @@ pub enum ObjKey {
     Enrollment(i64),
     CourseSection(i64),
     Group(i64),
+    GroupMembership(i64),
 }
 
 pub type When<M> = fn(&Policy<'_>, &M, Option<UserId>) -> bool;
