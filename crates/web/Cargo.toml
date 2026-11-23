@@ -12,6 +12,7 @@ canvas-db = { path = "../db" }
 canvas-flags = { path = "../flags" }
 canvas-jobs = { path = "../jobs" }
 canvas-policy = { path = "../policy" }
+canvas-serializers = { path = "../serializers" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 form_urlencoded = "1"
 getrandom = "0.3"
