@@ -221,18 +221,7 @@ pub(crate) async fn map_courses_for_menu_parts(
     let mut mapped: Vec<(Option<i64>, usize, Value)> = Vec::with_capacity(courses.len());
     for (idx, c) in courses.iter().enumerate() {
         let settings = Settings::parse(c.settings.as_deref());
-        // Check course.image: if image_id is present, needs attachment public_download_url verifier.
-        if settings
-            .get("image_id")
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""))
-        {
-            return Err(Fallback("course image attachment"));
-        }
-        let image = settings
-            .get("image_url")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let image = super::resolve_course_image(pool, c.id, &settings, origin).await?;
 
         let asset_string = format!("course_{}", c.id);
         let position = positions.get(&asset_string).and_then(|v| match v {

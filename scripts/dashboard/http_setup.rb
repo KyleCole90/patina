@@ -39,6 +39,8 @@ teacher = mk_user(root, "Teacher User")
 student = mk_user(root, "Student User")
 clean_student = mk_user(root, "Clean Student")
 observer = mk_user(root, "Observer User")
+tz_student = mk_user(root, "TZ Student")
+User.find(tz_student[:id]).update!(time_zone: "Asia/Tokyo")
 outsider = mk_user(root, "Outsider User")
 
 c1 = Course.create!(name: "Biology 101", course_code: "BIO101", account: root, root_account: root, workflow_state: "available")
@@ -57,6 +59,18 @@ end
 end
 c1.enroll_student(User.find(clean_student[:id]), enrollment_state: "active")
 c1.enroll_user(User.find(observer[:id]), "ObserverEnrollment", enrollment_state: "active", associated_user_id: student[:id])
+c2.enroll_student(User.find(tz_student[:id]), enrollment_state: "active")
+
+# Course image attachment on c2 (wave 3: image_id in dashboard_cards + planner)
+c2_img = c2.attachments.create!(
+  display_name: "chem_banner.png",
+  filename: "chem_banner.png",
+  content_type: "image/png",
+  size: 123,
+  workflow_state: "active",
+  uuid: SecureRandom.uuid
+)
+c2.update_column(:settings, { image_id: c2_img.id.to_s })
 
 # Explicit favorite for teacher on c1
 Favorite.create!(user_id: teacher[:id], context: c1)
@@ -98,6 +112,51 @@ assign1 = c1.assignments.create!(title: "HW 1", workflow_state: "published", sub
 c1.wiki_pages.create!(title: "C1 Pub Todo Page", body: "pub", workflow_state: "active", todo_date: Time.zone.parse("2026-12-20T12:00:00Z"))
 c1.wiki_pages.create!(title: "C1 Draft Todo Page", body: "draft", workflow_state: "unpublished", todo_date: Time.zone.parse("2026-12-21T12:00:00Z"))
 c2.wiki_pages.create!(title: "C2 Pub Todo Page", body: "pub2", workflow_state: "active", todo_date: Time.zone.parse("2026-12-22T12:00:00Z"))
+
+# Wave 3 fixtures on c2 (outside clean_student's courses so HTML parity stays clean):
+# 1. Missing submission + planner override
+assign_missing = c2.assignments.create!(
+  title: "Past Due Lab",
+  due_at: 2.days.ago.change(usec: 0),
+  points_possible: 10,
+  workflow_state: "published",
+  submission_types: "online_text_entry"
+)
+PlannerOverride.create!(user_id: student[:id], plannable: assign_missing, marked_complete: false, dismissed: true)
+# 2. Upcoming assignment (student submits? no -> todo submitting + upcoming; tz_student submits -> teacher todo grading)
+assign_upcoming = c2.assignments.create!(
+  title: "Upcoming Chem Quiz",
+  due_at: 2.days.from_now.change(usec: 0),
+  points_possible: 25,
+  workflow_state: "published",
+  submission_types: "online_text_entry"
+)
+assign_upcoming.submit_homework(User.find(tz_student[:id]), submission_type: "online_text_entry", body: "My answer")
+# 3. Upcoming calendar event
+c2.calendar_events.create!(
+  title: "Chem Review Session",
+  start_at: 3.days.from_now.change(usec: 0),
+  end_at: (3.days.from_now + 1.hour).change(usec: 0)
+)
+# 4. Planner items in 2026-12-15..2026-12-25: assignment, calendar event, ungraded discussion
+c2.assignments.create!(
+  title: "Dec Chem Project",
+  due_at: Time.zone.parse("2026-12-17T15:00:00Z"),
+  points_possible: 50,
+  workflow_state: "published",
+  submission_types: "online_text_entry"
+)
+c2.calendar_events.create!(
+  title: "Dec Lab Meetup",
+  start_at: Time.zone.parse("2026-12-18T10:00:00Z"),
+  end_at: Time.zone.parse("2026-12-18T11:00:00Z")
+)
+c2.discussion_topics.create!(
+  title: "Dec Ungraded Discussion",
+  message: "Discuss",
+  user_id: teacher[:id],
+  todo_date: Time.zone.parse("2026-12-19T12:00:00Z")
+)
 
 # PageView + AssetUserAccess for history
 aua1 = AssetUserAccess.create!(
@@ -145,7 +204,7 @@ PageView.create!(
 )
 
 # Force clean_student browser_locale="en" so GET / doesn't mutate on first call
-User.where(id: [admin[:id], teacher[:id], student[:id], clean_student[:id], observer[:id], outsider[:id]]).update_all(browser_locale: "en")
+User.where(id: [admin[:id], teacher[:id], student[:id], clean_student[:id], observer[:id], tz_student[:id], outsider[:id]]).update_all(browser_locale: "en")
 
 puts JSON.generate({
   root_id: root.id,
@@ -154,6 +213,7 @@ puts JSON.generate({
   student: student,
   clean_student: clean_student,
   observer: observer,
+  tz_student: tz_student,
   outsider: outsider,
   c1: c1.id,
   c2: c2.id,

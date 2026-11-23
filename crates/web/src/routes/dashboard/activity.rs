@@ -1,14 +1,19 @@
 //! Activity stream, missing submissions, todo items/ignores, upcoming events, and history.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_db::dashboard_rows::{self as db, AssetUserAccessRow};
+use canvas_db::calendar_rows::{self as cdb, CalendarEventQuery, DateFilter};
+use canvas_db::dashboard_rows::{self as db, AssetUserAccessRow, PlannerOverrideRow, TodoAssignmentRow};
+use canvas_flags::{Env, Target};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
-use chrono::Duration;
+use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
+use canvas_serializers::course::CourseArgs;
+use canvas_serializers::{Need, Rows, Unported, View};
+use chrono::{Duration, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -17,6 +22,12 @@ use super::{
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::routes::calendar::assignments_cal::{
+    CwCalPerm, build_assignment_event_json, encryption_key, jwt_encryption_key,
+};
+use crate::routes::calendar::events_api::load_render_data;
+use crate::routes::calendar::json::{EventJsonOpts, calendar_event_json};
+use crate::routes::calendar::{ascii_collation_key, user_section_context_codes};
 
 // ============================================================================
 // Activity stream summary: courses#activity_stream_summary & users#activity_stream_summary
@@ -284,25 +295,238 @@ async fn missing_submissions_action(call: Call, raw_uid: String) -> Outcome {
 
     let filters = ruby_array(&call.params, "filter");
     let only_submittable = filters.iter().any(|s| s == "submittable");
-    let count = db::missing_submissions_count(
+    let only_current_gp = filters.iter().any(|s| s == "current_grading_period");
+    if only_current_gp {
+        return Err(Fallback("missing_submissions current_grading_period"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let asg_ids = db::missing_submissions_assignment_ids(
         pool,
         target_user,
         &course_ids,
         only_submittable,
-        call.ctx.clock.now_naive(),
+        now,
     )
     .await?;
 
-    if count > 0 {
-        return Err(Fallback("missing_submissions assignment_json"));
-    }
-
-    let Some(page) = Page::from_params(&call.params, 0) else {
+    let Some(page) = Page::from_params(&call.params, asg_ids.len()) else {
         return Ok(call.error(ApiError::NotFound));
     };
     let base = format!("{}/api/v1/users/{raw_uid}/missing_submissions", call.origin);
     let link = page.link_header(&base, &call.params);
-    Ok(api::with_link(call.json(json!([])), &link))
+    let page_asg_ids = page.slice(&asg_ids);
+    if page_asg_ids.is_empty() {
+        return Ok(api::with_link(call.json(json!([])), &link));
+    }
+
+    let includes = ruby_array(&call.params, "include");
+    let include_po = includes.iter().any(|s| s == "planner_overrides");
+    let include_course = includes.iter().any(|s| s == "course");
+    let domain_root = call.ctx.domain_root_account.id;
+
+    let need = AssignmentNeed {
+        assignments: page_asg_ids.to_vec(),
+        viewer: Some(target_user),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+
+    let course_rows_opt = if include_course {
+        let cids: Vec<i64> = page_asg_ids
+            .iter()
+            .filter_map(|aid| rows.assignments.get(aid).map(|a| a.context_id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let cneed = Need {
+            course_json: cids,
+            viewer: Some(target_user),
+            ..Need::default()
+        };
+        Some(Rows::load(pool, &cneed, domain_root).await?)
+    } else {
+        None
+    };
+
+    let overrides_map: HashMap<i64, PlannerOverrideRow> = if include_po {
+        db::all_planner_overrides_for_user(pool, target_user)
+            .await?
+            .into_iter()
+            .filter(|o| o.plannable_type == "Assignment")
+            .map(|o| (o.plannable_id, o))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let (mut gscope, cw_scope) = rows.policy_scopes(Some(target_user), domain_root);
+    if let Some(ref cr) = course_rows_opt {
+        let cscope = cr.policy_scope(Some(target_user), domain_root);
+        gscope.users.extend(cscope.users);
+        gscope.accounts.extend(cscope.accounts);
+        gscope.courses.extend(cscope.courses);
+        gscope.enrollments.extend(cscope.enrollments);
+        gscope.course_sections.extend(cscope.course_sections);
+    }
+    let mut perm = CwCalPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let out: Vec<Value> = perm
+        .ask(|p| {
+            let v = View {
+                p,
+                rows: &rows.base,
+                viewer: Some(target_user),
+                domain_root,
+                origin: &call.origin,
+            };
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let cv = course_rows_opt.as_ref().map(|cr| View {
+                p,
+                rows: cr,
+                viewer: Some(target_user),
+                domain_root,
+                origin: &call.origin,
+            });
+            let mut list = Vec::with_capacity(page_asg_ids.len());
+            for &aid in page_asg_ids {
+                let mut aj = av
+                    .assignment_json(&AssignmentArgs {
+                        assignment: aid,
+                        include_discussion_topic: true,
+                        override_dates: true,
+                        ..AssignmentArgs::default()
+                    })
+                    .map_err(|Unported(why)| Fallback(why))?;
+                if include_po {
+                    let po_val = overrides_map
+                        .get(&aid)
+                        .map(|ov| super::planner::planner_override_json(ov, None, None))
+                        .unwrap_or(Value::Null);
+                    aj = insert_before_key(aj, "post_manually", "planner_override", po_val);
+                }
+                if include_course {
+                    if let (Some(cv), Some(asg)) = (&cv, rows.assignments.get(&aid)) {
+                        let cj = cv
+                            .course_json(&CourseArgs {
+                                course: asg.context_id,
+                                includes: &[],
+                                enrollments: None,
+                                prefer_friendly_name: false,
+                            })
+                            .map_err(|Unported(why)| Fallback(why))?;
+                        aj.insert("course".into(), Value::Object(cj));
+                    }
+                }
+                list.push(Value::Object(aj));
+            }
+            Ok::<Vec<Value>, Fallback>(list)
+        })
+        .await??;
+
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+fn insert_before_key(
+    map: Map<String, Value>,
+    anchor: &str,
+    key: &str,
+    val: Value,
+) -> Map<String, Value> {
+    let mut out = Map::with_capacity(map.len() + 1);
+    let mut inserted = false;
+    for (k, v) in map {
+        if !inserted && k == anchor {
+            out.insert(key.to_string(), val.clone());
+            inserted = true;
+        }
+        out.insert(k, v);
+    }
+    if !inserted {
+        out.insert(key.to_string(), val);
+    }
+    out
+}
+
+async fn account_flag_enabled(
+    call: &Call,
+    site_admin: i64,
+    account_id: i64,
+    flag: &str,
+) -> Result<bool, Fallback> {
+    let env = Env {
+        pool: call.ctx.app.db.default_pool(),
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let target = Target::account(&env, account_id).await?;
+    Ok(env.feature_enabled(&target, flag).await?)
+}
+
+/// Courses where `user` has `manage_grades` right (active-by-date teacher/TA/designer enrollments).
+async fn manage_grades_course_ids(call: &Call, user_id: i64) -> Result<Vec<i64>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let cand = db::user_active_teacher_ta_course_ids(pool, user_id).await?;
+    if cand.is_empty() {
+        return Ok(vec![]);
+    }
+    let scope = GroupScope {
+        users: vec![UserId(user_id)],
+        courses: cand.iter().copied().map(CourseId).collect(),
+        ..GroupScope::default()
+    };
+    let mut perm = Perm::load(call, &scope).await?;
+    let allowed: Vec<i64> = perm
+        .ask(|p| {
+            cand.iter()
+                .copied()
+                .filter(|cid| {
+                    p.facts
+                        .courses
+                        .get(&CourseId(*cid))
+                        .is_some_and(|c| p.grants(c, Some(UserId(user_id)), "manage_grades"))
+                })
+                .collect()
+        })
+        .await?;
+    Ok(allowed)
+}
+
+/// Courses among `course_ids` whose account has `discussion_checkpoints` enabled.
+async fn checkpoint_enabled_courses(
+    call: &Call,
+    site_admin: i64,
+    course_ids: &[i64],
+) -> Result<Vec<i64>, Fallback> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let infos = db::course_basic_info(pool, course_ids).await?;
+    let mut out = Vec::new();
+    let mut cache: HashMap<i64, bool> = HashMap::new();
+    for (cid, _, _, acct_id, _, _) in infos {
+        let on = if let Some(&v) = cache.get(&acct_id) {
+            v
+        } else {
+            let v = account_flag_enabled(call, site_admin, acct_id, "discussion_checkpoints").await?;
+            cache.insert(acct_id, v);
+            v
+        };
+        if on {
+            out.push(cid);
+        }
+    }
+    Ok(out)
 }
 
 // ============================================================================
@@ -314,11 +538,299 @@ pub async fn todo_items(State(app): State<AppState>, req: Request) -> Response {
 }
 
 async fn todo_items_action(call: Call) -> Outcome {
-    let _me = match require_user(&call).await? {
+    let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    Err(Fallback("todo_items assignment_json"))
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    if call.params.get("page").is_some_and(|p| p != "first" && p != "1") {
+        return Err(Fallback("todo_items bookmark pagination page"));
+    }
+
+    let includes = ruby_array(&call.params, "include");
+    let include_grading_counts = includes.iter().any(|s| s == "grading_counts");
+    let include_ungraded_quizzes = includes.iter().any(|s| s == "ungraded_quizzes");
+
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    if include_grading_counts
+        && account_flag_enabled(&call, site_admin, domain_root, "educator_dashboard").await?
+    {
+        return Err(Fallback("todo_items educator_dashboard grading_counts"));
+    }
+
+    let course_ids_filter: Option<Vec<i64>> = if call.params.has("course_ids") {
+        let raw = ruby_array(&call.params, "course_ids");
+        let mut parsed = Vec::with_capacity(raw.len());
+        for r in &raw {
+            parsed.push(parse_local_id(r)?);
+        }
+        let existing: HashSet<i64> = db::course_basic_info(pool, &parsed)
+            .await?
+            .into_iter()
+            .filter(|(_, _, _, _, _, ws)| ws != "deleted")
+            .map(|(id, ..)| id)
+            .collect();
+        parsed.retain(|id| existing.contains(id));
+        Some(parsed)
+    } else {
+        None
+    };
+
+    let mut grading_cids = manage_grades_course_ids(&call, me).await?;
+    let mut student_cids = db::participating_student_course_ids(pool, me).await?;
+    let all_enrolled = db::user_all_enrolled_course_ids(pool, me).await?;
+    if let Some(ref flt) = course_ids_filter {
+        let fset: HashSet<i64> = flt.iter().copied().collect();
+        grading_cids.retain(|id| fset.contains(id));
+        student_cids.retain(|id| fset.contains(id));
+    }
+
+    let mut all_cids: BTreeSet<i64> = BTreeSet::new();
+    all_cids.extend(&grading_cids);
+    all_cids.extend(&student_cids);
+    all_cids.extend(&all_enrolled);
+    let all_cids_vec: Vec<i64> = all_cids.into_iter().collect();
+    let cp_cids = checkpoint_enabled_courses(&call, site_admin, &all_cids_vec).await?;
+    let cp_set: HashSet<i64> = cp_cids.iter().copied().collect();
+
+    if include_ungraded_quizzes {
+        let q_count = db::ungraded_quizzes_needing_submitting_count(
+            pool,
+            me,
+            &student_cids,
+            now,
+            now + Duration::days(7),
+            now,
+        )
+        .await?;
+        if q_count > 0 {
+            return Err(Fallback("todo_items ungraded_quizzes quiz_json"));
+        }
+    }
+
+    let due_after = now - Duration::days(28);
+    let due_before = now + Duration::days(7);
+
+    let grading_rows =
+        db::todo_assignments_needing_grading(pool, me, &grading_cids, &cp_cids, false).await?;
+    let submitting_rows = db::todo_assignments_needing_submitting(
+        pool,
+        me,
+        &student_cids,
+        &cp_cids,
+        false,
+        due_after,
+        due_before,
+        now,
+    )
+    .await?;
+
+    let mut cp_grading_rows = Vec::new();
+    let mut cp_submitting_rows = Vec::new();
+    if !cp_cids.is_empty() {
+        let cp_g_cids: Vec<i64> = grading_cids
+            .iter()
+            .copied()
+            .filter(|id| cp_set.contains(id))
+            .collect();
+        let cp_s_cids: Vec<i64> = student_cids
+            .iter()
+            .copied()
+            .filter(|id| cp_set.contains(id))
+            .collect();
+        cp_grading_rows =
+            db::todo_assignments_needing_grading(pool, me, &cp_g_cids, &cp_cids, true).await?;
+        cp_submitting_rows = db::todo_assignments_needing_submitting(
+            pool,
+            me,
+            &cp_s_cids,
+            &cp_cids,
+            true,
+            due_after,
+            due_before,
+            now,
+        )
+        .await?;
+    }
+
+    // Merge collections by `(COALESCE(due_at, created_at), id)` matching `Plannable::Bookmarker`.
+    let mut merged: Vec<(&'static str, TodoAssignmentRow)> = Vec::new();
+    for r in grading_rows {
+        merged.push(("grading", r));
+    }
+    for r in submitting_rows {
+        merged.push(("submitting", r));
+    }
+    for r in cp_grading_rows {
+        merged.push(("grading", r));
+    }
+    for r in cp_submitting_rows {
+        merged.push(("submitting", r));
+    }
+
+    // Filter submitting rows by differentiated assignment visibility if needed
+    let all_asg_ids: Vec<i64> = merged
+        .iter()
+        .map(|(_, r)| r.id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let per_page: usize = call
+        .params
+        .get("per_page")
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(10)
+        .clamp(1, 100) as usize;
+
+    let base_url = format!("{}/api/v1/users/self/todo", call.origin);
+    let build_single_page_link = || {
+        let query = call
+            .params
+            .to_query(&["page", "per_page", "access_token", "api_key"]);
+        let prefix = if query.is_empty() {
+            format!("{base_url}?")
+        } else {
+            format!("{base_url}?{query}&")
+        };
+        format!(
+            "<{prefix}page=first&per_page={per_page}>; rel=\"current\",<{prefix}page=first&per_page={per_page}>; rel=\"first\",<{prefix}page=first&per_page={per_page}>; rel=\"last\""
+        )
+    };
+
+    if merged.is_empty() {
+        return Ok(api::with_link(call.json(json!([])), &build_single_page_link()));
+    }
+
+    let need = AssignmentNeed {
+        assignments: all_asg_ids,
+        viewer: Some(me),
+        include_needs_grading: true,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(Some(me), domain_root);
+    let mut perm = CwCalPerm::load(&call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(&call)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    // Filter submitting items by DA visibility & sort by Plannable::Bookmarker order
+    let visible_submitting: HashSet<i64> = perm
+        .ask(|p| {
+            let v = View {
+                p,
+                rows: &rows.base,
+                viewer: Some(me),
+                domain_root,
+                origin: &call.origin,
+            };
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            merged
+                .iter()
+                .filter(|(t, _)| *t == "submitting")
+                .filter_map(|(_, r)| {
+                    rows.assignments
+                        .get(&r.id)
+                        .filter(|a| av.assignment_visible_to_user(a, Some(me)))
+                        .map(|_| r.id)
+                })
+                .collect()
+        })
+        .await?;
+    merged.retain(|(t, r)| *t != "submitting" || visible_submitting.contains(&r.id));
+
+    merged.sort_by_key(|(_, r)| (r.due_at.or(r.created_at), r.id));
+
+    if merged.len() > per_page {
+        return Err(Fallback("todo_items multi-page bookmark"));
+    }
+
+    let rendered: Vec<Value> = perm
+        .ask(|p| {
+            let v = View {
+                p,
+                rows: &rows.base,
+                viewer: Some(me),
+                domain_root,
+                origin: &call.origin,
+            };
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let mut out = Vec::with_capacity(merged.len());
+            for (todo_type, item) in &merged {
+                let is_sub = item.kind == "SubAssignment";
+                let asset_str = if is_sub {
+                    format!("sub_assignment_{}", item.id)
+                } else {
+                    format!("assignment_{}", item.id)
+                };
+                let aj = av
+                    .assignment_json(&AssignmentArgs {
+                        assignment: item.id,
+                        include_discussion_topic: true,
+                        include_all_dates: true,
+                        override_dates: true,
+                        ..AssignmentArgs::default()
+                    })
+                    .map_err(|Unported(why)| Fallback(why))?;
+
+                let mut m = Map::new();
+                m.insert("context_type".into(), json!("Course"));
+                m.insert("course_id".into(), json!(item.context_id));
+                m.insert("context_name".into(), json!(item.course_name));
+                m.insert("context_short_name".into(), json!(item.course_short_name));
+                m.insert("type".into(), json!(todo_type));
+                m.insert(
+                    "ignore".into(),
+                    json!(format!("{}/api/v1/users/self/todo/{asset_str}/{todo_type}?permanent=0", call.origin)),
+                );
+                m.insert(
+                    "ignore_permanently".into(),
+                    json!(format!("{}/api/v1/users/self/todo/{asset_str}/{todo_type}?permanent=1", call.origin)),
+                );
+                m.insert("assignment".into(), Value::Object(aj));
+                if is_sub {
+                    m.insert("checkpoint_label".into(), json!(item.sub_assignment_tag));
+                    m.insert("parent_assignment_id".into(), json!(item.parent_assignment_id));
+                }
+                let html_url = if *todo_type == "grading" {
+                    format!(
+                        "{}/courses/{}/gradebook/speed_grader?assignment_id={}",
+                        call.origin, item.context_id, item.id
+                    )
+                } else {
+                    format!(
+                        "{}/courses/{}/assignments/{}#submit",
+                        call.origin, item.context_id, item.id
+                    )
+                };
+                m.insert("html_url".into(), json!(html_url));
+                if *todo_type == "grading" {
+                    let count = rows.needs_grading_counts.get(&item.id).copied().unwrap_or(0);
+                    m.insert("needs_grading_count".into(), json!(count));
+                }
+                out.push(Value::Object(m));
+            }
+            Ok::<Vec<Value>, Fallback>(out)
+        })
+        .await??;
+
+    Ok(api::with_link(call.json(Value::Array(rendered)), &build_single_page_link()))
 }
 
 pub async fn todo_item_count(State(app): State<AppState>, req: Request) -> Response {
@@ -326,11 +838,93 @@ pub async fn todo_item_count(State(app): State<AppState>, req: Request) -> Respo
 }
 
 async fn todo_item_count_action(call: Call) -> Outcome {
-    let _me = match require_user(&call).await? {
+    let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    Err(Fallback("todo_item_count needs_grading/submitting scopes"))
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+
+    let grading_cids = manage_grades_course_ids(&call, me).await?;
+    let student_cids = db::participating_student_course_ids(pool, me).await?;
+    let cp_cids = checkpoint_enabled_courses(&call, site_admin, &student_cids).await?;
+
+    let grading = db::submissions_needing_grading_count(pool, me, &grading_cids).await?;
+    let sub_rows = db::todo_assignments_needing_submitting(
+        pool,
+        me,
+        &student_cids,
+        &cp_cids,
+        false,
+        now - Duration::days(28),
+        now + Duration::days(7),
+        now,
+    )
+    .await?;
+
+    // Filter by differentiated assignment visibility
+    let mut submitting = if sub_rows.is_empty() {
+        0i64
+    } else {
+        let sub_ids: Vec<i64> = sub_rows.iter().map(|r| r.id).collect();
+        let need = AssignmentNeed {
+            assignments: sub_ids.clone(),
+            viewer: Some(me),
+            ..AssignmentNeed::default()
+        };
+        let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+        let (gscope, cw_scope) = rows.policy_scopes(Some(me), domain_root);
+        let mut perm = CwCalPerm::load(&call, &gscope, &cw_scope).await?;
+        let enc_key = encryption_key(&call)?.to_string();
+        let jwt_key = jwt_encryption_key()?;
+        perm.ask(|p| {
+            let v = View {
+                p,
+                rows: &rows.base,
+                viewer: Some(me),
+                domain_root,
+                origin: &call.origin,
+            };
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            sub_ids
+                .iter()
+                .filter(|aid| {
+                    rows.assignments
+                        .get(aid)
+                        .is_some_and(|a| av.assignment_visible_to_user(a, Some(me)))
+                })
+                .count() as i64
+        })
+        .await?
+    };
+
+    let includes = ruby_array(&call.params, "include");
+    if includes.iter().any(|s| s == "ungraded_quizzes") {
+        submitting += db::ungraded_quizzes_needing_submitting_count(
+            pool,
+            me,
+            &student_cids,
+            now,
+            now + Duration::days(7),
+            now,
+        )
+        .await?;
+    }
+
+    Ok(call.json(json!({
+        "needs_grading_count": grading,
+        "assignments_needing_submitting": submitting,
+    })))
 }
 
 pub async fn upcoming_events(State(app): State<AppState>, req: Request) -> Response {
@@ -338,11 +932,294 @@ pub async fn upcoming_events(State(app): State<AppState>, req: Request) -> Respo
 }
 
 async fn upcoming_events_action(call: Call) -> Outcome {
-    let _me = match require_user(&call).await? {
+    let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    Err(Fallback("upcoming_events event_json"))
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+    let end_at = now + Duration::days(7);
+
+    let (course_ids, group_ids) = db::user_cached_context_ids(pool, me).await?;
+    let mut context_codes: Vec<String> = vec![format!("user_{me}")];
+    context_codes.extend(course_ids.iter().map(|id| format!("course_{id}")));
+    context_codes.extend(group_ids.iter().map(|id| format!("group_{id}")));
+
+    let section_codes =
+        user_section_context_codes(&call, me, &context_codes, false, false).await?;
+
+    let user_asset = format!("user_{me}");
+    let mut cal_events = cdb::list_calendar_events(
+        pool,
+        &CalendarEventQuery {
+            user_asset: Some(&user_asset),
+            context_codes: &context_codes,
+            section_codes: &section_codes,
+            date_filter: DateFilter::Between(now, end_at),
+            important_dates: false,
+            blackout_date: false,
+        },
+    )
+    .await?;
+
+    // Reject hidden events (events with non-deleted child events, except AG slots)
+    if !cal_events.is_empty() {
+        let ev_ids: Vec<i64> = cal_events.iter().map(|e| e.id).collect();
+        let children = cdb::calendar_events_by_parent_ids(pool, &ev_ids).await?;
+        let with_children: HashSet<i64> = children
+            .into_iter()
+            .filter_map(|c| c.parent_calendar_event_id)
+            .collect();
+        cal_events.retain(|e| {
+            e.context_type == "AppointmentGroup" || !with_children.contains(&e.id)
+        });
+    }
+    cal_events.truncate(20);
+
+    // Upcoming assignments (check if sub-assignments or peer-review sub-assignments exist)
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let cp_cids = checkpoint_enabled_courses(&call, site_admin, &course_ids).await?;
+    if !cp_cids.is_empty()
+        && !db::upcoming_assignment_ids(pool, &cp_cids, now, end_at, "SubAssignment")
+            .await?
+            .is_empty()
+    {
+        return Err(Fallback("upcoming_events sub_assignments"));
+    }
+    let asg_ids = db::upcoming_assignment_ids(pool, &course_ids, now, end_at, "Assignment").await?;
+
+    if cal_events.is_empty() && asg_ids.is_empty() {
+        return Ok(call.json(json!([])));
+    }
+
+    enum UpcomingEntry {
+        Cal(usize, Option<NaiveDateTime>, String),
+        Asg(i64, Option<NaiveDateTime>, String),
+    }
+
+    let mut entries: Vec<UpcomingEntry> = Vec::new();
+    for (idx, ev) in cal_events.iter().enumerate() {
+        let key = ascii_collation_key(ev.title.as_deref().unwrap_or(""))
+            .ok_or(Fallback("upcoming_events non-ASCII ICU sort"))?;
+        entries.push(UpcomingEntry::Cal(idx, ev.start_at, key));
+    }
+
+    let mut asg_rows_opt: Option<AssignmentRows> = None;
+    let mut courses_map: HashMap<i64, cdb::CourseCalRow> = HashMap::new();
+    let mut nicknames: HashMap<i64, String> = HashMap::new();
+    let mut pr_courses: HashSet<i64> = HashSet::new();
+
+    if !asg_ids.is_empty() {
+        let need = AssignmentNeed {
+            assignments: asg_ids.clone(),
+            viewer: Some(me),
+            include_needs_grading: true,
+            ..AssignmentNeed::default()
+        };
+        let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+        let (gscope, cw_scope) = rows.policy_scopes(Some(me), domain_root);
+        let mut perm = CwCalPerm::load(&call, &gscope, &cw_scope).await?;
+        let enc_key = encryption_key(&call)?.to_string();
+        let jwt_key = jwt_encryption_key()?;
+
+        let course_set: HashSet<i64> = course_ids.iter().copied().collect();
+        let selected_asgs: Vec<(i64, Option<NaiveDateTime>, String)> = perm
+            .ask(|p| {
+                let v = View {
+                    p,
+                    rows: &rows.base,
+                    viewer: Some(me),
+                    domain_root,
+                    origin: &call.origin,
+                };
+                let av = AssignmentView {
+                    view: &v,
+                    rows: &rows,
+                    encryption_key: &enc_key,
+                    jwt_key,
+                };
+                let mut picked = Vec::new();
+                for &aid in &asg_ids {
+                    let Some(a) = rows.assignments.get(&aid) else {
+                        continue;
+                    };
+                    if !course_set.contains(&a.context_id) {
+                        continue;
+                    }
+                    // If assignment has active overrides, fall back to Rails for exact `overridden_for` + `dates_hash_visible_to`
+                    let has_ovs = rows
+                        .overrides
+                        .iter()
+                        .any(|o| o.assignment_id == Some(aid) && o.workflow_state == "active");
+                    if has_ovs {
+                        return Err(Fallback("upcoming_events overridden assignment"));
+                    }
+                    if !av.assignment_visible_to_user(a, Some(me)) {
+                        continue;
+                    }
+                    let Some(due) = a.due_at else {
+                        continue;
+                    };
+                    if due < now || due > end_at {
+                        continue;
+                    }
+                    let key = ascii_collation_key(a.title.as_deref().unwrap_or(""))
+                        .ok_or(Fallback("upcoming_events non-ASCII ICU sort"))?;
+                    picked.push((aid, Some(due), key));
+                }
+                Ok::<_, Fallback>(picked)
+            })
+            .await??;
+
+        for (aid, due, key) in selected_asgs {
+            entries.push(UpcomingEntry::Asg(aid, due, key));
+        }
+
+        for c in cdb::courses_by_ids(pool, &course_ids).await? {
+            if account_flag_enabled(
+                &call,
+                site_admin,
+                c.account_id,
+                "peer_review_allocation_and_grading",
+            )
+            .await?
+            {
+                pr_courses.insert(c.id);
+            }
+            courses_map.insert(c.id, c);
+        }
+        if let Some(urow) = db::user_prefs(pool, me).await? {
+            let prefs = decode_prefs_hash(urow.preferences.as_deref())?;
+            nicknames = read_all_nicknames(pool, me, &prefs).await?;
+        }
+        asg_rows_opt = Some(rows);
+    }
+
+    entries.sort_by(|a, b| {
+        let (an, ad, at) = match a {
+            UpcomingEntry::Cal(_, dt, t) | UpcomingEntry::Asg(_, dt, t) => (dt.is_none(), *dt, t.as_str()),
+        };
+        let (bn, bd, bt) = match b {
+            UpcomingEntry::Cal(_, dt, t) | UpcomingEntry::Asg(_, dt, t) => (dt.is_none(), *dt, t.as_str()),
+        };
+        (an, ad, at).cmp(&(bn, bd, bt))
+    });
+    entries.truncate(20);
+
+    // Pre-render calendar events if any remain in top 20
+    let mut cal_json_map: HashMap<usize, Value> = HashMap::new();
+    let cal_indices: Vec<usize> = entries
+        .iter()
+        .filter_map(|e| match e {
+            UpcomingEntry::Cal(idx, ..) => Some(*idx),
+            _ => None,
+        })
+        .collect();
+    if !cal_indices.is_empty() {
+        let chosen_events: Vec<_> = cal_indices.iter().map(|&i| cal_events[i].clone()).collect();
+        let default_includes = vec!["child_events".to_string()];
+        let (data, mut cperm) =
+            load_render_data(&call, &chosen_events, &[], Some(me), &default_includes).await?;
+        let rendered = cperm
+            .ask(|p| {
+                chosen_events
+                    .iter()
+                    .map(|ev| {
+                        calendar_event_json(
+                            ev,
+                            &data,
+                            p,
+                            Some(me),
+                            domain_root,
+                            &call.origin,
+                            &EventJsonOpts {
+                                includes: &default_includes,
+                                excludes: &[],
+                                ..EventJsonOpts::default()
+                            },
+                        )
+                    })
+                    .collect::<Result<Vec<_>, Fallback>>()
+            })
+            .await??;
+        for (idx, val) in cal_indices.into_iter().zip(rendered.into_iter()) {
+            cal_json_map.insert(idx, val);
+        }
+    }
+
+    // Pre-render assignments if any remain in top 20
+    let mut asg_json_map: HashMap<i64, Value> = HashMap::new();
+    let chosen_aids: Vec<i64> = entries
+        .iter()
+        .filter_map(|e| match e {
+            UpcomingEntry::Asg(aid, ..) => Some(*aid),
+            _ => None,
+        })
+        .collect();
+    if !chosen_aids.is_empty() {
+        let rows = asg_rows_opt.as_ref().unwrap();
+        let (gscope, cw_scope) = rows.policy_scopes(Some(me), domain_root);
+        let mut perm = CwCalPerm::load(&call, &gscope, &cw_scope).await?;
+        let enc_key = encryption_key(&call)?.to_string();
+        let jwt_key = jwt_encryption_key()?;
+        let rendered = perm
+            .ask(|p| {
+                let v = View {
+                    p,
+                    rows: &rows.base,
+                    viewer: Some(me),
+                    domain_root,
+                    origin: &call.origin,
+                };
+                let av = AssignmentView {
+                    view: &v,
+                    rows,
+                    encryption_key: &enc_key,
+                    jwt_key,
+                };
+                let mut map = HashMap::new();
+                for &aid in &chosen_aids {
+                    let a = &rows.assignments[&aid];
+                    let val = build_assignment_event_json(
+                        &av,
+                        a,
+                        &[],
+                        courses_map.get(&a.context_id),
+                        &nicknames,
+                        None,
+                        None,
+                        pr_courses.contains(&a.context_id),
+                        &[],
+                        &call.origin,
+                    )?;
+                    map.insert(aid, val);
+                }
+                Ok::<_, Fallback>(map)
+            })
+            .await??;
+        asg_json_map = rendered;
+    }
+
+    let mut out = Vec::with_capacity(entries.len());
+    for e in entries {
+        match e {
+            UpcomingEntry::Cal(idx, ..) => {
+                if let Some(v) = cal_json_map.remove(&idx) {
+                    out.push(v);
+                }
+            }
+            UpcomingEntry::Asg(aid, ..) => {
+                if let Some(v) = asg_json_map.remove(&aid) {
+                    out.push(v);
+                }
+            }
+        }
+    }
+    Ok(call.json(Value::Array(out)))
 }
 
 pub async fn ignore_item(

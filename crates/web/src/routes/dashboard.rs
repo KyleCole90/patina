@@ -24,7 +24,7 @@ use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Facts;
 use canvas_policy::ids::AccountId;
-use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
+use chrono::{NaiveDate, NaiveDateTime};
 use serde_json::{Map, Value};
 
 use super::ported;
@@ -225,38 +225,86 @@ pub(crate) fn opt_time(t: Option<NaiveDateTime>) -> Value {
     t.map_or(Value::Null, |dt| Value::String(fmt_time(dt)))
 }
 
-/// Parse `formatted_planner_date` (UTC only; non-UTC user/account TZ falls back).
+/// Parse `formatted_planner_date` in the given `CalTz`.
 /// Supports `YYYY-MM-DD` and ISO 8601 `YYYY-MM-DDTHH:MM:SS(.sss)?(Z|+HH:MM|-HH:MM)`.
-pub(crate) fn parse_planner_date(
+pub(crate) fn parse_planner_date_in_tz(
     field: &str,
     raw: Option<&str>,
     default: Option<NaiveDateTime>,
     end_of_day: bool,
+    tz: &crate::routes::calendar::tz::CalTz,
 ) -> Result<Option<NaiveDateTime>, String> {
     let Some(val) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(default);
     };
     if val.len() == 10 && val.as_bytes()[4] == b'-' && val.as_bytes()[7] == b'-' {
         if let Ok(d) = NaiveDate::parse_from_str(val, "%Y-%m-%d") {
-            let t = if end_of_day {
-                NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999).unwrap()
+            let dt = if end_of_day {
+                tz.end_of_day_utc(d)
             } else {
-                NaiveTime::from_hms_opt(0, 0, 0).unwrap()
+                tz.beginning_of_day_utc(d)
             };
-            return Ok(Some(d.and_time(t)));
+            return Ok(Some(dt));
         }
     }
-    if let Ok(dt) = DateTime::parse_from_rfc3339(val) {
-        return Ok(Some(dt.with_timezone(&Utc).naive_utc()));
-    }
-    // Also accept `YYYY-MM-DDTHH:MM:SS` without timezone suffix (treated as UTC).
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(val, "%Y-%m-%dT%H:%M:%S") {
-        return Ok(Some(ndt));
-    }
-    if let Ok(ndt) = NaiveDateTime::parse_from_str(val, "%Y-%m-%dT%H:%M:%S%.f") {
-        return Ok(Some(ndt));
+    if let Some(dt) = tz.parse_iso8601(val) {
+        return Ok(Some(dt));
     }
     Err(format!("Invalid date or datetime for {field}"))
+}
+
+/// Parse `formatted_planner_date` in UTC (for endpoints that don't need request TZ).
+pub(crate) fn parse_planner_date(
+    field: &str,
+    raw: Option<&str>,
+    default: Option<NaiveDateTime>,
+    end_of_day: bool,
+) -> Result<Option<NaiveDateTime>, String> {
+    parse_planner_date_in_tz(
+        field,
+        raw,
+        default,
+        end_of_day,
+        &crate::routes::calendar::tz::CalTz::utc(),
+    )
+}
+
+/// Resolves `Course#image` (`image_id` attachment public download URL, or `image_url`).
+pub(crate) async fn resolve_course_image(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    settings: &canvas_policy::facts::Settings,
+    origin: &str,
+) -> Result<Option<String>, Fallback> {
+    if let Some(raw_img_id) = settings
+        .get("image_id")
+        .filter(|v| !v.is_null() && v.as_str() != Some(""))
+    {
+        let att_id = raw_img_id
+            .as_i64()
+            .or_else(|| raw_img_id.as_str().and_then(|s| s.trim().parse::<i64>().ok()));
+        let Some(att_id) = att_id else {
+            return Err(Fallback("course image attachment"));
+        };
+        let rows = db::course_image_attachments(pool, &[att_id]).await?;
+        let Some((_, ctx_id, uuid)) = rows.into_iter().find(|(id, ..)| *id == att_id) else {
+            return Ok(None);
+        };
+        if ctx_id != Some(course_id) {
+            return Ok(None);
+        }
+        let Some(verifier) = uuid.filter(|u| !u.is_empty()) else {
+            return Err(Fallback("course image attachment"));
+        };
+        return Ok(Some(format!(
+            "{origin}/courses/{course_id}/files/{att_id}/download?verifier={verifier}"
+        )));
+    }
+    Ok(settings
+        .get("image_url")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string))
 }
 
 /// One request's policy facts, with flags loaded lazily via `PolicyFlags`.
