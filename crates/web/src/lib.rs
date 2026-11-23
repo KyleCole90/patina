@@ -19,7 +19,7 @@ pub use ctx::{Clock, Ctx, CtxError};
 /// Boot-time state, fixed for the process's lifetime.
 pub struct App {
     pub db: Shards,
-    /// From `settings.session_secret_key`. `None` means no session can be read.
+    /// From `CANVAS_SESSION_SECRET` or `settings.session_secret_key`. `None` means no session can be read.
     pub cookie_key: Option<CookieKey>,
     /// `security.yml` `encryption_key`, then any previous keys.
     pub encryption_keys: Vec<String>,

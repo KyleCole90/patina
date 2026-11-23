@@ -24,6 +24,7 @@ if ! docker ps --format '{{.Names}}' | grep -qx "$name"; then
   # shellcheck disable=SC2086
   docker compose run -d --rm --name "$name" \
     -e RAILS_ENV=test -e CANVAS_TEST_SERVER_MODE=1 -e TEST_CACHE_CLASSES=1 \
+    --env-from-file rust/config/test-mode.env \
     ${CANVAS_TEST_SERVER_ARGS:-} web bash -c "$puma" >/dev/null
 fi
 

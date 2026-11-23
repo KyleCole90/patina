@@ -43,10 +43,15 @@ streams after the handler returns.
 - **Database.** The spec process's DB (`canvas_test`), autocommit, no wrapping transaction.
   Rows the spec deletes between examples must not survive in a server cache past the next
   `Reset`.
-- **Session cookie.** `_normandy_session`, `encrypted_cookie_store`. The secret is fixed for
-  the server's lifetime. Rails reads it at boot from the `session_secret_key` setting.
-- **Security.** Same `config/security.yml` encryption key as the spec process, so access
-  tokens the spec mints (`AccessToken#full_token`) verify on the server.
+- **Secrets.** `rust/config/test-mode.env` holds both, and every server and the spec process
+  get it as their env (`docker compose run --env-from-file`). The harness deletes `settings`
+  rows after each example, so neither secret may come from the database.
+  - **Session cookie.** `_normandy_session`, `encrypted_cookie_store`, with the secret
+    `CANVAS_SESSION_SECRET`. Rails reads it in `config/initializers/session_store.rb`
+    instead of the `session_secret_key` setting.
+  - **Encryption key.** `ENCRYPTION_KEY`, which `config/security.yml` must use as the test
+    `encryption_key` (stock: `<%= ENV["ENCRYPTION_KEY"] %>`), so access tokens the spec mints
+    (`AccessToken#full_token`) verify on the server.
 - **Domain.** `config/domain.yml` test domain (`localhost`). URLs in responses use the
   request's `Host` unless `X-Canvas-Test-Host` says otherwise.
 - **Files.** Local storage under the shared `tmp/files` (same mount in both containers).

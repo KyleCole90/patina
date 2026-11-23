@@ -75,7 +75,8 @@ setup_worker() {
   local envs=(-e RAILS_ENV=test -e "PARALLEL_INDEX=$((n + 1))" -e "CANVAS_DATABASE_TEST=canvas_test_$n"
     -e "SELENIUM_URL=http://canvas-selenium-$n:4444/wd/hub" -e SUPPRESS_OUTPUT=1 -e DISABLE_SPRING=1
     -e SPEC_TIME_LIMIT_ABSOLUTE=180 -e USE_OPTIMIZED_JS=true)
-  [[ $mode == external ]] && envs+=(-e "CANVAS_EXTERNAL_SERVER=http://canvas-test-server-$n:3000")
+  [[ $mode == external ]] && envs+=(-e "CANVAS_EXTERNAL_SERVER=http://canvas-test-server-$n:3000"
+    --env-from-file rust/config/test-mode.env)
   # shellcheck disable=SC2086
   docker compose run -d --rm --name "canvas-spec-$n" "${envs[@]}" $mounts \
     -v "$PWD/rust/config/selenium.yml:/usr/src/app/config/selenium.yml:ro" \
