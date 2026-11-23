@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 
 use super::common::{
     ContextObj, MasteryScaleOpts, Outcome, OutcomeCriterion, OutcomeJsonOpts, OutcomeRating, Perm,
-    ScopeKind, apply_rating_defaults, can_edit_outcome, iso8601_utc, json_number_f64,
+    ScopeKind, apply_rating_defaults, can_edit_outcome, json_number_f64,
     jsonapi_meta, load_context, opt_str, opt_time, outcome_group_json, outcome_json,
     outcome_link_json, parse_id, reject, resolved_outcome_calculation_method,
     resolved_outcome_proficiency, scope_for_context, unauthorized,
@@ -49,11 +49,11 @@ pub async fn rollups_api(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.contains("text/csv"));
     let path_csv = req.uri().path().ends_with(".csv");
-    api::serve(app, req, move |call| {
+    api::serve(app, req, move |call| async move {
         if wants_csv || path_csv || call.params.get("format") == Some("csv") {
-            return Box::pin(async { Err(Fallback("outcome_rollups CSV export")) });
+            return Err(Fallback("outcome_rollups CSV export"));
         }
-        Box::pin(rollups(call, course_id))
+        rollups(call, course_id).await
     })
     .await
 }
@@ -70,11 +70,11 @@ pub async fn rollups_html_route(
         .unwrap_or("")
         .to_string();
     let wants_csv = accept.contains("text/csv") || req.uri().path().ends_with(".csv");
-    api::serve(app, req, move |call| {
+    api::serve(app, req, move |call| async move {
         if wants_csv || call.params.get("format") == Some("csv") {
-            return Box::pin(async { Err(Fallback("outcome_rollups CSV export")) });
+            return Err(Fallback("outcome_rollups CSV export"));
         }
-        Box::pin(rollups(call, course_id))
+        rollups(call, course_id).await
     })
     .await
 }
@@ -954,8 +954,6 @@ async fn compute_user_rollups(
     };
     let user_ids: Vec<i64> = target_users.iter().map(|u| u.id).collect();
     let outcome_ids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
-    let outcome_map: HashMap<i64, &LearningOutcomeRow> =
-        setup.outcomes.iter().map(|o| (o.id, o)).collect();
 
     let includes_alignments = call.params.array("include").iter().any(|i| i == "alignments");
     let results = if !setup.rollup_read_ff || includes_alignments {
@@ -1047,6 +1045,9 @@ async fn compute_user_rollups(
         }
         by_user.entry(uid).or_default().push(r);
     }
+
+    let outcome_map: HashMap<i64, &LearningOutcomeRow> =
+        setup.outcomes.iter().map(|o| (o.id, o)).collect();
 
     let mut rollups: Vec<ComputedRollup> = Vec::new();
     for uid in user_order {

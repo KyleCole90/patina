@@ -16,7 +16,7 @@ use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Facts;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::outcomes_rubrics_facts::{OutcomesRubricsScope, load as load_or};
-use canvas_policy::{Model, Policy};
+use canvas_policy::Policy;
 use canvas_serializers::user::UserArgs;
 use canvas_serializers::{Need, Rows, Unported, View};
 use chrono::NaiveDateTime;
@@ -692,20 +692,17 @@ pub async fn resolved_outcome_proficiency(
     ctx: &ContextObj,
 ) -> Result<Option<ResolvedProficiency>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let mut chain_accounts: Vec<i64> = Vec::new();
-    match ctx {
+    let chain_accounts: Vec<i64> = match ctx {
         ContextObj::Course(c) => {
             if let Some(p) = db::find_outcome_proficiency(pool, "Course", c.id, true).await? {
                 let ratings = db::proficiency_ratings(pool, p.id).await?;
                 return Ok(Some(ResolvedProficiency { row: p, ratings }));
             }
-            chain_accounts = db::account_chain_ids(pool, c.account_id).await?;
+            db::account_chain_ids(pool, c.account_id).await?
         }
-        ContextObj::Account(a) => {
-            chain_accounts = db::account_chain_ids(pool, a.id).await?;
-        }
+        ContextObj::Account(a) => db::account_chain_ids(pool, a.id).await?,
         ContextObj::Global => return Ok(None),
-    }
+    };
 
     for &aid in &chain_accounts {
         if let Some(p) = db::find_outcome_proficiency(pool, "Account", aid, true).await? {
