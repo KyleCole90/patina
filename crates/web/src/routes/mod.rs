@@ -44,6 +44,7 @@ pub fn table() -> Router<AppState> {
         .merge(chrome::routes())
         .merge(calendar::routes())
         .merge(courses::routes())
+        .merge(dashboard::routes())
         .merge(enrollments::routes())
         .merge(context_pages::routes())
         .merge(grading_config::routes())
