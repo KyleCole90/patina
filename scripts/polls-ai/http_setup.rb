@@ -22,7 +22,7 @@ Account.clear_special_account_cache!(force: true)
 
 Account.site_admin
 root = Account.default
-root.enable_feature!(:ai_experiences)
+root.allow_feature!(:ai_experiences)
 
 def mk_user(root, name, site_admin: false)
   u = User.create!(name: name)
@@ -35,15 +35,15 @@ def mk_user(root, name, site_admin: false)
 end
 
 course1 = Course.create!(name: "Polls Course 1", course_code: "PC1", account: root, root_account: root, workflow_state: "available")
+course1.enable_feature!(:ai_experiences)
 section1a = course1.course_sections.create!(name: "Section 1A")
 section1b = course1.course_sections.create!(name: "Section 1B")
 
 course2 = Course.create!(name: "Polls Course 2", course_code: "PC2", account: root, root_account: root, workflow_state: "available")
 section2a = course2.course_sections.create!(name: "Section 2A")
 
-disabled_root = Account.create!(name: "Disabled AI Root")
-disabled_root.disable_feature!(:ai_experiences)
-disabled_course = Course.create!(name: "Disabled AI Course", course_code: "DAI", account: disabled_root, root_account: disabled_root, workflow_state: "available")
+disabled_course = Course.create!(name: "Disabled AI Course", course_code: "DAI", account: root, root_account: root, workflow_state: "available")
+disabled_course.disable_feature!(:ai_experiences)
 
 smart_course = Course.create!(name: "Smart Search Course", course_code: "SSC", account: root, root_account: root, workflow_state: "available")
 smart_course.enable_feature!(:smart_search)

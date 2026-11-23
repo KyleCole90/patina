@@ -273,10 +273,10 @@ write_cases = [
     ("POST", f"/api/v1/polls/{s['poll1']}/poll_sessions/{s['s_other_sec']}/poll_submissions", "student", "token", {"poll_submissions": [{"poll_choice_id": s["c2"]}]}, None),
     ("POST", f"/api/v1/polls/{s['poll1']}/poll_sessions/{s['s_closed_sub']}/poll_submissions", "student2", "token", {"poll_submissions": [{"poll_choice_id": s["c2"]}]}, None),
     # AI Experiences writes
-    ("POST", f"/courses/{s['course1']}/ai_experiences", "teacher", "session", {"ai_experience": {"title": "Created Exp", "description": "Desc", "facts": "Facts", "learning_objective": "Obj", "pedagogical_guidance": "Guide"}}, XHR_ACCEPT),
+    ("POST", f"/courses/{s['course1']}/ai_experiences", "teacher", "session", {"ai_experience": {"title": "Created Exp", "description": "Desc", "facts": "Facts", "learning_objective": "Obj", "pedagogical_guidance": "Guide", "context_file_ids": []}}, XHR_ACCEPT),
     ("POST", f"/courses/{s['course1']}/ai_experiences", "teacher", "session", {"ai_experience": {"title": "", "learning_objective": "Obj", "pedagogical_guidance": "Guide"}}, XHR_ACCEPT),
     ("POST", f"/courses/{s['course1']}/ai_experiences", "student", "session", {"ai_experience": {"title": "Nope", "learning_objective": "Obj", "pedagogical_guidance": "Guide"}}, XHR_ACCEPT),
-    ("PUT", f"/courses/{s['course1']}/ai_experiences/{s['exp_unpub']}", "teacher", "session", {"ai_experience": {"title": "Edited Title", "description": "Edited Desc", "workflow_state": "published"}}, XHR_ACCEPT),
+    ("PUT", f"/courses/{s['course1']}/ai_experiences/{s['exp_unpub']}", "teacher", "session", {"ai_experience": {"title": "Edited Title", "description": "Edited Desc", "workflow_state": "published", "context_file_ids": []}}, XHR_ACCEPT),
     ("PUT", f"/courses/{s['course1']}/ai_experiences/{s['exp_pub_with_conv']}", "teacher", "session", {"ai_experience": {"workflow_state": "unpublished"}}, XHR_ACCEPT),
     ("PUT", f"/courses/{s['course1']}/ai_experiences/{s['exp_unpub']}", "student", "session", {"ai_experience": {"title": "Nope"}}, XHR_ACCEPT),
     ("DELETE", f"/api/v1/courses/{s['course1']}/ai_experiences/{s['exp_unpub']}", "teacher", "token", None, None),
