@@ -28,6 +28,7 @@ pub mod notifications;
 pub mod outcomes_rubrics_rows;
 pub mod outcomes_rubrics_writes;
 pub mod pages_store;
+pub mod page_env_store;
 pub mod pacing_rows;
 pub mod polls_ai;
 pub mod pseudonyms;
