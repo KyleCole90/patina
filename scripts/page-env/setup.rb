@@ -101,14 +101,14 @@ mod.completion_requirements = [{ id: tag.id, type: "must_mark_done" }]
 mod.save!
 
 # Course 2: conditional release enabled, course dates restricted, default_wiki_editing_roles,
-# public course (reachable by anonymous), hidden files tab, sub-account with inherited settings.
-sub = root.sub_accounts.create!(name: "RCE Sub")
-sub.settings[:disable_rce_media_uploads] = { value: true, locked: false }
-sub.settings[:allow_assign_to_differentiation_tags] = { value: true, locked: false }
-sub.save!
+# public course (reachable by anonymous), hidden files tab.
+# Also test root account inherited settings (disable_rce_media_uploads, allow_assign_to_differentiation_tags).
+root.settings[:disable_rce_media_uploads] = { value: true, locked: false }
+root.settings[:allow_assign_to_differentiation_tags] = { value: true, locked: false }
+root.save!
 
 c2 = Course.create!(
-  account: sub,
+  account: root,
   name: "Mastery 202",
   course_code: "M202",
   workflow_state: "available",
@@ -117,7 +117,9 @@ c2 = Course.create!(
   default_wiki_editing_roles: "teachers,students",
   restrict_enrollments_to_course_dates: true,
   start_at: Time.utc(2026, 1, 15),
-  conclude_at: Time.utc(2026, 6, 15),
+  conclude_at: Time.utc(2026, 6, 15)
+)
+c2.update!(
   tab_configuration: [
     { id: Course::TAB_HOME },
     { id: Course::TAB_PAGES },

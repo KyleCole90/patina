@@ -218,7 +218,7 @@ pub async fn external_tools_display_hashes(
     if matches!(context, ToolContext::Group(_)) {
         return Ok(vec![]);
     }
-    let tools = db::active_tools_with_placement(
+    let mut tools = db::active_tools_with_placement(
         pool,
         context.db_type(),
         context.id(),
@@ -226,6 +226,13 @@ pub async fn external_tools_display_hashes(
         placement,
     )
     .await?;
+    // `Lti::ContextToolFinder.all_tools_for` orders by `best_unicode_collation_key(name), id`.
+    tools.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
     let mut out = Vec::with_capacity(tools.len());
     for tool in &tools {
         if tool.lti_version != "1.1" || tool.developer_key_id.is_some() {
