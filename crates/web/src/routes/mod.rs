@@ -66,6 +66,7 @@ pub fn table() -> Router<AppState> {
         .merge(ff::routes())
         .merge(files::routes())
         .merge(jobs::routes())
+        .merge(modules::routes())
         .merge(outcomes_rubrics::routes())
         .merge(pages::routes())
         .merge(pacing::routes())
