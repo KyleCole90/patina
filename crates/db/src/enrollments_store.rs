@@ -360,8 +360,8 @@ pub async fn course_section_by_integration(
 pub async fn default_section(pool: &PgPool, course_id: i64) -> Result<Option<SectionRow>, sqlx::Error> {
     sqlx::query_as(&format!(
         "SELECT {SECTION_COLS} FROM public.course_sections
-         WHERE course_id = $1 AND workflow_state <> 'deleted'
-         ORDER BY default_section DESC NULLS LAST, id ASC LIMIT 1"
+         WHERE course_id = $1 AND workflow_state <> 'deleted' AND default_section = TRUE
+         ORDER BY id ASC LIMIT 1"
     ))
     .bind(course_id)
     .fetch_optional(pool)
@@ -1379,14 +1379,14 @@ pub async fn user_has_been_observer(pool: &PgPool, course_id: i64, user_id: i64)
     .await
 }
 
-/// Active observed student ids for an observer in `course_id`.
+/// Active or invited observed student ids for an observer in `course_id`.
 pub async fn observed_student_ids(pool: &PgPool, course_id: i64, observer_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT DISTINCT associated_user_id
          FROM public.enrollments
          WHERE course_id = $1 AND user_id = $2
            AND type = 'ObserverEnrollment'
-           AND workflow_state = 'active'
+           AND workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')
            AND associated_user_id IS NOT NULL",
     )
     .bind(course_id)
@@ -1445,6 +1445,20 @@ pub async fn pseudonym_ids_by_sis_user(
 ) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT id FROM public.pseudonyms WHERE account_id = $1 AND sis_user_id = ANY($2)",
+    )
+    .bind(root_account_id)
+    .bind(sis_user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_ids_by_sis_user(
+    pool: &PgPool,
+    root_account_id: i64,
+    sis_user_ids: &[String],
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.pseudonyms WHERE account_id = $1 AND sis_user_id = ANY($2)",
     )
     .bind(root_account_id)
     .bind(sis_user_ids)

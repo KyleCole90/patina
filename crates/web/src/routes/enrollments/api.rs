@@ -554,10 +554,6 @@ pub async fn course_or_section_index(
             json!({"message": "Insufficient permissions to filter by SIS fields"}),
         )));
     }
-    if call.params.get("sis_user_id").is_some() && !call.params.boolean("created_for_sis_id") {
-        return Err(Fallback("sis_user_id without created_for_sis_id (UserSearch)"));
-    }
-
     let role_ids = match resolve_role_ids_for_index(&call, course.account_id, course.root_account_id).await? {
         Ok(r) => r,
         Err(res) => return Ok(res),
@@ -565,7 +561,7 @@ pub async fn course_or_section_index(
     let types = ruby_array(&call.params, "type").filter(|v| !v.is_empty());
     let states = check_state_param_shape(&call)?;
 
-    let (sis_pseudonym_ids, sis_section_ids, sis_account_course_ids, sis_course_ids) =
+    let (sis_pseudonym_ids, sis_user_ids_resolved, sis_section_ids, sis_account_course_ids, sis_course_ids) =
         resolve_sis_filters(&call, pool).await?;
 
     let mut vis_rows = canvas_db::serializer_rows::visibilities(pool, course.id, me).await?;
@@ -629,7 +625,7 @@ pub async fn course_or_section_index(
         workflow_states: states.as_deref(),
         section_id: section.as_ref().map(|s| s.id),
         sis_pseudonym_ids: sis_pseudonym_ids.as_deref(),
-        sis_user_ids_resolved: None,
+        sis_user_ids_resolved: sis_user_ids_resolved.as_deref(),
         sis_section_ids: sis_section_ids.as_deref(),
         sis_account_course_ids: sis_account_course_ids.as_deref(),
         sis_course_ids: sis_course_ids.as_deref(),
@@ -807,10 +803,6 @@ async fn run_user_index(
             )));
         }
     }
-    if call.params.get("sis_user_id").is_some() && !call.params.boolean("created_for_sis_id") {
-        return Err(Fallback("sis_user_id without created_for_sis_id (UserSearch)"));
-    }
-
     let enrollment_term_id = if let Some(raw_term) = call.params.get("enrollment_term_id").filter(|s| !s.is_empty()) {
         match api_find_term(call, domain_root, raw_term).await? {
             Ok(t) if t.workflow_state != "deleted" => Some(t.id),
@@ -830,7 +822,7 @@ async fn run_user_index(
         Err(res) => return Ok(res),
     };
     let types = ruby_array(&call.params, "type").filter(|v| !v.is_empty());
-    let (sis_pseudonym_ids, sis_section_ids, sis_account_course_ids, sis_course_ids) =
+    let (sis_pseudonym_ids, sis_user_ids_resolved, sis_section_ids, sis_account_course_ids, sis_course_ids) =
         resolve_sis_filters(call, pool).await?;
 
     let parsed_page = match parse_bookmark_page(call)? {
@@ -857,7 +849,7 @@ async fn run_user_index(
         workflow_states: states.as_deref(),
         section_id: section.map(|s| s.id),
         sis_pseudonym_ids: sis_pseudonym_ids.as_deref(),
-        sis_user_ids_resolved: None,
+        sis_user_ids_resolved: sis_user_ids_resolved.as_deref(),
         sis_section_ids: sis_section_ids.as_deref(),
         sis_account_course_ids: sis_account_course_ids.as_deref(),
         sis_course_ids: sis_course_ids.as_deref(),
@@ -888,6 +880,9 @@ async fn run_user_index(
     let link = bookmark_link_header(call, base_url, per_page, &current_tok, next_tok.as_deref());
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
+    if includes.iter().any(|i| i == "observed_users") {
+        return Err(Fallback("user enrollments include[]=observed_users"));
+    }
     let eids: Vec<i64> = keys.iter().map(|k| k.id).collect();
     let body = render_enrollments_json(call, &eids, course.map(|c| c.id), &includes, true).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
@@ -896,13 +891,18 @@ async fn run_user_index(
 async fn resolve_sis_filters(
     call: &Call,
     pool: &canvas_db::PgPool,
-) -> Result<(Option<Vec<i64>>, Option<Vec<i64>>, Option<Vec<i64>>, Option<Vec<i64>>), Fallback> {
+) -> Result<(Option<Vec<i64>>, Option<Vec<i64>>, Option<Vec<i64>>, Option<Vec<i64>>, Option<Vec<i64>>), Fallback> {
     let root = call.ctx.domain_root_account.id;
-    let sis_pseudonym_ids = if let Some(list) = ruby_array(&call.params, "sis_user_id").filter(|l| !l.is_empty()) {
-        Some(store::pseudonym_ids_by_sis_user(pool, root, &list).await?)
-    } else {
-        None
-    };
+    let (sis_pseudonym_ids, sis_user_ids_resolved) =
+        if let Some(list) = ruby_array(&call.params, "sis_user_id").filter(|l| !l.is_empty()) {
+            if call.params.boolean("created_for_sis_id") {
+                (Some(store::pseudonym_ids_by_sis_user(pool, root, &list).await?), None)
+            } else {
+                (None, Some(store::user_ids_by_sis_user(pool, root, &list).await?))
+            }
+        } else {
+            (None, None)
+        };
     let sis_section_ids = if let Some(list) = ruby_array(&call.params, "sis_section_id").filter(|l| !l.is_empty()) {
         Some(store::section_ids_by_sis(pool, root, &list).await?)
     } else {
@@ -919,7 +919,13 @@ async fn resolve_sis_filters(
     } else {
         None
     };
-    Ok((sis_pseudonym_ids, sis_section_ids, sis_account_course_ids, sis_course_ids))
+    Ok((
+        sis_pseudonym_ids,
+        sis_user_ids_resolved,
+        sis_section_ids,
+        sis_account_course_ids,
+        sis_course_ids,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -1419,7 +1425,7 @@ pub async fn create(
         .get("enrollment[enrollment_state]")
         .filter(|s| !s.is_empty())
         .map(str::to_string);
-    let user_registered = matches!(target_user.workflow_state.as_str(), "registered" | "pre_registered");
+    let user_registered = target_user.workflow_state == "registered";
     if state.is_none() && (resolved_type == "ObserverEnrollment" || raw_temp_source.is_some()) && user_registered {
         state = Some("active".into());
     }
@@ -1793,6 +1799,20 @@ pub async fn accept(call: Call, raw_course: String, raw_id: String, lang: Option
     let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
     let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
     let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let (cur_es, _, _) = compute_enrollment_state(
+        "invited",
+        &e.kind,
+        e.start_at,
+        e.end_at,
+        &course,
+        &sec,
+        term.as_ref(),
+        &overrides,
+        now,
+    );
+    if cur_es != "invited" {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
+    }
     let (es_state, es_start, es_until) = compute_enrollment_state(
         "active",
         &e.kind,
@@ -1846,11 +1866,28 @@ pub async fn reject(call: Call, raw_course: String, raw_id: String, lang: Option
     if e.workflow_state != "invited" {
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
     }
+    let now = call.ctx.clock.now_naive();
+    let sec = store::section_by_id(pool, e.course_section_id).await?.ok_or(Fallback("section row"))?;
+    let term = store::term_by_id(pool, course.root_account_id, course.enrollment_term_id).await?;
+    let overrides = store::term_overrides(pool, &[course.enrollment_term_id]).await?;
+    let (cur_es, _, _) = compute_enrollment_state(
+        "invited",
+        &e.kind,
+        e.start_at,
+        e.end_at,
+        &course,
+        &sec,
+        term.as_ref(),
+        &overrides,
+        now,
+    );
+    if cur_es != "invited" {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({"error": "no current invitation"}))));
+    }
     if store::has_enrollment_write_side_effects(pool, course.id, e.user_id).await? {
         return Err(Fallback("enrollment reject with side effects"));
     }
 
-    let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     store::update_enrollment_workflow_state(&mut *tx, e.id, "rejected", None, now).await?;
     store::upsert_enrollment_state(&mut *tx, e.id, e.root_account_id, "rejected", None, None, false, now).await?;

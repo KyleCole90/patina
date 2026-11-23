@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Gate 2 & 3 runner for route group `enrollments` on slot 13:
-# Runs ONLY the check-suite example IDs from rust/oracle/check-suite.txt for each
-# given spec file, in both `external` (Rails-only) and `rust` modes in one session,
-# using one `bin/rspec` invocation per file+mode (at most 1 spec process at a time).
+# Runs ONLY the check-suite example IDs from rust/oracle/check-suite.txt for the
+# given spec files, in `MODES` (default "external rust"), using one `bin/rspec`
+# invocation per batch+mode (at most 1 spec process at a time) and printing
+# per-file pass/fail summaries from RSpec's JSON output.
 set -uo pipefail
 cd "$(dirname "$0")/../../.."
 SLOT=${SLOT:-13}
 OUT=${OUT:-tmp/enrollments-gate2}
 MODES=${MODES:-"external rust"}
+LABEL=${LABEL:-batch}
 BIN=${CANVAS_RUST_BIN:-tmp/canvas-server-enrollments}
 mkdir -p "$OUT"
 
@@ -35,22 +37,43 @@ if [[ " $MODES " == *" rust "* ]]; then
   rust_server=$(rust/scripts/rust-test-server.sh | tail -1) || exit 1
 fi
 
+ids=()
 for f in "$@"; do
-  mapfile -t ids < <(grep "^${f}\[" rust/oracle/check-suite.txt)
-  if [[ ${#ids[@]} -eq 0 ]]; then
-    echo "SKIP $f (no check-suite IDs)"
-    continue
+  while IFS= read -r line; do
+    [[ -n "$line" ]] && ids+=("$line")
+  done < <(grep "^${f}\[" rust/oracle/check-suite.txt)
+done
+if [[ ${#ids[@]} -eq 0 ]]; then
+  echo "No check-suite IDs found for $*" >&2
+  exit 1
+fi
+
+for mode in $MODES; do
+  env_args=(-e SUPPRESS_OUTPUT=1 -e USE_OPTIMIZED_JS=true "${slot_args[@]}")
+  [[ $mode == external ]] && env_args+=(-e "$server" --env-from-file rust/config/test-mode.env)
+  [[ $mode == rust ]] && env_args+=(-e "$rust_server" --env-from-file rust/config/test-mode.env)
+  log="$OUT/$mode-$LABEL.log"
+  jout="$OUT/$mode-$LABEL.json"
+  start=$(date +%s)
+  docker compose run --rm -T "${env_args[@]}" web \
+    bin/rspec --format progress --format json --out "/usr/src/app/$jout" "${ids[@]}" >"$log" 2>&1
+  rc=$?
+  dur=$(( $(date +%s) - start ))
+  counts=$(grep -E '^[0-9]+ examples?, ' "$log" | tail -1)
+  echo "$mode $LABEL (${#ids[@]} ids) ${dur}s rc=$rc ${counts:-no summary, see $log}"
+  if [[ -f "$jout" ]]; then
+    python3 -c '
+import json, sys
+d = json.load(open(sys.argv[1]))
+by_file = {}
+for ex in d["examples"]:
+    fp = ex["file_path"].lstrip("./")
+    p, f = by_file.get(fp, [0, 0])
+    if ex["status"] == "passed": p += 1
+    else: f += 1
+    by_file[fp] = [p, f]
+for fp, (p, f) in sorted(by_file.items()):
+    print(f"  {fp}: {p}/{p+f} passed ({f} failed)")
+' "$jout"
   fi
-  base=$(basename "$f" .rb)
-  for mode in $MODES; do
-    env_args=(-e SUPPRESS_OUTPUT=1 -e USE_OPTIMIZED_JS=true "${slot_args[@]}")
-    [[ $mode == external ]] && env_args+=(-e "$server" --env-from-file rust/config/test-mode.env)
-    [[ $mode == rust ]] && env_args+=(-e "$rust_server" --env-from-file rust/config/test-mode.env)
-    log="$OUT/$mode-$base.log"
-    start=$(date +%s)
-    docker compose run --rm -T "${env_args[@]}" web bin/rspec "${ids[@]}" >"$log" 2>&1
-    rc=$?
-    counts=$(grep -E '^[0-9]+ examples?, ' "$log" | tail -1)
-    echo "$mode $f (${#ids[@]} ids) $(( $(date +%s) - start ))s rc=$rc ${counts:-no summary, see $log}"
-  done
 done
