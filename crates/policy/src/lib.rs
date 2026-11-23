@@ -33,6 +33,7 @@ mod course_section;
 mod group;
 mod group_membership;
 mod learning_outcome;
+mod rubric;
 pub mod wiki_page;
 
 pub use overrides::{Applies, PermContext};
