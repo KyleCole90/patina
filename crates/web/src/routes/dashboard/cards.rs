@@ -8,9 +8,8 @@ use axum::response::Response;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::dashboard_rows::{self as db, MenuCourseRow};
 use canvas_db::nav_tabs;
-use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::GroupScope;
-use canvas_policy::facts::Settings;
+use canvas_policy::facts::{CourseState, Settings};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::course::CourseArgs;
 use canvas_serializers::{Need, Rows, Unported, View};
@@ -23,9 +22,9 @@ use super::{
     value_to_bool,
 };
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::page::nav::{
-    self, CourseNavInput, TAB_ANNOUNCEMENTS, TAB_ASSIGNMENTS, TAB_DISCUSSIONS, TAB_FILES, TabId,
+    self, CourseFacts, TAB_ANNOUNCEMENTS, TAB_ASSIGNMENTS, TAB_DISCUSSIONS, TAB_FILES, TabId,
 };
 
 const DASHBOARD_CARD_TABS: &[i64] = &[TAB_DISCUSSIONS, TAB_ASSIGNMENTS, TAB_ANNOUNCEMENTS, TAB_FILES];
@@ -163,10 +162,34 @@ pub(crate) async fn map_courses_for_menu(
     fav_set: &HashSet<i64>,
     include_tabs: bool,
 ) -> Result<Vec<Value>, Fallback> {
+    map_courses_for_menu_parts(
+        &call.ctx.app,
+        call.ctx.domain_root_account.id,
+        call.ctx.clock.now_naive(),
+        &call.origin,
+        user_id,
+        courses,
+        fav_set,
+        include_tabs,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn map_courses_for_menu_parts(
+    app: &AppState,
+    domain_root_id: i64,
+    now: chrono::NaiveDateTime,
+    origin: &str,
+    user_id: i64,
+    courses: &[MenuCourseRow],
+    fav_set: &HashSet<i64>,
+    include_tabs: bool,
+) -> Result<Vec<Value>, Fallback> {
     if courses.is_empty() {
         return Ok(vec![]);
     }
-    let pool = call.ctx.app.db.default_pool();
+    let pool = app.db.default_pool();
     let user_row = db::user_prefs(pool, user_id)
         .await?
         .ok_or(Fallback("user row"))?;
@@ -174,12 +197,25 @@ pub(crate) async fn map_courses_for_menu(
     let positions = read_pref_map(pool, user_id, &prefs, "dashboard_positions").await?;
     let nicknames = read_all_nicknames(pool, user_id, &prefs).await?;
 
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
     let scope = GroupScope {
         users: vec![UserId(user_id)],
+        accounts: vec![AccountId(site_admin), AccountId(domain_root_id)],
         courses: courses.iter().map(|c| CourseId(c.id)).collect(),
         ..GroupScope::default()
     };
-    let mut perm = Perm::load(call, &scope).await?;
+    let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
+    let mut flags = crate::policy_flags::PolicyFlags::new(&app.flags);
+    let env = canvas_flags::Env {
+        pool,
+        registry: &app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(domain_root_id),
+        local: app.test_mode,
+    };
 
     let mut mapped: Vec<(Option<i64>, usize, Value)> = Vec::with_capacity(courses.len());
     for (idx, c) in courses.iter().enumerate() {
@@ -215,8 +251,9 @@ pub(crate) async fn map_courses_for_menu(
             None
         };
 
-        let (can_manage, can_read_ann, can_publish, elementary, use_classic_font, friendly) = perm
-            .ask(|p| {
+        let (can_manage, can_read_ann, can_publish, elementary, use_classic_font, friendly) = flags
+            .settle(&env, |f| {
+                let p = canvas_policy::Policy::new(&facts, f, now);
                 let cr = &p.facts.courses[&CourseId(c.id)];
                 let u = Some(UserId(user_id));
                 let elem = p
@@ -225,7 +262,7 @@ pub(crate) async fn map_courses_for_menu(
                 let classic = p
                     .inherited_setting(AccountId(c.account_id), "use_classic_font_in_k5", false)
                     .0;
-                let fname = course_friendly_name(p, c.account_id, &settings);
+                let fname = course_friendly_name(&p, c.account_id, &settings);
                 (
                     p.grants(cr, u, "manage_course_content_edit"),
                     p.grants(cr, u, "read_announcements"),
@@ -290,13 +327,13 @@ pub(crate) async fn map_courses_for_menu(
         obj.insert("published".into(), json!(c.workflow_state == "available"));
 
         if include_tabs {
-            let links = build_card_tab_links(call, &mut perm, user_id, c).await?;
+            let links = build_card_tab_links(pool, &facts, &mut flags, &env, now, user_id, c).await?;
             obj.insert("links".into(), Value::Array(links));
         }
 
         obj.insert("canChangeCoursePublishState".into(), json!(can_publish));
         obj.insert("defaultView".into(), json!(c.default_view));
-        obj.insert("pagesUrl".into(), json!(format!("{}/courses/{}/pages", call.origin, c.id)));
+        obj.insert("pagesUrl".into(), json!(format!("{origin}/courses/{}/pages", c.id)));
         obj.insert("frontPageTitle".into(), json!(c.front_page_title));
 
         mapped.push((position, idx, Value::Object(obj)));
@@ -314,17 +351,20 @@ pub(crate) async fn map_courses_for_menu(
 }
 
 async fn build_card_tab_links(
-    call: &Call,
-    perm: &mut Perm<'_>,
+    pool: &canvas_db::PgPool,
+    facts: &canvas_policy::facts::Facts,
+    flags: &mut crate::policy_flags::PolicyFlags<'_>,
+    env: &canvas_flags::Env<'_>,
+    now: chrono::NaiveDateTime,
     user_id: i64,
     c: &MenuCourseRow,
 ) -> Result<Vec<Value>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
     let content = nav_tabs::course_content(pool, c.id).await?;
     let rights_list = nav::rights::course();
     let mut rights_map = HashMap::new();
-    let evaluated: Vec<(&'static str, bool)> = perm
-        .ask(|p| {
+    let evaluated: Vec<(&'static str, bool)> = flags
+        .settle(env, |f| {
+            let p = canvas_policy::Policy::new(facts, f, now);
             let cr = &p.facts.courses[&CourseId(c.id)];
             let u = Some(UserId(user_id));
             rights_list
@@ -340,27 +380,31 @@ async fn build_card_tab_links(
         rights_map.insert(r, ok);
     }
 
-    let tabs = nav::course_tabs(&CourseNavInput {
-        course_id: c.id,
-        tab_configuration: c.tab_configuration.as_deref(),
+    let config = parse_tab_configuration(c.tab_configuration.as_deref())?;
+    let c_settings = Settings::parse(c.settings.as_deref());
+    let cf = CourseFacts {
+        id: c.id,
+        config,
+        course_paces: false,
+        a11y_checker: false,
+        ai_experiences: false,
+        notebook: false,
+        new_collaborations: false,
+        template: c.template,
+        allow_student_discussion_topics: c_settings.not_false("allow_student_discussion_topics"),
         content,
-        rights: &rights_map,
-        tools: &[],
-        include_hidden_unused: false,
-        can_manage_nav: rights_map.get("manage_course_content_edit").copied().unwrap_or(false)
-            || rights_map.get("manage_content").copied().unwrap_or(false),
-        course_paces_enabled: false,
-        enhanced_rubrics: false,
-        allow_a11y_checker: false,
-        discussion_checkpoints: false,
-        new_quizzes_navigation_updates: false,
-        is_template: c.template,
-    })?;
+        tools: vec![],
+    };
+    let tabs = nav::course_tabs(&cf, &|r| rights_map.get(r).copied().unwrap_or(false));
 
     let mut links = Vec::new();
     for tab in tabs {
         let TabId::Builtin(tid) = tab.id else { continue };
         if !DASHBOARD_CARD_TABS.contains(&tid) {
+            continue;
+        }
+        // `include_hidden_unused: false` hides hidden/unused tabs on dashboard cards.
+        if tab.hidden || tab.unused {
             continue;
         }
         let icon = match tid {
@@ -373,12 +417,44 @@ async fn build_card_tab_links(
         let mut m = Map::new();
         m.insert("css_class".into(), json!(tab.css_class));
         m.insert("icon".into(), json!(icon));
-        m.insert("hidden".into(), json!(tab.hidden || tab.unused));
+        m.insert("hidden".into(), json!(false));
         m.insert("path".into(), json!(tab.href));
         m.insert("label".into(), json!(tab.label));
         links.push(Value::Object(m));
     }
     Ok(links)
+}
+
+fn parse_tab_configuration(raw: Option<&str>) -> Result<Vec<(TabId, bool)>, Fallback> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    let parsed = yaml::decode(s).map_err(|_| Fallback("unparseable tab_configuration"))?;
+    let Some(items) = parsed.as_array() else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let id = match item.get("id") {
+            Some(Yaml::Int(n)) => TabId::Builtin(*n),
+            Some(Yaml::Str(s)) => {
+                if let Ok(n) = s.parse::<i64>() {
+                    TabId::Builtin(n)
+                } else if let Some(rest) = s.strip_prefix("context_external_tool_") {
+                    match rest.parse::<i64>() {
+                        Ok(n) => TabId::Tool(n),
+                        Err(_) => continue,
+                    }
+                } else {
+                    continue;
+                }
+            }
+            _ => continue,
+        };
+        let hidden = item.get("hidden").and_then(Yaml::as_bool).unwrap_or(false);
+        out.push((id, hidden));
+    }
+    Ok(out)
 }
 
 // ============================================================================
@@ -595,20 +671,20 @@ async fn set_dashboard_positions_action(call: Call, raw_id: String) -> Outcome {
 }
 
 fn extract_positions_param(call: &Call) -> Result<Map<String, Value>, Fallback> {
-    if let Some(Value::Object(m)) = call.params.value("dashboard_positions") {
-        return Ok(m.clone());
-    }
-    let Some(sub) = call.params.map("dashboard_positions") else {
+    let Some(Param::Hash(h)) = call.params.value("dashboard_positions") else {
         return Err(Fallback("missing dashboard_positions param"));
     };
     let mut out = Map::new();
-    for (k, v) in sub {
-        match v.as_str() {
-            Some(s) => {
-                out.insert(k.to_string(), Value::String(s.to_string()));
-            }
-            None => return Err(Fallback("non-scalar dashboard_positions value")),
-        }
+    for (k, v) in h {
+        let jv = match v {
+            Param::Str(s) => Value::String(s.clone()),
+            Param::Num(s) => match s.parse::<i64>() {
+                Ok(n) => Value::Number(n.into()),
+                Err(_) => Value::String(s.clone()),
+            },
+            _ => return Err(Fallback("non-scalar dashboard_positions value")),
+        };
+        out.insert(k.clone(), jv);
     }
     Ok(out)
 }
@@ -766,11 +842,7 @@ async fn nicknames_update_action(call: Call, raw_cid: String) -> Outcome {
         return Ok(unauthorized(&call));
     }
 
-    let nick = call
-        .params
-        .get("nickname")
-        .map(str::to_string)
-        .or_else(|| call.params.value("nickname").and_then(|v| v.as_str().map(str::to_string)));
+    let nick = call.params.get("nickname").map(str::to_string);
     let Some(nick) = nick.filter(|s| !s.trim().is_empty()) else {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
@@ -890,12 +962,6 @@ async fn nicknames_clear_action(call: Call) -> Outcome {
 // ============================================================================
 // Favorites: courses & groups
 // ============================================================================
-
-impl From<Unported> for Fallback {
-    fn from(Unported(why): Unported) -> Fallback {
-        Fallback(why)
-    }
-}
 
 pub async fn list_favorite_courses(State(app): State<AppState>, req: Request) -> Response {
     api::serve(app, req, list_favorite_courses_action).await
@@ -1164,32 +1230,31 @@ async fn list_favorite_groups_action(call: Call) -> Outcome {
     let mut out = Vec::with_capacity(groups.len());
     for g in &groups {
         // Check section restrictions on course context (rare; fallback if user has limited section).
-        let (read_sis, manage_sis, concluded, restricted) = perm
+        let (read_sis, manage_sis, concluded) = perm
             .ask(|p| {
                 let ra = p.account(AccountId(g.root_account_id));
                 let u = Some(UserId(me));
                 let r_sis = p.grants(ra, u, "read_sis") || p.grants(ra, u, "manage_sis");
                 let m_sis = p.grants(ra, u, "manage_sis");
                 let conc = if g.context_type == "Course" {
-                    p.facts
-                        .courses
-                        .get(&CourseId(g.context_id))
-                        .is_none_or(|cr| cr.workflow_state == "deleted" || p.course_concluded(cr))
+                    p.facts.courses.get(&CourseId(g.context_id)).is_none_or(|cr| {
+                        cr.state == CourseState::Deleted
+                            || cr.state == CourseState::Completed
+                            || {
+                                let end = if cr.restrict_to_dates && cr.conclude_at.is_some() {
+                                    cr.conclude_at
+                                } else {
+                                    cr.term.and_then(|t| p.facts.terms.get(&t)).and_then(|t| t.end_at)
+                                };
+                                end.is_some_and(|e| e < p.now())
+                            }
+                    })
                 } else {
                     false
                 };
-                let rest = g.context_type == "Course"
-                    && p.facts.enrollments.iter().any(|e| {
-                        e.user == UserId(me)
-                            && e.course == CourseId(g.context_id)
-                            && e.limit_privileges_to_course_section
-                    });
-                (r_sis, m_sis, conc, rest)
+                (r_sis, m_sis, conc)
             })
             .await?;
-        if restricted {
-            return Err(Fallback("group member count with section restrictions"));
-        }
         let mut m = Map::new();
         m.insert("id".into(), json!(g.id));
         m.insert("name".into(), json!(g.name));

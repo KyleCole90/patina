@@ -594,9 +594,7 @@ async fn notes_create_action(call: Call) -> Outcome {
         return Ok(res);
     }
     ensure_utc_timezone(&call, me).await?;
-    if call.params.get("linked_object_id").is_some()
-        || call.params.value("linked_object_id").is_some_and(|v| !v.is_null())
-    {
+    if call.params.get("linked_object_id").is_some() {
         return Err(Fallback("planner_note create with linked_object"));
     }
     let pool = call.ctx.app.db.default_pool();
@@ -867,7 +865,7 @@ async fn overrides_create_action(call: Call) -> Outcome {
             StatusCode::CREATED,
             planner_override_json(&ov, meta.json_type_override.as_deref(), meta.associated_assignment_id),
         )),
-        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Err(Fallback("planner_override duplicate")),
+        Err(canvas_db::Error::Database(e)) if e.is_unique_violation() => Err(Fallback("planner_override duplicate")),
         Err(e) => Err(e.into()),
     }
 }
@@ -924,18 +922,9 @@ async fn overrides_destroy_action(call: Call, raw_id: String) -> Outcome {
 }
 
 fn has_param(call: &Call, key: &str) -> bool {
-    call.params.get(key).is_some() || call.params.value(key).is_some()
+    call.params.has(key)
 }
 
 fn param_opt_str(call: &Call, key: &str) -> Option<String> {
-    if let Some(s) = call.params.get(key) {
-        return Some(s.to_string());
-    }
-    match call.params.value(key)? {
-        Value::Null => None,
-        Value::String(s) => Some(s.clone()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Bool(b) => Some(b.to_string()),
-        _ => None,
-    }
+    call.params.get(key).map(str::to_string)
 }

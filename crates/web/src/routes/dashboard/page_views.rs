@@ -22,10 +22,9 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::{Datelike, Duration, NaiveTime};
 use serde_json::{Map, Value, json};
 
-use super::cards::{load_menu_courses, map_courses_for_menu};
+use super::cards::map_courses_for_menu_parts;
 use super::{
     Outcome, Perm, decode_prefs_hash, pref_hash_get, pref_hash_set, read_pref_map, require_user,
-    unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
@@ -74,7 +73,7 @@ pub async fn user_dashboard(State(app): State<AppState>, req: Request) -> Respon
 async fn user_dashboard_action(req: Req) -> Outcome {
     // Query params like `login_success=1` or `registration_success=1` can set flashes or
     // trigger incomplete registration checks; keep only clean `GET /`.
-    if !req.params.is_empty() {
+    if req.fullpath.contains('?') {
         return Err(Fallback("dashboard query params"));
     }
     let shell = Shell::load(&req).await?;
@@ -243,19 +242,6 @@ async fn user_dashboard_action(req: Req) -> Outcome {
                 .await?
                 .into_iter()
                 .collect();
-            let call_stub = Call {
-                ctx: crate::ctx::Ctx {
-                    app: req.ctx.app.clone(),
-                    domain_root_account: req.ctx.domain_root_account.clone(),
-                    login: req.ctx.login.clone(),
-                    session: req.ctx.session.clone(),
-                    csrf: req.ctx.csrf.clone(),
-                    clock: req.ctx.clock.clone(),
-                },
-                params: api::Params::from_query(""),
-                enc: api::Encoding::default(),
-                origin: req.base_url(),
-            };
             let mut sorted_pc = planner_courses;
             if sorted_pc.len() > 1
                 && sorted_pc
@@ -274,7 +260,17 @@ async fn user_dashboard_action(req: Req) -> Outcome {
                         )
                     })
             });
-            let mapped = map_courses_for_menu(&call_stub, me, &sorted_pc, &fav_set, false).await?;
+            let mapped = map_courses_for_menu_parts(
+                &req.ctx.app,
+                root_id,
+                now,
+                &req.base_url(),
+                me,
+                &sorted_pc,
+                &fav_set,
+                false,
+            )
+            .await?;
             courses_for_planner_json = Value::Array(mapped);
         } else {
             courses_for_planner_json = json!([]);
@@ -493,7 +489,7 @@ fn create_courses_right(
     }
     let acct = p.account(acct_id);
     let root_id = acct.root.unwrap_or(acct.id);
-    if p.facts.site_admin == Some(root_id) {
+    if p.facts.site_admin == root_id {
         return None;
     }
     let root = p.account(root_id);
@@ -818,15 +814,7 @@ async fn dashboard_view_action(call: Call, is_put: bool) -> Outcome {
         return Ok(call.json(json!({ "dashboard_view": view })));
     }
 
-    let val = call
-        .params
-        .get("dashboard_view")
-        .map(str::to_string)
-        .or_else(|| {
-            call.params
-                .value("dashboard_view")
-                .and_then(|v| v.as_str().map(str::to_string))
-        });
+    let val = call.params.get("dashboard_view").map(str::to_string);
     let Some(view) = val.filter(|v| matches!(v.as_str(), "activity" | "cards" | "planner")) else {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,

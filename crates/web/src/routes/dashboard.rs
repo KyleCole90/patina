@@ -15,7 +15,7 @@ mod planner;
 
 use axum::Router;
 use axum::response::Response;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{delete, get, post};
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::dashboard_rows as db;
@@ -209,18 +209,7 @@ pub(crate) fn ruby_array(params: &Params, name: &str) -> Vec<String> {
 
 /// `Canvas::Plugin` / `ApplicationController#value_to_boolean`.
 pub(crate) fn value_to_bool(params: &Params, key: &str) -> bool {
-    if let Some(v) = params.value(key) {
-        return match v {
-            Value::Bool(b) => *b,
-            Value::Number(n) => n.as_i64() == Some(1),
-            Value::String(s) => matches!(s.as_str(), "true" | "1" | "t" | "T" | "TRUE" | "yes" | "YES"),
-            _ => false,
-        };
-    }
-    match params.get(key) {
-        Some(s) => matches!(s, "true" | "1" | "t" | "T" | "TRUE" | "yes" | "YES"),
-        None => false,
-    }
+    params.boolean(key)
 }
 
 /// Format a `NaiveDateTime` as Canvas API JSON ISO 8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
@@ -304,11 +293,6 @@ impl<'a> Perm<'a> {
             .flags
             .settle(&self.env, |features| ask(&Policy::new(facts, features, now)))
             .await?)
-    }
-
-    pub async fn root_flag(&self, account_id: i64, name: &str) -> Result<bool, Fallback> {
-        let target = Target::account(&self.env, account_id).await?;
-        Ok(self.env.feature_enabled(&target, name).await?)
     }
 }
 
