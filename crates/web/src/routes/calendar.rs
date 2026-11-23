@@ -210,11 +210,20 @@ pub(crate) fn check_not_masquerading(call: &Call) -> Result<(), Fallback> {
 }
 
 pub(crate) fn unauthorized(call: &Call) -> Response {
-    call.error(if call.ctx.login.is_some() {
-        ApiError::Unauthorized
+    if call.ctx.login.is_some() {
+        call.error(ApiError::Unauthorized)
     } else {
-        ApiError::Unauthenticated
-    })
+        let mut res = call.error(ApiError::Unauthenticated);
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        res.headers_mut().insert(
+            axum::http::header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+        res
+    }
 }
 
 /// Policy evaluator for one calendar request (supports Course, Account, User, Group, CourseSection).

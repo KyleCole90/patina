@@ -353,7 +353,18 @@ pub(crate) async fn load_render_data<'a>(
         ser_user_ids.sort_unstable();
         ser_user_ids.dedup();
         if !ser_user_ids.is_empty() {
+            let ag_course_ids: Vec<i64> = data
+                .ag_contexts
+                .values()
+                .flatten()
+                .filter(|c| c.context_type.as_deref() == Some("Course"))
+                .filter_map(|c| c.context_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let ser_course = (ag_course_ids.len() == 1).then(|| ag_course_ids[0]);
             let need = Need {
+                course: ser_course,
                 users: ser_user_ids.clone(),
                 ..Need::default()
             };
@@ -894,14 +905,7 @@ async fn render_events_for_user(
         }
     }
 
-    if !errors.is_empty() {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "errors": errors }),
-        )));
-    }
-
-    // 4. Dispatch by `type`
+    // 4. Dispatch by `type` (Rails runs Api.paginate before checking @errors!)
     if event_type == "assignment" || event_type == "sub_assignment" {
         let sub_assignment = event_type == "sub_assignment";
         let mut course_ids: Vec<i64> = selected_contexts
@@ -929,11 +933,18 @@ async fn render_events_for_user(
         {
             return Err(Fallback("assignment_json serializer"));
         }
-        // Fast empty path: 0 assignments/sub_assignments -> return [] with Link header!
+        // Fast empty path: 0 assignments/sub_assignments -> return [] (or @errors with Link)
         let Some(page) = Page::from_params(&call.params, 0) else {
             return Ok(invalid_page(call));
         };
         let link = page.link_header(base_url, &call.params);
+        if !errors.is_empty() {
+            let res = call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": errors }),
+            ));
+            return Ok(api::with_link(res, &link));
+        }
         return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
     }
 
@@ -984,6 +995,14 @@ async fn render_events_for_user(
     let Some(page) = Page::from_params(&call.params, all_rows.len()) else {
         return Ok(invalid_page(call));
     };
+    let link = page.link_header(base_url, &call.params);
+    if !errors.is_empty() {
+        let res = call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": errors }),
+        ));
+        return Ok(api::with_link(res, &link));
+    }
     let slice = page.slice(&all_rows);
     let includes = compute_includes(call, None);
     let excludes = param_strings(&call.params, "excludes");
@@ -991,6 +1010,7 @@ async fn render_events_for_user(
     let (data, mut perm) = load_render_data(call, slice, &[], target_user_id, &includes).await?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
+    let user_json_context = target_user_id.map(ContextRef::User);
     let rendered: Vec<Value> = perm
         .ask(|p| {
             slice
@@ -1006,6 +1026,7 @@ async fn render_events_for_user(
                         &EventJsonOpts {
                             includes: &includes,
                             excludes: &excludes,
+                            user_json_context,
                             ..EventJsonOpts::default()
                         },
                     )
@@ -1014,7 +1035,6 @@ async fn render_events_for_user(
         })
         .await??;
 
-    let link = page.link_header(base_url, &call.params);
     Ok(api::with_link(call.json(Value::Array(rendered)), &link))
 }
 
@@ -2109,6 +2129,7 @@ async fn reserve_action(
                 &EventJsonOpts {
                     includes: &inc,
                     excludes: &[],
+                    appointment_group_id: Some(ag.id),
                     ..EventJsonOpts::default()
                 },
             )?);

@@ -835,7 +835,7 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
+    let (data, mut perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
     if !data.ag_rights.get(&ag.id).is_some_and(|r| r.delete) {
         return Ok(unauthorized(&call));
     }
@@ -854,15 +854,13 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
         }
     }
 
-    let (data2, mut perm2) =
-        load_render_data(&call, &[], &[deleted.id], Some(viewer_id), &[]).await?;
     let domain_root = call.ctx.domain_root_account.id;
     let origin = &call.origin;
-    let body = perm2
+    let body = perm
         .ask(|p| {
             appointment_group_json(
                 &deleted,
-                &data2,
+                &data,
                 p,
                 viewer_id,
                 domain_root,
@@ -917,7 +915,8 @@ async fn next_appointment_action(call: Call, lang: Option<String>) -> Outcome {
         return Ok(call.json(Value::Array(vec![])));
     }
 
-    let (data, mut perm) = load_render_data(&call, &[], &ag_ids, Some(viewer_id), &[]).await?;
+    let inc = vec!["child_events".to_string()];
+    let (data, mut perm) = load_render_data(&call, &[], &ag_ids, Some(viewer_id), &inc).await?;
     let mut candidates: Vec<CalendarEventRow> = Vec::new();
     for ag_id in &ag_ids {
         let Some(ag) = data.ags.get(ag_id) else { continue };

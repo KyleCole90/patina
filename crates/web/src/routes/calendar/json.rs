@@ -11,7 +11,7 @@ use canvas_db::calendar_rows::{
     CalendarEventRow, CourseCalRow, GroupCalRow, SectionCalRow, UserCalRow,
 };
 use canvas_policy::Policy;
-use canvas_policy::ids::UserId;
+use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::{Rows, Unported, View};
 use chrono::{NaiveDate, NaiveDateTime};
 use serde_json::{Map, Value, json};
@@ -61,8 +61,11 @@ impl EventRenderData {
             ContextRef::User(id) => self.users.get(&id).and_then(|u| u.name.clone()),
             ContextRef::Group(id) => self.groups.get(&id).and_then(|g| g.name.clone()),
             ContextRef::Account(id) => self.accounts.get(&id).and_then(|a| a.name.clone()),
-            ContextRef::CourseSection(id) => self.sections.get(&id).map(|s| s.name.clone()),
-            ContextRef::AppointmentGroup(id) => self.ags.get(&id).and_then(|a| a.title.clone()),
+            ContextRef::CourseSection(id) => self
+                .sections
+                .get(&id)
+                .and_then(|s| self.context_name(ContextRef::Course(s.course_id))),
+            ContextRef::AppointmentGroup(_) => None,
         }
     }
 
@@ -119,6 +122,8 @@ pub(crate) struct EventJsonOpts<'a> {
     pub url_override: Option<bool>,
     pub child_events_count: Option<usize>,
     pub effective_context: Option<ContextRef>,
+    /// Controller `@context` for `user_json` when rendering appointment participants.
+    pub user_json_context: Option<ContextRef>,
     pub for_scheduler: bool,
     pub duplicates: Option<&'a [CalendarEventRow]>,
 }
@@ -172,9 +177,15 @@ pub(crate) fn calendar_event_json(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    // Base `api_json` attributes in exact DB column order!
+    // Base `api_json` attributes in exact Rails `only:` order!
     let mut h = Map::new();
     h.insert("id".into(), json!(event.id));
+    h.insert("created_at".into(), fmt_time(Some(event.created_at)));
+    h.insert("updated_at".into(), fmt_time(Some(event.updated_at)));
+    h.insert("start_at".into(), fmt_time(event.start_at));
+    h.insert("end_at".into(), fmt_time(event.end_at));
+    h.insert("all_day".into(), Value::Bool(event.all_day.unwrap_or(false)));
+    h.insert("all_day_date".into(), fmt_date(event.all_day_date));
     let mut title = event.title.clone().unwrap_or_default();
     if event.context_type == "CourseSection" {
         if let Some(sec) = data.sections.get(&event.context_id) {
@@ -185,16 +196,10 @@ pub(crate) fn calendar_event_json(
         }
     }
     h.insert("title".into(), Value::String(title));
-    h.insert("start_at".into(), fmt_time(event.start_at));
-    h.insert("end_at".into(), fmt_time(event.end_at));
     h.insert("workflow_state".into(), Value::String(event.workflow_state.clone()));
-    h.insert("created_at".into(), fmt_time(Some(event.created_at)));
-    h.insert("updated_at".into(), fmt_time(Some(event.updated_at)));
-    h.insert("all_day".into(), event.all_day.map_or(Value::Null, Value::Bool));
-    h.insert("all_day_date".into(), fmt_date(event.all_day_date));
     h.insert("comments".into(), opt_str(&event.comments));
-    h.insert("rrule".into(), opt_str(&event.rrule));
     h.insert("series_uuid".into(), opt_str(&event.series_uuid));
+    h.insert("rrule".into(), opt_str(&event.rrule));
     h.insert("blackout_date".into(), Value::Bool(event.blackout_date));
 
     if viewer.is_some() {
@@ -219,7 +224,7 @@ pub(crate) fn calendar_event_json(
         .context_code
         .clone()
         .unwrap_or_else(|| ctx.asset_string());
-    let mut context_code_override: Option<String> = None;
+    let mut context_code_set = false;
 
     if let Some(ecc) = event.effective_context_code.as_deref() {
         if let (Some(ag_row), true) = (ag, include_child_events) {
@@ -242,8 +247,10 @@ pub(crate) fn calendar_event_json(
             }
             let matched = ecc_parts.iter().find(|c| common.iter().any(|cc| cc == *c));
             if let Some(&m) = matched {
-                context_code_override = Some(m.to_string());
+                // Ruby: `hash["context_code"] = hash["effective_context_code"] = matched_common_context`
                 h.insert("effective_context_code".into(), Value::String(m.to_string()));
+                h.insert("context_code".into(), Value::String(m.to_string()));
+                context_code_set = true;
             } else {
                 include_child_events = false;
                 h.insert("child_events".into(), Value::Array(vec![]));
@@ -257,10 +264,9 @@ pub(crate) fn calendar_event_json(
     } else {
         h.insert("all_context_codes".into(), Value::String(own_context_code.clone()));
     }
-    h.insert(
-        "context_code".into(),
-        Value::String(context_code_override.unwrap_or(own_context_code)),
-    );
+    if !context_code_set {
+        h.insert("context_code".into(), Value::String(own_context_code));
+    }
     h.insert(
         "context_name".into(),
         data.context_name(ctx)
@@ -292,15 +298,46 @@ pub(crate) fn calendar_event_json(
                     domain_root,
                     origin,
                 };
-                let uj = v
-                    .user_json(&canvas_serializers::user::UserArgs {
-                        user: event.context_id,
-                        includes: &[],
-                        course: None,
-                        enrollments: None,
-                        excludes: &[],
-                    })
-                    .map_err(|Unported(why)| Fallback(why))?;
+                let uj = match opts.user_json_context {
+                    Some(ContextRef::Course(cid)) if ser_rows.courses.contains_key(&cid) => v
+                        .user_json(&canvas_serializers::user::UserArgs {
+                            user: event.context_id,
+                            includes: &[],
+                            course: Some(cid),
+                            enrollments: None,
+                            excludes: &[],
+                        })
+                        .map_err(|Unported(why)| Fallback(why))?,
+                    Some(ContextRef::User(ctx_uid)) => {
+                        let base = v
+                            .user_json(&canvas_serializers::user::UserArgs {
+                                user: event.context_id,
+                                includes: &[],
+                                course: None,
+                                enrollments: None,
+                                excludes: &[],
+                            })
+                            .map_err(|Unported(why)| Fallback(why))?;
+                        augment_user_json_for_user_context(
+                            base,
+                            event.context_id,
+                            ctx_uid,
+                            viewer,
+                            domain_root,
+                            ser_rows,
+                            p,
+                        )
+                    }
+                    _ => v
+                        .user_json(&canvas_serializers::user::UserArgs {
+                            user: event.context_id,
+                            includes: &[],
+                            course: None,
+                            enrollments: None,
+                            excludes: &[],
+                        })
+                        .map_err(|Unported(why)| Fallback(why))?,
+                };
                 h.insert("user".into(), Value::Object(uj));
             }
             "Group" => {
@@ -449,6 +486,7 @@ pub(crate) fn calendar_event_json(
                         url_override: Some(can_manage),
                         child_events_count: Some(0),
                         effective_context: opts.effective_context,
+                        user_json_context: opts.user_json_context,
                         for_scheduler: opts.for_scheduler,
                         duplicates: None,
                     },
@@ -507,6 +545,7 @@ pub(crate) fn calendar_event_json(
                     url_override: opts.url_override,
                     child_events_count: opts.child_events_count,
                     effective_context: opts.effective_context,
+                    user_json_context: opts.user_json_context,
                     for_scheduler: opts.for_scheduler,
                     duplicates: None,
                 },
@@ -531,6 +570,96 @@ pub(crate) fn calendar_event_json(
     }
 
     Ok(Value::Object(h))
+}
+
+/// Matches `Api::V1::User#user_json` pseudonym/SIS fields when `@context` is a `User`
+/// (`CalendarEventsApiController#get_options` sets `@context ||= user`).
+fn augment_user_json_for_user_context(
+    base: Map<String, Value>,
+    target_user_id: i64,
+    ctx_user_id: i64,
+    viewer: Option<i64>,
+    domain_root: i64,
+    ser_rows: &Rows,
+    p: &Policy,
+) -> Map<String, Value> {
+    let Some(vid) = viewer else {
+        return base;
+    };
+    let me = Some(UserId(vid));
+    let ctx_user = p.facts.users.get(&UserId(ctx_user_id));
+    let ctx_grants = |right: &str| ctx_user.is_some_and(|u| p.grants(u, me, right));
+    let domain_acct = p.account(AccountId(domain_root));
+    let can_manage_sis = p.grants(domain_acct, me, "manage_sis");
+    let can_read_sis = p.grants(domain_acct, me, "read_sis") || can_manage_sis;
+    let can_view_logins = vid == ctx_user_id || ctx_grants("view_user_logins");
+    let is_admin = can_view_logins
+        || ctx_grants("manage_students")
+        || ctx_grants("read_sis")
+        || can_manage_sis
+        || p.facts.account_users.iter().any(|m| {
+            m.user == UserId(vid) && m.account == AccountId(domain_root)
+        });
+    if !is_admin {
+        return base;
+    }
+
+    let pseudonym = ser_rows.pseudonyms.get(&target_user_id).and_then(|list| {
+        list.iter()
+            .find(|ps| ps.account_id == domain_root)
+            .or_else(|| list.first())
+    });
+
+    let mut extra: Vec<(String, Value)> = Vec::new();
+    if can_read_sis {
+        extra.push((
+            "sis_user_id".into(),
+            pseudonym
+                .and_then(|ps| ps.sis_user_id.clone())
+                .map_or(Value::Null, Value::String),
+        ));
+        extra.push((
+            "integration_id".into(),
+            pseudonym
+                .and_then(|ps| ps.integration_id.clone())
+                .map_or(Value::Null, Value::String),
+        ));
+    }
+    if can_manage_sis {
+        extra.push((
+            "sis_import_id".into(),
+            pseudonym
+                .and_then(|ps| ps.sis_batch_id)
+                .map_or(Value::Null, |id| json!(id)),
+        ));
+    }
+    if can_view_logins {
+        if let Some(ps) = pseudonym {
+            extra.push(("login_id".into(), Value::String(ps.unique_id.clone())));
+        }
+    }
+    if extra.is_empty() {
+        return base;
+    }
+
+    let mut out = Map::with_capacity(base.len() + extra.len());
+    let mut inserted = false;
+    for (k, v) in base {
+        let after_short = k == "short_name";
+        out.insert(k, v);
+        if after_short {
+            for (ek, ev) in extra.drain(..) {
+                out.insert(ek, ev);
+            }
+            inserted = true;
+        }
+    }
+    if !inserted {
+        for (ek, ev) in extra {
+            out.insert(ek, ev);
+        }
+    }
+    out
 }
 
 /// `ApplicationController#calendar_url_for(context, event:)`.
@@ -591,20 +720,12 @@ pub(crate) fn appointment_group_json(
         .filter_map(|s| s.sub_context_code.as_ref().map(|c| Value::String(c.clone())))
         .collect();
 
-    // Base `api_json` attributes in exact DB column order, then `methods: :sub_context_codes`!
+    // Base `api_json` attributes in exact Rails `only:` order, then `methods: :sub_context_codes`!
     let mut h = Map::new();
     h.insert("id".into(), json!(ag.id));
-    h.insert("title".into(), opt_str(&ag.title));
-    h.insert("description".into(), opt_str(&ag.description));
-    h.insert("workflow_state".into(), Value::String(ag.workflow_state.clone()));
     h.insert("created_at".into(), fmt_time(Some(ag.created_at)));
-    h.insert("updated_at".into(), fmt_time(Some(ag.updated_at)));
-    h.insert("start_at".into(), fmt_time(ag.start_at));
+    h.insert("description".into(), opt_str(&ag.description));
     h.insert("end_at".into(), fmt_time(ag.end_at));
-    h.insert(
-        "participants_per_appointment".into(),
-        ag.participants_per_appointment.map_or(Value::Null, |n| json!(n)),
-    );
     h.insert(
         "max_appointments_per_participant".into(),
         ag.max_appointments_per_participant.map_or(Value::Null, |n| json!(n)),
@@ -613,6 +734,14 @@ pub(crate) fn appointment_group_json(
         "min_appointments_per_participant".into(),
         ag.min_appointments_per_participant.map_or(Value::Null, |n| json!(n)),
     );
+    h.insert(
+        "participants_per_appointment".into(),
+        ag.participants_per_appointment.map_or(Value::Null, |n| json!(n)),
+    );
+    h.insert("start_at".into(), fmt_time(ag.start_at));
+    h.insert("title".into(), opt_str(&ag.title));
+    h.insert("updated_at".into(), fmt_time(Some(ag.updated_at)));
+    h.insert("workflow_state".into(), Value::String(ag.workflow_state.clone()));
     h.insert("participant_visibility".into(), opt_str(&ag.participant_visibility));
     h.insert("sub_context_codes".into(), Value::Array(sub_context_codes));
 
@@ -690,6 +819,12 @@ pub(crate) fn appointment_group_json(
     };
     h.insert("requiring_action".into(), Value::Bool(requiring_action));
 
+    let ag_first_context = data
+        .ag_common_codes
+        .get(&ag.id)
+        .and_then(|codes| codes.first())
+        .and_then(|c| ContextRef::parse(c).ok().flatten());
+
     if let Some(new_appts) = new_appointments {
         if !new_appts.is_empty() {
             let mut arr = Vec::with_capacity(new_appts.len());
@@ -705,6 +840,7 @@ pub(crate) fn appointment_group_json(
                         includes: &["child_events".to_string()],
                         excludes: &[],
                         appointment_group_id: Some(ag.id),
+                        user_json_context: ag_first_context,
                         ..EventJsonOpts::default()
                     },
                 )?);
@@ -714,11 +850,7 @@ pub(crate) fn appointment_group_json(
     }
 
     if includes.iter().any(|i| i == "appointments") {
-        let effective_context = data
-            .ag_common_codes
-            .get(&ag.id)
-            .and_then(|codes| codes.first())
-            .and_then(|c| ContextRef::parse(c).ok().flatten());
+        let effective_context = ag_first_context;
         let child_inc: Vec<String> = if includes.iter().any(|i| i == "child_events") {
             vec!["child_events".into()]
         } else {
@@ -741,6 +873,7 @@ pub(crate) fn appointment_group_json(
                     excludes: &[],
                     appointment_group_id: Some(ag.id),
                     effective_context,
+                    user_json_context: effective_context,
                     for_scheduler: true,
                     ..EventJsonOpts::default()
                 },
