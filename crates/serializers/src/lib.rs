@@ -25,6 +25,7 @@ pub mod enrollment;
 pub mod locked_for;
 pub mod group;
 pub mod section;
+pub mod submission;
 mod sis;
 pub mod user;
 
