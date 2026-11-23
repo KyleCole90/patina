@@ -13,6 +13,7 @@ mod env;
 pub mod env_helpers;
 mod layout;
 pub mod nav;
+pub mod rce;
 mod shell;
 
 use std::future::Future;
