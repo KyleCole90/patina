@@ -791,18 +791,7 @@ async fn receive_upload_inner(
         .join("&");
     let location = format!("{origin}/api/v1/files/{}/create_success?{qs}", att.id);
 
-    let mut resp = Response::new(Body::from(format!(
-        "<html><body>You are being <a href=\"{location}\">redirected</a>.</body></html>"
-    )));
-    *resp.status_mut() = StatusCode::FOUND;
-    if let Ok(lv) = HeaderValue::from_str(&location) {
-        resp.headers_mut().insert(header::LOCATION, lv);
-    }
-    resp.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    Ok(resp)
+    Ok(crate::redirect::found(&location))
 }
 
 /// `FilesController#api_create_success` (`GET|POST /api/v1/files/:id/create_success`).
