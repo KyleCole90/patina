@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::assignments_store as store;
 use canvas_db::serializer_assignment_rows as adb;
@@ -464,22 +464,6 @@ async fn show_action(
     }
 }
 
-fn redirect_response(location: &str) -> Response {
-    let body = format!(
-        "<html><body>You are being <a href=\"{location}\">redirected</a>.</body></html>"
-    );
-    let mut res = Response::new(axum::body::Body::from(body));
-    *res.status_mut() = StatusCode::FOUND;
-    if let Ok(v) = HeaderValue::from_str(location) {
-        res.headers_mut().insert(header::LOCATION, v);
-    }
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    res
-}
-
 async fn group_alias_action(
     call: Call,
     raw_group: String,
@@ -570,7 +554,7 @@ async fn group_alias_action(
         return Ok(call.error(ApiError::NotFound));
     };
     let loc = format!("{}/api/v1/courses/{course_id}/assignments/{asg_id}/overrides/{oid}", call.origin);
-    Ok(redirect_response(&loc))
+    Ok(crate::redirect::found(&loc))
 }
 
 async fn section_alias_action(
@@ -663,7 +647,7 @@ async fn section_alias_action(
         return Ok(call.error(ApiError::NotFound));
     };
     let loc = format!("{}/api/v1/courses/{course_id}/assignments/{asg_id}/overrides/{oid}", call.origin);
-    Ok(redirect_response(&loc))
+    Ok(crate::redirect::found(&loc))
 }
 
 /// Deserialize `params[:assignment_overrides]` matching `Api::V1::AssignmentOverride#deserialize_overrides`.
