@@ -40,6 +40,7 @@ mod rubric;
 mod rubric_association;
 mod live_assessment;
 pub mod wiki_page;
+pub mod modules_facts;
 
 pub use overrides::{Applies, PermContext};
 pub use rules::{Model, ObjKey, Rule};
