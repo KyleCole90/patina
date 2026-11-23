@@ -1,0 +1,1652 @@
+//! `GroupCategoriesController` handlers (`app/controllers/group_categories_controller.rb`).
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_db::groups_collab_store::{
+    self as gdb, GroupCategoryRow, GroupRow, NewGroup, NewGroupCategory, UpdateGroup,
+};
+use canvas_db::serializer_rows as sdb;
+use canvas_flags::Target;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use chrono::{DateTime, NaiveDateTime, Utc};
+use serde_json::{Map, Value, json};
+
+use super::{
+    ActionCat, ContextObj, GRANULAR_MANAGE_GROUPS, GRANULAR_MANAGE_TAGS, Outcome,
+    account_allows_diff_tags, api_prologue, check_context_english, feature_enabled, find_account,
+    find_course, find_group_category, generate_uuid, load_context_obj, local_id, paginate_slice,
+    params_array, random_u64, render_categories_json, render_groups_json, render_users_with_extras,
+    strip_ext, viewer_id,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::routes::courses::{Perm, accept_language, unauthorized};
+
+const MAX_BULK_ACTIONS: usize = 50;
+
+pub async fn course_index(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        index_action(call, ContextInput::Course(course_id), lang)
+    })
+    .await
+}
+
+pub async fn account_index(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        index_action(call, ContextInput::Account(account_id), lang)
+    })
+    .await
+}
+
+enum ContextInput {
+    Course(String),
+    Account(String),
+}
+
+async fn index_action(call: Call, input: ContextInput, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let (ctx, raw_id) = match input {
+        ContextInput::Course(raw) => match find_course(&call, &raw).await? {
+            Ok(c) => (ContextObj::Course(c), raw),
+            Err(res) => return Ok(res),
+        },
+        ContextInput::Account(raw) => match find_account(&call, &raw).await? {
+            Ok(a) => (ContextObj::Account(a), raw),
+            Err(res) => return Ok(res),
+        },
+    };
+    check_context_english(&call, &ctx).await?;
+    let me = viewer_id(&call);
+    let pool = call.ctx.app.db.default_pool();
+
+    let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
+    let (can_view_groups, can_view_tags) = perm
+        .ask(|p| {
+            (
+                ctx.grants_any(p, me.map(UserId), GRANULAR_MANAGE_GROUPS),
+                ctx.grants_any(p, me.map(UserId), GRANULAR_MANAGE_TAGS),
+            )
+        })
+        .await?;
+    if !can_view_groups && !can_view_tags {
+        return Ok(unauthorized(&call));
+    }
+
+    let state = match call.params.get("collaboration_state") {
+        Some(s) if !s.is_empty() => s.to_ascii_lowercase(),
+        _ => "collaborative".to_string(),
+    };
+    let non_collab_filter: Option<bool> = match state.as_str() {
+        "collaborative" => {
+            if !can_view_groups {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "user not authorized to perform that action"}),
+                )));
+            }
+            Some(false)
+        }
+        "non_collaborative" => {
+            if !can_view_tags {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::FORBIDDEN,
+                    json!({"error": "Unauthorized to view non-collaborative group categories"}),
+                )));
+            }
+            Some(true)
+        }
+        "all" => {
+            if can_view_groups && can_view_tags {
+                None
+            } else if can_view_groups {
+                Some(false)
+            } else {
+                Some(true)
+            }
+        }
+        _ => {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"error": "Invalid collaboration_state parameter"}),
+            )));
+        }
+    };
+
+    let categories =
+        gdb::list_context_group_categories(pool, ctx.kind(), ctx.id(), non_collab_filter).await?;
+    let (stem, _) = strip_ext(&raw_id);
+    let base_path = match &ctx {
+        ContextObj::Course(_) => format!("/api/v1/courses/{stem}/group_categories"),
+        ContextObj::Account(_) => format!("/api/v1/accounts/{stem}/group_categories"),
+    };
+    let (page_cats, link) = paginate_slice(&call, &base_path, &categories)?;
+
+    let mut includes = vec!["progress_url".to_string()];
+    includes.extend(params_array(&call, "includes"));
+
+    let rendered = render_categories_json(&call, page_cats, &includes).await?;
+    let arr = rendered.into_iter().map(Value::Object).collect();
+    Ok(api::with_link(call.json(Value::Array(arr)), &link))
+}
+
+pub async fn show(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| show_action(call, cat_id, lang)).await
+}
+
+async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let cat = match find_group_category(&call, &raw_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+        return Err(Fallback("group category without context"));
+    };
+    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    check_context_english(&call, &ctx).await?;
+    let me = viewer_id(&call);
+    let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, me.map(UserId), ActionCat::View.rights(cat.non_collaborative)))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let mut includes = vec!["progress_url".to_string()];
+    includes.extend(params_array(&call, "includes"));
+    let mut rendered = render_categories_json(&call, &[cat], &includes).await?;
+    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+pub async fn groups(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| groups_action(call, cat_id, lang)).await
+}
+
+async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let cat = match find_group_category(&call, &raw_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+        return Err(Fallback("group category without context"));
+    };
+    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    check_context_english(&call, &ctx).await?;
+    let me = viewer_id(&call);
+    let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, me.map(UserId), ActionCat::View.rights(cat.non_collaborative)))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let list = gdb::list_category_groups(pool, cat.id).await?;
+    let (stem, _) = strip_ext(&raw_id);
+    let base_path = format!("/api/v1/group_categories/{stem}/groups");
+    let (page_groups, link) = paginate_slice(&call, &base_path, &list)?;
+    let rendered = render_groups_json(&call, page_groups, &[], false, None).await?;
+    let arr = rendered.into_iter().map(Value::Object).collect();
+    Ok(api::with_link(call.json(Value::Array(arr)), &link))
+}
+
+pub async fn users(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| users_action(call, cat_id, lang)).await
+}
+
+async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if call.params.get("search_term").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("UserSearch.for_user_in_context"));
+    }
+    let cat = match find_group_category(&call, &raw_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+        return Err(Fallback("group category without context"));
+    };
+    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    check_context_english(&call, &ctx).await?;
+    let me = viewer_id(&call);
+    let pool = call.ctx.app.db.default_pool();
+
+    let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
+    let (base_ok, manage_tags_ok, read_roster, admin) = perm
+        .ask(|p| {
+            let base_ok = match &ctx {
+                ContextObj::Course(_) => ctx.grants(p, me.map(UserId), "read_roster"),
+                ContextObj::Account(_) => ctx.grants(p, me.map(UserId), "read"),
+            };
+            let manage_tags_ok = !cat.non_collaborative
+                || ctx.grants_any(p, me.map(UserId), ActionCat::Manage.rights(true));
+            let read_roster = ctx.grants(p, me.map(UserId), "read_roster");
+            let admin = [
+                "read_as_admin",
+                "view_all_grades",
+                "manage_grades",
+                "manage_students",
+                "allow_course_admin_actions",
+            ]
+            .iter()
+            .any(|r| ctx.grants(p, me.map(UserId), r));
+            (base_ok, manage_tags_ok, read_roster, admin)
+        })
+        .await?;
+    if !base_ok || !manage_tags_ok {
+        return Ok(unauthorized(&call));
+    }
+
+    let exclude_groups = if call.params.boolean("unassigned") {
+        gdb::category_active_group_ids(pool, cat.id).await?
+    } else {
+        vec![]
+    };
+
+    let all_uids = match &ctx {
+        ContextObj::Account(a) => gdb::list_account_user_ids(pool, a.id, &exclude_groups).await?,
+        ContextObj::Course(c) => {
+            // Section visibility matching `Course#users_visible_to`
+            let mut vis = match me {
+                Some(uid) => sdb::visibilities(pool, c.id, uid).await?,
+                None => vec![],
+            };
+            vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+            let limited_to_sections = !vis.is_empty() && vis.iter().all(|v| v.1);
+            let sec_ids: Vec<i64> = vis.iter().map(|v| v.0).collect();
+
+            let (vis_users, vis_sections, active_only) = if !read_roster && !admin {
+                let u: Vec<i64> = vis.iter().filter_map(|v| v.3).chain(me).collect();
+                (Some(u), None, true)
+            } else if limited_to_sections {
+                (None, Some(sec_ids), !admin)
+            } else {
+                (None, None, !admin)
+            };
+            gdb::list_course_category_user_ids(
+                pool,
+                c.id,
+                vis_users.as_deref(),
+                vis_sections.as_deref(),
+                active_only,
+                &exclude_groups,
+            )
+            .await?
+        }
+    };
+
+    let (stem, _) = strip_ext(&raw_id);
+    let base_path = format!("/api/v1/group_categories/{stem}/users");
+    let (page_uids, link) = paginate_slice(&call, &base_path, &all_uids)?;
+
+    let includes = params_array(&call, "include");
+    let excludes = params_array(&call, "exclude");
+
+    // If account context and pseudonym not excluded, fall back (user_json expects course context for admin check)
+    if matches!(ctx, ContextObj::Account(_)) && !excludes.iter().any(|e| e == "pseudonym") {
+        return Err(Fallback("group_categories#users account context with pseudonym"));
+    }
+
+    let group_subs = if includes.iter().any(|i| i == "group_submissions") {
+        if let ContextObj::Course(c) = &ctx {
+            let pairs = gdb::category_submission_ids_by_user(pool, c.id, cat.id, page_uids).await?;
+            let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+            for (uid, sid) in pairs {
+                map.entry(uid).or_default().push(sid);
+            }
+            Some(map)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let body = render_users_with_extras(
+        &call,
+        page_uids,
+        ctx.as_course().map(|c| c.id),
+        &includes,
+        &excludes,
+        group_subs.as_ref(),
+        None,
+    )
+    .await?;
+
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+pub async fn course_create(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, ContextInput::Course(course_id), lang)
+    })
+    .await
+}
+
+pub async fn account_create(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, ContextInput::Account(account_id), lang)
+    })
+    .await
+}
+
+struct ParsedCatParams {
+    name: Option<String>,
+    self_signup: Option<String>,
+    self_signup_end_at: Option<NaiveDateTime>,
+    auto_leader: Option<String>,
+    group_limit: Option<i32>,
+    non_collaborative: bool,
+    create_group_count: Option<i64>,
+    needs_fallback: Option<&'static str>,
+}
+
+fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Result<ParsedCatParams, Fallback> {
+    let p = &call.params;
+    let name = p.get("name").map(str::to_string);
+    let non_collaborative = if is_course {
+        p.boolean("non_collaborative")
+    } else {
+        false
+    };
+
+    // self_signup
+    let raw_ss = p.get("self_signup").map(str::to_ascii_lowercase);
+    let self_signup = match raw_ss.as_deref() {
+        Some("enabled") => Some("enabled".to_string()),
+        Some("restricted") => Some("restricted".to_string()),
+        _ => {
+            if p.boolean("enable_self_signup") {
+                if p.boolean("restrict_self_signup") {
+                    Some("restricted".to_string())
+                } else {
+                    Some("enabled".to_string())
+                }
+            } else {
+                None
+            }
+        }
+    };
+
+    // self_signup_end_at
+    let self_signup_end_at = if is_course && deadline_enabled && self_signup.as_deref() == Some("enabled") {
+        match p.get("self_signup_end_at").filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let dt = DateTime::parse_from_rfc3339(raw)
+                    .map(|d| d.with_timezone(&Utc).naive_utc())
+                    .map_err(|_| Fallback("non-RFC3339 self_signup_end_at"))?;
+                Some(dt)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // auto_leader
+    let auto_leader = if p.has("enable_auto_leader") && !p.boolean("enable_auto_leader") {
+        None
+    } else if p.boolean("enable_auto_leader") {
+        match p.get("auto_leader_type").map(str::to_ascii_lowercase).as_deref() {
+            Some("first") => Some("first".to_string()),
+            Some("random") => Some("random".to_string()),
+            _ => return Err(Fallback("invalid auto_leader_type")),
+        }
+    } else {
+        match p.get("auto_leader").map(str::to_ascii_lowercase).as_deref() {
+            Some("first") => Some("first".to_string()),
+            Some("random") => Some("random".to_string()),
+            _ => None,
+        }
+    };
+
+    let group_limit = match p.get("group_limit").filter(|s| !s.is_empty()) {
+        Some(s) => Some(api::paginate::ruby_to_i(s) as i32),
+        None => None,
+    };
+
+    let split_enabled = p.get("split_groups") != Some("0");
+    let split_by_member = p.get("split_groups") == Some("2");
+    let split_by_group = p.get("split_groups") == Some("1");
+    let raw_create_count = p.get("create_group_count").map(api::paginate::ruby_to_i).unwrap_or(0);
+    let raw_split_count = p.get("split_group_count").map(api::paginate::ruby_to_i);
+    let raw_member_count = p.get("create_group_member_count").map(api::paginate::ruby_to_i).unwrap_or(0);
+
+    let create_group_count = if !is_course {
+        None
+    } else if self_signup.is_some() {
+        (raw_create_count > 0).then_some(raw_create_count)
+    } else if !split_enabled || split_by_member {
+        None
+    } else {
+        let c = raw_split_count.unwrap_or(raw_create_count);
+        (c > 0).then_some(c)
+    };
+
+    let create_member_count = if !is_course || self_signup.is_some() || split_by_group || !split_enabled {
+        None
+    } else {
+        (raw_member_count > 0).then_some(raw_member_count)
+    };
+
+    let assign_async = p.boolean("assign_async");
+    let assign_unassigned = is_course
+        && !assign_async
+        && self_signup.is_none()
+        && split_enabled
+        && (create_group_count.is_some() || create_member_count.is_some());
+
+    let needs_fallback = if create_member_count.is_some() {
+        Some("group_category create_group_member_count")
+    } else if assign_unassigned {
+        Some("group_category auto_create_groups with assign_unassigned_members")
+    } else if create_group_count.is_some() {
+        // ActiveSupport singularize + auto_create_groups: delegate to Rails for exact singularization
+        Some("group_category create_group_count singularization")
+    } else if p.boolean("group_by_section") {
+        Some("group_category group_by_section")
+    } else {
+        None
+    };
+
+    Ok(ParsedCatParams {
+        name,
+        self_signup,
+        self_signup_end_at,
+        auto_leader,
+        group_limit,
+        non_collaborative,
+        create_group_count,
+        needs_fallback,
+    })
+}
+
+async fn create_action(call: Call, input: ContextInput, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let ctx = match input {
+        ContextInput::Course(raw) => match find_course(&call, &raw).await? {
+            Ok(c) => ContextObj::Course(c),
+            Err(res) => return Ok(res),
+        },
+        ContextInput::Account(raw) => match find_account(&call, &raw).await? {
+            Ok(a) => ContextObj::Account(a),
+            Err(res) => return Ok(res),
+        },
+    };
+    check_context_english(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+
+    // Matches `determine_non_collaborative_status_from_params`
+    let auth_non_collab = matches!(
+        call.params.get("category[non_collaborative]"),
+        Some("1" | "true")
+    );
+    let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+    let (allowed, can_manage_sis) = perm
+        .ask(|p| {
+            let u = Some(UserId(me));
+            (
+                ctx.grants_any(p, u, ActionCat::Add.rights(auth_non_collab)),
+                p.grants(p.account(AccountId(ctx.root_account_id())), u, "manage_sis"),
+            )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let deadline_enabled = match &ctx {
+        ContextObj::Course(c) => feature_enabled(&call, Target::Account(c.account_id), "self_signup_deadline").await?,
+        ContextObj::Account(_) => false,
+    };
+    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled)?;
+    if let Some(why) = parsed.needs_fallback {
+        return Err(Fallback(why));
+    }
+
+    // Validations matching `app/models/group_category.rb`
+    let name = parsed.name.as_deref().unwrap_or("");
+    if name.trim().is_empty() || name.chars().count() > 255 {
+        return Err(Fallback("group_category validation error (name)"));
+    }
+    if !parsed.non_collaborative {
+        let reserved = match &ctx {
+            ContextObj::Course(_) => matches!(name, "Student Groups" | "Imported Groups"),
+            ContextObj::Account(_) => matches!(name, "Communities" | "Imported Groups"),
+        };
+        if reserved || gdb::category_name_in_use(pool, ctx.kind(), ctx.id(), name, 0).await? {
+            return Err(Fallback("group_category validation error (reserved/duplicate name)"));
+        }
+    } else if gdb::count_course_diff_tags(pool, ctx.id()).await? >= 40 {
+        return Err(Fallback("group_category validation error (tag limit)"));
+    }
+    if parsed.group_limit.is_some_and(|l| l <= 1) {
+        return Err(Fallback("group_category validation error (group_limit)"));
+    }
+    if parsed.self_signup.is_some() && ctx.as_course().is_none() {
+        return Err(Fallback("group_category validation error (account self_signup)"));
+    }
+
+    let sis_id = call.params.get("sis_group_category_id").filter(|s| !s.is_empty());
+    if sis_id.is_some() && !can_manage_sis {
+        // Note: in Rails, `@group_category.save` runs BEFORE checking `sis_group_category_id`!
+        // Falling back preserves Rails' exact side effect if a spec checks DB after 401.
+        return Err(Fallback("group_category create unauthorized sis_group_category_id"));
+    }
+    if let Some(sis) = sis_id {
+        if gdb::category_sis_id_exists(pool, ctx.root_account_id(), sis, None).await? {
+            return Err(Fallback("group_category sis_source_id uniqueness"));
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let cat = gdb::insert_group_category(
+        &mut tx,
+        &NewGroupCategory {
+            context_type: ctx.kind(),
+            context_id: ctx.id(),
+            name,
+            role: None,
+            self_signup: parsed.self_signup.as_deref(),
+            self_signup_end_at: parsed.self_signup_end_at,
+            group_limit: parsed.group_limit,
+            auto_leader: parsed.auto_leader.as_deref(),
+            root_account_id: ctx.root_account_id(),
+            sis_source_id: sis_id,
+            non_collaborative: parsed.non_collaborative,
+            now,
+        },
+    )
+    .await?;
+    tx.commit().await?;
+
+    let mut includes = vec![
+        "unassigned_users_count".to_string(),
+        "groups_count".to_string(),
+    ];
+    includes.extend(params_array(&call, "includes"));
+    let mut rendered = render_categories_json(&call, &[cat], &includes).await?;
+    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+pub async fn update(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| update_action(call, cat_id, lang)).await
+}
+
+async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if call.params.has("sis_group_category_id") {
+        return Err(Fallback("group_category update with sis_group_category_id"));
+    }
+    let cat = match find_group_category(&call, &raw_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+        return Err(Fallback("group category without context"));
+    };
+    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    check_context_english(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+
+    let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Manage.rights(cat.non_collaborative)))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let deadline_enabled = match &ctx {
+        ContextObj::Course(c) => feature_enabled(&call, Target::Account(c.account_id), "self_signup_deadline").await?,
+        ContextObj::Account(_) => false,
+    };
+    let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled)?;
+    if let Some(why) = parsed.needs_fallback {
+        return Err(Fallback(why));
+    }
+
+    // If changing self_signup to "restricted", check has_heterogenous_group?
+    if parsed.self_signup.as_deref() == Some("restricted")
+        && cat.self_signup.as_deref() != Some("restricted")
+    {
+        return Err(Fallback("group_category update restricted self_signup heterogeneity check"));
+    }
+    if parsed.self_signup.is_some()
+        && ctx.as_course().is_none()
+        && cat.role.as_deref() != Some("communities")
+    {
+        return Err(Fallback("group_category validation error (account self_signup)"));
+    }
+    if parsed.group_limit.is_some_and(|l| l <= 1) {
+        return Err(Fallback("group_category validation error (group_limit)"));
+    }
+
+    let effective_name = parsed
+        .name
+        .as_deref()
+        .or(cat.name.as_deref())
+        .unwrap_or("");
+    if effective_name.trim().is_empty() || effective_name.chars().count() > 255 {
+        return Err(Fallback("group_category validation error (name)"));
+    }
+    if !cat.non_collaborative && parsed.name.is_some() && parsed.name.as_deref() != cat.name.as_deref() {
+        let reserved = match &ctx {
+            ContextObj::Course(_) => matches!(effective_name, "Student Groups" | "Imported Groups"),
+            ContextObj::Account(_) => matches!(effective_name, "Communities" | "Imported Groups"),
+        };
+        if reserved || gdb::category_name_in_use(pool, ctx.kind(), ctx.id(), effective_name, cat.id).await? {
+            return Err(Fallback("group_category validation error (reserved/duplicate name)"));
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let updated = gdb::update_group_category(
+        &mut tx,
+        cat.id,
+        Some(effective_name),
+        parsed.self_signup.as_deref(),
+        parsed.self_signup_end_at,
+        parsed.group_limit,
+        parsed.auto_leader.as_deref(),
+        None,
+        now,
+    )
+    .await?;
+    if parsed.group_limit != cat.group_limit {
+        gdb::update_category_groups_max_membership(&mut tx, cat.id, parsed.group_limit).await?;
+    }
+    tx.commit().await?;
+
+    let mut includes = vec!["progress_url".to_string()];
+    includes.extend(params_array(&call, "includes"));
+    let mut rendered = render_categories_json(&call, &[updated], &includes).await?;
+    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+pub async fn destroy(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| destroy_action(call, cat_id, lang)).await
+}
+
+async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let cat = match find_group_category(&call, &raw_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+        return Err(Fallback("group category without context"));
+    };
+    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    check_context_english(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+
+    let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Delete.rights(cat.non_collaborative)))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let protected = cat
+        .role
+        .as_deref()
+        .is_some_and(|r| !r.is_empty() && r != "imported");
+    if protected {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({"status": "unauthorized"}),
+        )));
+    }
+
+    if cat.non_collaborative {
+        let group_ids = gdb::category_active_group_ids(pool, cat.id).await?;
+        for gid in group_ids {
+            if gdb::active_group_overrides_exist(pool, gid).await? {
+                return Err(Fallback("non-collaborative category destroy with active overrides"));
+            }
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let deleted = gdb::soft_delete_group_category(&mut tx, cat.id, now).await?;
+    gdb::touch_context(&mut tx, ctx.kind(), ctx.id(), now).await?;
+    tx.commit().await?;
+
+    let mut rendered = render_categories_json(&call, &[deleted], &[]).await?;
+    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+pub async fn bulk_manage_differentiation_tag(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        bulk_manage_action(call, course_id, lang)
+    })
+    .await
+}
+
+async fn bulk_manage_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let ctx = ContextObj::Course(course);
+    check_context_english(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+
+    let Some(Param::Hash(ops)) = call.params.value("operations") else {
+        return Err(Fallback("bulk_manage missing operations param"));
+    };
+    let list_of = |key: &str| -> Vec<&Param> {
+        match ops.get(key) {
+            Some(Param::List(v)) => v.iter().collect(),
+            _ => vec![],
+        }
+    };
+    let create_ops = list_of("create");
+    let update_ops = list_of("update");
+    let delete_ops = list_of("delete");
+
+    if create_ops.len() + update_ops.len() + delete_ops.len() > MAX_BULK_ACTIONS {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({"errors": format!("You can only perform a maximum of {MAX_BULK_ACTIONS} operations at a time.")}),
+        )));
+    }
+
+    let Some(Param::Hash(gc_map)) = call.params.value("group_category") else {
+        return Err(Fallback("bulk_manage missing group_category param"));
+    };
+    let gc_id_raw = gc_map.get("id").and_then(Param::text).filter(|s| !s.is_empty());
+    let gc_name = gc_map.get("name").and_then(Param::text).filter(|s| !s.is_empty());
+
+    let existing_cat = if let Some(raw_id) = gc_id_raw {
+        let cat = match find_group_category(&call, raw_id).await? {
+            Ok(c) => c,
+            Err(res) => return Ok(res),
+        };
+        if !cat.non_collaborative {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"errors": "This endpoint only works for Differentiation Tags"}),
+            )));
+        }
+        if cat.context_type.as_deref() != Some("Course") || cat.context_id != Some(ctx.id()) {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({"errors": "GroupCategory not part of the course"}),
+            )));
+        }
+        Some(cat)
+    } else {
+        None
+    };
+
+    let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+    let (can_add, can_manage, can_delete) = perm
+        .ask(|p| {
+            let u = Some(UserId(me));
+            (
+                ctx.grants(p, u, "manage_tags_add"),
+                ctx.grants(p, u, "manage_tags_manage"),
+                ctx.grants(p, u, "manage_tags_delete"),
+            )
+        })
+        .await?;
+    if (!create_ops.is_empty() && !can_add)
+        || (!update_ops.is_empty() && !can_manage)
+        || (!delete_ops.is_empty() && !can_delete)
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    // Validate all ops up front; fall back on validation/not-found errors to match Rails' exact message
+    if existing_cat.is_none() {
+        if gc_name.is_none_or(|n| n.trim().is_empty() || n.chars().count() > 255) {
+            return Err(Fallback("bulk_manage validation error (category name)"));
+        }
+    }
+    let current_total_tags = gdb::count_course_diff_tags(pool, ctx.id()).await?;
+    let current_cat_tags = match &existing_cat {
+        Some(c) => gdb::count_active_non_collab_in_category(pool, c.id).await?,
+        None => 0,
+    };
+    let projected_cat_tags = current_cat_tags - delete_ops.len() as i64 + create_ops.len() as i64;
+    let projected_total = current_total_tags - delete_ops.len() as i64 + create_ops.len() as i64;
+    if projected_cat_tags > 10 || projected_total > 40 {
+        return Err(Fallback("bulk_manage tag limit validation error"));
+    }
+
+    // Check if any group to delete has active assignment overrides
+    let mut delete_ids = Vec::with_capacity(delete_ops.len());
+    for op in &delete_ops {
+        let Some(raw) = op.get("id").and_then(Param::text) else {
+            return Err(Fallback("bulk_manage delete missing id"));
+        };
+        let gid = local_id(raw)?;
+        if gdb::active_group_overrides_exist(pool, gid).await? {
+            return Err(Fallback("bulk_manage delete group with active overrides"));
+        }
+        delete_ids.push(gid);
+    }
+
+    let mut create_names = Vec::with_capacity(create_ops.len());
+    for op in &create_ops {
+        let Some(name) = op.get("name").and_then(Param::text) else {
+            return Err(Fallback("bulk_manage create missing name"));
+        };
+        if name.trim().is_empty() || name.chars().count() > 255 {
+            return Err(Fallback("bulk_manage create invalid name"));
+        }
+        create_names.push(name.to_string());
+    }
+
+    let mut update_pairs = Vec::with_capacity(update_ops.len());
+    for op in &update_ops {
+        let Some(raw) = op.get("id").and_then(Param::text) else {
+            return Err(Fallback("bulk_manage update missing id"));
+        };
+        let Some(name) = op.get("name").and_then(Param::text) else {
+            return Err(Fallback("bulk_manage update missing name"));
+        };
+        if name.trim().is_empty() || name.chars().count() > 255 {
+            return Err(Fallback("bulk_manage update invalid name"));
+        }
+        update_pairs.push((local_id(raw)?, name.to_string()));
+    }
+
+    // Verify existing groups belong to category before opening tx
+    if let Some(cat) = &existing_cat {
+        let cat_groups: HashSet<i64> = gdb::list_category_groups(pool, cat.id)
+            .await?
+            .into_iter()
+            .map(|g| g.id)
+            .collect();
+        for &gid in &delete_ids {
+            if !cat_groups.contains(&gid) {
+                return Err(Fallback("bulk_manage delete group not found"));
+            }
+        }
+        for (gid, _) in &update_pairs {
+            if !cat_groups.contains(gid) {
+                return Err(Fallback("bulk_manage update group not found"));
+            }
+        }
+    } else if !delete_ids.is_empty() || !update_pairs.is_empty() {
+        return Err(Fallback("bulk_manage delete/update on new category"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let cat = match existing_cat {
+        None => {
+            gdb::insert_group_category(
+                &mut tx,
+                &NewGroupCategory {
+                    context_type: "Course",
+                    context_id: ctx.id(),
+                    name: gc_name.unwrap(),
+                    role: None,
+                    self_signup: None,
+                    self_signup_end_at: None,
+                    group_limit: None,
+                    auto_leader: None,
+                    root_account_id: ctx.root_account_id(),
+                    sis_source_id: None,
+                    non_collaborative: true,
+                    now,
+                },
+            )
+            .await?
+        }
+        Some(c) => {
+            if let Some(new_name) = gc_name {
+                if Some(new_name) != c.name.as_deref() {
+                    gdb::update_group_category(
+                        &mut tx,
+                        c.id,
+                        Some(new_name),
+                        c.self_signup.as_deref(),
+                        c.self_signup_end_at,
+                        c.group_limit,
+                        c.auto_leader.as_deref(),
+                        None,
+                        now,
+                    )
+                    .await?
+                } else {
+                    c
+                }
+            } else {
+                c
+            }
+        }
+    };
+
+    let mut deleted = Vec::with_capacity(delete_ids.len());
+    for gid in delete_ids {
+        deleted.push(gdb::soft_delete_group(&mut tx, gid, now).await?);
+    }
+    let mut created = Vec::with_capacity(create_names.len());
+    for name in create_names {
+        let uuid = generate_uuid();
+        created.push(
+            gdb::insert_group(
+                &mut tx,
+                &NewGroup {
+                    name: &name,
+                    description: None,
+                    context_type: "Course",
+                    context_id: ctx.id(),
+                    account_id: ctx.account_id(),
+                    root_account_id: ctx.root_account_id(),
+                    group_category_id: Some(cat.id),
+                    join_level: "invitation_only",
+                    is_public: false,
+                    max_membership: None,
+                    storage_quota: None,
+                    sis_source_id: None,
+                    non_collaborative: true,
+                    uuid: &uuid,
+                    now,
+                },
+            )
+            .await?,
+        );
+    }
+    let mut updated = Vec::with_capacity(update_pairs.len());
+    for (gid, name) in update_pairs {
+        updated.push(
+            gdb::update_group(
+                &mut tx,
+                &UpdateGroup {
+                    id: gid,
+                    name: Some(&name),
+                    description: None,
+                    join_level: None,
+                    is_public: None,
+                    max_membership: None,
+                    storage_quota: None,
+                    avatar_attachment_id: None,
+                    leader_id: None,
+                    group_category_id: None,
+                    sis_source_id: None,
+                    stuck_sis_fields: None,
+                    now,
+                },
+            )
+            .await?,
+        );
+    }
+    tx.commit().await?;
+
+    // Rails renders `{ created: [...group.as_json], updated: [...], deleted: [...], group_category: @group_category.attributes }`
+    let cat_name = cat.name.as_deref();
+    let mut res = Map::new();
+    res.insert(
+        "created".into(),
+        Value::Array(created.iter().map(|g| group_as_json(g, cat_name)).collect()),
+    );
+    res.insert(
+        "updated".into(),
+        Value::Array(updated.iter().map(|g| group_as_json(g, cat_name)).collect()),
+    );
+    res.insert(
+        "deleted".into(),
+        Value::Array(deleted.iter().map(|g| group_as_json(g, cat_name)).collect()),
+    );
+    res.insert("group_category".into(), category_attributes_json(&cat));
+    Ok(call.json(Value::Object(res)))
+}
+
+fn group_as_json(g: &GroupRow, category_name: Option<&str>) -> Value {
+    let mut inner = Map::new();
+    inner.insert("id".into(), json!(g.id));
+    inner.insert("name".into(), json!(g.name));
+    inner.insert("workflow_state".into(), json!(g.workflow_state));
+    inner.insert("created_at".into(), canvas_serializers::time(Some(g.created_at)));
+    inner.insert("updated_at".into(), canvas_serializers::time(Some(g.updated_at)));
+    inner.insert("context_id".into(), json!(g.context_id));
+    inner.insert("context_type".into(), json!(g.context_type));
+    inner.insert("max_membership".into(), json!(g.max_membership));
+    inner.insert("is_public".into(), json!(g.is_public));
+    inner.insert("account_id".into(), json!(g.account_id));
+    inner.insert("wiki_id".into(), json!(g.wiki_id));
+    inner.insert("deleted_at".into(), canvas_serializers::time(g.deleted_at));
+    inner.insert("join_level".into(), json!(g.join_level));
+    inner.insert("default_view".into(), json!(g.default_view));
+    inner.insert("migration_id".into(), Value::Null);
+    inner.insert("storage_quota".into(), json!(g.storage_quota));
+    inner.insert("root_account_id".into(), json!(g.root_account_id));
+    inner.insert("sis_source_id".into(), json!(g.sis_source_id));
+    inner.insert("sis_batch_id".into(), json!(g.sis_batch_id));
+    inner.insert("stuck_sis_fields".into(), json!(g.stuck_sis_fields));
+    inner.insert("group_category_id".into(), json!(g.group_category_id));
+    inner.insert("description".into(), json!(g.description));
+    inner.insert("avatar_attachment_id".into(), json!(g.avatar_attachment_id));
+    inner.insert("leader_id".into(), json!(g.leader_id));
+    inner.insert("lti_context_id".into(), json!(g.lti_context_id));
+    inner.insert("non_collaborative".into(), json!(g.non_collaborative));
+    if let Some(cname) = category_name {
+        inner.insert("group_category".into(), json!(cname));
+    }
+    json!({ "group": inner })
+}
+
+fn category_attributes_json(c: &GroupCategoryRow) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(c.id));
+    m.insert("context_id".into(), json!(c.context_id));
+    m.insert("context_type".into(), json!(c.context_type));
+    m.insert("name".into(), json!(c.name));
+    m.insert("role".into(), json!(c.role));
+    m.insert("deleted_at".into(), canvas_serializers::time(c.deleted_at));
+    m.insert("self_signup".into(), json!(c.self_signup));
+    m.insert("group_limit".into(), json!(c.group_limit));
+    m.insert("auto_leader".into(), json!(c.auto_leader));
+    m.insert("created_at".into(), canvas_serializers::time(c.created_at));
+    m.insert("updated_at".into(), canvas_serializers::time(c.updated_at));
+    m.insert("sis_source_id".into(), json!(c.sis_source_id));
+    m.insert("root_account_id".into(), json!(c.root_account_id));
+    m.insert("sis_batch_id".into(), json!(c.sis_batch_id));
+    m.insert("non_collaborative".into(), json!(c.non_collaborative));
+    m.insert("self_signup_end_at".into(), canvas_serializers::time(c.self_signup_end_at));
+    Value::Object(m)
+}
+
+pub async fn clone_with_name(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| clone_with_name_action(call, cat_id, lang)).await
+}
+
+async fn clone_with_name_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let cat = match find_group_category(&call, &raw_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+        return Err(Fallback("group category without context"));
+    };
+    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    check_context_english(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+
+    let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Add.rights(cat.non_collaborative)))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let name = call.params.get("name").unwrap_or("");
+    if name.trim().is_empty() || name.chars().count() > 255 {
+        return Err(Fallback("clone_with_name validation error (name)"));
+    }
+    if !cat.non_collaborative {
+        let reserved = match &ctx {
+            ContextObj::Course(_) => matches!(name, "Student Groups" | "Imported Groups"),
+            ContextObj::Account(_) => matches!(name, "Communities" | "Imported Groups"),
+        };
+        if reserved || gdb::category_name_in_use(pool, ctx.kind(), ctx.id(), name, 0).await? {
+            return Err(Fallback("clone_with_name validation error (duplicate/reserved)"));
+        }
+    }
+
+    let groups = gdb::list_category_groups(pool, cat.id).await?;
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let new_cat = gdb::insert_group_category(
+        &mut tx,
+        &NewGroupCategory {
+            context_type: ctx.kind(),
+            context_id: ctx.id(),
+            name,
+            role: cat.role.as_deref(),
+            self_signup: cat.self_signup.as_deref(),
+            self_signup_end_at: cat.self_signup_end_at,
+            group_limit: cat.group_limit,
+            auto_leader: cat.auto_leader.as_deref(),
+            root_account_id: cat.root_account_id,
+            sis_source_id: None,
+            non_collaborative: cat.non_collaborative,
+            now,
+        },
+    )
+    .await?;
+
+    for g in &groups {
+        let uuid = generate_uuid();
+        let new_g = gdb::insert_group(
+            &mut tx,
+            &NewGroup {
+                name: g.name.as_deref().unwrap_or(""),
+                description: g.description.as_deref(),
+                context_type: &g.context_type,
+                context_id: g.context_id,
+                account_id: g.account_id,
+                root_account_id: g.root_account_id,
+                group_category_id: Some(new_cat.id),
+                join_level: g.join_level.as_deref().unwrap_or("invitation_only"),
+                is_public: g.is_public.unwrap_or(false),
+                max_membership: g.max_membership,
+                storage_quota: g.storage_quota,
+                sis_source_id: None,
+                non_collaborative: g.non_collaborative,
+                uuid: &uuid,
+                now,
+            },
+        )
+        .await?;
+        let mems = gdb::list_group_memberships(pool, g.id, &["accepted", "invited", "requested"]).await?;
+        for m in &mems {
+            let gm_uuid = generate_uuid();
+            let ws = if new_cat.role.as_deref() == Some("communities") {
+                m.workflow_state.as_str()
+            } else {
+                "accepted"
+            };
+            gdb::insert_group_membership(
+                &mut tx,
+                new_g.id,
+                m.user_id,
+                ws,
+                m.moderator.unwrap_or(false),
+                new_g.root_account_id,
+                &gm_uuid,
+                now,
+            )
+            .await?;
+        }
+        if let Some(al) = new_cat.auto_leader.as_deref() {
+            gdb::sync_group_leadership(&mut tx, new_g.id, Some(al), random_u64(), now).await?;
+        } else if let Some(lid) = g.leader_id {
+            gdb::update_group(
+                &mut tx,
+                &UpdateGroup {
+                    id: new_g.id,
+                    name: None,
+                    description: None,
+                    join_level: None,
+                    is_public: None,
+                    max_membership: None,
+                    storage_quota: None,
+                    avatar_attachment_id: None,
+                    leader_id: Some(Some(lid)),
+                    group_category_id: None,
+                    sis_source_id: None,
+                    stuck_sis_fields: None,
+                    now,
+                },
+            )
+            .await?;
+        }
+    }
+    tx.commit().await?;
+
+    // Rails `render json: new_group_category` wraps with `{"group_category": {...}}`
+    Ok(call.json(json!({ "group_category": category_attributes_json(&new_cat) })))
+}
+
+pub async fn assign_unassigned_members(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| assign_action(call, cat_id, lang)).await
+}
+
+async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let cat = match find_group_category(&call, &raw_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+        return Err(Fallback("group category without context"));
+    };
+    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    check_context_english(&call, &ctx).await?;
+    let me = viewer_id(&call).expect("require_user");
+
+    let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Manage.rights(cat.non_collaborative)))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    if cat.role.as_deref() == Some("student_organized") {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
+    }
+    if ctx.as_course().is_some() && cat.self_signup.as_deref() == Some("restricted") {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
+    }
+
+    // Async delayed job or by_section or actual distribution (broadcast notifications + SubmissionLifecycleManager)
+    if !call.params.boolean("sync") {
+        return Err(Fallback("assign_unassigned_members async delayed job"));
+    }
+    if call.params.boolean("group_by_section") {
+        return Err(Fallback("assign_unassigned_members group_by_section"));
+    }
+    // Sync distribution enqueues broadcast notifications per member & calls SubmissionLifecycleManager
+    Err(Fallback("assign_unassigned_members sync distribution notifications"))
+}
+
+pub async fn export(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| export_action(call, cat_id, lang)).await
+}
+
+async fn export_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let cat = match find_group_category(&call, &raw_id).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+        return Err(Fallback("group category without context"));
+    };
+    if ct != "Course" {
+        return Err(Fallback("group_category export for non-Course"));
+    }
+    let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    check_context_english(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+
+    let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+    let (allowed, include_sis) = perm
+        .ask(|p| {
+            let u = Some(UserId(me));
+            (
+                ctx.grants_any(p, u, ActionCat::Manage.rights(cat.non_collaborative)),
+                ctx.grants_any(p, u, &["read_sis", "manage_sis"]),
+            )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let sections: HashMap<i64, String> = gdb::course_section_names(pool, cid)
+        .await?
+        .into_iter()
+        .collect();
+    let students = gdb::export_course_students(pool, cid).await?;
+    let gms = gdb::export_category_memberships(pool, cat.id).await?;
+    let groups_exist = !gms.is_empty();
+    let gms_by_user: HashMap<i64, _> = gms.into_iter().map(|gm| (gm.user_id, gm)).collect();
+
+    let uids: Vec<i64> = students.iter().map(|s| s.id).collect();
+    let pseudonyms = load_trusted_pseudonyms(pool, &uids, ctx.root_account_id(), &students).await?;
+
+    let mut csv = String::new();
+    let mut header_row: Vec<&str> = vec!["name", "canvas_user_id"];
+    if include_sis {
+        header_row.push("user_id");
+    }
+    header_row.extend(["login_id", "sections", "group_name"]);
+    if groups_exist {
+        header_row.push("canvas_group_id");
+        if include_sis {
+            header_row.push("group_id");
+        }
+    }
+    write_csv_row(&mut csv, &header_row);
+
+    for s in &students {
+        let mut row: Vec<String> = Vec::with_capacity(8);
+        row.push(s.sortable_name.clone().unwrap_or_default());
+        row.push(s.id.to_string());
+        let p = pseudonyms.get(&s.id);
+        if include_sis {
+            row.push(p.and_then(|x| x.sis_user_id.clone()).unwrap_or_default());
+        }
+        row.push(p.map(|x| x.unique_id.clone()).unwrap_or_default());
+        let sec_names: Vec<&str> = s
+            .course_section_ids
+            .iter()
+            .filter_map(|sid| sections.get(sid).map(String::as_str))
+            .collect();
+        row.push(to_sentence(&sec_names));
+        let gm = gms_by_user.get(&s.id);
+        row.push(gm.and_then(|g| g.group_name.clone()).unwrap_or_default());
+        if groups_exist {
+            row.push(gm.map(|g| g.group_id.to_string()).unwrap_or_default());
+            if include_sis {
+                row.push(gm.and_then(|g| g.group_sis_source_id.clone()).unwrap_or_default());
+            }
+        }
+        let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+        write_csv_row(&mut csv, &refs);
+    }
+
+    let filename = format!("{}.csv", cat.name.as_deref().unwrap_or("export"));
+    Ok(csv_response(csv, &filename))
+}
+
+pub async fn export_tags(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| export_tags_action(call, course_id, lang)).await
+}
+
+async fn export_tags_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let ctx = ContextObj::Course(course.clone());
+    check_context_english(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+
+    let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+    let (allowed, include_sis) = perm
+        .ask(|p| {
+            let u = Some(UserId(me));
+            (
+                ctx.grants_any(p, u, ActionCat::Manage.rights(true)),
+                ctx.grants_any(p, u, &["read_sis", "manage_sis"]),
+            )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    if !account_allows_diff_tags(&call, course.account_id).await? {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({"status": "unauthorized"}),
+        )));
+    }
+
+    let students = gdb::export_course_students(pool, course.id).await?;
+    let gms = gdb::export_course_tag_memberships(pool, course.id).await?;
+    let mut gms_by_user: HashMap<i64, Vec<_>> = HashMap::new();
+    for gm in gms {
+        gms_by_user.entry(gm.user_id).or_default().push(gm);
+    }
+    let uids: Vec<i64> = students.iter().map(|s| s.id).collect();
+    let pseudonyms = load_trusted_pseudonyms(pool, &uids, ctx.root_account_id(), &students).await?;
+
+    let mut csv = String::new();
+    let mut header_row: Vec<&str> = vec!["name", "canvas_user_id"];
+    if include_sis {
+        header_row.push("user_id");
+    }
+    header_row.extend(["login_id", "tag_name", "canvas_tag_id"]);
+    if include_sis {
+        header_row.push("tag_id");
+    }
+    header_row.extend(["tag_set_name", "canvas_tag_set_id"]);
+    if include_sis {
+        header_row.push("tag_set_id");
+    }
+    write_csv_row(&mut csv, &header_row);
+
+    for s in &students {
+        let p = pseudonyms.get(&s.id);
+        let list = gms_by_user.get(&s.id).map(Vec::as_slice).unwrap_or(&[]);
+        if list.is_empty() {
+            let mut row: Vec<String> = vec![
+                s.sortable_name.clone().unwrap_or_default(),
+                s.id.to_string(),
+            ];
+            if include_sis {
+                row.push(p.and_then(|x| x.sis_user_id.clone()).unwrap_or_default());
+            }
+            row.push(p.map(|x| x.unique_id.clone()).unwrap_or_default());
+            let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+            write_csv_row(&mut csv, &refs);
+        } else {
+            for gm in list {
+                let mut row: Vec<String> = vec![
+                    s.sortable_name.clone().unwrap_or_default(),
+                    s.id.to_string(),
+                ];
+                if include_sis {
+                    row.push(p.and_then(|x| x.sis_user_id.clone()).unwrap_or_default());
+                }
+                row.push(p.map(|x| x.unique_id.clone()).unwrap_or_default());
+                row.push(gm.group_name.clone().unwrap_or_default());
+                row.push(gm.group_id.to_string());
+                if include_sis {
+                    row.push(gm.group_sis_source_id.clone().unwrap_or_default());
+                }
+                row.push(gm.category_name.clone().unwrap_or_default());
+                row.push(gm.category_id.to_string());
+                if include_sis {
+                    row.push(gm.category_sis_source_id.clone().unwrap_or_default());
+                }
+                let refs: Vec<&str> = row.iter().map(String::as_str).collect();
+                write_csv_row(&mut csv, &refs);
+            }
+        }
+    }
+
+    let filename = format!("{} Tags.csv", course.name.as_deref().unwrap_or("Course"));
+    Ok(csv_response(csv, &filename))
+}
+
+async fn load_trusted_pseudonyms(
+    pool: &canvas_db::PgPool,
+    user_ids: &[i64],
+    root_account_id: i64,
+    students: &[gdb::ExportStudentRow],
+) -> Result<HashMap<i64, sdb::Pseudonym>, Fallback> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id)
+        .unwrap_or(0);
+    let logins = sdb::pseudonyms(pool, user_ids).await?;
+    let mut by_id: HashMap<i64, sdb::Pseudonym> = HashMap::new();
+    let mut by_user: HashMap<i64, Vec<sdb::Pseudonym>> = HashMap::new();
+    for p in logins {
+        by_id.insert(p.id, p.clone());
+        by_user.entry(p.user_id).or_default().push(p);
+    }
+
+    let mut result = HashMap::new();
+    for s in students {
+        let mut chosen = s
+            .sis_pseudonym_id
+            .and_then(|pid| by_id.get(&pid))
+            .filter(|p| p.workflow_state != "deleted")
+            .cloned();
+        if chosen.is_none() {
+            if let Some(list) = by_user.get(&s.id) {
+                let mut live: Vec<&sdb::Pseudonym> = list
+                    .iter()
+                    .filter(|p| p.workflow_state != "deleted")
+                    .collect();
+                live.sort_by_key(|p| (p.sis_user_id.is_none(), p.unique_id.to_lowercase(), p.position));
+                chosen = live
+                    .iter()
+                    .find(|p| p.account_id == root_account_id)
+                    .or_else(|| {
+                        if root_account_id != site_admin {
+                            live.iter().find(|p| p.account_id == site_admin)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| live.first())
+                    .copied()
+                    .cloned();
+            }
+        }
+        if let Some(p) = chosen {
+            result.insert(s.id, p);
+        }
+    }
+    Ok(result)
+}
+
+fn to_sentence(items: &[&str]) -> String {
+    match items.len() {
+        0 => String::new(),
+        1 => items[0].to_string(),
+        2 => format!("{} and {}", items[0], items[1]),
+        n => format!("{}, and {}", items[..n - 1].join(", "), items[n - 1]),
+    }
+}
+
+fn write_csv_row(out: &mut String, fields: &[&str]) {
+    for (i, field) in fields.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        if field.contains([',', '"', '\n', '\r']) {
+            out.push('"');
+            for ch in field.chars() {
+                if ch == '"' {
+                    out.push_str("\"\"");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('"');
+        } else {
+            out.push_str(field);
+        }
+    }
+    out.push('\n');
+}
+
+fn csv_response(body: String, filename: &str) -> Response {
+    let mut res = (StatusCode::OK, body).into_response();
+    res.headers_mut()
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/csv"));
+    let escaped = filename.replace('\\', "\\\\").replace('"', "\\\"");
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{escaped}\"")) {
+        res.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+    }
+    res
+}

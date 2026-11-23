@@ -1,0 +1,873 @@
+//! `CollaborationsController` and `ConferencesController` API handlers.
+
+use std::collections::{BTreeSet, HashMap};
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use canvas_db::groups_collab_store::{
+    self as gdb, CollaborationRow, CollaboratorRow, WebConferenceRow,
+};
+use canvas_db::serializer_rows::{self as sdb, Roster, RosterQuery, Visibility};
+use canvas_flags::Target;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::user::UserArgs;
+use canvas_serializers::{Need, Rows, Unported};
+use serde_json::{Map, Value, json};
+use yaml_rust2::{Yaml, YamlLoader};
+
+use super::{
+    ContextObj, GRANULAR_MANAGE_COURSE_CONTENT, Outcome, api_prologue, check_context_english,
+    course_tab_hidden, feature_enabled, find_course, find_group, is_token_request, local_id,
+    paginate_slice, params_array, proxy_with_reason, strip_ext, viewer_id,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback};
+use crate::routes::courses::{Perm, accept_language, unauthorized, view};
+
+// ---------------------------------------------------------------------------
+// Collaborations
+// ---------------------------------------------------------------------------
+
+async fn check_collaborations_configured(
+    call: &Call,
+    context_type: &str,
+    context_id: i64,
+    account_id: i64,
+) -> Result<bool, Fallback> {
+    if feature_enabled(
+        call,
+        Target::Account(call.ctx.domain_root_account.id),
+        "new_collaborations",
+    )
+    .await?
+    {
+        return Ok(true);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let chain: Vec<i64> = sdb::accounts_with_chain(pool, &[account_id])
+        .await?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    Ok(gdb::any_collaboration_plugin_or_tool(pool, context_type, context_id, &chain).await?)
+}
+
+pub async fn course_potential_collaborators(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        course_potential_collaborators_action(call, course_id, lang)
+    })
+    .await
+}
+
+async fn course_potential_collaborators_action(
+    call: Call,
+    raw_course: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let ctx = ContextObj::Course(course.clone());
+    check_context_english(&call, &ctx).await?;
+    if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
+        return Err(Fallback("collaborations not configured redirect"));
+    }
+
+    let me = viewer_id(&call);
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
+    let (read_roster, admin) = perm
+        .ask(|p| {
+            let rr = ctx.grants(p, me.map(UserId), "read_roster");
+            let adm = [
+                "read_as_admin",
+                "view_all_grades",
+                "manage_grades",
+                "manage_students",
+                "allow_course_admin_actions",
+            ]
+            .iter()
+            .any(|r| ctx.grants(p, me.map(UserId), r));
+            (rr, adm)
+        })
+        .await?;
+    if !read_roster {
+        return Ok(unauthorized(&call));
+    }
+
+    // `course.potential_collaborators_for(@current_user)` = `course.users_visible_to(@current_user).order(:sortable_name)`
+    let mut vis = match me {
+        Some(uid) => sdb::visibilities(pool, course.id, uid).await?,
+        None => vec![],
+    };
+    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+    let limited_to_sections = !vis.is_empty() && vis.iter().all(|v| v.1);
+    let sections: Vec<i64> = vis.iter().map(|v| v.0).collect();
+    let visibility = if limited_to_sections {
+        if admin {
+            Visibility::Sections(sections)
+        } else {
+            Visibility::SectionsLimited(sections)
+        }
+    } else if admin {
+        Visibility::Full
+    } else {
+        Visibility::Limited
+    };
+
+    let all_uids = sdb::roster_page(
+        pool,
+        &RosterQuery {
+            course_id: course.id,
+            roster: Roster::Current,
+            visibility: &visibility,
+            states: None,
+            types: None,
+            user_ids: None,
+            limit: 100_000,
+            offset: 0,
+        },
+    )
+    .await?;
+
+    let base_path = format!("/api/v1/courses/{}/potential_collaborators", course.id);
+    let (page_uids, link) = paginate_slice(&call, &base_path, &all_uids)?;
+    let body = render_collab_users(&call, page_uids, Some(course.id)).await?;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+pub async fn group_potential_collaborators(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        group_potential_collaborators_action(call, group_id, lang)
+    })
+    .await
+}
+
+async fn group_potential_collaborators_action(
+    call: Call,
+    raw_group: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let group = match find_group(&call, &raw_group).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    if !check_collaborations_configured(&call, "Group", group.id, group.account_id).await? {
+        return Err(Fallback("collaborations not configured redirect"));
+    }
+
+    let me = viewer_id(&call);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let (read_roster, is_group_admin) = perm
+        .ask(|p| {
+            let pg = &p.facts.group_facts.groups[&group.id];
+            let rr = p.grants(pg, me.map(UserId), "read_roster");
+            let adm = ["manage_students", "read_sis", "view_user_logins"]
+                .iter()
+                .any(|r| p.grants(pg, me.map(UserId), r));
+            (rr, adm)
+        })
+        .await?;
+    if !read_roster {
+        return Ok(unauthorized(&call));
+    }
+    if is_group_admin && group.context_type != "Course" {
+        return Err(Fallback("group potential_collaborators account group admin"));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let course_id = (group.context_type == "Course").then_some(group.context_id);
+    let all_uids = gdb::group_potential_collaborator_user_ids(pool, group.id, course_id).await?;
+    let base_path = format!("/api/v1/groups/{}/potential_collaborators", group.id);
+    let (page_uids, link) = paginate_slice(&call, &base_path, &all_uids)?;
+
+    // In `potential_collaborators` for a group, `@context` is `@group` (not Course), so
+    // `user_json` calls `user_json_is_admin?(group, me)` and `user_can_read_sis_data?(me, group)`.
+    // For a Course-owned group where group admin/sis matches course admin/sis, pass `course_id`.
+    let body = render_collab_users(&call, page_uids, course_id).await?;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+async fn render_collab_users(
+    call: &Call,
+    user_ids: &[i64],
+    course_id: Option<i64>,
+) -> Result<Vec<Value>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(call);
+    let need = Need {
+        course: course_id,
+        users: user_ids.to_vec(),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut perm = Perm::load(call, &rows.policy_scope(me, call.ctx.domain_root_account.id)).await?;
+    let body = perm
+        .ask(|p| {
+            let v = view(call, p, &rows);
+            user_ids
+                .iter()
+                .map(|&uid| {
+                    v.user_json(&UserArgs {
+                        user: uid,
+                        includes: &[],
+                        course: course_id,
+                        enrollments: None,
+                        excludes: &[],
+                    })
+                    .map(Value::Object)
+                })
+                .collect::<Result<Vec<_>, Unported>>()
+        })
+        .await??;
+    Ok(body)
+}
+
+pub async fn course_collaborations(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        collaborations_api_index(call, CollabContext::Course(course_id), lang)
+    })
+    .await
+}
+
+pub async fn group_collaborations(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        collaborations_api_index(call, CollabContext::Group(group_id), lang)
+    })
+    .await
+}
+
+enum CollabContext {
+    Course(String),
+    Group(String),
+}
+
+async fn collaborations_api_index(
+    call: Call,
+    ctx_in: CollabContext,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if is_token_request(&call) {
+        // `log_api_asset_access` writes `asset_user_accesses` on token requests
+        return Err(Fallback("log_api_asset_access on collaborations#api_index"));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call);
+
+    let (ctx_type, ctx_id, account_id, base_path, can_read, can_manage_content, can_edit, can_delete, can_create) =
+        match ctx_in {
+            CollabContext::Course(raw) => {
+                let course = match find_course(&call, &raw).await? {
+                    Ok(c) => c,
+                    Err(res) => return Ok(res),
+                };
+                let ctx = ContextObj::Course(course.clone());
+                check_context_english(&call, &ctx).await?;
+                if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
+                    return Err(Fallback("collaborations not configured redirect"));
+                }
+                let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
+                let (read, manage, edit, del, create) = perm
+                    .ask(|p| {
+                        (
+                            ctx.grants(p, me.map(UserId), "read"),
+                            ctx.grants_any(p, me.map(UserId), GRANULAR_MANAGE_COURSE_CONTENT),
+                            ctx.grants(p, me.map(UserId), "manage_course_content_edit"),
+                            ctx.grants(p, me.map(UserId), "manage_course_content_delete"),
+                            ctx.grants(p, me.map(UserId), "create_collaborations"),
+                        )
+                    })
+                    .await?;
+                if !read {
+                    return Ok(unauthorized(&call));
+                }
+                if course_tab_hidden(&course, "collaborations")? {
+                    return Err(Fallback("collaborations tab disabled"));
+                }
+                (
+                    "Course",
+                    course.id,
+                    course.account_id,
+                    format!("/api/v1/courses/{}/collaborations", course.id),
+                    read,
+                    manage,
+                    edit,
+                    del,
+                    create,
+                )
+            }
+            CollabContext::Group(raw) => {
+                let group = match find_group(&call, &raw).await? {
+                    Ok(g) => g,
+                    Err(res) => return Ok(res),
+                };
+                if !check_collaborations_configured(&call, "Group", group.id, group.account_id).await? {
+                    return Err(Fallback("collaborations not configured redirect"));
+                }
+                let scope = GroupScope {
+                    users: me.map(UserId).into_iter().collect(),
+                    groups: vec![group.id],
+                    ..Default::default()
+                };
+                let mut perm = Perm::load(&call, &scope).await?;
+                let (read, manage, edit, del, create) = perm
+                    .ask(|p| {
+                        let pg = &p.facts.group_facts.groups[&group.id];
+                        (
+                            p.grants(pg, me.map(UserId), "read"),
+                            GRANULAR_MANAGE_COURSE_CONTENT
+                                .iter()
+                                .any(|r| p.grants(pg, me.map(UserId), r)),
+                            p.grants(pg, me.map(UserId), "manage_course_content_edit"),
+                            p.grants(pg, me.map(UserId), "manage_course_content_delete"),
+                            p.grants(pg, me.map(UserId), "create_collaborations"),
+                        )
+                    })
+                    .await?;
+                if !read {
+                    return Ok(unauthorized(&call));
+                }
+                (
+                    "Group",
+                    group.id,
+                    group.account_id,
+                    format!("/api/v1/groups/{}/collaborations", group.id),
+                    read,
+                    manage,
+                    edit,
+                    del,
+                    create,
+                )
+            }
+        };
+    let _ = (account_id, can_read);
+
+    let list = gdb::list_external_tool_collaborations(
+        pool,
+        ctx_type,
+        ctx_id,
+        me,
+        can_manage_content,
+    )
+    .await?;
+    let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
+
+    let body: Vec<Value> = page_list
+        .iter()
+        .map(|c| collaboration_json(c, me, can_edit, can_delete, can_create))
+        .collect();
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+fn collaboration_json(
+    c: &CollaborationRow,
+    me: Option<i64>,
+    ctx_edit: bool,
+    ctx_delete: bool,
+    ctx_create: bool,
+) -> Value {
+    let update_url = extract_yaml_string(c.data.as_deref(), "updateUrl");
+    let is_author = me.is_some() && c.user_id == me;
+    let can_update = ctx_edit || (is_author && ctx_create);
+    let can_delete = ctx_delete || (is_author && ctx_create);
+
+    let mut m = Map::new();
+    // attribute_whitelist = %w[id collaboration_type document_id user_id context_id context_type url created_at updated_at description title type update_url]
+    m.insert("id".into(), json!(c.id));
+    m.insert("collaboration_type".into(), json!(c.collaboration_type));
+    m.insert("document_id".into(), json!(c.document_id));
+    m.insert("user_id".into(), json!(c.user_id));
+    m.insert("context_id".into(), json!(c.context_id));
+    m.insert("context_type".into(), json!(c.context_type));
+    m.insert("url".into(), json!(c.url));
+    m.insert("created_at".into(), canvas_serializers::time(Some(c.created_at)));
+    m.insert("updated_at".into(), canvas_serializers::time(Some(c.updated_at)));
+    m.insert("description".into(), json!(c.description));
+    m.insert("title".into(), json!(c.title));
+    m.insert("type".into(), json!(c.kind));
+    m.insert("user_name".into(), json!(c.user_name));
+    m.insert("update_url".into(), json!(update_url));
+    m.insert(
+        "permissions".into(),
+        json!({ "update": can_update, "delete": can_delete }),
+    );
+    Value::Object(m)
+}
+
+fn extract_yaml_string(raw: Option<&str>, key: &str) -> Option<String> {
+    let raw = raw?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+    let docs = YamlLoader::load_from_str(raw).ok()?;
+    let Yaml::Hash(map) = docs.first()? else {
+        return None;
+    };
+    map.get(&Yaml::String(key.to_string()))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+pub async fn collaboration_members(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| collaboration_members_action(call, id, lang)).await
+}
+
+async fn collaboration_members_action(
+    call: Call,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let includes = params_array(&call, "include");
+    if includes
+        .iter()
+        .any(|i| i == "collaborator_lti_id" || i == "avatar_image_url")
+    {
+        return Err(Fallback("collaborator_json lti_id or avatar_image_url"));
+    }
+
+    let (stem, _) = strip_ext(&raw_id);
+    let collab_id = local_id(stem)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(collab) = gdb::find_collaboration(pool, collab_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = viewer_id(&call).expect("require_user");
+    let account_id = match collab.context_type.as_str() {
+        "Course" => gdb::find_course(pool, collab.context_id)
+            .await?
+            .ok_or(Fallback("collaboration course missing"))?
+            .account_id,
+        "Group" => gdb::find_group(pool, collab.context_id)
+            .await?
+            .ok_or(Fallback("collaboration group missing"))?
+            .account_id,
+        _ => return Err(Fallback("collaboration unknown context")),
+    };
+    if !check_collaborations_configured(&call, &collab.context_type, collab.context_id, account_id).await? {
+        return Err(Fallback("collaborations not configured redirect"));
+    }
+
+    // `Collaboration#set_policy` for `:read`
+    let is_author = collab.user_id == Some(me);
+    let is_collab = is_author || gdb::user_is_collaborator(pool, collab.id, me).await?;
+    let can_read = if is_collab {
+        true
+    } else {
+        match collab.context_type.as_str() {
+            "Course" => {
+                let scope = GroupScope {
+                    users: vec![UserId(me)],
+                    courses: vec![CourseId(collab.context_id)],
+                    ..Default::default()
+                };
+                let mut perm = Perm::load(&call, &scope).await?;
+                perm.ask(|p| {
+                    let c = &p.facts.courses[&CourseId(collab.context_id)];
+                    p.grants(c, Some(UserId(me)), "manage_course_content_edit")
+                        || p.grants(c, Some(UserId(me)), "manage_course_content_delete")
+                })
+                .await?
+            }
+            "Group" => {
+                let scope = GroupScope {
+                    users: vec![UserId(me)],
+                    groups: vec![collab.context_id],
+                    ..Default::default()
+                };
+                let mut perm = Perm::load(&call, &scope).await?;
+                perm.ask(|p| {
+                    let g = &p.facts.group_facts.groups[&collab.context_id];
+                    p.grants(g, Some(UserId(me)), "manage_course_content_edit")
+                        || p.grants(g, Some(UserId(me)), "manage_course_content_delete")
+                })
+                .await?
+            }
+            _ => false,
+        }
+    };
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let list = gdb::list_collaborators(pool, collab.id).await?;
+    let base_path = format!("/api/v1/collaborations/{}/members", collab.id);
+    let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
+
+    let body: Vec<Value> = page_list.iter().map(collaborator_json).collect();
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+fn collaborator_json(c: &CollaboratorRow) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(c.id));
+    if let Some(gid) = c.group_id {
+        m.insert("type".into(), json!("group"));
+        m.insert("name".into(), json!(c.group_name));
+        m.insert("collaborator_id".into(), json!(gid));
+    } else {
+        m.insert("type".into(), json!("user"));
+        m.insert("name".into(), json!(c.user_sortable_name));
+        m.insert("collaborator_id".into(), json!(c.user_id));
+    }
+    Value::Object(m)
+}
+
+// ---------------------------------------------------------------------------
+// Conferences
+// ---------------------------------------------------------------------------
+
+fn plugin_conference_type_name(plugin_name: &str) -> Option<&'static str> {
+    match plugin_name {
+        "wimba" => Some("Wimba"),
+        "big_blue_button" => Some("BigBlueButton"),
+        "adobe_connect" => Some("AdobeConnect"),
+        "dimdim" => Some("Dimdim"),
+        _ => None,
+    }
+}
+
+pub async fn course_conferences(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        conferences_index_action(call, ConfContext::Course(course_id), lang)
+    })
+    .await
+}
+
+pub async fn group_conferences(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        conferences_index_action(call, ConfContext::Group(group_id), lang)
+    })
+    .await
+}
+
+enum ConfContext {
+    Course(String),
+    Group(String),
+}
+
+async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if is_token_request(&call) {
+        return Err(Fallback("log_api_asset_access on conferences#index"));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+
+    let plugins = gdb::enabled_conference_plugins(pool).await?;
+    let enabled_types: Vec<String> = plugins
+        .iter()
+        .filter_map(|p| plugin_conference_type_name(&p.name).map(str::to_string))
+        .collect();
+    if enabled_types.is_empty() {
+        return Err(Fallback("conferences require_config redirect"));
+    }
+    // BigBlueButton calls external preload_recordings; let Rails handle it if enabled
+    if enabled_types.iter().any(|t| t == "BigBlueButton") {
+        return Err(Fallback("BigBlueButton preload_recordings"));
+    }
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let lti_placement = feature_enabled(
+        &call,
+        Target::Account(site_admin),
+        "conference_selection_lti_placement",
+    )
+    .await?;
+    if lti_placement {
+        return Err(Fallback("conference_selection_lti_placement enabled"));
+    }
+
+    let (ctx_type, ctx_id, base_path, can_manage_content) = match ctx_in {
+        ConfContext::Course(raw) => {
+            let course = match find_course(&call, &raw).await? {
+                Ok(c) => c,
+                Err(res) => return Ok(res),
+            };
+            let ctx = ContextObj::Course(course.clone());
+            check_context_english(&call, &ctx).await?;
+            let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+            let (read, manage) = perm
+                .ask(|p| {
+                    (
+                        ctx.grants(p, Some(UserId(me)), "read"),
+                        ctx.grants_any(p, Some(UserId(me)), GRANULAR_MANAGE_COURSE_CONTENT),
+                    )
+                })
+                .await?;
+            if !read {
+                return Ok(unauthorized(&call));
+            }
+            if course_tab_hidden(&course, "conferences")? {
+                return Err(Fallback("conferences tab disabled"));
+            }
+            (
+                "Course",
+                course.id,
+                format!("/api/v1/courses/{}/conferences", course.id),
+                manage,
+            )
+        }
+        ConfContext::Group(raw) => {
+            let group = match find_group(&call, &raw).await? {
+                Ok(g) => g,
+                Err(res) => return Ok(res),
+            };
+            let scope = GroupScope {
+                users: vec![UserId(me)],
+                groups: vec![group.id],
+                ..Default::default()
+            };
+            let mut perm = Perm::load(&call, &scope).await?;
+            let (read, manage) = perm
+                .ask(|p| {
+                    let pg = &p.facts.group_facts.groups[&group.id];
+                    (
+                        p.grants(pg, Some(UserId(me)), "read"),
+                        GRANULAR_MANAGE_COURSE_CONTENT
+                            .iter()
+                            .any(|r| p.grants(pg, Some(UserId(me)), r)),
+                    )
+                })
+                .await?;
+            if !read {
+                return Ok(unauthorized(&call));
+            }
+            (
+                "Group",
+                group.id,
+                format!("/api/v1/groups/{}/conferences", group.id),
+                manage,
+            )
+        }
+    };
+
+    let participant_filter = if can_manage_content { None } else { Some(me) };
+    let list = gdb::list_context_conferences(
+        pool,
+        ctx_type,
+        ctx_id,
+        &enabled_types,
+        participant_filter,
+    )
+    .await?;
+    let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
+    let rendered = render_conferences_json(&call, page_list, lti_placement).await?;
+    Ok(api::with_link(
+        call.json(json!({ "conferences": rendered })),
+        &link,
+    ))
+}
+
+pub async fn conferences_for_user(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| conferences_for_user_action(call, lang)).await
+}
+
+async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if is_token_request(&call) {
+        return Err(Fallback("log_api_asset_access on conferences#for_user"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if gdb::count_shards(pool).await? > 1 {
+        return Err(Fallback("multi-shard conferences#for_user"));
+    }
+    if call.params.get("page").is_some_and(|p| p.starts_with("bookmark:")) {
+        return Err(Fallback("bookmarked pagination on conferences#for_user"));
+    }
+
+    let plugins = gdb::enabled_conference_plugins(pool).await?;
+    let enabled_types: Vec<String> = plugins
+        .iter()
+        .filter_map(|p| plugin_conference_type_name(&p.name).map(str::to_string))
+        .collect();
+    if enabled_types.is_empty() {
+        return Ok(call.json(json!({ "conferences": [] })));
+    }
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let lti_placement = feature_enabled(
+        &call,
+        Target::Account(site_admin),
+        "conference_selection_lti_placement",
+    )
+    .await?;
+    if lti_placement {
+        return Err(Fallback("conference_selection_lti_placement enabled"));
+    }
+
+    let me = viewer_id(&call).expect("require_user");
+    let live_only = call.params.get("state") == Some("live");
+    let now = call.ctx.clock.now_naive();
+
+    // Note: `WebConference.active` checks ALL registered plugins (`Wimba`, `BigBlueButton`, `AdobeConnect`, `Dimdim`),
+    // even if a plugin was disabled after creation, as long as `WebConference.config` is truthy!
+    let all_active_types = vec![
+        "Wimba".to_string(),
+        "BigBlueButton".to_string(),
+        "AdobeConnect".to_string(),
+        "Dimdim".to_string(),
+    ];
+    let list = gdb::list_user_conferences(pool, me, &all_active_types, live_only, now).await?;
+
+    // Check if per_page triggers a next page (Rails uses BookmarkedCollection which emits `page=bookmark:...` in Link header!)
+    let per_page = call
+        .params
+        .get("per_page")
+        .map_or(api::paginate::PER_PAGE, api::paginate::ruby_to_i)
+        .clamp(1, api::paginate::MAX_PER_PAGE) as usize;
+    if list.len() > per_page {
+        return Err(Fallback("conferences#for_user bookmarked Link header"));
+    }
+
+    let rendered = render_conferences_json(&call, &list, lti_placement).await?;
+    let base = format!("{}/api/v1/conferences", call.origin);
+    let page = api::Page::from_params(&call.params, list.len()).ok_or(Fallback("invalid page"))?;
+    let link = page.link_header(&base, &call.params);
+    Ok(api::with_link(
+        call.json(json!({ "conferences": rendered })),
+        &link,
+    ))
+}
+
+async fn render_conferences_json(
+    call: &Call,
+    confs: &[WebConferenceRow],
+    lti_placement: bool,
+) -> Result<Vec<Value>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let ids: Vec<i64> = confs.iter().map(|c| c.id).collect();
+    let participants = gdb::list_conference_participants(pool, &ids).await?;
+    let mut users_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut invitees_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut attendees_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for p in participants {
+        users_map.entry(p.web_conference_id).or_default().push(p.user_id);
+        match p.participation_type.as_deref() {
+            Some("invitee") => invitees_map.entry(p.web_conference_id).or_default().push(p.user_id),
+            Some("attendee") => attendees_map.entry(p.web_conference_id).or_default().push(p.user_id),
+            _ => {}
+        }
+    }
+
+    let mut out = Vec::with_capacity(confs.len());
+    for c in confs {
+        // BigBlueButton / Wimba may define `user_setting_fields` or `admin_settings_url`;
+        // Wimba has no user_setting_fields and no admin_settings_url.
+        let has_advanced = matches!(c.kind.as_deref(), Some("AdobeConnectConference"));
+        let long_running = c.duration.is_none();
+        let mut m = Map::new();
+        // API_CONFERENCE_JSON_OPTS[:only]:
+        // id title conference_type description duration ended_at started_at user_ids join_url
+        // conference_key context_type context_id start_at end_at
+        // + WebConference#as_json methods: has_advanced_settings invitees_ids attendees_ids
+        //   has_calendar_event long_running user_settings recordings
+        // + api_conference_json deletes user_ids/invitees_ids/attendees_ids and appends users/invitees/attendees/url
+        m.insert("id".into(), json!(c.id));
+        m.insert("title".into(), json!(c.title));
+        m.insert("conference_type".into(), json!(c.conference_type));
+        m.insert("description".into(), json!(c.description));
+        m.insert("duration".into(), json!(c.duration));
+        m.insert("ended_at".into(), canvas_serializers::time(c.ended_at));
+        m.insert("started_at".into(), canvas_serializers::time(c.started_at));
+        m.insert("join_url".into(), Value::Null);
+        m.insert("conference_key".into(), json!(c.conference_key));
+        m.insert("context_type".into(), json!(c.context_type));
+        m.insert("context_id".into(), json!(c.context_id));
+        m.insert("start_at".into(), canvas_serializers::time(c.start_at));
+        m.insert("end_at".into(), canvas_serializers::time(c.end_at));
+        m.insert("has_advanced_settings".into(), Value::Bool(has_advanced));
+        m.insert("has_calendar_event".into(), json!(0));
+        m.insert("long_running".into(), Value::Bool(long_running));
+        m.insert("user_settings".into(), json!({}));
+        m.insert("recordings".into(), json!([]));
+        let url_prefix = match c.context_type.as_str() {
+            "Course" => format!("/courses/{}/conferences/{}", c.context_id, c.id),
+            "Group" => format!("/groups/{}/conferences/{}", c.context_id, c.id),
+            "Account" => format!("/accounts/{}/conferences/{}", c.context_id, c.id),
+            _ => return Err(Fallback("conference unknown context_type")),
+        };
+        m.insert("url".into(), Value::String(format!("{}{url_prefix}", call.origin)));
+        if lti_placement {
+            m.insert("lti_settings".into(), Value::Null);
+        }
+        let u = users_map.get(&c.id).cloned().unwrap_or_default();
+        let inv = invitees_map.get(&c.id).cloned().unwrap_or_default();
+        let att = attendees_map.get(&c.id).cloned().unwrap_or_default();
+        m.insert("users".into(), json!(u));
+        m.insert("invitees".into(), json!(inv));
+        m.insert("attendees".into(), json!(att));
+        out.push(Value::Object(m));
+    }
+    Ok(out)
+}
+
+pub async fn recording_ready(State(app): State<AppState>, req: Request) -> Response {
+    proxy_with_reason(app, req, "conference recording_ready plugin JWT").await
+}

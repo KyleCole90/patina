@@ -2604,3 +2604,21 @@ pub async fn count_shards(pool: &PgPool) -> Result<i64, Error> {
         .fetch_one(pool)
         .await
 }
+
+pub async fn has_student_context_card_tool(
+    pool: &PgPool,
+    course_id: i64,
+    account_chain: &[i64],
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.context_external_tools t \
+         INNER JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id \
+         WHERE p.placement = 'student_context_card' AND t.workflow_state <> 'deleted' \
+           AND ((t.context_type = 'Course' AND t.context_id = $1) \
+             OR (t.context_type = 'Account' AND t.context_id = ANY($2))))",
+    )
+    .bind(course_id)
+    .bind(account_chain)
+    .fetch_one(pool)
+    .await
+}

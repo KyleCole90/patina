@@ -1,0 +1,1178 @@
+//! `GroupsController` API handlers (`app/controllers/groups_controller.rb`).
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_db::groups_collab_store::{self as gdb, DECIMAL_MEGABYTE, NewGroup, UpdateGroup};
+use canvas_policy::Model;
+use canvas_policy::enrollment_facts::{Group as PolicyGroup, GroupScope};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use serde_json::{Map, Value, json};
+
+use super::{
+    ActionCat, ContextObj, Outcome, api_prologue, check_context_english, find_account, find_course,
+    find_group, generate_uuid, load_context_obj, local_id, paginate_slice, params_array,
+    proxy_with_reason, render_groups_json, render_users_with_extras, strip_ext, viewer_id,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::routes::courses::{Perm, accept_language, unauthorized};
+
+pub async fn course_context_index(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        context_index(call, ContextKind::Course(course_id), lang)
+    })
+    .await
+}
+
+pub async fn account_context_index(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        context_index(call, ContextKind::Account(account_id), lang)
+    })
+    .await
+}
+
+enum ContextKind {
+    Course(String),
+    Account(String),
+}
+
+async fn context_index(call: Call, kind: ContextKind, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let (ctx, raw_id) = match kind {
+        ContextKind::Course(raw) => match find_course(&call, &raw).await? {
+            Ok(c) => (ContextObj::Course(c), raw),
+            Err(res) => return Ok(res),
+        },
+        ContextKind::Account(raw) => match find_account(&call, &raw).await? {
+            Ok(a) => (ContextObj::Account(a), raw),
+            Err(res) => return Ok(res),
+        },
+    };
+    check_context_english(&call, &ctx).await?;
+    let me = viewer_id(&call);
+    let pool = call.ctx.app.db.default_pool();
+
+    let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
+    let (can_read_roster, can_manage_tags) = perm
+        .ask(|p| {
+            (
+                ctx.grants(p, me.map(UserId), "read_roster"),
+                ctx.grants_any(p, me.map(UserId), super::GRANULAR_MANAGE_TAGS),
+            )
+        })
+        .await?;
+    if !can_read_roster {
+        return Ok(unauthorized(&call));
+    }
+
+    let collab_state = match call.params.get("collaboration_state") {
+        Some(s) if !s.is_empty() => s,
+        _ => "collaborative",
+    };
+    let non_collab_filter: Option<bool> = match collab_state {
+        "collaborative" => Some(false),
+        "non_collaborative" => {
+            if !can_manage_tags {
+                return Ok(unauthorized(&call));
+            }
+            Some(true)
+        }
+        "all" => {
+            if can_manage_tags {
+                None
+            } else {
+                Some(false)
+            }
+        }
+        _ => None,
+    };
+
+    let filter = call.params.get("filter");
+    let user_id_filter: Option<i64> = match call.params.get("user_id") {
+        Some(raw) => Some(local_id(raw)?),
+        None => None,
+    };
+
+    // Check `only_own_groups` or disabled People tab (for Course)
+    let mut only_own = call.params.boolean("only_own_groups");
+    if !only_own {
+        if let ContextObj::Course(c) = &ctx {
+            if super::course_tab_hidden(c, "people")? {
+                // Hidden people tab means students see only own groups (admins still see people tab)
+                let is_admin = perm
+                    .ask(|p| ctx.grants_any(p, me.map(UserId), &["read_as_admin", "manage_groups_manage", "manage_groups_add", "manage_groups_delete"]))
+                    .await?;
+                if !is_admin {
+                    only_own = true;
+                }
+            }
+        }
+    }
+
+    let only_own_uid = if only_own { me } else { None };
+    let mut groups = gdb::list_context_groups(
+        pool,
+        ctx.kind(),
+        ctx.id(),
+        non_collab_filter,
+        filter,
+        user_id_filter,
+        only_own_uid,
+    )
+    .await?;
+
+    // Section restriction filtering when `params[:section_restricted]` is truthy
+    if call.params.get("section_restricted").is_some_and(|s| !s.is_empty()) {
+        if let (ContextObj::Course(c), Some(uid)) = (&ctx, me) {
+            let is_student = gdb::user_is_student_in_course(pool, c.id, uid).await?;
+            let restricted = is_student && gdb::user_has_section_restrictions(pool, c.id, uid).await?;
+            if restricted && !groups.is_empty() {
+                let cat_ids: Vec<i64> = groups.iter().filter_map(|g| g.group_category_id).collect();
+                let cats: HashMap<i64, _> = gdb::group_categories_by_ids(pool, &cat_ids)
+                    .await?
+                    .into_iter()
+                    .map(|cat| (cat.id, cat))
+                    .collect();
+                let candidate_ids: Vec<i64> = groups
+                    .iter()
+                    .filter(|g| {
+                        g.group_category_id
+                            .and_then(|cid| cats.get(&cid))
+                            .is_some_and(|cat| {
+                                matches!(cat.self_signup.as_deref(), None | Some("restricted"))
+                            })
+                    })
+                    .map(|g| g.id)
+                    .collect();
+                let hidden: HashSet<i64> =
+                    gdb::ids_hidden_by_section_restriction(pool, &candidate_ids, uid, c.id)
+                        .await?
+                        .into_iter()
+                        .collect();
+                groups.retain(|g| !hidden.contains(&g.id));
+            }
+        }
+    }
+
+    let (stem, _) = strip_ext(&raw_id);
+    let base_path = match &ctx {
+        ContextObj::Course(_) => format!("/api/v1/courses/{stem}/groups"),
+        ContextObj::Account(_) => format!("/api/v1/accounts/{stem}/groups"),
+    };
+    let (page_groups, link) = paginate_slice(&call, &base_path, &groups)?;
+
+    let includes = call.params.array("include");
+    let include_inactive_users = call.params.boolean("include_inactive_users");
+    let context_course = ctx.as_course().map(|c| c.id);
+
+    let mut rendered = render_groups_json(
+        &call,
+        page_groups,
+        &includes,
+        include_inactive_users,
+        context_course,
+    )
+    .await?;
+
+    // Extra fields when `collaboration_state == "non_collaborative" && params[:user_id]`
+    if collab_state == "non_collaborative" && user_id_filter.is_some() && !page_groups.is_empty() {
+        let cat_ids: Vec<i64> = page_groups.iter().filter_map(|g| g.group_category_id).collect();
+        let cats: HashMap<i64, _> = gdb::group_categories_by_ids(pool, &cat_ids)
+            .await?
+            .into_iter()
+            .map(|c| (c.id, c))
+            .collect();
+        let single_tags: HashSet<i64> = gdb::single_tag_category_ids(pool, &cat_ids)
+            .await?
+            .into_iter()
+            .collect();
+        for (g, map) in page_groups.iter().zip(rendered.iter_mut()) {
+            if let Some(cid) = g.group_category_id {
+                if let Some(cat) = cats.get(&cid) {
+                    map.insert(
+                        "group_category_name".into(),
+                        cat.name.clone().map_or(Value::Null, Value::String),
+                    );
+                    map.insert("is_single_tag".into(), Value::Bool(single_tags.contains(&cid)));
+                }
+            }
+        }
+    }
+
+    let arr = rendered.into_iter().map(Value::Object).collect();
+    Ok(api::with_link(call.json(Value::Array(arr)), &link))
+}
+
+pub async fn self_groups(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| self_groups_action(call, lang)).await
+}
+
+async fn self_groups_action(call: Call, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if gdb::count_shards(pool).await? > 1 {
+        return Err(Fallback("multi-shard self groups"));
+    }
+    if call.params.get("page").is_some_and(|p| p.starts_with("bookmark:")) {
+        return Err(Fallback("bookmarked pagination on self groups"));
+    }
+    let me = viewer_id(&call).expect("require_user");
+    let context_type = call.params.get("context_type");
+    let groups = gdb::list_user_current_groups(pool, me, context_type).await?;
+    let (page_groups, link) = paginate_slice(&call, "/api/v1/users/self/groups", &groups)?;
+    let includes = params_array(&call, "include");
+    let rendered = render_groups_json(&call, page_groups, &includes, false, None).await?;
+    let arr = rendered.into_iter().map(Value::Object).collect();
+    Ok(api::with_link(call.json(Value::Array(arr)), &link))
+}
+
+pub async fn show(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| show_action(call, group_id, lang)).await
+}
+
+async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let group = match find_group(&call, &raw_id).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    let me = viewer_id(&call);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, me.map(UserId), "read"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+    let includes = params_array(&call, "include");
+    let mut rendered = render_groups_json(&call, &[group], &includes, false, None).await?;
+    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+pub async fn users(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| users_action(call, group_id, lang)).await
+}
+
+async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if call.params.get("search_term").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("UserSearch.for_user_in_context"));
+    }
+    let group = match find_group(&call, &raw_id).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    let me = viewer_id(&call);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, me.map(UserId), "read"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let include_inactive = match call.params.get("exclude_inactive") {
+        Some(v) if !v.is_empty() => !call.params.boolean("exclude_inactive"),
+        _ => true,
+    };
+
+    let course_id = (group.context_type == "Course").then_some(group.context_id);
+    let visible_students: Option<Vec<i64>> = if let (Some(cid), Some(uid)) = (course_id, me) {
+        if gdb::count_active_course_sections(pool, cid).await? > 1
+            && gdb::user_has_section_restrictions(pool, cid, uid).await?
+        {
+            Some(gdb::get_visible_student_ids_in_course(pool, cid, uid).await?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let all_uids = gdb::list_group_user_ids(
+        pool,
+        group.id,
+        course_id,
+        include_inactive,
+        visible_students.as_deref(),
+    )
+    .await?;
+
+    let (stem, _) = strip_ext(&raw_id);
+    let base_path = format!("/api/v1/groups/{stem}/users");
+    let (page_uids, link) = paginate_slice(&call, &base_path, &all_uids)?;
+
+    let includes = params_array(&call, "include");
+    let excludes = params_array(&call, "exclude");
+
+    // Note: in `groups#users`, `users_json` is called with `@context = @group`.
+    // When `excludes` does NOT exclude `pseudonym`, `user_json` calls `user_json_is_admin?(group, me)`
+    // which checks `group.grants_any_right?(me, :manage_students, :read_sis, :view_user_logins)`.
+    // Our `user_json` takes `course: Option<i64>`. If the viewer has admin/SIS/login rights on the group
+    // and pseudonym isn't excluded, fall back to Rails if `context_type == "Account"` or if group rights differ
+    // from course rights; for `exclude[]=pseudonym` (which 41/48 requests send) or standard course groups
+    // where group rights mirror course rights, it matches!
+    let group_admin_check = perm
+        .ask(|p| {
+            let pg = &p.facts.group_facts.groups[&group.id];
+            let g_admin = ["manage_students", "read_sis", "view_user_logins"]
+                .iter()
+                .any(|r| p.grants(pg, me.map(UserId), r));
+            let c_admin = course_id.is_some_and(|cid| {
+                let c = &p.facts.courses[&CourseId(cid)];
+                ["manage_students", "read_sis", "view_user_logins"]
+                    .iter()
+                    .any(|r| p.grants(c, me.map(UserId), r))
+            });
+            (g_admin, c_admin)
+        })
+        .await?;
+    let exclude_pseudonym = excludes.iter().any(|e| e == "pseudonym");
+    if !exclude_pseudonym && (group_admin_check.0 != group_admin_check.1 || course_id.is_none()) {
+        return Err(Fallback("groups#users admin/pseudonym context differs from course"));
+    }
+
+    let group_subs = if includes.iter().any(|i| i == "group_submissions") {
+        if let (Some(cid), Some(cat_id)) = (course_id, group.group_category_id) {
+            let pairs = gdb::category_submission_ids_by_user(pool, cid, cat_id, page_uids).await?;
+            let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+            for (uid, sid) in pairs {
+                map.entry(uid).or_default().push(sid);
+            }
+            Some(map)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let inactive_set = if includes.iter().any(|i| i == "active_status") {
+        if let Some(cid) = course_id {
+            let list = gdb::course_inactive_student_ids(pool, cid, page_uids).await?;
+            Some(list.into_iter().collect::<HashSet<_>>())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let body = render_users_with_extras(
+        &call,
+        page_uids,
+        course_id,
+        &includes,
+        &excludes,
+        group_subs.as_ref(),
+        inactive_set.as_ref(),
+    )
+    .await?;
+
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+pub async fn bulk_user_tags(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| bulk_user_tags_action(call, course_id, lang)).await
+}
+
+async fn bulk_user_tags_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let ctx = ContextObj::Course(course);
+    check_context_english(&call, &ctx).await?;
+    let me = viewer_id(&call);
+    let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, me.map(UserId), super::GRANULAR_MANAGE_TAGS))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let raw_uids = params_array(&call, "user_ids");
+    let user_ids: Vec<i64> = raw_uids
+        .iter()
+        .map(|s| api::paginate::ruby_to_i(s))
+        .collect();
+
+    let pool = call.ctx.app.db.default_pool();
+    let pairs = gdb::bulk_user_tags(pool, ctx.id(), &user_ids).await?;
+    let mut by_user: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (gid, uid) in pairs {
+        by_user.entry(uid).or_default().push(gid);
+    }
+    let mut result = Map::new();
+    for uid in user_ids {
+        let gids = by_user.get(&uid).cloned().unwrap_or_default();
+        result.insert(
+            uid.to_string(),
+            Value::Array(gids.into_iter().map(|id| json!(id)).collect()),
+        );
+    }
+    Ok(call.json(Value::Object(result)))
+}
+
+pub async fn create_in_category(
+    State(app): State<AppState>,
+    Path(cat_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, CreateSource::Category(cat_id), lang)
+    })
+    .await
+}
+
+pub async fn create_community(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, CreateSource::Community, lang)
+    })
+    .await
+}
+
+pub async fn web_course_create(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    // Only handle JSON/XHR requests (HTML form submissions redirect with flash)
+    let accept = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let wants_json = req.uri().path().ends_with(".json") || accept.contains("application/json");
+    if !wants_json {
+        return proxy_with_reason(app, req, "web group create HTML redirect").await;
+    }
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_action(call, CreateSource::WebCourse(course_id), lang)
+    })
+    .await
+}
+
+enum CreateSource {
+    Category(String),
+    Community,
+    WebCourse(String),
+}
+
+async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if call.params.has("invitees") {
+        return Err(Fallback("group create with invitees"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+    let now = call.ctx.clock.now_naive();
+
+    let (is_api, ctx, category_opt) = match src {
+        CreateSource::Category(raw_cat) => {
+            let (raw_cat, _) = strip_ext(&raw_cat);
+            let cat = if let Some(sis) = raw_cat.strip_prefix("sis_group_category_id:") {
+                let can_sis = super::check_root_sis(&call).await?;
+                if !can_sis {
+                    return Ok(unauthorized(&call));
+                }
+                gdb::find_active_group_category_by_sis(pool, call.ctx.domain_root_account.id, sis)
+                    .await?
+            } else {
+                let id = local_id(raw_cat)?;
+                gdb::find_active_group_category(pool, id).await?
+            };
+            let Some(cat) = cat else {
+                return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
+            };
+            let (Some(ct), Some(cid)) = (cat.context_type.as_deref(), cat.context_id) else {
+                return Err(Fallback("group category without context"));
+            };
+            let Some(ctx) = load_context_obj(&call, ct, cid).await? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            // check_group_authorization
+            let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+            let ok = perm
+                .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Add.rights(cat.non_collaborative)))
+                .await?;
+            if !ok {
+                return Ok(unauthorized(&call));
+            }
+            (true, ctx, Some(cat))
+        }
+        CreateSource::Community => {
+            let root = gdb::find_account(pool, call.ctx.domain_root_account.id)
+                .await?
+                .ok_or(Fallback("domain root account missing"))?;
+            let cat = gdb::find_or_create_role_category(
+                pool,
+                "Account",
+                root.id,
+                root.id,
+                "communities",
+                "Communities",
+                now,
+            )
+            .await?;
+            (true, ContextObj::Account(root), Some(cat))
+        }
+        CreateSource::WebCourse(raw_course) => {
+            let course = match find_course(&call, &raw_course).await? {
+                Ok(c) => c,
+                Err(res) => return Ok(res),
+            };
+            let ctx = ContextObj::Course(course);
+            let mut cat_opt = None;
+            if let Some(raw_cid) = call.params.get("group[group_category_id]").filter(|s| !s.is_empty()) {
+                let cid = local_id(raw_cid)?;
+                let Some(cat) = gdb::find_active_group_category(pool, cid).await? else {
+                    return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
+                };
+                if cat.context_type.as_deref() != Some("Course") || cat.context_id != Some(ctx.id()) {
+                    return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
+                }
+                let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+                let ok = perm
+                    .ask(|p| ctx.grants_any(p, Some(UserId(me)), ActionCat::Add.rights(cat.non_collaborative)))
+                    .await?;
+                if !ok {
+                    if cat.non_collaborative {
+                        return Ok(call.error(ApiError::Json(
+                            StatusCode::UNAUTHORIZED,
+                            json!({"message": "Not authorized to create groups in this category"}),
+                        )));
+                    }
+                } else {
+                    cat_opt = Some(cat);
+                }
+            }
+            (false, ctx, cat_opt)
+        }
+    };
+
+    check_context_english(&call, &ctx).await?;
+    if let ContextObj::Course(c) = &ctx {
+        if c.horizon_course {
+            return Err(Fallback("horizon course group validation"));
+        }
+    }
+
+    let get_attr = |k: &str| -> Option<&str> {
+        if is_api {
+            call.params.get(k)
+        } else {
+            call.params.get(&format!("group[{k}]"))
+        }
+    };
+
+    let cat = match category_opt {
+        Some(c) => Some(c),
+        None => match &ctx {
+            ContextObj::Course(c) => Some(
+                gdb::find_or_create_role_category(
+                    pool,
+                    "Course",
+                    c.id,
+                    c.root_account_id,
+                    "student_organized",
+                    "Student Groups",
+                    now,
+                )
+                .await?,
+            ),
+            ContextObj::Account(_) => None,
+        },
+    };
+
+    let non_collaborative = cat.as_ref().is_some_and(|c| c.non_collaborative);
+    let is_communities = cat.as_ref().is_some_and(|c| c.role.as_deref() == Some("communities"));
+    let is_student_organized =
+        cat.as_ref().is_some_and(|c| c.role.as_deref() == Some("student_organized"));
+
+    // Check `authorized_action(@group, @current_user, :create)` on the temp record
+    let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+    let (can_create, can_quota, can_manage_sis) = perm
+        .ask(|p| {
+            let u = Some(UserId(me));
+            let can_create = if non_collaborative {
+                ctx.grants(p, u, "read")
+                    && ctx.grants_any(p, u, super::GRANULAR_MANAGE_TAGS)
+                    && ctx.grants(p, u, "manage_tags_add")
+            } else {
+                let ctx_ok = matches!(ctx, ContextObj::Account(_)) || ctx.grants(p, u, "read");
+                if !ctx_ok {
+                    false
+                } else if is_communities {
+                    true
+                } else if ctx.grants(p, u, "manage_groups_add") {
+                    true
+                } else if let ContextObj::Course(c) = &ctx {
+                    ctx.grants(p, u, "participate_as_student")
+                        && c.allow_student_organized_groups.unwrap_or(false)
+                } else {
+                    false
+                }
+            };
+            let can_quota = ctx.grants(p, u, "manage_storage_quotas");
+            let can_manage_sis = p.grants(p.account(AccountId(ctx.root_account_id())), u, "manage_sis");
+            (can_create, can_quota, can_manage_sis)
+        })
+        .await?;
+
+    if !can_create {
+        return Ok(unauthorized(&call));
+    }
+
+    let sis_group_id = call.params.get("sis_group_id").filter(|s| !s.is_empty());
+    if sis_group_id.is_some() && !can_manage_sis {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({"message": "You must have manage_sis permission to set sis attributes"}),
+        )));
+    }
+
+    // Check if category has active group discussion topics (after_create refreshes subtopics)
+    if let Some(c) = &cat {
+        if gdb::category_has_active_group_discussions(pool, c.id).await? {
+            return Err(Fallback("group create refreshes group discussion subtopics"));
+        }
+    }
+
+    let uuid = generate_uuid();
+    let name_val = match get_attr("name") {
+        Some(n) => n.to_string(),
+        None => generate_uuid(),
+    };
+    let description = get_attr("description");
+    let join_level = get_attr("join_level")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("invitation_only");
+    let raw_public = get_attr("is_public")
+        .map(|v| matches!(v.to_ascii_lowercase().as_str(), "yes" | "y" | "true" | "t" | "on" | "1"))
+        .unwrap_or(false);
+    let is_public = if is_communities { raw_public } else { false };
+
+    let max_membership: Option<i32> = match get_attr("max_membership") {
+        Some(s) if !s.is_empty() => Some(api::paginate::ruby_to_i(s) as i32),
+        _ => None,
+    };
+    let storage_quota: Option<i64> = if can_quota {
+        get_attr("storage_quota_mb")
+            .filter(|s| !s.is_empty())
+            .map(|s| api::paginate::ruby_to_i(s) * DECIMAL_MEGABYTE)
+    } else {
+        None
+    };
+
+    // Validations matching `app/models/group.rb`
+    let mut errors: Map<String, Value> = Map::new();
+    let mut add_err = |field: &str, msg: &str| {
+        errors
+            .entry(field.to_string())
+            .or_insert_with(|| Value::Array(vec![]))
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": msg, "message": msg}));
+    };
+
+    if name_val.trim().is_empty() {
+        add_err("name", "Name is required");
+    } else if name_val.chars().count() > 255 {
+        add_err("name", "Enter a shorter group name");
+    }
+    if let Some(mm) = max_membership {
+        if mm <= 1 {
+            add_err("max_membership", "Must be greater than 1");
+        }
+    }
+    if let Some(sis) = sis_group_id {
+        if gdb::group_sis_id_exists(pool, ctx.root_account_id(), sis, None).await? {
+            return Err(Fallback("group sis_source_id uniqueness error format"));
+        }
+    }
+    if non_collaborative {
+        if ctx.kind() != "Course" {
+            add_err("base", "Non-collaborative groups must belong to a course");
+        }
+        if is_public {
+            add_err("base", "Non-collaborative groups must be private");
+        }
+        if let Some(c) = &cat {
+            if gdb::count_active_non_collab_in_category(pool, c.id).await? >= 10 {
+                add_err("base", "Variant limit reached for tag");
+            }
+            if gdb::count_course_diff_tags(pool, ctx.id()).await? >= 40 {
+                add_err("base", "You have reached the tag limit for this course");
+            }
+        }
+    }
+    if !errors.is_empty() {
+        return Err(Fallback("group create validation errors"));
+    }
+
+    // `update_max_membership_from_group_category`
+    let effective_max = match max_membership {
+        None | Some(0) => cat.as_ref().and_then(|c| c.group_limit).or(max_membership),
+        other => other,
+    };
+
+    let mut tx = pool.begin().await?;
+    let group = gdb::insert_group(
+        &mut tx,
+        &NewGroup {
+            name: &name_val,
+            description,
+            context_type: ctx.kind(),
+            context_id: ctx.id(),
+            account_id: ctx.account_id(),
+            root_account_id: ctx.root_account_id(),
+            group_category_id: cat.as_ref().map(|c| c.id),
+            join_level,
+            is_public,
+            max_membership: effective_max,
+            storage_quota,
+            sis_source_id: sis_group_id,
+            non_collaborative,
+            uuid: &uuid,
+            now,
+        },
+    )
+    .await?;
+
+    // `should_add_creator?(@current_user)`
+    let should_add = is_communities
+        || (is_student_organized
+            && ctx.kind() == "Course"
+            && gdb::user_is_student_in_course(pool, ctx.id(), me).await?);
+    if should_add {
+        let gm_uuid = generate_uuid();
+        gdb::insert_group_membership(
+            &mut tx,
+            group.id,
+            me,
+            "accepted",
+            true,
+            group.root_account_id,
+            &gm_uuid,
+            now,
+        )
+        .await?;
+        gdb::sync_group_leadership(
+            &mut tx,
+            group.id,
+            cat.as_ref().and_then(|c| c.auto_leader.as_deref()),
+            super::random_u64(),
+            now,
+        )
+        .await?;
+    }
+    gdb::touch_context(&mut tx, ctx.kind(), ctx.id(), now).await?;
+    tx.commit().await?;
+
+    let group = gdb::find_group(pool, group.id).await?.unwrap_or(group);
+    let includes = vec![
+        "users".to_string(),
+        "group_category".to_string(),
+        "permissions".to_string(),
+    ];
+    let mut rendered =
+        render_groups_json(&call, &[group], &includes, false, ctx.as_course().map(|c| c.id)).await?;
+    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+pub async fn update(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| update_action(call, group_id, lang)).await
+}
+
+async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if call.params.has("members") || call.params.has("override_sis_stickiness") {
+        return Err(Fallback("group update with members or sis stickiness"));
+    }
+    let group = match find_group(&call, &raw_id).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let me = viewer_id(&call).expect("require_user");
+    let now = call.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        groups: vec![group.id],
+        accounts: vec![AccountId(group.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let (can_update, can_quota, can_manage_sis) = perm
+        .ask(|p| {
+            let u = Some(UserId(me));
+            let pg = &p.facts.group_facts.groups[&group.id];
+            let can_update = p.grants(pg, u, "update");
+            let can_quota = match group.context_type.as_str() {
+                "Course" => p.grants(&p.facts.courses[&CourseId(group.context_id)], u, "manage_storage_quotas"),
+                "Account" => p.grants(p.account(AccountId(group.context_id)), u, "manage_storage_quotas"),
+                _ => false,
+            };
+            let can_manage_sis = p.grants(p.account(AccountId(group.root_account_id)), u, "manage_sis");
+            (can_update, can_quota, can_manage_sis)
+        })
+        .await?;
+
+    // Validate leader / avatar before auth check (matches Rails lines 789-796)
+    let leader_update: Option<Option<i64>> = if call.params.has("leader") {
+        match call.params.value("leader") {
+            None | Some(Param::Null) => Some(None),
+            Some(Param::Str(s)) if s.trim().is_empty() => Some(None),
+            Some(Param::Hash(h)) => {
+                if h.is_empty() {
+                    Some(None)
+                } else {
+                    let raw_lid = h.get("id").and_then(Param::text).unwrap_or("");
+                    let lid = api::paginate::ruby_to_i(raw_lid);
+                    let mem = gdb::find_group_membership_by_user(pool, group.id, lid).await?;
+                    let Some(m) = mem else {
+                        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
+                    };
+                    Some(Some(m.user_id))
+                }
+            }
+            _ => return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({})))),
+        }
+    } else {
+        None
+    };
+
+    let avatar_update: Option<Option<i64>> = if let Some(raw_aid) = call.params.get("avatar_id").filter(|s| !s.is_empty()) {
+        let aid = api::paginate::ruby_to_i(raw_aid);
+        let img = gdb::find_active_group_image(pool, group.id, aid).await?;
+        Some(img.map(|i| i.id))
+    } else {
+        None
+    };
+
+    if !can_update {
+        return Ok(unauthorized(&call));
+    }
+
+    let sis_update = if let Some(sis) = call.params.get("sis_group_id").filter(|s| !s.is_empty()) {
+        if !can_manage_sis {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNAUTHORIZED,
+                json!({"message": "You must have manage_sis permission to update sis attributes"}),
+            )));
+        }
+        if gdb::group_sis_id_exists(pool, group.root_account_id, sis, Some(group.id)).await? {
+            return Err(Fallback("group update sis_source_id uniqueness"));
+        }
+        Some(Some(sis))
+    } else {
+        None
+    };
+
+    let name_update = call.params.get("name");
+    if let Some(n) = name_update {
+        if n.trim().is_empty() || n.chars().count() > 255 {
+            return Err(Fallback("group update name validation error"));
+        }
+    }
+
+    let description_update = if call.params.has("description") {
+        Some(call.params.get("description"))
+    } else {
+        None
+    };
+    let join_level_update = if call.params.has("join_level") {
+        Some(call.params.get("join_level"))
+    } else {
+        None
+    };
+    let is_public_update = if call.params.has("is_public") {
+        let want = call.params.boolean("is_public");
+        if group.is_public == Some(true) && !want {
+            return Err(Fallback("group update cannot change public to private"));
+        }
+        if group.non_collaborative && want {
+            return Err(Fallback("non-collaborative group cannot be public"));
+        }
+        Some(want)
+    } else {
+        None
+    };
+
+    if group.non_collaborative && matches!(leader_update, Some(Some(_))) {
+        return Err(Fallback("non-collaborative group cannot have leader"));
+    }
+
+    let max_membership_update = if call.params.has("max_membership") {
+        match call.params.get("max_membership") {
+            None | Some("") => Some(None),
+            Some(s) => {
+                let n = api::paginate::ruby_to_i(s) as i32;
+                if n <= 1 {
+                    return Err(Fallback("group update max_membership <= 1"));
+                }
+                Some(Some(n))
+            }
+        }
+    } else {
+        None
+    };
+
+    let storage_quota_update = if can_quota && call.params.has("storage_quota_mb") {
+        match call.params.get("storage_quota_mb") {
+            None | Some("") => Some(None),
+            Some(s) => Some(Some(api::paginate::ruby_to_i(s) * DECIMAL_MEGABYTE)),
+        }
+    } else {
+        None
+    };
+
+    // If the group has sis_source_id and name changed, Rails marks `stuck_sis_fields`
+    if group.sis_source_id.is_some() && name_update.is_some() && name_update != group.name.as_deref() {
+        return Err(Fallback("group update sticky sis field"));
+    }
+
+    let mut tx = pool.begin().await?;
+    let updated = gdb::update_group(
+        &mut tx,
+        &UpdateGroup {
+            id: group.id,
+            name: name_update,
+            description: description_update,
+            join_level: join_level_update,
+            is_public: is_public_update,
+            max_membership: max_membership_update,
+            storage_quota: storage_quota_update,
+            avatar_attachment_id: avatar_update,
+            leader_id: leader_update,
+            group_category_id: None,
+            sis_source_id: sis_update,
+            stuck_sis_fields: None,
+            now,
+        },
+    )
+    .await?;
+    gdb::touch_group_users(&mut tx, group.id, now).await?;
+    tx.commit().await?;
+
+    let includes = vec![
+        "users".to_string(),
+        "group_category".to_string(),
+        "permissions".to_string(),
+    ];
+    let mut rendered = render_groups_json(&call, &[updated], &includes, false, None).await?;
+    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+pub async fn destroy(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| destroy_action(call, group_id, lang)).await
+}
+
+async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let group = match find_group(&call, &raw_id).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    let me = viewer_id(&call).expect("require_user");
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_delete = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, Some(UserId(me)), "delete"))
+        })
+        .await?;
+    if !can_delete {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    if group.non_collaborative && gdb::active_group_overrides_exist(pool, group.id).await? {
+        return Err(Fallback("non-collaborative group destroy with active assignment_overrides"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await?;
+    let deleted = gdb::soft_delete_group(&mut tx, group.id, now).await?;
+    gdb::touch_context(&mut tx, &deleted.context_type, deleted.context_id, now).await?;
+    tx.commit().await?;
+
+    let mut rendered = render_groups_json(&call, &[deleted], &[], false, None).await?;
+    Ok(call.json(Value::Object(rendered.pop().unwrap())))
+}
+
+pub async fn permissions(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| permissions_action(call, group_id, lang)).await
+}
+
+async fn permissions_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let group = match find_group(&call, &raw_id).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    let me = viewer_id(&call);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, me.map(UserId), "read"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let requested = params_array(&call, "permissions");
+    let map = perm
+        .ask(|p| {
+            let pg = &p.facts.group_facts.groups[&group.id];
+            let mut out = Map::new();
+            if requested.is_empty() {
+                for &r in PolicyGroup::rights() {
+                    out.insert(r.to_string(), Value::Bool(p.grants(pg, me.map(UserId), r)));
+                }
+            } else {
+                for r in &requested {
+                    // `rights_status` returns false for unknown rights without panicking
+                    let allowed = if PolicyGroup::right(r).is_some() {
+                        p.grants(pg, me.map(UserId), r)
+                    } else {
+                        false
+                    };
+                    out.insert(r.clone(), Value::Bool(allowed));
+                }
+            }
+            out
+        })
+        .await?;
+    Ok(call.json(Value::Object(map)))
+}
+
+pub async fn create_file(State(app): State<AppState>, req: Request) -> Response {
+    proxy_with_reason(app, req, "attachment upload preflight").await
+}
+
+pub async fn preview_html(State(app): State<AppState>, req: Request) -> Response {
+    proxy_with_reason(app, req, "CanvasSanitize HTML sanitization").await
+}
+
+pub async fn invite(State(app): State<AppState>, req: Request) -> Response {
+    proxy_with_reason(app, req, "UserList email invite and notifications").await
+}
+
+pub async fn activity_stream(State(app): State<AppState>, req: Request) -> Response {
+    proxy_with_reason(app, req, "stream_items serializer").await
+}
+
+pub async fn activity_stream_summary(State(app): State<AppState>, req: Request) -> Response {
+    proxy_with_reason(app, req, "stream_items summary").await
+}
