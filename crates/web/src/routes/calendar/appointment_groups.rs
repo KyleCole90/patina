@@ -1,0 +1,1237 @@
+//! `AppointmentGroupsController` (`app/controllers/appointment_groups_controller.rb`).
+//! - `GET    /api/v1/appointment_groups` (`index`)
+//! - `POST   /api/v1/appointment_groups` (`create`)
+//! - `GET    /api/v1/appointment_groups/next_appointment` (`next_appointment`)
+//! - `GET    /api/v1/appointment_groups/{id}` (`show`)
+//! - `PUT    /api/v1/appointment_groups/{id}` (`update`)
+//! - `DELETE /api/v1/appointment_groups/{id}` (`destroy`)
+//! - `GET    /api/v1/appointment_groups/{id}/users` (`users`)
+//! - `GET    /api/v1/appointment_groups/{id}/groups` (`groups`)
+
+use std::collections::{BTreeSet, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_db::calendar_rows::{
+    self as cdb, AppointmentGroupRow, CalendarEventRow, NewCalendarEvent,
+};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::{Need, Rows, Unported, View};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value, json};
+
+use super::events_api::load_render_data;
+use super::json::{EventJsonOpts, appointment_group_json, calendar_event_json};
+use super::{
+    CalPerm, ContextRef, Outcome, ag_participant_type, ag_rights, ascii_collation_key,
+    course_concluded, ensure_single_shard, invalid_page, param_strings, parse_id,
+    parse_write_timestamp, require_user, unauthorized, user_appointment_context_codes,
+    user_manageable_appointment_context_codes,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::routes::courses::{accept_language, english};
+
+// ============================================================================
+// Axum entry points
+// ============================================================================
+
+pub async fn index(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| index_action(call, lang)).await
+}
+
+pub async fn create(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| create_action(call, lang)).await
+}
+
+pub async fn show(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| show_action(call, id, lang)).await
+}
+
+pub async fn update(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| update_action(call, id, lang)).await
+}
+
+pub async fn destroy(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| destroy_action(call, id, lang)).await
+}
+
+pub async fn next_appointment(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| next_appointment_action(call, lang)).await
+}
+
+pub async fn users(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| users_action(call, id, lang)).await
+}
+
+pub async fn groups(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| groups_action(call, id, lang)).await
+}
+
+// ============================================================================
+// index
+// ============================================================================
+
+async fn index_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let viewer_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    let scope_param = call.params.get("scope");
+    let manageable = scope_param == Some("manageable");
+    let include_past = call.params.boolean("include_past_appointments");
+
+    // Resolve requested context_codes (only existing contexts)
+    let restrict_codes: Option<Vec<String>> = if call.params.has("context_codes") {
+        let raw = param_strings(&call.params, "context_codes");
+        let mut valid = Vec::new();
+        for code in raw {
+            if let Some(cr) = ContextRef::parse(&code)? {
+                let exists = match cr {
+                    ContextRef::Course(id) => !cdb::courses_by_ids(pool, &[id]).await?.is_empty(),
+                    ContextRef::CourseSection(id) => {
+                        !cdb::sections_by_ids(pool, &[id]).await?.is_empty()
+                    }
+                    _ => false,
+                };
+                if exists {
+                    valid.push(cr.asset_string());
+                }
+            }
+        }
+        Some(valid)
+    } else {
+        None
+    };
+
+    let ag_ids: Vec<i64> = if let Some(ref rc) = restrict_codes {
+        if rc.is_empty() {
+            vec![]
+        } else if manageable {
+            let mg = user_manageable_appointment_context_codes(&call, viewer_id).await?;
+            let full: Vec<String> = mg.full.into_iter().filter(|c| rc.contains(c)).collect();
+            let limited: Vec<String> = mg.limited.into_iter().filter(|c| rc.contains(c)).collect();
+            cdb::manageable_appointment_group_ids(
+                pool,
+                &full,
+                &limited,
+                &mg.secondary,
+                include_past,
+                now,
+                None,
+            )
+            .await?
+        } else {
+            let mut sc = user_appointment_context_codes(pool, viewer_id, false).await?;
+            let mut ac = user_appointment_context_codes(pool, viewer_id, true).await?;
+            sc.primary.retain(|c| rc.contains(c));
+            ac.primary.retain(|c| rc.contains(c));
+            cdb::reservable_appointment_group_ids(
+                pool,
+                &sc.primary,
+                &sc.secondary,
+                &ac.primary,
+                &ac.secondary,
+                include_past,
+                now,
+            )
+            .await?
+        }
+    } else if manageable {
+        let mg = user_manageable_appointment_context_codes(&call, viewer_id).await?;
+        cdb::manageable_appointment_group_ids(
+            pool,
+            &mg.full,
+            &mg.limited,
+            &mg.secondary,
+            include_past,
+            now,
+            None,
+        )
+        .await?
+    } else {
+        let sc = user_appointment_context_codes(pool, viewer_id, false).await?;
+        let ac = user_appointment_context_codes(pool, viewer_id, true).await?;
+        cdb::reservable_appointment_group_ids(
+            pool,
+            &sc.primary,
+            &sc.secondary,
+            &ac.primary,
+            &ac.secondary,
+            include_past,
+            now,
+        )
+        .await?
+    };
+
+    let Some(page) = Page::from_params(&call.params, ag_ids.len()) else {
+        return Ok(invalid_page(&call));
+    };
+    let page_ids = page.slice(&ag_ids);
+    let ag_rows = cdb::appointment_groups_by_ids(pool, page_ids).await?;
+    let includes = param_strings(&call.params, "include");
+    let (data, mut perm) = load_render_data(&call, &[], page_ids, Some(viewer_id), &includes).await?;
+    let domain_root = call.ctx.domain_root_account.id;
+    let origin = &call.origin;
+    let rendered: Vec<Value> = perm
+        .ask(|p| {
+            ag_rows
+                .iter()
+                .map(|ag| {
+                    appointment_group_json(
+                        ag,
+                        &data,
+                        p,
+                        viewer_id,
+                        domain_root,
+                        origin,
+                        &includes,
+                        false,
+                        now,
+                        None,
+                    )
+                })
+                .collect::<Result<Vec<_>, Fallback>>()
+        })
+        .await??;
+
+    // Note: Rails passes `api_v1_appointment_groups_url(scope: params[:scope])` to Api.paginate!
+    // When `scope` is present, `base_url` already has `?scope=...`, and `Api.build_links_hash`
+    // appends `&` + query_parameters (which also contains `scope=...`!). Let's match that exact URL!
+    let link = ag_index_link_header(&call, &page, scope_param);
+    Ok(api::with_link(call.json(Value::Array(rendered)), &link))
+}
+
+fn ag_index_link_header(call: &Call, page: &Page, scope: Option<&str>) -> String {
+    let mut base = format!("{}/api/v1/appointment_groups", call.origin);
+    if let Some(sc) = scope.filter(|s| !s.is_empty()) {
+        base.push_str("?scope=");
+        base.push_str(&api::params::cgi_escape(sc));
+        base.push('&');
+    } else {
+        base.push('?');
+    }
+    let query = call
+        .params
+        .to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    let next = (page.current < page.last()).then(|| page.current + 1);
+    let prev = (page.current > 1).then(|| page.current - 1);
+    let rels = [
+        ("next", next),
+        ("last", Some(page.last())),
+        ("prev", prev),
+        ("current", Some(page.current)),
+        ("first", Some(1)),
+    ];
+    let mut size = 0;
+    let mut kept = Vec::new();
+    for (rel, n) in rels {
+        let Some(n) = n else { continue };
+        let link = format!("{base}page={n}&per_page={}", page.per_page);
+        if size + link.len() > 6 * 1024 {
+            break;
+        }
+        size += link.len();
+        kept.push((rel, link));
+    }
+    ["current", "next", "prev", "first", "last"]
+        .iter()
+        .filter_map(|r| kept.iter().find(|(k, _)| k == r))
+        .map(|(r, l)| format!("<{l}>; rel=\"{r}\""))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// ============================================================================
+// show
+// ============================================================================
+
+async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let viewer_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    let id = parse_id(&raw_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let mut includes = param_strings(&call.params, "include");
+    if !includes.iter().any(|s| s == "appointments") {
+        includes.push("appointments".into());
+    }
+    let (data, mut perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &includes).await?;
+    let ag_r = data.ag_rights.get(&ag.id);
+    if !ag_r.is_some_and(|r| r.read) {
+        return Ok(unauthorized(&call));
+    }
+    let include_past = ag_r.is_some_and(|r| r.manage);
+    let now = call.ctx.clock.now_naive();
+    let domain_root = call.ctx.domain_root_account.id;
+    let origin = &call.origin;
+    let body = perm
+        .ask(|p| {
+            appointment_group_json(
+                &ag,
+                &data,
+                p,
+                viewer_id,
+                domain_root,
+                origin,
+                &includes,
+                include_past,
+                now,
+                None,
+            )
+        })
+        .await??;
+    Ok(call.json(body))
+}
+
+// ============================================================================
+// create
+// ============================================================================
+
+async fn create_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let viewer_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    let pool = call.ctx.app.db.default_pool();
+    if cdb::has_calendar_notifications(pool).await? {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
+
+    let context_codes = param_strings(&call.params, "appointment_group[context_codes]");
+    if context_codes.is_empty() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let mut course_ids = Vec::new();
+    for code in &context_codes {
+        match ContextRef::parse(code)? {
+            Some(ContextRef::Course(cid)) => course_ids.push(cid),
+            _ => return Err(Fallback("non-course appointment_group context")),
+        }
+    }
+    let courses = cdb::courses_by_ids(pool, &course_ids).await?;
+    if courses.len() != course_ids.iter().collect::<HashSet<_>>().len() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let term_ids: Vec<i64> = courses
+        .iter()
+        .map(|c| c.enrollment_term_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let terms: std::collections::HashMap<i64, _> = cdb::terms_by_ids(pool, &term_ids)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+    let now = call.ctx.clock.now_naive();
+    if courses
+        .iter()
+        .any(|c| course_concluded(c, terms.get(&c.enrollment_term_id), now))
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "cannot create an appointment group for a concluded course" }),
+        )));
+    }
+    if courses.iter().any(|c| c.horizon_course.unwrap_or(false)) {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "cannot create an appointment group for a Canvas Career course" }),
+        )));
+    }
+
+    let allow_observer = call.params.boolean("appointment_group[allow_observer_signup]");
+    let scope = GroupScope {
+        users: vec![UserId(viewer_id)],
+        courses: course_ids.iter().copied().map(CourseId).collect(),
+        accounts: courses.iter().map(|c| AccountId(c.account_id)).collect(),
+        ..GroupScope::default()
+    };
+    let mut perm = CalPerm::load(&call, &scope).await?;
+    let obs_flag = perm
+        .feature_enabled_account(perm.site_admin, "observer_appointment_groups")
+        .await?;
+    if allow_observer {
+        let all_allow_obs = perm
+            .ask(|p| {
+                obs_flag
+                    && courses.iter().all(|c| {
+                        p.inherited_setting(
+                            AccountId(c.account_id),
+                            "allow_observers_in_appointment_groups",
+                            false,
+                        )
+                        .0
+                    })
+            })
+            .await?;
+        if !all_allow_obs {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::FORBIDDEN,
+                json!({ "error": "cannot allow observers to sign up for appointment groups in this course" }),
+            )));
+        }
+    }
+
+    // Parse sub_context_codes
+    let mut sub_codes = param_strings(&call.params, "appointment_group[sub_context_codes]");
+    let mut ag_sub_rows: Vec<(String, i64, String)> = Vec::new();
+    if !sub_codes.is_empty() {
+        if courses.len() == 1 && sub_codes.len() == 1 && sub_codes[0].starts_with("group_category_")
+        {
+            let gc_id = parse_id(sub_codes[0].strip_prefix("group_category_").unwrap())?;
+            let Some(gc) = cdb::group_categories_by_ids(pool, &[gc_id]).await?.pop() else {
+                return Err(Fallback("invalid group_category sub_context"));
+            };
+            if gc.context_type.as_deref() != Some("Course") || gc.context_id != Some(courses[0].id) {
+                return Err(Fallback("group_category wrong course"));
+            }
+            ag_sub_rows.push(("GroupCategory".into(), gc.id, sub_codes[0].clone()));
+        } else {
+            // If a course has no selected subcontexts, add all its sections
+            let all_course_secs = cdb::all_sections_for_courses(pool, &course_ids).await?;
+            for c in &courses {
+                let c_sec_codes: Vec<String> = all_course_secs
+                    .iter()
+                    .filter(|s| s.course_id == c.id)
+                    .map(|s| format!("course_section_{}", s.id))
+                    .collect();
+                if !sub_codes.iter().any(|sc| c_sec_codes.contains(sc)) {
+                    sub_codes.extend(c_sec_codes);
+                }
+            }
+            for sc in &sub_codes {
+                if let Some(rest) = sc.strip_prefix("course_section_") {
+                    let sid = parse_id(rest)?;
+                    let Some(sec) = cdb::sections_by_ids(pool, &[sid]).await?.pop() else {
+                        return Err(Fallback("invalid course_section sub_context"));
+                    };
+                    if !course_ids.contains(&sec.course_id) {
+                        return Err(Fallback("course_section not in AG courses"));
+                    }
+                    ag_sub_rows.push(("CourseSection".into(), sec.id, sc.clone()));
+                }
+            }
+        }
+    }
+
+    // Build transient AG & contexts for policy check (:manage)
+    let visibility = call
+        .params
+        .get("appointment_group[participant_visibility]")
+        .unwrap_or("private");
+    if visibility != "private" && visibility != "protected" {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "participant_visibility": ["is not included in the list"] }),
+        )));
+    }
+    let publish = call.params.boolean("appointment_group[publish]");
+    let mut ag_row = AppointmentGroupRow {
+        id: 0,
+        title: call.params.get("appointment_group[title]").map(str::to_string),
+        description: call
+            .params
+            .get("appointment_group[description]")
+            .map(str::to_string),
+        location_name: call
+            .params
+            .get("appointment_group[location_name]")
+            .map(str::to_string),
+        location_address: call
+            .params
+            .get("appointment_group[location_address]")
+            .map(str::to_string),
+        context_code: None,
+        sub_context_code: None,
+        workflow_state: if publish { "active" } else { "pending" }.into(),
+        created_at: now,
+        updated_at: now,
+        start_at: None,
+        end_at: None,
+        participants_per_appointment: opt_i32(&call, "appointment_group[participants_per_appointment]"),
+        max_appointments_per_participant: opt_i32(
+            &call,
+            "appointment_group[max_appointments_per_participant]",
+        ),
+        min_appointments_per_participant: Some(
+            opt_i32(&call, "appointment_group[min_appointments_per_participant]").unwrap_or(0),
+        ),
+        participant_visibility: Some(visibility.into()),
+        allow_observer_signup: allow_observer,
+    };
+
+    let tmp_ctxs: Vec<_> = courses
+        .iter()
+        .map(|c| cdb::AppointmentGroupContextRow {
+            id: 0,
+            appointment_group_id: Some(0),
+            context_code: Some(format!("course_{}", c.id)),
+            context_id: Some(c.id),
+            context_type: Some("Course".into()),
+        })
+        .collect();
+    let tmp_subs: Vec<_> = ag_sub_rows
+        .iter()
+        .map(|(st, sid, sc)| cdb::AppointmentGroupSubContextRow {
+            id: 0,
+            appointment_group_id: Some(0),
+            sub_context_id: Some(*sid),
+            sub_context_type: Some(st.clone()),
+            sub_context_code: Some(sc.clone()),
+        })
+        .collect();
+
+    let can_manage = perm
+        .ask(|p| ag_rights(p, &ag_row, &tmp_ctxs, &tmp_subs, Some(UserId(viewer_id)), false).manage)
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+
+    // Parse & validate new_appointments
+    let new_slots = parse_new_appointments(&call)?;
+    if let Some(err_resp) = validate_appointments(&call, &[], &new_slots) {
+        return Ok(err_resp);
+    }
+
+    if !new_slots.is_empty() {
+        ag_row.start_at = new_slots.iter().map(|(s, _)| *s).min();
+        ag_row.end_at = new_slots.iter().map(|(_, e)| *e).max();
+    }
+
+    let inserted = cdb::insert_appointment_group(pool, &ag_row, now).await?;
+    for c in &courses {
+        cdb::insert_appointment_group_context(
+            pool,
+            inserted.id,
+            "Course",
+            c.id,
+            &format!("course_{}", c.id),
+            now,
+        )
+        .await?;
+    }
+    for (st, sid, sc) in &ag_sub_rows {
+        cdb::insert_appointment_group_sub_context(pool, inserted.id, st, *sid, sc, now).await?;
+    }
+
+    let ecc = courses
+        .iter()
+        .map(|c| format!("course_{}", c.id))
+        .collect::<Vec<_>>()
+        .join(",");
+    let root_acct = courses.first().map(|c| c.root_account_id);
+    let ag_code = format!("appointment_group_{}", inserted.id);
+    let mut created_slots: Vec<CalendarEventRow> = Vec::with_capacity(new_slots.len());
+    for (s, e) in &new_slots {
+        let slot = cdb::insert_calendar_event(
+            pool,
+            &NewCalendarEvent {
+                title: inserted.title.as_deref(),
+                description: inserted.description.as_deref(),
+                location_name: inserted.location_name.as_deref(),
+                location_address: inserted.location_address.as_deref(),
+                start_at: Some(*s),
+                end_at: Some(*e),
+                context_id: inserted.id,
+                context_type: "AppointmentGroup",
+                workflow_state: "active",
+                user_id: None,
+                all_day: Some(false),
+                all_day_date: None,
+                context_code: &ag_code,
+                time_zone_edited: None,
+                parent_calendar_event_id: None,
+                effective_context_code: Some(&ecc),
+                participants_per_appointment: None,
+                override_participants_per_appointment: None,
+                comments: None,
+                root_account_id: root_acct,
+                important_dates: false,
+                rrule: None,
+                series_uuid: None,
+                series_head: None,
+                blackout_date: false,
+                now,
+            },
+        )
+        .await?;
+        created_slots.push(slot);
+    }
+
+    let (data, mut perm2) =
+        load_render_data(&call, &created_slots, &[inserted.id], Some(viewer_id), &[]).await?;
+    let domain_root = call.ctx.domain_root_account.id;
+    let origin = &call.origin;
+    let body = perm2
+        .ask(|p| {
+            appointment_group_json(
+                &inserted,
+                &data,
+                p,
+                viewer_id,
+                domain_root,
+                origin,
+                &[],
+                false,
+                now,
+                Some(&created_slots),
+            )
+        })
+        .await??;
+    Ok(call.enc.render(StatusCode::CREATED, body))
+}
+
+// ============================================================================
+// update
+// ============================================================================
+
+async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let viewer_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    let pool = call.ctx.app.db.default_pool();
+    if cdb::has_calendar_notifications(pool).await? {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
+
+    let id = parse_id(&raw_id)?;
+    let Some(mut ag) = cdb::appointment_group_by_id(pool, id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    if call.params.has("appointment_group[context_codes]")
+        || call.params.has("appointment_group[sub_context_codes]")
+    {
+        return Err(Fallback("appointment_group context update"));
+    }
+
+    let (data, mut perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
+    let ag_r = data.ag_rights.get(&ag.id);
+    if !ag_r.is_some_and(|r| r.update) {
+        return Ok(unauthorized(&call));
+    }
+
+    let publish = call.params.get("appointment_group[publish]") == Some("1");
+    if publish && ag.workflow_state == "pending" {
+        ag.workflow_state = "active".into();
+    }
+    if let Some(v) = call.params.value("appointment_group[title]") {
+        ag.title = v.text().map(str::to_string);
+    }
+    if let Some(v) = call.params.value("appointment_group[description]") {
+        ag.description = match v {
+            Param::Null => None,
+            _ => v.text().map(str::to_string),
+        };
+    }
+    if let Some(v) = call.params.value("appointment_group[location_name]") {
+        ag.location_name = match v {
+            Param::Null => None,
+            _ => v.text().map(str::to_string),
+        };
+    }
+    if let Some(v) = call.params.value("appointment_group[location_address]") {
+        ag.location_address = match v {
+            Param::Null => None,
+            _ => v.text().map(str::to_string),
+        };
+    }
+    if call.params.has("appointment_group[participants_per_appointment]") {
+        ag.participants_per_appointment =
+            opt_i32(&call, "appointment_group[participants_per_appointment]");
+    }
+    if call.params.has("appointment_group[max_appointments_per_participant]") {
+        ag.max_appointments_per_participant =
+            opt_i32(&call, "appointment_group[max_appointments_per_participant]");
+    }
+    if call.params.has("appointment_group[min_appointments_per_participant]") {
+        ag.min_appointments_per_participant =
+            opt_i32(&call, "appointment_group[min_appointments_per_participant]");
+    }
+    if let Some(vis) = call.params.get("appointment_group[participant_visibility]") {
+        if vis != "private" && vis != "protected" {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "participant_visibility": ["is not included in the list"] }),
+            )));
+        }
+        ag.participant_visibility = Some(vis.into());
+    }
+    if call.params.has("appointment_group[allow_observer_signup]") {
+        ag.allow_observer_signup = call.params.boolean("appointment_group[allow_observer_signup]");
+    }
+
+    let existing_appts = data
+        .ag_appointments
+        .get(&ag.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let new_slots = parse_new_appointments(&call)?;
+    if let Some(err_resp) = validate_appointments(&call, existing_appts, &new_slots) {
+        return Ok(err_resp);
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let ag_ctxs = data.ag_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
+    let ecc = ag_ctxs
+        .iter()
+        .filter_map(|c| c.context_code.as_deref())
+        .collect::<Vec<_>>()
+        .join(",");
+    let root_acct = ag_ctxs
+        .first()
+        .and_then(|c| c.context_id)
+        .and_then(|cid| data.courses.get(&cid))
+        .map(|c| c.root_account_id);
+    let ag_code = format!("appointment_group_{}", ag.id);
+
+    let mut created_slots = Vec::new();
+    for (s, e) in &new_slots {
+        let slot = cdb::insert_calendar_event(
+            pool,
+            &NewCalendarEvent {
+                title: ag.title.as_deref(),
+                description: ag.description.as_deref(),
+                location_name: ag.location_name.as_deref(),
+                location_address: ag.location_address.as_deref(),
+                start_at: Some(*s),
+                end_at: Some(*e),
+                context_id: ag.id,
+                context_type: "AppointmentGroup",
+                workflow_state: "active",
+                user_id: None,
+                all_day: Some(false),
+                all_day_date: None,
+                context_code: &ag_code,
+                time_zone_edited: None,
+                parent_calendar_event_id: None,
+                effective_context_code: (!ecc.is_empty()).then_some(ecc.as_str()),
+                participants_per_appointment: None,
+                override_participants_per_appointment: None,
+                comments: None,
+                root_account_id: root_acct,
+                important_dates: false,
+                rrule: None,
+                series_uuid: None,
+                series_head: None,
+                blackout_date: false,
+                now,
+            },
+        )
+        .await?;
+        created_slots.push(slot);
+    }
+
+    let all_starts = existing_appts
+        .iter()
+        .filter_map(|a| a.start_at)
+        .chain(new_slots.iter().map(|(s, _)| *s));
+    let all_ends = existing_appts
+        .iter()
+        .filter_map(|a| a.end_at)
+        .chain(new_slots.iter().map(|(_, e)| *e));
+    ag.start_at = all_starts.min();
+    ag.end_at = all_ends.max();
+
+    let updated = cdb::update_appointment_group(pool, &ag, now).await?;
+    cdb::sync_appointment_group_events(pool, &updated, None, None).await?;
+
+    let (data2, mut perm2) =
+        load_render_data(&call, &created_slots, &[updated.id], Some(viewer_id), &[]).await?;
+    let domain_root = call.ctx.domain_root_account.id;
+    let origin = &call.origin;
+    let body = perm2
+        .ask(|p| {
+            appointment_group_json(
+                &updated,
+                &data2,
+                p,
+                viewer_id,
+                domain_root,
+                origin,
+                &[],
+                false,
+                now,
+                Some(&created_slots),
+            )
+        })
+        .await??;
+    Ok(call.json(body))
+}
+
+// ============================================================================
+// destroy
+// ============================================================================
+
+async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let viewer_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    let pool = call.ctx.app.db.default_pool();
+    if cdb::has_calendar_notifications(pool).await? {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
+
+    let id = parse_id(&raw_id)?;
+    let Some(mut ag) = cdb::appointment_group_by_id(pool, id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
+    if !data.ag_rights.get(&ag.id).is_some_and(|r| r.delete) {
+        return Ok(unauthorized(&call));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    ag.workflow_state = "deleted".into();
+    let deleted = cdb::update_appointment_group(pool, &ag, now).await?;
+    if let Some(appts) = data.ag_appointments.get(&ag.id) {
+        for a in appts {
+            cdb::soft_delete_calendar_event(pool, a.id, now).await?;
+            if let Some(children) = data.child_events.get(&a.id) {
+                for c in children {
+                    cdb::soft_delete_calendar_event(pool, c.id, now).await?;
+                }
+            }
+        }
+    }
+
+    let (data2, mut perm2) =
+        load_render_data(&call, &[], &[deleted.id], Some(viewer_id), &[]).await?;
+    let domain_root = call.ctx.domain_root_account.id;
+    let origin = &call.origin;
+    let body = perm2
+        .ask(|p| {
+            appointment_group_json(
+                &deleted,
+                &data2,
+                p,
+                viewer_id,
+                domain_root,
+                origin,
+                &[],
+                false,
+                now,
+                None,
+            )
+        })
+        .await??;
+    Ok(call.json(body))
+}
+
+// ============================================================================
+// next_appointment
+// ============================================================================
+
+async fn next_appointment_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let viewer_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    let sc = user_appointment_context_codes(pool, viewer_id, false).await?;
+    let ac = user_appointment_context_codes(pool, viewer_id, true).await?;
+    let mut ag_ids = cdb::reservable_appointment_group_ids(
+        pool,
+        &sc.primary,
+        &sc.secondary,
+        &ac.primary,
+        &ac.secondary,
+        false,
+        now,
+    )
+    .await?;
+
+    let req_ids = param_strings(&call.params, "appointment_group_ids");
+    if !req_ids.is_empty() {
+        let filter: HashSet<i64> = req_ids
+            .iter()
+            .map(|s| api::paginate::ruby_to_i(s))
+            .collect();
+        ag_ids.retain(|id| filter.contains(id));
+    }
+
+    if ag_ids.is_empty() {
+        return Ok(call.json(Value::Array(vec![])));
+    }
+
+    let (data, mut perm) = load_render_data(&call, &[], &ag_ids, Some(viewer_id), &[]).await?;
+    let mut candidates: Vec<CalendarEventRow> = Vec::new();
+    for ag_id in &ag_ids {
+        let Some(ag) = data.ags.get(ag_id) else { continue };
+        let appts = data.ag_appointments.get(ag_id).map(Vec::as_slice).unwrap_or(&[]);
+        for appt in appts {
+            if !appt.start_at.is_some_and(|s| s > now) {
+                continue;
+            }
+            let children = data.child_events.get(&appt.id).map(Vec::as_slice).unwrap_or(&[]);
+            let user_reserved = children
+                .iter()
+                .any(|c| c.context_type == "User" && c.context_id == viewer_id);
+            if user_reserved {
+                continue;
+            }
+            let limit = if appt.override_participants_per_appointment.unwrap_or(false) {
+                appt.participants_per_appointment
+            } else {
+                ag.participants_per_appointment
+            };
+            if let Some(lim) = limit {
+                if children.len() as i32 >= lim {
+                    continue;
+                }
+            }
+            candidates.push(appt.clone());
+            break;
+        }
+    }
+
+    candidates.sort_by_key(|e| e.start_at);
+    let Some(first) = candidates.into_iter().next() else {
+        return Ok(call.json(Value::Array(vec![])));
+    };
+    let inc = vec!["child_events".to_string()];
+    let domain_root = call.ctx.domain_root_account.id;
+    let origin = &call.origin;
+    let rendered = perm
+        .ask(|p| {
+            calendar_event_json(
+                &first,
+                &data,
+                p,
+                Some(viewer_id),
+                domain_root,
+                origin,
+                &EventJsonOpts {
+                    includes: &inc,
+                    excludes: &[],
+                    ..EventJsonOpts::default()
+                },
+            )
+        })
+        .await??;
+    Ok(call.json(Value::Array(vec![rendered])))
+}
+
+// ============================================================================
+// users & groups
+// ============================================================================
+
+async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let viewer_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    if call.params.has("context_code") {
+        // normalize_recipients with context_code filtering (inbox visibility)
+        return Err(Fallback("appointment_group users normalize_recipients with context_code"));
+    }
+    let id = parse_id(&raw_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
+    if !data.ag_rights.get(&ag.id).is_some_and(|r| r.read) {
+        return Ok(unauthorized(&call));
+    }
+    let ag_ctxs = data.ag_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
+    let ag_subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
+    if ag_participant_type(ag_subs) != "User" {
+        return Ok(call.json(Value::Array(vec![])));
+    }
+
+    let course_ids: Vec<i64> = ag_ctxs
+        .iter()
+        .filter(|c| c.context_type.as_deref() == Some("Course"))
+        .filter_map(|c| c.context_id)
+        .collect();
+    let sec_ids: Vec<i64> = ag_subs
+        .iter()
+        .filter(|s| s.sub_context_type.as_deref() == Some("CourseSection"))
+        .filter_map(|s| s.sub_context_id)
+        .collect();
+    let mut student_ids = cdb::participating_student_ids(
+        pool,
+        &course_ids,
+        (!sec_ids.is_empty()).then_some(sec_ids.as_slice()),
+    )
+    .await?;
+    let registered_ids: HashSet<i64> = data
+        .ag_all_reservations
+        .get(&ag.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| r.context_type == "User")
+        .map(|r| r.context_id)
+        .collect();
+
+    match call.params.get("registration_status") {
+        Some("registered") => student_ids.retain(|uid| registered_ids.contains(uid)),
+        Some("unregistered") => student_ids.retain(|uid| !registered_ids.contains(uid)),
+        _ => {}
+    }
+
+    // Load users and sort by (ICU(sortable_name), id)
+    let user_rows = cdb::users_by_ids(pool, &student_ids).await?;
+    // Filter out fake_student (normalize_recipients filters out test students)
+    let mut keyed: Vec<(String, i64)> = Vec::new();
+    for u in &user_rows {
+        let prefs = canvas_policy::facts::Settings::parse(u.preferences.as_deref());
+        if prefs.truthy("fake_student") {
+            continue;
+        }
+        let k = ascii_collation_key(u.sortable_name.as_deref().unwrap_or(""))
+            .ok_or(Fallback("non-ASCII user sortable_name ICU sort"))?;
+        keyed.push((k, u.id));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let sorted_ids: Vec<i64> = keyed.into_iter().map(|(_, uid)| uid).collect();
+
+    let Some(page) = Page::from_params(&call.params, sorted_ids.len()) else {
+        return Ok(invalid_page(&call));
+    };
+    let slice = page.slice(&sorted_ids);
+    let first_course = data
+        .ag_common_codes
+        .get(&ag.id)
+        .and_then(|codes| codes.first())
+        .and_then(|c| c.strip_prefix("course_").and_then(|s| s.parse::<i64>().ok()));
+    let need = Need {
+        course: first_course,
+        users: slice.to_vec(),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut uperm = CalPerm::load(
+        &call,
+        &rows.policy_scope(Some(viewer_id), call.ctx.domain_root_account.id),
+    )
+    .await?;
+    let domain_root = call.ctx.domain_root_account.id;
+    let origin = &call.origin;
+    let rendered: Vec<Value> = uperm
+        .ask(|p| {
+            let v = View {
+                p,
+                rows: &rows,
+                viewer: Some(viewer_id),
+                domain_root,
+                origin,
+            };
+            slice
+                .iter()
+                .map(|&uid| {
+                    v.user_json(&canvas_serializers::user::UserArgs {
+                        user: uid,
+                        includes: &[],
+                        course: first_course,
+                        enrollments: None,
+                        excludes: &[],
+                    })
+                    .map(Value::Object)
+                    .map_err(|Unported(why)| Fallback(why))
+                })
+                .collect::<Result<Vec<_>, Fallback>>()
+        })
+        .await??;
+
+    let base = format!("{}/api/v1/appointment_groups/{raw_id}/users", call.origin);
+    let link = page.link_header(&base, &call.params);
+    Ok(api::with_link(call.json(Value::Array(rendered)), &link))
+}
+
+async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let viewer_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    let id = parse_id(&raw_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(ag) = cdb::appointment_group_by_id(pool, id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let (data, _perm) = load_render_data(&call, &[], &[ag.id], Some(viewer_id), &[]).await?;
+    if !data.ag_rights.get(&ag.id).is_some_and(|r| r.read) {
+        return Ok(unauthorized(&call));
+    }
+    let ag_subs = data.ag_sub_contexts.get(&ag.id).map(Vec::as_slice).unwrap_or(&[]);
+    if ag_participant_type(ag_subs) != "Group" {
+        return Ok(call.json(Value::Array(vec![])));
+    }
+    // Group JSON serializer lives in groups-collab; fall back when there are groups to serialize
+    let cat_ids: Vec<i64> = ag_subs
+        .iter()
+        .filter(|s| s.sub_context_type.as_deref() == Some("GroupCategory"))
+        .filter_map(|s| s.sub_context_id)
+        .collect();
+    let groups = cdb::groups_in_categories(pool, &cat_ids).await?;
+    let registered_ids: HashSet<i64> = data
+        .ag_all_reservations
+        .get(&ag.id)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|r| r.context_type == "Group")
+        .map(|r| r.context_id)
+        .collect();
+    let filtered: Vec<_> = match call.params.get("registration_status") {
+        Some("registered") => groups
+            .into_iter()
+            .filter(|g| registered_ids.contains(&g.id))
+            .collect(),
+        Some("unregistered") => groups
+            .into_iter()
+            .filter(|g| !registered_ids.contains(&g.id))
+            .collect(),
+        _ => groups,
+    };
+    if filtered.is_empty() {
+        let Some(page) = Page::from_params(&call.params, 0) else {
+            return Ok(invalid_page(&call));
+        };
+        let base = format!("{}/api/v1/appointment_groups/{raw_id}/groups", call.origin);
+        let link = page.link_header(&base, &call.params);
+        return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
+    }
+    Err(Fallback("group_json serializer"))
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+fn opt_i32(call: &Call, key: &str) -> Option<i32> {
+    let raw = call.params.get(key)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    raw.parse().ok()
+}
+
+fn parse_new_appointments(call: &Call) -> Result<Vec<(NaiveDateTime, NaiveDateTime)>, Fallback> {
+    let Some(param) = call.params.value("appointment_group[new_appointments]") else {
+        return Ok(vec![]);
+    };
+    let pairs: Vec<&Param> = match param {
+        Param::List(items) => items.iter().collect(),
+        Param::Hash(map) => map.values().collect(),
+        _ => return Ok(vec![]),
+    };
+    let mut out = Vec::new();
+    for item in pairs {
+        let Param::List(pair) = item else { continue };
+        let (Some(s_raw), Some(e_raw)) = (
+            pair.first().and_then(Param::text),
+            pair.get(1).and_then(Param::text),
+        ) else {
+            continue;
+        };
+        let s = parse_write_timestamp(s_raw).ok_or(Fallback("new_appointments timestamp"))?;
+        let e = parse_write_timestamp(e_raw).ok_or(Fallback("new_appointments timestamp"))?;
+        out.push((s, e));
+    }
+    Ok(out)
+}
+
+fn validate_appointments(
+    call: &Call,
+    existing: &[CalendarEventRow],
+    new_slots: &[(NaiveDateTime, NaiveDateTime)],
+) -> Option<Response> {
+    if new_slots.is_empty() {
+        return None;
+    }
+    let mut all: Vec<(NaiveDateTime, NaiveDateTime)> = existing
+        .iter()
+        .filter_map(|e| Some((e.start_at?, e.end_at?)))
+        .chain(new_slots.iter().copied())
+        .collect();
+    all.sort_by_key(|(s, _)| *s);
+    let mut errs: Vec<&'static str> = Vec::new();
+    let mut prev_end: Option<NaiveDateTime> = None;
+    for (s, e) in all {
+        if e < s {
+            errs.push("Appointment end time precedes start time");
+        }
+        if let Some(pe) = prev_end {
+            if s < pe {
+                errs.push("Appointments overlap");
+            }
+        }
+        prev_end = Some(e);
+    }
+    if errs.is_empty() {
+        return None;
+    }
+    let mut obj = Map::new();
+    obj.insert("appointments".into(), json!(errs));
+    Some(call.error(ApiError::Json(StatusCode::BAD_REQUEST, Value::Object(obj))))
+}
