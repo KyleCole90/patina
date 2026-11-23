@@ -257,9 +257,9 @@ pub(crate) struct VersionModel {
 /// Decodes a `SimplyVersioned::Version#yaml` document using `canvas_core::yaml`.
 pub(crate) fn decode_version_yaml(raw: &str) -> Result<VersionModel, Fallback> {
     let val = yaml::decode(raw).map_err(|_| Fallback("version yaml decode"))?;
-    let title = val.get("title").and_then(yaml_to_opt_string)?;
-    let body = val.get("body").and_then(yaml_to_opt_string)?;
-    let url = val.get("url").and_then(yaml_to_opt_string)?;
+    let title = val.get("title").and_then(yaml_to_opt_string).transpose()?;
+    let body = val.get("body").and_then(yaml_to_opt_string).transpose()?;
+    let url = val.get("url").and_then(yaml_to_opt_string).transpose()?;
     let user_id = match val.get("user_id") {
         None | Some(YVal::Nil) => None,
         Some(YVal::Int(n)) => Some(*n),
@@ -458,21 +458,13 @@ pub(crate) async fn load_serializer_rows(
     Ok(Rows::load(pool, &need, call.ctx.domain_root_account.id).await?)
 }
 
-/// Checks if the context's account has mobile CSS/JS overrides in its effective brand config.
+/// Checks if the context's account has a custom brand config attached.
 pub(crate) async fn has_mobile_brand_overrides(
     call: &Call,
     ctx: &PageContext,
 ) -> Result<bool, Fallback> {
     let pool = call.ctx.app.db.default_pool();
-    let bc: Option<String> = sqlx::query_scalar(
-        "SELECT brand_config_md5 FROM public.accounts WHERE id = $1",
-    )
-    .bind(ctx.root_account_id())
-    .fetch_optional(pool)
-    .await?
-    .flatten();
-    // If a custom brand config is attached, fall back on HTML body rewrites just in case
-    Ok(bc.is_some())
+    Ok(canvas_db::pages_store::account_has_brand_config(pool, ctx.root_account_id()).await?)
 }
 
 pub(crate) fn opt_str(s: Option<&str>) -> Value {

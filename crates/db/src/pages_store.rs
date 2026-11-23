@@ -1395,3 +1395,13 @@ pub async fn active_course_sections(
     .fetch_all(pool)
     .await
 }
+
+pub async fn account_has_brand_config(pool: &PgPool, account_id: i64) -> Result<bool, sqlx::Error> {
+    let md5: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT brand_config_md5 FROM public.accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(md5.flatten().is_some())
+}

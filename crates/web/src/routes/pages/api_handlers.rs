@@ -7,8 +7,6 @@ use axum::response::Response;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::pages_store::{self as db, BlockEditorRow, ListQuery, NewWikiPage, UpdateWikiPage, WikiPageRow, WikiRow};
 use canvas_policy::ids::UserId;
-use canvas_policy::wiki_page::{WikiContext, WikiPage as PolicyWikiPage};
-use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::a11y_rules;
@@ -1688,7 +1686,7 @@ pub(crate) async fn accessibility_scan(
     let course = ctx.course().unwrap();
     let wiki = ensure_wiki(&call, &ctx).await?;
     let pool = call.ctx.app.db.default_pool();
-    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
     let permanent_links = perm
         .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
         .await?;
@@ -1700,6 +1698,7 @@ pub(crate) async fn accessibility_scan(
     };
 
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = perm;
     let can_manage = perm
         .ask(|p| {
             let c = &p.facts.courses[&canvas_policy::ids::CourseId(course.id)];
