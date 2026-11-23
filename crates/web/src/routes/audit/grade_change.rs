@@ -751,7 +751,26 @@ async fn render_events(
                 encryption_key: enc_key,
                 jwt_key,
             };
-            let asgs = av.assignments_json(&existing_assignments, &AssignmentArgs::default())?;
+            let mut asgs = av.assignments_json(&existing_assignments, &AssignmentArgs::default())?;
+            // `Api::V1::Assignment#assignments_json`: when all assignments share one
+            // context, Rails excludes `in_closed_grading_period` in `assignment_json`
+            // and appends it at the end of each hash.
+            let single_context = existing_assignments
+                .iter()
+                .filter_map(|id| arows.assignments.get(id))
+                .map(|a| (a.context_id, a.context_type.as_str()))
+                .collect::<BTreeSet<_>>()
+                .len()
+                == 1;
+            if single_context {
+                for item in &mut asgs {
+                    if let Value::Object(map) = item {
+                        if let Some(v) = map.shift_remove("in_closed_grading_period") {
+                            map.insert("in_closed_grading_period".to_string(), v);
+                        }
+                    }
+                }
+            }
             let courses: Vec<Value> = existing_courses
                 .iter()
                 .map(|&id| {
