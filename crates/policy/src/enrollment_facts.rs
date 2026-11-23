@@ -572,7 +572,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `Course#section_visibilities_for(user)` (with default `include_concluded: true`).
-    pub(crate) fn section_visibilities_for(
+    pub(crate) fn gf_section_visibilities_for(
         &self,
         c: &Course,
         user: Option<UserId>,
@@ -593,7 +593,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `Course#enrollment_visibility_level_for(user, visibilities, check_full:)`
-    pub(crate) fn enrollment_visibility_level_for(
+    pub(crate) fn gf_enrollment_visibility_level_for(
         &self,
         c: &Course,
         user: Option<UserId>,
@@ -642,8 +642,8 @@ impl<'a> Policy<'a> {
         user: Option<UserId>,
         target_user: UserId,
     ) -> bool {
-        let visibilities = self.section_visibilities_for(c, user);
-        let level = self.enrollment_visibility_level_for(c, user, &visibilities, true);
+        let visibilities = self.gf_section_visibilities_for(c, user);
+        let level = self.gf_enrollment_visibility_level_for(c, user, &visibilities, true);
         let can_see_student_view = level == VisibilityLevel::Full
             || visibilities
                 .iter()
@@ -687,8 +687,8 @@ impl<'a> Policy<'a> {
         if section.course != c.id || !section.is_active() {
             return false;
         }
-        let visibilities = self.section_visibilities_for(c, user);
-        let level = self.enrollment_visibility_level_for(c, user, &visibilities, false);
+        let visibilities = self.gf_section_visibilities_for(c, user);
+        let level = self.gf_enrollment_visibility_level_for(c, user, &visibilities, false);
         let restricted_types = |kind: EnrollmentType| {
             matches!(
                 kind,

@@ -67,14 +67,14 @@ static RULES: &[Rule<Group>] = &[
     Rule::Given {
         when: |p, g, u| {
             !g.non_collaborative
-                && u.is_some_and(|u| p.group_can_participate(g, u) && p.group_has_member(g, u))
+                && u.is_some_and(|u| p.gf_group_can_participate(g, u) && p.gf_group_has_member(g, u))
         },
         can: PARTICIPATE_RIGHTS,
     },
     // Collaborative group `use_additional_policy` block
     Rule::Given {
         when: |p, g, u| {
-            p.collab_context_ok(g, u) && u.is_some_and(|u| p.group_has_member(g, u))
+            p.collab_context_ok(g, u) && u.is_some_and(|u| p.gf_group_has_member(g, u))
         },
         can: &[
             "read_forum",
@@ -89,7 +89,7 @@ static RULES: &[Rule<Group>] = &[
         when: |p, g, u| {
             p.collab_context_ok(g, u)
                 && u.is_some_and(|u| match g.context {
-                    GroupContext::None | GroupContext::Account(_) => p.group_has_member(g, u),
+                    GroupContext::None | GroupContext::Account(_) => p.gf_group_has_member(g, u),
                     GroupContext::Course(_) => {
                         p.group_context_grants_any(g.context, Some(u), &["send_messages", "send_messages_all"])
                     }
@@ -102,7 +102,7 @@ static RULES: &[Rule<Group>] = &[
         when: |p, g, u| {
             p.collab_context_ok(g, u)
                 && u.is_some_and(|u| {
-                    p.group_has_member(g, u)
+                    p.gf_group_has_member(g, u)
                         && (g.context == GroupContext::None
                             || p.group_context_grants(g.context, Some(u), "moderate_forum"))
                 })
@@ -111,7 +111,7 @@ static RULES: &[Rule<Group>] = &[
     },
     Rule::Given {
         when: |p, g, u| {
-            p.collab_context_ok(g, u) && u.is_some_and(|u| p.group_has_moderator(g, u))
+            p.collab_context_ok(g, u) && u.is_some_and(|u| p.gf_group_has_moderator(g, u))
         },
         can: &[
             "delete",
@@ -202,7 +202,7 @@ static RULES: &[Rule<Group>] = &[
     Rule::Given {
         when: |p, g, u| {
             p.collab_context_ok(g, u)
-                && u.is_some_and(|u| p.group_can_participate(g, u) && p.group_free_association(g, u))
+                && u.is_some_and(|u| p.gf_group_can_participate(g, u) && p.group_free_association(g, u))
         },
         can: &["join", "read_roster"],
     },
@@ -392,19 +392,19 @@ impl<'a> Policy<'a> {
     }
 
     /// `Group#has_member?(user)`
-    fn group_has_member(&self, g: &Group, user: UserId) -> bool {
+    fn gf_group_has_member(&self, g: &Group, user: UserId) -> bool {
         self.group_memberships(g)
             .any(|gm| gm.accepted() && gm.user == user)
     }
 
     /// `Group#has_moderator?(user)`
-    fn group_has_moderator(&self, g: &Group, user: UserId) -> bool {
+    fn gf_group_has_moderator(&self, g: &Group, user: UserId) -> bool {
         self.group_memberships(g)
             .any(|gm| gm.accepted() && gm.user == user && gm.moderator)
     }
 
     /// `Group#can_participate?(user)`
-    pub(crate) fn group_can_participate(&self, g: &Group, user: UserId) -> bool {
+    pub(crate) fn gf_group_can_participate(&self, g: &Group, user: UserId) -> bool {
         if g.context == GroupContext::None {
             return false;
         }
@@ -429,7 +429,7 @@ impl<'a> Policy<'a> {
             GroupContext::Course(c) => self
                 .course_enrollment_rows(c)
                 .any(|e| e.user == user && !e.deleted() && e.kind != EnrollmentType::StudentView),
-            _ => self.group_can_participate(g, user),
+            _ => self.gf_group_can_participate(g, user),
         }
     }
 
