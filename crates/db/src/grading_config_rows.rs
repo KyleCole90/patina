@@ -758,3 +758,100 @@ pub async fn group_root_account_id(pool: &PgPool, group_id: i64) -> Result<Optio
         .await
         .map(Option::flatten)
 }
+
+/// Active `enrollment_terms` linked to `group_id` (`enrollment_terms.active`).
+pub async fn group_active_term_ids(pool: &PgPool, group_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.enrollment_terms
+         WHERE grading_period_group_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `courses_to_recompute.find_ids_in_ranges(batch_size: 1000)` on an `EnrollmentTerm`.
+pub async fn active_course_id_ranges(
+    pool: &PgPool,
+    term_id: i64,
+    batch_size: usize,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.courses
+         WHERE enrollment_term_id = $1 AND workflow_state != 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(term_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids
+        .chunks(batch_size.max(1))
+        .map(|chunk| (chunk[0], *chunk.last().expect("non-empty chunk")))
+        .collect())
+}
+
+/// Active `AbstractAssignment` ids in `course_id`, plus the subset that are
+/// auditable (`anonymous_grading = TRUE OR moderated_grading = TRUE`).
+pub async fn course_active_assignments(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<(Vec<i64>, Vec<i64>), sqlx::Error> {
+    let rows: Vec<(i64, bool)> = sqlx::query_as(
+        "SELECT id, (COALESCE(anonymous_grading, FALSE) OR COALESCE(moderated_grading, FALSE)) AS auditable
+         FROM public.assignments
+         WHERE workflow_state != 'deleted' AND context_type = 'Course' AND context_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    let mut all = Vec::with_capacity(rows.len());
+    let mut auditable = Vec::new();
+    for (id, is_auditable) in rows {
+        all.push(id);
+        if is_auditable {
+            auditable.push(id);
+        }
+    }
+    Ok((all, auditable))
+}
+
+/// `GradingPeriod#destroy_scores`: soft-delete active scores for a deleted period.
+pub async fn soft_delete_period_scores(
+    conn: &mut sqlx::PgConnection,
+    period_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.scores SET workflow_state = 'deleted'
+         WHERE grading_period_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(period_id)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+/// Soft-delete only the `grading_period_groups` row, leaving its periods, scores,
+/// and term links intact for `GradingPeriodGroup#cleanup_associations_and_recompute_scores`.
+pub async fn soft_delete_group_only(
+    conn: &mut sqlx::PgConnection,
+    group_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.grading_period_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+    )
+    .bind(group_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn course_root_account_id(pool: &PgPool, course_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT root_account_id FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+}

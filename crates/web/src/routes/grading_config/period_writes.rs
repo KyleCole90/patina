@@ -1,18 +1,95 @@
 //! Writes for `GradingPeriodSetsController` (`create`, `update`, `destroy`) and
 //! `GradingPeriodsController` (`update`, `destroy`, `batch_update`).
-//! Operations that would trigger asynchronous score recomputation or
-//! `SubmissionLifecycleManager` fall back to Rails with a named reason.
+//! Score recomputation and `SubmissionLifecycleManager` side effects are
+//! enqueued onto `delayed_jobs` (`canvas_queue`) via `canvas_jobs::ruby`.
 
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use canvas_core::id::GlobalId;
 use canvas_db::grading_config_rows::{self as rows, Group, Period, PeriodsOf};
+use canvas_jobs::ruby;
 use chrono::{DateTime, NaiveDateTime, Timelike};
 use serde_json::json;
 
 use super::context::{Context, Kind, On, Outcome, Perms, render_json_unauthorized, unauthorized};
 use super::periods::{group_rights, period_json, set_json};
 use crate::api::{ApiError, Call, Fallback, Param};
+
+fn global_id(shard: i64, local_id: i64) -> i64 {
+    shard * 10_000_000_000_000 + local_id
+}
+
+async fn enqueue_term_recompute(
+    conn: &mut sqlx::PgConnection,
+    pool: &canvas_db::PgPool,
+    term_id: i64,
+    update_all_grading_period_scores: bool,
+    strand_identifier: &str,
+    now: NaiveDateTime,
+    shard_id: Option<i64>,
+) -> Result<(), Fallback> {
+    let ranges = rows::active_course_id_ranges(pool, term_id, 1000).await?;
+    for (min_id, max_id) in ranges {
+        let (job, opts) = ruby::enrollment_term_recompute_scores_for_batch(
+            term_id,
+            min_id,
+            max_id,
+            update_all_grading_period_scores,
+            strand_identifier,
+            shard_id,
+        );
+        ruby::enqueue(conn, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("enqueue enrollment term recompute job"))?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn enqueue_course_recompute(
+    conn: &mut sqlx::PgConnection,
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    shard: i64,
+    dates_or_workflow_state_changed: bool,
+    executing_user_id: Option<i64>,
+    now: NaiveDateTime,
+    shard_id: Option<i64>,
+) -> Result<(), Fallback> {
+    let course_gid = global_id(shard, course_id);
+    let (score_job, score_opts) = ruby::course_recompute_student_scores(
+        course_id,
+        course_gid,
+        None,
+        None,
+        dates_or_workflow_state_changed,
+        shard_id,
+    );
+    ruby::enqueue(conn, &score_job, &score_opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue course score recompute job"))?;
+
+    if dates_or_workflow_state_changed {
+        let (assignment_ids, auditable_ids) = rows::course_active_assignments(pool, course_id).await?;
+        if !assignment_ids.is_empty() {
+            let (slm_job, slm_opts) = ruby::submission_lifecycle_manager_recompute_course(
+                course_id,
+                course_gid,
+                assignment_ids,
+                auditable_ids,
+                false,
+                executing_user_id,
+                "rust:grading_periods",
+                true,
+                shard_id,
+            );
+            ruby::enqueue(conn, &slm_job, &slm_opts, now)
+                .await
+                .map_err(|_| Fallback("enqueue submission lifecycle manager job"))?;
+        }
+    }
+    Ok(())
+}
 
 fn bool_param(v: Option<&Param>) -> Result<Option<bool>, Fallback> {
     match v {
@@ -133,11 +210,17 @@ pub async fn sets_create(call: &Call, ctx: &Context) -> Outcome {
             return Err(Fallback("enrollment term not found"));
         }
     }
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = ruby::shard_id_from_default(shard);
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     let g = rows::insert_group(&mut *tx, account.id, title.as_deref(), weighted, display_totals, now).await?;
     if !term_ids.is_empty() {
         rows::set_group_terms(&mut *tx, g.id, &[], &term_ids, now).await?;
+        for &tid in &term_ids {
+            let strand_id = format!("EnrollmentTerm:{}", global_id(shard, tid));
+            enqueue_term_recompute(&mut tx, pool, tid, true, &strand_id, now, shard_id).await?;
+        }
     }
     tx.commit().await?;
     let rights = group_rights(&mut perms, &g).await?;
@@ -182,16 +265,25 @@ pub async fn sets_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let old_terms = rows::group_term_ids(pool, g.id).await?;
     let removed: Vec<i64> = old_terms.iter().copied().filter(|t| !new_terms.contains(t)).collect();
     let added: Vec<i64> = new_terms.iter().copied().filter(|t| !old_terms.contains(t)).collect();
-    if !removed.is_empty() && rows::terms_have_active_courses(pool, &removed).await? {
-        return Err(Fallback("grading period score recomputation"));
-    }
-    if weighted != g.weighted && rows::terms_have_active_courses(pool, &new_terms).await? {
-        return Err(Fallback("grading period score recomputation"));
-    }
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = ruby::shard_id_from_default(shard);
+    let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     rows::set_group_terms(&mut *tx, g.id, &removed, &added, now).await?;
     rows::update_group(&mut *tx, g.id, title.as_deref(), weighted, display_totals, now).await?;
+    for &tid in &added {
+        let term_strand_id = format!("EnrollmentTerm:{}", global_id(shard, tid));
+        enqueue_term_recompute(&mut tx, pool, tid, true, &term_strand_id, now, shard_id).await?;
+    }
+    for &tid in &removed {
+        enqueue_term_recompute(&mut tx, pool, tid, true, &group_strand_id, now, shard_id).await?;
+    }
+    if weighted != g.weighted {
+        for &tid in &new_terms {
+            enqueue_term_recompute(&mut tx, pool, tid, false, &group_strand_id, now, shard_id).await?;
+        }
+    }
     tx.commit().await?;
     Ok(no_content())
 }
@@ -209,12 +301,25 @@ pub async fn sets_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
         return Ok(call.error(ApiError::NotFound));
     };
     let term_ids = rows::group_term_ids(pool, g.id).await?;
-    if rows::group_has_scores(pool, g.id).await? || rows::terms_have_active_courses(pool, &term_ids).await? {
-        return Err(Fallback("grading period score recomputation"));
-    }
+    let needs_recompute = rows::group_has_scores(pool, g.id).await? || rows::terms_have_active_courses(pool, &term_ids).await?;
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = ruby::shard_id_from_default(shard);
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
-    rows::soft_delete_group(&mut *tx, g.id, now).await?;
+    if needs_recompute {
+        rows::soft_delete_group_only(&mut *tx, g.id, now).await?;
+        let (job, opts) = ruby::grading_period_group_cleanup_and_recompute(
+            g.id,
+            global_id(shard, account.id),
+            None,
+            shard_id,
+        );
+        ruby::enqueue(&mut tx, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("enqueue grading period group cleanup job"))?;
+    } else {
+        rows::soft_delete_group(&mut *tx, g.id, now).await?;
+    }
     tx.commit().await?;
     Ok(no_content())
 }
@@ -292,21 +397,22 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
     }
     let dates_changed = start_date != p.start_date || end_date != p.end_date;
     let weight_changed = g.weighted == Some(true) && weight != p.weight;
-    if dates_changed || weight_changed {
-        if let Some(cid) = g.course_id {
-            if rows::course_has_score_deps(pool, cid).await? {
-                return Err(Fallback("grading period score recomputation"));
-            }
-        } else {
-            let terms = rows::group_term_ids(pool, g.id).await?;
-            if rows::terms_have_active_courses(pool, &terms).await? {
-                return Err(Fallback("grading period score recomputation"));
-            }
-        }
-    }
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = ruby::shard_id_from_default(shard);
+    let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     let updated = rows::update_period(&mut *tx, p.id, title.as_deref(), start_date, end_date, close_date, weight, now).await?;
+    if dates_changed || weight_changed {
+        if let Some(cid) = g.course_id {
+            enqueue_course_recompute(&mut tx, pool, cid, shard, dates_changed, executing_user_id, now, shard_id).await?;
+        } else {
+            let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
+            for tid in rows::group_active_term_ids(pool, g.id).await? {
+                enqueue_term_recompute(&mut tx, pool, tid, dates_changed, &group_strand_id, now, shard_id).await?;
+            }
+        }
+    }
     tx.commit().await?;
     let body = json!({ "grading_periods": [period_json(&updated, &rights, now)?], "meta": {} });
     Ok(call.json(body))
@@ -324,26 +430,35 @@ pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome
     if !rights.delete {
         return Ok(unauthorized(call));
     }
-    if rows::period_has_scores(pool, p.id).await? {
-        return Err(Fallback("grading period score recomputation"));
-    }
-    if let Some(cid) = g.course_id {
-        if rows::course_has_score_deps(pool, cid).await? {
-            return Err(Fallback("grading period score recomputation"));
-        }
-    } else {
-        let terms = rows::group_term_ids(pool, g.id).await?;
-        if rows::terms_have_active_courses(pool, &terms).await? {
-            return Err(Fallback("grading period score recomputation"));
-        }
-    }
     let siblings = rows::group_active_periods(pool, g.id).await?;
     let last_legacy = g.course_id.is_some() && g.workflow_state == "active" && siblings.iter().all(|s| s.id == p.id);
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = ruby::shard_id_from_default(shard);
+    let executing_user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     rows::soft_delete_period(&mut *tx, p.id, now).await?;
-    if last_legacy {
-        rows::soft_delete_group(&mut *tx, g.id, now).await?;
+    rows::soft_delete_period_scores(&mut *tx, p.id).await?;
+    if let Some(cid) = g.course_id {
+        enqueue_course_recompute(&mut tx, pool, cid, shard, true, executing_user_id, now, shard_id).await?;
+        if last_legacy {
+            rows::soft_delete_group_only(&mut *tx, g.id, now).await?;
+            let root_acct = rows::course_root_account_id(pool, cid).await?.unwrap_or(0);
+            let (job, opts) = ruby::grading_period_group_cleanup_and_recompute(
+                g.id,
+                global_id(shard, root_acct),
+                None,
+                shard_id,
+            );
+            ruby::enqueue(&mut tx, &job, &opts, now)
+                .await
+                .map_err(|_| Fallback("enqueue grading period group cleanup job"))?;
+        }
+    } else {
+        let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
+        for tid in rows::group_active_term_ids(pool, g.id).await? {
+            enqueue_term_recompute(&mut tx, pool, tid, true, &group_strand_id, now, shard_id).await?;
+        }
     }
     tx.commit().await?;
     Ok(no_content())
@@ -378,7 +493,8 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
         end_date: NaiveDateTime,
         close_date: NaiveDateTime,
         weight: Option<f64>,
-        changed_for_scores: bool,
+        dates_or_state_changed: bool,
+        weight_changed: bool,
     }
     let mut entries = Vec::with_capacity(items.len());
     for item in items {
@@ -426,10 +542,18 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             if title.trim().is_empty() || end_date < start_date || close_date < end_date {
                 return Err(Fallback("grading period validation error"));
             }
-            let changed_for_scores = start_date != old.start_date
-                || end_date != old.end_date
-                || (g.weighted == Some(true) && weight != old.weight);
-            entries.push(Entry { id: Some(id), title, start_date, end_date, close_date, weight, changed_for_scores });
+            let dates_or_state_changed = start_date != old.start_date || end_date != old.end_date;
+            let weight_changed = g.weighted == Some(true) && weight != old.weight;
+            entries.push(Entry {
+                id: Some(id),
+                title,
+                start_date,
+                end_date,
+                close_date,
+                weight,
+                dates_or_state_changed,
+                weight_changed,
+            });
         } else {
             let title = opt_string(m.get("title"))?.flatten().unwrap_or_default();
             let start_date = parse_utc(m.get("start_date"))?.ok_or(Fallback("grading period validation error"))?;
@@ -439,7 +563,16 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             if title.trim().is_empty() || end_date < start_date || close_date < end_date {
                 return Err(Fallback("grading period validation error"));
             }
-            entries.push(Entry { id: None, title, start_date, end_date, close_date, weight, changed_for_scores: true });
+            entries.push(Entry {
+                id: None,
+                title,
+                start_date,
+                end_date,
+                close_date,
+                weight,
+                dates_or_state_changed: true,
+                weight_changed: false,
+            });
         }
     }
     // Check overlaps among submitted entries (mirrors no_overlapping_for_new_periods_validation_errors)
@@ -459,13 +592,11 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             return Err(Fallback("grading period overlap validation"));
         }
     }
-    if entries.iter().any(|e| e.changed_for_scores) {
-        let terms = rows::group_term_ids(pool, g.id).await?;
-        if rows::terms_have_active_courses(pool, &terms).await? {
-            return Err(Fallback("grading period score recomputation"));
-        }
-    }
     let root_account_id = rows::group_root_account_id(pool, g.id).await?;
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = ruby::shard_id_from_default(shard);
+    let active_terms = rows::group_active_term_ids(pool, g.id).await?;
+    let group_strand_id = format!("GradingPeriodGroup:{}", global_id(shard, g.id));
     let now = call.ctx.clock.now_naive();
     let mut tx = pool.begin().await?;
     let mut saved = Vec::with_capacity(entries.len());
@@ -474,6 +605,11 @@ pub async fn batch_update(call: &Call, raw_set_id: &str) -> Outcome {
             Some(id) => rows::update_period(&mut *tx, id, Some(&e.title), e.start_date, e.end_date, e.close_date, e.weight, now).await?,
             None => rows::insert_period(&mut *tx, g.id, root_account_id, &e.title, e.start_date, e.end_date, e.close_date, e.weight, now).await?,
         };
+        if e.dates_or_state_changed || e.weight_changed {
+            for &tid in &active_terms {
+                enqueue_term_recompute(&mut tx, pool, tid, e.dates_or_state_changed, &group_strand_id, now, shard_id).await?;
+            }
+        }
         saved.push(period_json(&p, &rights, now)?);
     }
     tx.commit().await?;
