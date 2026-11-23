@@ -468,12 +468,7 @@ fn jsonapi_meta(page: &Page, base_url: &str, params: &api::Params, primary: &str
     let template = replace_page_param(&current_url);
     pag.insert("template".into(), json!(template));
     pag.insert("count".into(), json!(page.total));
-    let page_count = if page.total == 0 {
-        0
-    } else {
-        (page.total + page.per_page - 1) / page.per_page
-    };
-    pag.insert("page_count".into(), json!(page_count));
+    pag.insert("page_count".into(), json!(page.last()));
 
     let mut meta = Map::new();
     meta.insert("pagination".into(), Value::Object(pag));
@@ -494,9 +489,7 @@ fn replace_page_param(url: &str) -> String {
 fn wrap_collection(root: &str, items: Vec<Value>, meta: Option<Value>) -> Value {
     let mut out = Map::new();
     out.insert(root.into(), Value::Array(items));
-    if let Some(m) = meta {
-        out.insert("meta".into(), m);
-    }
+    out.insert("meta".into(), meta.unwrap_or_else(|| json!({})));
     Value::Object(out)
 }
 

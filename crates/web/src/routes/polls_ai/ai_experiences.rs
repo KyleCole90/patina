@@ -65,6 +65,15 @@ pub fn routes() -> Router<AppState> {
 // Axum entrypoints
 // ---------------------------------------------------------------------------
 
+fn web_json_error(call: &api::Call, err: ApiError, xhr: bool) -> Response {
+    let mut res = call.error(err);
+    // Non-API routes omit WWW-Authenticate on 401
+    if res.status() == StatusCode::UNAUTHORIZED {
+        res.headers_mut().remove(axum::http::header::WWW_AUTHENTICATE);
+    }
+    apply_cache_buster(res, xhr, false)
+}
+
 async fn web_index(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
@@ -75,7 +84,7 @@ async fn web_index(
         api::serve(app, req, move |call| async move {
             let e = match Env::new(&call).await? {
                 Ok(e) => e,
-                Err(err) => return Ok(call.error(err)),
+                Err(err) => return Ok(web_json_error(&call, err, xhr)),
             };
             let res = handle_json_index(&e, &course_id).await?;
             Ok(apply_cache_buster(res, xhr, false))
@@ -96,7 +105,7 @@ async fn web_show(
         api::serve(app, req, move |call| async move {
             let e = match Env::new(&call).await? {
                 Ok(e) => e,
-                Err(err) => return Ok(call.error(err)),
+                Err(err) => return Ok(web_json_error(&call, err, xhr)),
             };
             let res = handle_json_show(&e, &course_id, &id).await?;
             Ok(apply_cache_buster(res, xhr, false))
@@ -132,7 +141,7 @@ async fn web_create(
     api::serve_json(app, req, move |call| async move {
         let e = match Env::new(&call).await? {
             Ok(e) => e,
-            Err(err) => return Ok(call.error(err)),
+            Err(err) => return Ok(web_json_error(&call, err, xhr)),
         };
         let res = handle_json_create(&e, &course_id).await?;
         Ok(apply_cache_buster(res, xhr, false))
@@ -149,7 +158,7 @@ async fn web_update(
     api::serve_json(app, req, move |call| async move {
         let e = match Env::new(&call).await? {
             Ok(e) => e,
-            Err(err) => return Ok(call.error(err)),
+            Err(err) => return Ok(web_json_error(&call, err, xhr)),
         };
         let res = handle_json_update(&e, &course_id, &id).await?;
         Ok(apply_cache_buster(res, xhr, false))
@@ -166,7 +175,7 @@ async fn web_destroy(
     api::serve(app, req, move |call| async move {
         let e = match Env::new(&call).await? {
             Ok(e) => e,
-            Err(err) => return Ok(call.error(err)),
+            Err(err) => return Ok(web_json_error(&call, err, xhr)),
         };
         let res = handle_json_destroy(&e, &course_id, &id).await?;
         Ok(apply_cache_buster(res, xhr, false))
@@ -382,9 +391,8 @@ async fn serialize_ai_experience(
     }
     let show_teacher_fields = can_manage_opt == Some(true);
     let mut m = Map::new();
-    // ActiveRecord serializable_hash key order (table column order intersected with API_JSON_OPTS)
+    // Exact key order of Api::V1::AiExperience::API_JSON_OPTS
     m.insert("id".into(), json!(exp.id));
-    m.insert("course_id".into(), json!(exp.course_id));
     m.insert("title".into(), json!(exp.title));
     m.insert("description".into(), json!(exp.description));
     if show_teacher_fields {
@@ -395,9 +403,10 @@ async fn serialize_ai_experience(
         m.insert("pedagogical_guidance".into(), json!(exp.pedagogical_guidance));
     }
     m.insert("workflow_state".into(), json!(exp.workflow_state));
+    m.insert("course_id".into(), json!(exp.course_id));
+    m.insert("context_index_status".into(), json!(exp.context_index_status));
     m.insert("created_at".into(), json!(format_time(exp.created_at)));
     m.insert("updated_at".into(), json!(format_time(exp.updated_at)));
-    m.insert("context_index_status".into(), json!(exp.context_index_status));
 
     if let Some(cm) = can_manage_opt {
         m.insert("can_manage".into(), json!(cm));
@@ -651,30 +660,22 @@ async fn handle_json_update(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> O
         if workflow_state == "unpublished" {
             let has_convs = db::has_student_conversations(e.pool, exp.id, exp.course_id).await?;
             if !indexing_ok {
-                push_error(
-                    &mut errors,
-                    "workflow_state",
-                    "Cannot unpublish while source files are still processing",
-                );
+                let msg = "Cannot unpublish while source files are still processing";
+                push_error(&mut errors, "workflow_state", msg, msg);
             } else if has_convs {
-                push_error(
-                    &mut errors,
-                    "workflow_state",
-                    "Cannot unpublish if students have started conversations",
-                );
+                let msg = "Cannot unpublish if students have started conversations";
+                push_error(&mut errors, "workflow_state", msg, msg);
             }
         } else if workflow_state == "published" && !indexing_ok {
-            push_error(
-                &mut errors,
-                "workflow_state",
-                "Cannot publish while source files are still processing",
-            );
+            let msg = "Cannot publish while source files are still processing";
+            push_error(&mut errors, "workflow_state", msg, msg);
         }
     }
     if !errors.is_empty() {
-        return Ok(e
-            .call
-            .error(ApiError::Json(StatusCode::BAD_REQUEST, Value::Object(errors))));
+        return Ok(e.call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": Value::Object(errors) }),
+        )));
     }
 
     let updated = db::update_ai_experience(
@@ -715,12 +716,16 @@ async fn handle_json_destroy(e: &Env<'_>, course_id_raw: &str, id_raw: &str) -> 
     Ok(e.call.json(body))
 }
 
-fn push_error(map: &mut Map<String, Value>, field: &str, msg: &str) {
+fn push_error(map: &mut Map<String, Value>, field: &str, msg: &str, err_type: &str) {
     let entry = map
         .entry(field.to_string())
         .or_insert_with(|| Value::Array(vec![]));
     if let Value::Array(arr) = entry {
-        arr.push(json!(msg));
+        arr.push(json!({
+            "attribute": field,
+            "message": msg,
+            "type": err_type,
+        }));
     }
 }
 
@@ -732,26 +737,32 @@ fn validate_ai_experience_map(
 ) -> Map<String, Value> {
     let mut errors = Map::new();
     if title.trim().is_empty() {
-        push_error(&mut errors, "title", "can't be blank");
+        push_error(&mut errors, "title", "can't be blank", "blank");
     }
     if title.chars().count() > 255 {
         push_error(
             &mut errors,
             "title",
             "is too long (maximum is 255 characters)",
+            "too_long",
         );
     }
     if learning_objective.trim().is_empty() {
-        push_error(&mut errors, "learning_objective", "can't be blank");
+        push_error(&mut errors, "learning_objective", "can't be blank", "blank");
     }
     if pedagogical_guidance.trim().is_empty() {
-        push_error(&mut errors, "pedagogical_guidance", "can't be blank");
+        push_error(&mut errors, "pedagogical_guidance", "can't be blank", "blank");
     }
     if workflow_state.trim().is_empty() {
-        push_error(&mut errors, "workflow_state", "can't be blank");
+        push_error(&mut errors, "workflow_state", "can't be blank", "blank");
     }
     if !matches!(workflow_state, "unpublished" | "published" | "deleted") {
-        push_error(&mut errors, "workflow_state", "is not included in the list");
+        push_error(
+            &mut errors,
+            "workflow_state",
+            "is not included in the list",
+            "inclusion",
+        );
     }
     errors
 }
@@ -768,7 +779,7 @@ fn validate_ai_experience(
         pedagogical_guidance,
         workflow_state,
     );
-    (!errors.is_empty()).then_some(Value::Object(errors))
+    (!errors.is_empty()).then_some(json!({ "errors": Value::Object(errors) }))
 }
 
 // ---------------------------------------------------------------------------
@@ -892,18 +903,17 @@ async fn handle_html_index(req: Req, course_id_raw: String) -> Outcome {
             return Err(Fallback("sync_in_progress_index_statuses"));
         }
     }
-    let course_name = ctx.course.name.clone().unwrap_or_default();
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(course_id));
     let page = ctx.page(Page {
-        title: Some(format!("AI Experiences: {course_name}")),
+        title: Some("AI Experiences".into()),
         js_bundles: vec!["ai_experiences_index"],
         env,
         body_classes: vec!["with_item_groups"],
         keyboard_navigation: Some("true".into()),
         crumbs: vec![Crumb::text("AI Experiences")],
         active_tab: Some("ai_experiences"),
-        content: r#"<div id="ai-experiences-index"></div>"#.into(),
+        content: "\n\n<div id=\"ai-experiences-index\"></div>".into(),
         ..Page::default()
     });
     page::render(&req, &shell, page).await
@@ -958,14 +968,13 @@ async fn handle_html_new(req: Req, course_id_raw: String) -> Outcome {
         return Err(Fallback("ai_experiences unauthorized html"));
     }
     let course_id = ctx.course.id;
-    let course_name = ctx.course.name.clone().unwrap_or_default();
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;
     let mut env = Map::new();
     env.insert("COURSE_ID".into(), json!(course_id));
     env.insert("CONTEXT_FILE_MAX_SIZE_MB".into(), json!(CONTEXT_FILE_MAX_SIZE_MB));
     let page = ctx.page(Page {
-        title: Some(format!("New AI Experience: {course_name}")),
+        title: Some("New AI Experience".into()),
         js_bundles: vec!["ai_experiences_edit"],
         env,
         extra_features: vec![(
@@ -979,7 +988,7 @@ async fn handle_html_new(req: Req, course_id_raw: String) -> Outcome {
             Crumb::text("New AI Experience"),
         ],
         active_tab: Some("ai_experiences"),
-        content: r#"<div id="ai-experience-edit"></div>"#.into(),
+        content: "\n\n<div id=\"ai-experience-edit\"></div>".into(),
         ..Page::default()
     });
     page::render(&req, &shell, page).await
@@ -1001,7 +1010,6 @@ async fn handle_html_edit(req: Req, course_id_raw: String, id_raw: String) -> Ou
     if exp.course_id != course_id || exp.workflow_state == "deleted" {
         return Err(Fallback("ai_experiences not found html"));
     }
-    let course_name = ctx.course.name.clone().unwrap_or_default();
     let context_file_upload =
         page_course_flag(&req, &shell, course_id, "ai_experiences_context_file_upload").await?;
     let mut env = Map::new();
@@ -1009,7 +1017,7 @@ async fn handle_html_edit(req: Req, course_id_raw: String, id_raw: String) -> Ou
     env.insert("AI_EXPERIENCE_ID".into(), json!(id_raw));
     env.insert("CONTEXT_FILE_MAX_SIZE_MB".into(), json!(CONTEXT_FILE_MAX_SIZE_MB));
     let page = ctx.page(Page {
-        title: Some(format!("Edit AI Experience: {course_name}")),
+        title: Some(format!("Edit {}", exp.title)),
         js_bundles: vec!["ai_experiences_edit"],
         env,
         extra_features: vec![(
@@ -1023,7 +1031,7 @@ async fn handle_html_edit(req: Req, course_id_raw: String, id_raw: String) -> Ou
             Crumb::text(exp.title),
         ],
         active_tab: Some("ai_experiences"),
-        content: r#"<div id="ai-experience-edit"></div>"#.into(),
+        content: "\n\n<div id=\"ai-experience-edit\"></div>".into(),
         ..Page::default()
     });
     page::render(&req, &shell, page).await
