@@ -1822,3 +1822,223 @@ pub async fn active_group_categories_for_courses(
     .fetch_all(pool)
     .await
 }
+
+/// Lightweight assignment reference returned by `list_calendar_assignments` and
+/// `calendar_assignment_by_id`.
+#[derive(Clone, Debug, FromRow)]
+pub struct CalendarAssignmentStub {
+    pub id: i64,
+    pub context_id: i64,
+    pub due_at: Option<NaiveDateTime>,
+    pub parent_assignment_id: Option<i64>,
+    pub workflow_state: String,
+    pub has_sub_assignments: bool,
+    pub time_zone_edited: Option<String>,
+}
+
+/// Filter options for `CalendarEventsApiController#assignment_scope`.
+pub struct CalendarAssignmentQuery<'a> {
+    pub view_unpublished_courses: &'a [i64],
+    pub published_only_courses: &'a [i64],
+    pub checkpoint_courses: &'a [i64],
+    pub sub_assignment: bool,
+    pub submission_types: &'a [String],
+    pub exclude_submission_types: &'a [String],
+    pub date_filter: DateFilter,
+    pub important_dates: bool,
+}
+
+/// Lists active, non-suppressed assignments (or sub-assignments) matching
+/// `CalendarEventsApiController#assignment_scope` in `ORDER BY due_at, id`.
+pub async fn list_calendar_assignments(
+    pool: &PgPool,
+    q: &CalendarAssignmentQuery<'_>,
+) -> Result<Vec<CalendarAssignmentStub>, sqlx::Error> {
+    if q.view_unpublished_courses.is_empty() && q.published_only_courses.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(
+        "SELECT a.id, a.context_id, a.due_at, a.parent_assignment_id, a.workflow_state, \
+                a.has_sub_assignments, a.time_zone_edited \
+         FROM public.assignments a \
+         WHERE a.context_type = 'Course' \
+           AND a.workflow_state <> 'deleted' \
+           AND a.suppress_assignment = FALSE",
+    );
+    if q.sub_assignment {
+        qb.push(" AND a.type = 'SubAssignment'");
+    } else {
+        qb.push(" AND (a.type IS NULL OR a.type = 'Assignment')");
+    }
+
+    // Course visibility partition: view_unpublished vs published-only
+    qb.push(" AND (");
+    let mut need_or = false;
+    if !q.view_unpublished_courses.is_empty() {
+        qb.push("a.context_id = ANY(")
+            .push_bind(q.view_unpublished_courses)
+            .push(")");
+        need_or = true;
+    }
+    if !q.published_only_courses.is_empty() {
+        if need_or {
+            qb.push(" OR ");
+        }
+        qb.push("(a.context_id = ANY(")
+            .push_bind(q.published_only_courses)
+            .push(") AND a.workflow_state = 'published')");
+    }
+    qb.push(")");
+
+    if !q.sub_assignment && !q.checkpoint_courses.is_empty() {
+        qb.push(" AND NOT (a.context_id = ANY(")
+            .push_bind(q.checkpoint_courses)
+            .push(") AND a.has_sub_assignments = TRUE)");
+    }
+
+    if !q.exclude_submission_types.is_empty() {
+        qb.push(" AND (a.submission_types IS NULL OR NOT (a.submission_types = ANY(")
+            .push_bind(q.exclude_submission_types)
+            .push(")))");
+    } else if !q.submission_types.is_empty() {
+        qb.push(" AND a.submission_types = ANY(")
+            .push_bind(q.submission_types)
+            .push(")");
+    }
+
+    match q.date_filter {
+        DateFilter::All => {}
+        DateFilter::Undated => {
+            qb.push(" AND a.due_at IS NULL");
+        }
+        DateFilter::Between(start, end) => {
+            qb.push(" AND ((a.due_at >= ")
+                .push_bind(start)
+                .push(" AND a.due_at <= ")
+                .push_bind(end)
+                .push(") OR EXISTS (SELECT 1 FROM public.assignment_overrides ao \
+                        WHERE ao.assignment_id = a.id \
+                          AND ao.due_at_overridden = TRUE \
+                          AND ao.due_at >= ")
+                .push_bind(start)
+                .push(" AND ao.due_at <= ")
+                .push_bind(end)
+                .push("))");
+        }
+    }
+
+    if q.important_dates {
+        qb.push(" AND a.important_dates = TRUE");
+    }
+
+    qb.push(" ORDER BY a.due_at ASC NULLS LAST, a.id ASC");
+    qb.build_query_as().fetch_all(pool).await
+}
+
+/// Fetches a single assignment (or sub-assignment) stub by ID for `show` (`assignment_<id>`).
+pub async fn calendar_assignment_by_id(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<CalendarAssignmentStub>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, due_at, parent_assignment_id, workflow_state,
+                has_sub_assignments, time_zone_edited
+         FROM public.assignments
+         WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Active submissions `(id, assignment_id, submitted_at, submission_type)` for a user and assignments.
+pub async fn user_submissions_for_assignments(
+    pool: &PgPool,
+    user_id: i64,
+    assignment_ids: &[i64],
+) -> Result<Vec<(i64, i64, Option<NaiveDateTime>, Option<String>)>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_id, submitted_at, submission_type
+         FROM public.submissions
+         WHERE user_id = $1
+           AND assignment_id = ANY($2)
+           AND workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Matches `DatesOverridable.precache_enrollments_for_multiple_assignments`.
+/// Returns distinct `(course_id, type, associated_user_id)` rows for active enrollments.
+pub async fn precache_user_course_enrollments(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+) -> Result<Vec<(i64, String, Option<i64>)>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT DISTINCT e.course_id, e.type, e.associated_user_id
+         FROM public.enrollments e
+         WHERE e.user_id = $1
+           AND e.course_id = ANY($2)
+           AND e.workflow_state = 'active'
+           AND (
+               e.associated_user_id IS NULL
+               OR EXISTS (
+                   SELECT 1 FROM public.enrollments e2
+                   WHERE e2.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                     AND e2.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+                     AND e2.user_id = e.associated_user_id
+                     AND e2.course_id = e.course_id
+               )
+           )",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// All observer enrollments `(course_id, associated_user_id)` for a user
+/// (`user.observer_enrollments.pluck(:course_id, :associated_user_id)`).
+pub async fn user_all_observer_enrollments(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<(i64, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT course_id, associated_user_id
+         FROM public.enrollments
+         WHERE user_id = $1
+           AND type = 'ObserverEnrollment'
+           AND workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Updates only `rrule` and `updated_at` on a calendar event (used when shortening
+/// the front half of a recurring series).
+pub async fn update_calendar_event_rrule(
+    pool: &PgPool,
+    id: i64,
+    rrule: &str,
+    now: NaiveDateTime,
+) -> Result<CalendarEventRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.calendar_events SET rrule = $2, updated_at = $3 WHERE id = $1 RETURNING {CE_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(id)
+        .bind(rrule)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}

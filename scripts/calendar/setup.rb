@@ -49,6 +49,8 @@ student1, student1_tok, _ = make_user(root, "Cal Student One", "cal_student1@exa
 student2, student2_tok, _ = make_user(root, "Cal Student Two", "cal_student2@example.com")
 observer, observer_tok, _ = make_user(root, "Cal Observer", "cal_observer@example.com")
 outsider, outsider_tok, _ = make_user(root, "Cal Outsider", "cal_outsider@example.com")
+tz_user, tz_user_tok, _ = make_user(root, "Cal TZ User", "cal_tz_user@example.com")
+tz_user.update!(time_zone: "America/Denver")
 
 # Associate users with sub_vis and sub_auto so they see account calendars
 [teacher, student1].each do |u|
@@ -67,6 +69,7 @@ c1.enroll_student(student1, enrollment_state: "active", section: sec1)
 c1.enroll_student(student2, enrollment_state: "active", section: sec2)
 obs_enr = c1.enroll_user(observer, "ObserverEnrollment", enrollment_state: "active", section: sec1)
 obs_enr.update!(associated_user: student1)
+c1.enroll_student(tz_user, enrollment_state: "active", section: sec1)
 
 c2 = Course.create!(name: "Public History", account: root, workflow_state: "available", is_public: true)
 c2.enroll_teacher(teacher, enrollment_state: "active")
@@ -189,6 +192,54 @@ ag3 = AppointmentGroup.create!(
   ]
 )
 
+# Group appointment group & multi-context appointment group (wave 3)
+ag_group = AppointmentGroup.create!(
+  title: "Lab Team Signups",
+  contexts: [c1],
+  sub_context_codes: ["group_category_#{gc1.id}"],
+  participants_per_appointment: 2,
+  new_appointments: [
+    [(now + 5.days + 1.hour).iso8601, (now + 5.days + 2.hours).iso8601]
+  ]
+)
+ag_group.publish!
+group_slot = ag_group.appointments.first
+group_slot.reserve_for(g1, student1, comments: "Alpha slot")
+
+ag_multi = AppointmentGroup.create!(
+  title: "Cross-Course Office Hours",
+  contexts: [c1, c2],
+  participants_per_appointment: 3,
+  new_appointments: [
+    [(now + 6.days + 1.hour).iso8601, (now + 6.days + 2.hours).iso8601]
+  ]
+)
+ag_multi.publish!
+
+# Published assignments (wave 3: type=assignment + overrides + submission + show assignment_<id>)
+asg1 = c1.assignments.create!(
+  title: "Biology Lab 1",
+  due_at: now + 2.days,
+  points_possible: 20,
+  workflow_state: "published",
+  submission_types: "online_text_entry"
+)
+asg1.submit_homework(student1, submission_type: "online_text_entry", body: "Done")
+
+asg2 = c1.assignments.create!(
+  title: "Biology Lab 2",
+  due_at: now + 3.days,
+  points_possible: 15,
+  workflow_state: "published",
+  submission_types: "online_text_entry"
+)
+asg2.assignment_overrides.create!(
+  set: sec1,
+  title: "Section A",
+  due_at: now + 4.days,
+  due_at_overridden: true
+)
+
 student1.set_preference(:selected_calendar_contexts, ["course_#{c1.id}", "user_#{student1.id}"])
 student1.set_preference(:enabled_account_calendars, [sub_vis.id.to_s])
 # Persist empty preferences on student2 so Rails 8 pessimistic lock! doesn't raise on dirty serialized NULL
@@ -211,11 +262,13 @@ puts JSON.pretty_generate(
   student2: student2_tok,
   observer: observer_tok,
   outsider: outsider_tok,
+  tz_user: tz_user_tok,
   admin_id: admin.id,
   teacher_id: teacher.id,
   student1_id: student1.id,
   student2_id: student2.id,
   observer_id: observer.id,
+  tz_user_id: tz_user.id,
   c1_id: c1.id,
   c2_id: c2.id,
   c3_id: c3.id,
@@ -235,6 +288,11 @@ puts JSON.pretty_generate(
   ag1_id: ag1.id,
   ag2_id: ag2.id,
   ag3_id: ag3.id,
+  ag_group_id: ag_group.id,
+  group_slot_id: group_slot.id,
+  ag_multi_id: ag_multi.id,
+  asg1_id: asg1.id,
+  asg2_id: asg2.id,
   slot1_id: slot1.id,
   slot2_id: slot2.id,
   reservation1_id: reservation1.id

@@ -12,6 +12,7 @@ use canvas_db::calendar_rows::{
 };
 use canvas_policy::Policy;
 use canvas_policy::ids::{AccountId, UserId};
+use canvas_serializers::group::{GroupJsonOpts, GroupRows, group_json};
 use canvas_serializers::{Rows, Unported, View};
 use chrono::{NaiveDate, NaiveDateTime};
 use serde_json::{Map, Value, json};
@@ -48,6 +49,12 @@ pub(crate) struct EventRenderData {
     pub observer_ag_flag: bool,
     /// Shared serializer rows (loaded when `include` needs `user_json` / `participants`).
     pub ser_rows: Option<Rows>,
+    /// Shared group serializer rows (loaded when `include` needs `group_json` / `participants`).
+    pub group_rows: Option<GroupRows>,
+    /// Per `(ag_id, user_id)`: context codes in common with that event user for `common_ag_context_codes`.
+    pub ag_event_user_codes: HashMap<(i64, i64), Vec<String>>,
+    /// Current request timestamp for `group_json`.
+    pub now: NaiveDateTime,
 }
 
 impl EventRenderData {
@@ -233,19 +240,37 @@ pub(crate) fn calendar_event_json(
                 .get(&ag_row.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            // If !for_scheduler and event has a user (or single unique child user), fall back if multi-context
+            // `common_ag_context_codes(appointment_group, user, event, for_scheduler)`
             let ecc_parts: Vec<&str> = ecc.split(',').collect();
-            if !opts.for_scheduler && ecc_parts.len() > 1 {
-                let single_child_user = {
-                    let uids: Vec<Option<i64>> = children.iter().map(|c| c.user_id).collect();
-                    let first = uids.first().copied().flatten();
-                    first.is_some() && uids.iter().all(|&u| u == first)
-                };
-                if event.user_id.is_some() || single_child_user {
-                    return Err(Fallback("multi-context AG common_ag_context_codes"));
+            let effective_common: Vec<String> = if !opts.for_scheduler {
+                let event_uid = event.user_id.or_else(|| {
+                    let unique: std::collections::HashSet<Option<i64>> =
+                        children.iter().map(|c| c.user_id).collect();
+                    if unique.len() == 1 {
+                        unique.into_iter().next().flatten()
+                    } else {
+                        None
+                    }
+                });
+                if let Some(euid) = event_uid {
+                    if let Some(ev_codes) = data.ag_event_user_codes.get(&(ag_row.id, euid)) {
+                        common
+                            .iter()
+                            .filter(|c| ev_codes.contains(c))
+                            .cloned()
+                            .collect()
+                    } else {
+                        common.to_vec()
+                    }
+                } else {
+                    common.to_vec()
                 }
-            }
-            let matched = ecc_parts.iter().find(|c| common.iter().any(|cc| cc == *c));
+            } else {
+                common.to_vec()
+            };
+            let matched = ecc_parts
+                .iter()
+                .find(|c| effective_common.iter().any(|cc| cc == *c));
             if let Some(&m) = matched {
                 // Ruby: `hash["context_code"] = hash["effective_context_code"] = matched_common_context`
                 h.insert("effective_context_code".into(), Value::String(m.to_string()));
@@ -341,7 +366,39 @@ pub(crate) fn calendar_event_json(
                 h.insert("user".into(), Value::Object(uj));
             }
             "Group" => {
-                return Err(Fallback("group_json serializer for participant"));
+                let ser_rows = data
+                    .ser_rows
+                    .as_ref()
+                    .ok_or(Fallback("participants group_json rows"))?;
+                let gr = data
+                    .group_rows
+                    .as_ref()
+                    .ok_or(Fallback("participants group_json rows"))?;
+                let v = View {
+                    p,
+                    rows: ser_rows,
+                    viewer,
+                    domain_root,
+                    origin,
+                };
+                let ctx_course = match opts.user_json_context {
+                    Some(ContextRef::Course(cid)) if ser_rows.courses.contains_key(&cid) => Some(cid),
+                    _ => None,
+                };
+                let inc_users = vec!["users".to_string()];
+                let gj = group_json(
+                    &v,
+                    gr,
+                    event.context_id,
+                    &GroupJsonOpts {
+                        includes: &inc_users,
+                        include_inactive_users: false,
+                        now: data.now,
+                        context_course: ctx_course,
+                    },
+                )
+                .map_err(|Unported(why)| Fallback(why))?;
+                h.insert("group".into(), Value::Object(gj));
             }
             _ => {}
         }

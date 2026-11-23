@@ -16,8 +16,10 @@ use axum::response::Response;
 use canvas_db::calendar_rows::{
     self as cdb, AppointmentGroupRow, CalendarEventRow, NewCalendarEvent,
 };
+use canvas_db::groups_collab_store as gdb;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::group::{GroupJsonOpts, GroupNeed, GroupRows, group_json};
 use canvas_serializers::{Need, Rows, Unported, View};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
@@ -1152,15 +1154,74 @@ async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
             .collect(),
         _ => groups,
     };
-    if filtered.is_empty() {
-        let Some(page) = Page::from_params(&call.params, 0) else {
-            return Ok(invalid_page(&call));
-        };
-        let base = format!("{}/api/v1/appointment_groups/{raw_id}/groups", call.origin);
-        let link = page.link_header(&base, &call.params);
+    let Some(page) = Page::from_params(&call.params, filtered.len()) else {
+        return Ok(invalid_page(&call));
+    };
+    let slice = page.slice(&filtered);
+    let base = format!("{}/api/v1/appointment_groups/{raw_id}/groups", call.origin);
+    let link = page.link_header(&base, &call.params);
+    if slice.is_empty() {
         return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
     }
-    Err(Fallback("group_json serializer"))
+
+    let gids: Vec<i64> = slice.iter().map(|g| g.id).collect();
+    let full_groups = gdb::groups_by_ids(pool, &gids).await?;
+    let first_course = data
+        .ag_common_codes
+        .get(&ag.id)
+        .and_then(|codes| codes.first())
+        .and_then(|c| c.strip_prefix("course_").and_then(|s| s.parse::<i64>().ok()));
+    let gneed = GroupNeed {
+        groups: full_groups,
+        viewer: Some(viewer_id),
+        context_course: first_course,
+        ..GroupNeed::default()
+    };
+    let gr = GroupRows::load(pool, &gneed).await?;
+    let ser_need = gr.serializer_need(first_course);
+    let ser_rows = Rows::load(pool, &ser_need, call.ctx.domain_root_account.id).await?;
+    let mut scope = gr.policy_scope(Some(viewer_id), call.ctx.domain_root_account.id);
+    let ser_scope = ser_rows.policy_scope(Some(viewer_id), call.ctx.domain_root_account.id);
+    scope.users.extend(ser_scope.users);
+    scope.accounts.extend(ser_scope.accounts);
+    scope.courses.extend(ser_scope.courses);
+    scope.enrollments.extend(ser_scope.enrollments);
+    scope.course_sections.extend(ser_scope.course_sections);
+    let mut gperm = CalPerm::load(&call, &scope).await?;
+    let domain_root = call.ctx.domain_root_account.id;
+    let origin = &call.origin;
+    let now = call.ctx.clock.now_naive();
+    let rendered: Vec<Value> = gperm
+        .ask(|p| {
+            let v = View {
+                p,
+                rows: &ser_rows,
+                viewer: Some(viewer_id),
+                domain_root,
+                origin,
+            };
+            slice
+                .iter()
+                .map(|g| {
+                    group_json(
+                        &v,
+                        &gr,
+                        g.id,
+                        &GroupJsonOpts {
+                            includes: &[],
+                            include_inactive_users: false,
+                            now,
+                            context_course: first_course,
+                        },
+                    )
+                    .map(Value::Object)
+                    .map_err(|Unported(why)| Fallback(why))
+                })
+                .collect::<Result<Vec<_>, Fallback>>()
+        })
+        .await??;
+
+    Ok(api::with_link(call.json(Value::Array(rendered)), &link))
 }
 
 // ============================================================================

@@ -8,9 +8,12 @@
 
 mod account_calendars;
 mod appointment_groups;
-mod events_api;
-mod json;
+pub(crate) mod assignments_cal;
+pub(crate) mod events_api;
+pub(crate) mod json;
 mod pages;
+mod rrule;
+pub(crate) mod tz;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 

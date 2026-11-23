@@ -34,6 +34,8 @@ def normalize(obj, id_map):
         for k, v in obj.items():
             if k in ("created_at", "updated_at"):
                 out[k] = "<TS>"
+            elif k == "series_uuid" and isinstance(v, str):
+                out[k] = "<UUID>"
             elif k in ("id", "parent_event_id", "appointment_group_id") and isinstance(v, int):
                 out[k] = id_map.setdefault(("id", v), len(id_map) + 1)
             elif isinstance(v, str) and k in ("url", "html_url", "reserve_url", "appointment_group_url"):
@@ -221,6 +223,49 @@ bulk_body = json.dumps([
 check("bulk_update account_calendars",
       req(rails, "PUT", f"/api/v1/accounts/{root_id}/account_calendars", "admin", bulk_body),
       req(rust, "PUT", f"/api/v1/accounts/{root_id}/account_calendars", "admin", bulk_body), norm=False)
+
+# 10. Wave 3: non-UTC time_zone_edited all_day + RRULE series create/update/destroy
+tz_body = json.dumps({
+    "calendar_event": {
+        "context_code": f"course_{c1}",
+        "title": "Budapest All Day",
+        "start_at": "2026-12-04T04:00:00Z",
+        "end_at": "2026-12-04T04:00:00Z",
+        "all_day": True,
+        "time_zone_edited": "Europe/Budapest",
+    }
+})
+check("create non-UTC time_zone_edited all_day",
+      req(rails, "POST", "/api/v1/calendar_events", "teacher", tz_body),
+      req(rust, "POST", "/api/v1/calendar_events", "teacher", tz_body))
+
+rrule_body = json.dumps({
+    "calendar_event": {
+        "context_code": f"course_{c1}",
+        "title": "Weekly Standup",
+        "start_at": "2026-12-05T10:00:00Z",
+        "end_at": "2026-12-05T11:00:00Z",
+        "rrule": "FREQ=DAILY;INTERVAL=1;COUNT=3",
+    }
+})
+ra = req(rails, "POST", "/api/v1/calendar_events", "teacher", rrule_body)
+rb = req(rust, "POST", "/api/v1/calendar_events", "teacher", rrule_body)
+rja, rjb = check("create rrule series", ra, rb)
+r_id_a, r_id_b = rja["id"], rjb["id"]
+
+rrule_upd_one = json.dumps({"calendar_event": {"title": "Standup One Only"}})
+check("update rrule series which=one",
+      req(rails, "PUT", f"/api/v1/calendar_events/{r_id_a}?which=one", "teacher", rrule_upd_one),
+      req(rust, "PUT", f"/api/v1/calendar_events/{r_id_b}?which=one", "teacher", rrule_upd_one))
+
+rrule_upd_all = json.dumps({"calendar_event": {"title": "Standup All Updated"}})
+check("update rrule series which=all",
+      req(rails, "PUT", f"/api/v1/calendar_events/{r_id_a}?which=all", "teacher", rrule_upd_all),
+      req(rust, "PUT", f"/api/v1/calendar_events/{r_id_b}?which=all", "teacher", rrule_upd_all))
+
+check("delete rrule series which=all",
+      req(rails, "DELETE", f"/api/v1/calendar_events/{r_id_a}?which=all", "teacher"),
+      req(rust, "DELETE", f"/api/v1/calendar_events/{r_id_b}?which=all", "teacher"))
 
 print(f"WRITES: {same} of {same + diffs} identical ({diffs} diffs)")
 sys.exit(1 if diffs else 0)
