@@ -583,7 +583,7 @@ pub async fn manageable_courses(
                 et.root_account_id AS term_root_account_id,
                 et.sis_source_id AS term_sis_source_id,
                 a.name AS account_name,
-                (a.default_enrollment_term_id = et.id) AS is_default_term
+                (et.name = 'Default Term') AS is_default_term
          FROM public.courses c
          INNER JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
          INNER JOIN public.accounts a ON a.id = et.root_account_id
@@ -718,7 +718,6 @@ pub struct GradeEnrollmentRow {
     pub course_grading_standard_id: Option<i64>,
     pub course_account_id: i64,
     pub course_root_account_id: i64,
-    pub grading_standard_enabled: Option<bool>,
 }
 
 pub async fn find_active_enrollment_for_grades(
@@ -728,8 +727,7 @@ pub async fn find_active_enrollment_for_grades(
     sqlx::query_as(
         "SELECT e.id, e.course_id, e.user_id, e.type, e.associated_user_id,
                 c.settings AS course_settings, c.grading_standard_id AS course_grading_standard_id,
-                c.account_id AS course_account_id, c.root_account_id AS course_root_account_id,
-                c.grading_standard_enabled
+                c.account_id AS course_account_id, c.root_account_id AS course_root_account_id
          FROM public.enrollments e
          INNER JOIN public.courses c ON c.id = e.course_id
          WHERE e.id = $1 AND e.workflow_state = 'active'",

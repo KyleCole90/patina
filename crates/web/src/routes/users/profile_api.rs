@@ -18,7 +18,7 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::users_rows as db;
@@ -1518,6 +1518,14 @@ fn hmac_sha1_hex_10(key: &[u8], data: &[u8]) -> String {
 // GET /services (`users#services`)
 // ============================================================================
 
+fn no_cache(mut res: Response) -> Response {
+    res.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    res.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    res
+}
+
 async fn services_action(call: Call) -> Outcome {
     let me = super::require_session_user(&call).await?;
     let pool = call.ctx.app.db.default_pool();
@@ -1530,7 +1538,7 @@ async fn services_action(call: Call) -> Outcome {
     // When there are no rows (99% of calls), both return `[]`. If rows exist with a filter, check carefully!
     let rows = db::list_user_services(pool, me, None, false).await?;
     if rows.is_empty() {
-        return Ok(call.json(Value::Array(vec![])));
+        return Ok(no_cache(call.json(Value::Array(vec![]))));
     }
     if types_vec.is_some() {
         return Err(Fallback("non-empty user_services with service_type filter"));
@@ -1562,7 +1570,7 @@ async fn services_action(call: Call) -> Outcome {
             Value::Object(wrap)
         })
         .collect();
-    Ok(call.json(Value::Array(out)))
+    Ok(no_cache(call.json(Value::Array(out))))
 }
 
 // ============================================================================
@@ -1592,7 +1600,7 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
         .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "manage"))
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        return Err(Fallback("manageable_courses unauthorized html/text 401"));
     }
 
     if let Some(ccid_raw) = call.params.get("current_course_id").filter(|s| !s.is_empty()) {
@@ -1694,7 +1702,7 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
             })
         })
         .collect();
-    Ok(call.json(Value::Array(out)))
+    Ok(no_cache(call.json(Value::Array(out))))
 }
 
 // ============================================================================
@@ -1733,7 +1741,7 @@ async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
         .ask(|p| p.grants(&p.facts.users[&UserId(target_id)], Some(UserId(me)), "merge"))
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        return Err(Fallback("user_for_merge unauthorized html/text 401"));
     }
 
     let includes = vec!["email".to_string()];
@@ -1781,7 +1789,7 @@ async fn user_for_merge_action(call: Call, user_id_raw: String) -> Outcome {
     obj.insert("enrollments".into(), Value::Array(enrollments));
     obj.insert("pseudonyms".into(), Value::Array(pseudonyms));
     obj.insert("communication_channels".into(), Value::Array(emails));
-    Ok(call.json(Value::Object(obj)))
+    Ok(no_cache(call.json(Value::Object(obj))))
 }
 
 // ============================================================================
@@ -1826,7 +1834,7 @@ async fn grades_for_student_action(call: Call) -> Outcome {
         })
         .await?;
     if !can_read_grades {
-        return Ok(unauthorized(&call));
+        return Err(Fallback("grades_for_student unauthorized html/text 401"));
     }
 
     let csettings = Settings::parse(enr.course_settings.as_deref());
@@ -1884,7 +1892,7 @@ async fn grades_for_student_action(call: Call) -> Outcome {
     out.insert("grading_scheme".into(), scheme);
     out.insert("points_based_grading_scheme".into(), Value::Bool(points_based));
     out.insert("scaling_factor".into(), json!(scaling_factor));
-    Ok(call.json(Value::Object(out)))
+    Ok(no_cache(call.json(Value::Object(out))))
 }
 
 fn parse_grading_scheme_yaml(raw: Option<&str>) -> Result<Value, Fallback> {
