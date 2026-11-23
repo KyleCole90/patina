@@ -14,6 +14,7 @@ pub mod grants;
 pub mod grading_config_rows;
 pub mod notifications;
 pub mod pseudonyms;
+pub mod serializer_rows;
 pub mod settings;
 mod shards;
 pub mod unported;
