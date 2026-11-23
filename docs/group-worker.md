@@ -1,0 +1,32 @@
+# Route-group worker recipe
+
+You port one route group from Rails to Rust. Rust sits in front of Rails: a route Rust registers is served by Rust, everything else is proxied. "Done" for the whole project is Rust alone passing `rust/oracle/check-suite.txt`. Don't edit this file.
+
+## Read first
+- `rust/docs/architecture.md`, `route-groups.md` (your group's row and "What each group owns"), `route-actions.tsv` (your actions), `policy.md`, `test-mode-contract.md`.
+- The crates: `core`, `db`, `flags`, `policy`, `web` (`api/`, `conditional.rs`, `ctx.rs`, `page/`, `routes/feature_flags.rs` is a worked example of a ported group and its fallbacks).
+
+## What you port
+Every action in your group that the check suite hits (`route-actions.tsv`). Behavior must match Rails for every input the check suite sends: status, headers the frontend or specs read, JSON shape and values, HTML via `page/`. For an input you can't model yet, hand the request to Rails the way `api::serve` does, with a named reason. Never guess. Writes are in scope; port their side effects (rows, jobs, audit records) as Rails does them.
+
+## Files you own
+- `crates/web/src/routes/<group>.rs` (already wired into the route table; add your routes in its `routes()`), and any `crates/web/src/routes/<group>/` submodules.
+- New db files `crates/db/src/<group>_*.rs` or new table files no one else has. New policy model files `crates/policy/src/<model>.rs` per `policy.md`. New templates under `crates/web/templates/<group>/`.
+- Anything listed in a shared file (a `lib.rs` or `mod.rs` module list): add the line ONLY with `rust/scripts/register-line.sh <file> '<line>' [--after '<anchor>']`. It commits that one line under a lock. Never edit a shared file by hand.
+- If you must change an existing shared function (in `api/`, `ctx.rs`, `page/`, a db file another group added), keep it backwards-compatible, make it a separate small commit containing only that change, and say so in your report.
+- Never commit `Cargo.lock`; the parent does. Don't add crate dependencies unless you can't avoid it, and report any you add.
+- Commit only your own paths: `git add <paths>` then `git commit -- <paths>`. Messages under 60 chars per line, ending with `refs none` and `flag=none` lines.
+
+## Infrastructure
+- Your slot number `n` is in your brief. Use DB `canvas_test_<n>`, Redis DB `<n>+1`, Rails server `canvas-test-server-<n>`, Rust server `canvas-rust-test-server-<n>` (`rust/scripts/rust-test-server.sh` with `CANVAS_RUST_SERVER_ARGS`, `rust/scripts/both-modes.sh` with `SLOT=<n>`).
+- Build with `CARGO_TARGET_DIR=/scratch/cargo/<group> mise exec rust@stable -- cargo ...`.
+- Don't touch `canvas_bench`, `bench-*` containers, other slots, or `*_spec.rb` files. Keep load moderate (no more than 2 spec processes at once).
+
+## Gates (all required, run them yourself and read the real output)
+1. **HTTP parity**: a script `rust/scripts/<group>/http_diff.*` (pattern: `rust/scripts/flags/http_diff.py`) sends each ported action's requests, the ones the check suite sends, to Rails and to Rust on the same DB state and diffs status, relevant headers and body. Report N of N identical, and explain every allowed difference.
+2. **Check suite**: every check-suite example in the spec files that hit your group passes with Rust serving (`both-modes.sh` rust mode, check-suite ids only). Compare against the same files Rails-only in the same session; an example failing in both is not yours, so list it.
+3. **Served by Rust**: from the Rust server log, count `served="rust"` vs fallbacks for your routes during gate 2, with the top fallback reasons.
+4. **Negative control**: break one handler, show which examples fail, revert.
+
+## Report (under 30 lines) and cost file
+Write `rust/docs/groups/<group>.md` (commit it) with: actions ported / fallback (with reasons), the gate results, and a cost table: wall-clock start and end (UTC), Ruby lines this group covered (from route-groups.md), Rust lines you added (`git diff --stat` over your commits), commit SHAs, shared-layer changes you made, and what blocked or slowed you. Your reply repeats the headline numbers.
