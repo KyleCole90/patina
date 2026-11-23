@@ -25,6 +25,7 @@ mod user;
 pub mod coursework_facts;
 mod assignment;
 mod submission;
+mod discussion_topic;
 mod enrollment;
 mod course_section;
 mod group;
