@@ -51,6 +51,7 @@ pub fn table() -> Router<AppState> {
         .merge(enrollments::routes())
         .merge(context_pages::routes())
         .merge(grading_config::routes())
+        .merge(groups_collab::routes())
         .merge(dev_keys::routes())
         .merge(eportfolios::routes())
         .merge(inbox::routes())
