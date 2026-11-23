@@ -9,9 +9,8 @@ use canvas_db::groups_collab_store::{
     self as gdb, GroupCategoryRow, GroupRow, NewGroup, NewGroupCategory, UpdateGroup,
 };
 use canvas_db::serializer_rows as sdb;
-use canvas_flags::Target;
-use canvas_policy::enrollment_facts::GroupScope;
-use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_flags::ContextRef;
+use canvas_policy::ids::{AccountId, UserId};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::{Map, Value, json};
 
@@ -555,7 +554,7 @@ async fn create_action(call: Call, input: ContextInput, lang: Option<String>) ->
     }
 
     let deadline_enabled = match &ctx {
-        ContextObj::Course(c) => feature_enabled(&call, Target::Account(c.account_id), "self_signup_deadline").await?,
+        ContextObj::Course(c) => feature_enabled(&call, ContextRef::Account(c.account_id), "self_signup_deadline").await?,
         ContextObj::Account(_) => false,
     };
     let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled)?;
@@ -668,7 +667,7 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     }
 
     let deadline_enabled = match &ctx {
-        ContextObj::Course(c) => feature_enabled(&call, Target::Account(c.account_id), "self_signup_deadline").await?,
+        ContextObj::Course(c) => feature_enabled(&call, ContextRef::Account(c.account_id), "self_signup_deadline").await?,
         ContextObj::Account(_) => false,
     };
     let parsed = parse_cat_params(&call, ctx.as_course().is_some(), deadline_enabled)?;

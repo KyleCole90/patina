@@ -8,10 +8,9 @@ use canvas_db::groups_collab_store::{
     self as gdb, CollaborationRow, CollaboratorRow, WebConferenceRow,
 };
 use canvas_db::serializer_rows::{self as sdb, Roster, RosterQuery, Visibility};
-use canvas_flags::Target;
+use canvas_flags::ContextRef;
 use canvas_policy::enrollment_facts::GroupScope;
-use canvas_policy::facts::Settings;
-use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::ids::{CourseId, UserId};
 use canvas_serializers::user::UserArgs;
 use canvas_serializers::{Need, Rows, Unported};
 use serde_json::{Map, Value, json};
@@ -38,7 +37,7 @@ async fn check_collaborations_configured(
 ) -> Result<bool, Fallback> {
     if feature_enabled(
         call,
-        Target::Account(call.ctx.domain_root_account.id),
+        ContextRef::Account(call.ctx.domain_root_account.id),
         "new_collaborations",
     )
     .await?
@@ -631,7 +630,7 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
         .id;
     let lti_placement = feature_enabled(
         &call,
-        Target::Account(site_admin),
+        ContextRef::Account(site_admin),
         "conference_selection_lti_placement",
     )
     .await?;
@@ -754,7 +753,7 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
         .id;
     let lti_placement = feature_enabled(
         &call,
-        Target::Account(site_admin),
+        ContextRef::Account(site_admin),
         "conference_selection_lti_placement",
     )
     .await?;

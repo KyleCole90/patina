@@ -8,9 +8,9 @@
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_db::groups_collab_store::{self as gdb, GroupCategoryRow};
-use canvas_flags::{Env as FlagEnv, Target};
-use canvas_policy::enrollment_facts::{GroupScope, load_groups};
-use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_flags::{ContextRef, Env as FlagEnv, Target};
+use canvas_policy::enrollment_facts::load_groups;
+use canvas_policy::ids::AccountId;
 use canvas_policy::Policy;
 use canvas_serializers::group::{
     GroupJsonOpts, GroupNeed, GroupRows, group_category_json, group_category_row_json, group_json,
@@ -22,7 +22,7 @@ use super::proxy_with_reason;
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::nav::{self, TabId};
-use crate::page::{self, AccountShell, CourseShell, Crumb, Owner, Page, Req, Shell};
+use crate::page::{self, AccountShell, CourseShell, Crumb, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 pub async fn course_groups_html(
@@ -122,7 +122,7 @@ async fn course_groups_page(req: Req, raw_course: String) -> Result<Response, Fa
 
         let student_section_count = gdb::count_student_sections_in_course(pool, course_id).await?;
         let deadline_flag =
-            flag_enabled(&req, &shell, Target::Account(course.account_id), "self_signup_deadline")
+            flag_enabled(&req, &shell, ContextRef::Account(course.account_id), "self_signup_deadline")
                 .await?;
         env.insert("student_section_count".into(), json!(student_section_count));
         env.insert("self_signup_deadline_enabled".into(), json!(deadline_flag));
@@ -359,7 +359,7 @@ async fn has_student_context_card_tool(
 async fn flag_enabled(
     req: &Req,
     shell: &Shell,
-    target: Target,
+    target_ref: ContextRef,
     flag: &str,
 ) -> Result<bool, Fallback> {
     let env = FlagEnv {
@@ -369,7 +369,13 @@ async fn flag_enabled(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    canvas_flags::enabled(&env, target, flag)
+    let Some(target) = Target::load(&env, target_ref)
+        .await
+        .map_err(|_| Fallback("feature flag query error"))?
+    else {
+        return Ok(false);
+    };
+    env.feature_enabled(&target, flag)
         .await
         .map_err(|_| Fallback("feature flag query error"))
 }

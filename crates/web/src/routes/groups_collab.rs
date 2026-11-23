@@ -11,17 +11,16 @@ mod pages;
 use std::collections::HashMap;
 
 use axum::Router;
-use axum::extract::{Path, Request, State};
+use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post};
 use canvas_core::id::GlobalId;
-use canvas_db::PgPool;
 use canvas_db::groups_collab_store::{
     self as gdb, AccountContextRow, CourseContextRow, GroupCategoryRow, GroupMembershipRow,
     GroupRow,
 };
-use canvas_flags::{Env as FlagEnv, Target};
+use canvas_flags::{ContextRef, Env as FlagEnv, Target};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
@@ -30,14 +29,12 @@ use canvas_serializers::group::{
 };
 use canvas_serializers::user::UserArgs;
 use canvas_serializers::{Need, Rows, Unported};
-use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
-use super::courses::{Perm, accept_language, english, require_user, ruby_array, unauthorized, view};
+use super::courses::{Perm, english, require_user, ruby_array, unauthorized, view};
 use super::ported;
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback, Page};
-use crate::page::nav;
+use crate::api::{ApiError, Call, Fallback, Page};
 use crate::proxy;
 
 pub type Outcome = Result<Response, Fallback>;
@@ -563,7 +560,7 @@ async fn check_root_sis(call: &Call) -> Result<bool, Fallback> {
 
 pub(crate) async fn feature_enabled(
     call: &Call,
-    target: Target,
+    target_ref: ContextRef,
     flag: &str,
 ) -> Result<bool, Fallback> {
     let app = &call.ctx.app;
@@ -579,10 +576,15 @@ pub(crate) async fn feature_enabled(
         domain_root_account_id: Some(call.ctx.domain_root_account.id),
         local: app.test_mode,
     };
-    let enabled = canvas_flags::enabled(&env, target, flag)
+    let Some(target) = Target::load(&env, target_ref)
         .await
-        .map_err(|_| Fallback("feature flag query error"))?;
-    Ok(enabled)
+        .map_err(|_| Fallback("feature flag query error"))?
+    else {
+        return Ok(false);
+    };
+    env.feature_enabled(&target, flag)
+        .await
+        .map_err(|_| Fallback("feature flag query error"))
 }
 
 /// Checks `Account#allow_assign_to_differentiation_tags?` (inherited setting, default false,
