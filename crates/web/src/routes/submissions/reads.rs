@@ -1434,7 +1434,7 @@ async fn submission_summary_action(
             &all_enrolls,
             viewer,
             is_acct_admin,
-            None,
+            ctx.section_id,
             StudentScopeKind::Accepted {
                 include_inactive: true,
                 include_completed: false,
@@ -1454,7 +1454,7 @@ async fn submission_summary_action(
             &all_enrolls,
             viewer,
             is_acct_admin,
-            None,
+            ctx.section_id,
             StudentScopeKind::Current,
         );
         let active_real: Vec<i64> = vis
