@@ -1420,7 +1420,7 @@ impl AssignmentView<'_> {
             .any(|m| !ovs.iter().any(|o| o.context_module_id == Some(*m)))
     }
 
-    pub(crate) fn assignment_visible_to_user(&self, a: &adb::Assignment, user_id: Option<i64>) -> bool {
+    pub fn assignment_visible_to_user(&self, a: &adb::Assignment, user_id: Option<i64>) -> bool {
         if self.assignment_visible_to_everyone(a) {
             return true;
         }
