@@ -30,7 +30,7 @@ use crate::policy_flags::PolicyFlags;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
-        .route("/courses/{course_id}/accessibility/course_scan", ported(get(course_scan)))
+        .route("/courses/{course_id}/accessibility/course_scan", ported(get(course_scan).post(create_course_scan)))
         .route("/courses/{course_id}/accessibility/issue_summary", ported(get(issue_summary)))
         .route("/courses/{course_id}/accessibility/resource_scan", ported(get(resource_scan)))
 }
@@ -57,6 +57,11 @@ fn extra(course: String, req: &Request) -> Extra {
 async fn course_scan(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let x = extra(course, &req);
     api::serve(app, req, move |call| show_course_scan(call, x)).await
+}
+
+async fn create_course_scan(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
+    let x = extra(course, &req);
+    api::serve(app, req, move |call| queue_course_scan(call, x)).await
 }
 
 async fn issue_summary(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
@@ -177,6 +182,44 @@ async fn show_course_scan(call: Call, x: Extra) -> Outcome {
         "workflow_state": progress.workflow_state,
         "created_at": iso8601(progress.created_at),
     })))
+}
+
+/// `CourseScanController#create`: `CourseScanService.queue_course_scan`.
+/// A course whose scan the Rust job can't run goes to Rails whole.
+async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
+    use canvas_jobs::kinds::accessibility_course_scan::{self as scan, SCAN_TAG};
+    use canvas_jobs::queue::{Options, Strand};
+    let c = check(&call, &x).await?;
+    let pool = c.env.pool;
+    let clock = call.ctx.clock;
+    let render = |p: &canvas_jobs::progress::Progress| {
+        call.json(json!({ "id": p.id, "workflow_state": p.workflow_state, "created_at": iso8601(p.created_at) }))
+    };
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
+    let last = canvas_jobs::progress::last(&mut conn, SCAN_TAG, "Course", c.course).await?;
+    if let Some(p) = last.filter(|p| p.pending()) {
+        return Ok(render(&p));
+    }
+    let now = move || clock.now_naive();
+    let env = canvas_jobs::worker::Env { pool, flags: c.env.registry, local: c.env.local, now: &now };
+    if let Some(why) = scan::unsupported(&env, c.course).await.map_err(|_| Fallback("course scan precheck"))? {
+        return Err(Fallback(why));
+    }
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let global = shard * 10_000_000_000_000 + c.course;
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+    let progress = canvas_jobs::progress::create(&mut tx, SCAN_TAG, "Course", c.course, None, now()).await?;
+    let opts = Options {
+        strand: Strand::N(SCAN_TAG.into(), Some(global.to_string())),
+        singleton: Some(format!("{SCAN_TAG}_{global}")),
+        ..canvas_jobs::progress::job_options()
+    };
+    let job = canvas_jobs::Job::AccessibilityCourseScan { progress_id: progress.id };
+    canvas_jobs::progress::process_job(&mut tx, &progress, &job, opts, now(), shard)
+        .await
+        .map_err(|_| Fallback("enqueue course scan"))?;
+    tx.commit().await?;
+    Ok(render(&progress))
 }
 
 /// `head status`: no body, and the content type of the format Rails
