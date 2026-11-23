@@ -22,6 +22,9 @@ pub struct Session {
     pub external_login: bool,
     /// `pending_otp`: mid multi-factor login (`check_pending_otp`).
     pub pending_otp: bool,
+    /// Keys a page can't be rendered without: `brand_config` (theme editor
+    /// preview), `flash`, `require_terms`, `used_remember_me_token`.
+    pub unported_page_state: bool,
 }
 
 /// `None` wherever Rails would see no session: bad crypto, no timestamp,
@@ -61,5 +64,8 @@ pub fn read(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<Session> {
         external_login: get("cas_session").is_some_and(|v| *v != Value::Nil)
             || get("oidc_id_token_iss").is_some_and(|v| *v != Value::Nil),
         pending_otp: get("pending_otp").is_some_and(|v| !matches!(v, Value::Nil | Value::Bool(false))),
+        unported_page_state: ["brand_config", "flash", "require_terms", "used_remember_me_token"]
+            .iter()
+            .any(|k| get(k).is_some_and(|v| *v != Value::Nil)),
     })
 }

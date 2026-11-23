@@ -6,16 +6,22 @@ publish.workspace = true
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query", "json"] }
+base64 = "0.22"
 canvas-core = { path = "../core" }
 canvas-db = { path = "../db" }
 canvas-flags = { path = "../flags" }
+canvas-policy = { path = "../policy" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 form_urlencoded = "1"
 getrandom = "0.3"
+hmac = "0.12"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+minijinja = { version = "2", default-features = false, features = ["builtins", "macros", "multi_template", "serde"] }
+serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 tracing = "0.1"
+yaml-rust2 = "0.10"
 
 [dev-dependencies]
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "chrono"] }

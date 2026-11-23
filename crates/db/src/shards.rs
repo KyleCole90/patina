@@ -63,3 +63,13 @@ impl Shards {
         }))
     }
 }
+
+/// The id of the `switchman_shards` row marked default, or 0 without one.
+/// Global ids are `shard * 10^13 + local id`.
+pub async fn default_shard_id(pool: &PgPool) -> Result<i64, sqlx::Error> {
+    let id: Option<i64> =
+        sqlx::query_scalar("SELECT id FROM public.switchman_shards WHERE \"default\" LIMIT 1")
+            .fetch_optional(pool)
+            .await?;
+    Ok(id.unwrap_or(0))
+}

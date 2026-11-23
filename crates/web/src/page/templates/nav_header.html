@@ -1,0 +1,146 @@
+<header id="mobile-header" class="no-print">
+  <button type="button" class="Button Button--icon-action-rev Button--large mobile-header-hamburger">
+    <i class="icon-solid icon-hamburger"></i>
+    <span id="mobileHeaderInboxUnreadBadge" class="menu-item__badge" style="min-width: 0; top: 12px; height: 12px; right: 6px; display:none;"></span>
+    <span class="screenreader-only">Global Navigation Menu</span>
+  </button>
+  <div class="mobile-header-space"></div>
+{%- if crumbs %}
+    <a class="mobile-header-title expandable" href="{{ crumbs[0].url }}" role="button" aria-controls="mobileContextNavContainer">
+      <div>{{ crumbs[0].name }}</div>
+{%- if crumbs|length > 1 %}
+        <div>{{ crumbs[-1].name }}</div>
+{%- endif %}
+    </a>
+{%- else %}
+    <span class="mobile-header-title">{{ title }}</span>
+{%- endif %}
+
+  <div id="nutrition_facts_mobile_container"></div>
+
+    <div class="mobile-header-space"></div>
+{%- if top_nav %}
+    <div id="mobile-top-nav-tools-mount-point"></div>
+{%- endif %}
+{%- if crumbs %}
+    <button type="button" class="Button Button--icon-action-rev Button--large mobile-header-arrow" aria-label="Navigation Menu">
+      <i class="icon-arrow-open-down" id="mobileHeaderArrowIcon"></i>
+    </button>
+{%- else %}
+    <div class="mobile-header-space"></div>
+{%- endif %}
+</header>
+<nav id="mobileContextNavContainer"></nav>
+
+<header id="header" class="ic-app-header no-print " aria-label="Global Header">
+  <a href="#content" id="skip_navigation_link">Skip To Content</a>
+  <div role="region" class="ic-app-header__main-navigation" aria-label="Global Navigation">
+{%- if not high_contrast %}
+      <div class="ic-app-header__logomark-container">
+        <a href="{{ dashboard_url }}" class="ic-app-header__logomark">
+          <span class="screenreader-only">Dashboard</span>
+        </a>
+      </div>
+{%- endif %}
+    <ul id="menu" class="ic-app-header__menu-list">
+        <li class="menu-item ic-app-header__menu-list-item {% if active.profile %} ic-app-header__menu-list-item--active{% endif %}">
+          <a id="global_nav_profile_link" role="button" href="/profile/settings" class="ic-app-header__menu-list-link">
+            <div class="menu-item-icon-container">
+              <div aria-hidden="true" class="fs-exclude ic-avatar ">
+                <img src="{{ avatar_url }}" alt="{{ user_short_name }}" />
+              </div>
+              <span class="menu-item__badge"></span>
+            </div>
+            <div class="menu-item__text">
+              Account
+            </div>
+          </a>
+        </li>
+{%- if adminable %}
+        <li class="menu-item ic-app-header__menu-list-item {% if active.accounts %} ic-app-header__menu-list-item--active{% endif %}">
+          <a id="global_nav_accounts_link" role="button" href="/accounts" class="ic-app-header__menu-list-link">
+            <div class="menu-item-icon-container" aria-hidden="true">
+              {{ svg.accounts }}
+            </div>
+            <div class="menu-item__text">
+              Admin
+            </div>
+          </a>
+        </li>
+{%- endif %}
+      <li class="ic-app-header__menu-list-item {% if active.dashboard %} ic-app-header__menu-list-item--active{% endif %}">
+        <a id="global_nav_dashboard_link" href="{{ dashboard_url }}" class="ic-app-header__menu-list-link">
+          <div class="menu-item-icon-container" aria-hidden="true">
+            {{ svg.dashboard }}
+          </div>
+          <div class="menu-item__text">
+            Dashboard
+          </div>
+        </a>
+      </li>
+        <li class="menu-item ic-app-header__menu-list-item {% if active.courses %}ic-app-header__menu-list-item--active{% endif %}">
+          <a id="global_nav_courses_link" role="button" href="/courses" class="ic-app-header__menu-list-link">
+            <div class="menu-item-icon-container" aria-hidden="true">
+              {{ svg.courses }}
+            </div>
+            <div class="menu-item__text">
+              Courses
+            </div>
+          </a>
+        </li>
+      <li class="menu-item ic-app-header__menu-list-item {% if active.calendar %} ic-app-header__menu-list-item--active{% endif %}">
+        <a id="global_nav_calendar_link" href="/calendar" class="ic-app-header__menu-list-link">
+          <div class="menu-item-icon-container" aria-hidden="true">
+            {{ svg.calendar }}
+          </div>
+          <div class="menu-item__text">
+            Calendar
+          </div>
+        </a>
+      </li>
+      <li class="menu-item ic-app-header__menu-list-item {% if active.conversations %} ic-app-header__menu-list-item--active{% endif %}">
+      <!-- TODO: Add back global search when available -->
+        <a id="global_nav_conversations_link" href="/conversations" class="ic-app-header__menu-list-link">
+          <div class="menu-item-icon-container">
+            <span aria-hidden="true">{{ svg.inbox }}</span>
+            <span class="menu-item__badge"></span>
+          </div>
+          <div class="menu-item__text">
+            Inbox
+          </div>
+        </a>
+      </li>
+
+      <li class="ic-app-header__menu-list-item">
+        <a id="global_nav_help_link" role="button" class="ic-app-header__menu-list-link" data-track-category="help system" data-track-label="help button" href="#">
+          <div class="menu-item-icon-container" role="presentation">
+              {{ svg.help }}
+            <span class="menu-item__badge"></span>
+          </div>
+          <div class="menu-item__text">
+            Help
+          </div>
+</a>      </li>
+    </ul>
+  </div>
+  <div class="ic-app-header__secondary-navigation">
+    <ul class="ic-app-header__menu-list">
+      <li class="menu-item ic-app-header__menu-list-item">
+        <a
+          id="primaryNavToggle"
+          role="button"
+          href="#"
+          class="ic-app-header__menu-list-link ic-app-header__menu-list-link--nav-toggle"
+          aria-label="Minimize global navigation"
+          title="Minimize global navigation"
+        >
+          <div class="menu-item-icon-container" aria-hidden="true">
+            {{ svg.navtoggle }}
+          </div>
+        </a>
+      </li>
+    </ul>
+  </div>
+  <div id="global_nav_tray_container"></div>
+  <div id="global_nav_tour"></div>
+</header>

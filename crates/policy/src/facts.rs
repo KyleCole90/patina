@@ -288,6 +288,22 @@ impl Settings {
             .filter(|v| !v.is_null())
     }
 
+    /// The hash's keys, without a symbol key's leading `:`.
+    pub fn keys(&self) -> Vec<String> {
+        let Some(hash) = self.0.as_ref().and_then(Yaml::as_hash) else {
+            return vec![];
+        };
+        hash.keys()
+            .filter_map(|k| k.as_str())
+            .map(|k| k.trim_start_matches(':').to_string())
+            .collect()
+    }
+
+    /// A string value.
+    pub fn str(&self, key: &str) -> Option<&str> {
+        self.get(key)?.as_str()
+    }
+
     /// Ruby truthiness of `settings[key]`.
     pub fn truthy(&self, key: &str) -> bool {
         !matches!(self.get(key), None | Some(Yaml::Boolean(false)))

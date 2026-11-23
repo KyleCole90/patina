@@ -1,0 +1,450 @@
+//! What the layout knows about a request before any action runs: the user,
+//! the domain root account, their flags and roles, and the request's host.
+//! [`Shell::load`] refuses (`Fallback`) any request whose layout depends on
+//! state the port doesn't model, so a page Rust renders is a page Rails
+//! would render the same way.
+
+use std::collections::HashMap;
+
+use canvas_db::accounts::{self, Layout};
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::unported;
+use canvas_db::users::{self, Profile};
+use canvas_flags::{Env, Lookup, Target};
+use canvas_policy::facts::{EnrollmentType, Facts, Settings};
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::load::{Scope, load};
+
+use super::Req;
+use crate::api::Fallback;
+use crate::auth::Source;
+
+pub struct Shell {
+    pub user: Profile,
+    pub email: Option<String>,
+    pub prefs: Settings,
+    pub root: Layout,
+    pub root_settings: Settings,
+    pub site_admin: i64,
+    /// The default shard's id: global ids are `shard * 10^13 + id`.
+    pub shard: i64,
+    pub facts: Facts,
+    /// `request.host_with_port` and `request.base_url`.
+    pub host: String,
+    pub base_url: String,
+    /// `request.fullpath`.
+    pub fullpath: String,
+    /// `HostUrl.file_host`.
+    pub file_host: String,
+    flags: HashMap<(Owner, &'static str), bool>,
+    /// `Account.site_admin.lookup_feature_flag("use_dyslexic_font")` on the
+    /// user, as `can_see_dyslexic_font_feature_flag?` reads it.
+    pub can_see_dyslexic: bool,
+}
+
+/// Whose flag: `Account.site_admin`, `@domain_root_account`, or `@current_user`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Owner {
+    SiteAdmin,
+    Root,
+    User,
+}
+
+/// `JS_ENV_SITE_ADMIN_FEATURES`, in order.
+pub const SITE_ADMIN_FEATURES: &[&str] = &[
+    "account_level_blackout_dates", "assignment_edit_placement_not_on_announcements",
+    "a11y_checker_ga2_features", "block_content_editor_toolbar_reorder", "commons_new_quizzes",
+    "courses_popout_sisid", "create_external_apps_side_tray_overrides",
+    "dashboard_graphql_integration", "developer_key_user_agent_alert",
+    "disallow_threaded_replies_fix_alert", "disallow_threaded_replies_manage",
+    "discussion_ai_survey_link", "discussion_checkpoints", "discussion_permalink",
+    "enhanced_course_creation_account_fetching", "explicit_latex_typesetting",
+    "feature_flag_ui_sorting", "files_a11y_rewrite", "files_a11y_rewrite_toggle",
+    "files_a11y_folder_duplicates", "horizon_course_setting", "instui_for_import_page",
+    "instui_header", "media_links_use_attachment_id", "multiselect_gradebook_filters",
+    "new_quizzes_media_type", "new_quizzes_navigation_updates", "permanent_page_links",
+    "rce_a11y_resize", "rce_find_replace", "render_both_to_do_lists",
+    "scheduled_feedback_releases", "speedgrader_studio_media_capture", "validate_call_to_action",
+    "block_content_editor_ai_alt_text", "ux_list_concluded_courses_in_bp",
+];
+
+/// `JS_ENV_ROOT_ACCOUNT_FEATURES`, in order.
+pub const ROOT_ACCOUNT_FEATURES: &[&str] = &[
+    "accessibility_automatic_scanning", "account_level_mastery_scales",
+    "ams_root_account_integration", "ams_advanced_content_organization",
+    "buttons_and_icons_root_account", "canvas_apps_sub_account_access", "cookie_consent_necessary",
+    "course_pace_allow_bulk_pace_assign", "course_pace_download_document",
+    "course_pace_draft_state", "course_pace_pacing_status_labels",
+    "course_pace_pacing_with_mastery_paths", "course_pace_time_selection",
+    "course_pace_weighted_assignments", "course_paces_skip_selected_days",
+    "create_course_subaccount_picker", "disable_iframe_sandbox_file_show",
+    "extended_submission_state", "file_verifiers_for_quiz_links", "grading_rubrics_pagination",
+    "institutional_tags", "instui_nav", "login_registration_ui_identity", "lock_lti_registrations",
+    "lti_apps_page_instructors", "lti_asset_processor", "lti_asset_processor_discussions",
+    "lti_deactivate_registrations", "lti_link_to_apps_from_developer_keys",
+    "lti_registrations_next", "lti_registrations_templates", "lti_registrations_usage_data",
+    "lti_registrations_usage_data_dev", "lti_registrations_usage_data_low_usage",
+    "lti_registrations_usage_tab", "lti_toggle_placements", "substitution_variable_display",
+    "mobile_offline_mode", "modules_requirements_allow_percentage", "nav_menu_links",
+    "non_scoring_rubrics", "pendo_extended", "product_tours", "rce_asr_captioning_improvements",
+    "rce_lite_enabled_speedgrader_comments", "rce_transform_loaded_content",
+    "react_discussions_post", "restrict_student_access", "rubric_criterion_range",
+    "scheduled_page_publication", "send_usage_metrics", "send_usage_metrics_after_consent",
+    "top_navigation_placement", "youtube_migration", "educator_dashboard", "widget_dashboard",
+    "default_discussion_options", "course_navigation_and_feature_options_permissions",
+];
+
+/// `JS_ENV_BRAND_ACCOUNT_FEATURES`, read on the brand account (the root here).
+pub const BRAND_ACCOUNT_FEATURES: &[&str] = &["discussion_checkpoints", "embedded_release_notes"];
+
+/// Flags the layout reads outside `FEATURES`.
+const OTHER_SITE_ADMIN_FLAGS: &[&str] = &["confetti_branding"];
+const OTHER_ROOT_FLAGS: &[&str] = &[
+    "k12", "ada_chatbot", "discussions_reporting", "new_user_tutorial", "full_width_everywhere",
+    "responsive_student_grades_page", "eportfolio_deprecation_notice",
+];
+const USER_FLAGS: &[&str] = &[
+    "high_contrast", "use_dyslexic_font", "auto_show_cc", "disable_celebrations",
+    "disable_keyboard_shortcuts", "disable_alert_timeouts", "underline_all_links",
+];
+
+/// `users.preferences` keys whose every value the port renders.
+const KNOWN_PREFERENCES: &[&str] = &["send_scores_in_emails", "read_notification_privacy_info"];
+
+/// `params` that switch layout modes the port doesn't render.
+const UNPORTED_PARAMS: &[&str] = &[
+    "content_only", "hide_global_nav", "session_timezone", "global_includes",
+    "no_avatar_fallback", "previewing_from_themeeditor", "editing_brand_config", "embed",
+];
+
+impl Shell {
+    pub async fn load(req: &Req) -> Result<Shell, Fallback> {
+        let ctx = &req.ctx;
+        let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
+        if login.real.is_some() {
+            return Err(Fallback("masquerading"));
+        }
+        if !matches!(login.source, Source::Session) {
+            return Err(Fallback("page with token auth"));
+        }
+        if ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
+            return Err(Fallback("session state"));
+        }
+        if UNPORTED_PARAMS.iter().any(|p| req.params.get(p).is_some()) {
+            return Err(Fallback("layout param"));
+        }
+        if req.cdn_host {
+            return Err(Fallback("cdn host"));
+        }
+        let pool = ctx.app.db.default_pool();
+        let me = login.user.id;
+
+        let user = users::profile(pool, me).await?.ok_or(Fallback("user row"))?;
+        if user.uuid.is_none() {
+            return Err(Fallback("user without a uuid"));
+        }
+        if user.locale.is_some() || user.time_zone.is_some() || user.pronouns.is_some() {
+            return Err(Fallback("user locale, time zone or pronouns"));
+        }
+        english_only(req.accept_language.as_deref(), user.browser_locale.as_deref())?;
+        let prefs = Settings::parse(user.preferences.as_deref());
+        if prefs.keys().iter().any(|k| !KNOWN_PREFERENCES.contains(&k.as_str())) {
+            return Err(Fallback("user preferences"));
+        }
+        let root = accounts::layout(pool, ctx.domain_root_account.id)
+            .await?
+            .ok_or(Fallback("root account row"))?;
+        let root_settings = Settings::parse(root.settings.as_deref());
+        if root.default_locale.is_some()
+            || root.default_time_zone.as_deref().is_some_and(|z| z != "UTC")
+            || root.allowed_services.is_some()
+        {
+            return Err(Fallback("root locale, time zone or services"));
+        }
+        for key in [
+            "open_registration", "dashboard_url", "has_underage_users", "horizon_account_ids",
+            "help_link_name", "help_link_icon", "kill_joy", "avatars", "enable_profiles",
+        ] {
+            if root_settings.truthy(key) {
+                return Err(Fallback("root account setting"));
+            }
+        }
+        if accounts::any_brand_config(pool).await?
+            || accounts::any_k5(pool).await?
+            || unported::external_tools(pool).await?
+            || unported::nav_menu_links(pool).await?
+            || unported::group_memberships(pool, me).await?
+            || unported::user_preference_values(pool, me).await?
+        {
+            return Err(Fallback("unported rows"));
+        }
+        let site_admin = accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("no site admin"))?
+            .id;
+        let shard = canvas_db::default_shard_id(pool).await?;
+
+        let facts = load(
+            pool,
+            &Scope {
+                users: vec![UserId(me)],
+                accounts: vec![AccountId(root.id), AccountId(site_admin)],
+                courses: vec![],
+            },
+        )
+        .await?;
+        // `brand_config_account`: the root, unless the user's associations
+        // reach below it (`BrandAccountChainResolver`)
+        if facts
+            .user_accounts
+            .iter()
+            .any(|&(u, a, _)| u == UserId(me) && a != AccountId(root.id))
+        {
+            return Err(Fallback("brand account below the root"));
+        }
+        if facts.observation_links.iter().any(|&(o, _)| o == UserId(me)) {
+            return Err(Fallback("observer links"));
+        }
+
+        let env = Env {
+            pool,
+            registry: &ctx.app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(root.id),
+            local: ctx.app.test_mode,
+        };
+        let mut flags = HashMap::new();
+        let targets = [
+            (Owner::SiteAdmin, ContextRef::Account(site_admin), [SITE_ADMIN_FEATURES, OTHER_SITE_ADMIN_FLAGS].concat()),
+            (Owner::Root, ContextRef::Account(root.id), [ROOT_ACCOUNT_FEATURES, BRAND_ACCOUNT_FEATURES, OTHER_ROOT_FLAGS].concat()),
+            (Owner::User, ContextRef::User(me), USER_FLAGS.to_vec()),
+        ];
+        let mut user_target = None;
+        for (owner, context, names) in targets {
+            let target = Target::load(&env, context).await?.ok_or(Fallback("flag target"))?;
+            for name in names {
+                flags.insert((owner, name), env.feature_enabled(&target, name).await?);
+            }
+            if owner == Owner::User {
+                user_target = Some(target);
+            }
+        }
+        let user_target = user_target.expect("loaded above");
+        let site_admin_reader = env.site_admin_reader(Some(me)).await?;
+        let dyslexic = env
+            .lookup(
+                &user_target,
+                "use_dyslexic_font",
+                Lookup { override_hidden: site_admin_reader, hide_shadowed: !site_admin_reader, ..Default::default() },
+            )
+            .await?;
+        let can_see_dyslexic = dyslexic.is_some_and(|f| !(f.enabled() && f.locked(ContextRef::User(me))));
+
+        let email = users::email(pool, me).await?;
+        Ok(Shell {
+            user,
+            email,
+            prefs,
+            root_settings,
+            site_admin,
+            shard,
+            facts,
+            base_url: req.base_url(),
+            fullpath: req.fullpath.clone(),
+            file_host: req.test_host.clone().unwrap_or_else(|| "localhost".into()),
+            host: req.host.clone(),
+            root,
+            flags,
+            can_see_dyslexic,
+        })
+    }
+
+    pub fn flag(&self, owner: Owner, name: &str) -> bool {
+        *self
+            .flags
+            .get(&(owner, name))
+            .unwrap_or_else(|| panic!("flag {name} on {owner:?} was not loaded"))
+    }
+
+    pub fn me(&self) -> UserId {
+        UserId(self.user.id)
+    }
+
+    pub fn global_id(&self, id: i64) -> i64 {
+        self.shard * 10_000_000_000_000 + id
+    }
+
+    /// `User#roles(@domain_root_account)`.
+    pub fn roles(&self) -> Vec<&'static str> {
+        let types: Vec<EnrollmentType> = self
+            .facts
+            .enrollments
+            .iter()
+            .filter(|e| {
+                e.user == self.me() && e.root_account.0 == self.root.id && e.workflow_state == "active"
+            })
+            .map(|e| e.kind)
+            .collect();
+        let has = |k: &[EnrollmentType]| types.iter().any(|t| k.contains(t));
+        let mut roles = vec!["user"];
+        if has(&[EnrollmentType::Student, EnrollmentType::StudentView]) {
+            roles.push("student");
+        }
+        if self.fake_student() {
+            roles.push("fake_student");
+        }
+        if has(&[EnrollmentType::Observer]) {
+            roles.push("observer");
+        }
+        if has(&[EnrollmentType::Teacher, EnrollmentType::Ta, EnrollmentType::Designer]) {
+            roles.push("teacher");
+        }
+        let admins = self.all_account_users();
+        if !admins.is_empty() {
+            roles.push("admin");
+            let roots = [self.root.id, self.site_admin];
+            if admins.iter().any(|au| roots.contains(&au.account.0)) {
+                roles.push("root_admin");
+            }
+        }
+        roles
+    }
+
+    /// `@domain_root_account.cached_all_account_users_for(user)`.
+    fn all_account_users(&self) -> Vec<&canvas_policy::facts::AccountUser> {
+        let chain = [AccountId(self.root.id), AccountId(self.site_admin)];
+        self.facts
+            .account_users
+            .iter()
+            .filter(|au| {
+                au.active && au.user == self.me() && {
+                    let a = &self.facts.accounts[&au.account];
+                    chain.contains(&au.account) || a.root.is_some_and(|r| chain.contains(&r))
+                }
+            })
+            .collect()
+    }
+
+    /// `current_user_types`: role names of the user's active admin rows, anywhere.
+    pub fn account_user_types(&self) -> Vec<String> {
+        self.facts
+            .account_users
+            .iter()
+            .filter(|au| au.active && au.user == self.me())
+            .map(|au| self.facts.roles[&au.role].name.clone())
+            .collect()
+    }
+
+    /// `User#account_membership?`
+    pub fn account_membership(&self) -> bool {
+        self.facts.account_users.iter().any(|au| au.active && au.user == self.me())
+    }
+
+    /// `adminable_accounts.present?`: an active admin row on an active account.
+    pub fn adminable(&self) -> bool {
+        self.facts.account_users.iter().any(|au| {
+            au.active
+                && au.user == self.me()
+                && self.facts.accounts.get(&au.account).is_some_and(|a| a.active)
+        })
+    }
+
+    /// `User#non_student_enrollment?`
+    pub fn non_student_enrollment(&self) -> bool {
+        self.facts.enrollments.iter().any(|e| {
+            e.user == self.me()
+                && !matches!(
+                    e.kind,
+                    EnrollmentType::Student | EnrollmentType::StudentView | EnrollmentType::Observer
+                )
+                && !matches!(e.workflow_state.as_str(), "rejected" | "inactive" | "deleted")
+        })
+    }
+
+    /// `User#fake_student?`
+    pub fn fake_student(&self) -> bool {
+        self.facts.users.get(&self.me()).is_some_and(|u| u.fake_student_pref)
+            && self
+                .facts
+                .enrollments
+                .iter()
+                .any(|e| e.user == self.me() && e.kind == EnrollmentType::StudentView)
+    }
+
+    /// `User#eportfolios_enabled?`
+    pub fn eportfolios_enabled(&self) -> bool {
+        let roots: Vec<AccountId> = self
+            .facts
+            .user_accounts
+            .iter()
+            .filter(|&&(u, a, _)| u == self.me() && self.facts.accounts.get(&a).is_some_and(|a| a.root.is_none()))
+            .map(|&(_, a, _)| a)
+            .collect();
+        roots.is_empty()
+            || (roots.contains(&AccountId(self.root.id))
+                && self.root_settings.not_false("enable_eportfolios"))
+    }
+
+    /// `css_variant`.
+    pub fn css_variant(&self, force_high_contrast: bool) -> String {
+        let hc = self.flag(Owner::User, "high_contrast") || force_high_contrast;
+        format!(
+            "new_styles{}{}",
+            if hc { "_high_contrast" } else { "_normal_contrast" },
+            if self.flag(Owner::User, "use_dyslexic_font") { "_dyslexic" } else { "" },
+        )
+    }
+
+    /// `k12?`
+    pub fn k12(&self) -> bool {
+        self.flag(Owner::Root, "k12")
+    }
+
+    /// `potentially_underage_user?` (K-5 users fall back before here).
+    pub fn potentially_underage(&self) -> bool {
+        self.prefs.truthy("underage") || self.k12()
+    }
+}
+
+/// `infer_locale` for a user and root with no locale of their own: the
+/// browser's `Accept-Language`, then `browser_locale`, then `en`. The port
+/// renders English only, and refuses a request that makes Rails save a new
+/// `browser_locale`.
+fn english_only(accept_language: Option<&str>, browser_locale: Option<&str>) -> Result<(), Fallback> {
+    let mut inferred = None;
+    if let Some(header) = accept_language.filter(|h| !h.trim().is_empty()) {
+        for range in header.split(',') {
+            let mut parts = range.trim().split(';');
+            let tag = parts.next().unwrap_or_default().trim().to_ascii_lowercase();
+            let q = parts
+                .find_map(|p| p.trim().strip_prefix("q="))
+                .map_or(Some(1.0), |q| q.parse::<f64>().ok())
+                .ok_or(Fallback("Accept-Language"))?;
+            match tag.as_str() {
+                "en" if q > 0.0 => inferred = Some("en"),
+                "en" | "en-us" => {}
+                _ => return Err(Fallback("Accept-Language")),
+            }
+        }
+    }
+    match (inferred, browser_locale) {
+        (Some(_), Some("en")) | (None, None | Some("en")) => Ok(()),
+        _ => Err(Fallback("browser locale")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::english_only;
+
+    #[test]
+    fn english_browsers_only() {
+        assert!(english_only(Some("en-US,en;q=0.9"), Some("en")).is_ok());
+        assert!(english_only(None, None).is_ok());
+        assert!(english_only(Some("en-US"), None).is_ok());
+        // Rails would save browser_locale = "en"
+        assert!(english_only(Some("en-US,en;q=0.9"), None).is_err());
+        assert!(english_only(Some("es"), Some("en")).is_err());
+        assert!(english_only(None, Some("fr")).is_err());
+    }
+}

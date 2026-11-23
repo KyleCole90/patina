@@ -7,13 +7,15 @@ pub mod config;
 pub mod developer_keys;
 pub mod feature_flags;
 pub mod grants;
+pub mod notifications;
 pub mod pseudonyms;
 pub mod settings;
 mod shards;
+pub mod unported;
 pub mod users;
 
 pub use config::DbConfig;
-pub use shards::{Shard, Shards};
+pub use shards::{Shard, Shards, default_shard_id};
 pub use sqlx::{Error, PgPool};
 
 /// `connection.verify!`: one round trip.

@@ -1,0 +1,147 @@
+//! HTML pages: Canvas's application layout (`layouts/application.html.erb`,
+//! `_head`, `_foot`, `shared/_new_nav_header`) and the global `ENV`
+//! (`ApplicationController#js_env`), rendered around what one action
+//! supplies in a [`Page`].
+//!
+//! A page handler runs through [`serve`]. It loads the [`Shell`], builds its
+//! `Page`, and returns [`render`]'s response. Anything either can't render
+//! exactly as Rails would is a [`Fallback`], and Rails answers instead.
+
+pub mod assets;
+mod env;
+mod layout;
+pub mod nav;
+mod shell;
+
+use std::future::Future;
+
+use axum::extract::Request;
+use axum::http::request::Parts;
+use axum::response::{IntoResponse, Response};
+use serde_json::{Map, Value};
+
+pub use nav::{Crumb, Tab};
+pub use shell::{Owner, Shell};
+
+use crate::api::{Fallback, Params};
+use crate::ctx::{Ctx, CtxError};
+use crate::{AppState, proxy};
+
+/// What a page handler gets: the request context plus the request facts the
+/// layout prints (host, path, the test-mode host headers).
+pub struct Req {
+    pub ctx: Ctx,
+    pub params: Params,
+    /// `request.host_with_port`.
+    pub host: String,
+    /// `request.scheme`.
+    pub scheme: String,
+    pub path: String,
+    /// `request.fullpath`.
+    pub fullpath: String,
+    pub accept_language: Option<String>,
+    pub user_agent: Option<String>,
+    /// `X-Canvas-Test-Host`: `HostUrl.default_host` and `file_host`.
+    pub test_host: Option<String>,
+    /// `X-Canvas-Test-Cdn-Host` was sent.
+    pub cdn_host: bool,
+}
+
+impl Req {
+    fn new(ctx: Ctx, parts: &Parts) -> Req {
+        let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+        let test = ctx.app.test_mode;
+        Req {
+            params: Params::from_query(parts.uri.query().unwrap_or("")),
+            host: h("host").unwrap_or_else(|| "localhost".into()),
+            scheme: h("x-forwarded-proto").unwrap_or_else(|| "http".into()),
+            path: parts.uri.path().to_string(),
+            fullpath: parts.uri.path_and_query().map(|p| p.as_str().to_string()).unwrap_or_default(),
+            accept_language: h("accept-language"),
+            user_agent: h("user-agent"),
+            test_host: h("x-canvas-test-host").filter(|_| test),
+            cdn_host: test && parts.headers.contains_key("x-canvas-test-cdn-host"),
+            ctx,
+        }
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("{}://{}", self.scheme, self.host)
+    }
+}
+
+/// What one action adds to the layout.
+#[derive(Default)]
+pub struct Page {
+    /// `@page_title` or `provide :page_title`; the layout defaults it.
+    pub title: Option<String>,
+    /// The action's `js_bundle` calls, in order.
+    pub js_bundles: Vec<&'static str>,
+    /// The action's `css_bundle` calls, in order.
+    pub css_bundles: Vec<&'static str>,
+    /// The action's `js_env` keys, after the base keys.
+    pub env: Map<String, Value>,
+    /// `add_crumb` calls after the home crumb.
+    pub crumbs: Vec<Crumb>,
+    /// The left side's section tabs; `None` renders no left side.
+    pub tabs: Option<Vec<Tab>>,
+    /// `set_active_tab`.
+    pub active_tab: Option<&'static str>,
+    /// `@context.asset_string`, for the body class.
+    pub context_asset: Option<String>,
+    /// The action set `@context` before its first `js_env` call, so
+    /// `ENV.context_asset_string` names it too.
+    pub context_in_env: bool,
+    /// The view's HTML (`yield`).
+    pub content: String,
+    /// `provide :right_side`.
+    pub right_side: Option<String>,
+    /// `@show_footer`.
+    pub show_footer: bool,
+}
+
+/// Runs a page handler. A [`Fallback`] from it, or a context the port can't
+/// build, sends the original request to Rails.
+pub async fn serve<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+where
+    F: FnOnce(Req) -> Fut,
+    Fut: Future<Output = Result<Response, Fallback>>,
+{
+    let (parts, body) = req.into_parts();
+    let outcome = match Ctx::build(&app, &parts).await {
+        Ok(ctx) => before_actions(&ctx, &parts).map(|()| Req::new(ctx, &parts)),
+        Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
+        Err(e) => return e.into_response(),
+    };
+    let outcome = match outcome {
+        Ok(r) => handler(r).await,
+        Err(f) => Err(f),
+    };
+    match outcome {
+        Ok(res) => res,
+        Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
+    }
+}
+
+/// `ApplicationController` filters an HTML GET can trip that the port
+/// doesn't run.
+fn before_actions(ctx: &Ctx, parts: &Parts) -> Result<(), Fallback> {
+    if parts.method != axum::http::Method::GET {
+        return Err(Fallback("page method"));
+    }
+    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
+        return Err(Fallback("check_pending_otp"));
+    }
+    let query = parts.uri.query().unwrap_or("");
+    if Params::from_query(query).get("session_token").is_some() {
+        return Err(Fallback("initiate_session_from_token"));
+    }
+    // a JSON or JS request to a page action renders something else
+    let accept = parts.headers.get("accept").and_then(|v| v.to_str().ok()).unwrap_or("*/*");
+    if !(accept.contains("text/html") || accept.starts_with("*/*")) || parts.uri.path().ends_with(".json") {
+        return Err(Fallback("non-HTML format"));
+    }
+    Ok(())
+}
+
+pub use layout::render;

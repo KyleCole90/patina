@@ -1,0 +1,315 @@
+//! Renders `layouts/application.html.erb` around a [`Page`]: the head with
+//! its bundles and globals, the global nav, crumbs, section tabs, content,
+//! and the foot, plus the response headers Rails sends with a page.
+
+use std::sync::OnceLock;
+
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use hmac::{Hmac, Mac};
+use minijinja::{Environment, Value as Tpl, context};
+use serde_json::{Value, json};
+use sha2::Sha512;
+
+use super::env::{self, Inputs};
+use super::nav;
+use super::shell::{Owner, Shell};
+use super::{Page, Req, assets};
+use crate::api::Fallback;
+
+fn templates() -> &'static Environment<'static> {
+    static ENV: OnceLock<Environment<'static>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut e = Environment::new();
+        e.add_template("layout.html", include_str!("templates/layout.html")).expect("layout template");
+        e.add_template("nav_header.html", include_str!("templates/nav_header.html"))
+            .expect("nav header template");
+        e
+    })
+}
+
+macro_rules! svg {
+    ($file:literal) => {
+        Tpl::from_safe_string(
+            include_str!(concat!("../../../../../app/views/shared/svg/", $file)).to_string(),
+        )
+    };
+}
+
+/// The nav icons, verbatim from `app/views/shared/svg`.
+fn svgs() -> Tpl {
+    context! {
+        accounts => svg!("_svg_icon_accounts_new_styles.svg"),
+        dashboard => svg!("_svg_icon_dashboard.svg"),
+        courses => svg!("_svg_icon_courses_new_styles.svg"),
+        calendar => svg!("_svg_icon_calendar_new_styles.svg"),
+        inbox => svg!("_svg_icon_inbox.svg"),
+        help => svg!("_svg_icon_help.svg"),
+        navtoggle => svg!("_svg_icon_navtoggle.svg"),
+    }
+}
+
+/// Root flags that change the layout in ways the port doesn't render.
+const UNPORTED_ROOT_FLAGS: &[&str] = &[
+    "new_user_tutorial", "product_tours", "instui_nav", "widget_dashboard",
+    "educator_dashboard", "restrict_student_access",
+];
+
+pub async fn render(req: &Req, shell: &Shell, page: Page) -> Result<Response, Fallback> {
+    let a = assets::get().map_err(Fallback)?;
+    if UNPORTED_ROOT_FLAGS.iter().any(|f| shell.flag(Owner::Root, f)) {
+        return Err(Fallback("layout feature flag"));
+    }
+    let ua = req.user_agent.as_deref().unwrap_or_default().to_ascii_lowercase();
+    if ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m)) {
+        return Err(Fallback("mobile_device?"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    if canvas_db::settings::get(pool, "deferred_js_bundles").await?.is_some_and(|v| !v.is_empty()) {
+        return Err(Fallback("deferred_js_bundles"));
+    }
+    if canvas_db::settings::get(pool, "enable_page_views").await?.is_some_and(|v| v != "false") {
+        return Err(Fallback("page views"));
+    }
+    let rce_age = match canvas_db::settings::get(pool, "rce_auto_save_max_age_ms").await? {
+        Some(v) => v.trim().parse().map_err(|_| Fallback("rce_auto_save_max_age_ms"))?,
+        None => 86_400_000,
+    };
+    let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
+    let top_nav = shell.flag(Owner::Root, "top_navigation_placement");
+    let hc = shell.flag(Owner::User, "high_contrast");
+    let variant = shell.css_variant(false);
+    let missing = |what| Fallback(what);
+
+    let mut js_env = env::base(&Inputs {
+        shell,
+        assets: a,
+        encryption_key: key,
+        rails_env: if req.ctx.app.test_mode { "test" } else { "production" },
+        rce_auto_save_max_age_ms: rce_age,
+    })
+    .map_err(Fallback)?;
+    if page.context_in_env {
+        js_env.insert("context_asset_string".into(), json!(page.context_asset));
+    }
+    let math = js_env["FEATURES"]["new_math_equation_handling"].take();
+    js_env["FEATURES"].as_object_mut().expect("FEATURES").shift_remove("new_math_equation_handling");
+    for (k, v) in page.env {
+        js_env.insert(k, v);
+    }
+    js_env["FEATURES"]["new_math_equation_handling"] = math;
+    if top_nav {
+        js_env.insert("INIT_DRAWER_LAYOUT_MUTEX".into(), json!("init-drawer-layout"));
+    }
+    js_env.insert("notices".into(), json!([]));
+    js_env.insert("active_context_tab".into(), json!(page.active_tab));
+    let mut js_env = Value::Object(js_env);
+    env::stringify_ids(&mut js_env);
+
+    // bundles: the action's, then the layout's
+    let mut bundles: Vec<&str> = vec![];
+    for b in page.js_bundles.iter().copied().chain(["navigation_header"]).chain(top_nav.then_some("top_navigation_tools")) {
+        if !bundles.contains(&b) {
+            bundles.push(b);
+        }
+    }
+    let entries = a.entries();
+    let preloads: Vec<String> = bundles
+        .iter()
+        .flat_map(|b| a.scripts_for(b))
+        .filter(|p| !entries.contains(p))
+        .collect();
+    let mut css = vec![];
+    for b in &page.css_bundles {
+        css.push(a.css_url(b, &variant).map_err(Fallback)?);
+    }
+    if !css.is_empty() && std::env::var("DISABLE_CSS_TRANSITIONS").as_deref().unwrap_or("1") == "1" && req.ctx.app.test_mode {
+        css.push(a.css_url("disable_transitions", &variant).map_err(Fallback)?);
+    }
+    let fonts = ["Regular", "Bold", "Italic"]
+        .iter()
+        .map(|w| a.url_for(&format!("fonts/lato/extended/Lato-{w}.woff2")).ok_or(missing("font")))
+        .collect::<Result<Vec<_>, _>>()?;
+    let head_scripts = vec![
+        a.default_brand_url("js", hc),
+        a.url_for("timezone/Etc/UTC.js").ok_or(missing("timezone js"))?,
+        a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?,
+    ];
+
+    let right_side = page.right_side.filter(|r| !r.trim().is_empty());
+    let mut body = vec![];
+    if page.tabs.is_some() {
+        body.extend(["with-left-side".to_string(), "course-menu-expanded".into()]);
+    }
+    if right_side.is_some() {
+        body.push("with-right-side".into());
+    }
+    body.push(page.active_tab.unwrap_or_default().to_string());
+    if shell.flag(Owner::User, "underline_all_links") {
+        body.push("Underline-All-Links__enabled".into());
+    }
+    body.push("primary-nav-expanded".into());
+    if shell.flag(Owner::Root, "full_width_everywhere") {
+        body.push("full-width".into());
+    }
+    if let Some(asset) = &page.context_asset {
+        body.push(format!("context-{asset}"));
+    }
+    if shell.flag(Owner::Root, "responsive_student_grades_page") {
+        body.push("responsive_student_grades_page".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    body.retain(|c| seen.insert(c.clone()));
+
+    let tabs: Vec<Tpl> = page
+        .tabs
+        .iter()
+        .flatten()
+        .map(|t| {
+            context! {
+                id => t.a_id(), href => t.href, label => t.label, css_class => t.css_class,
+                active => Some(t.css_class) == page.active_tab,
+            }
+        })
+        .collect();
+    let crumbs: Vec<Tpl> = page.crumbs.iter().map(|c| context! { name => c.name, url => c.url }).collect();
+    let path = shell.fullpath.as_str();
+    let title = page.title.unwrap_or_else(|| "Canvas LMS".into());
+    let fonts_css = a.css_url("fonts", &variant).map_err(Fallback)?;
+    let common_css = a.css_url("common", &variant).map_err(Fallback)?;
+    let apple_touch_icon = a.url_for("images/apple-touch-icon.png").ok_or(missing("apple touch icon"))?;
+    let favicon = a
+        .url_for(if req.ctx.app.test_mode { "images/favicon-yellow.ico" } else { "images/favicon.ico" })
+        .ok_or(missing("favicon"))?;
+    let html = templates()
+        .get_template("layout.html")
+        .and_then(|t| {
+            t.render(context! {
+                title,
+                font_preloads => fonts,
+                fonts_css,
+                brand_css => a.default_brand_url("css", hc),
+                pre_cookie_consent => Tpl::from_safe_string(js_env["PRE_COOKIE_CONSENT"].as_str().unwrap_or("null").to_string()),
+                common_css,
+                css_bundles => css,
+                apple_touch_icon,
+                favicon,
+                head_extra => Tpl::from_safe_string(String::new()),
+                inst => Tpl::from_safe_string(json_for_html(&json!({
+                    "environment": if req.ctx.app.test_mode { "test" } else { "production" },
+                    "logPageViews": true,
+                    "editorButtons": [],
+                }))),
+                env => Tpl::from_safe_string(json_for_html(&js_env)),
+                handlebars_index => Tpl::from_safe_string(a.handlebars_index.clone()),
+                head_scripts,
+                entries,
+                preloads,
+                bundles => bundles.iter().map(|b| context! { name => b, container => "window.bundles" }).collect::<Vec<_>>(),
+                prefetches => Tpl::from_safe_string(String::new()),
+                body_class => body.join(" "),
+                top_nav,
+                crumbs,
+                tabs => (!tabs.is_empty()).then_some(tabs),
+                nav_name => nav::nav_name(path),
+                hide_menu_text => nav::hide_menu_text(path),
+                content => Tpl::from_safe_string(page.content),
+                right_side => Tpl::from_safe_string(right_side.unwrap_or_default()),
+                show_footer => page.show_footer,
+                forwarding_url => format!(
+                    "{}/post_message_forwarding?rev={}&token={}",
+                    shell.base_url, a.forwarding_rev, parent_domain_jwt(&shell.host, &a.jwt_key)
+                ),
+                high_contrast => hc,
+                dashboard_url => format!("{}/", shell.base_url),
+                avatar_url => format!("{}/images/messages/avatar-50.png", shell.base_url),
+                user_short_name => shell.user.short_name(),
+                adminable => shell.adminable(),
+                active => context! {
+                    profile => path.starts_with("/profile"),
+                    accounts => path.starts_with("/accounts"),
+                    dashboard => req.path == "/",
+                    courses => path.starts_with("/courses"),
+                    calendar => path.starts_with("/calendar"),
+                    conversations => path.starts_with("/conversations"),
+                },
+                svg => svgs(),
+            })
+        })
+        .map_err(|e| {
+            tracing::error!("layout template: {e:#}");
+            Fallback("layout template error")
+        })?;
+
+    let mut res = (StatusCode::OK, html).into_response();
+    let h = res.headers_mut();
+    let set = |h: &mut axum::http::HeaderMap, k: &'static str, v: &str| {
+        h.insert(k, HeaderValue::from_str(v).expect("header value"));
+    };
+    set(h, "content-type", "text/html; charset=utf-8");
+    set(h, "cache-control", "no-store");
+    set(h, "pragma", "no-cache");
+    set(h, "x-content-type-options", "nosniff");
+    set(h, "x-xss-protection", "1; mode=block");
+    set(h, "x-download-options", "noopen");
+    set(h, "x-permitted-cross-domain-policies", "none");
+    set(h, "referrer-policy", "no-referrer-when-downgrade");
+    set(h, "x-canvas-user-id", &shell.global_id(shell.user.id).to_string());
+    let masked = canvas_core::csrf::mask(&req.ctx.csrf.token, random_pad());
+    let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
+    h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).expect("cookie"));
+    Ok(res)
+}
+
+/// `to_json` as ActiveSupport writes it into a page: `<`, `>`, `&`, and the
+/// JS line separators escaped.
+fn json_for_html(v: &Value) -> String {
+    let raw = v.to_string();
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        match c {
+            '<' => out.push_str("\\u003c"),
+            '>' => out.push_str("\\u003e"),
+            '&' => out.push_str("\\u0026"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `Lti::PlatformStorageController.parent_domain_jwt`: HS512 over
+/// `{parent_domain:}` with no expiry.
+fn parent_domain_jwt(domain: &str, key: &str) -> String {
+    let head = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS512"}"#);
+    let body = URL_SAFE_NO_PAD.encode(json!({ "parent_domain": domain }).to_string());
+    let signing = format!("{head}.{body}");
+    let mut mac = Hmac::<Sha512>::new_from_slice(key.as_bytes()).expect("any key length");
+    mac.update(signing.as_bytes());
+    format!("{signing}.{}", URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes()))
+}
+
+fn random_pad() -> [u8; canvas_core::csrf::TOKEN_LEN] {
+    let mut b = [0; canvas_core::csrf::TOKEN_LEN];
+    getrandom::fill(&mut b).expect("OS randomness");
+    b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jwt_matches_rails_shape() {
+        let t = parent_domain_jwt("127.0.0.1:3000", "k");
+        assert!(t.starts_with("eyJ0eXAiOiJKV1QiLCJhbGciOiJIUzUxMiJ9.eyJwYXJlbnRfZG9tYWluIjoiMTI3LjAuMC4xOjMwMDAifQ."));
+    }
+
+    #[test]
+    fn json_is_script_safe() {
+        assert_eq!(json_for_html(&json!({"a": "</script>&"})), "{\"a\":\"\\u003c/script\\u003e\\u0026\"}");
+    }
+}
