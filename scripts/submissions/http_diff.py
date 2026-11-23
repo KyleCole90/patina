@@ -13,7 +13,7 @@ import urllib.request
 RAILS_URL = sys.argv[1]
 RUST_URL = sys.argv[2]
 SLOT = int(os.environ.get("SLOT", "12"))
-WEB_CONTAINER = os.environ.get("CANVAS_WEB_CONTAINER", "canvas-lms-web-1")
+WEB_CONTAINER = os.environ.get("CANVAS_WEB_CONTAINER", f"canvas-test-server-{SLOT}")
 HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate"]
 
 
@@ -186,6 +186,8 @@ def main():
         for extra in [None, {"Accept": "application/json+canvas-string-ids"}]:
             a = req(RAILS_URL, "GET", path, token, extra=extra)
             b = req(RUST_URL, "GET", path, token, extra=extra)
+            if who is not None and (a[0] == 401 or b[0] == 401):
+                raise RuntimeError(f"Unexpected 401 for authenticated {who} GET {path}: rails={a[0]} rust={b[0]}")
             problems = compare(f"GET {who} {path}", a, b)
             if "etag" in b[1]:
                 c304 = req(RUST_URL, "GET", path, token, extra={**(extra or {}), "If-None-Match": b[1]["etag"]})
@@ -235,6 +237,8 @@ def main():
         sy = seed()
         d_b = {k: (v(sy) if callable(v) else v) for k, v in data_spec.items()}
         b = req(RUST_URL, method, path_fn(sy), sy["tokens"][who], data=d_b)
+        if a[0] == 401 or b[0] == 401:
+            raise RuntimeError(f"Unexpected 401 for write {name}: rails={a[0]} rust={b[0]}")
 
         # Normalize generated IDs across separate seeds
         def norm_ids(val, base_seed):
