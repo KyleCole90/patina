@@ -15,6 +15,7 @@ mod layout;
 pub mod nav;
 pub mod rce;
 mod shell;
+pub mod wiki_env;
 
 use std::future::Future;
 
