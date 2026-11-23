@@ -38,6 +38,7 @@ admin = mk_user(root, "Admin User", admin: true)
 teacher = mk_user(root, "Teacher User")
 student = mk_user(root, "Student User")
 clean_student = mk_user(root, "Clean Student")
+observer = mk_user(root, "Observer User")
 outsider = mk_user(root, "Outsider User")
 
 c1 = Course.create!(name: "Biology 101", course_code: "BIO101", account: root, root_account: root, workflow_state: "available")
@@ -55,6 +56,7 @@ end
   c.enroll_student(User.find(student[:id]), enrollment_state: "active")
 end
 c1.enroll_student(User.find(clean_student[:id]), enrollment_state: "active")
+c1.enroll_user(User.find(observer[:id]), "ObserverEnrollment", enrollment_state: "active", associated_user_id: student[:id])
 
 # Explicit favorite for teacher on c1
 Favorite.create!(user_id: teacher[:id], context: c1)
@@ -91,6 +93,11 @@ sii2.update!(context: c1, workflow_state: "read", hidden: false)
 
 # Assignment for ignore_item
 assign1 = c1.assignments.create!(title: "HW 1", workflow_state: "published", submission_types: "online_text_entry")
+
+# WikiPages with todo_date in a separate window (2026-12-20..22) for planner all_ungraded_todo_items & observer parity
+c1.wiki_pages.create!(title: "C1 Pub Todo Page", body: "pub", workflow_state: "active", todo_date: Time.zone.parse("2026-12-20T12:00:00Z"))
+c1.wiki_pages.create!(title: "C1 Draft Todo Page", body: "draft", workflow_state: "unpublished", todo_date: Time.zone.parse("2026-12-21T12:00:00Z"))
+c2.wiki_pages.create!(title: "C2 Pub Todo Page", body: "pub2", workflow_state: "active", todo_date: Time.zone.parse("2026-12-22T12:00:00Z"))
 
 # PageView + AssetUserAccess for history
 aua1 = AssetUserAccess.create!(
@@ -138,7 +145,7 @@ PageView.create!(
 )
 
 # Force clean_student browser_locale="en" so GET / doesn't mutate on first call
-User.where(id: [admin[:id], teacher[:id], student[:id], clean_student[:id], outsider[:id]]).update_all(browser_locale: "en")
+User.where(id: [admin[:id], teacher[:id], student[:id], clean_student[:id], observer[:id], outsider[:id]]).update_all(browser_locale: "en")
 
 puts JSON.generate({
   root_id: root.id,
@@ -146,6 +153,7 @@ puts JSON.generate({
   teacher: teacher,
   student: student,
   clean_student: clean_student,
+  observer: observer,
   outsider: outsider,
   c1: c1.id,
   c2: c2.id,

@@ -182,10 +182,12 @@ async fn planner_items_action(call: Call, path_user_id: Option<String>) -> Outco
     let includes = ruby_array(&call.params, "include");
     let include_concluded = includes.iter().any(|s| s == "concluded");
     let include_all_courses = includes.iter().any(|s| s == "all_courses");
-    let raw_context_codes = ruby_array(&call.params, "context_codes");
+    let mut raw_context_codes = ruby_array(&call.params, "context_codes");
     let has_context_codes = !raw_context_codes.is_empty();
 
-    // set_user
+    // set_user (app/controllers/planner_controller.rb:180-203)
+    // Narrow context_codes to courses where caller actively observes observed_user_id
+    // before any filter path runs (unless include[]=all_courses).
     let target_user = if let Some(ref uid_str) = path_user_id {
         let uid = parse_user_param(uid_str, me)?;
         if uid != me {
@@ -199,6 +201,29 @@ async fn planner_items_action(call: Call, path_user_id: Option<String>) -> Outco
         let obs_id = parse_local_id(obs_str)?;
         if db::user_prefs(pool, obs_id).await?.is_none() {
             return Ok(call.error(ApiError::NotFound));
+        }
+        if !include_all_courses {
+            let valid_course_ids: HashSet<i64> = db::observer_course_ids(pool, me, obs_id)
+                .await?
+                .into_iter()
+                .collect();
+            let mut narrowed = Vec::with_capacity(raw_context_codes.len());
+            for code in raw_context_codes {
+                if let Some(rest) = code.strip_prefix("course_") {
+                    if let Some(gid) = canvas_core::id::GlobalId::parse(rest) {
+                        if gid.shard() != 0 {
+                            return Err(Fallback("cross-shard id"));
+                        }
+                        if valid_course_ids.contains(&gid.0) {
+                            narrowed.push(code);
+                        }
+                    }
+                }
+            }
+            raw_context_codes = narrowed;
+            if raw_context_codes.is_empty() {
+                return Ok(unauthorized(&call));
+            }
         }
         obs_id
     } else {
@@ -254,16 +279,6 @@ async fn planner_items_action(call: Call, path_user_id: Option<String>) -> Outco
                 req_users.push(parse_local_id(rest)?);
             } else if code.starts_with("account_") {
                 return Err(Fallback("account context_code in planner"));
-            }
-        }
-        if target_user != me {
-            let obs_cids: HashSet<i64> = db::observer_course_ids(pool, me, target_user)
-                .await?
-                .into_iter()
-                .collect();
-            req_courses.retain(|c| obs_cids.contains(c));
-            if req_courses.is_empty() && req_groups.is_empty() && req_users.is_empty() {
-                return Ok(unauthorized(&call));
             }
         }
         let valid_courses: Vec<i64> = req_courses

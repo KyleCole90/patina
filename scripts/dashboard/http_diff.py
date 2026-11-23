@@ -98,6 +98,14 @@ read_cases = [
     ("student", "/api/v1/planner/items?start_date=2026-11-30T00:00:00Z&end_date=2026-12-05T00:00:00Z&filter=incomplete_items"),
     ("student", "/api/v1/planner/items?start_date=2026-11-30T00:00:00Z&end_date=2026-12-05T00:00:00Z&filter=complete_items"),
     ("student", "/api/v1/planner/items?start_date=bad-date"),
+    # planner/items observed_user_id authorization (regular + filter=all_ungraded_todo_items)
+    ("outsider", f"/api/v1/planner/items?observed_user_id={s['student']['id']}&context_codes[]=course_{s['c1']}&filter=all_ungraded_todo_items&start_date=2026-12-15T00:00:00Z&end_date=2026-12-25T00:00:00Z"),
+    ("outsider", f"/api/v1/planner/items?observed_user_id={s['teacher']['id']}&context_codes[]=course_{s['c1']}&filter=all_ungraded_todo_items&start_date=2026-12-15T00:00:00Z&end_date=2026-12-25T00:00:00Z"),
+    ("observer", f"/api/v1/planner/items?observed_user_id={s['student']['id']}&context_codes[]=course_{s['c1']}&filter=all_ungraded_todo_items&start_date=2026-12-15T00:00:00Z&end_date=2026-12-25T00:00:00Z"),
+    ("observer", f"/api/v1/planner/items?observed_user_id={s['student']['id']}&context_codes[]=course_{s['c2']}&filter=all_ungraded_todo_items&start_date=2026-12-15T00:00:00Z&end_date=2026-12-25T00:00:00Z"),
+    ("observer", f"/api/v1/planner/items?observed_user_id={s['student']['id']}&context_codes[]=course_{s['c1']}&context_codes[]=course_{s['c2']}&filter=all_ungraded_todo_items&start_date=2026-12-15T00:00:00Z&end_date=2026-12-25T00:00:00Z"),
+    ("observer", f"/api/v1/planner/items?observed_user_id={s['student']['id']}&context_codes[]=course_{s['c1']}&start_date=2026-11-30T00:00:00Z&end_date=2026-12-05T00:00:00Z"),
+    ("outsider", f"/api/v1/planner/items?observed_user_id={s['student']['id']}&context_codes[]=user_{s['student']['id']}&start_date=2026-11-30T00:00:00Z&end_date=2026-12-05T00:00:00Z"),
     # activity_stream/summary
     ("student", f"/api/v1/courses/{s['c1']}/activity_stream/summary"),
     ("student", f"/api/v1/courses/{s['c1']}/activity_stream/summary.json"),
