@@ -22,6 +22,7 @@ mod account;
 mod course;
 mod pseudonym;
 mod user;
+mod enrollment;
 
 pub use overrides::{Applies, PermContext};
 pub use rules::{Model, ObjKey, Rule};
