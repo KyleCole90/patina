@@ -42,6 +42,7 @@ mod live_assessment;
 pub mod wiki_page;
 pub mod modules_facts;
 mod context_module;
+mod content_tag;
 
 pub use overrides::{Applies, PermContext};
 pub use rules::{Model, ObjKey, Rule};
