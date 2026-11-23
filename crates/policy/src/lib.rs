@@ -23,6 +23,7 @@ mod course;
 mod pseudonym;
 mod user;
 pub mod coursework_facts;
+pub mod outcomes_rubrics_facts;
 mod assignment;
 mod submission;
 mod discussion_topic;
