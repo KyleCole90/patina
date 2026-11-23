@@ -4,8 +4,9 @@
 //! Rails' order, or [`Unported`] naming the input it doesn't model, so the
 //! caller can hand the request to Rails.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
+use canvas_db::serializer_course_rows as cdb;
 use canvas_db::serializer_rows as db;
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -14,6 +15,8 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value};
 
+pub mod account;
+pub mod course;
 pub mod enrollment;
 pub mod section;
 mod sis;
@@ -47,6 +50,12 @@ pub struct Need {
     pub observed: bool,
     /// Section `total_students` and `user_count`.
     pub section_counts: bool,
+    /// The courses `course_json` builds.
+    pub course_json: Vec<i64>,
+    /// The accounts `account_json` builds.
+    pub account_json: Vec<i64>,
+    /// `@current_user`, whose course nicknames `course_json` reads.
+    pub viewer: Option<i64>,
 }
 
 /// Every row the serializers read, loaded once per request.
@@ -70,6 +79,22 @@ pub struct Rows {
     pub observed: HashMap<i64, Vec<i64>>,
     pub section_counts: HashMap<i64, (i64, i64)>,
     pub admin_analytics_tool: bool,
+    /// `Need::course_json` rows: the course columns `course_json` reads.
+    pub course_details: HashMap<i64, cdb::Course>,
+    pub terms: HashMap<i64, cdb::Term>,
+    /// Every loaded account's `account_json` columns, when any course or
+    /// account json is needed.
+    pub account_details: HashMap<i64, cdb::Account>,
+    /// Course -> `(user, active)` teachers in `order(:sortable_name)`.
+    pub teachers: HashMap<i64, Vec<(i64, bool)>>,
+    pub student_counts: HashMap<i64, i64>,
+    pub templated_accounts: HashMap<i64, Vec<(i64, Option<String>)>>,
+    pub blueprints: HashSet<i64>,
+    /// Course -> every section id, deleted ones included.
+    pub course_sections: HashMap<i64, Vec<i64>>,
+    /// Courses with an active course-level grading period group.
+    pub grading_period_courses: HashSet<i64>,
+    pub viewer_nicknames: bool,
 }
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
@@ -94,17 +119,46 @@ impl Rows {
                 enrollments.push(e);
             }
         }
-        let user_ids =
-            uniq(need.users.iter().copied().chain(observed).chain(enrollments.iter().map(|e| e.user_id)));
-        let section_ids = uniq(need.sections.iter().copied().chain(enrollments.iter().map(|e| e.course_section_id)));
+        let course_json = uniq(need.course_json.iter().copied());
+        if !course_json.is_empty() {
+            for (course, user, active) in cdb::teachers(pool, &course_json).await? {
+                rows.teachers.entry(course).or_default().push((user, active));
+            }
+            for (course, section) in cdb::course_sections(pool, &course_json).await? {
+                rows.course_sections.entry(course).or_default().push(section);
+            }
+            if let Some(viewer) = need.viewer {
+                rows.viewer_nicknames = cdb::has_course_nicknames(pool, viewer).await?;
+            }
+        }
+        let teachers = rows.teachers.values().flatten().map(|(u, _)| *u);
+        let enrolled = enrollments.iter().map(|e| e.user_id);
+        let user_ids = uniq(need.users.iter().copied().chain(observed).chain(enrolled).chain(teachers));
+        let course_sections = rows.course_sections.values().flatten().copied();
+        let section_ids = uniq(
+            need.sections.iter().copied().chain(enrollments.iter().map(|e| e.course_section_id)).chain(course_sections),
+        );
         let sections = db::sections(pool, &section_ids).await?;
         let course_ids = uniq(
             need.course
                 .into_iter()
+                .chain(course_json.iter().copied())
                 .chain(enrollments.iter().map(|e| e.course_id))
                 .chain(sections.iter().map(|s| s.course_id)),
         );
         let courses = db::courses(pool, &course_ids).await?;
+        if !course_json.is_empty() {
+            rows.course_details = cdb::courses(pool, &course_json).await?.into_iter().map(|c| (c.id, c)).collect();
+            let terms = uniq(rows.course_details.values().map(|c| c.enrollment_term_id));
+            rows.terms = cdb::terms(pool, &terms).await?.into_iter().map(|t| (t.id, t)).collect();
+            rows.student_counts = cdb::student_counts(pool, &course_json).await?.into_iter().collect();
+            for (course, id, name) in cdb::templated_accounts(pool, &course_json).await? {
+                rows.templated_accounts.entry(course).or_default().push((id, name));
+            }
+            rows.blueprints = cdb::blueprints(pool, &course_json).await?.into_iter().collect();
+            rows.grading_period_courses =
+                cdb::courses_with_grading_period_groups(pool, &course_json).await?.into_iter().collect();
+        }
         let students: Vec<i64> = enrollments.iter().filter(|e| enrollment::is_student(&e.kind)).map(|e| e.id).collect();
         for s in db::course_scores(pool, &students).await? {
             rows.scores.insert(s.enrollment_id, s);
@@ -144,11 +198,17 @@ impl Rows {
                 .flat_map(|c| [c.account_id, c.root_account_id])
                 .chain(rows.pseudonyms_by_id.values().map(|p| p.account_id))
                 .chain([domain_root])
+                .chain(need.account_json.iter().copied())
+                .chain(rows.terms.values().map(|t| t.root_account_id))
                 .chain(canvas_db::accounts::special(pool, "default").await?.map(|a| a.id)),
         );
         for a in db::accounts_with_chain(pool, &account_ids).await? {
             let settings = Settings::parse(a.settings.as_deref());
             rows.accounts.insert(a.id, Account { row: a, settings });
+        }
+        if !course_json.is_empty() || !need.account_json.is_empty() {
+            let ids: Vec<i64> = rows.accounts.keys().copied().collect();
+            rows.account_details = cdb::accounts(pool, &ids).await?.into_iter().map(|a| (a.id, a)).collect();
         }
         for c in courses {
             let settings = Settings::parse(c.settings.as_deref());

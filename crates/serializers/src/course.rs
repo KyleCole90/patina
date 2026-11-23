@@ -1,0 +1,642 @@
+//! `Api::V1::Course#course_json` with `Api::V1::CourseJson#to_hash`.
+
+use canvas_db::serializer_course_rows as cdb;
+use canvas_db::serializer_rows::Enrollment;
+use canvas_policy::ids::AccountId;
+use serde_json::{Map, Value, json};
+
+use crate::enrollment::is_student;
+use crate::{Json, Unported, View, opt, time};
+
+/// The includes `course_json` reads that the port doesn't build.
+const UNPORTED_INCLUDES: &[(&str, &str)] = &[
+    ("access_restricted_by_date", "course_json access_restricted_by_date"),
+    ("permissions", "course_json permissions"),
+    ("course_progress", "course_json course_progress"),
+    ("passback_status", "course_json passback_status"),
+    ("favorites", "course_json favorites"),
+    ("tabs", "course_json tabs"),
+    ("post_manually", "course_json post_manually"),
+    ("syllabus_versions", "course_json syllabus_versions"),
+    (
+        "accessibility_course_statistic",
+        "course_json accessibility_course_statistic",
+    ),
+    ("needs_grading_count", "course_json needs_grading_count"),
+    ("html_url", "course_json html_url"),
+    ("storage_quota_used_mb", "course_json storage_quota_used_mb"),
+    ("global_id", "course_json global_id"),
+];
+
+/// `BASE_ATTRIBUTES`, the `only:` list before the includes.
+const BASE_ATTRIBUTES: &[&str] = &[
+    "id",
+    "name",
+    "course_code",
+    "account_id",
+    "created_at",
+    "start_at",
+    "default_view",
+    "enrollment_term_id",
+    "is_public",
+    "grading_standard_id",
+    "root_account_id",
+    "uuid",
+    "license",
+    "grade_passback_setting",
+];
+
+/// Course columns. An include naming one adds that column to `only:`.
+const COLUMNS: &[&str] = &[
+    "id",
+    "name",
+    "account_id",
+    "group_weighting_scheme",
+    "workflow_state",
+    "uuid",
+    "start_at",
+    "conclude_at",
+    "grading_standard_id",
+    "is_public",
+    "allow_student_wiki_edits",
+    "created_at",
+    "updated_at",
+    "show_public_context_messages",
+    "syllabus_body",
+    "allow_student_forum_attachments",
+    "default_wiki_editing_roles",
+    "wiki_id",
+    "allow_student_organized_groups",
+    "course_code",
+    "default_view",
+    "abstract_course_id",
+    "root_account_id",
+    "enrollment_term_id",
+    "sis_source_id",
+    "sis_batch_id",
+    "open_enrollment",
+    "storage_quota",
+    "tab_configuration",
+    "allow_wiki_comments",
+    "turnitin_comments",
+    "self_enrollment",
+    "license",
+    "indexed",
+    "restrict_enrollments_to_course_dates",
+    "template_course_id",
+    "locale",
+    "settings",
+    "replacement_course_id",
+    "stuck_sis_fields",
+    "public_description",
+    "self_enrollment_code",
+    "self_enrollment_limit",
+    "integration_id",
+    "time_zone",
+    "lti_context_id",
+    "turnitin_id",
+    "show_announcements_on_home_page",
+    "home_page_announcement_limit",
+    "latest_outcome_import_id",
+    "grade_passback_setting",
+    "template",
+    "homeroom_course",
+    "sync_enrollments_from_homeroom",
+    "homeroom_course_id",
+    "deleted_at",
+    "archived_at",
+    "horizon_course",
+    "content_library",
+    "career_learning_library_only",
+];
+
+/// `GradingStandard.default_grading_scheme`.
+const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
+    ("A", 0.94),
+    ("A-", 0.9),
+    ("B+", 0.87),
+    ("B", 0.84),
+    ("B-", 0.8),
+    ("C+", 0.77),
+    ("C", 0.74),
+    ("C-", 0.7),
+    ("D+", 0.67),
+    ("D", 0.64),
+    ("D-", 0.61),
+    ("F", 0.0),
+];
+
+/// One `course_json` call.
+pub struct CourseArgs<'a> {
+    pub course: i64,
+    pub includes: &'a [String],
+    /// The enrollments passed in, in order; `None` when the call passes nil.
+    pub enrollments: Option<&'a [i64]>,
+    pub prefer_friendly_name: bool,
+}
+
+/// `include_total_scores?`, `include_grading_period_info?` and
+/// `include_current_grading_period_scores?`.
+struct ScoreFlags {
+    total_scores: bool,
+    period_info: bool,
+    period_scores: bool,
+}
+
+fn has(list: &[String], name: &str) -> bool {
+    list.iter().any(|s| s == name)
+}
+
+/// A boolean `add_setting`: the stored value, else `default`.
+fn bool_setting(s: &canvas_policy::facts::Settings, key: &str, default: bool) -> Result<bool, Unported> {
+    match s.get(key) {
+        None => Ok(default),
+        Some(v) => v.as_bool().ok_or(Unported("a non-boolean course setting")),
+    }
+}
+
+/// A string `add_setting` (`val.to_s.presence`).
+fn str_setting<'s>(s: &'s canvas_policy::facts::Settings, key: &str) -> Result<Option<&'s str>, Unported> {
+    match s.get(key) {
+        None => Ok(None),
+        Some(v) => Ok(Some(v.as_str().ok_or(Unported("a non-string course setting"))?).filter(|v| !v.is_empty())),
+    }
+}
+
+/// `ActiveSupport::TimeZone[name].tzinfo.name` for the names the port knows.
+pub(crate) fn tz_name(name: &str) -> Result<&str, Unported> {
+    match name {
+        "UTC" => Ok("Etc/UTC"),
+        n if n.contains('/') => Ok(n),
+        _ => Err(Unported("a Rails time zone name")),
+    }
+}
+
+impl View<'_> {
+    fn course_row(&self, id: i64) -> &cdb::Course {
+        self.rows
+            .course_details
+            .get(&id)
+            .unwrap_or_else(|| panic!("Need::course_json lacks {id}"))
+    }
+
+    /// `course_json(course, @current_user, session, includes, enrollments, prefer_friendly_name:)`.
+    pub fn course_json(&self, a: &CourseArgs) -> Json {
+        if let Some((_, why)) = UNPORTED_INCLUDES.iter().find(|(i, _)| has(a.includes, i)) {
+            return Err(Unported(why));
+        }
+        let column_includes: Vec<&str> = {
+            let mut seen = vec![];
+            for i in a.includes.iter().map(String::as_str) {
+                if COLUMNS.contains(&i) && !BASE_ATTRIBUTES.contains(&i) && !seen.contains(&i) {
+                    seen.push(i);
+                }
+            }
+            seen
+        };
+        if column_includes
+            .iter()
+            .any(|i| !matches!(*i, "syllabus_body" | "public_description"))
+        {
+            return Err(Unported("course_json include naming a column"));
+        }
+        let id = a.course;
+        let c = self.course_row(id);
+        let course = self.course(id);
+        let s = &course.settings;
+        let account = course.row.account_id;
+        let term = &self.rows.terms[&c.enrollment_term_id];
+        let has_i = |name: &str| has(a.includes, name);
+
+        let mut json = Map::new();
+        json.insert("id".into(), id.into());
+        json.insert("name".into(), opt(c.name.clone()));
+        json.insert("course_code".into(), opt(c.course_code.clone()));
+        json.insert("account_id".into(), account.into());
+        json.insert("created_at".into(), time(Some(c.created_at)));
+        json.insert("start_at".into(), time(c.start_at));
+        json.insert("default_view".into(), opt(c.default_view.clone()));
+        json.insert("enrollment_term_id".into(), c.enrollment_term_id.into());
+        json.insert("is_public".into(), opt(c.is_public));
+        json.insert("grading_standard_id".into(), opt(course.row.grading_standard_id));
+        json.insert("root_account_id".into(), course.row.root_account_id.into());
+        json.insert("uuid".into(), opt(c.uuid.clone()));
+        json.insert("license".into(), opt(c.license.clone()));
+        json.insert("grade_passback_setting".into(), opt(c.grade_passback_setting.clone()));
+        for col in &column_includes {
+            match *col {
+                "syllabus_body" => json.insert("syllabus_body".into(), opt(c.syllabus_body.clone())),
+                _ => json.insert("public_description".into(), opt(c.public_description.clone())),
+            };
+        }
+
+        // methods
+        let is_public_to_auth = bool_setting(s, "is_public_to_auth_users", false)?;
+        json.insert("end_at".into(), time(c.conclude_at));
+        json.insert(
+            "public_syllabus".into(),
+            bool_setting(s, "public_syllabus", c.is_public.unwrap_or(false))?.into(),
+        );
+        json.insert(
+            "public_syllabus_to_auth".into(),
+            bool_setting(s, "public_syllabus_to_auth", is_public_to_auth)?.into(),
+        );
+        json.insert(
+            "storage_quota_mb".into(),
+            (c.storage_quota.unwrap_or_else(|| self.storage_quota(account)) / 1_000_000).into(),
+        );
+        json.insert("is_public_to_auth_users".into(), is_public_to_auth.into());
+        json.insert("homeroom_course".into(), c.homeroom_course.into());
+        json.insert("course_color".into(), opt(str_setting(s, "course_color")?));
+        let elementary = self
+            .p
+            .inherited_setting(AccountId(account), "enable_as_k5_account", false)
+            .0;
+        let friendly_name = if elementary { str_setting(s, "alt_name")? } else { None };
+        json.insert("friendly_name".into(), opt(friendly_name));
+        let hide_final_grades = bool_setting(s, "hide_final_grade", false)?;
+        if has_i("hide_final_grades") && self.course_can(id, "update") {
+            json.insert("hide_final_grades".into(), hide_final_grades.into());
+        }
+        if has_i("account_name") {
+            json.insert("account_name".into(), opt(self.account_row(account).name.clone()));
+        }
+
+        if has_i("term") {
+            json.insert(
+                "term".into(),
+                Value::Object(self.enrollment_term_json(term, a.enrollments)?),
+            );
+        }
+        if has_i("grading_periods") {
+            if term.grading_period_group_id.is_some() {
+                return Err(Unported("course_json grading_periods with a grading period group"));
+            }
+            json.insert("grading_periods".into(), Value::Null);
+        }
+        json.insert(
+            "apply_assignment_group_weights".into(),
+            (c.group_weighting_scheme.as_deref() == Some("percent")).into(),
+        );
+        if has_i("sections") {
+            let enrollments = a
+                .enrollments
+                .ok_or(Unported("course_json sections without enrollments"))?;
+            json.insert("sections".into(), self.course_sections_json(id, enrollments).into());
+        }
+        if has_i("total_students") {
+            json.insert(
+                "total_students".into(),
+                self.rows.student_counts.get(&id).copied().unwrap_or(0).into(),
+            );
+        }
+        let teachers = |active_only: bool| -> Result<Value, Unported> {
+            let mut seen = vec![];
+            for (user, active) in self.rows.teachers.get(&id).into_iter().flatten() {
+                if (*active || !active_only) && !seen.contains(user) {
+                    seen.push(*user);
+                }
+            }
+            let list = seen
+                .iter()
+                .map(|u| self.user_display_json(*u, None, &[]).map(Value::Object));
+            Ok(Value::Array(list.collect::<Result<_, _>>()?))
+        };
+        if has_i("teachers") {
+            json.insert("teachers".into(), teachers(false)?);
+        }
+        if has_i("active_teachers") {
+            json.insert("teachers".into(), teachers(true)?);
+        }
+        if let Some(locale) = &c.locale {
+            json.insert("locale".into(), locale.clone().into());
+        }
+        if has_i("account") {
+            json.insert("account".into(), Value::Object(self.account_json(account, &[], false)?));
+        }
+        if has_i("subaccount") {
+            json.insert("subaccount_id".into(), account.into());
+            json.insert("subaccount_name".into(), opt(self.account_row(account).name.clone()));
+        }
+        let uuid = c.uuid.as_deref().unwrap_or_default();
+        json.insert(
+            "calendar".into(),
+            json!({"ics": format!("{}/feeds/calendars/course_{uuid}.ics", self.origin)}),
+        );
+        if has_i("syllabus_body") {
+            if c.syllabus_body.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+                return Err(Unported("api_user_content"));
+            }
+            json.insert("syllabus_body".into(), opt(c.syllabus_body.clone()));
+        }
+        let zone = match &c.time_zone {
+            Some(z) => z.clone(),
+            None => self.default_time_zone(course.row.root_account_id)?,
+        };
+        json.insert("time_zone".into(), tz_name(&zone)?.into());
+
+        let mut nickname = friendly_name.filter(|_| a.prefer_friendly_name).map(str::to_string);
+        if nickname.is_none() && self.viewer.is_some() && self.rows.viewer_nicknames {
+            return Err(Unported("course nicknames"));
+        }
+        if let Some(n) = nickname.take() {
+            let name = json["name"].clone();
+            json.insert("original_name".into(), name);
+            json.insert("name".into(), n.into());
+        }
+        if has_i("course_image") {
+            json.insert("image_download_url".into(), self.course_image(s, "image")?);
+        }
+        if has_i("banner_image") {
+            json.insert(
+                "banner_image_download_url".into(),
+                self.course_image(s, "banner_image")?,
+            );
+        }
+        if has_i("concluded") {
+            json.insert("concluded".into(), self.course_concluded(id).into());
+        }
+        if self.rows.blueprints.contains(&id) {
+            return Err(Unported("blueprint course"));
+        }
+        json.insert("blueprint".into(), false.into());
+        json.insert("template".into(), c.template.into());
+        if c.template && has_i("templated_accounts") {
+            let list = self.rows.templated_accounts.get(&id).into_iter().flatten();
+            json.insert(
+                "templated_accounts".into(),
+                list.map(|(id, name)| json!({"id": id, "name": name})).collect(),
+            );
+        }
+        if has_i("grading_scheme") {
+            let own = course.row.grading_standard_id.is_some_and(|g| g != 0);
+            let inherited = course.row.grading_standard_id.is_none()
+                && !self.course_concluded(id)
+                && self
+                    .chain(account)
+                    .iter()
+                    .any(|a| self.account(*a).row.grading_standard_id.is_some());
+            if own || inherited {
+                return Err(Unported("grading_scheme with a grading standard"));
+            }
+            let data: Vec<Value> = DEFAULT_GRADING_SCHEME.iter().map(|(n, v)| json!([n, v])).collect();
+            json.insert("grading_scheme".into(), data.into());
+            json.insert("points_based_grading_scheme".into(), false.into());
+            json.insert("scaling_factor".into(), 1.0.into());
+        }
+        if has_i("restrict_quantitative_data") {
+            if bool_setting(s, "restrict_quantitative_data", false)? {
+                return Err(Unported("restrict_quantitative_data on"));
+            }
+            json.insert("restrict_quantitative_data".into(), false.into());
+        }
+
+        // CourseJson#to_hash
+        let sis = self.course_can(id, "read_sis") || self.course_can(id, "manage_sis");
+        if sis {
+            json.insert("sis_course_id".into(), opt(course.row.sis_source_id.clone()));
+        }
+        if self.course_can(id, "manage_sis") {
+            json.insert("sis_import_id".into(), opt(c.sis_batch_id));
+        }
+        if sis {
+            json.insert("integration_id".into(), opt(course.row.integration_id.clone()));
+        }
+        let total_scores = has_i("total_scores") && !hide_final_grades;
+        let period_scores = has_i("current_grading_period_scores");
+        let flags = ScoreFlags {
+            total_scores,
+            period_info: period_scores && has_i("total_scores"),
+            period_scores: period_scores && total_scores,
+        };
+        let grading_periods = self.rows.grading_period_courses.contains(&id) || term.grading_period_group_id.is_some();
+        if period_scores && grading_periods {
+            return Err(Unported("current_grading_period_scores with grading periods"));
+        }
+        if let Some(ids) = a.enrollments {
+            let list = ids
+                .iter()
+                .map(|e| self.course_enrollment_hash(&self.rows.enrollments[e], &flags))
+                .collect::<Result<Vec<_>, _>>()?;
+            json.insert("enrollments".into(), list.into());
+        }
+        if has_i("public_description") {
+            match &c.public_description {
+                Some(d) => json.insert("public_description".into(), d.clone().into()),
+                None => json.shift_remove("public_description"),
+            };
+        }
+        json.insert("hide_final_grades".into(), hide_final_grades.into());
+        json.insert(
+            "workflow_state".into(),
+            match course.row.workflow_state.as_str() {
+                "created" | "claimed" => "unpublished",
+                w => w,
+            }
+            .into(),
+        );
+        if let Some(format) = str_setting(s, "course_format")? {
+            json.insert("course_format".into(), format.into());
+        }
+        json.insert(
+            "restrict_enrollments_to_course_dates".into(),
+            c.restrict_enrollments_to_course_dates.unwrap_or(false).into(),
+        );
+        if let Some(v) = str_setting(s, "overridden_course_visibility")? {
+            json.insert("overridden_course_visibility".into(), v.into());
+        }
+        if period_scores {
+            json.insert("has_grading_periods".into(), false.into());
+            json.insert("multiple_grading_periods_enabled".into(), false.into());
+            json.insert("has_weighted_grading_periods".into(), false.into());
+        }
+        Ok(json)
+    }
+
+    /// `Course#concluded?`: completed, or past its end (the course's own
+    /// when it restricts enrollments to its dates, else its term's).
+    pub fn course_concluded(&self, id: i64) -> bool {
+        let course = self.course(id);
+        if course.row.workflow_state == "completed" {
+            return true;
+        }
+        let c = self.course_row(id);
+        let end = match c.conclude_at {
+            Some(at) if c.restrict_enrollments_to_course_dates == Some(true) => Some(at),
+            _ => self.rows.terms[&c.enrollment_term_id].end_at,
+        };
+        end.is_some_and(|end| end < self.p.now())
+    }
+
+    /// `Course#storage_quota`'s account fallback: `Account#default_storage_quota`.
+    fn storage_quota(&self, account: i64) -> i64 {
+        for id in self.chain(account) {
+            let a = self.account_row(id);
+            if let Some(q) = a.default_storage_quota {
+                return q;
+            }
+            if a.root_account_id == 0 {
+                return 500_000_000;
+            }
+        }
+        500_000_000
+    }
+
+    /// `Course#image` / `#banner_image` from their settings.
+    fn course_image(&self, s: &canvas_policy::facts::Settings, prefix: &str) -> Result<Value, Unported> {
+        if str_setting(s, &format!("{prefix}_id"))?.is_some() {
+            return Err(Unported("course image attachment"));
+        }
+        Ok(opt(str_setting(s, &format!("{prefix}_url"))?))
+    }
+
+    /// `section_enrollments_json(enrollments)`, or the course's sections
+    /// when there are none.
+    fn course_sections_json(&self, course: i64, enrollments: &[i64]) -> Vec<Value> {
+        let section = |id: i64| {
+            let s = &self.rows.sections[&id];
+            let mut m = Map::new();
+            m.insert("id".into(), s.id.into());
+            m.insert("name".into(), s.name.clone().into());
+            m.insert("start_at".into(), time(s.start_at));
+            m.insert("end_at".into(), time(s.end_at));
+            m
+        };
+        if enrollments.is_empty() {
+            let ids = self.rows.course_sections.get(&course).into_iter().flatten();
+            return ids.map(|id| Value::Object(section(*id))).collect();
+        }
+        enrollments
+            .iter()
+            .map(|e| {
+                let e = &self.rows.enrollments[e];
+                let mut m = section(e.course_section_id);
+                m.insert("enrollment_role".into(), e.kind.clone().into());
+                Value::Object(m)
+            })
+            .collect()
+    }
+
+    /// `CourseJson#enrollment_hash`.
+    fn course_enrollment_hash(&self, e: &Enrollment, f: &ScoreFlags) -> Json {
+        let mut m = Map::new();
+        let sis_type = match e.kind.as_str() {
+            "TeacherEnrollment" => "teacher",
+            "TaEnrollment" => "ta",
+            "DesignerEnrollment" => "designer",
+            "ObserverEnrollment" => "observer",
+            _ => "student",
+        };
+        m.insert("type".into(), sis_type.into());
+        m.insert("role".into(), self.rows.roles[&e.role_id].clone().into());
+        m.insert("role_id".into(), e.role_id.into());
+        m.insert("user_id".into(), e.user_id.into());
+        m.insert("enrollment_state".into(), e.workflow_state.clone().into());
+        m.insert(
+            "limit_privileges_to_course_section".into(),
+            e.limit_privileges_to_course_section.into(),
+        );
+        if e.kind == "ObserverEnrollment" {
+            if let Some(u) = e.associated_user_id {
+                m.insert("associated_user_id".into(), u.into());
+            }
+        }
+        let student = is_student(&e.kind);
+        if f.period_info && student {
+            m.insert("current_grading_period_id".into(), Value::Null);
+            m.insert("current_grading_period_title".into(), Value::Null);
+            m.insert("has_grading_periods".into(), false.into());
+            m.insert("multiple_grading_periods_enabled".into(), false.into());
+        }
+        if f.total_scores && student {
+            self.total_scores(e, f.period_scores, &mut m)?;
+        }
+        Ok(m)
+    }
+
+    /// `CourseJson#total_scores`, with no grading periods.
+    fn total_scores(&self, e: &Enrollment, period_scores: bool, m: &mut Map<String, Value>) -> Result<(), Unported> {
+        let course = self.course(e.course_id);
+        if course.settings.truthy("allow_final_grade_override") {
+            return Err(Unported("final grade override"));
+        }
+        if bool_setting(&course.settings, "restrict_quantitative_data", false)? {
+            return Err(Unported("restrict_quantitative_data on"));
+        }
+        let standard = course.row.grading_standard_id.is_some()
+            || self
+                .chain(course.row.account_id)
+                .iter()
+                .any(|a| self.account(*a).row.grading_standard_id.is_some());
+        let score = self.rows.scores.get(&e.id);
+        let grade = |s: Option<f64>| match s {
+            Some(_) if standard => Err(Unported("score_to_grade with a grading standard")),
+            _ => Ok(Value::Null),
+        };
+        let field = |f: fn(&canvas_db::serializer_rows::Score) -> Option<f64>| score.and_then(f);
+        let (cur, fin) = (field(|s| s.current_score), field(|s| s.final_score));
+        let admin = self.course_can(e.course_id, "manage_grades") || self.course_can(e.course_id, "view_all_grades");
+        if admin {
+            let (ucur, ufin) = (field(|s| s.unposted_current_score), field(|s| s.unposted_final_score));
+            m.insert("computed_current_grade".into(), grade(cur)?);
+            m.insert("computed_current_score".into(), opt(cur));
+            m.insert("computed_final_grade".into(), grade(fin)?);
+            m.insert("computed_final_score".into(), opt(fin));
+            m.insert("unposted_current_grade".into(), grade(ucur)?);
+            m.insert("unposted_current_score".into(), opt(ucur));
+            m.insert("unposted_final_grade".into(), grade(ufin)?);
+            m.insert("unposted_final_score".into(), opt(ufin));
+        } else {
+            m.insert("computed_current_grade".into(), grade(cur)?);
+            m.insert("computed_current_score".into(), opt(cur));
+            m.insert("computed_current_letter_grade".into(), grade(cur)?);
+            m.insert("computed_final_grade".into(), grade(fin)?);
+            m.insert("computed_final_score".into(), opt(fin));
+        }
+        if period_scores {
+            m.insert("totals_for_all_grading_periods_option".into(), false.into());
+            for k in ["current_score", "final_score", "current_grade", "final_grade"] {
+                m.insert(format!("current_period_computed_{k}"), Value::Null);
+            }
+            if admin {
+                for k in ["current_score", "final_score", "current_grade", "final_grade"] {
+                    m.insert(format!("current_period_unposted_{k}"), Value::Null);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `enrollment_term_json(term, user, session, enrollments, [])`.
+    fn enrollment_term_json(&self, t: &cdb::Term, enrollments: Option<&[i64]>) -> Json {
+        let mut m = Map::new();
+        m.insert("id".into(), t.id.into());
+        m.insert("name".into(), opt(t.name.clone()));
+        m.insert("start_at".into(), time(t.start_at));
+        m.insert("end_at".into(), time(t.end_at));
+        m.insert("workflow_state".into(), t.workflow_state.clone().into());
+        m.insert("grading_period_group_id".into(), opt(t.grading_period_group_id));
+        m.insert("created_at".into(), time(Some(t.created_at)));
+        let root = t.root_account_id;
+        if self.account_can(root, "read_sis") || self.account_can(root, "manage_sis") {
+            m.insert("sis_term_id".into(), opt(t.sis_source_id.clone()));
+        }
+        if self.account_can(root, "manage_sis") {
+            m.insert("sis_import_id".into(), opt(t.sis_batch_id));
+        }
+        if let Some(ids) = enrollments.filter(|e| !e.is_empty()) {
+            if t.has_overrides {
+                return Err(Unported("term enrollment date overrides"));
+            }
+            // `enrollment_dates_for` ignores the start date for admins
+            let admin = ids.iter().any(|e| {
+                matches!(
+                    self.rows.enrollments[e].kind.as_str(),
+                    "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+                )
+            });
+            m.insert("start_at".into(), if admin { Value::Null } else { time(t.start_at) });
+        }
+        Ok(m)
+    }
+}

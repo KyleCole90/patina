@@ -11,6 +11,7 @@ use canvas_policy::Features;
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::load_groups;
 use canvas_policy::ids::AccountId;
+use canvas_serializers::course::CourseArgs;
 use canvas_serializers::user::UserArgs;
 use canvas_serializers::{Need, Rows, Unported, View};
 use canvas_web::api::Encoding;
@@ -71,8 +72,19 @@ fn need(c: &Case) -> Need {
         },
         "user_display" => Need { course: id("course"), users: vec![id("user").unwrap()], ..Need::default() },
         "section" => Need { sections: vec![id("section").unwrap()], section_counts: true, ..Need::default() },
+        "course" | "course_wide" => Need {
+            course_json: vec![id("course").unwrap()],
+            enrollments: ids(&a["enrollments"]).unwrap_or_default(),
+            viewer: c.viewer,
+            ..Need::default()
+        },
+        "account" => Need { account_json: vec![id("account").unwrap()], ..Need::default() },
         k => panic!("unknown kind {k}"),
     }
+}
+
+fn ids(v: &Value) -> Option<Vec<i64>> {
+    v.as_array().map(|l| l.iter().map(|e| e.as_i64().unwrap()).collect())
 }
 
 fn run(v: &View, c: &Case) -> Result<serde_json::Map<String, Value>, Unported> {
@@ -92,6 +104,18 @@ fn run(v: &View, c: &Case) -> Result<serde_json::Map<String, Value>, Unported> {
         }
         "user_display" => v.user_display_json(a["user"].as_i64().unwrap(), a["course"].as_i64(), &strings(&a["includes"])),
         "section" => v.section_json(a["section"].as_i64().unwrap(), &strings(&a["includes"])),
+        "course" | "course_wide" => {
+            let enrollments = ids(&a["enrollments"]);
+            v.course_json(&CourseArgs {
+                course: a["course"].as_i64().unwrap(),
+                includes: &strings(&a["includes"]),
+                enrollments: enrollments.as_deref(),
+                prefer_friendly_name: a["prefer_friendly_name"].as_bool().unwrap(),
+            })
+        }
+        "account" => {
+            v.account_json(a["account"].as_i64().unwrap(), &strings(&a["includes"]), a["read_only"].as_bool().unwrap())
+        }
         k => panic!("unknown kind {k}"),
     }
 }
@@ -143,6 +167,12 @@ async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> 
         }
         for e in rows.sections.values_mut() {
             e.name.push('!');
+        }
+        for c in rows.course_details.values_mut() {
+            c.created_at += chrono::TimeDelta::seconds(1);
+        }
+        for a in rows.account_details.values_mut() {
+            a.uuid.get_or_insert_default().push('!');
         }
     }
     let facts = load_groups(&s.pool, &rows.policy_scope(c.viewer, s.domain_root)).await.unwrap();
