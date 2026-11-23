@@ -15,6 +15,7 @@ pub mod enrollments_store;
 pub mod eportfolios;
 pub mod feature_flag_writes;
 pub mod feature_flags;
+pub mod files_store;
 pub mod grants;
 pub mod grading_config_rows;
 pub mod groups_collab_store;
