@@ -1,0 +1,867 @@
+//! Dashboard HTML views & view-switching endpoints:
+//! - `GET /` (`users#user_dashboard`)
+//! - `GET /dashboard` (301 redirect to `/`)
+//! - `GET /dashboard-sidebar` (`users#dashboard_sidebar`)
+//! - `GET /dashboard/stream_items` (`users#dashboard_stream_items`)
+//! - `GET/PUT /dashboard/view` (`users#dashboard_view`)
+//! - `GET /api/v1/show_k5_dashboard` (`users#show_k5_dashboard`)
+
+use std::collections::HashSet;
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::dashboard_rows as db;
+use canvas_db::unported;
+use canvas_flags::{Env, Target};
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::facts::EnrollmentType;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use chrono::{Datelike, Duration, NaiveTime};
+use serde_json::{Map, Value, json};
+
+use super::cards::{load_menu_courses, map_courses_for_menu};
+use super::{
+    Outcome, Perm, decode_prefs_hash, pref_hash_get, pref_hash_set, read_pref_map, require_user,
+    unauthorized,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback};
+use crate::page::{self, Owner, Page, Req, Shell};
+use crate::policy_flags::PolicyFlags;
+
+// ============================================================================
+// GET /dashboard -> 301 Moved Permanently to /
+// ============================================================================
+
+pub async fn dashboard_redirect(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, dashboard_redirect_action).await
+}
+
+async fn dashboard_redirect_action(req: Req) -> Outcome {
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    if shell.flag(Owner::Root, "widget_dashboard") || shell.flag(Owner::Root, "educator_dashboard") {
+        return Err(Fallback("widget or educator dashboard"));
+    }
+    if req.ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
+        return Err(Fallback("session state"));
+    }
+    let _ = pool;
+    let location = format!("{}/", shell.base_url);
+    let mut res = (
+        StatusCode::MOVED_PERMANENTLY,
+        format!("<html><body>You are being <a href=\"{location}\">redirected</a>.</body></html>"),
+    )
+        .into_response();
+    let h = res.headers_mut();
+    h.insert(header::LOCATION, HeaderValue::from_str(&location).map_err(|_| Fallback("header"))?);
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    Ok(res)
+}
+
+// ============================================================================
+// GET / (`users#user_dashboard`)
+// ============================================================================
+
+pub async fn user_dashboard(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, user_dashboard_action).await
+}
+
+async fn user_dashboard_action(req: Req) -> Outcome {
+    // Query params like `login_success=1` or `registration_success=1` can set flashes or
+    // trigger incomplete registration checks; keep only clean `GET /`.
+    if !req.params.is_empty() {
+        return Err(Fallback("dashboard query params"));
+    }
+    let shell = Shell::load(&req).await?;
+    if shell.flag(Owner::Root, "widget_dashboard") || shell.flag(Owner::Root, "educator_dashboard") {
+        return Err(Fallback("widget or educator dashboard"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let root_id = shell.root.id;
+
+    // Check unported dashboard state: global announcements, pending invitations, conferences,
+    // observers, athena_learning_agent_button, or custom colors / high contrast.
+    if unported::account_notifications(pool).await? {
+        return Err(Fallback("dashboard announcements"));
+    }
+    let pseud_id = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id));
+    let facts = db::dashboard_html_facts(pool, me, pseud_id).await?;
+    if facts.has_pending_invitations || facts.has_active_conferences {
+        return Err(Fallback("dashboard invitations or conferences"));
+    }
+    let roles = shell.roles();
+    if roles.contains(&"observer") {
+        return Err(Fallback("observer dashboard"));
+    }
+
+    // Check athena_learning_agent_button flag on root account.
+    let flag_env = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(root_id),
+        local: req.ctx.app.test_mode,
+    };
+    let root_target = Target::account(&flag_env, root_id).await?;
+    if flag_env.feature_allowed(&root_target, "athena_learning_agent_button").await? {
+        return Err(Fallback("athena_learning_agent_button"));
+    }
+    // Check limited access for students (affects planner_enabled?)
+    if flag_env.feature_enabled(&root_target, "allow_limited_access_for_students").await? {
+        return Err(Fallback("allow_limited_access_for_students"));
+    }
+
+    let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let prefs_vec = decode_prefs_hash(user_row.preferences.as_deref())?;
+    let custom_colors = read_pref_map(pool, me, &prefs_vec, "custom_colors").await?;
+    if !custom_colors.is_empty() && shell.flag(Owner::User, "high_contrast") {
+        return Err(Fallback("high contrast custom colors"));
+    }
+
+    let root_default_view = shell
+        .root_settings
+        .get("default_dashboard_view")
+        .and_then(|v| v.as_str());
+    let pref_dashboard_view = pref_hash_get(&prefs_vec, "dashboard_view")
+        .and_then(|v| v.as_str());
+    let dashboard_view = pref_dashboard_view
+        .or(root_default_view)
+        .unwrap_or("cards");
+    let effective_view = if shell.prefs.truthy("recent_activity_dashboard") && pref_dashboard_view.is_none() {
+        "activity"
+    } else {
+        dashboard_view
+    };
+
+    let hide_overlays = match pref_hash_get(&prefs_vec, "hide_dashcard_color_overlays") {
+        None | Some(Yaml::Nil) => Value::Null,
+        Some(Yaml::Bool(b)) => Value::Bool(*b),
+        _ => return Err(Fallback("non-bool hide_dashcard_color_overlays")),
+    };
+
+    let planner_enabled = facts.has_student_enrollment;
+    let show_planner = effective_view == "planner";
+    let show_recent_activity = effective_view == "activity";
+    let show_cards = effective_view == "cards";
+
+    // Build `manually_created_courses_account` check — if it doesn't exist yet, Rails would create it!
+    let mcc_from_settings = shell
+        .root_settings
+        .get("manually_created_courses_account_id")
+        .and_then(|v| v.as_i64());
+    let Some(mcc_id) = db::find_mcc_account_id(pool, root_id, mcc_from_settings).await? else {
+        return Err(Fallback("manually_created_courses_account creation"));
+    };
+
+    // Load policy facts for root_id + mcc_id + user's courses
+    let mut courses_for_planner_json: Value = Value::Bool(false);
+    let mut groups_for_planner_json: Value = Value::Bool(false);
+    let mut policy_courses = Vec::new();
+    let planner_courses = if planner_enabled {
+        let cs = db::courses_with_primary_enrollment(pool, me, None, None).await?;
+        for c in &cs {
+            policy_courses.push(CourseId(c.id));
+        }
+        cs
+    } else {
+        vec![]
+    };
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(root_id), AccountId(mcc_id), AccountId(shell.site_admin)],
+        courses: policy_courses,
+        ..GroupScope::default()
+    };
+    let pfacts = load_groups(pool, &scope).await?;
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+    let now = req.ctx.clock.now_naive();
+
+    let (can_create_sym, restrict_to_mcc, viewable_account_ids, show_create_btn, can_manage_vis) = pflags
+        .settle(&flag_env, |features| {
+            let p = Policy::new(&pfacts, features, now);
+            let u = UserId(me);
+            let root_perm = create_courses_right(&p, root_id, mcc_id, u, true, shell.fake_student());
+            let mcc_perm = create_courses_right(&p, mcc_id, mcc_id, u, false, shell.fake_student());
+
+            // alternate_account_for_course_creation
+            let alt_acct = pfacts
+                .account_users
+                .iter()
+                .find(|au| {
+                    au.active
+                        && au.user == u
+                        && pfacts
+                            .accounts
+                            .get(&au.account)
+                            .is_some_and(|a| a.root.unwrap_or(a.id).0 == root_id)
+                        && p.grants(p.account(au.account), Some(u), "manage_courses_add")
+                })
+                .map(|au| au.account);
+            let alt_perm = alt_acct.map(|_| "admin");
+            let subacct_picker = shell.flag(Owner::Root, "create_course_subaccount_picker");
+            let mcc_only = if alt_perm.is_some() {
+                false
+            } else {
+                !(root_perm.is_some() && subacct_picker)
+            };
+            let can_create = root_perm.or(alt_perm).or(mcc_perm);
+
+            let active_aus: Vec<_> = pfacts
+                .account_users
+                .iter()
+                .filter(|au| au.active && au.user == u)
+                .collect();
+            let viewable = if active_aus.is_empty() {
+                None
+            } else {
+                let ids: Vec<String> = active_aus
+                    .iter()
+                    .filter(|au| p.grants(p.account(au.account), Some(u), "read_course_list"))
+                    .map(|au| au.account.0.to_string())
+                    .collect();
+                Some(ids)
+            };
+
+            let mcc_create = p.grants(p.account(AccountId(mcc_id)), Some(u), "create_courses");
+            let show_btn = mcc_create || (alt_acct.is_some() && subacct_picker);
+            let manage_vis = p.grants(p.account(AccountId(root_id)), Some(u), "manage_course_visibility");
+            (can_create, mcc_only, viewable, show_btn, manage_vis)
+        })
+        .await?;
+
+    if planner_enabled {
+        // If user has planner courses, build STUDENT_PLANNER_COURSES (same shape as menu courses without tabs).
+        if !planner_courses.is_empty() {
+            let fav_set: HashSet<i64> = db::favorite_context_ids(pool, me, "Course")
+                .await?
+                .into_iter()
+                .collect();
+            let call_stub = Call {
+                ctx: crate::ctx::Ctx {
+                    app: req.ctx.app.clone(),
+                    domain_root_account: req.ctx.domain_root_account.clone(),
+                    login: req.ctx.login.clone(),
+                    session: req.ctx.session.clone(),
+                    csrf: req.ctx.csrf.clone(),
+                    clock: req.ctx.clock.clone(),
+                },
+                params: api::Params::from_query(""),
+                enc: api::Encoding::default(),
+                origin: req.base_url(),
+            };
+            let mut sorted_pc = planner_courses;
+            if sorted_pc.len() > 1
+                && sorted_pc
+                    .iter()
+                    .any(|c| !c.name.as_deref().unwrap_or("").is_ascii())
+            {
+                return Err(Fallback("non-ASCII planner course sort"));
+            }
+            sorted_pc.sort_by(|a, b| {
+                a.primary_enrollment_rank
+                    .cmp(&b.primary_enrollment_rank)
+                    .then_with(|| {
+                        super::ascii_natural_cmp(
+                            a.name.as_deref().unwrap_or(""),
+                            b.name.as_deref().unwrap_or(""),
+                        )
+                    })
+            });
+            let mapped = map_courses_for_menu(&call_stub, me, &sorted_pc, &fav_set, false).await?;
+            courses_for_planner_json = Value::Array(mapped);
+        } else {
+            courses_for_planner_json = json!([]);
+        }
+        // Shell::load already guarantees group_memberships is empty, so current_groups is [].
+        groups_for_planner_json = json!([]);
+    }
+
+    let mut env = Map::new();
+    env.insert("K5_USER".into(), json!(false));
+    env.insert(
+        "PREFERENCES".into(),
+        json!({
+            "dashboard_view": dashboard_view,
+            "hide_dashcard_color_overlays": hide_overlays,
+            "custom_colors": custom_colors,
+        }),
+    );
+    env.insert("STUDENT_PLANNER_ENABLED".into(), json!(planner_enabled));
+    env.insert("STUDENT_PLANNER_COURSES".into(), courses_for_planner_json);
+    env.insert("STUDENT_PLANNER_GROUPS".into(), groups_for_planner_json);
+    env.insert("ALLOW_ELEMENTARY_DASHBOARD".into(), json!(false));
+    env.insert(
+        "CREATE_COURSES_PERMISSIONS".into(),
+        json!({
+            "PERMISSION": can_create_sym,
+            "RESTRICT_TO_MCC_ACCOUNT": restrict_to_mcc,
+            "VIEWABLE_ACCOUNT_IDS": viewable_account_ids,
+        }),
+    );
+    env.insert("OBSERVED_USERS_LIST".into(), json!([]));
+    env.insert("CAN_ADD_OBSERVEE".into(), json!(false));
+
+    // CSS and JS bundles (in Rails order!)
+    let mut css_bundles = Vec::new();
+    if planner_enabled && !facts.has_non_student_enrollment {
+        css_bundles.push("react_todo_sidebar");
+    }
+    css_bundles.push("dashboard");
+    css_bundles.push("dashboard_card");
+
+    // View calls `js_bundle :past_global_alert` inside `shared/_dashboard_messages` AFTER `js_bundle :dashboard`.
+    let js_bundles = vec!["dashboard", "past_global_alert"];
+
+    // Atom feed auto-discovery link in <head>
+    let uuid = shell.user.uuid.as_deref().unwrap_or("");
+    let head_extra = format!(
+        r#"<link rel="alternate" type="application/atom+xml" title="User Atom Feed (All Courses)" href="/feeds/users/user_{uuid}.atom" />"#
+    );
+
+    // Build HTML content matching `app/views/users/user_dashboard.html.erb`
+    let instui_header = shell.flag(Owner::SiteAdmin, "instui_header");
+    let subacct_picker = shell.flag(Owner::Root, "create_course_subaccount_picker");
+    let graphql_dash = shell.flag(Owner::SiteAdmin, "dashboard_graphql_integration");
+
+    if instui_header && show_create_btn && !subacct_picker {
+        // Renders shared/_new_course_form (with CSRF authenticity_token and Course.licenses)
+        let _ = can_manage_vis;
+        return Err(Fallback("dashboard new_course_form partial"));
+    }
+
+    let mut content = String::new();
+    if show_planner {
+        let today = now.date().and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
+        let six_months_ago = subtract_months_utc(today, 6);
+        let six_mo_esc = url_escape_iso(six_months_ago);
+        let bod_esc = url_escape_iso(today);
+        if !graphql_dash {
+            content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+        }
+        content.push_str(&prefetch_xhr_tag(&format!(
+            "/api/v1/planner/items?start_date={six_mo_esc}&filter=new_activity&order=asc"
+        )));
+        content.push_str(&prefetch_xhr_tag(&format!(
+            "/api/v1/planner/items?end_date={bod_esc}&order=desc&per_page=1"
+        )));
+        content.push_str(&prefetch_xhr_tag(&format!(
+            "/api/v1/planner/items?start_date={bod_esc}"
+        )));
+        content.push_str(&prefetch_xhr_tag(
+            "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable",
+        ));
+    }
+
+    content.push_str("<div id=\"dashboard\" class=\"ic-dashboard-app\">\n");
+    content.push_str("  <h1 class=\"screenreader-only\">Dashboard</h1>\n");
+    content.push_str("  <div id='announcementWrapper'>\n</div>\n");
+
+    // users/_welcome
+    if !facts.has_active_enrollment {
+        let msg = if facts.has_future_enrollment {
+            "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile.\n"
+        } else {
+            "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes.\n"
+        };
+        content.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      Information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        ");
+        content.push_str(msg);
+        content.push_str("\n      <span>\n    </div>\n  </div>\n</div>\n");
+    }
+
+    // users/_cc_prefs
+    let used_cc = shell
+        .user
+        .features_used
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .any(|f| f == "cc_prefs");
+    let show_cc = facts.pseudonym_login_count.is_some_and(|c| c < 10)
+        && !shell.fake_student()
+        && !used_cc;
+    if show_cc {
+        content.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      Information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Notifications.\n      </h4>\n      <span class=\"notification_message\">\n        Tell us how and when you would like to be notified of events in Canvas.\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">Notification Preferences</a>\n    </div>\n  </div>\n</div>\n");
+    }
+
+    // dashboard_header_container
+    let header_props = if instui_header {
+        if show_create_btn && subacct_picker {
+            content.push_str("        <div id=\"create_course_modal_container\"></div>\n");
+        }
+        let props = json!({
+            "startNewCourseVisible": show_create_btn,
+            "viewGradesUrl": "/grades",
+        })
+        .to_string();
+        html_escape_attr(&props)
+    } else {
+        "null".to_string()
+    };
+    content.push_str(&format!(
+        "    <div id=\"dashboard_header_container\" class=\"ic-Dashboard-header\" data-props=\"{header_props}\"></div>\n"
+    ));
+
+    if planner_enabled {
+        content.push_str(&format!(
+            "      <div id=\"dashboard-planner\" class=\"StudentPlanner__Container\" style=\"display: {}\"></div>\n",
+            if show_planner { "block" } else { "none" }
+        ));
+    }
+    content.push_str(&format!(
+        "    <div\n      id=\"dashboard-activity\"\n      class=\"ic-Dashboard-Activity\"\n      style=\"display: {}\"\n    >\n    </div>\n",
+        if show_recent_activity { "block" } else { "none" }
+    ));
+
+    // shared/_dashboard_card
+    if show_cards {
+        if !graphql_dash {
+            content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+        }
+        content.push_str(&prefetch_xhr_tag("/dashboard-sidebar"));
+    }
+    content.push_str(&format!(
+        "<div id=\"DashboardCard_Container\" style=\"display: {}\">\n  <div class=\"ic-DashboardCard__box\">\n",
+        if show_cards { "block" } else { "none" }
+    ));
+    for _ in 0..5 {
+        content.push_str(EMPTY_CARD_SVG);
+    }
+    content.push_str("    <br/>\n");
+    for _ in 0..5 {
+        content.push_str(EMPTY_CARD_SVG);
+    }
+    content.push_str("  </div>\n</div>\n</div>");
+
+    let right_side = if !show_planner {
+        Some("<div class=\"placeholder\"></div>".into())
+    } else {
+        None
+    };
+
+    let mut body_classes = Vec::new();
+    if show_planner {
+        body_classes.push("dashboard-is-planner");
+    }
+
+    let page = Page {
+        title: Some("Dashboard".into()),
+        js_bundles,
+        css_bundles,
+        env,
+        crumbs: vec![],
+        tabs: None,
+        active_tab: None,
+        context_asset: Some(format!("user_{me}")),
+        context_in_env: false,
+        content,
+        right_side,
+        show_footer: true,
+        context: None,
+        instui_topnav: false,
+        body_classes,
+        head_extra,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+fn create_courses_right(
+    p: &Policy,
+    account_id: i64,
+    mcc_id: i64,
+    user: UserId,
+    check_subaccounts: bool,
+    fake_student: bool,
+) -> Option<&'static str> {
+    let acct_id = AccountId(account_id);
+    if p.facts
+        .account_users
+        .iter()
+        .any(|au| au.active && au.user == user && au.account == acct_id && p.grants(p.account(acct_id), Some(user), "manage_courses_add"))
+    {
+        return Some("admin");
+    }
+    if fake_student {
+        return None;
+    }
+    let acct = p.account(acct_id);
+    let root_id = acct.root.unwrap_or(acct.id);
+    if p.facts.site_admin == Some(root_id) {
+        return None;
+    }
+    let root = p.account(root_id);
+    let active_enrs: Vec<_> = p
+        .facts
+        .enrollments
+        .iter()
+        .filter(|e| e.user == user && e.root_account == root_id && e.workflow_state == "active")
+        .collect();
+    let in_course_scope = |cid: CourseId| -> bool {
+        let Some(c) = p.facts.courses.get(&cid) else { return false };
+        if check_subaccounts && mcc_id != account_id {
+            c.root_account == acct_id && c.account.0 != mcc_id
+        } else {
+            c.account == acct_id
+        }
+    };
+
+    let teacher_right = root.settings.truthy("teachers_can_create_courses");
+    let teacher_enrs: Vec<_> = active_enrs
+        .iter()
+        .filter(|e| matches!(e.kind, EnrollmentType::Teacher | EnrollmentType::Designer))
+        .collect();
+    if teacher_right
+        && teacher_enrs.iter().any(|e| in_course_scope(e.course))
+        && root.settings.not_false("teachers_can_create_courses_anywhere")
+    {
+        return Some("teacher");
+    }
+    if teacher_right && !teacher_enrs.is_empty() && account_id == mcc_id {
+        return Some("teacher");
+    }
+
+    let student_right = root.settings.truthy("students_can_create_courses");
+    let student_enrs: Vec<_> = active_enrs
+        .iter()
+        .filter(|e| matches!(e.kind, EnrollmentType::Student | EnrollmentType::Observer))
+        .collect();
+    if student_right
+        && student_enrs.iter().any(|e| in_course_scope(e.course))
+        && root.settings.not_false("students_can_create_courses_anywhere")
+    {
+        return Some("student");
+    }
+    if student_right && !student_enrs.is_empty() && account_id == mcc_id {
+        return Some("student");
+    }
+    if root.settings.truthy("no_enrollments_can_create_courses") && active_enrs.is_empty() && account_id == mcc_id {
+        return Some("no_enrollments");
+    }
+    None
+}
+
+fn prefetch_xhr_tag(url: &str) -> String {
+    let url_json = serde_json::to_string(url).unwrap();
+    format!(
+        "<script>\n//<![CDATA[\n(window.prefetched_xhrs = (window.prefetched_xhrs || {{}}))[{url_json}] = fetch({url_json}, {{\"credentials\":\"same-origin\",\"headers\":{{\"Accept\":\"application/json+canvas-string-ids, application/json\",\"X-Requested-With\":\"XMLHttpRequest\"}}}})\n//]]>\n</script>\n"
+    )
+}
+
+fn subtract_months_utc(dt: chrono::NaiveDateTime, months: u32) -> chrono::NaiveDateTime {
+    let mut y = dt.year();
+    let mut m = dt.month() as i32 - months as i32;
+    while m <= 0 {
+        m += 12;
+        y -= 1;
+    }
+    let last_day = match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 28,
+    };
+    let d = dt.day().min(last_day);
+    chrono::NaiveDate::from_ymd_opt(y, m as u32, d)
+        .unwrap()
+        .and_time(dt.time())
+}
+
+fn url_escape_iso(dt: chrono::NaiveDateTime) -> String {
+    let iso = dt.format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+    iso.replace(':', "%3A")
+}
+
+fn html_escape_attr(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+const EMPTY_CARD_SVG: &str = r#"      <div class="ic-DashboardCard">
+        <svg xmlns="http://www.w3.org/2000/svg" class="ic-DashboardCard__placeholder-svg" version="1.1" x="0" y="0" viewBox="-1087 618 260 254" xml:space="preserve">
+          <title>Empty Card</title>
+          <g class="ic-DashboardCard__placeholder-animates">
+            <path d="M-1087 618h260v126h-260V618z"/>
+            <rect x="-1062" y="759.5" class="st0" width="184" height="16"/>
+            <rect x="-1062" y="785.5" class="st0" width="106" height="9"/>
+            <circle cx="-1054" cy="842.5" r="8"/>
+            <circle cx="-989" cy="842.5" r="8"/>
+            <circle cx="-924" cy="842.5" r="8"/>
+            <circle cx="-859" cy="842.5" r="8"/>
+          </g>
+        </svg>
+      </div>
+"#;
+
+// ============================================================================
+// GET /dashboard-sidebar (`users#dashboard_sidebar`)
+// ============================================================================
+
+pub async fn dashboard_sidebar(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, dashboard_sidebar_action).await
+}
+
+async fn dashboard_sidebar_action(call: Call) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    if call.params.get("observed_user_id").is_some() {
+        return Err(Fallback("dashboard_sidebar observed_user_id"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = call.ctx.domain_root_account.id;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    if canvas_db::accounts::any_brand_config(pool).await? {
+        return Err(Fallback("dashboard_sidebar brand config"));
+    }
+
+    let flag_env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: site_admin,
+        domain_root_account_id: Some(root_id),
+        local: call.ctx.app.test_mode,
+    };
+    let sa_target = match site_admin {
+        Some(id) => Some(Target::account(&flag_env, id).await?),
+        None => None,
+    };
+    let root_target = Target::account(&flag_env, root_id).await?;
+    let render_both = match &sa_target {
+        Some(t) => flag_env.feature_enabled(t, "render_both_to_do_lists").await?,
+        None => false,
+    };
+    let instui_header = match &sa_target {
+        Some(t) => flag_env.feature_enabled(t, "instui_header").await?,
+        None => false,
+    };
+    let subacct_picker = flag_env
+        .feature_enabled(&root_target, "create_course_subaccount_picker")
+        .await?;
+    if flag_env
+        .feature_enabled(&root_target, "allow_limited_access_for_students")
+        .await?
+    {
+        return Err(Fallback("dashboard_sidebar limited access"));
+    }
+
+    let pseud_id = call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id));
+    let facts = db::dashboard_html_facts(pool, me, pseud_id).await?;
+    let planner_enabled = facts.has_student_enrollment;
+    let render_student_todo = if render_both {
+        facts.has_student_enrollment
+    } else {
+        !facts.has_non_student_enrollment
+    };
+    let render_teacher_todo = if render_both {
+        facts.has_non_student_enrollment
+    } else {
+        !(planner_enabled && render_student_todo)
+    };
+
+    // If teacher todo list is rendered, check if any upcoming events or todo items exist.
+    if render_teacher_todo {
+        let cids = db::participating_course_ids(pool, me).await?;
+        let now = call.ctx.clock.now_naive();
+        if db::has_any_upcoming_or_todo_for_sidebar(pool, me, &cids, now, now + Duration::days(7)).await? {
+            return Err(Fallback("dashboard_sidebar teacher todo/coming up items"));
+        }
+    }
+
+    // If student has recent feedback, fallback to Rails' shared/_event_list partial.
+    if facts.has_active_student_enrollment {
+        let scids = db::participating_student_course_ids(pool, me).await?;
+        let since = call.ctx.clock.now_naive() - Duration::days(28);
+        if db::has_recent_feedback(pool, me, &scids, since).await? {
+            return Err(Fallback("dashboard_sidebar recent feedback items"));
+        }
+    }
+
+    // If !instui_header, check if Start a New Course button is visible.
+    let mut show_create_btn = false;
+    if !instui_header {
+        let root_layout = canvas_db::accounts::layout(pool, root_id)
+            .await?
+            .ok_or(Fallback("root account row"))?;
+        let root_settings = canvas_policy::facts::Settings::parse(root_layout.settings.as_deref());
+        let mcc_from_settings = root_settings
+            .get("manually_created_courses_account_id")
+            .and_then(|v| v.as_i64());
+        let Some(mcc_id) = db::find_mcc_account_id(pool, root_id, mcc_from_settings).await? else {
+            return Err(Fallback("manually_created_courses_account creation"));
+        };
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            accounts: vec![AccountId(root_id), AccountId(mcc_id)],
+            ..GroupScope::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        show_create_btn = perm
+            .ask(|p| {
+                let u = Some(UserId(me));
+                let mcc_create = p.grants(p.account(AccountId(mcc_id)), u, "create_courses");
+                let alt = p.facts.account_users.iter().any(|au| {
+                    au.active
+                        && au.user == UserId(me)
+                        && p.facts
+                            .accounts
+                            .get(&au.account)
+                            .is_some_and(|a| a.root.unwrap_or(a.id).0 == root_id)
+                        && p.grants(p.account(au.account), u, "manage_courses_add")
+                });
+                mcc_create || (alt && subacct_picker)
+            })
+            .await?;
+        if show_create_btn && !subacct_picker {
+            return Err(Fallback("dashboard_sidebar new_course_form partial"));
+        }
+    }
+
+    let mut html = String::new();
+    if planner_enabled && render_student_todo {
+        html.push_str("  <div class=\"Sidebar__TodoListContainer\"></div>\n");
+    }
+    if render_teacher_todo {
+        html.push_str("<div class=\"todo-list-header\">\n  <h2 class=\"h2 shared-space\">To Do</h2>\n</div>\n<ul class=\"right-side-list to-do-list\">\n  <li class=\"nothing-to-do\">\n    Nothing for now\n  </li>\n</ul>\n");
+        html.push_str("<div class=\"events_list coming_up\">\n  <div class=\"h2-container\">\n    <h2 class=\"h2 shared-space\">Coming Up</h2>\n    <a class=\"event-list-view-calendar icon-calendar-day standalone-icon\" href=\"/calendar\">View Calendar</a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li class=\"no-events\">\n      Nothing for the next week\n    </li>\n  </ul>\n</div>\n");
+    }
+    if facts.has_active_student_enrollment {
+        html.push_str("<div class=\"events_list recent_feedback\">\n  <div class=\"h2-container\">\n    <h2 class=\"h2 shared-space\">Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li class=\"no-events\">\n      Nothing for now\n    </li>\n  </ul>\n</div>\n");
+    }
+    if !instui_header {
+        html.push_str("<div>\n");
+        if show_create_btn {
+            html.push_str("    <button type=\"button\"\n            id=\"start_new_course\"\n            class=\"element_toggler element_toggler_inst_focus_ring btn button-sidebar-wide\"\n            aria-controls=\"new_course_form\">Start a New Course</button>\n      <div id=\"create_course_modal_container\"></div>\n");
+        }
+        html.push_str("  <a href=\"/grades\" class=\"Button button-sidebar-wide element_toggler_inst_focus_ring\">\n  View Grades\n  </a>\n</div>\n");
+    }
+
+    let mut res = (StatusCode::OK, html).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    Ok(res)
+}
+
+// ============================================================================
+// GET /dashboard/stream_items (`users#dashboard_stream_items`)
+// ============================================================================
+
+pub async fn dashboard_stream_items(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, dashboard_stream_items_action).await
+}
+
+async fn dashboard_stream_items_action(call: Call) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    if call.params.get("observed_user_id").is_some() {
+        return Err(Fallback("dashboard_stream_items observed_user_id"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if db::has_visible_stream_items(pool, me, None, None).await? {
+        return Err(Fallback("dashboard_stream_items non-empty partial"));
+    }
+    let html = "<div class=\"recent-activity-header\">\n  <h2 class=\"recent-activity-header-title\">Recent Activity</h2>\n</div>\n<ul class=\"stream-list\">\n  <li class=\"no-recent-messages\">\n    There are no recent notifications.\n  </li>\n</ul>\n";
+    let mut res = (StatusCode::OK, html).into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    Ok(res)
+}
+
+// ============================================================================
+// GET / PUT /dashboard/view (`users#dashboard_view`)
+// ============================================================================
+
+pub async fn dashboard_view(State(app): State<AppState>, req: Request) -> Response {
+    let is_put = req.method() == axum::http::Method::PUT;
+    api::serve_json(app, req, move |call| dashboard_view_action(call, is_put)).await
+}
+
+async fn dashboard_view_action(call: Call, is_put: bool) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let mut prefs = decode_prefs_hash(user.preferences.as_deref())?;
+
+    if !is_put {
+        let root = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id)
+            .await?
+            .ok_or(Fallback("root account row"))?;
+        let root_settings = canvas_policy::facts::Settings::parse(root.settings.as_deref());
+        let view = pref_hash_get(&prefs, "dashboard_view")
+            .and_then(|v| v.as_str())
+            .or_else(|| root_settings.get("default_dashboard_view").and_then(|v| v.as_str()))
+            .unwrap_or("cards");
+        return Ok(call.json(json!({ "dashboard_view": view })));
+    }
+
+    let val = call
+        .params
+        .get("dashboard_view")
+        .map(str::to_string)
+        .or_else(|| {
+            call.params
+                .value("dashboard_view")
+                .and_then(|v| v.as_str().map(str::to_string))
+        });
+    let Some(view) = val.filter(|v| matches!(v.as_str(), "activity" | "cards" | "planner")) else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Invalid Dashboard View Option" }),
+        )));
+    };
+    pref_hash_set(&mut prefs, "dashboard_view", Yaml::Str(view));
+    db::update_user_preferences(
+        pool,
+        me,
+        &yaml::encode(&Yaml::Hash(prefs)),
+        call.ctx.clock.now_naive(),
+    )
+    .await?;
+    Ok(call.json(json!({})))
+}
+
+// ============================================================================
+// GET /api/v1/show_k5_dashboard (`users#show_k5_dashboard`)
+// ============================================================================
+
+pub async fn show_k5_dashboard(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, show_k5_dashboard_action).await
+}
+
+async fn show_k5_dashboard_action(call: Call) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    // If any K5 account exists in the DB, fall back to K5::UserService.
+    if canvas_db::accounts::any_k5(pool).await? {
+        return Err(Fallback("K5 accounts present"));
+    }
+    let _ = me;
+    Ok(call.json(json!({ "show_k5_dashboard": false, "use_classic_font": false })))
+}
