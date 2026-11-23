@@ -2104,24 +2104,30 @@ pub async fn list_account_user_ids(
 ) -> Result<Vec<i64>, Error> {
     if exclude_group_ids.is_empty() {
         sqlx::query_scalar(
-            "SELECT DISTINCT u.id, u.sortable_name COLLATE \"und-x-icu\" AS sort_k FROM public.users u \
-             INNER JOIN public.user_account_associations uaa ON uaa.user_id = u.id \
-             WHERE uaa.account_id = $1 AND u.workflow_state <> 'deleted' \
-             ORDER BY sort_k, u.id",
+            "SELECT u.id FROM public.users u \
+             WHERE u.workflow_state <> 'deleted' \
+               AND EXISTS ( \
+                   SELECT 1 FROM public.user_account_associations uaa \
+                   WHERE uaa.user_id = u.id AND uaa.account_id = $1 \
+               ) \
+             ORDER BY u.sortable_name COLLATE \"und-x-icu\", u.id",
         )
         .bind(account_id)
         .fetch_all(pool)
         .await
     } else {
         sqlx::query_scalar(
-            "SELECT DISTINCT u.id, u.sortable_name COLLATE \"und-x-icu\" AS sort_k FROM public.users u \
-             INNER JOIN public.user_account_associations uaa ON uaa.user_id = u.id \
-             WHERE uaa.account_id = $1 AND u.workflow_state <> 'deleted' \
+            "SELECT u.id FROM public.users u \
+             WHERE u.workflow_state <> 'deleted' \
+               AND EXISTS ( \
+                   SELECT 1 FROM public.user_account_associations uaa \
+                   WHERE uaa.user_id = u.id AND uaa.account_id = $1 \
+               ) \
                AND NOT EXISTS ( \
                    SELECT 1 FROM public.group_memberships gm \
                    WHERE gm.user_id = u.id AND gm.workflow_state <> 'deleted' AND gm.group_id = ANY($2) \
                ) \
-             ORDER BY sort_k, u.id",
+             ORDER BY u.sortable_name COLLATE \"und-x-icu\", u.id",
         )
         .bind(account_id)
         .bind(exclude_group_ids)
