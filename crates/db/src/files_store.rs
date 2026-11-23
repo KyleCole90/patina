@@ -74,7 +74,6 @@ pub struct FolderRow {
     pub unique_type: Option<String>,
     pub root_account_id: Option<i64>,
     pub cloned_item_id: Option<i64>,
-    pub category: Option<String>,
 }
 
 /// `usage_rights` row.
@@ -150,7 +149,7 @@ const ATTACHMENT_COLS: &str = "id, context_id, context_type, size, folder_id, co
 
 const FOLDER_COLS: &str = "id, name, full_name, context_id, context_type, parent_folder_id,
     workflow_state, created_at, updated_at, deleted_at, locked, lock_at, unlock_at, position,
-    submission_context_code, unique_type, root_account_id, cloned_item_id, category";
+    submission_context_code, unique_type, root_account_id, cloned_item_id";
 
 // ---------------------------------------------------------------------------
 // Attachment queries
@@ -1983,4 +1982,187 @@ pub async fn assign_usage_rights_to_files(
         .await?
     };
     Ok(res.rows_affected())
+}
+
+/// Inserts a new folder row and returns its ID.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_folder(
+    pool: &PgPool,
+    name: &str,
+    full_name: &str,
+    context_type: &str,
+    context_id: i64,
+    parent_folder_id: i64,
+    workflow_state: &str,
+    locked: bool,
+    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    position: i32,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.folders
+            (name, full_name, context_type, context_id, parent_folder_id,
+             workflow_state, locked, lock_at, unlock_at, position,
+             root_account_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $12)
+         RETURNING id",
+    )
+    .bind(name)
+    .bind(full_name)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(parent_folder_id)
+    .bind(workflow_state)
+    .bind(locked)
+    .bind(lock_at)
+    .bind(unlock_at)
+    .bind(position)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// Updates an existing folder's editable fields.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_folder(
+    pool: &PgPool,
+    folder_id: i64,
+    name: &str,
+    full_name: &str,
+    parent_folder_id: Option<i64>,
+    workflow_state: &str,
+    locked: bool,
+    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    position: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.folders
+         SET name = $1, full_name = $2, parent_folder_id = $3,
+             workflow_state = $4, locked = $5, lock_at = $6,
+             unlock_at = $7, position = $8, updated_at = $9
+         WHERE id = $10",
+    )
+    .bind(name)
+    .bind(full_name)
+    .bind(parent_folder_id)
+    .bind(workflow_state)
+    .bind(locked)
+    .bind(lock_at)
+    .bind(unlock_at)
+    .bind(position)
+    .bind(now)
+    .bind(folder_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Clones an attachment row into a destination folder (sharing backing storage via `root_attachment_id`).
+#[allow(clippy::too_many_arguments)]
+pub async fn copy_attachment_row(
+    pool: &PgPool,
+    dest_folder: &FolderRow,
+    src: &AttachmentRow,
+    viewer: Option<i64>,
+    display_name: &str,
+    new_uuid: &str,
+    position: i32,
+    now: NaiveDateTime,
+) -> Result<AttachmentRow, sqlx::Error> {
+    let root_att_id = src.root_attachment_id.unwrap_or(src.id);
+    let root_account_id = dest_folder.root_account_id.unwrap_or(0);
+    sqlx::query_as(&format!(
+        "INSERT INTO public.attachments
+            (context_type, context_id, root_account_id, folder_id, user_id,
+             filename, display_name, content_type, uuid, locked, file_state,
+             workflow_state, position, category, root_attachment_id, size, md5,
+             encoding, media_entry_id, visibility_level, only_visible_to_overrides,
+             modified_at, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5,
+                 $6, $7, $8, $9, $10, 'available',
+                 'processed', $11, $12, $13, $14, $15,
+                 $16, $17, 'inherit', false, $18, $18, $18)
+         RETURNING {ATTACHMENT_COLS}"
+    ))
+    .bind(&dest_folder.context_type)
+    .bind(dest_folder.context_id)
+    .bind(root_account_id)
+    .bind(dest_folder.id)
+    .bind(viewer)
+    .bind(&src.filename)
+    .bind(display_name)
+    .bind(&src.content_type)
+    .bind(new_uuid)
+    .bind(src.locked.unwrap_or(false))
+    .bind(position)
+    .bind(&src.category)
+    .bind(root_att_id)
+    .bind(src.size)
+    .bind(&src.md5)
+    .bind(&src.encoding)
+    .bind(&src.media_entry_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// Updates an attachment's editable metadata fields and returns the updated row.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_attachment_metadata(
+    pool: &PgPool,
+    attachment_id: i64,
+    folder_id: Option<i64>,
+    display_name: &str,
+    lock_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    locked: bool,
+    file_state: &str,
+    visibility_level: &str,
+    now: NaiveDateTime,
+) -> Result<AttachmentRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.attachments
+         SET folder_id = $1, display_name = $2, lock_at = $3, unlock_at = $4,
+             locked = $5, file_state = $6, visibility_level = $7, updated_at = $8
+         WHERE id = $9
+         RETURNING {ATTACHMENT_COLS}"
+    ))
+    .bind(folder_id)
+    .bind(display_name)
+    .bind(lock_at)
+    .bind(unlock_at)
+    .bind(locked)
+    .bind(file_state)
+    .bind(visibility_level)
+    .bind(now)
+    .bind(attachment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Filters a list of attachment IDs to those active (non-deleted) in a context.
+pub async fn active_attachment_ids_in_context(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM public.attachments
+         WHERE context_type = $1 AND context_id = $2
+           AND file_state <> 'deleted' AND id = ANY($3)",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
 }

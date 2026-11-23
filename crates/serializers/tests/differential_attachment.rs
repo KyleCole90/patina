@@ -77,7 +77,7 @@ async fn setup() -> Option<Setup> {
     };
     let pool = PgPool::connect(&url).await.unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let registry = Registry::load(&[&root.join("config/feature_flags")], Environment::Test).unwrap();
+    let registry = Registry::load(&[&root.join("config/feature_flags")], Environment::Ci).unwrap();
     let site_admin = canvas_db::accounts::special(&pool, "site_admin")
         .await
         .unwrap()

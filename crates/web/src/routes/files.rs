@@ -1,0 +1,3761 @@
+//! Route group `files`: `files`, `folders`, and `usage_rights` endpoints,
+//! built on `canvas_policy` (`Folder` / `Attachment`), `canvas_serializers::attachment`,
+//! and `crate::file_store` (shared piece 8).
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use axum::routing::{get, post, put};
+use canvas_core::id::GlobalId;
+use canvas_db::files_store::{self as fdb, AttachmentRow, FolderRow};
+use canvas_flags::Env;
+use canvas_policy::Policy;
+use canvas_policy::facts::{Facts, Settings};
+use canvas_policy::files_facts::{FileContext, FilesScope, load_files};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::attachment::{
+    AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, CONTENT_LICENSES,
+    attachment_json, folder_json, usage_rights_json,
+};
+use chrono::{DateTime, NaiveDateTime};
+use serde_json::{Map, Value, json};
+
+use super::ported;
+use crate::api::{self, ApiError, Call, Fallback, Page, Param, Params};
+use crate::file_store::{self, LocalStore, PreflightOpts};
+use crate::policy_flags::PolicyFlags;
+use crate::{AppState, Source};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // ---- Folders ----
+        .route(
+            "/api/v1/courses/{course_id}/folders/by_path",
+            ported(get(course_resolve_path_root)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/folders/by_path/{*full_path}",
+            ported(get(course_resolve_path)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/folders/by_path",
+            ported(get(group_resolve_path_root)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/folders/by_path/{*full_path}",
+            ported(get(group_resolve_path)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/folders/by_path",
+            ported(get(user_resolve_path_root)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/folders/by_path/{*full_path}",
+            ported(get(user_resolve_path)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/folders/media",
+            ported(get(course_media_folder)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/folders/media",
+            ported(get(group_media_folder)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/folders/icon_maker",
+            ported(get(course_icon_maker_folder)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/folders/{id}/duplicates",
+            ported(get(course_folder_duplicates)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/folders/{id}/duplicates",
+            ported(get(group_folder_duplicates)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/folders/{id}/duplicates",
+            ported(get(user_folder_duplicates)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/folders/{id}",
+            ported(get(course_folder_show)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/folders/{id}",
+            ported(get(group_folder_show)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/folders/{id}",
+            ported(get(user_folder_show)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/folders/{id}",
+            ported(get(account_folder_show)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/folders",
+            ported(get(course_list_all_folders).post(course_folder_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/folders",
+            ported(get(group_list_all_folders).post(group_folder_create)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/folders",
+            ported(get(user_list_all_folders).post(user_folder_create)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/folders",
+            ported(post(account_folder_create)),
+        )
+        .route(
+            "/api/v1/folders/{id}",
+            ported(
+                get(folder_show)
+                    .put(folder_update)
+                    .delete(folder_api_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/folders/{id}/folders",
+            ported(get(folder_api_index).post(subfolder_create)),
+        )
+        .route(
+            "/api/v1/folders/{id}/all",
+            ported(get(folder_list_folders_and_files)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/folders_and_files",
+            ported(get(course_list_all_folders_and_files)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/folders_and_files",
+            ported(get(group_list_all_folders_and_files)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/folders_and_files",
+            ported(get(user_list_all_folders_and_files)),
+        )
+        .route(
+            "/api/v1/folders/{folder_id}/files",
+            ported(get(folder_files_index).post(folder_create_file)),
+        )
+        .route(
+            "/api/v1/folders/{dest_folder_id}/copy_file",
+            ported(post(folder_copy_file)),
+        )
+        // ---- Files API ----
+        .route(
+            "/api/v1/courses/{course_id}/files/quota",
+            ported(get(course_files_quota)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/files/quota",
+            ported(get(group_files_quota)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/files/quota",
+            ported(get(user_files_quota)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/files/file_ref/{migration_id}",
+            ported(get(course_file_ref)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/files/{id}",
+            ported(get(course_file_show)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/files/{id}",
+            ported(get(user_file_show)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/files",
+            ported(get(course_files_index)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/files",
+            ported(get(group_files_index)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/files",
+            ported(get(user_files_index)),
+        )
+        .route(
+            "/api/v1/files/capture",
+            ported(post(files_api_capture)),
+        )
+        .route(
+            "/api/v1/files/{id}/create_success",
+            ported(get(files_create_success).post(files_create_success)),
+        )
+        .route(
+            "/api/v1/files/{id}/public_url",
+            ported(get(files_public_url)),
+        )
+        .route(
+            "/api/v1/files/{id}/reset_verifier",
+            ported(post(files_reset_verifier)),
+        )
+        .route(
+            "/api/v1/files/{id}/icon_metadata",
+            ported(get(files_icon_metadata)),
+        )
+        .route(
+            "/api/v1/files/{id}",
+            ported(
+                get(files_api_show)
+                    .put(files_api_update)
+                    .delete(files_destroy),
+            ),
+        )
+        // ---- Local Upload & Downloads ----
+        .route("/files_api", ported(post(files_api_upload)))
+        .route("/files/pending", ported(post(files_create_pending)))
+        .route("/files/{file_id}/download", ported(get(file_download)))
+        .route(
+            "/courses/{course_id}/files/{file_id}/download",
+            ported(get(course_file_download)),
+        )
+        .route(
+            "/users/{user_id}/files/{file_id}/download",
+            ported(get(user_file_download)),
+        )
+        // ---- Usage Rights ----
+        .route(
+            "/api/v1/courses/{course_id}/content_licenses",
+            ported(get(course_licenses)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/content_licenses",
+            ported(get(group_licenses)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/content_licenses",
+            ported(get(user_licenses)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/usage_rights",
+            ported(put(course_set_usage_rights).delete(course_remove_usage_rights)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/usage_rights",
+            ported(put(group_set_usage_rights).delete(group_remove_usage_rights)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/usage_rights",
+            ported(put(user_set_usage_rights).delete(user_remove_usage_rights)),
+        )
+}
+
+async fn files_api_upload(State(app): State<AppState>, req: Request) -> Response {
+    file_store::receive_upload(app, req).await
+}
+
+// ===========================================================================
+// Shared helpers: Context resolution, Policy runner, Serializers
+// ===========================================================================
+
+type Outcome = Result<Response, Fallback>;
+
+#[derive(Clone, Debug)]
+struct ResolvedContext {
+    context_type: &'static str,
+    context_id: i64,
+    root_account_id: i64,
+    usage_rights_required: bool,
+}
+
+impl ResolvedContext {
+    fn file_context(&self) -> FileContext {
+        FileContext::parse(Some(self.context_type), Some(self.context_id))
+    }
+
+    fn url_segment(&self) -> &'static str {
+        match self.context_type {
+            "Course" => "courses",
+            "Group" => "groups",
+            "User" => "users",
+            "Account" => "accounts",
+            _ => "courses",
+        }
+    }
+}
+
+struct FilePerm<'a> {
+    facts: Facts,
+    flags: PolicyFlags<'a>,
+    env: Env<'a>,
+    now: NaiveDateTime,
+}
+
+impl<'a> FilePerm<'a> {
+    async fn load(call: &'a Call, mut scope: FilesScope) -> Result<FilePerm<'a>, Fallback> {
+        let app = &call.ctx.app;
+        let pool = app.db.default_pool();
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("no site admin"))?
+            .id;
+        if let Some(l) = &call.ctx.login {
+            scope.users.push(UserId(l.user.id));
+        }
+        scope
+            .accounts
+            .extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+        let facts = load_files(pool, &scope).await?;
+        Ok(FilePerm {
+            facts,
+            flags: PolicyFlags::new(&app.flags),
+            env: Env {
+                pool,
+                registry: &app.flags,
+                site_admin_id: Some(site_admin),
+                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                local: app.test_mode,
+            },
+            now: call.ctx.clock.now_naive(),
+        })
+    }
+
+    async fn ask<T>(&mut self, mut f: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
+        let (facts, now) = (&self.facts, self.now);
+        self.flags
+            .settle(&self.env, |features| f(&Policy::new(facts, features, now)))
+            .await
+            .map_err(|_| Fallback("policy flags"))
+    }
+}
+
+fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
+    match &call.ctx.login {
+        None => Ok(Some(call.error(ApiError::Unauthenticated))),
+        Some(l) if l.pseudonym.is_none() => Err(Fallback("require_user without pseudonym")),
+        Some(_) => Ok(None),
+    }
+}
+
+fn unauthorized(call: &Call) -> Response {
+    call.error(if call.ctx.login.is_some() {
+        ApiError::Unauthorized
+    } else {
+        ApiError::Unauthenticated
+    })
+}
+
+fn viewer_id(call: &Call) -> Option<i64> {
+    call.ctx.login.as_ref().map(|l| l.user.id)
+}
+
+fn in_app(call: &Call) -> bool {
+    call.ctx
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.source, Source::Session))
+}
+
+fn parse_numeric_id(raw: &str) -> Result<i64, Fallback> {
+    let Some(id) = GlobalId::parse(raw) else {
+        return Err(Fallback("non-numeric id"));
+    };
+    if id.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    Ok(id.0)
+}
+
+fn verify_api_id(raw: &str) -> Result<Result<i64, Response>, Fallback> {
+    if !raw.chars().all(|c| c.is_ascii_digit()) || raw.is_empty() {
+        return Ok(Err(ApiError::NotFound.render(crate::api::Encoding::default())));
+    }
+    parse_numeric_id(raw).map(Ok)
+}
+
+async fn resolve_context(
+    call: &Call,
+    kind: &'static str,
+    raw_id: &str,
+) -> Result<Result<ResolvedContext, Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    match kind {
+        "Course" => {
+            let id = parse_numeric_id(raw_id)?;
+            let Some(c) = fdb::find_course(pool, id).await? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            if c.workflow_state == "deleted" {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            }
+            let ur_req = course_usage_rights_required(pool, &c).await?;
+            Ok(Ok(ResolvedContext {
+                context_type: "Course",
+                context_id: c.id,
+                root_account_id: c.root_account_id,
+                usage_rights_required: ur_req,
+            }))
+        }
+        "Group" => {
+            let id = parse_numeric_id(raw_id)?;
+            let Some(g) = fdb::find_group(pool, id).await? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            if g.workflow_state == "deleted" {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            }
+            let ur_req = if g.context_type == "Course" {
+                if let Some(c) = fdb::find_course(pool, g.context_id).await? {
+                    course_usage_rights_required(pool, &c).await?
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            Ok(Ok(ResolvedContext {
+                context_type: "Group",
+                context_id: g.id,
+                root_account_id: g.root_account_id,
+                usage_rights_required: ur_req,
+            }))
+        }
+        "User" => {
+            let id = if raw_id == "self" {
+                match viewer_id(call) {
+                    Some(uid) => uid,
+                    None => return Ok(Err(call.error(ApiError::Unauthenticated))),
+                }
+            } else {
+                parse_numeric_id(raw_id)?
+            };
+            let Some(u) = fdb::find_user(pool, id).await? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            if u.workflow_state == "deleted" {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            }
+            Ok(Ok(ResolvedContext {
+                context_type: "User",
+                context_id: u.id,
+                root_account_id: 0,
+                usage_rights_required: false,
+            }))
+        }
+        "Account" => {
+            let id = if raw_id == "self" {
+                call.ctx.domain_root_account.id
+            } else {
+                parse_numeric_id(raw_id)?
+            };
+            let Some(a) = fdb::find_account(pool, id).await? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            if a.workflow_state == "deleted" {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            }
+            let root = a.root_account_id.unwrap_or(a.id);
+            let ur_req = account_usage_rights_required(pool, a.id).await?;
+            Ok(Ok(ResolvedContext {
+                context_type: "Account",
+                context_id: a.id,
+                root_account_id: root,
+                usage_rights_required: ur_req,
+            }))
+        }
+        _ => Err(Fallback("unknown file context kind")),
+    }
+}
+
+async fn course_usage_rights_required(
+    pool: &canvas_db::PgPool,
+    c: &fdb::FileCourseRow,
+) -> Result<bool, canvas_db::Error> {
+    let cs = Settings::parse(c.settings.as_deref());
+    if let Some((val, _)) = cs.inheritable("usage_rights_required") {
+        // Check if account chain locks it
+        let chain = fdb::account_chain(pool, c.account_id).await?;
+        for acc in chain.iter().rev() {
+            let s = Settings::parse(acc.settings.as_deref());
+            if let Some((aval, locked)) = s.inheritable("usage_rights_required") {
+                if locked {
+                    return Ok(aval);
+                }
+            }
+        }
+        return Ok(val);
+    }
+    account_usage_rights_required(pool, c.account_id).await
+}
+
+async fn account_usage_rights_required(
+    pool: &canvas_db::PgPool,
+    account_id: i64,
+) -> Result<bool, canvas_db::Error> {
+    let chain = fdb::account_chain(pool, account_id).await?;
+    let mut found = false;
+    for acc in chain.iter().rev() {
+        let s = Settings::parse(acc.settings.as_deref());
+        if let Some((val, locked)) = s.inheritable("usage_rights_required") {
+            if locked {
+                return Ok(val);
+            }
+            found = val;
+        }
+    }
+    Ok(found)
+}
+
+async fn render_single_folder(
+    call: &Call,
+    folder_id: i64,
+    can_view_hidden: Option<bool>,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let viewer = viewer_id(call);
+    let now = call.ctx.clock.now_naive();
+    let need = AttachmentNeed {
+        folders: vec![folder_id],
+        can_view_hidden,
+        now: Some(now),
+        ..AttachmentNeed::default()
+    };
+    let arows = AttachmentRows::load(pool, &need, domain_root).await?;
+    let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
+    let obj = perm
+        .ask(|p| folder_json(p, &arows, viewer, &call.origin, folder_id, can_view_hidden))
+        .await?
+        .map_err(|u| Fallback(u.0))?;
+    Ok(call.json(Value::Object(obj)))
+}
+
+async fn render_folder_list(
+    call: &Call,
+    folders: &[FolderRow],
+    can_view_hidden: Option<bool>,
+) -> Result<Value, Fallback> {
+    if folders.is_empty() {
+        return Ok(Value::Array(vec![]));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let viewer = viewer_id(call);
+    let now = call.ctx.clock.now_naive();
+    let ids: Vec<i64> = folders.iter().map(|f| f.id).collect();
+    let need = AttachmentNeed {
+        folders: ids.clone(),
+        can_view_hidden,
+        now: Some(now),
+        ..AttachmentNeed::default()
+    };
+    let arows = AttachmentRows::load(pool, &need, domain_root).await?;
+    let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
+    let mut out = Vec::with_capacity(ids.len());
+    for fid in ids {
+        let obj = perm
+            .ask(|p| folder_json(p, &arows, viewer, &call.origin, fid, can_view_hidden))
+            .await?
+            .map_err(|u| Fallback(u.0))?;
+        out.push(Value::Object(obj));
+    }
+    Ok(Value::Array(out))
+}
+
+async fn render_attachment_list(
+    call: &Call,
+    atts: &[AttachmentRow],
+    can_view_hidden: Option<bool>,
+    blueprint_course_id: Option<i64>,
+    includes: &[String],
+    only: &[String],
+    omit_verifier_in_app: bool,
+) -> Result<Value, Fallback> {
+    if atts.is_empty() {
+        return Ok(Value::Array(vec![]));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let viewer = viewer_id(call);
+    let now = call.ctx.clock.now_naive();
+    let ids: Vec<i64> = atts.iter().map(|a| a.id).collect();
+    let need = AttachmentNeed {
+        attachments: ids.clone(),
+        include_users: includes.iter().any(|s| s == "user"),
+        include_canvadoc_id: includes.iter().any(|s| s == "canvadoc_document_id"),
+        now: Some(now),
+        ..AttachmentNeed::default()
+    };
+    let arows = AttachmentRows::load(pool, &need, domain_root).await?;
+    let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
+    let in_app_flag = in_app(call);
+    let mut out = Vec::with_capacity(ids.len());
+    for aid in ids {
+        let obj = perm
+            .ask(|p| {
+                attachment_json(
+                    p,
+                    &arows,
+                    viewer,
+                    domain_root,
+                    &call.origin,
+                    aid,
+                    &AttachmentUrlOpts::default(),
+                    &AttachmentOpts {
+                        includes,
+                        only,
+                        can_view_hidden_files: can_view_hidden,
+                        omit_verifier_in_app,
+                        in_app: in_app_flag,
+                        blueprint_course_id,
+                        ..AttachmentOpts::default()
+                    },
+                )
+            })
+            .await?
+            .map_err(|u| Fallback(u.0))?;
+        out.push(Value::Object(obj));
+    }
+    Ok(Value::Array(out))
+}
+
+async fn render_single_attachment(
+    call: &Call,
+    att_id: i64,
+    verifier: Option<&str>,
+    location: Option<&str>,
+    includes: &[String],
+    omit_verifier_in_app: bool,
+    with_doc_preview: bool,
+    blueprint_course_id: Option<i64>,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let viewer = viewer_id(call);
+    let now = call.ctx.clock.now_naive();
+    let need = AttachmentNeed {
+        attachments: vec![att_id],
+        include_users: includes.iter().any(|s| s == "user"),
+        include_canvadoc_id: includes.iter().any(|s| s == "canvadoc_document_id"),
+        now: Some(now),
+        ..AttachmentNeed::default()
+    };
+    let arows = AttachmentRows::load(pool, &need, domain_root).await?;
+    let mut perm = FilePerm::load(call, arows.policy_scope(viewer, domain_root)).await?;
+    let in_app_flag = in_app(call);
+    let mut obj = perm
+        .ask(|p| {
+            attachment_json(
+                p,
+                &arows,
+                viewer,
+                domain_root,
+                &call.origin,
+                att_id,
+                &AttachmentUrlOpts { verifier, location },
+                &AttachmentOpts {
+                    includes,
+                    omit_verifier_in_app,
+                    in_app: in_app_flag,
+                    blueprint_course_id,
+                    ..AttachmentOpts::default()
+                },
+            )
+        })
+        .await?
+        .map_err(|u| Fallback(u.0))?;
+    if with_doc_preview && obj.get("locked_for_user") != Some(&Value::Bool(true)) {
+        obj.insert("canvadoc_session_url".into(), Value::Null);
+    }
+    Ok(call.json(Value::Object(obj)))
+}
+
+fn parse_optional_datetime(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(Some(dt.naive_utc()));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Ok(Some(dt));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Ok(Some(dt));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(d.and_hms_opt(0, 0, 0));
+    }
+    Err(Fallback("unparsed datetime format"))
+}
+
+// ===========================================================================
+// 1. Folders handlers
+// ===========================================================================
+
+async fn course_folder_show(
+    State(app): State<AppState>,
+    Path((cid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| folder_show_ctx(call, Some(("Course", cid)), id)).await
+}
+
+async fn group_folder_show(
+    State(app): State<AppState>,
+    Path((gid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| folder_show_ctx(call, Some(("Group", gid)), id)).await
+}
+
+async fn user_folder_show(
+    State(app): State<AppState>,
+    Path((uid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| folder_show_ctx(call, Some(("User", uid)), id)).await
+}
+
+async fn account_folder_show(
+    State(app): State<AppState>,
+    Path((aid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| folder_show_ctx(call, Some(("Account", aid)), id)).await
+}
+
+async fn folder_show(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| folder_show_ctx(call, None, id)).await
+}
+
+async fn folder_show_ctx(
+    call: Call,
+    ctx_spec: Option<(&'static str, String)>,
+    raw_id: String,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    let folder = if raw_id == "root" {
+        let Some((kind, cid)) = ctx_spec else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let rctx = match resolve_context(&call, kind, &cid).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        fdb::get_or_create_root_folder(
+            pool,
+            rctx.context_type,
+            rctx.context_id,
+            rctx.root_account_id,
+            now,
+        )
+        .await?
+    } else {
+        let fid = parse_numeric_id(&raw_id)?;
+        if let Some((kind, cid)) = ctx_spec {
+            let rctx = match resolve_context(&call, kind, &cid).await? {
+                Ok(c) => c,
+                Err(r) => return Ok(r),
+            };
+            match fdb::active_folder_in_context(pool, rctx.context_type, rctx.context_id, fid)
+                .await?
+            {
+                Some(f) => f,
+                None => return Ok(call.error(ApiError::NotFound)),
+            }
+        } else {
+            match fdb::folder_by_id(pool, fid).await? {
+                Some(f) if f.workflow_state != "deleted" => f,
+                _ => return Ok(call.error(ApiError::NotFound)),
+            }
+        }
+    };
+
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(
+        &call,
+        FilesScope {
+            folders: vec![folder.id],
+            ..FilesScope::default()
+        },
+    )
+    .await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.files.folders[&folder.id], viewer.map(UserId), "read_contents"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    render_single_folder(&call, folder.id, None).await
+}
+
+async fn folder_api_index(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        let pool = call.ctx.app.db.default_pool();
+        let fid = parse_numeric_id(&raw_id)?;
+        let Some(folder) = fdb::folder_by_id(pool, fid).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if folder.workflow_state == "deleted" {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                folders: vec![folder.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        let allowed = perm
+            .ask(|p| {
+                p.grants(
+                    &p.facts.files.folders[&folder.id],
+                    viewer.map(UserId),
+                    "read_contents",
+                )
+            })
+            .await?;
+        if !allowed {
+            return Ok(unauthorized(&call));
+        }
+        let ctx = FileContext::parse(Some(&folder.context_type), Some(folder.context_id));
+        let can_view_hidden = perm
+            .ask(|p| p.can_view_hidden_files(ctx, viewer.map(UserId)))
+            .await?;
+        if can_view_hidden && folder.context_type == "Course" {
+            if fdb::course_blueprint_status(pool, folder.context_id).await?
+                == fdb::BlueprintStatus::Child
+            {
+                return Err(Fallback("blueprint child course folder lock"));
+            }
+        }
+        let sort = if call.params.get("sort_by") == Some("position") {
+            "position"
+        } else {
+            "name"
+        };
+        let search = call.params.get("search_term");
+        let now = call.ctx.clock.now_naive();
+        let all = fdb::list_folders(
+            pool,
+            Some(folder.id),
+            None,
+            can_view_hidden,
+            search,
+            sort,
+            false,
+            now,
+        )
+        .await?;
+        let Some(page) = Page::from_params(&call.params, all.len()) else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let slice = page.slice(&all);
+        let json = render_folder_list(&call, slice, Some(can_view_hidden)).await?;
+        let base_url = format!("{}/api/v1/folders/{}/folders", call.origin, folder.id);
+        let link = page.link_header(&base_url, &call.params);
+        Ok(api::with_link(call.json(json), &link))
+    })
+    .await
+}
+
+async fn folder_list_folders_and_files(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        // Bookmark pagination strings go to Rails; numeric/default pages served by Rust.
+        if let Some(p) = call.params.get("page") {
+            if !p.is_empty() && !p.chars().all(|c| c.is_ascii_digit()) {
+                return Err(Fallback("bookmarked pagination page"));
+            }
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let fid = parse_numeric_id(&raw_id)?;
+        let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
+        if !perm
+            .ask(|p| p.feature_enabled(p.site_admin(), "files_a11y_rewrite"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        let Some(folder) = fdb::folder_by_id(pool, fid).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if folder.workflow_state == "deleted" {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                folders: vec![folder.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        if !perm
+            .ask(|p| {
+                p.grants(
+                    &p.facts.files.folders[&folder.id],
+                    viewer.map(UserId),
+                    "read_contents",
+                )
+            })
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        let ctx = FileContext::parse(Some(&folder.context_type), Some(folder.context_id));
+        let can_view_hidden = perm
+            .ask(|p| p.can_view_hidden_files(ctx, viewer.map(UserId)))
+            .await?;
+        let bp_course = if can_view_hidden && folder.context_type == "Course" {
+            if fdb::course_blueprint_status(pool, folder.context_id).await?
+                != fdb::BlueprintStatus::None
+            {
+                return Err(Fallback("blueprint course folders_and_files"));
+            }
+            Some(folder.context_id)
+        } else {
+            None
+        };
+        let base_url = format!("{}/api/v1/folders/{}/all", call.origin, folder.id);
+        render_combined_folders_and_files(
+            &call,
+            Some(folder.id),
+            None,
+            can_view_hidden,
+            bp_course,
+            &base_url,
+        )
+        .await
+    })
+    .await
+}
+
+async fn course_list_all_folders_and_files(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| list_all_folders_and_files_ctx(call, "Course", cid)).await
+}
+
+async fn group_list_all_folders_and_files(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| list_all_folders_and_files_ctx(call, "Group", gid)).await
+}
+
+async fn user_list_all_folders_and_files(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| list_all_folders_and_files_ctx(call, "User", uid)).await
+}
+
+async fn list_all_folders_and_files_ctx(
+    call: Call,
+    kind: &'static str,
+    raw_cid: String,
+) -> Outcome {
+    if let Some(p) = call.params.get("page") {
+        if !p.is_empty() && !p.chars().all(|c| c.is_ascii_digit()) {
+            return Err(Fallback("bookmarked pagination page"));
+        }
+    }
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    if !perm
+        .ask(|p| p.feature_enabled(p.site_admin(), "files_a11y_rewrite"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    if !perm
+        .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "read_files"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    let can_view_hidden = perm
+        .ask(|p| p.can_view_hidden_files(rctx.file_context(), viewer.map(UserId)))
+        .await?;
+    let pool = call.ctx.app.db.default_pool();
+    if can_view_hidden && rctx.context_type == "Course" {
+        if fdb::course_blueprint_status(pool, rctx.context_id).await? != fdb::BlueprintStatus::None {
+            return Err(Fallback("blueprint course folders_and_files"));
+        }
+    }
+    let base_url = format!(
+        "{}/api/v1/{}/{}/folders_and_files",
+        call.origin,
+        rctx.url_segment(),
+        rctx.context_id
+    );
+    render_combined_folders_and_files(
+        &call,
+        None,
+        Some(&rctx),
+        can_view_hidden,
+        (rctx.context_type == "Course").then_some(rctx.context_id),
+        &base_url,
+    )
+    .await
+}
+
+async fn render_combined_folders_and_files(
+    call: &Call,
+    folder_id: Option<i64>,
+    rctx: Option<&ResolvedContext>,
+    can_view_hidden: bool,
+    bp_course: Option<i64>,
+    base_url: &str,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let sort = call
+        .params
+        .get("sort")
+        .or_else(|| call.params.get("sort_by"))
+        .unwrap_or("name");
+    let desc = call.params.get("order") == Some("desc");
+    let folder_sort_known = matches!(sort, "name" | "updated_at" | "created_at");
+    let folder_desc = desc && folder_sort_known;
+    let search = call.params.get("search_term");
+    let ct_filter = call.params.array("content_types");
+    let ex_ct_filter = call.params.array("exclude_content_types");
+    let category = call.params.get("category");
+    let mut includes = call.params.array("include");
+    if sort == "user" && !includes.iter().any(|s| s == "user") {
+        includes.push("user".into());
+    }
+
+    let ctx_pair = rctx.map(|c| (c.context_type, c.context_id));
+    let folders = fdb::list_folders(
+        pool,
+        folder_id,
+        ctx_pair,
+        can_view_hidden,
+        search,
+        if folder_sort_known { sort } else { "name" },
+        folder_desc,
+        now,
+    )
+    .await?;
+
+    let visible_folder_ids = if folder_id.is_none() && !can_view_hidden {
+        if let Some(c) = rctx {
+            Some(
+                fdb::all_visible_folder_ids(
+                    pool,
+                    c.context_type,
+                    c.context_id,
+                    c.root_account_id,
+                    now,
+                )
+                .await?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let files = fdb::list_files(
+        pool,
+        folder_id,
+        ctx_pair,
+        visible_folder_ids.as_deref(),
+        can_view_hidden,
+        search,
+        &ct_filter,
+        &ex_ct_filter,
+        category,
+        sort,
+        desc,
+        now,
+    )
+    .await?;
+
+    let total = folders.len() + files.len();
+    let per_page = call
+        .params
+        .get("per_page")
+        .map_or(25i64, crate::api::paginate::ruby_to_i)
+        .clamp(1, 100);
+    let page_num: i128 = match call.params.get("page") {
+        None | Some("") => 1,
+        Some(p) => {
+            let n = crate::api::paginate::ruby_to_i(p) as i128;
+            if n < 1 {
+                return Ok(call.error(ApiError::NotFound));
+            }
+            n
+        }
+    };
+    let page = Page {
+        current: page_num,
+        per_page,
+        total: total as i64,
+    };
+    // If there are multiple pages, Rails uses BookmarkedCollection opaque bookmarks in `Link`!
+    // Serve directly when it fits on 1 page; fall back for multi-page bookmark Link headers.
+    if total as i64 > per_page || page_num > 1 {
+        return Err(Fallback("bookmarked collection multi-page Link"));
+    }
+
+    let mut items = Vec::with_capacity(total);
+    if !folders.is_empty() {
+        if let Value::Array(arr) = render_folder_list(call, &folders, Some(can_view_hidden)).await? {
+            items.extend(arr);
+        }
+    }
+    if !files.is_empty() {
+        if let Value::Array(arr) = render_attachment_list(
+            call,
+            &files,
+            Some(can_view_hidden),
+            bp_course,
+            &includes,
+            &[],
+            false,
+        )
+        .await?
+        {
+            items.extend(arr);
+        }
+    }
+
+    let mut resp = call.json(Value::Array(items));
+    if let Ok(hv) = HeaderValue::from_str(&total.to_string()) {
+        resp.headers_mut()
+            .insert(header::HeaderName::from_static("x-total-items"), hv);
+    }
+    let link = page.link_header(base_url, &call.params);
+    Ok(api::with_link(resp, &link))
+}
+
+async fn course_folder_duplicates(
+    State(app): State<AppState>,
+    Path((cid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| folder_duplicates_ctx(call, "Course", cid, id)).await
+}
+
+async fn group_folder_duplicates(
+    State(app): State<AppState>,
+    Path((gid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| folder_duplicates_ctx(call, "Group", gid, id)).await
+}
+
+async fn user_folder_duplicates(
+    State(app): State<AppState>,
+    Path((uid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| folder_duplicates_ctx(call, "User", uid, id)).await
+}
+
+async fn folder_duplicates_ctx(
+    call: Call,
+    kind: &'static str,
+    raw_cid: String,
+    raw_id: String,
+) -> Outcome {
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    let mut perm = FilePerm::load(&call, FilesScope::default()).await?;
+    let flags_ok = perm
+        .ask(|p| {
+            p.feature_enabled(p.site_admin(), "files_a11y_rewrite")
+                && p.feature_enabled(p.site_admin(), "files_a11y_folder_duplicates")
+        })
+        .await?;
+    if !flags_ok {
+        return Ok(unauthorized(&call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let fid = parse_numeric_id(&raw_id)?;
+    let Some(folder) = fdb::folder_by_id(pool, fid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if folder.context_type != rctx.context_type || folder.context_id != rctx.context_id {
+        return Ok(unauthorized(&call));
+    }
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(
+        &call,
+        FilesScope {
+            folders: vec![folder.id],
+            ..FilesScope::default()
+        },
+    )
+    .await?;
+    if !perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.files.folders[&folder.id],
+                viewer.map(UserId),
+                "read_contents",
+            )
+        })
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    let dups = fdb::duplicate_folders(pool, &folder).await?;
+    let json = render_folder_list(&call, &dups, None).await?;
+    Ok(call.json(json!({ "duplicates": json })))
+}
+
+async fn course_resolve_path_root(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| resolve_path_ctx(call, "Course", cid, None)).await
+}
+
+async fn course_resolve_path(
+    State(app): State<AppState>,
+    Path((cid, full_path)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| resolve_path_ctx(call, "Course", cid, Some(full_path))).await
+}
+
+async fn group_resolve_path_root(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| resolve_path_ctx(call, "Group", gid, None)).await
+}
+
+async fn group_resolve_path(
+    State(app): State<AppState>,
+    Path((gid, full_path)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| resolve_path_ctx(call, "Group", gid, Some(full_path))).await
+}
+
+async fn user_resolve_path_root(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| resolve_path_ctx(call, "User", uid, None)).await
+}
+
+async fn user_resolve_path(
+    State(app): State<AppState>,
+    Path((uid, full_path)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| resolve_path_ctx(call, "User", uid, Some(full_path))).await
+}
+
+async fn resolve_path_ctx(
+    call: Call,
+    kind: &'static str,
+    raw_cid: String,
+    full_path: Option<String>,
+) -> Outcome {
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.file_context_grants_any(
+                rctx.file_context(),
+                viewer.map(UserId),
+                &[
+                    "read_files",
+                    "manage_files_add",
+                    "manage_files_edit",
+                    "manage_files_delete",
+                ],
+            )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    let can_view_hidden = perm
+        .ask(|p| p.can_view_hidden_files(rctx.file_context(), viewer.map(UserId)))
+        .await?;
+    let components: Vec<String> = match full_path {
+        Some(p) if !p.is_empty() => p
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .map(percent_decode)
+            .collect(),
+        _ => vec![],
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let Some(folders) = fdb::resolve_folder_path(
+        pool,
+        rctx.context_type,
+        rctx.context_id,
+        rctx.root_account_id,
+        &components,
+        can_view_hidden,
+        now,
+    )
+    .await?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let json = render_folder_list(&call, &folders, Some(can_view_hidden)).await?;
+    Ok(call.json(json))
+}
+
+async fn course_list_all_folders(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| list_all_folders_ctx(call, "Course", cid)).await
+}
+
+async fn group_list_all_folders(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| list_all_folders_ctx(call, "Group", gid)).await
+}
+
+async fn user_list_all_folders(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| list_all_folders_ctx(call, "User", uid)).await
+}
+
+async fn list_all_folders_ctx(call: Call, kind: &'static str, raw_cid: String) -> Outcome {
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    if !perm
+        .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "read_files"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    let can_view_hidden = perm
+        .ask(|p| p.can_view_hidden_files(rctx.file_context(), viewer.map(UserId)))
+        .await?;
+    let sort = if call.params.get("sort_by") == Some("position") {
+        "position"
+    } else {
+        "name"
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let all = fdb::list_folders(
+        pool,
+        None,
+        Some((rctx.context_type, rctx.context_id)),
+        can_view_hidden,
+        call.params.get("search_term"),
+        sort,
+        false,
+        now,
+    )
+    .await?;
+    let Some(page) = Page::from_params(&call.params, all.len()) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let slice = page.slice(&all);
+    let json = render_folder_list(&call, slice, Some(can_view_hidden)).await?;
+    let base_url = format!(
+        "{}/api/v1/{}/{}/folders",
+        call.origin,
+        rctx.url_segment(),
+        rctx.context_id
+    );
+    let link = page.link_header(&base_url, &call.params);
+    Ok(api::with_link(call.json(json), &link))
+}
+
+async fn subfolder_create(
+    State(app): State<AppState>,
+    Path(folder_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| folder_create_action(call, Some(folder_id), None)).await
+}
+
+async fn course_folder_create(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| folder_create_action(call, None, Some(("Course", cid)))).await
+}
+
+async fn group_folder_create(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| folder_create_action(call, None, Some(("Group", gid)))).await
+}
+
+async fn user_folder_create(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| folder_create_action(call, None, Some(("User", uid)))).await
+}
+
+async fn account_folder_create(
+    State(app): State<AppState>,
+    Path(aid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| folder_create_action(call, None, Some(("Account", aid)))).await
+}
+
+async fn folder_create_action(
+    call: Call,
+    route_folder_id: Option<String>,
+    ctx_spec: Option<(&'static str, String)>,
+) -> Outcome {
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    if call.params.get("source_folder_id").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("folder create with source_folder_id"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let viewer = viewer_id(&call);
+
+    let (rctx, mut parent_folder) = if let Some(ref fid_raw) = route_folder_id {
+        let fid = parse_numeric_id(fid_raw)?;
+        let Some(pf) = fdb::folder_by_id(pool, fid).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let kind: &'static str = match pf.context_type.as_str() {
+            "Course" => "Course",
+            "Group" => "Group",
+            "User" => "User",
+            "Account" => "Account",
+            _ => return Err(Fallback("unsupported folder context")),
+        };
+        let rctx = match resolve_context(&call, kind, &pf.context_id.to_string()).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        (rctx, Some(pf))
+    } else if let Some((kind, cid)) = ctx_spec {
+        let rctx = match resolve_context(&call, kind, &cid).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        (rctx, None)
+    } else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let pfp = call.params.get("parent_folder_path");
+    let pfid = call.params.get("parent_folder_id");
+    if (route_folder_id.is_some() && (pfp.is_some() || pfid.is_some()))
+        || (pfp.is_some() && pfid.is_some())
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Can't set folder path and folder id" }),
+        )));
+    }
+
+    if route_folder_id.is_none() {
+        if let Some(pid_raw) = pfid {
+            let pid = parse_numeric_id(pid_raw)?;
+            let Some(pf) = fdb::active_folder_in_context(
+                pool,
+                rctx.context_type,
+                rctx.context_id,
+                pid,
+            )
+            .await?
+            else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            parent_folder = Some(pf);
+        } else if let Some(path) = pfp {
+            let root = fdb::get_or_create_root_folder(
+                pool,
+                rctx.context_type,
+                rctx.context_id,
+                rctx.root_account_id,
+                now,
+            )
+            .await?;
+            let mut perm = FilePerm::load(
+                &call,
+                FilesScope {
+                    folders: vec![root.id],
+                    ..FilesScope::default()
+                },
+            )
+            .await?;
+            if !perm
+                .ask(|p| p.grants(&p.facts.files.folders[&root.id], viewer.map(UserId), "create"))
+                .await?
+            {
+                return Ok(unauthorized(&call));
+            }
+            parent_folder = Some(
+                fdb::assert_folder_path(
+                    pool,
+                    rctx.context_type,
+                    rctx.context_id,
+                    rctx.root_account_id,
+                    path,
+                    now,
+                )
+                .await?,
+            );
+        }
+    }
+
+    if let Some(ref pf) = parent_folder {
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                folders: vec![pf.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        if !perm
+            .ask(|p| {
+                p.grants(
+                    &p.facts.files.folders[&pf.id],
+                    viewer.map(UserId),
+                    "manage_contents",
+                )
+            })
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+    }
+
+    // Authorize `:create` on context (`Folder#set_policy`: `!for_submissions? && context.grants_right?(:manage_files_add)`).
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    if !perm
+        .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_add"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    let parent = match parent_folder {
+        Some(pf) if pf.context_type == rctx.context_type && pf.context_id == rctx.context_id => pf,
+        _ => {
+            fdb::get_or_create_unfiled_folder(
+                pool,
+                rctx.context_type,
+                rctx.context_id,
+                rctx.root_account_id,
+                now,
+            )
+            .await?
+        }
+    };
+
+    let raw_name = call.params.get("name").unwrap_or("").trim();
+    if raw_name.chars().count() > 255 {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "name": ["is too long (maximum is 255 characters)"] }),
+        )));
+    }
+    let clean_name = if raw_name.is_empty() {
+        "New Folder".to_string()
+    } else {
+        raw_name.replace('/', "_")
+    };
+    let final_name = fdb::deduplicate_folder_name(pool, parent.id, &clean_name, None).await?;
+    let full_name = format!(
+        "{}/{final_name}",
+        parent.full_name.as_deref().unwrap_or("")
+    );
+
+    let mut locked = call.params.boolean("locked");
+    let ws = if call.params.get("just_hide") == Some("1") {
+        locked = false;
+        "hidden"
+    } else if call.params.has("hidden") {
+        if call.params.boolean("hidden") {
+            "hidden"
+        } else {
+            "visible"
+        }
+    } else if parent.workflow_state == "hidden" {
+        "hidden"
+    } else {
+        "visible"
+    };
+
+    let lock_at = parse_optional_datetime(call.params.get("lock_at"))?;
+    let unlock_at = parse_optional_datetime(call.params.get("unlock_at"))?;
+    let position = match call.params.get("position").and_then(|s| s.parse::<i32>().ok()) {
+        Some(p) => p,
+        None => fdb::next_folder_position(pool, parent.id).await?,
+    };
+
+    let created_id = fdb::insert_folder(
+        pool,
+        &final_name,
+        &full_name,
+        rctx.context_type,
+        rctx.context_id,
+        parent.id,
+        ws,
+        locked,
+        lock_at,
+        unlock_at,
+        position,
+        rctx.root_account_id,
+        now,
+    )
+    .await?;
+
+    render_single_folder(&call, created_id, None).await
+}
+
+async fn folder_update(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let fid = parse_numeric_id(&raw_id)?;
+        let Some(folder) = fdb::folder_by_id(pool, fid).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                folders: vec![folder.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        if !perm
+            .ask(|p| p.grants(&p.facts.files.folders[&folder.id], viewer.map(UserId), "update"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+
+        let mut new_parent_id = folder.parent_folder_id;
+        if let Some(pid_raw) = call.params.get("parent_folder_id").filter(|s| !s.is_empty()) {
+            let pid = parse_numeric_id(pid_raw)?;
+            let Some(pf) = fdb::active_folder_in_context(
+                pool,
+                &folder.context_type,
+                folder.context_id,
+                pid,
+            )
+            .await?
+            else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            let mut pperm = FilePerm::load(
+                &call,
+                FilesScope {
+                    folders: vec![pf.id],
+                    ..FilesScope::default()
+                },
+            )
+            .await?;
+            if !pperm
+                .ask(|p| {
+                    p.grants(
+                        &p.facts.files.folders[&pf.id],
+                        viewer.map(UserId),
+                        "manage_contents",
+                    )
+                })
+                .await?
+            {
+                return Ok(unauthorized(&call));
+            }
+            if fdb::would_recurse_folder(pool, folder.id, pf.id).await? {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "parent_folder_id": ["A folder cannot be the parent of itself"] }),
+                )));
+            }
+            new_parent_id = Some(pf.id);
+        }
+
+        let mut new_name = folder.name.clone().unwrap_or_default();
+        if let Some(n) = call.params.get("name") {
+            let trimmed = n.trim();
+            if trimmed.chars().count() > 255 {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "name": ["is too long (maximum is 255 characters)"] }),
+                )));
+            }
+            if new_parent_id.is_none() && trimmed != fdb::root_folder_name(&folder.context_type) {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "name": ["Root folder name cannot be changed"] }),
+                )));
+            }
+            new_name = if trimmed.is_empty() {
+                "New Folder".into()
+            } else {
+                trimmed.replace('/', "_")
+            };
+        }
+
+        let mut locked = folder.locked.unwrap_or(false);
+        let mut ws = folder.workflow_state.clone();
+        if call.params.get("just_hide") == Some("1") {
+            locked = false;
+            ws = "hidden".into();
+        } else {
+            if call.params.has("locked") {
+                locked = call.params.boolean("locked");
+            }
+            if call.params.has("hidden") {
+                ws = if call.params.boolean("hidden") {
+                    "hidden".into()
+                } else {
+                    "visible".into()
+                };
+            }
+        }
+        let lock_at = if call.params.has("lock_at") {
+            parse_optional_datetime(call.params.get("lock_at"))?
+        } else {
+            folder.lock_at
+        };
+        let unlock_at = if call.params.has("unlock_at") {
+            parse_optional_datetime(call.params.get("unlock_at"))?
+        } else {
+            folder.unlock_at
+        };
+        let position = if let Some(p) = call.params.get("position").and_then(|s| s.parse::<i32>().ok()) {
+            Some(p)
+        } else {
+            folder.position
+        };
+
+        let (final_name, full_name) = if let Some(pid) = new_parent_id {
+            let dedup = fdb::deduplicate_folder_name(pool, pid, &new_name, Some(folder.id)).await?;
+            let p_full = fdb::folder_by_id(pool, pid)
+                .await?
+                .and_then(|f| f.full_name)
+                .unwrap_or_default();
+            let fn_str = format!("{p_full}/{dedup}");
+            (dedup, fn_str)
+        } else {
+            (new_name.clone(), new_name)
+        };
+
+        let now = call.ctx.clock.now_naive();
+        fdb::update_folder(
+            pool,
+            folder.id,
+            &final_name,
+            &full_name,
+            new_parent_id,
+            &ws,
+            locked,
+            lock_at,
+            unlock_at,
+            position,
+            now,
+        )
+        .await?;
+
+        if folder.full_name.as_deref() != Some(full_name.as_str()) {
+            fdb::update_subfolder_full_names(pool, folder.id, &full_name, now).await?;
+        }
+        render_single_folder(&call, folder.id, None).await
+    })
+    .await
+}
+
+async fn folder_api_destroy(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let fid = parse_numeric_id(&raw_id)?;
+        let Some(folder) = fdb::folder_by_id(pool, fid).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                folders: vec![folder.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        if !perm
+            .ask(|p| p.grants(&p.facts.files.folders[&folder.id], viewer.map(UserId), "delete"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        if folder.parent_folder_id.is_none() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "Can't delete the root folder" }),
+            )));
+        }
+        if folder.context_type == "Course"
+            && fdb::course_blueprint_status(pool, folder.context_id).await?
+                == fdb::BlueprintStatus::Child
+        {
+            return Err(Fallback("blueprint child folder destroy"));
+        }
+        if fdb::folder_has_contents(pool, folder.id).await?
+            && call.params.get("force") != Some("true")
+        {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "Can't delete a folder with content" }),
+            )));
+        }
+        let now = call.ctx.clock.now_naive();
+        fdb::soft_delete_folder_tree(pool, folder.id, now).await?;
+        render_single_folder(&call, folder.id, None).await
+    })
+    .await
+}
+
+async fn folder_create_file(
+    State(app): State<AppState>,
+    Path(raw_fid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+        let pool = call.ctx.app.db.default_pool();
+        let fid = parse_numeric_id(&raw_fid)?;
+        let Some(folder) = fdb::folder_by_id(pool, fid).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let kind: &'static str = match folder.context_type.as_str() {
+            "Course" => "Course",
+            "Group" => "Group",
+            "User" => "User",
+            "Account" => "Account",
+            _ => return Err(Fallback("unsupported folder context")),
+        };
+        let rctx = match resolve_context(&call, kind, &folder.context_id.to_string()).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+        // `Attachment#set_policy`: `:create` is `context.grants_right?(:manage_files_add)`
+        if !perm
+            .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_add"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+
+        // Inject `parent_folder_id = folder.id` just as `FoldersController#create_file` does.
+        let mut qs = format!("parent_folder_id={}", folder.id);
+        let existing = call.params.to_query(&["parent_folder_id"]);
+        if !existing.is_empty() {
+            qs.push('&');
+            qs.push_str(&existing);
+        }
+        // Build merged params preserving all body/query keys plus parent_folder_id
+        let mut merged = call.params.clone();
+        merged = merged.with_form(format!("parent_folder_id={}", folder.id).as_bytes());
+        let outcome = file_store::preflight(
+            &call,
+            &store,
+            &PreflightOpts {
+                context_type: rctx.context_type,
+                context_id: rctx.context_id,
+                root_account_id: rctx.root_account_id,
+                user_id: viewer,
+                default_folder_id: Some(folder.id),
+                check_quota: true,
+                temporary: false,
+                file_param: None,
+                usage_rights_required: rctx.usage_rights_required,
+            },
+            Some(&merged),
+        )
+        .await?;
+        Ok(outcome.response)
+    })
+    .await
+}
+
+async fn folder_copy_file(
+    State(app): State<AppState>,
+    Path(raw_dest): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let Some(src_raw) = call.params.get("source_file_id").filter(|s| !s.is_empty()) else {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "source_file_id must be provided" }),
+            )));
+        };
+        let dest_id = parse_numeric_id(&raw_dest)?;
+        let src_id = parse_numeric_id(src_raw)?;
+        let pool = call.ctx.app.db.default_pool();
+        let Some(dest_folder) = fdb::folder_by_id(pool, dest_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                folders: vec![dest_folder.id],
+                attachments: vec![src_id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        if !perm
+            .ask(|p| {
+                p.grants(
+                    &p.facts.files.folders[&dest_folder.id],
+                    viewer.map(UserId),
+                    "manage_contents",
+                )
+            })
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        let Some(src) = fdb::attachment_by_id(pool, src_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if !perm
+            .ask(|p| {
+                p.grants(
+                    &p.facts.files.attachments[&src.id],
+                    viewer.map(UserId),
+                    "download",
+                )
+            })
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        let dest_ctx = FileContext::parse(Some(&dest_folder.context_type), Some(dest_folder.context_id));
+        if !perm
+            .ask(|p| p.file_context_grants(dest_ctx, viewer.map(UserId), "manage_files_add"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        let on_dup = call.params.get("on_duplicate").filter(|s| !s.is_empty());
+        if let Some(od) = on_dup {
+            if !matches!(od, "overwrite" | "rename") {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": "on_duplicate must be 'overwrite' or 'rename'" }),
+                )));
+            }
+        }
+        let dname = src
+            .display_name
+            .as_deref()
+            .or(src.filename.as_deref())
+            .unwrap_or("File");
+        if on_dup.is_none()
+            && fdb::active_display_name_exists(pool, dest_folder.id, dname, None).await?
+        {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::CONFLICT,
+                json!({ "message": "file already exists; set on_duplicate to 'rename' or 'overwrite'" }),
+            )));
+        }
+        let now = call.ctx.clock.now_naive();
+        let new_uuid = file_store::generate_uuid();
+        let pos = fdb::next_attachment_position(pool, dest_folder.id).await?;
+        let new_att = fdb::copy_attachment_row(
+            pool,
+            &dest_folder,
+            &src,
+            viewer,
+            dname,
+            &new_uuid,
+            pos,
+            now,
+        )
+        .await?;
+
+        let custom_name = if on_dup == Some("rename") {
+            call.params.get("name").filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let final_att = file_store::handle_duplicates(
+            pool,
+            &new_att,
+            if on_dup == Some("overwrite") {
+                "overwrite"
+            } else {
+                "rename"
+            },
+            custom_name,
+            now,
+        )
+        .await?;
+        render_single_attachment(&call, final_att.id, None, None, &[], true, false, None).await
+    })
+    .await
+}
+
+async fn course_media_folder(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| media_folder_ctx(call, "Course", cid)).await
+}
+
+async fn group_media_folder(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| media_folder_ctx(call, "Group", gid)).await
+}
+
+async fn media_folder_ctx(call: Call, kind: &'static str, raw_cid: String) -> Outcome {
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    let viewer = viewer_id(&call).unwrap();
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    if !perm
+        .ask(|p| p.file_context_grants(rctx.file_context(), Some(UserId(viewer)), "read_files"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    let can_manage = perm
+        .ask(|p| {
+            p.file_context_grants_any(
+                rctx.file_context(),
+                Some(UserId(viewer)),
+                &["manage_files_add", "manage_files_edit", "manage_files_delete"],
+            )
+        })
+        .await?;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let folder = if can_manage {
+        fdb::get_or_create_unique_folder(
+            pool,
+            rctx.context_type,
+            rctx.context_id,
+            rctx.root_account_id,
+            "media",
+            "Uploaded Media",
+            now,
+        )
+        .await?
+    } else {
+        fdb::get_or_create_unique_folder(pool, "User", viewer, 0, "media", "Uploaded Media", now)
+            .await?
+    };
+    render_single_folder(&call, folder.id, None).await
+}
+
+async fn course_icon_maker_folder(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let rctx = match resolve_context(&call, "Course", &cid).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+        let can_manage = perm
+            .ask(|p| {
+                p.file_context_grants_any(
+                    rctx.file_context(),
+                    viewer.map(UserId),
+                    &["manage_files_add", "manage_files_edit", "manage_files_delete"],
+                )
+            })
+            .await?;
+        if !can_manage {
+            return Ok(StatusCode::NO_CONTENT.into_empty());
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let now = call.ctx.clock.now_naive();
+        let folder = fdb::get_or_create_unique_folder(
+            pool,
+            "Course",
+            rctx.context_id,
+            rctx.root_account_id,
+            "icon maker icons",
+            "Icon Maker Icons",
+            now,
+        )
+        .await?;
+        render_single_folder(&call, folder.id, None).await
+    })
+    .await
+}
+
+// ===========================================================================
+// 2. Files API handlers
+// ===========================================================================
+
+async fn folder_files_index(
+    State(app): State<AppState>,
+    Path(raw_fid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| files_api_index(call, Some(raw_fid), None)).await
+}
+
+async fn course_files_index(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| files_api_index(call, None, Some(("Course", cid)))).await
+}
+
+async fn group_files_index(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| files_api_index(call, None, Some(("Group", gid)))).await
+}
+
+async fn user_files_index(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| files_api_index(call, None, Some(("User", uid)))).await
+}
+
+async fn files_api_index(
+    call: Call,
+    raw_fid: Option<String>,
+    ctx_spec: Option<(&'static str, String)>,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let viewer = viewer_id(&call);
+
+    let (folder, rctx) = if let Some((kind, cid)) = ctx_spec {
+        let rctx = match resolve_context(&call, kind, &cid).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        let root = fdb::get_or_create_root_folder(
+            pool,
+            rctx.context_type,
+            rctx.context_id,
+            rctx.root_account_id,
+            now,
+        )
+        .await?;
+        (root, Some(rctx))
+    } else if let Some(fid_raw) = raw_fid {
+        let fid = match verify_api_id(&fid_raw)? {
+            Ok(id) => id,
+            Err(r) => return Ok(r),
+        };
+        let Some(f) = fdb::folder_by_id(pool, fid).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        (f, None)
+    } else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let mut perm = FilePerm::load(
+        &call,
+        FilesScope {
+            folders: vec![folder.id],
+            ..FilesScope::default()
+        },
+    )
+    .await?;
+    if !perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.files.folders[&folder.id],
+                viewer.map(UserId),
+                "read_contents",
+            )
+        })
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    let ctx = FileContext::parse(Some(&folder.context_type), Some(folder.context_id));
+    let can_view_hidden = perm
+        .ask(|p| p.can_view_hidden_files(ctx, viewer.map(UserId)))
+        .await?;
+
+    let sort = call
+        .params
+        .get("sort")
+        .or_else(|| call.params.get("sort_by"))
+        .unwrap_or("name");
+    let desc = call.params.get("order") == Some("desc");
+    let mut includes = call.params.array("include");
+    if sort == "user" && !includes.iter().any(|s| s == "user") {
+        includes.push("user".into());
+    }
+    let only = call.params.array("only");
+    let omit_verifier = !call.params.boolean("use_verifiers");
+
+    let (files, base_url) = if let Some(ref c) = rctx {
+        let visible_fids = if can_view_hidden {
+            None
+        } else {
+            Some(
+                fdb::all_visible_folder_ids(
+                    pool,
+                    c.context_type,
+                    c.context_id,
+                    c.root_account_id,
+                    now,
+                )
+                .await?,
+            )
+        };
+        let list = fdb::list_files(
+            pool,
+            None,
+            Some((c.context_type, c.context_id)),
+            visible_fids.as_deref(),
+            can_view_hidden,
+            call.params.get("search_term"),
+            &call.params.array("content_types"),
+            &call.params.array("exclude_content_types"),
+            call.params.get("category"),
+            sort,
+            desc,
+            now,
+        )
+        .await?;
+        let url = format!(
+            "{}/api/v1/{}/{}/files",
+            call.origin,
+            c.url_segment(),
+            c.context_id
+        );
+        (list, url)
+    } else {
+        let list = fdb::list_files(
+            pool,
+            Some(folder.id),
+            None,
+            None,
+            can_view_hidden,
+            call.params.get("search_term"),
+            &call.params.array("content_types"),
+            &call.params.array("exclude_content_types"),
+            call.params.get("category"),
+            sort,
+            desc,
+            now,
+        )
+        .await?;
+        let url = format!("{}/api/v1/folders/{}/files", call.origin, folder.id);
+        (list, url)
+    };
+
+    // Differentiated files (`only_visible_to_overrides`) falls back to Rails.
+    if !can_view_hidden && files.iter().any(|f| f.only_visible_to_overrides) {
+        return Err(Fallback("differentiated files visibility"));
+    }
+
+    let Some(page) = Page::from_params(&call.params, files.len()) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let slice = page.slice(&files);
+    let bp_course = if can_view_hidden && folder.context_type == "Course" {
+        Some(folder.context_id)
+    } else {
+        None
+    };
+    let json = render_attachment_list(
+        &call,
+        slice,
+        Some(can_view_hidden),
+        bp_course,
+        &includes,
+        &only,
+        omit_verifier,
+    )
+    .await?;
+    let link = page.link_header(&base_url, &call.params);
+    Ok(api::with_link(call.json(json), &link))
+}
+
+async fn course_files_quota(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| files_api_quota(call, "Course", cid)).await
+}
+
+async fn group_files_quota(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| files_api_quota(call, "Group", gid)).await
+}
+
+async fn user_files_quota(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| files_api_quota(call, "User", uid)).await
+}
+
+async fn files_api_quota(call: Call, kind: &'static str, raw_cid: String) -> Outcome {
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let permitted = perm
+        .ask(|p| {
+            let u = viewer.map(UserId);
+            if rctx.context_type == "User"
+                && p.file_context_grants_any(
+                    FileContext::Account(domain_root),
+                    u,
+                    &["manage_files_add", "manage_files_edit", "manage_files_delete"],
+                )
+            {
+                return true;
+            }
+            // `@context.attachments.build` has :create/:update/:delete via manage_files_* on context
+            p.file_context_grants_any(
+                rctx.file_context(),
+                u,
+                &["manage_files_add", "manage_files_edit", "manage_files_delete"],
+            )
+        })
+        .await?;
+    if !permitted {
+        return Ok(unauthorized(&call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+    let (quota, quota_used) =
+        fdb::get_quota(pool, rctx.context_type, rctx.context_id, site_admin).await?;
+    Ok(call.json(json!({ "quota": quota, "quota_used": quota_used })))
+}
+
+async fn files_api_show(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| file_show_action(call, None, raw_id)).await
+}
+
+async fn course_file_show(
+    State(app): State<AppState>,
+    Path((cid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| file_show_action(call, Some(("Course", cid)), id)).await
+}
+
+async fn user_file_show(
+    State(app): State<AppState>,
+    Path((uid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| file_show_action(call, Some(("User", uid)), id)).await
+}
+
+async fn file_show_action(
+    call: Call,
+    ctx_spec: Option<(&'static str, String)>,
+    raw_id: String,
+) -> Outcome {
+    let id = match verify_api_id(&raw_id)? {
+        Ok(id) => id,
+        Err(r) => return Ok(r),
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let rctx = match ctx_spec {
+        Some((kind, cid)) => match resolve_context(&call, kind, &cid).await? {
+            Ok(c) => Some(c),
+            Err(r) => return Ok(r),
+        },
+        None => None,
+    };
+
+    let mut att = if let Some(ref c) = rctx {
+        fdb::attachment_by_id(pool, id)
+            .await?
+            .filter(|a| {
+                a.context_type.as_deref() == Some(c.context_type)
+                    && a.context_id == Some(c.context_id)
+                    && a.file_state.as_deref() != Some("deleted")
+            })
+    } else {
+        fdb::attachment_by_id(pool, id)
+            .await?
+            .filter(|a| a.file_state.as_deref() != Some("deleted"))
+    };
+
+    if att.is_none() {
+        if let (Some(rct), Some(rcid_s)) = (
+            call.params.get("replacement_chain_context_type"),
+            call.params.get("replacement_chain_context_id"),
+        ) {
+            let ct = match rct {
+                "course" | "Course" => Some("Course"),
+                "account" | "Account" => Some("Account"),
+                _ => None,
+            };
+            if let (Some(ct), Ok(rcid)) = (ct, parse_numeric_id(rcid_s)) {
+                att = fdb::attachment_or_replacement(pool, ct, rcid, id)
+                    .await?
+                    .filter(|a| a.file_state.as_deref() == Some("available"));
+            }
+        }
+    }
+
+    let Some(att) = att else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let viewer = viewer_id(&call);
+    let verifier = call.params.get("verifier");
+    let location = call.params.get("location");
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let mut perm = FilePerm::load(
+        &call,
+        FilesScope {
+            attachments: vec![att.id],
+            ..FilesScope::default()
+        },
+    )
+    .await?;
+    let now = call.ctx.clock.now_naive();
+    let allowed = check_attachment_access(
+        pool,
+        &mut perm,
+        &att,
+        viewer,
+        verifier,
+        location,
+        "read",
+        domain_root,
+        now,
+    )
+    .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let includes = call.params.array("include");
+    let omit_verifier = !call.params.boolean("use_verifiers");
+    let bp_course = if includes.iter().any(|s| s == "blueprint_course_status") {
+        if att.context_type.as_deref() == Some("Course") {
+            att.context_id
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    render_single_attachment(
+        &call,
+        att.id,
+        verifier,
+        location,
+        &includes,
+        omit_verifier,
+        true,
+        bp_course,
+    )
+    .await
+}
+
+async fn files_api_update(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let id = match verify_api_id(&raw_id)? {
+            Ok(id) => id,
+            Err(r) => return Ok(r),
+        };
+        if call.params.has("estimated_duration_attributes") {
+            return Err(Fallback("update estimated_duration_attributes"));
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                attachments: vec![att.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        if !perm
+            .ask(|p| p.grants(&p.facts.files.attachments[&att.id], viewer.map(UserId), "update"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+
+        let mut new_folder_id = att.folder_id;
+        if let Some(pid_raw) = call.params.get("parent_folder_id").filter(|s| !s.is_empty()) {
+            let (Some(ct), Some(cid)) = (att.context_type.as_deref(), att.context_id) else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            let pid = parse_numeric_id(pid_raw)?;
+            let Some(folder) = fdb::active_folder_in_context(pool, ct, cid, pid).await? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            let mut fperm = FilePerm::load(
+                &call,
+                FilesScope {
+                    folders: vec![folder.id],
+                    ..FilesScope::default()
+                },
+            )
+            .await?;
+            if !fperm
+                .ask(|p| {
+                    p.grants(
+                        &p.facts.files.folders[&folder.id],
+                        viewer.map(UserId),
+                        "update",
+                    )
+                })
+                .await?
+            {
+                return Ok(unauthorized(&call));
+            }
+            new_folder_id = Some(folder.id);
+        }
+
+        let mut new_display_name = att.display_name.clone().unwrap_or_default();
+        if let Some(n) = call.params.get("name") {
+            // `params[:name].truncate(255)` (Rails truncate puts "..." at end if >255)
+            new_display_name = if n.chars().count() > 255 {
+                let prefix: String = n.chars().take(252).collect();
+                format!("{prefix}...")
+            } else {
+                n.to_string()
+            };
+        }
+        let lock_at = if call.params.has("lock_at") {
+            parse_optional_datetime(call.params.get("lock_at"))?
+        } else {
+            att.lock_at
+        };
+        let unlock_at = if call.params.has("unlock_at") {
+            parse_optional_datetime(call.params.get("unlock_at"))?
+        } else {
+            att.unlock_at
+        };
+        let old_locked = att.locked.unwrap_or(false);
+        let mut locked = if call.params.has("locked") {
+            call.params.boolean("locked")
+        } else {
+            old_locked
+        };
+        let file_state = if call.params.has("hidden") {
+            if call.params.boolean("hidden") {
+                "hidden".to_string()
+            } else {
+                "available".to_string()
+            }
+        } else {
+            att.file_state.clone().unwrap_or_else(|| "available".into())
+        };
+        let visibility_level = if let Some(vl) = call.params.get("visibility_level") {
+            if !matches!(vl, "inherit" | "context" | "institution" | "public") {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "visibility_level": ["is not included in the list"] }),
+                )));
+            }
+            vl.to_string()
+        } else {
+            att.visibility_level.clone()
+        };
+
+        let ur_required = match (att.context_type.as_deref(), att.context_id) {
+            (Some("Course"), Some(cid)) => {
+                if let Some(c) = fdb::find_course(pool, cid).await? {
+                    course_usage_rights_required(pool, &c).await?
+                } else {
+                    false
+                }
+            }
+            (Some("Group"), Some(gid)) => {
+                if let Some(g) = fdb::find_group(pool, gid).await? {
+                    if g.context_type == "Course" {
+                        if let Some(c) = fdb::find_course(pool, g.context_id).await? {
+                            let req = course_usage_rights_required(pool, &c).await?;
+                            if req {
+                                locked = att.usage_rights_id.is_none();
+                            }
+                            req
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+
+        if !locked && locked != old_locked && att.usage_rights_id.is_none() && ur_required {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "This file must have usage_rights set before it can be published." }),
+            )));
+        }
+
+        let folder_or_name_changed =
+            new_folder_id != att.folder_id || Some(new_display_name.as_str()) != att.display_name.as_deref();
+        let mut on_dup_mode = None;
+        if folder_or_name_changed {
+            if let Some(fid) = new_folder_id {
+                if fdb::active_display_name_exists(pool, fid, &new_display_name, Some(att.id))
+                    .await?
+                {
+                    match call.params.get("on_duplicate") {
+                        Some("overwrite") => on_dup_mode = Some("overwrite"),
+                        Some("rename") => on_dup_mode = Some("rename"),
+                        _ => {
+                            return Ok(call.error(ApiError::Json(
+                                StatusCode::CONFLICT,
+                                json!({ "message": "file already exists; use on_duplicate='overwrite' or 'rename'" }),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        let now = call.ctx.clock.now_naive();
+        let updated = fdb::update_attachment_metadata(
+            pool,
+            att.id,
+            new_folder_id,
+            &new_display_name,
+            lock_at,
+            unlock_at,
+            locked,
+            &file_state,
+            &visibility_level,
+            now,
+        )
+        .await?;
+
+        if let Some(mode) = on_dup_mode {
+            file_store::handle_duplicates(pool, &updated, mode, None, now).await?;
+        }
+        render_single_attachment(
+            &call,
+            att.id,
+            call.params.get("verifier"),
+            None,
+            &[],
+            true,
+            false,
+            None,
+        )
+        .await
+    })
+    .await
+}
+
+async fn files_destroy(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        if call.params.boolean("replace") {
+            return Err(Fallback("file destroy with replace=true"));
+        }
+        let id = match verify_api_id(&raw_id)? {
+            Ok(id) => id,
+            Err(r) => return Ok(r),
+        };
+        let pool = call.ctx.app.db.default_pool();
+        let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                attachments: vec![att.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        let can_delete = perm
+            .ask(|p| p.grants(&p.facts.files.attachments[&att.id], viewer.map(UserId), "delete"))
+            .await?;
+        if !can_delete {
+            if perm.facts.files.submission_associated_attachments.contains(&att.id) {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::FORBIDDEN,
+                    json!({ "message": "Cannot delete a file that has been submitted as part of an assignment" }),
+                )));
+            }
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNAUTHORIZED,
+                json!({ "message": "Unauthorized to delete this file" }),
+            )));
+        }
+        if let Some(ref mid) = att.migration_id {
+            if mid.starts_with("mc_") {
+                if fdb::attachment_master_restrictions(pool, mid).await?.is_some() {
+                    return Err(Fallback("blueprint restricted file destroy"));
+                }
+            }
+        }
+        let now = call.ctx.clock.now_naive();
+        fdb::soft_delete_attachment(pool, att.id, now).await?;
+        render_single_attachment(&call, att.id, None, None, &[], true, false, None).await
+    })
+    .await
+}
+
+async fn files_create_success(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        let id = match verify_api_id(&raw_id)? {
+            Ok(id) => id,
+            Err(r) => return Ok(r),
+        };
+        file_store::complete_upload(call, id).await
+    })
+    .await
+}
+
+async fn files_api_capture(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, |_call| async move {
+        // InstFS is disabled in this setup, so `FilesController#api_capture` returns 404 empty.
+        Ok(StatusCode::NOT_FOUND.into_empty())
+    })
+    .await
+}
+
+async fn files_create_pending(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+        let Some(ctx_code) = call.params.get("attachment[context_code]") else {
+            return Err(Fallback("create_pending missing context_code"));
+        };
+        let intent = call.params.get("attachment[intent]");
+        let asset_string = call.params.get("attachment[asset_string]");
+        if asset_string.is_some() || !matches!(intent, None | Some("upload")) {
+            return Err(Fallback("create_pending non-upload intent"));
+        }
+        let Some((prefix, raw_cid)) = ctx_code.split_once('_') else {
+            return Err(Fallback("create_pending invalid context_code"));
+        };
+        let kind: &'static str = match prefix {
+            "course" => "Course",
+            "group" => "Group",
+            "user" => "User",
+            "account" => "Account",
+            _ => return Err(Fallback("create_pending unsupported context")),
+        };
+        let rctx = match resolve_context(&call, kind, raw_cid).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+        if !perm
+            .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_add"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+
+        // Map `attachment[*]` params to preflight's flat params
+        let mut pairs = Vec::new();
+        for (src, dst) in [
+            ("attachment[filename]", "filename"),
+            ("attachment[content_type]", "content_type"),
+            ("attachment[size]", "size"),
+            ("attachment[folder_id]", "parent_folder_id"),
+            ("attachment[on_duplicate]", "on_duplicate"),
+            ("no_redirect", "no_redirect"),
+        ] {
+            if let Some(v) = call.params.get(src) {
+                pairs.push(format!("{dst}={}", form_pct(v)));
+            }
+        }
+        for inc in call.params.array("success_include") {
+            pairs.push(format!("success_include[]={}", form_pct(&inc)));
+        }
+        let preflight_params = Params::from_query(&pairs.join("&"));
+        let outcome = file_store::preflight(
+            &call,
+            &store,
+            &PreflightOpts {
+                context_type: rctx.context_type,
+                context_id: rctx.context_id,
+                root_account_id: rctx.root_account_id,
+                user_id: viewer,
+                default_folder_id: None,
+                check_quota: true,
+                temporary: false,
+                file_param: None,
+                usage_rights_required: rctx.usage_rights_required,
+            },
+            Some(&preflight_params),
+        )
+        .await?;
+        Ok(outcome.response)
+    })
+    .await
+}
+
+async fn files_public_url(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        let id = parse_numeric_id(&raw_id)?;
+        let pool = call.ctx.app.db.default_pool();
+        let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        let domain_root = AccountId(call.ctx.domain_root_account.id);
+        let now = call.ctx.clock.now_naive();
+
+        if let Some(sub_raw) = call.params.get("submission_id").filter(|s| !s.is_empty()) {
+            let sub_id = parse_numeric_id(sub_raw)?;
+            if !fdb::submission_includes_attachment(pool, sub_id, att.id).await? {
+                return Ok(unauthorized(&call));
+            }
+            return Err(Fallback("public_url with submission_id"));
+        }
+
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                attachments: vec![att.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        let allowed = check_attachment_access(
+            pool,
+            &mut perm,
+            &att,
+            viewer,
+            call.params.get("verifier"),
+            call.params.get("location"),
+            "download",
+            domain_root,
+            now,
+        )
+        .await?;
+        if !allowed {
+            return Ok(unauthorized(&call));
+        }
+
+        let root_acc = AccountId(att.root_account_id.unwrap_or(call.ctx.domain_root_account.id));
+        if perm
+            .ask(|p| p.feature_enabled(root_acc, "file_association_access"))
+            .await?
+        {
+            return Err(Fallback("public_url with file_association_access JWT"));
+        }
+        let prefix = match (att.context_type.as_deref(), att.context_id) {
+            (Some("Course"), Some(cid)) => format!("/courses/{cid}"),
+            (Some("Group"), Some(gid)) => format!("/groups/{gid}"),
+            (Some("User"), Some(uid)) => format!("/users/{uid}"),
+            (Some("Account"), Some(aid)) => format!("/accounts/{aid}"),
+            (Some("ContentExport"), _) => String::new(),
+            _ => return Err(Fallback("public_url context prefix")),
+        };
+        let url = format!(
+            "{}{prefix}/files/{}/download?verifier={}",
+            call.origin,
+            att.id,
+            att.uuid.as_deref().unwrap_or("")
+        );
+        Ok(call.json(json!({ "public_url": url })))
+    })
+    .await
+}
+
+async fn course_file_ref(
+    State(app): State<AppState>,
+    Path((cid, migration_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        let rctx = match resolve_context(&call, "Course", &cid).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        let pool = call.ctx.app.db.default_pool();
+        let Some(att) =
+            fdb::attachment_by_migration_id(pool, "Course", rctx.context_id, &migration_id).await?
+        else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                attachments: vec![att.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        if !perm
+            .ask(|p| p.grants(&p.facts.files.attachments[&att.id], viewer.map(UserId), "read"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        render_single_attachment(&call, att.id, None, None, &[], false, false, None).await
+    })
+    .await
+}
+
+async fn files_reset_verifier(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let id = match verify_api_id(&raw_id)? {
+            Ok(id) => id,
+            Err(r) => return Ok(r),
+        };
+        let pool = call.ctx.app.db.default_pool();
+        let Some(att) = fdb::attachment_by_id(pool, id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let viewer = viewer_id(&call);
+        let domain_root = AccountId(call.ctx.domain_root_account.id);
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                attachments: vec![att.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        let ctx = FileContext::parse(att.context_type.as_deref(), att.context_id);
+        let can_replace = match ctx {
+            FileContext::User(_) => return Err(Fallback("reset_verifier user masquerade check")),
+            FileContext::Course(_) | FileContext::Account(_) | FileContext::Group(_) => {
+                perm.ask(|p| {
+                    let u = viewer.map(UserId);
+                    p.file_context_grants_any(ctx, u, &["manage_files_edit", "manage_files_delete"])
+                        && p.file_context_grants(FileContext::Account(domain_root), u, "become_user")
+                })
+                .await?
+            }
+            _ => return Err(Fallback("reset_verifier unsupported context")),
+        };
+        if !can_replace {
+            return Ok(unauthorized(&call));
+        }
+        let new_uuid = file_store::generate_uuid();
+        let now = call.ctx.clock.now_naive();
+        fdb::update_attachment_uuid(pool, att.id, &new_uuid, now).await?;
+        render_single_attachment(
+            &call,
+            att.id,
+            call.params.get("verifier"),
+            None,
+            &[],
+            true,
+            false,
+            None,
+        )
+        .await
+    })
+    .await
+}
+
+async fn files_icon_metadata(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| async move {
+        let id = match verify_api_id(&raw_id)? {
+            Ok(id) => id,
+            Err(r) => return Ok(r),
+        };
+        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+        let pool = call.ctx.app.db.default_pool();
+        let Some(mut att) = fdb::attachment_by_id(pool, id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if att.file_state.as_deref() == Some("deleted") && att.replacement_attachment_id.is_some() {
+            if let (Some(ct), Some(cid)) = (att.context_type.as_deref(), att.context_id) {
+                if let Some(rep) = fdb::attachment_or_replacement(pool, ct, cid, id).await? {
+                    att = rep;
+                }
+            }
+        }
+        if att.file_state.as_deref() == Some("deleted") {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        let viewer = viewer_id(&call);
+        let domain_root = AccountId(call.ctx.domain_root_account.id);
+        let now = call.ctx.clock.now_naive();
+        let mut perm = FilePerm::load(
+            &call,
+            FilesScope {
+                attachments: vec![att.id],
+                ..FilesScope::default()
+            },
+        )
+        .await?;
+        if !check_attachment_access(
+            pool,
+            &mut perm,
+            &att,
+            viewer,
+            call.params.get("verifier"),
+            call.params.get("location"),
+            "download",
+            domain_root,
+            now,
+        )
+        .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        if att.category != "icon_maker_icons" {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": [{ "message": "The requested attachment does not support viewing metadata." }] }),
+            )));
+        }
+        let Some((path_id, fname)) = file_store::resolve_storage_location(pool, &att).await? else {
+            return Err(Fallback("icon_metadata missing filename"));
+        };
+        let bytes = store
+            .read(path_id, &fname)
+            .map_err(|_| Fallback("icon_metadata local file missing"))?;
+        let text = String::from_utf8_lossy(&bytes);
+        if let (Some(start), Some(end)) = (text.find("<metadata>"), text.find("</metadata>")) {
+            let inner = text[start + "<metadata>".len()..end].trim();
+            if inner.is_empty() {
+                return Ok(StatusCode::NO_CONTENT.into_empty());
+            }
+            let Ok(Value::Object(parsed)) = serde_json::from_str::<Value>(inner) else {
+                return Err(Fallback("icon_metadata invalid JSON"));
+            };
+            let mut out = Map::new();
+            out.insert("name".into(), att.display_name.clone().unwrap_or_default().into());
+            for (k, v) in parsed {
+                out.insert(k, v);
+            }
+            Ok(call.json(Value::Object(out)))
+        } else {
+            Ok(StatusCode::NO_CONTENT.into_empty())
+        }
+    })
+    .await
+}
+
+// ===========================================================================
+// 3. File Download (`GET /*/files/:file_id/download`)
+// ===========================================================================
+
+async fn file_download(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| file_download_action(call, None, raw_id)).await
+}
+
+async fn course_file_download(
+    State(app): State<AppState>,
+    Path((cid, fid)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| file_download_action(call, Some(("Course", cid)), fid)).await
+}
+
+async fn user_file_download(
+    State(app): State<AppState>,
+    Path((uid, fid)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| file_download_action(call, Some(("User", uid)), fid)).await
+}
+
+async fn file_download_action(
+    call: Call,
+    ctx_spec: Option<(&'static str, String)>,
+    raw_id: String,
+) -> Outcome {
+    if call.params.has("sf_verifier") {
+        return Err(Fallback("safe files verifier"));
+    }
+    let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+    let pool = call.ctx.app.db.default_pool();
+    let id = parse_numeric_id(&raw_id)?;
+
+    let att = match ctx_spec {
+        Some((kind, cid)) => {
+            let rctx = match resolve_context(&call, kind, &cid).await? {
+                Ok(c) => c,
+                Err(_) => return Err(Fallback("download context not found HTML")),
+            };
+            match fdb::attachment_or_replacement(pool, rctx.context_type, rctx.context_id, id)
+                .await?
+            {
+                Some(a) => a,
+                None => return Err(Fallback("download file not found HTML")),
+            }
+        }
+        None => match fdb::attachment_by_id(pool, id).await? {
+            Some(a) => a,
+            None => return Err(Fallback("download file not found HTML")),
+        },
+    };
+
+    if att.file_state.as_deref() == Some("deleted") {
+        return Err(Fallback("deleted file download HTML"));
+    }
+
+    let viewer = viewer_id(&call);
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let now = call.ctx.clock.now_naive();
+    let mut perm = FilePerm::load(
+        &call,
+        FilesScope {
+            attachments: vec![att.id],
+            ..FilesScope::default()
+        },
+    )
+    .await?;
+    // Check `safer_domain_available?` (files_domain) — if a separate files domain is configured, let Rails redirect.
+    if perm
+        .facts
+        .accounts
+        .get(&domain_root)
+        .and_then(|a| a.settings.str("files_domain"))
+        .is_some()
+    {
+        return Err(Fallback("separate files domain redirect"));
+    }
+
+    let can_read = check_attachment_access(
+        pool,
+        &mut perm,
+        &att,
+        viewer,
+        call.params.get("verifier"),
+        call.params.get("location"),
+        "read",
+        domain_root,
+        now,
+    )
+    .await?;
+    if !can_read {
+        return Err(Fallback("download unauthorized HTML"));
+    }
+    let can_download = check_attachment_access(
+        pool,
+        &mut perm,
+        &att,
+        viewer,
+        call.params.get("verifier"),
+        call.params.get("location"),
+        "download",
+        domain_root,
+        now,
+    )
+    .await?;
+    if !can_download {
+        return Err(Fallback("download locked HTML render"));
+    }
+
+    // `FilesController#send_attachment` inline vs attachment logic
+    let download_frd = call.params.get("download_frd").is_some_and(|s| !s.is_empty());
+    let ct = att.content_type.as_deref().unwrap_or("");
+    let fname = att.filename.as_deref().unwrap_or("");
+    let inline_content = ct.starts_with("text")
+        || fname.ends_with(".html")
+        || fname.ends_with(".htm")
+        || fname.ends_with(".swf");
+    let inline = if call.params.get("inline").is_some_and(|s| !s.is_empty())
+        && !download_frd
+        && (ct.starts_with("text")
+            || matches!(
+                canvas_serializers::attachment::mime_class(Some(ct)),
+                "text" | "html" | "code" | "image"
+            ))
+    {
+        true
+    } else if inline_content && !download_frd {
+        if call.params.has("wrap") {
+            return Err(Fallback("inline wrap redirect"));
+        }
+        true
+    } else {
+        false
+    };
+
+    file_store::send_local_file(pool, &store, &att, inline, now).await
+}
+
+// ===========================================================================
+// 4. Usage Rights handlers
+// ===========================================================================
+
+async fn course_licenses(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| licenses_action(call, "Course", cid)).await
+}
+
+async fn group_licenses(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| licenses_action(call, "Group", gid)).await
+}
+
+async fn user_licenses(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| licenses_action(call, "User", uid)).await
+}
+
+async fn licenses_action(call: Call, kind: &'static str, raw_cid: String) -> Outcome {
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    if !perm
+        .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "read"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    let arr: Vec<Value> = CONTENT_LICENSES
+        .iter()
+        .map(|(id, name, url)| json!({ "id": id, "name": name, "url": url }))
+        .collect();
+    Ok(call.json(Value::Array(arr)))
+}
+
+async fn course_set_usage_rights(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| set_usage_rights_action(call, "Course", cid)).await
+}
+
+async fn group_set_usage_rights(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| set_usage_rights_action(call, "Group", gid)).await
+}
+
+async fn user_set_usage_rights(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| set_usage_rights_action(call, "User", uid)).await
+}
+
+async fn set_usage_rights_action(call: Call, kind: &'static str, raw_cid: String) -> Outcome {
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    if !perm
+        .ask(|p| p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_edit"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    let file_id_strs = param_id_list(&call.params, "file_ids");
+    let folder_id_strs = param_id_list(&call.params, "folder_ids");
+    if file_id_strs.is_empty() && folder_id_strs.is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Must supply 'file_ids' and/or 'folder_ids' parameter" }),
+        )));
+    }
+    if !matches!(call.params.value("usage_rights"), Some(Param::Hash(_))) {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "No 'usage_rights' object supplied" }),
+        )));
+    }
+    let just = call
+        .params
+        .get("usage_rights[use_justification]")
+        .unwrap_or("");
+    let valid_just = matches!(
+        just,
+        "own_copyright" | "public_domain" | "used_by_permission" | "fair_use" | "creative_commons"
+    );
+    let raw_lic = call
+        .params
+        .get("usage_rights[license]")
+        .filter(|s| !s.is_empty());
+    let license = match raw_lic {
+        Some(l) => l,
+        None => match just {
+            "public_domain" => "public_domain",
+            "creative_commons" => "cc_by_nc_nd",
+            _ => "private",
+        },
+    };
+    let valid_lic = CONTENT_LICENSES.iter().any(|(id, _, _)| *id == license);
+    if !valid_just || !valid_lic {
+        let mut errs = Map::new();
+        if !valid_just {
+            errs.insert(
+                "use_justification".into(),
+                json!(["is not included in the list"]),
+            );
+        }
+        if !valid_lic {
+            errs.insert("license".into(), json!(["is not included in the list"]));
+        }
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            Value::Object(errs),
+        )));
+    }
+    let copyright = call.params.get("usage_rights[legal_copyright]");
+    let pool = call.ctx.app.db.default_pool();
+    let ur = fdb::find_or_create_usage_rights(
+        pool,
+        rctx.context_type,
+        rctx.context_id,
+        just,
+        license,
+        copyright,
+    )
+    .await?;
+
+    let publish = call.params.boolean("publish");
+    let (file_ids, count) =
+        apply_usage_rights(pool, &rctx, &file_id_strs, &folder_id_strs, Some(ur.id), publish)
+            .await?;
+
+    let mut body = usage_rights_json(&ur);
+    body.insert("message".into(), files_updated_msg(count).into());
+    body.insert(
+        "file_ids".into(),
+        Value::Array(file_ids.into_iter().map(Value::from).collect()),
+    );
+    Ok(call.json(Value::Object(body)))
+}
+
+async fn course_remove_usage_rights(
+    State(app): State<AppState>,
+    Path(cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| remove_usage_rights_action(call, "Course", cid)).await
+}
+
+async fn group_remove_usage_rights(
+    State(app): State<AppState>,
+    Path(gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| remove_usage_rights_action(call, "Group", gid)).await
+}
+
+async fn user_remove_usage_rights(
+    State(app): State<AppState>,
+    Path(uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| remove_usage_rights_action(call, "User", uid)).await
+}
+
+async fn remove_usage_rights_action(call: Call, kind: &'static str, raw_cid: String) -> Outcome {
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    let viewer = viewer_id(&call);
+    let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+    if !perm
+        .ask(|p| {
+            p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_delete")
+        })
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+    let file_id_strs = param_id_list(&call.params, "file_ids");
+    let folder_id_strs = param_id_list(&call.params, "folder_ids");
+    if file_id_strs.is_empty() && folder_id_strs.is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Must supply 'file_ids' and/or 'folder_ids' parameter" }),
+        )));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let (file_ids, count) =
+        apply_usage_rights(pool, &rctx, &file_id_strs, &folder_id_strs, None, false).await?;
+    Ok(call.json(json!({
+        "message": files_updated_msg(count),
+        "file_ids": file_ids
+    })))
+}
+
+async fn apply_usage_rights(
+    pool: &canvas_db::PgPool,
+    rctx: &ResolvedContext,
+    file_id_strs: &[String],
+    folder_id_strs: &[String],
+    usage_rights_id: Option<i64>,
+    publish: bool,
+) -> Result<(Vec<i64>, u64), canvas_db::Error> {
+    let folder_ids: Vec<i64> = folder_id_strs
+        .iter()
+        .map(|s| crate::api::paginate::ruby_to_i(s))
+        .collect();
+    let mut file_ids =
+        fdb::enumerate_folder_file_ids(pool, rctx.context_type, rctx.context_id, &folder_ids)
+            .await?;
+    let direct_ids: Vec<i64> = file_id_strs
+        .iter()
+        .map(|s| crate::api::paginate::ruby_to_i(s))
+        .collect();
+    if !direct_ids.is_empty() {
+        let matched = fdb::active_attachment_ids_in_context(
+            pool,
+            rctx.context_type,
+            rctx.context_id,
+            &direct_ids,
+        )
+        .await?;
+        file_ids.extend(matched);
+    }
+    let count = fdb::assign_usage_rights_to_files(
+        pool,
+        rctx.context_type,
+        rctx.context_id,
+        &file_ids,
+        usage_rights_id,
+        publish,
+    )
+    .await?;
+    Ok((file_ids, count))
+}
+
+// ===========================================================================
+// Small utilities
+// ===========================================================================
+
+async fn check_attachment_access(
+    pool: &canvas_db::PgPool,
+    perm: &mut FilePerm<'_>,
+    att: &AttachmentRow,
+    viewer: Option<i64>,
+    verifier: Option<&str>,
+    location: Option<&str>,
+    access_type: &str,
+    domain_root: AccountId,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    if location.is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("attachment access via location"));
+    }
+    if let Some(v) = verifier.filter(|s| !s.is_empty()) {
+        let disable_uuid = perm
+            .ask(|p| p.feature_enabled(domain_root, "disable_file_verifier_access"))
+            .await?;
+        if !disable_uuid {
+            if let Some(ref au) = att.uuid {
+                if au == v {
+                    return Ok(true);
+                }
+                if v.len() == au.len() && fdb::related_attachment_has_uuid(pool, att, v).await? {
+                    return Ok(true);
+                }
+            }
+        }
+        // Let Rails handle JWT verifiers cleanly if non-UUID
+        if att.uuid.as_deref() != Some(v) && v.contains('.') {
+            return Err(Fallback("jwt verifier check"));
+        }
+    }
+    let sub_ids = fdb::submission_ids_for_attachment(pool, att.id).await?;
+    if !sub_ids.is_empty() {
+        return Err(Fallback("submission-associated attachment access"));
+    }
+    let ok = perm
+        .ask(|p| {
+            p.facts
+                .files
+                .attachments
+                .get(&att.id)
+                .is_some_and(|pa| p.grants(pa, viewer.map(UserId), access_type))
+        })
+        .await?;
+    let _ = now;
+    Ok(ok)
+}
+
+fn scope_for_ctx(rctx: &ResolvedContext) -> FilesScope {
+    let mut s = FilesScope::default();
+    match rctx.context_type {
+        "Course" => s.courses.push(CourseId(rctx.context_id)),
+        "Group" => s.groups.push(rctx.context_id),
+        "User" => s.users.push(UserId(rctx.context_id)),
+        "Account" => s.accounts.push(AccountId(rctx.context_id)),
+        _ => {}
+    }
+    s
+}
+
+fn param_id_list(params: &Params, key: &str) -> Vec<String> {
+    let list = params.list(key);
+    if !list.is_empty() {
+        return list.into_iter().map(str::to_string).collect();
+    }
+    match params.get(key) {
+        Some(s) if !s.is_empty() => vec![s.to_string()],
+        _ => vec![],
+    }
+}
+
+fn files_updated_msg(count: u64) -> String {
+    if count == 1 {
+        "1 file updated".into()
+    } else {
+        format!("{count} files updated")
+    }
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex, 16) {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn form_pct(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+trait EmptyResp {
+    fn into_empty(self) -> Response;
+}
+
+impl EmptyResp for StatusCode {
+    fn into_empty(self) -> Response {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = self;
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_router_builds_without_route_conflicts() {
+        let _r = routes();
+    }
+}

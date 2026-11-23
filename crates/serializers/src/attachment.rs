@@ -437,7 +437,25 @@ pub fn attachment_json(
                 } else {
                     None
                 };
-                Value::Object(v.user_display_json(uid, ctx_course, &[])?)
+                let mut umap = v.user_display_json(uid, ctx_course, &[])?;
+                // `user_display_json` only formats course/profile `html_url`; for Group and
+                // Account contexts Ruby uses `group_user_url` / `account_user_url`.
+                match (a.context_type.as_deref(), a.context_id) {
+                    (Some("Group"), Some(gid)) => {
+                        umap.insert(
+                            "html_url".into(),
+                            format!("{origin}/groups/{gid}/users/{uid}").into(),
+                        );
+                    }
+                    (Some("Account"), Some(aid)) => {
+                        umap.insert(
+                            "html_url".into(),
+                            format!("{origin}/accounts/{aid}/users/{uid}").into(),
+                        );
+                    }
+                    _ => {}
+                }
+                Value::Object(umap)
             }
             _ => Value::Null,
         };
@@ -453,7 +471,6 @@ pub fn attachment_json(
 
     if opts.includes.iter().any(|i| i == "enhanced_preview_url") {
         let preview_url = build_enhanced_preview_url(
-            origin,
             a,
             downloadable,
             url_opts,
@@ -490,11 +507,10 @@ pub fn attachment_json(
 /// `Api::V1::UsageRights#usage_rights_json`
 pub fn usage_rights_json(ur: &UsageRightsRow) -> Map<String, Value> {
     let mut m = Map::new();
-    // Table column order for `only: %w[legal_copyright use_justification license]`
-    // in `usage_rights`: use_justification, license, legal_copyright, then methods: license_name.
+    // Exact `only: %w[legal_copyright use_justification license]` order, then methods: license_name.
+    m.insert("legal_copyright".into(), opt(ur.legal_copyright.clone()));
     m.insert("use_justification".into(), ur.use_justification.clone().into());
     m.insert("license".into(), ur.license.clone().into());
-    m.insert("legal_copyright".into(), opt(ur.legal_copyright.clone()));
     m.insert("license_name".into(), license_name(&ur.license).into());
     m
 }
@@ -556,21 +572,20 @@ pub fn folder_json(
             .unwrap_or((0, 0))
     };
 
-    // Exact `folders` table column order for `only: %w[id name full_name position parent_folder_id
-    // context_type context_id unlock_at lock_at created_at updated_at category]`
+    // Exact `only: %w[id name full_name position parent_folder_id context_type context_id
+    // unlock_at lock_at created_at updated_at]` order from `lib/api/v1/folders.rb:35`.
     let mut m = Map::new();
     m.insert("id".into(), f.id.into());
     m.insert("name".into(), opt(f.name.clone()));
     m.insert("full_name".into(), opt(f.full_name.clone()));
-    m.insert("context_id".into(), f.context_id.into());
-    m.insert("context_type".into(), f.context_type.clone().into());
+    m.insert("position".into(), opt(f.position));
     m.insert("parent_folder_id".into(), opt(f.parent_folder_id));
+    m.insert("context_type".into(), f.context_type.clone().into());
+    m.insert("context_id".into(), f.context_id.into());
+    m.insert("unlock_at".into(), time(f.unlock_at));
+    m.insert("lock_at".into(), time(f.lock_at));
     m.insert("created_at".into(), time(f.created_at));
     m.insert("updated_at".into(), time(f.updated_at));
-    m.insert("lock_at".into(), time(f.lock_at));
-    m.insert("unlock_at".into(), time(f.unlock_at));
-    m.insert("position".into(), opt(f.position));
-    m.insert("category".into(), opt(f.category.clone()));
 
     m.insert("locked".into(), Value::Bool(f.locked.unwrap_or(false)));
     if p.feature_enabled(p.site_admin(), "files_a11y_rewrite") {
@@ -590,7 +605,12 @@ pub fn folder_json(
     m.insert("files_count".into(), files_count.into());
     m.insert("folders_count".into(), folders_count.into());
     let is_hidden = p.folder_hidden(pf);
-    m.insert("hidden".into(), Value::Bool(is_hidden));
+    // `Folder#hidden?` returns `self.workflow_state == "hidden" || parent_folder&.hidden?`,
+    // which evaluates to `true` when hidden and `nil` (`null`) otherwise.
+    m.insert(
+        "hidden".into(),
+        if is_hidden { Value::Bool(true) } else { Value::Null },
+    );
     m.insert(
         "locked_for_user".into(),
         Value::Bool(if can_view_hidden {
@@ -743,7 +763,6 @@ fn build_thumbnail_url(
 }
 
 fn build_enhanced_preview_url(
-    origin: &str,
     a: &AttachmentRow,
     downloadable: bool,
     url_opts: &AttachmentUrlOpts<'_>,
@@ -776,7 +795,7 @@ fn build_enhanced_preview_url(
         q.insert("instfs_id", ifs.to_string());
     }
     Ok(format!(
-        "{origin}{prefix}/files/{}/file_preview?{}",
+        "{prefix}/files/{}/file_preview?{}",
         a.id,
         encode_query(&q)
     ))
@@ -835,15 +854,15 @@ fn render_lock_info(
             let future_unlock = unlock_at.filter(|t| *t > now);
             if let Some(t) = future_unlock {
                 info.insert("unlock_at".into(), time(Some(t)));
+                let dt = format_canvas_datetime(t, now);
+                return (
+                    Value::Object(info),
+                    format!("This file is locked until {dt}."),
+                );
             }
             let mod_name = html_escape(name.as_deref().unwrap_or(""));
             let mut explanation = if workflow_state == "unpublished" {
                 "This file is part of an unpublished module and is not available yet.".to_string()
-            } else if let Some(t) = future_unlock {
-                let dt = format_canvas_datetime(t, now);
-                format!(
-                    "This file is part of the module <b>{mod_name}</b>, which is locked until {dt}."
-                )
             } else {
                 format!(
                     "This file is part of the module <b>{mod_name}</b> and hasn't been unlocked yet."
