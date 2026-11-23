@@ -1,7 +1,7 @@
 //! `Api::V1::User#enrollment_json` and its `grades_hash`.
 
 use canvas_db::serializer_rows::{Enrollment, Pseudonym};
-use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Map, Value};
 
 use crate::user::UserArgs;
@@ -171,7 +171,8 @@ impl View<'_> {
             return Ok(grades);
         }
         let course = self.course(e.course_id);
-        let allow_override = course.settings.truthy("allow_final_grade_override");
+        let allow_override = self.p.feature_enabled(CourseId(e.course_id), "final_grades_override")
+            && course.settings.truthy("allow_final_grade_override");
         let score = self.rows.scores.get(&e.id);
         let ov_score = if allow_override { score.and_then(|s| s.override_score) } else { None };
         let standard = course.row.grading_standard_id.is_some()
