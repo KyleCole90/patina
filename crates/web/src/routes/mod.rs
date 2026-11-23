@@ -14,6 +14,7 @@ mod enrollments;
 mod eportfolios;
 mod feature_flags;
 mod grading_config;
+mod groups_collab;
 mod health;
 mod inbox;
 mod jobs;
