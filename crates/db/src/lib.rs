@@ -7,6 +7,7 @@ pub mod accounts;
 pub mod auditors;
 pub mod calendar_rows;
 pub mod chrome_counts;
+pub mod dashboard_rows;
 pub mod config;
 pub mod developer_keys;
 pub mod dev_keys_store;
