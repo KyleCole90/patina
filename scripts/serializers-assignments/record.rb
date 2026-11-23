@@ -1,6 +1,8 @@
 # Records Ruby's JSON output for assignment, submission, assignment_group,
 # locked_for and avatar serializers to $OUT/<kind>.jsonl.
 require "json"
+require "active_support/testing/time_helpers"
+extend ActiveSupport::Testing::TimeHelpers
 
 OUT_DIR = ENV.fetch("OUT")
 R = Random.new(Integer(ENV.fetch("SERIALIZER_SEED", "4242")) + 23)
@@ -19,6 +21,8 @@ def host_for(controller_class, string_ids)
 end
 
 class Case
+  include ActiveSupport::Testing::TimeHelpers
+
   def initialize(kind, controller_class, out)
     @kind = kind
     @out = out
@@ -32,8 +36,10 @@ class Case
     viewer = viewer_id && User.find(viewer_id)
     host = host_for(@controller_class, string_ids)
     host.instance_variable_set(:@current_user, viewer)
-    now = Time.now.utc.iso8601(6)
-    value = yield(host, viewer)
+    frozen_t = Time.now.utc.change(usec: 0)
+    now = frozen_t.iso8601
+    value = nil
+    travel_to(frozen_t) { value = yield(host, viewer) }
     json = ActiveSupport::JSON.encode(host.send(:json_cast, value))
     @out.puts({ kind: @kind, viewer: viewer_id, string_ids:, now:, args:, json: }.to_json)
   rescue => e

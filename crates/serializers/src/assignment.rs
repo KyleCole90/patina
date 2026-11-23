@@ -1892,7 +1892,8 @@ impl AssignmentView<'_> {
         all_ovs: &[&'r adb::AssignmentOverride],
     ) -> Vec<&'r adb::AssignmentOverride> {
         let cw = &self.view.p.facts.coursework;
-        let is_admin = self.user_has_been_admin(a.context_id, uid) || self.user_has_no_enrollments(a.context_id, uid);
+        let is_admin = (self.user_has_been_admin(a.context_id, uid) || self.user_has_no_enrollments(a.context_id, uid))
+            && self.view.course_can(a.context_id, "read_as_admin");
         if is_admin {
             let limited_secs: Vec<i64> = cw
                 .cw_enrollments
@@ -1915,19 +1916,80 @@ impl AssignmentView<'_> {
                             && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
                     })
                     .all(|e| e.limit_privileges_to_course_section);
-            if !all_limited {
-                return all_ovs.to_vec();
-            }
+            let visible_enrolled_users: HashSet<i64> = cw
+                .cw_enrollments
+                .iter()
+                .filter(|e| {
+                    e.course_id == CourseId(a.context_id)
+                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                        && (!all_limited || limited_secs.contains(&e.course_section_id))
+                })
+                .map(|e| e.user_id.0)
+                .collect();
             return all_ovs
                 .iter()
                 .copied()
                 .filter(|o| match o.set_type.as_deref() {
-                    Some("CourseSection") => o.set_id.is_some_and(|s| limited_secs.contains(&s)),
+                    Some("CourseSection") => !all_limited || o.set_id.is_some_and(|s| limited_secs.contains(&s)),
+                    Some("ADHOC") => self
+                        .rows
+                        .override_students
+                        .get(&o.id)
+                        .is_some_and(|us| us.iter().any(|u| visible_enrolled_users.contains(u))),
                     _ => true,
                 })
                 .collect();
         }
-        // Student: collect ADHOC, Group, CourseSection, Course overrides matching `uid` in precedence order.
+        // Check if user is an observer with active observed students in this course.
+        let observed_students: Vec<i64> = cw
+            .cw_enrollments
+            .iter()
+            .filter(|e| {
+                e.course_id == CourseId(a.context_id)
+                    && e.user_id == UserId(uid)
+                    && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                    && e.workflow_state == "active"
+            })
+            .filter_map(|e| e.associated_user_id.map(|u| u.0))
+            .filter(|&stu| {
+                cw.cw_enrollments.iter().any(|se| {
+                    se.course_id == CourseId(a.context_id)
+                        && se.user_id == UserId(stu)
+                        && matches!(
+                            se.kind,
+                            canvas_policy::facts::EnrollmentType::Student
+                                | canvas_policy::facts::EnrollmentType::StudentView
+                        )
+                        && !matches!(se.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                })
+            })
+            .collect();
+        if !observed_students.is_empty() {
+            let mut out = Vec::new();
+            let mut seen = HashSet::new();
+            // Include user's own ADHOC override first, then observed students' overrides.
+            for o in all_ovs {
+                if o.set_type.as_deref() == Some("ADHOC")
+                    && self
+                        .rows
+                        .override_students
+                        .get(&o.id)
+                        .is_some_and(|us| us.contains(&uid))
+                    && seen.insert(o.id)
+                {
+                    out.push(*o);
+                }
+            }
+            for stu in observed_students {
+                for o in self.overrides_for_user(a, stu, all_ovs) {
+                    if seen.insert(o.id) {
+                        out.push(o);
+                    }
+                }
+            }
+            return out;
+        }
+        // Student / non-admin: collect ADHOC, Group, CourseSection, Course overrides matching `uid`.
         let student_secs: Vec<i64> = cw
             .cw_enrollments
             .iter()
