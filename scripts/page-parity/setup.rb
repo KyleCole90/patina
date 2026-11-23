@@ -40,6 +40,34 @@ contrast.enable_feature!(:high_contrast)
 course.enroll_student(contrast, enrollment_state: "active")
 teacher.communication_channels.create!(path: "teacher@example.com", path_type: "email").confirm!
 Notification.create!(name: "Grading Stuff", category: "Grading")
+# course and account navigation: more roles, a custom tab order with
+# hidden tabs, and LTI tabs from the course and the account
+ta = user("ta")
+course.enroll_ta(ta, enrollment_state: "active")
+designer = user("designer")
+course.enroll_designer(designer, enrollment_state: "active")
+keymgr = user("keymgr")
+key_role = Role.create!(name: "Key Manager", base_role_type: "AccountMembership", account: root)
+root.role_overrides.create!(permission: "manage_developer_keys", enabled: true, role: key_role)
+root.role_overrides.create!(permission: "read_course_list", enabled: true, role: key_role)
+root.account_users.create!(user: keymgr, role: key_role)
+tool = ->(context, name, placements) do
+  context.context_external_tools.create!(name:, url: "http://tool.example.com/launch",
+                                         consumer_key: "key", shared_secret: "secret", **placements)
+end
+course_tool = tool.(course, "Course Tool", course_navigation: { text: "Course Tool" })
+tool.(course, "Off Tool", course_navigation: { text: "Off Tool", default: "disabled" })
+tool.(course, "Blank Tool", course_navigation: { text: "Blank Tool", windowTarget: "_blank" })
+tool.(root, "Admin Tool", course_navigation: { text: "Admin Tool", visibility: "admins" },
+                           account_navigation: { text: "Account Tool" })
+course.update!(tab_configuration: [
+  { id: Course::TAB_HOME }, { id: Course::TAB_MODULES }, { id: course_tool.asset_string },
+  { id: Course::TAB_ASSIGNMENTS }, { id: Course::TAB_PAGES, hidden: true },
+  { id: Course::TAB_FILES, hidden: true }, { id: Course::TAB_PEOPLE }
+])
+course.wiki_pages.create!(title: "A page", body: "hi")
+course.assignments.create!(title: "An assignment")
+root.enable_feature!(:a11y_checker_ga1)
 # Rails saves these on a user's first page view; do it here so both
 # servers see the same rows
 User.where.not(id: nil).find_each { |u| u.update!(features_used: "cc_prefs") }
@@ -51,5 +79,8 @@ puts JSON.generate(
   teacher: teacher.pseudonym.id,
   admin: admin.pseudonym.id,
   nobody: nobody.pseudonym.id,
-  contrast: contrast.pseudonym.id
+  contrast: contrast.pseudonym.id,
+  ta: ta.pseudonym.id,
+  designer: designer.pseudonym.id,
+  keymgr: keymgr.pseudonym.id
 )

@@ -17,6 +17,13 @@ PATHS = ["/profile/communication", "/account_notifications"]
 ROLES = ["student", "teacher", "admin", "nobody", "contrast"]
 CASES = [(role, path, False) for path in PATHS for role in ROLES]
 CASES += [(role, path, True) for path in PATHS for role in ROLES[:2]]
+# course and account pages: the course has a custom tab order, hidden tabs
+# and LTI tabs (setup.rb); students get Rails' 401 page, which Rust hands off
+COURSE = f"/courses/{setup['course']}/accessibility"
+ACCOUNT = f"/accounts/{setup['account']}/developer_keys"
+CASES += [(role, COURSE, False) for role in ["teacher", "ta", "designer", "admin", "student"]]
+CASES += [(role, ACCOUNT, False) for role in ["admin", "keymgr"]]
+CASES += [("teacher", COURSE, True), ("admin", ACCOUNT, True)]
 
 # response headers a page must send exactly as Rails does
 HEADERS = ["content-type", "cache-control", "pragma", "content-security-policy", "x-frame-options",
