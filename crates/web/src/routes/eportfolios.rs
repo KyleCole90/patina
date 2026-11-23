@@ -717,38 +717,12 @@ impl<'a> Env<'a> {
     }
 
     fn nested_param(&self, prefix: &str, key: &str) -> Option<String> {
-        let form_key = format!("{prefix}[{key}]");
-        if let Some(v) = self.call.params.get(&form_key) {
-            return Some(v.to_string());
-        }
-        self.call
-            .json
-            .as_ref()
-            .and_then(|m| m.get(prefix))
-            .and_then(|v| v.as_object())
-            .and_then(|o| o.get(key))
-            .and_then(json_val_to_string)
+        // Params merges a JSON body into the same tree as form keys.
+        self.call.params.get(&format!("{prefix}[{key}]")).map(str::to_string)
     }
 
     fn top_param(&self, key: &str) -> Option<String> {
-        if let Some(v) = self.call.params.get(key) {
-            return Some(v.to_string());
-        }
-        self.call
-            .json
-            .as_ref()
-            .and_then(|m| m.get(key))
-            .and_then(json_val_to_string)
-    }
-}
-
-fn json_val_to_string(v: &Value) -> Option<String> {
-    match v {
-        Value::String(s) => Some(s.clone()),
-        Value::Bool(b) => Some(b.to_string()),
-        Value::Number(n) => Some(n.to_string()),
-        Value::Null => None,
-        _ => None,
+        self.call.params.get(key).map(str::to_string)
     }
 }
 
