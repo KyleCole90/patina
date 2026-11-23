@@ -392,7 +392,6 @@ struct ParsedCatParams {
     auto_leader: Option<String>,
     group_limit: Option<i32>,
     non_collaborative: bool,
-    create_group_count: Option<i64>,
     needs_fallback: Option<&'static str>,
 }
 
@@ -511,7 +510,6 @@ fn parse_cat_params(call: &Call, is_course: bool, deadline_enabled: bool) -> Res
         auto_leader,
         group_limit,
         non_collaborative,
-        create_group_count,
         needs_fallback,
     })
 }
@@ -1651,10 +1649,15 @@ fn csv_text_error(status: StatusCode, body: &'static str) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
-    res.headers_mut()
-        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    res.headers_mut()
-        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    if body == "Unauthenticated" {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    } else {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        res.headers_mut()
+            .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    }
     res
 }
 
