@@ -301,17 +301,94 @@ async fn render_enrollments_json(
                         tstate,
                         fgo_on,
                     )?;
+                    let render_user_obj = |uid: i64| -> Result<Map<String, Value>, Unported> {
+                        let mut user_obj = v.user_json(&UserArgs {
+                            user: uid,
+                            includes: &user_includes,
+                            course: context_course_id,
+                            enrollments: None,
+                            excludes: &[],
+                        })?;
+                        // When `@context` is a `User` (`GET /api/v1/users/:user_id/enrollments`),
+                        // `user_json` checks permissions on the target `User` rather than a `Course`,
+                        // adding `sis_user_id`, `integration_id`, `sis_import_id`, `login_id` right
+                        // after `short_name` if authorized.
+                        if context_course_id.is_none() {
+                            if let Some(me_id) = me {
+                                let u_policy = &p.facts.users[&UserId(uid)];
+                                let domain_root = call.ctx.domain_root_account.id;
+                                let logins = rows.pseudonyms.get(&uid).map_or(&[][..], Vec::as_slice);
+                                let user_acct = logins
+                                    .iter()
+                                    .find(|l| l.workflow_state != "deleted")
+                                    .map(|l| l.account_id)
+                                    .unwrap_or(domain_root);
+                                let user_acct_root = p.root_of(AccountId(user_acct));
+                                let is_admin = p.grants(u_policy, Some(UserId(me_id)), "read_sis")
+                                    || p.grants(u_policy, Some(UserId(me_id)), "view_user_logins")
+                                    || !p.account_users_for(AccountId(user_acct), UserId(me_id)).is_empty()
+                                    || p.grants(p.account(user_acct_root), Some(UserId(me_id)), "manage_sis");
+                                if is_admin {
+                                    let mut active_logins: Vec<_> =
+                                        logins.iter().filter(|l| l.workflow_state != "deleted").collect();
+                                    active_logins.sort_by_key(|l| {
+                                        (l.sis_user_id.is_none(), l.unique_id.to_lowercase(), l.position)
+                                    });
+                                    let pseudo = active_logins
+                                        .iter()
+                                        .copied()
+                                        .find(|l| l.account_id == domain_root)
+                                        .or_else(|| active_logins.first().copied());
+                                    let can_read_sis =
+                                        p.grants(p.account(AccountId(domain_root)), Some(UserId(me_id)), "read_sis")
+                                            || p.grants(
+                                                p.account(AccountId(domain_root)),
+                                                Some(UserId(me_id)),
+                                                "manage_sis",
+                                            );
+                                    let can_manage_sis =
+                                        p.grants(p.account(AccountId(domain_root)), Some(UserId(me_id)), "manage_sis");
+                                    let can_view_logins =
+                                        p.grants(u_policy, Some(UserId(me_id)), "view_user_logins");
+                                    let mut rebuilt = Map::with_capacity(user_obj.len() + 4);
+                                    for (k, val) in user_obj {
+                                        let is_short = k == "short_name";
+                                        rebuilt.insert(k, val);
+                                        if is_short {
+                                            if can_read_sis {
+                                                rebuilt.insert(
+                                                    "sis_user_id".into(),
+                                                    pseudo.and_then(|l| l.sis_user_id.clone()).map_or(Value::Null, Into::into),
+                                                );
+                                                rebuilt.insert(
+                                                    "integration_id".into(),
+                                                    pseudo.and_then(|l| l.integration_id.clone()).map_or(Value::Null, Into::into),
+                                                );
+                                            }
+                                            if can_manage_sis {
+                                                rebuilt.insert(
+                                                    "sis_import_id".into(),
+                                                    pseudo.and_then(|l| l.sis_batch_id).map_or(Value::Null, Into::into),
+                                                );
+                                            }
+                                            if can_view_logins {
+                                                if let Some(l) = pseudo {
+                                                    rebuilt.insert("login_id".into(), l.unique_id.clone().into());
+                                                }
+                                            }
+                                        }
+                                    }
+                                    user_obj = rebuilt;
+                                }
+                            }
+                        }
+                        Ok(user_obj)
+                    };
                     if include_providers {
                         if let Some(pid) = e.temporary_enrollment_source_user_id {
                             if let Some(prov) = rows.users.get(&pid) {
                                 if prov.workflow_state != "deleted" {
-                                    let prov_json = v.user_json(&UserArgs {
-                                        user: pid,
-                                        includes: &user_includes,
-                                        course: None,
-                                        enrollments: None,
-                                        excludes: &[],
-                                    })?;
+                                    let prov_json = render_user_obj(pid)?;
                                     // Insert right before `temporary_enrollment_display_state` (matching `lib/api/v1/user.rb:354`).
                                     let td = base.shift_remove("temporary_enrollment_display_state");
                                     base.insert(
@@ -328,85 +405,7 @@ async fn render_enrollments_json(
                     if !include_user {
                         return Ok(Value::Object(base));
                     }
-                    let mut user_obj = v.user_json(&UserArgs {
-                        user: e.user_id,
-                        includes: &user_includes,
-                        course: context_course_id,
-                        enrollments: None,
-                        excludes: &[],
-                    })?;
-                    // When `@context` is a `User` (`GET /api/v1/users/:user_id/enrollments`),
-                    // `user_json` checks permissions on the target `User` rather than a `Course`,
-                    // adding `sis_user_id`, `integration_id`, `sis_import_id`, `login_id` right
-                    // after `short_name` if authorized.
-                    if context_course_id.is_none() {
-                        if let Some(me_id) = me {
-                            let u_policy = &p.facts.users[&UserId(e.user_id)];
-                            let domain_root = call.ctx.domain_root_account.id;
-                            let logins = rows.pseudonyms.get(&e.user_id).map_or(&[][..], Vec::as_slice);
-                            let user_acct = logins
-                                .iter()
-                                .find(|l| l.workflow_state != "deleted")
-                                .map(|l| l.account_id)
-                                .unwrap_or(domain_root);
-                            let user_acct_root = p.root_of(AccountId(user_acct));
-                            let is_admin = p.grants(u_policy, Some(UserId(me_id)), "read_sis")
-                                || p.grants(u_policy, Some(UserId(me_id)), "view_user_logins")
-                                || !p.account_users_for(AccountId(user_acct), UserId(me_id)).is_empty()
-                                || p.grants(p.account(user_acct_root), Some(UserId(me_id)), "manage_sis");
-                            if is_admin {
-                                let mut active_logins: Vec<_> =
-                                    logins.iter().filter(|l| l.workflow_state != "deleted").collect();
-                                active_logins.sort_by_key(|l| {
-                                    (l.sis_user_id.is_none(), l.unique_id.to_lowercase(), l.position)
-                                });
-                                let pseudo = active_logins
-                                    .iter()
-                                    .copied()
-                                    .find(|l| l.account_id == domain_root)
-                                    .or_else(|| active_logins.first().copied());
-                                let can_read_sis =
-                                    p.grants(p.account(AccountId(domain_root)), Some(UserId(me_id)), "read_sis")
-                                        || p.grants(
-                                            p.account(AccountId(domain_root)),
-                                            Some(UserId(me_id)),
-                                            "manage_sis",
-                                        );
-                                let can_manage_sis =
-                                    p.grants(p.account(AccountId(domain_root)), Some(UserId(me_id)), "manage_sis");
-                                let can_view_logins = p.grants(u_policy, Some(UserId(me_id)), "view_user_logins");
-                                let mut rebuilt = Map::with_capacity(user_obj.len() + 4);
-                                for (k, val) in user_obj {
-                                    let is_short = k == "short_name";
-                                    rebuilt.insert(k, val);
-                                    if is_short {
-                                        if can_read_sis {
-                                            rebuilt.insert(
-                                                "sis_user_id".into(),
-                                                pseudo.and_then(|l| l.sis_user_id.clone()).map_or(Value::Null, Into::into),
-                                            );
-                                            rebuilt.insert(
-                                                "integration_id".into(),
-                                                pseudo.and_then(|l| l.integration_id.clone()).map_or(Value::Null, Into::into),
-                                            );
-                                        }
-                                        if can_manage_sis {
-                                            rebuilt.insert(
-                                                "sis_import_id".into(),
-                                                pseudo.and_then(|l| l.sis_batch_id).map_or(Value::Null, Into::into),
-                                            );
-                                        }
-                                        if can_view_logins {
-                                            if let Some(l) = pseudo {
-                                                rebuilt.insert("login_id".into(), l.unique_id.clone().into());
-                                            }
-                                        }
-                                    }
-                                }
-                                user_obj = rebuilt;
-                            }
-                        }
-                    }
+                    let user_obj = render_user_obj(e.user_id)?;
                     // Insert `"user"` right after `"html_url"` (matching `lib/api/v1/user.rb:339`).
                     let mut out = Map::with_capacity(base.len() + 1);
                     for (k, val) in base {

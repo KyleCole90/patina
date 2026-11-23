@@ -2288,10 +2288,6 @@ pub async fn replace_attachment_and_children(
     md5: &str,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM public.attachments WHERE parent_id = $1")
-        .bind(root_att_id)
-        .execute(pool)
-        .await?;
     let canvadoc_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM public.canvadocs
          WHERE attachment_id IN (

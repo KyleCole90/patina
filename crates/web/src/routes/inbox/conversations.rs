@@ -1289,11 +1289,14 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         }
     }
 
-    // 3. Infer tags, resolve attachments/media, & add new message
+    // 3. Infer tags, resolve attachments/media/forwarded_message_ids, & add new message
     let all_pids_now = inbox_store::conversation_participant_user_ids(pool, conv_id).await?;
     let pid_strs: Vec<String> = all_pids_now.iter().map(ToString::to_string).collect();
     let ctx_codes = param_array(params, "context_code");
     let tags = infer_tags(pool, &[], &pid_strs, &ctx_codes).await?;
+    let (forwarded_ids_str, fwd_has_att, fwd_has_media) =
+        validate_forwarded_messages(pool, me, &param_array(params, "forwarded_message_ids"))
+            .await?;
     let extras = resolve_message_media_and_attachments(
         pool,
         me,
@@ -1301,8 +1304,8 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         &param_array(params, "attachment_ids"),
         params.get("media_comment_id"),
         params.get("media_comment_type"),
-        false,
-        false,
+        fwd_has_att,
+        fwd_has_media,
         now,
     )
     .await?;
@@ -1315,7 +1318,7 @@ pub async fn add_message(call: Call, raw_id: String, lang: Option<String>) -> Ou
         false,
         false,
         root.id,
-        None,
+        forwarded_ids_str.as_deref(),
         &extras,
         &tags,
         false, // update_for_sender: false
