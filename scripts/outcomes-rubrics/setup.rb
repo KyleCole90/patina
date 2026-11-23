@@ -8,6 +8,7 @@ now = Time.utc(2026, 11, 23, 12, 0, 0)
 root = Account.default
 root.enable_feature!(:account_level_mastery_scales)
 root.enable_feature!(:improved_outcomes_management)
+root.enable_feature!(:enhanced_rubrics)
 root.save!
 
 sub_acct = root.sub_accounts.create!(name: "Outcomes Sub Account")

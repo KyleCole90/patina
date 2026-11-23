@@ -310,7 +310,7 @@ async fn course_outcomes_page(req: Req, raw_course: String) -> Result<Response, 
     env.insert("CONTEXT_URL_ROOT".into(), Value::String(format!("/courses/{course_id}")));
     env.insert(
         "ACCOUNT_CHAIN_URL".into(),
-        Value::String(format!("/api/v1/courses/{course_id}/account_chain")),
+        Value::String(format!("/api/v1/courses/{course_id}/outcome_groups/account_chain")),
     );
     env.insert("STATE_STANDARDS_URL".into(), Value::Null);
     env.insert("GLOBAL_ROOT_OUTCOME_GROUP_ID".into(), Value::Null);
@@ -464,7 +464,7 @@ async fn account_outcomes_page(req: Req, raw_account: String) -> Result<Response
     env.insert("CONTEXT_URL_ROOT".into(), Value::String(format!("/accounts/{account_id}")));
     env.insert(
         "ACCOUNT_CHAIN_URL".into(),
-        Value::String(format!("/api/v1/accounts/{account_id}/account_chain")),
+        Value::String(format!("/api/v1/accounts/{account_id}/outcome_groups/account_chain")),
     );
     env.insert(
         "STATE_STANDARDS_URL".into(),
@@ -611,7 +611,7 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or(ctx.course.name.as_deref().unwrap_or(""));
-    let rubrics_url = format!("{}/courses/{course_id}/rubrics", req.base_url());
+    let rubrics_url = format!("/courses/{course_id}/rubrics");
     env.insert(
         "breadcrumbs".into(),
         json!([
@@ -686,7 +686,7 @@ async fn account_rubrics_page(req: Req, raw_account: String) -> Result<Response,
         .await?;
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, false, false).await?;
 
-    let rubrics_url = format!("{}/accounts/{account_id}/rubrics", req.base_url());
+    let rubrics_url = format!("/accounts/{account_id}/rubrics");
     env.insert(
         "breadcrumbs".into(),
         json!([
