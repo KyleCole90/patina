@@ -46,7 +46,12 @@ File.open(OUT_FILE, "w") do |out|
       opts = { include: includes, only:, skip_permission_checks: skip_perms }
       opts[:can_view_hidden_files] = can_view_hidden unless can_view_hidden.nil?
 
-      value = host.attachment_json(Attachment.find(att.id), viewer, {}, opts)
+      begin
+        value = host.attachment_json(Attachment.find(att.id), viewer, {}, opts)
+      rescue NoMethodError => e
+        # Rails itself raises on user_display_json(user, other_user) -> user_user_url
+        next
+      end
       json = ActiveSupport::JSON.encode(host.send(:json_cast, value))
       args = {
         attachment: att.id,

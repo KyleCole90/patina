@@ -1,0 +1,1795 @@
+//! Shared piece 8: local file storage (`attachment_fu` path layout),
+//! upload preflight (`api_attachment_preflight`), `Attachment` creation,
+//! local upload receive/completion (`POST /files_api`, `create_success`),
+//! and file download with verifiers (`Attachments::Verification`).
+//!
+//! # Consumer API
+//!
+//! Designed for the seven route groups that upload or serve files (`files`,
+//! `submissions`, `discussions`, `inbox`, `quizzes`, `migrations`, `users`):
+//!
+//! - **Storage**: [`LocalStore::from_env`] resolves `config/file_store.yml`
+//!   (or `rust/config/file_store.yml` with `PARALLEL_INDEX` in test slots),
+//!   [`LocalStore::full_filename`] builds the `attachment_fu` 4-digit
+//!   partitioned path (`0000/0001/name.ext`), and [`LocalStore::write`] /
+//!   [`LocalStore::read`] persist and read bytes with MD5 calculation.
+//! - **Upload preflight**: [`preflight`] implements `Api::V1::Attachment#api_attachment_preflight`
+//!   (folder resolution, `manage_contents` check, quota check, `on_duplicate`,
+//!   pending `Attachment` creation, and signed `ajax_upload_params`).
+//! - **Upload receive & completion**: [`receive_upload`] handles `POST /files_api`
+//!   (multipart parsing, policy signature verification, writing to [`LocalStore`],
+//!   302 redirect to `create_success`); [`complete_upload`] handles `create_success`
+//!   (quota/exemption verification, `file_state = 'available'`, duplicate handling,
+//!   and `attachment_json` response).
+//! - **Download & verifiers**: [`access_allowed`] verifies UUID verifiers,
+//!   HS256/HS512 JWT verifiers (`Attachments::Verification`), submission
+//!   associations, and `Attachment` policy; [`send_local_file`] streams the
+//!   stored file with Canvas's headers (`Content-Disposition`, `Cache-Control`,
+//!   `Expires`, `X-Robots-Tag`).
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use axum::body::Body;
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as B64, URL_SAFE_NO_PAD as B64URL};
+use canvas_db::files_store::{self as fdb, AttachmentRow, NewAttachment};
+use canvas_flags::Env;
+use canvas_policy::Policy;
+use canvas_policy::files_facts::{FileContext, FilesScope, load_files};
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_serializers::attachment::{
+    AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
+};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+use sha2::{Sha256, Sha512};
+
+use crate::api::{ApiError, Call, Fallback, Params};
+use crate::policy_flags::PolicyFlags;
+use crate::{AppState, Source};
+
+const CONTENT_LENGTH_RANGE: i64 = 10_737_418_240; // 10.gigabytes
+const POLICY_EXPIRATION_MINUTES: i64 = 30;
+const MAX_UPLOAD_BODY: usize = 32 * 1024 * 1024;
+
+// ---------------------------------------------------------------------------
+// Local file store (attachment_fu FileSystemBackend layout)
+// ---------------------------------------------------------------------------
+
+/// Local filesystem file store matching `Attachments::LocalStorage` and
+/// `AttachmentFu::Backends::FileSystemBackend`.
+#[derive(Clone, Debug)]
+pub struct LocalStore {
+    root: PathBuf,
+    path_prefix: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct StoredFile {
+    pub path: PathBuf,
+    pub size: i64,
+    pub md5: String,
+}
+
+impl LocalStore {
+    /// Resolves the local file store from `config/file_store.yml` (or
+    /// `rust/config/file_store.yml` in parallel test slots when `PARALLEL_INDEX`
+    /// is set). Falls back to Rails if storage is not `local`.
+    pub fn from_env(test_mode: bool) -> Result<LocalStore, Fallback> {
+        let root = PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
+        let env_name = if test_mode { "test" } else { "production" };
+        let parallel_idx = std::env::var("PARALLEL_INDEX").unwrap_or_default();
+
+        let primary = root.join("config/file_store.yml");
+        let fallback_cfg = root.join("rust/config/file_store.yml");
+
+        let raw = std::fs::read_to_string(&primary)
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if test_mode && !parallel_idx.is_empty() {
+                    std::fs::read_to_string(&fallback_cfg).ok()
+                } else {
+                    None
+                }
+            });
+
+        let mut storage = "local".to_string();
+        let mut path_prefix = "tmp/files".to_string();
+
+        if let Some(text) = raw {
+            let expanded = text.replace("<%= ENV[\"PARALLEL_INDEX\"] %>", &parallel_idx);
+            if let Ok(docs) = yaml_rust2::YamlLoader::load_from_str(&expanded) {
+                if let Some(section) = docs
+                    .first()
+                    .and_then(|d| d.as_hash())
+                    .and_then(|h| h.get(&yaml_rust2::Yaml::String(env_name.into())))
+                    .and_then(|v| v.as_hash())
+                {
+                    if let Some(s) = section
+                        .get(&yaml_rust2::Yaml::String("storage".into()))
+                        .and_then(|v| v.as_str())
+                    {
+                        storage = s.to_string();
+                    }
+                    if let Some(p) = section
+                        .get(&yaml_rust2::Yaml::String("path_prefix".into()))
+                        .or_else(|| section.get(&yaml_rust2::Yaml::String("path".into())))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !p.is_empty() {
+                            path_prefix = p.to_string();
+                        }
+                    }
+                }
+            }
+        }
+
+        if storage != "local" {
+            return Err(Fallback("non-local file storage"));
+        }
+        Ok(LocalStore { root, path_prefix })
+    }
+
+    /// `AttachmentFu::Backends::FileSystemBackend#partitioned_path`:
+    /// `("%08d" % attachment_path_id).scan(/..../)`
+    pub fn partitioned_segments(path_id: i64) -> Vec<String> {
+        let s = format!("{path_id:08}");
+        s.as_bytes()
+            .chunks_exact(4)
+            .map(|c| std::str::from_utf8(c).unwrap_or("0000").to_string())
+            .collect()
+    }
+
+    /// `Attachment#full_filename` (absolute or `CANVAS_ROOT`-relative path matching Rails).
+    pub fn full_filename(&self, path_id: i64, filename: &str) -> PathBuf {
+        let mut p = self.root.join(&self.path_prefix);
+        for seg in Self::partitioned_segments(path_id) {
+            p.push(seg);
+        }
+        p.push(filename);
+        p
+    }
+
+    /// The relative string Rails embeds in `ajax_upload_params` (`Rails.root.join(...)`).
+    pub fn rails_full_filename(&self, path_id: i64, filename: &str) -> String {
+        let full = self.full_filename(path_id, filename);
+        if full.is_absolute() {
+            full.to_string_lossy().into_owned()
+        } else {
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/usr/src/app"));
+            cwd.join(full).to_string_lossy().into_owned()
+        }
+    }
+
+    /// Writes `bytes` to the `attachment_fu` path, creating parent directories and setting `0644`.
+    pub async fn write(
+        &self,
+        path_id: i64,
+        filename: &str,
+        bytes: &[u8],
+    ) -> std::io::Result<StoredFile> {
+        let path = self.full_filename(path_id, filename);
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        tokio::fs::write(&path, bytes).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).await;
+        }
+        Ok(StoredFile {
+            path,
+            size: bytes.len() as i64,
+            md5: md5_hex(bytes),
+        })
+    }
+
+    pub async fn read(&self, path_id: i64, filename: &str) -> std::io::Result<Vec<u8>> {
+        let path = self.full_filename(path_id, filename);
+        tokio::fs::read(path).await
+    }
+
+    pub fn exists(&self, path_id: i64, filename: &str) -> bool {
+        self.full_filename(path_id, filename).is_file()
+    }
+}
+
+/// Resolves the storage `(path_id, filename)` for an attachment, following `root_attachment_id`.
+pub async fn resolve_storage_location(
+    pool: &canvas_db::PgPool,
+    att: &AttachmentRow,
+) -> Result<Option<(i64, String)>, sqlx::Error> {
+    if let Some(root_id) = att.root_attachment_id {
+        if let Some(root) = fdb::attachment_by_id(pool, root_id).await? {
+            let fname = root.filename.or_else(|| att.filename.clone());
+            return Ok(fname.map(|f| (root.id, f)));
+        }
+    }
+    Ok(att.filename.clone().map(|f| (att.id, f)))
+}
+
+// ---------------------------------------------------------------------------
+// Upload preflight (`Api::V1::Attachment#api_attachment_preflight`)
+// ---------------------------------------------------------------------------
+
+/// Caller-supplied parameters for [`preflight`].
+#[derive(Clone, Debug)]
+pub struct PreflightOpts<'a> {
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub user_id: Option<i64>,
+    /// Preferred fallback folder when neither `parent_folder_id` nor `parent_folder_path` is passed.
+    pub default_folder_id: Option<i64>,
+    pub check_quota: bool,
+    pub temporary: bool,
+    pub file_param: Option<&'a str>,
+    pub usage_rights_required: bool,
+}
+
+/// Result of [`preflight`]: either a ready HTTP response (error or upload params)
+/// plus the created `AttachmentRow` on success.
+pub struct PreflightOutcome {
+    pub response: Response,
+    pub attachment: Option<AttachmentRow>,
+}
+
+/// `Api::V1::Attachment#api_attachment_preflight` for local storage.
+/// Falls back to Rails for `params[:url]` uploads, InstFS, or non-local storage.
+pub async fn preflight(
+    call: &Call,
+    store: &LocalStore,
+    opts: &PreflightOpts<'_>,
+    override_params: Option<&Params>,
+) -> Result<PreflightOutcome, Fallback> {
+    let params = override_params.unwrap_or(&call.params);
+
+    if params.get("url").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("upload via url"));
+    }
+    if params.has("estimated_duration_attributes") {
+        return Err(Fallback("estimated_duration_attributes"));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    // Handle deprecated `folder` alias for `parent_folder_path`.
+    let parent_folder_path = params
+        .get("parent_folder_path")
+        .or_else(|| params.get("folder"));
+    let parent_folder_id_raw = params.get("parent_folder_id");
+
+    if parent_folder_path.is_some() && parent_folder_id_raw.is_some() {
+        return Ok(PreflightOutcome {
+            response: call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "Can't set folder path and folder id" }),
+            )),
+            attachment: None,
+        });
+    }
+
+    // validate_on_duplicate
+    let on_duplicate = params.get("on_duplicate").filter(|s| !s.is_empty());
+    if let Some(od) = on_duplicate {
+        if !matches!(od, "rename" | "overwrite" | "error") {
+            return Ok(PreflightOutcome {
+                response: call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": "invalid on_duplicate option" }),
+                )),
+                attachment: None,
+            });
+        }
+    }
+
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+
+    // Quota check
+    if opts.check_quota {
+        if let Some(size_s) = params.get("size") {
+            let size = crate::api::paginate::ruby_to_i(size_s);
+            let (quota, used) =
+                fdb::get_quota(pool, opts.context_type, opts.context_id, site_admin).await?;
+            if quota < used.saturating_add(size) {
+                return Ok(PreflightOutcome {
+                    response: call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "message": "file size exceeds quota" }),
+                    )),
+                    attachment: None,
+                });
+            }
+        }
+    }
+
+    // Folder resolution + `manage_contents` check
+    let mut folder = None;
+    let has_folders = matches!(opts.context_type, "Course" | "Group" | "User" | "Account");
+    if has_folders {
+        if let Some(fid_raw) = parent_folder_id_raw {
+            let fid = fid_raw
+                .parse::<i64>()
+                .map_err(|_| Fallback("non-numeric parent_folder_id"))?;
+            folder = fdb::active_folder_in_context(pool, opts.context_type, opts.context_id, fid)
+                .await?;
+            if folder.is_none() {
+                return Ok(PreflightOutcome {
+                    response: call.error(ApiError::Json(
+                        StatusCode::NOT_FOUND,
+                        json!({ "message": "The specified resource does not exist." }),
+                    )),
+                    attachment: None,
+                });
+            }
+        } else if let Some(path) = parent_folder_path {
+            folder = Some(
+                fdb::assert_folder_path(
+                    pool,
+                    opts.context_type,
+                    opts.context_id,
+                    opts.root_account_id,
+                    path,
+                    now,
+                )
+                .await?,
+            );
+        }
+    }
+
+    if let Some(ref f) = folder {
+        let can_manage = check_folder_right(call, f.id, "manage_contents").await?;
+        if !can_manage {
+            return Ok(PreflightOutcome {
+                response: unauthorized(call),
+                attachment: None,
+            });
+        }
+    }
+
+    let folder_id = match folder {
+        Some(ref f) => Some(f.id),
+        None => match opts.default_folder_id {
+            Some(id) => Some(id),
+            None if has_folders => Some(
+                fdb::get_or_create_unfiled_folder(
+                    pool,
+                    opts.context_type,
+                    opts.context_id,
+                    opts.root_account_id,
+                    now,
+                )
+                .await?
+                .id,
+            ),
+            None => None,
+        },
+    };
+
+    let raw_name = infer_upload_filename(params);
+    let display_name_check = raw_name.as_deref().unwrap_or("");
+    if on_duplicate == Some("error") {
+        if let Some(fid) = folder_id {
+            if fdb::active_display_name_exists(pool, fid, display_name_check, None).await? {
+                return Ok(PreflightOutcome {
+                    response: call.error(ApiError::Json(
+                        StatusCode::CONFLICT,
+                        json!({ "message": "file already exists; use on_duplicate='overwrite' or 'rename'" }),
+                    )),
+                    attachment: None,
+                });
+            }
+        }
+    }
+
+    // Create pending Attachment row
+    let content_type = infer_upload_content_type(params, "unknown/unknown");
+    let raw_filename = raw_name.as_deref().unwrap_or("File");
+    let mut sanitized = sanitize_filename(raw_filename);
+    let display_name = truncate_filename(raw_filename, 255);
+    // assert_file_extension: append extension if filename lacks a dot
+    if !sanitized.contains('.') {
+        if let Some(ext) = extension_for_mime(&content_type) {
+            sanitized.push('.');
+            sanitized.push_str(ext);
+        }
+    }
+    let uuid = generate_uuid();
+    let is_submissions_folder = match folder_id {
+        Some(fid) => fdb::folder_by_id(pool, fid)
+            .await?
+            .is_some_and(|f| f.submission_context_code.is_some()),
+        None => false,
+    };
+    let locked = opts.usage_rights_required && !is_submissions_folder;
+    let workflow_state = if opts.temporary {
+        "unattached_temporary"
+    } else {
+        "unattached"
+    };
+    let category = params
+        .get("category")
+        .filter(|s| !s.is_empty())
+        .unwrap_or("uncategorized");
+
+    let att = fdb::insert_attachment(
+        pool,
+        &NewAttachment {
+            context_type: opts.context_type,
+            context_id: opts.context_id,
+            root_account_id: opts.root_account_id,
+            folder_id,
+            user_id: opts.user_id,
+            filename: &sanitized,
+            display_name: &display_name,
+            content_type: &content_type,
+            uuid: &uuid,
+            locked,
+            file_state: "deleted",
+            workflow_state,
+            category,
+            namespace: None,
+            size: None,
+            md5: None,
+            now,
+        },
+    )
+    .await?;
+
+    // Build ajax_upload_params
+    let od_for_url = match on_duplicate {
+        None | Some("overwrite") => None,
+        Some(other) => Some(other),
+    };
+    let encryption_key = call
+        .ctx
+        .app
+        .encryption_keys
+        .first()
+        .ok_or(Fallback("no encryption key"))?;
+    let quota_exemption = if !opts.check_quota {
+        Some(quota_exemption_key(&uuid, encryption_key))
+    } else {
+        None
+    };
+
+    let success_include = params.array("success_include");
+    let upload_url = build_files_api_url(
+        &call.origin,
+        od_for_url,
+        quota_exemption.as_deref(),
+        &success_include,
+    );
+
+    let full_key = store
+        .rails_full_filename(att.id, att.filename.as_deref().unwrap_or(&sanitized))
+        .replace('+', " ");
+    let expiration = (now + TimeDelta::minutes(POLICY_EXPIRATION_MINUTES))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+
+    let mut conditions = vec![
+        json!({ "key": full_key }),
+        json!({ "acl": "private" }),
+        json!(["starts-with", "$Filename", ""]),
+        json!(["content-length-range", 1, CONTENT_LENGTH_RANGE]),
+    ];
+    let mut extras: Vec<(&str, Value)> = Vec::new();
+    if params.get("no_redirect").is_some_and(|s| !s.is_empty() && s != "false" && s != "0") {
+        extras.push(("success_action_status", Value::String("201".into())));
+        extras.push(("success_url", Value::Null));
+    }
+    if content_type != "unknown/unknown" {
+        extras.push(("content-type", Value::String(content_type.clone())));
+    }
+    for (k, v) in &extras {
+        let mut obj = serde_json::Map::new();
+        obj.insert((*k).into(), v.clone());
+        conditions.push(Value::Object(obj));
+    }
+
+    let mut policy_obj = serde_json::Map::new();
+    policy_obj.insert("expiration".into(), expiration.into());
+    policy_obj.insert("conditions".into(), Value::Array(conditions));
+    policy_obj.insert("attachment_id".into(), att.id.into());
+    let policy_json = serde_json::to_string(&policy_obj).unwrap_or_default();
+    let policy_encoded = B64.encode(policy_json.as_bytes());
+    let signature = sign_local_policy(&policy_encoded, encryption_key);
+
+    let mut upload_params = serde_json::Map::new();
+    upload_params.insert(
+        "Filename".into(),
+        att.filename.clone().unwrap_or(sanitized).into(),
+    );
+    upload_params.insert("key".into(), full_key.into());
+    upload_params.insert("acl".into(), "private".into());
+    upload_params.insert("Policy".into(), policy_encoded.into());
+    upload_params.insert("Signature".into(), signature.into());
+    for (k, v) in extras {
+        upload_params.insert(k.into(), v);
+    }
+
+    let mut body = serde_json::Map::new();
+    body.insert("upload_url".into(), upload_url.into());
+    body.insert("upload_params".into(), Value::Object(upload_params));
+    body.insert(
+        "file_param".into(),
+        opts.file_param.unwrap_or("attachment[uploaded_data]").into(),
+    );
+
+    Ok(PreflightOutcome {
+        response: call.json(Value::Object(body)),
+        attachment: Some(att),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Local upload receive (`POST /files_api`) & completion (`create_success`)
+// ---------------------------------------------------------------------------
+
+/// Parsed multipart form upload.
+pub struct MultipartForm {
+    pub fields: Vec<(String, String)>,
+    pub file: Option<UploadedFile>,
+}
+
+pub struct UploadedFile {
+    pub field_name: String,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub bytes: Vec<u8>,
+}
+
+impl MultipartForm {
+    pub fn field(&self, name: &str) -> Option<&str> {
+        self.fields
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+    }
+}
+
+/// Parses an RFC 7578 `multipart/form-data` request body without extra crates.
+pub fn parse_multipart(content_type: &str, body: &[u8]) -> Option<MultipartForm> {
+    let boundary = extract_boundary(content_type)?;
+    let delim = format!("--{boundary}").into_bytes();
+    let mut fields = Vec::new();
+    let mut file = None;
+
+    let mut pos = find_bytes(body, &delim)?;
+    loop {
+        pos += delim.len();
+        if body.get(pos..pos + 2) == Some(b"--") {
+            break;
+        }
+        if body.get(pos..pos + 2) == Some(b"\r\n") {
+            pos += 2;
+        } else if body.get(pos) == Some(&b'\n') {
+            pos += 1;
+        } else {
+            return None;
+        }
+
+        let header_end_rel = find_bytes(&body[pos..], b"\r\n\r\n")
+            .map(|i| (i, 4))
+            .or_else(|| find_bytes(&body[pos..], b"\n\n").map(|i| (i, 2)))?;
+        let header_bytes = &body[pos..pos + header_end_rel.0];
+        let data_start = pos + header_end_rel.0 + header_end_rel.1;
+
+        let next_delim_rel = find_bytes(&body[data_start..], &delim)?;
+        let mut data_end = data_start + next_delim_rel;
+        if data_end >= 2 && &body[data_end - 2..data_end] == b"\r\n" {
+            data_end -= 2;
+        } else if data_end >= 1 && body[data_end - 1] == b'\n' {
+            data_end -= 1;
+        }
+        let part_data = &body[data_start..data_end];
+        pos = data_start + next_delim_rel;
+
+        let headers_str = std::str::from_utf8(header_bytes).ok()?;
+        let mut name = None;
+        let mut filename = None;
+        let mut part_ct = None;
+        for line in headers_str.lines() {
+            let line = line.trim_end_matches('\r');
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let v = v.trim();
+                if kl == "content-disposition" {
+                    name = extract_header_param(v, "name");
+                    filename = extract_header_param(v, "filename");
+                } else if kl == "content-type" {
+                    part_ct = Some(v.to_string());
+                }
+            }
+        }
+        let Some(field_name) = name else { continue };
+        if filename.is_some()
+            || field_name == "file"
+            || field_name == "attachment[uploaded_data]"
+        {
+            file = Some(UploadedFile {
+                field_name,
+                filename,
+                content_type: part_ct,
+                bytes: part_data.to_vec(),
+            });
+        } else {
+            fields.push((field_name, String::from_utf8_lossy(part_data).into_owned()));
+        }
+    }
+
+    Some(MultipartForm { fields, file })
+}
+
+/// `FilesController#api_create` (`POST /files_api`): receives the multipart file
+/// upload for local storage, writes it to [`LocalStore`], updates the `Attachment`
+/// row, and redirects `302 Found` to `/api/v1/files/:id/create_success`.
+pub async fn receive_upload(app: AppState, req: axum::extract::Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_UPLOAD_BODY).await else {
+        return crate::proxy::forward_parts(&app, parts, Body::empty(), "upload body too large")
+            .await;
+    };
+    let res = receive_upload_inner(&app, &parts, &bytes).await;
+    match res {
+        Ok(resp) => resp,
+        Err(Fallback(why)) => {
+            crate::proxy::forward_parts(&app, parts, Body::from(bytes), why).await
+        }
+    }
+}
+
+async fn receive_upload_inner(
+    app: &AppState,
+    parts: &axum::http::request::Parts,
+    bytes: &[u8],
+) -> Result<Response, Fallback> {
+    let store = LocalStore::from_env(app.test_mode)?;
+    let ctx = crate::ctx::Ctx::build(app, parts).await?;
+    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let ct = h("content-type").unwrap_or("");
+    let query_params = Params::from_query(parts.uri.query().unwrap_or(""));
+
+    let (policy_str, sig_str, file_opt, extra_on_dup, extra_quota, extra_inc) =
+        if ct.to_ascii_lowercase().starts_with("multipart/form-data") {
+            let form =
+                parse_multipart(ct, bytes).ok_or(Fallback("malformed multipart upload"))?;
+            let p = form.field("Policy").map(str::to_string);
+            let s = form.field("Signature").map(str::to_string);
+            let od = form.field("on_duplicate").map(str::to_string);
+            let qe = form.field("quota_exemption").map(str::to_string);
+            let inc: Vec<String> = form
+                .fields
+                .iter()
+                .filter(|(k, _)| k == "success_include" || k == "success_include[]")
+                .map(|(_, v)| v.clone())
+                .collect();
+            (p, s, form.file, od, qe, inc)
+        } else {
+            return Err(Fallback("non-multipart files_api upload"));
+        };
+
+    let (Some(policy_str), Some(sig_str)) = (policy_str, sig_str) else {
+        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+    };
+    let now = ctx.clock.now_naive();
+    let Some(att_id) = decode_local_policy(&policy_str, &sig_str, &app.encryption_keys, now) else {
+        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+    };
+
+    let pool = app.db.default_pool();
+    let Some(att) = fdb::attachment_by_id(pool, att_id).await? else {
+        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+    };
+    if !matches!(
+        att.workflow_state.as_deref(),
+        Some("unattached" | "unattached_temporary")
+    ) {
+        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+    }
+
+    let Some(uploaded) = file_opt else {
+        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+    };
+
+    // Determine filename & content_type from uploaded file or precreated attachment
+    let orig_name = uploaded
+        .filename
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(att.filename.as_deref())
+        .unwrap_or("file");
+    let fname = att
+        .filename
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| sanitize_filename(orig_name));
+    let display_name = att
+        .display_name
+        .clone()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| truncate_filename(orig_name, 255));
+    let content_type = att
+        .content_type
+        .clone()
+        .filter(|s| !s.is_empty() && s != "unknown/unknown")
+        .or_else(|| {
+            uploaded
+                .content_type
+                .clone()
+                .filter(|s| !s.is_empty() && s != "application/octet-stream")
+        })
+        .unwrap_or_else(|| mimetype(&fname).to_string());
+
+    // Thumbnailable images invoke MiniMagick thumbnail generation in Rails; let Rails handle images if needed?
+    // Actually in test mode local storage, writing the bytes works for all files; thumbnails are only created if requested.
+    let stored = store
+        .write(att.id, &fname, &uploaded.bytes)
+        .await
+        .map_err(|_| Fallback("local file write error"))?;
+
+    let att = fdb::update_uploaded_attachment(
+        pool,
+        att.id,
+        &fname,
+        &display_name,
+        &content_type,
+        stored.size,
+        &stored.md5,
+        now,
+    )
+    .await?;
+
+    let scheme = h("x-forwarded-proto").unwrap_or("http");
+    let host = h("host").unwrap_or("localhost");
+    let origin = format!("{scheme}://{host}");
+
+    let on_dup = query_params
+        .get("on_duplicate")
+        .map(str::to_string)
+        .or(extra_on_dup);
+    let quota_ex = query_params
+        .get("quota_exemption")
+        .map(str::to_string)
+        .or(extra_quota);
+    let mut includes = query_params.array("success_include");
+    if includes.is_empty() {
+        includes = extra_inc;
+    }
+
+    let mut q_parts: Vec<(String, String)> = Vec::new();
+    for inc in &includes {
+        q_parts.push(("include[]".into(), inc.clone()));
+    }
+    if let Some(od) = on_dup.filter(|s| !s.is_empty()) {
+        q_parts.push(("on_duplicate".into(), od));
+    }
+    if let Some(qe) = quota_ex.filter(|s| !s.is_empty()) {
+        q_parts.push(("quota_exemption".into(), qe));
+    }
+    if let Some(uuid) = att.uuid.as_deref() {
+        q_parts.push(("uuid".into(), uuid.to_string()));
+    }
+    q_parts.sort_by(|a, b| a.0.cmp(&b.0));
+    let qs = q_parts
+        .iter()
+        .map(|(k, v)| format!("{}={}", pct_encode(k), pct_encode(v)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let location = format!("{origin}/api/v1/files/{}/create_success?{qs}", att.id);
+
+    let mut resp = Response::new(Body::from(format!(
+        "<html><body>You are being <a href=\"{location}\">redirected</a>.</body></html>"
+    )));
+    *resp.status_mut() = StatusCode::FOUND;
+    if let Ok(lv) = HeaderValue::from_str(&location) {
+        resp.headers_mut().insert(header::LOCATION, lv);
+    }
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    Ok(resp)
+}
+
+/// `FilesController#api_create_success` (`GET|POST /api/v1/files/:id/create_success`).
+pub async fn complete_upload(call: Call, id: i64) -> Result<Response, Fallback> {
+    let _store = LocalStore::from_env(call.ctx.app.test_mode)?;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    let Some(uuid) = call.params.get("uuid") else {
+        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+    };
+    let Some(att) = fdb::attachment_by_id_and_uuid(pool, id, uuid).await? else {
+        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+    };
+    if att.file_state.as_deref() != Some("deleted") {
+        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+    }
+
+    // validate_on_duplicate
+    let on_dup = call.params.get("on_duplicate").filter(|s| !s.is_empty());
+    if let Some(od) = on_dup {
+        if !matches!(od, "rename" | "overwrite" | "error") {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "invalid on_duplicate option" }),
+            )));
+        }
+    }
+
+    // Check quota unless valid `quota_exemption` hmac is present
+    let exempt = call
+        .params
+        .get("quota_exemption")
+        .is_some_and(|hmac| verify_quota_exemption_key(hmac, uuid, &call.ctx.app.encryption_keys));
+    if !exempt {
+        if let (Some(ct), Some(cid)) = (att.context_type.as_deref(), att.context_id) {
+            let site_admin = canvas_db::accounts::special(pool, "site_admin")
+                .await?
+                .map(|a| a.id);
+            let (quota, used) = fdb::get_quota(pool, ct, cid, site_admin).await?;
+            if quota < used.saturating_add(att.size.unwrap_or(0)) {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": "file size exceeds quota limits" }),
+                )));
+            }
+        }
+    }
+
+    // Special context callbacks (e.g. SisBatch, ContentMigration, GradebookUpload) fall back to Rails.
+    if !matches!(
+        att.context_type.as_deref(),
+        Some("Course" | "Group" | "User" | "Account" | "Assignment" | "Submission")
+    ) {
+        return Err(Fallback("create_success context callback"));
+    }
+
+    let att = fdb::mark_attachment_available(pool, att.id, now).await?;
+    let on_dup_mode = on_dup.unwrap_or("overwrite");
+    let att = handle_duplicates(pool, &att, on_dup_mode, None, now).await?;
+
+    let req_includes = call.params.array("include");
+    let mut includes = Vec::new();
+    if req_includes.iter().any(|s| s == "avatar") {
+        includes.push("avatar".to_string());
+    }
+    if req_includes.iter().any(|s| s == "preview_url") {
+        includes.push("preview_url".to_string());
+    } else if matches!(
+        att.context_type.as_deref(),
+        Some("User" | "Course" | "Group")
+    ) {
+        includes.push("enhanced_preview_url".to_string());
+    }
+    if att.usage_rights_id.is_some() {
+        includes.push("usage_rights".to_string());
+    }
+
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    let in_app = call
+        .ctx
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.source, Source::Session));
+    let domain_root = call.ctx.domain_root_account.id;
+    let need = AttachmentNeed {
+        attachments: vec![att.id],
+        folders: vec![],
+        include_users: includes.iter().any(|s| s == "user"),
+        include_canvadoc_id: includes.iter().any(|s| s == "canvadoc_document_id"),
+        can_view_hidden: None,
+        now: Some(now),
+    };
+    let arows = AttachmentRows::load(pool, &need, domain_root).await?;
+    let mut scope = arows.policy_scope(viewer, domain_root);
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    scope.accounts.push(AccountId(site_admin));
+    let facts = load_files(pool, &scope).await?;
+    let env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(domain_root),
+        local: call.ctx.app.test_mode,
+    };
+    let mut pflags = PolicyFlags::new(&call.ctx.app.flags);
+    let bp_course = if att.context_type.as_deref() == Some("Course") {
+        att.context_id
+    } else {
+        None
+    };
+    let mut map = pflags
+        .settle(&env, |features| {
+            let p = Policy::new(&facts, features, now);
+            attachment_json(
+                &p,
+                &arows,
+                viewer,
+                domain_root,
+                &call.origin,
+                att.id,
+                &AttachmentUrlOpts::default(),
+                &AttachmentOpts {
+                    includes: &includes,
+                    omit_verifier_in_app: true,
+                    in_app,
+                    blueprint_course_id: bp_course,
+                    ..AttachmentOpts::default()
+                },
+            )
+        })
+        .await
+        .map_err(|_| Fallback("policy flags"))?
+        .map_err(|u| Fallback(u.0))?;
+
+    // `doc_preview_json(@attachment)` adds `canvadoc_session_url: null` when unlocked (no canvadocs).
+    if map.get("locked_for_user") != Some(&Value::Bool(true)) {
+        map.insert("canvadoc_session_url".into(), Value::Null);
+    }
+    Ok(call.json(Value::Object(map)))
+}
+
+// ---------------------------------------------------------------------------
+// Verifiers (`Attachments::Verification`) & File Download
+// ---------------------------------------------------------------------------
+
+/// Checks `Attachments::Verification#valid_verifier_for_permission?`.
+pub async fn valid_verifier(
+    pool: &canvas_db::PgPool,
+    p: &Policy<'_>,
+    att: &AttachmentRow,
+    verifier: &str,
+    permission: &str,
+    root_account_id: AccountId,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    // 1. Legacy UUID verifier (exact match or related attachment with same root/cloned_item)
+    if !p.feature_enabled(root_account_id, "disable_file_verifier_access") {
+        if let Some(ref att_uuid) = att.uuid {
+            if constant_time_eq(verifier.as_bytes(), att_uuid.as_bytes()) {
+                return Ok(true);
+            }
+            if verifier.len() == att_uuid.len()
+                && fdb::related_attachment_has_uuid(pool, att, verifier).await?
+            {
+                return Ok(true);
+            }
+        }
+    }
+
+    // 2. Signed JWT verifier (`CanvasSecurity.decode_jwt`)
+    let keys = load_jwt_keys();
+    let Some(claims) = decode_jwt(verifier, &keys, now.and_utc().timestamp()) else {
+        return Ok(false);
+    };
+    if claims.get("id").and_then(|v| v.as_i64()) != Some(att.id) {
+        return Ok(false);
+    }
+    let user_id = claims.get("user_id").and_then(|v| v.as_i64());
+    let pm = claims.get("pm").and_then(|v| v.as_str());
+    if user_id.is_none() && pm.is_none() {
+        return Ok(true);
+    }
+    if pm.is_some() {
+        // Custom permission map (`r_rd` on `ctx` asset string): defer to Rails.
+        return Err(Fallback("jwt verifier with permission map"));
+    }
+    let Some(pa) = p.facts.files.attachments.get(&att.id) else {
+        return Err(Fallback("jwt verifier attachment not loaded"));
+    };
+    if let Some(uid) = user_id {
+        if !p.facts.users.contains_key(&UserId(uid)) {
+            return Err(Fallback("jwt verifier user not loaded"));
+        }
+    }
+    Ok(p.grants(pa, user_id.map(UserId), permission))
+}
+
+/// Checks `AttachmentHelper#access_allowed(attachment:, user:, access_type:)`.
+pub async fn access_allowed(
+    pool: &canvas_db::PgPool,
+    p: &Policy<'_>,
+    att: &AttachmentRow,
+    viewer: Option<i64>,
+    verifier: Option<&str>,
+    location: Option<&str>,
+    access_type: &str,
+    root_account_id: AccountId,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    if location.is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("attachment access via location"));
+    }
+    if let Some(v) = verifier.filter(|s| !s.is_empty()) {
+        if valid_verifier(pool, p, att, v, access_type, root_account_id, now).await? {
+            return Ok(true);
+        }
+    }
+    let sub_ids = fdb::submission_ids_for_attachment(pool, att.id).await?;
+    if !sub_ids.is_empty() {
+        // Check if any associated submission grants `access_type` (fallback if submission not in policy facts).
+        for sid in sub_ids {
+            if let Some(sub) = p.facts.coursework.submissions.get(&sid) {
+                if p.grants(sub, viewer.map(UserId), access_type) {
+                    return Ok(true);
+                }
+            } else {
+                return Err(Fallback("submission-associated attachment access"));
+            }
+        }
+    }
+    let Some(pa) = p.facts.files.attachments.get(&att.id) else {
+        return Err(Fallback("policy attachment missing"));
+    };
+    Ok(p.grants(pa, viewer.map(UserId), access_type))
+}
+
+/// Streams a locally stored file matching `AttachmentHelper#render_or_redirect_to_stored_file`.
+pub async fn send_local_file(
+    pool: &canvas_db::PgPool,
+    store: &LocalStore,
+    att: &AttachmentRow,
+    inline: bool,
+    now: NaiveDateTime,
+) -> Result<Response, Fallback> {
+    if att.instfs_uuid.is_some() {
+        return Err(Fallback("instfs hosted file download"));
+    }
+    let Some((path_id, fname)) = resolve_storage_location(pool, att).await? else {
+        return Err(Fallback("attachment has no filename"));
+    };
+    let bytes = match store.read(path_id, &fname).await {
+        Ok(b) => b,
+        Err(_) => return Err(Fallback("local file missing on disk")),
+    };
+
+    let ct = match (&att.content_type, &att.encoding) {
+        (Some(c), Some(enc)) if !enc.is_empty() => format!("{c}; charset={enc}"),
+        (Some(c), _) => c.clone(),
+        (None, _) => "application/octet-stream".into(),
+    };
+    let disp_kind = if inline { "inline" } else { "attachment" };
+    let dname = att
+        .display_name
+        .as_deref()
+        .or(att.filename.as_deref())
+        .unwrap_or("File");
+    let disp = format!("{disp_kind}; {}", disposition_filename(dname));
+
+    let mut resp = Response::new(Body::from(bytes));
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::HeaderName::from_static("x-robots-tag"),
+        HeaderValue::from_static("noindex, nofollow"),
+    );
+    if let Ok(v) = HeaderValue::from_str(&ct) {
+        headers.insert(header::CONTENT_TYPE, v);
+    }
+    if let Ok(v) = HeaderValue::from_str(&disp) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+
+    // `AttachmentHelper#set_cache_header(attachment, direct = true)`
+    let is_text_or_html = att
+        .content_type
+        .as_deref()
+        .is_some_and(|c| c.starts_with("text"))
+        || fname.ends_with(".html")
+        || fname.ends_with(".htm");
+    if !is_text_or_html {
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, max-age=86400"),
+        );
+        let expires = (now + TimeDelta::days(1))
+            .and_utc()
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        if let Ok(v) = HeaderValue::from_str(&expires) {
+            headers.insert(header::EXPIRES, v);
+        }
+    }
+    Ok(resp)
+}
+
+/// `Attachment#disposition_filename` (`app/models/attachment.rb:1272-1284`).
+pub fn disposition_filename(display_name: &str) -> String {
+    let mut quoted_ascii = String::with_capacity(display_name.len());
+    for ch in display_name.chars() {
+        if ch.is_ascii() {
+            let b = ch as u8;
+            if b <= 0x1f || b == b'"' || b == 0x7f {
+                quoted_ascii.push('\\');
+            }
+            quoted_ascii.push(ch);
+        } else {
+            quoted_ascii.push('_');
+        }
+    }
+    let mut quoted_unicode = String::from("UTF-8''");
+    for b in display_name.as_bytes() {
+        if b.is_ascii_alphanumeric() || *b == b'.' {
+            quoted_unicode.push(*b as char);
+        } else {
+            quoted_unicode.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("filename=\"{quoted_ascii}\"; filename*={quoted_unicode}")
+}
+
+// ---------------------------------------------------------------------------
+// Duplicate handling & Filename helpers
+// ---------------------------------------------------------------------------
+
+/// `Attachment#handle_duplicates(method, opts)`
+pub async fn handle_duplicates(
+    pool: &canvas_db::PgPool,
+    att: &AttachmentRow,
+    method: &str,
+    custom_name: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<AttachmentRow, sqlx::Error> {
+    let Some(folder_id) = att.folder_id else {
+        return Ok(att.clone());
+    };
+    let is_submissions = fdb::folder_by_id(pool, folder_id)
+        .await?
+        .is_some_and(|f| f.submission_context_code.is_some());
+    let effective = if is_submissions { "rename" } else { method };
+
+    match effective {
+        "rename" => {
+            let existing = fdb::active_display_names_in_folder(pool, folder_id, att.id).await?;
+            let base_name = custom_name
+                .or(att.display_name.as_deref())
+                .unwrap_or("File");
+            let unique = make_unique_filename(base_name, &existing, 1);
+            if att.display_name.as_deref() != Some(unique.as_str()) {
+                fdb::update_attachment_display_name(pool, att.id, &unique).await?;
+                let mut updated = att.clone();
+                updated.display_name = Some(unique);
+                return Ok(updated);
+            }
+            Ok(att.clone())
+        }
+        "overwrite" => fdb::overwrite_duplicates(pool, att, now).await,
+        _ => Ok(att.clone()),
+    }
+}
+
+/// `Attachment.make_unique_filename` (`app/models/attachment.rb:2315-2334`).
+pub fn make_unique_filename(filename: &str, existing: &[String], attempts: usize) -> String {
+    if attempts <= 1 && !existing.iter().any(|e| e == filename) {
+        return filename.to_string();
+    }
+    let (dir, leaf) = match filename.rfind('/') {
+        Some(i) => (&filename[..=i], &filename[i + 1..]),
+        None => ("", filename),
+    };
+    let (base, ext) = split_multi_ext(leaf);
+    if attempts >= 8 {
+        return format!("{dir}{base}-{}{ext}", generate_uuid_v4_like());
+    }
+    for n in attempts.max(1)..8 {
+        let candidate = format!("{dir}{base}-{n}{ext}");
+        if !existing.iter().any(|e| e == &candidate) {
+            return candidate;
+        }
+    }
+    format!("{dir}{base}-{}{ext}", generate_uuid_v4_like())
+}
+
+/// Matches Ruby regex `filename[/(\.[A-Za-z][A-Za-z0-9]*)*(\.[A-Za-z0-9]*)$/]`.
+fn split_multi_ext(leaf: &str) -> (&str, &str) {
+    let bytes = leaf.as_bytes();
+    let Some(last_dot) = bytes.iter().rposition(|&b| b == b'.') else {
+        return (leaf, "");
+    };
+    if !bytes[last_dot + 1..].iter().all(|b| b.is_ascii_alphanumeric()) {
+        return (leaf, "");
+    }
+    let mut start = last_dot;
+    while start > 0 {
+        let prefix = &bytes[..start];
+        let Some(prev_dot) = prefix.iter().rposition(|&b| b == b'.') else {
+            break;
+        };
+        let seg = &bytes[prev_dot + 1..start];
+        if !seg.is_empty()
+            && seg[0].is_ascii_alphabetic()
+            && seg[1..].iter().all(|b| b.is_ascii_alphanumeric())
+        {
+            start = prev_dot;
+        } else {
+            break;
+        }
+    }
+    (&leaf[..start], &leaf[start..])
+}
+
+/// `Attachment.truncate_filename(filename, max_len)`
+pub fn truncate_filename(filename: &str, max_len: usize) -> String {
+    if filename.chars().count() <= max_len {
+        return filename.to_string();
+    }
+    if let Some(dot) = filename.rfind('.') {
+        let ext: String = filename[dot..].chars().take((max_len / 2) + 1).collect();
+        let ext_chars = ext.chars().count();
+        let base: String = filename[..dot]
+            .chars()
+            .take(max_len.saturating_sub(ext_chars))
+            .collect();
+        format!("{base}{ext}")
+    } else {
+        filename.chars().take(max_len).collect()
+    }
+}
+
+/// `AttachmentFu::Backends::FileSystemBackend#sanitize_filename`
+pub fn sanitize_filename(filename: &str) -> String {
+    truncate_filename(filename, 255).replace(['/', ' '], "_")
+}
+
+pub fn infer_upload_filename(params: &Params) -> Option<String> {
+    params
+        .get("name")
+        .or_else(|| params.get("filename"))
+        .map(str::to_string)
+}
+
+pub fn infer_upload_content_type(params: &Params, default: &str) -> String {
+    if let Some(ct) = params
+        .get("content_type")
+        .filter(|s| !s.is_empty() && *s != "unknown/unknown")
+    {
+        return ct.to_string();
+    }
+    for key in ["name", "filename"] {
+        if let Some(f) = params.get(key) {
+            let m = mimetype(f);
+            if m != "unknown/unknown" {
+                return m.to_string();
+            }
+        }
+    }
+    default.to_string()
+}
+
+/// Extension -> MIME type table matching `gems/canvas_mimetype_fu/lib/canvas_mimetype_fu/mime_types.yml`.
+pub fn mimetype(filename: &str) -> &'static str {
+    let ext = Path::new(filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    let Some(ext) = ext else {
+        return "unknown/unknown";
+    };
+    match ext.as_str() {
+        "txt" | "text" | "log" | "md" | "markdown" => "text/plain",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "js" | "mjs" => "application/javascript",
+        "json" => "application/json",
+        "xml" => "application/xml",
+        "rtf" => "application/rtf",
+        "pdf" => "application/pdf",
+        "doc" => "application/msword",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "xls" => "application/vnd.ms-excel",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "ppt" => "application/vnd.ms-powerpoint",
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "ods" => "application/vnd.oasis.opendocument.spreadsheet",
+        "odp" => "application/vnd.oasis.opendocument.presentation",
+        "zip" => "application/zip",
+        "gz" | "gzip" => "application/x-gzip",
+        "tar" => "application/x-tar",
+        "rar" => "application/x-rar",
+        "7z" => "application/x-7z-compressed",
+        "png" => "image/png",
+        "jpg" | "jpeg" | "jpe" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "webp" => "image/webp",
+        "ico" => "image/vnd.microsoft.icon",
+        "tif" | "tiff" => "image/tiff",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/x-wav",
+        "ogg" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/mp4",
+        "mp4" | "m4v" => "video/mp4",
+        "mov" | "qt" => "video/quicktime",
+        "avi" => "video/x-msvideo",
+        "webm" => "video/webm",
+        "wmv" => "video/x-ms-wmv",
+        "mpg" | "mpeg" => "video/mpeg",
+        "3gp" | "3gpp" => "video/3gpp",
+        "flv" => "video/x-flv",
+        "swf" => "application/x-shockwave-flash",
+        "vtt" => "text/vtt",
+        "srt" => "application/x-subrip",
+        "imscc" => "application/zip",
+        "rb" => "application/x-ruby",
+        "py" => "text/x-python",
+        "java" => "text/x-java",
+        "c" => "text/x-csrc",
+        "cpp" | "cc" => "text/x-c++src",
+        "h" => "text/x-chdr",
+        "cs" => "text/x-csharp",
+        "sh" => "application/x-shellscript",
+        "yml" | "yaml" => "text/yaml",
+        _ => "unknown/unknown",
+    }
+}
+
+fn extension_for_mime(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "text/plain" => "txt",
+        "text/html" => "html",
+        "text/css" => "css",
+        "text/csv" => "csv",
+        "application/pdf" => "pdf",
+        "application/json" => "json",
+        "application/xml" => "xml",
+        "application/zip" => "zip",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/svg+xml" => "svg",
+        "image/webp" => "webp",
+        "audio/mpeg" => "mp3",
+        "video/mp4" => "mp4",
+        _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Crypto / Policy signing / JWT / UUID / MD5
+// ---------------------------------------------------------------------------
+
+/// `CanvasSlug.generate_securish_uuid(40)` — 40 random ASCII alphanumeric chars.
+pub fn generate_uuid() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut raw = [0u8; 40];
+    getrandom::fill(&mut raw).expect("OS randomness");
+    raw.iter()
+        .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
+fn generate_uuid_v4_like() -> String {
+    let mut b = [0u8; 16];
+    getrandom::fill(&mut b).expect("OS randomness");
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// `Attachment#quota_exemption_key`
+pub fn quota_exemption_key(uuid: &str, encryption_key: &str) -> String {
+    let full = canvas_core::token::hashed(&format!("{uuid}quota_exempt"), encryption_key);
+    full[..10.min(full.len())].to_string()
+}
+
+/// `Attachment#verify_quota_exemption_key`
+pub fn verify_quota_exemption_key(hmac: &str, uuid: &str, encryption_keys: &[String]) -> bool {
+    encryption_keys
+        .iter()
+        .any(|k| constant_time_eq(hmac.as_bytes(), quota_exemption_key(uuid, k).as_bytes()))
+}
+
+/// `Attachments::LocalStorage#sign_policy`: Base64(HMAC-SHA1("local_storage" + key, policy_encoded)).
+pub fn sign_local_policy(policy_encoded: &str, encryption_key: &str) -> String {
+    let secret = format!("local_storage{encryption_key}");
+    let hex = canvas_core::token::hashed(policy_encoded, &secret);
+    let raw = hex_to_bytes(&hex).unwrap_or_default();
+    B64.encode(raw)
+}
+
+/// `Attachment.decode_policy(policy_str, signature_str)` -> `Some(attachment_id)` if valid & unexpired.
+pub fn decode_local_policy(
+    policy_str: &str,
+    signature_str: &str,
+    encryption_keys: &[String],
+    now: NaiveDateTime,
+) -> Option<i64> {
+    if policy_str.is_empty() || signature_str.is_empty() {
+        return None;
+    }
+    let sig_clean: String = signature_str.chars().filter(|c| !c.is_whitespace()).collect();
+    let valid_sig = encryption_keys.iter().any(|key| {
+        let expected = sign_local_policy(policy_str, key);
+        constant_time_eq(expected.as_bytes(), sig_clean.as_bytes())
+    });
+    if !valid_sig {
+        return None;
+    }
+    let decoded = B64.decode(policy_str.trim()).ok()?;
+    let val: Value = serde_json::from_slice(&decoded).ok()?;
+    let exp_str = val.get("expiration")?.as_str()?;
+    let exp = DateTime::parse_from_rfc3339(exp_str).ok()?.naive_utc();
+    if exp < now {
+        return None;
+    }
+    val.get("attachment_id")?.as_i64()
+}
+
+fn load_jwt_keys() -> Vec<String> {
+    let root = PathBuf::from(std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into()));
+    let Ok(text) = std::fs::read_to_string(root.join("config/security.yml")) else {
+        return vec![];
+    };
+    let mut keys = Vec::new();
+    let mut in_jwt = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("jwt_encryption_keys:") {
+            in_jwt = true;
+            continue;
+        }
+        if in_jwt {
+            if let Some(rest) = trimmed.strip_prefix('-') {
+                let k = rest.trim().trim_matches(|c| c == '\'' || c == '"');
+                if k.len() == 64 {
+                    keys.push(k.to_string());
+                }
+            } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                in_jwt = false;
+            }
+        }
+    }
+    keys
+}
+
+/// Verifies an HS256 / HS512 JWT (`CanvasSecurity.decode_jwt`) against `keys`.
+pub fn decode_jwt(token: &str, keys: &[String], now_ts: i64) -> Option<Value> {
+    let mut parts = token.split('.');
+    let hdr_b64 = parts.next()?;
+    let pay_b64 = parts.next()?;
+    let sig_b64 = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let hdr: Value = serde_json::from_slice(&B64URL.decode(hdr_b64).ok()?).ok()?;
+    let alg = hdr.get("alg")?.as_str()?;
+    let sig = B64URL.decode(sig_b64).ok()?;
+    let signing_input = format!("{hdr_b64}.{pay_b64}");
+
+    let verified = keys.iter().any(|key| match alg {
+        "HS256" => {
+            let Ok(mut m) = Hmac::<Sha256>::new_from_slice(key.as_bytes()) else {
+                return false;
+            };
+            m.update(signing_input.as_bytes());
+            constant_time_eq(&m.finalize().into_bytes(), &sig)
+        }
+        "HS512" => {
+            let Ok(mut m) = Hmac::<Sha512>::new_from_slice(key.as_bytes()) else {
+                return false;
+            };
+            m.update(signing_input.as_bytes());
+            constant_time_eq(&m.finalize().into_bytes(), &sig)
+        }
+        _ => false,
+    });
+    if !verified {
+        return None;
+    }
+    let payload: Value = serde_json::from_slice(&B64URL.decode(pay_b64).ok()?).ok()?;
+    if let Some(exp) = payload.get("exp").and_then(|v| v.as_i64()) {
+        if exp < now_ts {
+            return None;
+        }
+    }
+    Some(payload)
+}
+
+/// Pure RFC 1321 MD5 hex digest (32 lowercase hex chars).
+pub fn md5_hex(input: &[u8]) -> String {
+    const S: [u32; 64] = [
+        7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22,
+        5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20,
+        4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23,
+        6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+    ];
+    const K: [u32; 64] = [
+        0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+        0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+        0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+        0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+        0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+        0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+        0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+        0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+    ];
+    let mut a0: u32 = 0x67452301;
+    let mut b0: u32 = 0xefcdab89;
+    let mut c0: u32 = 0x98badcfe;
+    let mut d0: u32 = 0x10325476;
+
+    let bit_len = (input.len() as u64).wrapping_mul(8);
+    let mut msg = input.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&bit_len.to_le_bytes());
+
+    for chunk in msg.chunks_exact(64) {
+        let mut m = [0u32; 16];
+        for (i, w) in chunk.chunks_exact(4).enumerate() {
+            m[i] = u32::from_le_bytes([w[0], w[1], w[2], w[3]]);
+        }
+        let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+        for i in 0..64 {
+            let (f, g) = match i {
+                0..=15 => ((b & c) | ((!b) & d), i),
+                16..=31 => ((d & b) | ((!d) & c), (5 * i + 1) % 16),
+                32..=47 => (b ^ c ^ d, (3 * i + 5) % 16),
+                _ => (c ^ (b | (!d)), (7 * i) % 16),
+            };
+            let f = f.wrapping_add(a).wrapping_add(K[i]).wrapping_add(m[g]);
+            a = d;
+            d = c;
+            c = b;
+            b = b.wrapping_add(f.rotate_left(S[i]));
+        }
+        a0 = a0.wrapping_add(a);
+        b0 = b0.wrapping_add(b);
+        c0 = c0.wrapping_add(c);
+        d0 = d0.wrapping_add(d);
+    }
+
+    let mut out = String::with_capacity(32);
+    for w in [a0, b0, c0, d0] {
+        for byte in w.to_le_bytes() {
+            out.push_str(&format!("{byte:02x}"));
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Internal helpers
+// ---------------------------------------------------------------------------
+
+async fn check_folder_right(call: &Call, folder_id: i64, right: &str) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let viewer = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = FilesScope {
+        users: viewer.into_iter().map(UserId).collect(),
+        accounts: vec![AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)],
+        folders: vec![folder_id],
+        ..FilesScope::default()
+    };
+    let facts = load_files(pool, &scope).await?;
+    let env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let mut pflags = PolicyFlags::new(&call.ctx.app.flags);
+    let now = call.ctx.clock.now_naive();
+    let ok = pflags
+        .settle(&env, |features| {
+            let p = Policy::new(&facts, features, now);
+            facts
+                .files
+                .folders
+                .get(&folder_id)
+                .is_some_and(|f| p.grants(f, viewer.map(UserId), right))
+        })
+        .await
+        .map_err(|_| Fallback("policy flags"))?;
+    Ok(ok)
+}
+
+fn unauthorized(call: &Call) -> Response {
+    call.error(if call.ctx.login.is_some() {
+        ApiError::Unauthorized
+    } else {
+        ApiError::Unauthenticated
+    })
+}
+
+fn build_files_api_url(
+    origin: &str,
+    on_duplicate: Option<&str>,
+    quota_exemption: Option<&str>,
+    success_include: &[String],
+) -> String {
+    let mut q = BTreeMap::<String, Vec<String>>::new();
+    if let Some(od) = on_duplicate {
+        q.insert("on_duplicate".into(), vec![od.to_string()]);
+    }
+    if let Some(qe) = quota_exemption {
+        q.insert("quota_exemption".into(), vec![qe.to_string()]);
+    }
+    if !success_include.is_empty() {
+        q.insert("success_include[]".into(), success_include.to_vec());
+    }
+    if q.is_empty() {
+        format!("{origin}/files_api")
+    } else {
+        let qs = q
+            .iter()
+            .flat_map(|(k, vs)| {
+                vs.iter()
+                    .map(move |v| format!("{}={}", pct_encode(k), pct_encode(v)))
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        format!("{origin}/files_api?{qs}")
+    }
+}
+
+fn pct_encode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
+    if hex.len() % 2 != 0 {
+        return None;
+    }
+    (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn extract_boundary(ct: &str) -> Option<String> {
+    for part in ct.split(';').skip(1) {
+        let p = part.trim();
+        if let Some(rest) = p
+            .strip_prefix("boundary=")
+            .or_else(|| p.strip_prefix("BOUNDARY="))
+        {
+            return Some(rest.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn extract_header_param(header: &str, key: &str) -> Option<String> {
+    let target = format!("{key}=");
+    for part in header.split(';').skip(1) {
+        let p = part.trim();
+        if let Some(val) = p.strip_prefix(&target) {
+            return Some(val.trim_matches('"').to_string());
+        }
+    }
+    None
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+trait EmptyResp {
+    fn into_response_empty(self) -> Response;
+}
+
+impl EmptyResp for StatusCode {
+    fn into_response_empty(self) -> Response {
+        let mut r = Response::new(Body::empty());
+        *r.status_mut() = self;
+        r
+    }
+}
+
+/// Helper to build a [`FileContext`] from raw strings/ids.
+pub fn file_context(ct: Option<&str>, cid: Option<i64>) -> FileContext {
+    FileContext::parse(ct, cid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md5_matches_rfc1321() {
+        assert_eq!(md5_hex(b""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(md5_hex(b"abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(
+            md5_hex(b"message digest"),
+            "f96b697d7cb7938d525a2f31aaf161d0"
+        );
+    }
+
+    #[test]
+    fn partitioned_path_matches_attachment_fu() {
+        assert_eq!(LocalStore::partitioned_segments(1), vec!["0000", "0001"]);
+        assert_eq!(LocalStore::partitioned_segments(12345), vec!["0001", "2345"]);
+        assert_eq!(
+            LocalStore::partitioned_segments(12345678),
+            vec!["1234", "5678"]
+        );
+    }
+
+    #[test]
+    fn unique_filename_matches_ruby() {
+        let existing = vec!["foo.txt".to_string(), "foo-1.txt".to_string()];
+        assert_eq!(make_unique_filename("bar.txt", &existing, 1), "bar.txt");
+        assert_eq!(make_unique_filename("foo.txt", &existing, 1), "foo-2.txt");
+        let tar = vec!["archive.tar.gz".to_string()];
+        assert_eq!(
+            make_unique_filename("archive.tar.gz", &tar, 1),
+            "archive-1.tar.gz"
+        );
+    }
+
+    #[test]
+    fn multipart_parser_handles_fields_and_file() {
+        let body = b"--B\r\nContent-Disposition: form-data; name=\"Policy\"\r\n\r\nabc\r\n--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"hi.txt\"\r\nContent-Type: text/plain\r\n\r\nhello world\r\n--B--\r\n";
+        let form = parse_multipart("multipart/form-data; boundary=B", body).unwrap();
+        assert_eq!(form.field("Policy"), Some("abc"));
+        let f = form.file.unwrap();
+        assert_eq!(f.filename.as_deref(), Some("hi.txt"));
+        assert_eq!(f.content_type.as_deref(), Some("text/plain"));
+        assert_eq!(f.bytes, b"hello world");
+    }
+
+    #[test]
+    fn policy_sign_and_decode_round_trip() {
+        let key = "facdd3a131ddd8988b14f6e4e01039c93cfa0160";
+        let now = Utc::now().naive_utc();
+        let exp = (now + TimeDelta::minutes(10))
+            .format("%Y-%m-%dT%H:%M:%SZ")
+            .to_string();
+        let p = B64.encode(format!(r#"{{"expiration":"{exp}","attachment_id":42}}"#));
+        let sig = sign_local_policy(&p, key);
+        assert_eq!(decode_local_policy(&p, &sig, &[key.into()], now), Some(42));
+        assert_eq!(decode_local_policy(&p, "bad", &[key.into()], now), None);
+    }
+}
