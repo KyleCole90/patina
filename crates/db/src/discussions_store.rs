@@ -915,7 +915,8 @@ pub async fn list_announcements(
 }
 
 /// `User.observing_full_course(course).where(id: user).exists?`:
-/// An active observer enrollment in `course_id` with `associated_user_id IS NULL`.
+/// An active/invited observer enrollment in `course_id` with NO active/invited observer
+/// enrollment linked to a specific student (`associated_user_id IS NOT NULL`).
 pub async fn user_is_observing_full_course(
     pool: &PgPool,
     user_id: i64,
@@ -925,11 +926,17 @@ pub async fn user_is_observing_full_course(
         return Ok(vec![]);
     }
     sqlx::query_scalar(
-        "SELECT DISTINCT course_id FROM enrollments \
-         WHERE user_id = $1 AND course_id = ANY($2) \
-           AND type = 'ObserverEnrollment' \
-           AND workflow_state = 'active' \
-           AND associated_user_id IS NULL",
+        "SELECT DISTINCT e.course_id FROM enrollments e \
+         WHERE e.user_id = $1 AND e.course_id = ANY($2) \
+           AND e.type = 'ObserverEnrollment' \
+           AND e.workflow_state IN ('active', 'invited') \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM enrollments e2 \
+               WHERE e2.user_id = e.user_id AND e2.course_id = e.course_id \
+                 AND e2.type = 'ObserverEnrollment' \
+                 AND e2.workflow_state IN ('active', 'invited') \
+                 AND e2.associated_user_id IS NOT NULL \
+           )",
     )
     .bind(user_id)
     .bind(course_ids)

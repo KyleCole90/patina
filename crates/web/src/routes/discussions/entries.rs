@@ -255,7 +255,9 @@ pub(crate) async fn entries(
     let page = Page::from_params(&call.params, total as usize)
         .ok_or(Fallback("invalid pagination"))?;
     let eids: Vec<i64> = rows.iter().map(|e| e.id).collect();
-    let out = serialize_entries(&call, &ctx, &eids, EntryArgs::default_for(ctx.kind())).await?;
+    let mut eargs = EntryArgs::default_for(ctx.kind());
+    eargs.no_avatar_fallback = call.params.boolean("no_avatar_fallback");
+    let out = serialize_entries(&call, &ctx, &eids, eargs).await?;
 
     let url = format!(
         "{}{}/discussion_topics/{}/entries",
@@ -305,7 +307,9 @@ pub(crate) async fn replies(
     let page = Page::from_params(&call.params, total as usize)
         .ok_or(Fallback("invalid pagination"))?;
     let eids: Vec<i64> = rows.iter().map(|e| e.id).collect();
-    let out = serialize_entries(&call, &ctx, &eids, EntryArgs::default_for(ctx.kind())).await?;
+    let mut eargs = EntryArgs::default_for(ctx.kind());
+    eargs.no_avatar_fallback = call.params.boolean("no_avatar_fallback");
+    let out = serialize_entries(&call, &ctx, &eids, eargs).await?;
 
     let url = format!(
         "{}{}/discussion_topics/{}/entries/{}/replies",
@@ -369,6 +373,7 @@ pub(crate) async fn entry_list(
         include_display_user: true,
         include_read_state: true,
         placeholder_host: false,
+        no_avatar_fallback: call.params.boolean("no_avatar_fallback"),
     };
     let out = serialize_entries(&call, &ctx, &slice, eargs).await?;
     let url = format!(
@@ -476,13 +481,18 @@ pub(crate) async fn view_action(
                 include_display_user: false,
                 include_read_state: false,
                 placeholder_host: false,
+                no_avatar_fallback: false,
             };
             new_entries_json = serialize_entries(&call, &ctx, &new_eids, eargs).await?;
         }
     }
 
-    // Resolve placeholder URLs in structure: https://placeholder.example.com -> origin
-    let resolved_structure = raw_structure.replace("https://placeholder.example.com", &call.origin);
+    // Resolve placeholder URLs in structure: https://placeholder.invalid -> origin
+    // (both escaped JSON slashes `https:\/\/placeholder.invalid` and unescaped, matching `Api#resolve_placeholders`)
+    let escaped_origin = call.origin.replace('/', "\\/");
+    let resolved_structure = raw_structure
+        .replace("https:\\/\\/placeholder.invalid", &escaped_origin)
+        .replace("https://placeholder.invalid", &call.origin);
     let mut view_val: Value =
         serde_json::from_str(&resolved_structure).map_err(|_| Fallback("materialized_view json parse"))?;
     if !call.enc.string_ids {
@@ -866,6 +876,7 @@ pub(crate) async fn update_entry(
         include_display_user: false,
         include_read_state: true,
         placeholder_host: false,
+        no_avatar_fallback: false,
     };
     let mut out = serialize_entries(&call, &ctx, &[updated.id], eargs).await?;
     Ok(call.json(out.pop().unwrap_or(Value::Null)))

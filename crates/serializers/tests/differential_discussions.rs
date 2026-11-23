@@ -236,6 +236,7 @@ async fn eval_case(
                     text_only: a["text_only"].as_bool().unwrap_or(false),
                     include_root_topic_fields: !rtf.is_empty(),
                     batch_mode: false,
+                    no_avatar_fallback: false,
                 };
                 dv.discussion_topic_api_json(a["topic"].as_i64().unwrap(), &targs)
                     .map(Value::Object)
@@ -249,6 +250,7 @@ async fn eval_case(
                     include_display_user: inc.iter().any(|s| s == "display_user"),
                     include_read_state: true,
                     placeholder_host: false,
+                    no_avatar_fallback: false,
                 };
                 dv.discussion_entry_api_json(a["entry"].as_i64().unwrap(), &eargs)
                     .map(Value::Object)

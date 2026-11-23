@@ -54,6 +54,7 @@ fn topic_args_from_params(call: &Call, ctx: ContextKind) -> TopicArgs {
         text_only: false,
         include_root_topic_fields: false,
         batch_mode: true,
+        no_avatar_fallback: call.params.boolean("no_avatar_fallback"),
     }
 }
 

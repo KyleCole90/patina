@@ -510,6 +510,7 @@ pub struct TopicArgs {
     pub text_only: bool,
     pub include_root_topic_fields: bool,
     pub batch_mode: bool,
+    pub no_avatar_fallback: bool,
 }
 
 impl Default for TopicArgs {
@@ -532,6 +533,7 @@ impl Default for TopicArgs {
             text_only: false,
             include_root_topic_fields: false,
             batch_mode: false,
+            no_avatar_fallback: false,
         }
     }
 }
@@ -544,6 +546,7 @@ pub struct EntryArgs {
     pub include_display_user: bool,
     pub include_read_state: bool,
     pub placeholder_host: bool,
+    pub no_avatar_fallback: bool,
 }
 
 impl EntryArgs {
@@ -555,6 +558,7 @@ impl EntryArgs {
             include_display_user: true,
             include_read_state: true,
             placeholder_host: false,
+            no_avatar_fallback: false,
         }
     }
 }
@@ -962,26 +966,29 @@ impl<'a> DiscussionView<'a> {
         &self,
         user_id: Option<i64>,
         ctx: ContextKind,
+        no_avatar_fallback: bool,
     ) -> Result<Value, Unported> {
         let Some(uid) = user_id else {
             return Ok(Value::Object(Map::new()));
         };
-        if !self.view.rows.users.contains_key(&uid) {
+        let Some(u) = self.view.rows.users.get(&uid) else {
             return Ok(Value::Object(Map::new()));
-        }
-        match ctx {
-            ContextKind::Course(cid) => Ok(Value::Object(
-                self.view.user_display_json(uid, Some(cid), &[])?,
-            )),
+        };
+        let mut m = match ctx {
+            ContextKind::Course(cid) => self.view.user_display_json(uid, Some(cid), &[])?,
             ContextKind::Group(gid) => {
                 let mut m = self.view.user_display_json(uid, None, &[])?;
                 m.insert(
                     "html_url".into(),
                     format!("{}/groups/{gid}/users/{uid}", self.view.origin).into(),
                 );
-                Ok(Value::Object(m))
+                m
             }
+        };
+        if no_avatar_fallback && u.avatar_image_url.is_none() {
+            m.insert("avatar_image_url".into(), Value::Null);
         }
+        Ok(Value::Object(m))
     }
 
     fn podcast_url(&self, t: &TopicRow, ctx: ContextKind) -> Result<Value, Unported> {
@@ -1155,7 +1162,7 @@ impl<'a> DiscussionView<'a> {
         let author = if t.anonymous() {
             Value::Null
         } else {
-            self.user_display_for_context(t.user_id, topic_ctx)?
+            self.user_display_for_context(t.user_id, topic_ctx, args.no_avatar_fallback)?
         };
 
         let child_data = if t.root_topic() {
@@ -1254,7 +1261,7 @@ impl<'a> DiscussionView<'a> {
             } else if args.text_only {
                 safe_html_to_text(t.message.as_deref())?
             } else {
-                api_user_content(t.message.as_deref(), self.rows.has_brand_overrides)?
+                disc_api_user_content(t.message.as_deref(), self.rows.has_brand_overrides)?
             };
             json.insert("message".into(), opt(msg));
         }
@@ -1411,18 +1418,18 @@ impl<'a> DiscussionView<'a> {
         if deleted {
             json.insert("deleted".into(), Value::Bool(true));
         } else {
-            let msg = api_user_content(e.message.as_deref(), self.rows.has_brand_overrides)?;
+            let msg = disc_api_user_content(e.message.as_deref(), self.rows.has_brand_overrides)?;
             json.insert("message".into(), opt(msg));
         }
 
         if args.include_display_user {
-            let ujson = self.user_display_for_context(e.user_id, args.context)?;
+            let ujson = self.user_display_for_context(e.user_id, args.context, args.no_avatar_fallback)?;
             json.insert("user".into(), ujson);
         }
 
         if let Some(att_id) = e.attachment_id {
             let origin = if args.placeholder_host {
-                "https://placeholder.example.com"
+                "https://placeholder.invalid"
             } else {
                 self.view.origin
             };
@@ -1465,6 +1472,21 @@ impl<'a> DiscussionView<'a> {
 
         Ok(json)
     }
+}
+
+/// Safe subset of `Api#api_user_content` for discussion topics/entries: also
+/// falls back when the message contains `/files/` (which `file_association_access`
+/// rewrites with `?location=discussion_topic_<id>` and file verifiers).
+fn disc_api_user_content(
+    html: Option<&str>,
+    has_brand_overrides: bool,
+) -> Result<Option<String>, Unported> {
+    if let Some(s) = html {
+        if s.contains("/files/") {
+            return Err(Unported("api_user_content file link"));
+        }
+    }
+    api_user_content(html, has_brand_overrides)
 }
 
 /// Safe subset of `HtmlTextHelper#html_to_text(html, preserve_links: true)`.

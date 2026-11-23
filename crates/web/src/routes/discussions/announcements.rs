@@ -263,6 +263,7 @@ pub(crate) async fn index(call: Call, lang: Option<String>) -> Outcome {
                             include_sections,
                             include_sections_user_count,
                             batch_mode: true,
+                            no_avatar_fallback: call.params.boolean("no_avatar_fallback"),
                             ..TopicArgs::default()
                         },
                     )?;
