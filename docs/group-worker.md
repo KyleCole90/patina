@@ -26,6 +26,10 @@ If the shared checkout doesn't build because of someone else's file, build from 
 - Your final gates run on a build of current HEAD plus your own commits, with every group's routes in it. A private worktree pinned to an older commit is fine while you work, but rebase it onto HEAD before the final gates, and confirm the Rust server answers `/health_check` before trusting a result.
 - A parity diff that only differs in the order of a list Rails builds without ORDER BY is not a pass by luck: normalize that one field in the diff and say so in the report.
 
+## Security
+- Redirects go through `crate::redirect::found` (it escapes the body like Rails). Never interpolate request-derived text into HTML without escaping.
+- Port every authorization step a Rails before_action does, before any fast path. Parity diffs only cover the requests you send, so add a request from a user who must be refused.
+
 ## Infrastructure
 - Your slot number `n` is in your brief. Use DB `canvas_test_<n>`, Redis DB `<n>+1`, Rails server `canvas-test-server-<n>`, Rust server `canvas-rust-test-server-<n>` (`rust/scripts/rust-test-server.sh` with `CANVAS_RUST_SERVER_ARGS`, `rust/scripts/both-modes.sh` with `SLOT=<n>`).
 - Build with `CARGO_TARGET_DIR=/scratch/cargo/<group> mise exec rust@stable -- cargo ...`.
