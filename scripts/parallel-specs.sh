@@ -3,25 +3,29 @@
 # Worker n gets its own database (canvas_test_n, cloned from canvas_test),
 # redis db and file store (PARALLEL_INDEX=n+1; redis dbs 0 and 1 stay free
 # for other users of canvas_test), Chrome container, and in
-# external mode its own Rails test server. Workers pull files from one queue
-# and write RSpec JSON per file to rust/runs/<run>/results/. Rerunning a run
-# skips files that already have results and retries the rest.
+# external mode its own Rails test server. In rust mode the specs talk to a
+# Rust server, canvas-rust-test-server-n, in front of that Rails server; its
+# log goes to rust/runs/<run>/rust-n.log. Workers pull files from one queue
+# and write RSpec JSON per file to rust/runs/<run>/results/, and each
+# example's start and finish time to examples/. Rerunning a run skips files
+# that already have results and retries the rest.
 #
-# Usage: rust/scripts/parallel-specs.sh <run> <stock|external> [files/dirs]
+# Usage: rust/scripts/parallel-specs.sh <run> <stock|external|rust> [files/dirs]
 #   N=8          workers (at most 14, one redis db each)
 #   FILE_TIMEOUT=5400  seconds before a spec file is killed
+#   SUITE=rust/oracle/check-suite.txt  run only the example ids listed there
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit
-run=${1:?usage: parallel-specs.sh <run> <stock|external> [files]}
-mode=${2:?usage: parallel-specs.sh <run> <stock|external> [files]}
+run=${1:?usage: parallel-specs.sh <run> <stock|external|rust> [files]}
+mode=${2:?usage: parallel-specs.sh <run> <stock|external|rust> [files]}
 shift 2
-[[ $mode == stock || $mode == external ]] || { echo "mode must be stock or external" >&2; exit 2; }
+[[ $mode == stock || $mode == external || $mode == rust ]] || { echo "mode must be stock, external or rust" >&2; exit 2; }
 N=${N:-8}
 FILE_TIMEOUT=${FILE_TIMEOUT:-5400}
 INFRA_ERRORS='too many clients already|the database system is (starting up|shutting down)|ConnectionNotEstablished'
 (( N >= 1 && N <= 14 )) || { echo "N must be 1..14" >&2; exit 2; }
 dir=rust/runs/$run
-mkdir -p "$dir"/{results,logs,traffic}
+mkdir -p "$dir"/{results,logs,traffic,examples}
 exec 9>"$dir/lock"
 flock -n 9 || { echo "$run is already running" >&2; exit 1; }
 if [[ -e $dir/mode && $(cat "$dir/mode") != "$mode" ]]; then
@@ -30,6 +34,14 @@ if [[ -e $dir/mode && $(cat "$dir/mode") != "$mode" ]]; then
 fi
 echo "$mode" >"$dir/mode"
 rm -rf "$dir/claims" && mkdir "$dir/claims"
+# the id list is fixed on the first invocation, like the queue
+if [[ -n ${SUITE:-} && ! -e $dir/suite.txt ]]; then cp "$SUITE" "$dir/suite.txt" || exit 1; fi
+# `file[id,id,...]` for files in suite.txt, else the file itself
+spec_arg() {
+  [[ -e $dir/suite.txt ]] || { echo "$1"; return; }
+  awk -v f="$1[" 'index($0, f) == 1 { sub(/^[^[]*\[/, ""); sub(/\]$/, ""); ids = ids (ids ? "," : "") $0 }
+    END { print f ids "]" }' "$dir/suite.txt"
+}
 
 # The queue is fixed on the first invocation. Files with a known wall time
 # from earlier runs go longest first; unknown ones go first, selenium ahead.
@@ -37,6 +49,7 @@ if [[ ! -s $dir/queue ]]; then
   targets=("$@")
   ((${#targets[@]})) || targets=(spec/selenium spec/apis)
   find "${targets[@]}" -name '*_spec.rb' | sort -u |
+    { if [[ -e $dir/suite.txt ]]; then grep -Fxf <(cut -d'[' -f1 "$dir/suite.txt" | sort -u); else cat; fi; } |
     awk -v times=<(cat rust/runs/*/times.tsv 2>/dev/null) '
       BEGIN { while ((getline line < times) > 0) { split(line, c, "\t"); if (c[3] > t[c[1]]) t[c[1]] = c[3] } }
       { print ($0 in t ? t[$0] : ($0 ~ /^spec\/selenium/ ? 1e9 : 1e8)) "\t" $0 }' |
@@ -55,12 +68,30 @@ start_server() {
     "CANVAS_TEST_SERVER_ARGS=-e PARALLEL_INDEX=$((n + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$n -e USE_OPTIMIZED_JS=true $mounts" \
     rust/scripts/rails-test-server.sh "$@" >/dev/null
 }
+# the Rust server in front of worker n's Rails server, on worker n's DB and
+# redis db; `docker logs -f` copies its log until the container goes away
+start_rust() {
+  local n=$1
+  shift
+  env "CANVAS_RUST_SERVER_NAME=canvas-rust-test-server-$n" "CANVAS_RUST_BIN=$dir/canvas-server" \
+    "CANVAS_RUST_UPSTREAM=http://canvas-test-server-$n:3000" \
+    "CANVAS_RUST_SERVER_ARGS=-e PARALLEL_INDEX=$((n + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$n -e USE_OPTIMIZED_JS=true" \
+    rust/scripts/rust-test-server.sh "$@" >/dev/null || return 1
+  [[ ${1:-} == --stop ]] || { docker logs -f "canvas-rust-test-server-$n" >>"$dir/rust-$n.log" 2>&1 & }
+}
+start_servers() {
+  start_server "$1" || return 1
+  if [[ $mode == rust ]]; then start_rust "$1" || return 1; fi
+}
 server_healthy() {
-  docker exec "canvas-test-server-$1" curl -fs -m 10 -o /dev/null http://localhost:3000/health_check 2>/dev/null
+  docker exec "canvas-test-server-$1" curl -fs -m 10 -o /dev/null http://localhost:3000/health_check 2>/dev/null &&
+    { [[ $mode != rust ]] ||
+      docker exec "canvas-rust-test-server-$1" curl -fs -m 10 -o /dev/null http://localhost:3000/health_check 2>/dev/null; }
 }
 
 stop_worker() {
   local n=$1
+  start_rust "$n" --stop
   start_server "$n" --stop
   docker rm -f "canvas-spec-$n" "canvas-selenium-$n" >/dev/null 2>&1 || true
 }
@@ -77,6 +108,8 @@ setup_worker() {
     -e SPEC_TIME_LIMIT_ABSOLUTE=180 -e USE_OPTIMIZED_JS=true)
   [[ $mode == external ]] && envs+=(-e "CANVAS_EXTERNAL_SERVER=http://canvas-test-server-$n:3000"
     --env-from-file rust/config/test-mode.env)
+  [[ $mode == rust ]] && envs+=(-e "CANVAS_EXTERNAL_SERVER=http://canvas-rust-test-server-$n:3000"
+    --env-from-file rust/config/test-mode.env)
   # shellcheck disable=SC2086
   docker compose run -d --rm --name "canvas-spec-$n" "${envs[@]}" $mounts \
     -v "$PWD/rust/config/selenium.yml:/usr/src/app/config/selenium.yml:ro" \
@@ -85,7 +118,7 @@ setup_worker() {
     docker exec "canvas-spec-$n" curl -fs -m 2 -o /dev/null "http://canvas-selenium-$n:4444/status" && break
     sleep 1
   done
-  if [[ $mode == external ]]; then start_server "$n" || return 1; fi
+  if [[ $mode != stock ]]; then start_servers "$n" || return 1; fi
 }
 
 # Puma's request log line: ip - - [time] "GET /path HTTP/1.1" 200 - 0.0123
@@ -107,15 +140,18 @@ worker() {
     json=$dir/results/$slug.json
     [[ -s $json ]] && continue
     mkdir "$dir/claims/$slug" 2>/dev/null || continue
-    if [[ $mode == external ]] && ! server_healthy "$n"; then
+    if [[ $mode != stock ]] && ! server_healthy "$n"; then
       echo "worker $n: restarting dead server before $f" >&2
+      start_rust "$n" --stop
       start_server "$n" --stop
-      start_server "$n" || { echo "worker $n: server won't start" >&2; return 1; }
+      start_servers "$n" || { echo "worker $n: server won't start" >&2; return 1; }
     fi
     from=$(stat -c %s "$dir/server-$n.log" 2>/dev/null || echo 0)
     t0=$SECONDS
-    timeout -k 30 "$FILE_TIMEOUT" docker exec "canvas-spec-$n" bin/rspec "$f" \
-      --format progress --format json --out "$json.tmp" >"$dir/logs/$slug.log" 2>&1
+    timeout -k 30 "$FILE_TIMEOUT" docker exec "canvas-spec-$n" bin/rspec "$(spec_arg "$f")" \
+      --format progress --format json --out "$json.tmp" \
+      --require ./rust/scripts/example_times.rb --format ExampleTimes --out "$dir/examples/$slug.tsv" \
+      >"$dir/logs/$slug.log" 2>&1
     rc=$?
     if ((rc == 124 || rc == 137)); then
       docker exec "canvas-spec-$n" pkill -f rspec >/dev/null 2>&1
@@ -128,7 +164,7 @@ worker() {
       rm -f "$json.tmp"
     fi
     printf '%s\t%s\t%s\t%s\n' "$f" "$n" "$((SECONDS - t0))" "$rc" >>"$dir/times.tsv"
-    [[ $mode == external ]] && slice_traffic "$n" "$f" "$from" "$dir/traffic/$slug.tsv"
+    [[ $mode != stock ]] && slice_traffic "$n" "$f" "$from" "$dir/traffic/$slug.tsv"
   done <"$dir/queue"
 }
 
@@ -137,6 +173,15 @@ teardown() {
   wait
 }
 trap 'teardown; exit 130' INT TERM
+
+# one Rust binary per run, so a rebuild elsewhere can't change it mid-run
+if [[ $mode == rust && ! -x $dir/canvas-server ]]; then
+  (cd rust && CC_x86_64_unknown_linux_musl=gcc LIBZ_SYS_STATIC=1 \
+    mise exec rust@stable -- cargo build --quiet --release --target x86_64-unknown-linux-musl -p canvas-server) &&
+    cp rust/target/x86_64-unknown-linux-musl/release/canvas-server "$dir/canvas-server" ||
+    { echo "could not build the Rust server" >&2; exit 1; }
+  git rev-parse HEAD >"$dir/canvas-server.rev"
+fi
 
 # one template per invocation, so every worker starts from the same schema
 psql -c "DROP DATABASE IF EXISTS canvas_test_tmpl WITH (FORCE)" -c "CREATE DATABASE canvas_test_tmpl" &&
