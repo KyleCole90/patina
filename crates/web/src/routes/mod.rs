@@ -13,6 +13,7 @@ mod feature_flags;
 mod grading_config;
 mod health;
 mod jobs;
+mod pages;
 mod pacing;
 mod polls_ai;
 mod profile;
