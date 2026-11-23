@@ -1,0 +1,1490 @@
+//! Route group `discussions` (`rust/docs/route-groups.md`):
+//! `AnnouncementsApiController`, `AnnouncementsController` (show redirect),
+//! `DiscussionTopicsController` (API actions), `DiscussionTopicsApiController`,
+//! `DiscussionEntriesController` (API update/destroy),
+//! `DiscussionTopicUsersController`, and `ExternalFeedsController`.
+
+mod announcements;
+mod entries;
+mod external_feeds;
+mod state;
+mod topics;
+
+use std::sync::OnceLock;
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::{delete, get, post, put};
+use canvas_core::id::GlobalId;
+use canvas_db::discussions_store::{self as ddb, GroupRow};
+use canvas_db::serializer_rows as sdb;
+use canvas_flags::Env;
+use canvas_policy::coursework_facts::{self, CourseworkScope};
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::facts::Facts;
+use canvas_policy::files_facts::{self, FilesScope};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::Policy;
+use canvas_serializers::discussion::ContextKind;
+use canvas_serializers::{Rows, View};
+use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
+
+use super::courses::{accept_language, english, english_context, require_user, unauthorized};
+use super::ported;
+use crate::api::paginate::MAX_PER_PAGE;
+use crate::api::{self, ApiError, Call, Fallback, Page, Params};
+use crate::policy_flags::PolicyFlags;
+use crate::{AppState, Source};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // --- Announcements API & show redirect ---
+        .route("/api/v1/announcements", ported(get(ann_index)))
+        .route("/api/v1/announcements.json", ported(get(ann_index)))
+        .route(
+            "/api/v1/courses/{course_id}/announcements/{announcement_id}/accessibility/scan",
+            ported(post(ann_a11y_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/announcements/{announcement_id}/accessibility/scan.json",
+            ported(post(ann_a11y_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/announcements/{announcement_id}/accessibility/queue_scan",
+            ported(post(ann_a11y_queue_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/announcements/{announcement_id}/accessibility/queue_scan.json",
+            ported(post(ann_a11y_queue_scan)),
+        )
+        .route(
+            "/courses/{course_id}/announcements/{id}",
+            ported(get(ann_web_show)),
+        )
+        // --- Discussion topics collection & static sub-routes (Course) ---
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics",
+            ported(get(course_topics_index).post(course_topics_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics.json",
+            ported(get(course_topics_index).post(course_topics_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/reorder",
+            ported(post(course_topics_reorder)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/reorder.json",
+            ported(post(course_topics_reorder)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/read_all",
+            ported(put(course_mark_all_topics_read)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/read_all.json",
+            ported(put(course_mark_all_topics_read)),
+        )
+        // --- Discussion topics collection & static sub-routes (Group) ---
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics",
+            ported(get(group_topics_index).post(group_topics_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics.json",
+            ported(get(group_topics_index).post(group_topics_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/reorder",
+            ported(post(group_topics_reorder)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/reorder.json",
+            ported(post(group_topics_reorder)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/read_all",
+            ported(put(group_mark_all_topics_read)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/read_all.json",
+            ported(put(group_mark_all_topics_read)),
+        )
+        // --- Single discussion topic (Course) ---
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}",
+            ported(
+                get(course_topic_show)
+                    .put(course_topic_update)
+                    .delete(course_topic_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/duplicate",
+            ported(post(course_topic_duplicate)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/duplicate.json",
+            ported(post(course_topic_duplicate)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/view",
+            ported(get(course_topic_view)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/view.json",
+            ported(get(course_topic_view)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries",
+            ported(get(course_topic_entries).post(course_topic_add_entry)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries.json",
+            ported(get(course_topic_entries).post(course_topic_add_entry)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entry_list",
+            ported(get(course_topic_entry_list)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entry_list.json",
+            ported(get(course_topic_entry_list)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries/{entry_id}",
+            ported(put(course_entry_update).delete(course_entry_destroy)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries/{entry_id}/replies",
+            ported(get(course_entry_replies).post(course_entry_add_reply)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries/{entry_id}/replies.json",
+            ported(get(course_entry_replies).post(course_entry_add_reply)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries/{entry_id}/read",
+            ported(put(course_mark_entry_read).delete(course_mark_entry_unread)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries/{entry_id}/read.json",
+            ported(put(course_mark_entry_read).delete(course_mark_entry_unread)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries/{entry_id}/rating",
+            ported(post(course_rate_entry)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/entries/{entry_id}/rating.json",
+            ported(post(course_rate_entry)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/read",
+            ported(put(course_mark_topic_read).delete(course_mark_topic_unread)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/read.json",
+            ported(put(course_mark_topic_read).delete(course_mark_topic_unread)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/read_all",
+            ported(put(course_mark_all_read).delete(course_mark_all_unread)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/read_all.json",
+            ported(put(course_mark_all_read).delete(course_mark_all_unread)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/subscribed",
+            ported(put(course_subscribe_topic).delete(course_unsubscribe_topic)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/subscribed.json",
+            ported(put(course_subscribe_topic).delete(course_unsubscribe_topic)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/insights",
+            ported(get(course_topic_insight)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/insights/entries",
+            ported(get(course_topic_insight_entries)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/messageable_users",
+            ported(get(course_messageable_users)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/messageable_users.json",
+            ported(get(course_messageable_users)),
+        )
+        // --- Single discussion topic (Group) ---
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}",
+            ported(
+                get(group_topic_show)
+                    .put(group_topic_update)
+                    .delete(group_topic_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/duplicate",
+            ported(post(group_topic_duplicate)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/duplicate.json",
+            ported(post(group_topic_duplicate)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/view",
+            ported(get(group_topic_view)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/view.json",
+            ported(get(group_topic_view)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entries",
+            ported(get(group_topic_entries).post(group_topic_add_entry)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entries.json",
+            ported(get(group_topic_entries).post(group_topic_add_entry)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entry_list",
+            ported(get(group_topic_entry_list)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entry_list.json",
+            ported(get(group_topic_entry_list)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entries/{entry_id}",
+            ported(put(group_entry_update).delete(group_entry_destroy)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entries/{entry_id}/replies",
+            ported(get(group_entry_replies).post(group_entry_add_reply)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entries/{entry_id}/replies.json",
+            ported(get(group_entry_replies).post(group_entry_add_reply)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entries/{entry_id}/read",
+            ported(put(group_mark_entry_read).delete(group_mark_entry_unread)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entries/{entry_id}/read.json",
+            ported(put(group_mark_entry_read).delete(group_mark_entry_unread)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entries/{entry_id}/rating",
+            ported(post(group_rate_entry)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/entries/{entry_id}/rating.json",
+            ported(post(group_rate_entry)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/read",
+            ported(put(group_mark_topic_read).delete(group_mark_topic_unread)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/read.json",
+            ported(put(group_mark_topic_read).delete(group_mark_topic_unread)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/read_all",
+            ported(put(group_mark_all_read).delete(group_mark_all_unread)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/read_all.json",
+            ported(put(group_mark_all_read).delete(group_mark_all_unread)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/subscribed",
+            ported(put(group_subscribe_topic).delete(group_unsubscribe_topic)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/subscribed.json",
+            ported(put(group_subscribe_topic).delete(group_unsubscribe_topic)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/messageable_users",
+            ported(get(group_messageable_users)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/discussion_topics/{topic_id}/messageable_users.json",
+            ported(get(group_messageable_users)),
+        )
+        // --- External Feeds (Course & Group) ---
+        .route(
+            "/api/v1/courses/{course_id}/external_feeds",
+            ported(get(course_feeds_index).post(course_feeds_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/external_feeds.json",
+            ported(get(course_feeds_index).post(course_feeds_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/external_feeds/{external_feed_id}",
+            ported(delete(course_feeds_destroy)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/external_feeds",
+            ported(get(group_feeds_index).post(group_feeds_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/external_feeds.json",
+            ported(get(group_feeds_index).post(group_feeds_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/external_feeds/{external_feed_id}",
+            ported(delete(group_feeds_destroy)),
+        )
+}
+
+// ---------------------------------------------------------------------------
+// Axum wrappers
+// ---------------------------------------------------------------------------
+
+async fn ann_index(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| announcements::index(call, lang)).await
+}
+
+async fn ann_a11y_scan(
+    State(app): State<AppState>,
+    Path((course_id, announcement_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        announcements::accessibility_scan(call, course_id, announcement_id, false, lang)
+    })
+    .await
+}
+
+async fn ann_a11y_queue_scan(
+    State(app): State<AppState>,
+    Path((course_id, announcement_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        announcements::accessibility_scan(call, course_id, announcement_id, true, lang)
+    })
+    .await
+}
+
+async fn ann_web_show(
+    State(app): State<AppState>,
+    Path((course_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| announcements::web_show(call, course_id, id, lang)).await
+}
+
+async fn course_topics_index(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| topics::index(call, ContextParam::Course(course_id), lang)).await
+}
+
+async fn group_topics_index(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| topics::index(call, ContextParam::Group(group_id), lang)).await
+}
+
+async fn course_topics_create(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::create(call, ContextParam::Course(course_id), lang)
+    })
+    .await
+}
+
+async fn group_topics_create(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::create(call, ContextParam::Group(group_id), lang)
+    })
+    .await
+}
+
+async fn course_topics_reorder(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::reorder(call, ContextParam::Course(course_id), lang)
+    })
+    .await
+}
+
+async fn group_topics_reorder(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::reorder(call, ContextParam::Group(group_id), lang)
+    })
+    .await
+}
+
+async fn course_topic_show(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        topics::show(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_show(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        topics::show(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_update(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::update(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_update(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::update(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_destroy(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::destroy(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_destroy(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::destroy(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_duplicate(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::duplicate(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_duplicate(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        topics::duplicate(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_view(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        entries::view_action(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_view(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        entries::view_action(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_entries(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        entries::entries(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_entries(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        entries::entries(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_add_entry(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::add_entry(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_add_entry(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::add_entry(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_entry_list(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        entries::entry_list(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_topic_entry_list(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        entries::entry_list(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_entry_replies(
+    State(app): State<AppState>,
+    Path((course_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        entries::replies(call, ContextParam::Course(course_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn group_entry_replies(
+    State(app): State<AppState>,
+    Path((group_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        entries::replies(call, ContextParam::Group(group_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn course_entry_add_reply(
+    State(app): State<AppState>,
+    Path((course_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::add_reply(call, ContextParam::Course(course_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn group_entry_add_reply(
+    State(app): State<AppState>,
+    Path((group_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::add_reply(call, ContextParam::Group(group_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn course_entry_update(
+    State(app): State<AppState>,
+    Path((course_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::update_entry(call, ContextParam::Course(course_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn group_entry_update(
+    State(app): State<AppState>,
+    Path((group_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::update_entry(call, ContextParam::Group(group_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn course_entry_destroy(
+    State(app): State<AppState>,
+    Path((course_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::destroy_entry(call, ContextParam::Course(course_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn group_entry_destroy(
+    State(app): State<AppState>,
+    Path((group_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::destroy_entry(call, ContextParam::Group(group_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn course_rate_entry(
+    State(app): State<AppState>,
+    Path((course_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::rate_entry(call, ContextParam::Course(course_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn group_rate_entry(
+    State(app): State<AppState>,
+    Path((group_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        entries::rate_entry(call, ContextParam::Group(group_id), topic_id, entry_id, lang)
+    })
+    .await
+}
+
+async fn course_mark_all_topics_read(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_all_topics_read(call, ContextParam::Course(course_id), lang)
+    })
+    .await
+}
+
+async fn group_mark_all_topics_read(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_all_topics_read(call, ContextParam::Group(group_id), lang)
+    })
+    .await
+}
+
+async fn course_mark_topic_read(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_topic_read_state(call, ContextParam::Course(course_id), topic_id, "read", lang)
+    })
+    .await
+}
+
+async fn course_mark_topic_unread(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_topic_read_state(call, ContextParam::Course(course_id), topic_id, "unread", lang)
+    })
+    .await
+}
+
+async fn group_mark_topic_read(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_topic_read_state(call, ContextParam::Group(group_id), topic_id, "read", lang)
+    })
+    .await
+}
+
+async fn group_mark_topic_unread(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_topic_read_state(call, ContextParam::Group(group_id), topic_id, "unread", lang)
+    })
+    .await
+}
+
+async fn course_mark_all_read(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_all_read_state(call, ContextParam::Course(course_id), topic_id, "read", lang)
+    })
+    .await
+}
+
+async fn course_mark_all_unread(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_all_read_state(call, ContextParam::Course(course_id), topic_id, "unread", lang)
+    })
+    .await
+}
+
+async fn group_mark_all_read(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_all_read_state(call, ContextParam::Group(group_id), topic_id, "read", lang)
+    })
+    .await
+}
+
+async fn group_mark_all_unread(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_all_read_state(call, ContextParam::Group(group_id), topic_id, "unread", lang)
+    })
+    .await
+}
+
+async fn course_mark_entry_read(
+    State(app): State<AppState>,
+    Path((course_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_entry_read_state(
+            call,
+            ContextParam::Course(course_id),
+            topic_id,
+            entry_id,
+            "read",
+            lang,
+        )
+    })
+    .await
+}
+
+async fn course_mark_entry_unread(
+    State(app): State<AppState>,
+    Path((course_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_entry_read_state(
+            call,
+            ContextParam::Course(course_id),
+            topic_id,
+            entry_id,
+            "unread",
+            lang,
+        )
+    })
+    .await
+}
+
+async fn group_mark_entry_read(
+    State(app): State<AppState>,
+    Path((group_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_entry_read_state(
+            call,
+            ContextParam::Group(group_id),
+            topic_id,
+            entry_id,
+            "read",
+            lang,
+        )
+    })
+    .await
+}
+
+async fn group_mark_entry_unread(
+    State(app): State<AppState>,
+    Path((group_id, topic_id, entry_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::mark_entry_read_state(
+            call,
+            ContextParam::Group(group_id),
+            topic_id,
+            entry_id,
+            "unread",
+            lang,
+        )
+    })
+    .await
+}
+
+async fn course_subscribe_topic(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::set_subscribed(call, ContextParam::Course(course_id), topic_id, true, lang)
+    })
+    .await
+}
+
+async fn course_unsubscribe_topic(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::set_subscribed(call, ContextParam::Course(course_id), topic_id, false, lang)
+    })
+    .await
+}
+
+async fn group_subscribe_topic(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::set_subscribed(call, ContextParam::Group(group_id), topic_id, true, lang)
+    })
+    .await
+}
+
+async fn group_unsubscribe_topic(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::set_subscribed(call, ContextParam::Group(group_id), topic_id, false, lang)
+    })
+    .await
+}
+
+async fn course_topic_insight(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        state::insight(call, course_id, topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_insight_entries(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        state::insight_entries(call, course_id, topic_id, lang)
+    })
+    .await
+}
+
+async fn course_messageable_users(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        state::messageable_users(call, ContextParam::Course(course_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn group_messageable_users(
+    State(app): State<AppState>,
+    Path((group_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        state::messageable_users(call, ContextParam::Group(group_id), topic_id, lang)
+    })
+    .await
+}
+
+async fn course_feeds_index(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        external_feeds::index(call, ContextParam::Course(course_id), lang)
+    })
+    .await
+}
+
+async fn group_feeds_index(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        external_feeds::index(call, ContextParam::Group(group_id), lang)
+    })
+    .await
+}
+
+async fn course_feeds_create(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        external_feeds::create(call, ContextParam::Course(course_id), lang)
+    })
+    .await
+}
+
+async fn group_feeds_create(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        external_feeds::create(call, ContextParam::Group(group_id), lang)
+    })
+    .await
+}
+
+async fn course_feeds_destroy(
+    State(app): State<AppState>,
+    Path((course_id, feed_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        external_feeds::destroy(call, ContextParam::Course(course_id), feed_id, lang)
+    })
+    .await
+}
+
+async fn group_feeds_destroy(
+    State(app): State<AppState>,
+    Path((group_id, feed_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        external_feeds::destroy(call, ContextParam::Group(group_id), feed_id, lang)
+    })
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Shared helpers for discussion handlers
+// ---------------------------------------------------------------------------
+
+pub(crate) enum ContextParam {
+    Course(String),
+    Group(String),
+}
+
+pub(crate) enum ResolvedContext {
+    Course(sdb::Course),
+    Group(GroupRow),
+}
+
+impl ResolvedContext {
+    pub fn kind(&self) -> ContextKind {
+        match self {
+            ResolvedContext::Course(c) => ContextKind::Course(c.id),
+            ResolvedContext::Group(g) => ContextKind::Group(g.id),
+        }
+    }
+
+    pub fn context_type(&self) -> &'static str {
+        match self {
+            ResolvedContext::Course(_) => "Course",
+            ResolvedContext::Group(_) => "Group",
+        }
+    }
+
+    pub fn id(&self) -> i64 {
+        match self {
+            ResolvedContext::Course(c) => c.id,
+            ResolvedContext::Group(g) => g.id,
+        }
+    }
+
+    pub fn api_prefix(&self) -> String {
+        match self {
+            ResolvedContext::Course(c) => format!("/api/v1/courses/{}", c.id),
+            ResolvedContext::Group(g) => format!("/api/v1/groups/{}", g.id),
+        }
+    }
+}
+
+pub(crate) fn strip_json_ext(raw: &str) -> &str {
+    raw.strip_suffix(".json").unwrap_or(raw)
+}
+
+pub(crate) fn parse_local_id(raw: &str, what: &'static str) -> Result<i64, Fallback> {
+    let s = strip_json_ext(raw);
+    let id = GlobalId::parse(s).ok_or(Fallback(what))?;
+    if id.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    Ok(id.0)
+}
+
+pub(crate) fn check_not_masquerading(call: &Call) -> Result<(), Fallback> {
+    if call.params.has("as_user_id") {
+        return Err(Fallback("masquerading as_user_id"));
+    }
+    Ok(())
+}
+
+pub(crate) fn check_no_method_override(call: &Call) -> Result<(), Fallback> {
+    if call.params.has("_method") {
+        return Err(Fallback("_method override"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn check_utc_user_and_root(call: &Call) -> Result<(), Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    if let Some(root) = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await? {
+        if root.default_time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+            return Err(Fallback("non-UTC root account time zone"));
+        }
+    }
+    if let Some(login) = &call.ctx.login {
+        if let Some(profile) = canvas_db::users::profile(pool, login.user.id).await? {
+            if profile.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+                return Err(Fallback("non-UTC user time zone"));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn resolve_context(
+    call: &Call,
+    param: &ContextParam,
+) -> Result<Result<ResolvedContext, Response>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    match param {
+        ContextParam::Course(raw) => {
+            let id = parse_local_id(raw, "api_find with a non-numeric course_id")?;
+            let Some(course) = sdb::courses(pool, &[id]).await?.pop() else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            if course.workflow_state == "deleted" {
+                let token = call
+                    .ctx
+                    .login
+                    .as_ref()
+                    .is_some_and(|l| matches!(l.source, Source::Token(_)));
+                return if token {
+                    Err(Fallback("deleted course with a token"))
+                } else {
+                    Ok(Err(call.error(ApiError::NotFound)))
+                };
+            }
+            english_context(call, &course).await?;
+            Ok(Ok(ResolvedContext::Course(course)))
+        }
+        ContextParam::Group(raw) => {
+            let id = parse_local_id(raw, "api_find with a non-numeric group_id")?;
+            let Some(group) = ddb::groups_by_ids(pool, &[id]).await?.pop() else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            if group.workflow_state == "deleted" {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            }
+            if group.context_type == "Course" {
+                if let Some(course) = sdb::courses(pool, &[group.context_id]).await?.pop() {
+                    english_context(call, &course).await?;
+                }
+            }
+            Ok(Ok(ResolvedContext::Group(group)))
+        }
+    }
+}
+
+pub(crate) struct DiscPerm<'a> {
+    pub facts: Facts,
+    pub flags: PolicyFlags<'a>,
+    pub env: Env<'a>,
+    pub now: NaiveDateTime,
+}
+
+impl<'a> DiscPerm<'a> {
+    pub async fn load(
+        call: &'a Call,
+        scope: &GroupScope,
+        cw: &CourseworkScope,
+        files: &FilesScope,
+    ) -> Result<DiscPerm<'a>, Fallback> {
+        let app = &call.ctx.app;
+        let pool = app.db.default_pool();
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("no site admin"))?
+            .id;
+        let mut scope = scope.clone();
+        scope
+            .accounts
+            .extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+        let mut facts = if !files.attachments.is_empty() || !files.folders.is_empty() {
+            let mut fscope = files.clone();
+            fscope.users.extend(scope.users.iter().copied());
+            fscope.accounts.extend(scope.accounts.iter().copied());
+            fscope.courses.extend(scope.courses.iter().copied());
+            fscope.groups.extend(scope.groups.iter().copied());
+            files_facts::load_files(pool, &fscope).await?
+        } else {
+            load_groups(pool, &scope).await?
+        };
+        coursework_facts::load(pool, &mut facts, cw).await?;
+        Ok(DiscPerm {
+            facts,
+            flags: PolicyFlags::new(&app.flags),
+            env: Env {
+                pool,
+                registry: &app.flags,
+                site_admin_id: Some(site_admin),
+                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                local: app.test_mode,
+            },
+            now: call.ctx.clock.now_naive(),
+        })
+    }
+
+    pub async fn ask<T>(&mut self, mut ask: impl FnMut(&Policy) -> T) -> Result<T, Fallback> {
+        let (facts, now) = (&self.facts, self.now);
+        Ok(self
+            .flags
+            .settle(&self.env, |features| ask(&Policy::new(facts, features, now)))
+            .await?)
+    }
+}
+
+pub(crate) fn context_can(p: &Policy, ctx: &ResolvedContext, user: Option<UserId>, right: &str) -> bool {
+    match ctx {
+        ResolvedContext::Course(c) => p.grants(&p.facts.courses[&CourseId(c.id)], user, right),
+        ResolvedContext::Group(g) => p.grants(&p.facts.group_facts.groups[&g.id], user, right),
+    }
+}
+
+pub(crate) fn context_base_scope(ctx: &ResolvedContext, me: Option<i64>) -> GroupScope {
+    let mut scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        ..GroupScope::default()
+    };
+    match ctx {
+        ResolvedContext::Course(c) => {
+            scope.courses.push(CourseId(c.id));
+            scope.accounts.extend([AccountId(c.account_id), AccountId(c.root_account_id)]);
+        }
+        ResolvedContext::Group(g) => {
+            scope.groups.push(g.id);
+            scope.accounts.extend([AccountId(g.account_id), AccountId(g.root_account_id)]);
+            if g.context_type == "Course" {
+                scope.courses.push(CourseId(g.context_id));
+            } else if g.context_type == "Account" {
+                scope.accounts.push(AccountId(g.context_id));
+            }
+        }
+    }
+    scope
+}
+
+pub(crate) fn view<'v>(call: &'v Call, p: &'v Policy<'v>, rows: &'v Rows) -> View<'v> {
+    View {
+        p,
+        rows,
+        viewer: call.ctx.login.as_ref().map(|l| l.user.id),
+        domain_root: call.ctx.domain_root_account.id,
+        origin: &call.origin,
+    }
+}
+
+pub(crate) fn jwt_encryption_key() -> Result<&'static str, Fallback> {
+    static KEY: OnceLock<Option<String>> = OnceLock::new();
+    let opt = KEY.get_or_init(|| {
+        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+        let path = std::path::Path::new(&root).join("config/security.yml");
+        let text = std::fs::read_to_string(path).ok()?;
+        let mut in_keys = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("jwt_encryption_keys:") {
+                in_keys = true;
+                continue;
+            }
+            if in_keys {
+                if let Some(rest) = trimmed.strip_prefix("- ") {
+                    let k = rest.trim().trim_matches('\'').trim_matches('"');
+                    if k.len() == 64 {
+                        return Some(k.to_string());
+                    }
+                } else if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                    in_keys = false;
+                }
+            }
+        }
+        None
+    });
+    opt.as_deref().ok_or(Fallback("jwt_encryption_key missing"))
+}
+
+pub(crate) fn encryption_key(call: &Call) -> Result<&str, Fallback> {
+    call.ctx
+        .app
+        .encryption_keys
+        .first()
+        .map(String::as_str)
+        .ok_or(Fallback("encryption_key missing"))
+}
+
+pub(crate) fn is_token_request(call: &Call) -> bool {
+    call.ctx
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.source, Source::Token(_)))
+}
+
+pub(crate) fn no_content() -> Response {
+    let mut res = Response::new(axum::body::Body::empty());
+    *res.status_mut() = StatusCode::NO_CONTENT;
+    res
+}
+
+pub(crate) fn include_list(params: &Params) -> Vec<String> {
+    let list = params.list("include");
+    if !list.is_empty() {
+        return list.into_iter().map(str::to_string).collect();
+    }
+    params
+        .get("include")
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default()
+}
+
+pub(crate) fn parse_date_or_iso(raw: &str, end_of_day: bool) -> Option<NaiveDateTime> {
+    // Api::DATE_REGEX = /\A\d{4}-\d{1,2}-\d{1,2}\z/
+    let parts: Vec<&str> = raw.split('-').collect();
+    if parts.len() == 3 && parts[0].len() == 4 && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_digit())) {
+        let y: i32 = parts[0].parse().ok()?;
+        let m: u32 = parts[1].parse().ok()?;
+        let d: u32 = parts[2].parse().ok()?;
+        let date = NaiveDate::from_ymd_opt(y, m, d)?;
+        let time = if end_of_day {
+            NaiveTime::from_hms_micro_opt(23, 59, 59, 999_999)?
+        } else {
+            NaiveTime::from_hms_opt(0, 0, 0)?
+        };
+        return Some(date.and_time(time));
+    }
+    // Api::ISO8601_REGEX
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.naive_utc());
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%dT%H:%M:%S") {
+        return Some(dt);
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S") {
+        return Some(dt);
+    }
+    None
+}
+
+pub(crate) async fn check_prereqs(call: &Call, lang: Option<&str>) -> Result<Option<Response>, Fallback> {
+    check_not_masquerading(call)?;
+    check_no_method_override(call)?;
+    english(call, lang).await?;
+    check_utc_user_and_root(call).await?;
+    require_user(call)
+}
+
+pub(crate) fn forbidden_require_initial_post(call: &Call) -> Response {
+    call.enc
+        .render(StatusCode::FORBIDDEN, serde_json::Value::String("require_initial_post".into()))
+}
+
+pub(crate) fn not_found_anonymous(call: &Call) -> Response {
+    call.error(ApiError::NotFound)
+}
+
+pub(crate) fn page_offset(page: &Page) -> i64 {
+    (page.current - 1)
+        .saturating_mul(i128::from(page.per_page))
+        .clamp(0, i128::from(i64::MAX)) as i64
+}
+
+pub(crate) fn page_with_default_per_page(
+    params: &Params,
+    total: usize,
+    default_per_page: i64,
+) -> Option<Page> {
+    let mut page = Page::from_params(params, total)?;
+    if params.get("per_page").is_none() {
+        page.per_page = default_per_page.clamp(1, MAX_PER_PAGE);
+    }
+    Some(page)
+}

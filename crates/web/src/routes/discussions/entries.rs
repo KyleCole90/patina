@@ -1,0 +1,1007 @@
+//! `DiscussionTopicsApiController` entry & view actions (`entries`, `replies`,
+//! `entry_list`, `view`, `add_entry`, `add_reply`, `rate_entry`) and
+//! `DiscussionEntriesController` (`update`, `destroy`).
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use axum::http::StatusCode;
+use canvas_db::discussions_store::{self as ddb, TopicRow};
+use canvas_policy::coursework_facts::CourseworkScope;
+use canvas_policy::files_facts::FilesScope;
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_serializers::discussion::{
+    ContextKind, DiscussionNeed, DiscussionRows, DiscussionView, EntryArgs,
+};
+use canvas_serializers::{Need, Rows};
+use serde_json::{Map, Value, json};
+
+use super::super::courses::{Outcome, ruby_array, unauthorized};
+use super::{
+    ContextParam, DiscPerm, ResolvedContext, check_prereqs, context_base_scope, context_can,
+    encryption_key, forbidden_require_initial_post, jwt_encryption_key, no_content,
+    not_found_anonymous, page_offset, parse_local_id, resolve_context, view,
+};
+use crate::api::{self, ApiError, Call, Fallback, Page};
+
+/// Resolves context + active topic + checks context `:read` and topic `:read`.
+/// Returns `Ok(Ok((ctx, topic)))` on success, `Ok(Err(response))` on 401/403/404.
+pub(crate) async fn load_readable_topic(
+    call: &Call,
+    ctx_param: &ContextParam,
+    topic_raw: &str,
+    me: i64,
+) -> Result<Result<(ResolvedContext, TopicRow), axum::response::Response>, Fallback> {
+    let ctx = match resolve_context(call, ctx_param).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(Err(res)),
+    };
+    let topic_id = parse_local_id(topic_raw, "non-numeric topic_id")?;
+    let pool = call.ctx.app.db.default_pool();
+
+    let base_scope = context_base_scope(&ctx, Some(me));
+    let mut bperm = DiscPerm::load(
+        call,
+        &base_scope,
+        &CourseworkScope::default(),
+        &FilesScope::default(),
+    )
+    .await?;
+    if !bperm
+        .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
+        .await?
+    {
+        return Ok(Err(unauthorized(call)));
+    }
+
+    let Some(topic) = ddb::find_topic(pool, ctx.context_type(), ctx.id(), topic_id, true).await? else {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    };
+
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let mut tperm = DiscPerm::load(call, &base_scope, &cw, &FilesScope::default()).await?;
+    let can_read = tperm
+        .ask(|p| {
+            let dt = &p.facts.coursework.discussion_topics[&topic.id];
+            p.grants(dt, Some(UserId(me)), "read")
+        })
+        .await?;
+    if !can_read {
+        return Ok(Err(unauthorized(call)));
+    }
+    Ok(Ok((ctx, topic)))
+}
+
+/// Checks `require_initial_post` before_action (`DiscussionTopicsApiController#require_initial_post`).
+pub(crate) async fn check_initial_post(
+    call: &Call,
+    ctx: &ResolvedContext,
+    topic: &TopicRow,
+    me: i64,
+) -> Result<bool, Fallback> {
+    if !topic.require_initial_post && topic.root_topic_id.is_none() {
+        return Ok(false);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let drows = DiscussionRows::load(
+        pool,
+        &DiscussionNeed {
+            course: match ctx.kind() {
+                ContextKind::Course(id) => Some(id),
+                _ => None,
+            },
+            group: match ctx.kind() {
+                ContextKind::Group(id) => Some(id),
+                _ => None,
+            },
+            topics: vec![topic.id],
+            viewer: Some(me),
+            ..DiscussionNeed::default()
+        },
+        call.ctx.domain_root_account.id,
+        now,
+    )
+    .await?;
+    let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = DiscPerm::load(call, &gs, &cw, &fs).await?;
+    let enc_key = encryption_key(call)?;
+    let jwt_key = jwt_encryption_key()?;
+    perm.ask(|p| {
+        let v = view(call, p, &drows.base);
+        let dv = DiscussionView {
+            view: &v,
+            rows: &drows,
+            encryption_key: enc_key,
+            jwt_key,
+        };
+        dv.initial_post_required(drows.topics.get(&topic.id).unwrap())
+    })
+    .await
+}
+
+/// `DiscussionTopicsApiController#visible_topics(topic)`
+async fn visible_topic_ids(
+    call: &Call,
+    ctx: &ResolvedContext,
+    topic: &TopicRow,
+    me: i64,
+) -> Result<Vec<i64>, Fallback> {
+    let mut ids = vec![topic.id];
+    if !topic.root_topic() {
+        return Ok(ids);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let kids = ddb::child_topics_for_roots(pool, &[topic.id]).await?;
+    if kids.is_empty() {
+        return Ok(ids);
+    }
+    let gids: Vec<i64> = kids.iter().map(|(_, _, gid)| *gid).collect();
+    let mut gscope = context_base_scope(ctx, Some(me));
+    gscope.groups.extend(gids.iter().copied());
+    let mut perm = DiscPerm::load(
+        call,
+        &gscope,
+        &CourseworkScope::default(),
+        &FilesScope::default(),
+    )
+    .await?;
+    let allowed_groups: HashSet<i64> = perm
+        .ask(|p| {
+            gids.iter()
+                .copied()
+                .filter(|gid| {
+                    p.facts
+                        .group_facts
+                        .groups
+                        .get(gid)
+                        .is_some_and(|g| p.grants(g, Some(UserId(me)), "read"))
+                })
+                .collect()
+        })
+        .await?;
+    for (_, cid, gid) in kids {
+        if allowed_groups.contains(&gid) {
+            ids.push(cid);
+        }
+    }
+    Ok(ids)
+}
+
+async fn serialize_entries(
+    call: &Call,
+    ctx: &ResolvedContext,
+    entry_ids: &[i64],
+    eargs: EntryArgs,
+) -> Result<Vec<Value>, Fallback> {
+    if entry_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let drows = DiscussionRows::load(
+        pool,
+        &DiscussionNeed {
+            course: match ctx.kind() {
+                ContextKind::Course(id) => Some(id),
+                _ => None,
+            },
+            group: match ctx.kind() {
+                ContextKind::Group(id) => Some(id),
+                _ => None,
+            },
+            entries: entry_ids.to_vec(),
+            viewer: me,
+            include_subentries: eargs.include_subentries,
+            ..DiscussionNeed::default()
+        },
+        call.ctx.domain_root_account.id,
+        now,
+    )
+    .await?;
+    let (gs, cw, fs) = drows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut perm = DiscPerm::load(call, &gs, &cw, &fs).await?;
+    let enc_key = encryption_key(call)?;
+    let jwt_key = jwt_encryption_key()?;
+    perm.ask(|p| -> Result<Vec<Value>, Fallback> {
+        let v = view(call, p, &drows.base);
+        let dv = DiscussionView {
+            view: &v,
+            rows: &drows,
+            encryption_key: enc_key,
+            jwt_key,
+        };
+        let mut out = Vec::with_capacity(entry_ids.len());
+        for &eid in entry_ids {
+            out.push(Value::Object(dv.discussion_entry_api_json(eid, &eargs)?));
+        }
+        Ok(out)
+    })
+    .await?
+}
+
+/// `DiscussionTopicsApiController#entries`
+pub(crate) async fn entries(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    if topic.anonymous() {
+        return Ok(not_found_anonymous(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let vids = visible_topic_ids(&call, &ctx, &topic, me).await?;
+    let pre_page = Page::from_params(&call.params, usize::MAX / 4)
+        .ok_or(Fallback("invalid pagination"))?;
+    let (rows, total) =
+        ddb::list_root_entries(pool, &vids, pre_page.per_page, page_offset(&pre_page)).await?;
+    let page = Page::from_params(&call.params, total as usize)
+        .ok_or(Fallback("invalid pagination"))?;
+    let eids: Vec<i64> = rows.iter().map(|e| e.id).collect();
+    let out = serialize_entries(&call, &ctx, &eids, EntryArgs::default_for(ctx.kind())).await?;
+
+    let url = format!(
+        "{}{}/discussion_topics/{}/entries",
+        call.origin,
+        ctx.api_prefix(),
+        topic.id
+    );
+    let link = page.link_header(&url, &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+/// `DiscussionTopicsApiController#replies`
+pub(crate) async fn replies(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    entry_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    if topic.anonymous() {
+        return Ok(not_found_anonymous(&call));
+    }
+
+    let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let vids = visible_topic_ids(&call, &ctx, &topic, me).await?;
+    let Some(parent) = ddb::find_root_entry_in_topics(pool, &vids, entry_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let pre_page = Page::from_params(&call.params, usize::MAX / 4)
+        .ok_or(Fallback("invalid pagination"))?;
+    let (rows, total) =
+        ddb::list_reply_entries(pool, parent.id, pre_page.per_page, page_offset(&pre_page))
+            .await?;
+    let page = Page::from_params(&call.params, total as usize)
+        .ok_or(Fallback("invalid pagination"))?;
+    let eids: Vec<i64> = rows.iter().map(|e| e.id).collect();
+    let out = serialize_entries(&call, &ctx, &eids, EntryArgs::default_for(ctx.kind())).await?;
+
+    let url = format!(
+        "{}{}/discussion_topics/{}/entries/{}/replies",
+        call.origin,
+        ctx.api_prefix(),
+        topic.id,
+        parent.id
+    );
+    let link = page.link_header(&url, &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+/// `DiscussionTopicsApiController#entry_list`
+pub(crate) async fn entry_list(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    if topic.anonymous() {
+        return Ok(not_found_anonymous(&call));
+    }
+
+    let raw_ids = ruby_array(&call.params, "ids").unwrap_or_default();
+    let mut ids = Vec::with_capacity(raw_ids.len());
+    for raw in &raw_ids {
+        ids.push(parse_local_id(raw, "non-numeric entry_list id")?);
+    }
+    let unique_ids: Vec<i64> = ids
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let pool = call.ctx.app.db.default_pool();
+    let rows = ddb::list_topic_entries_by_ids(pool, topic.id, &unique_ids).await?;
+    if rows.len() != unique_ids.len() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let page = Page::from_params(&call.params, rows.len())
+        .ok_or(Fallback("invalid pagination"))?;
+    let slice: Vec<i64> = page.slice(&rows).iter().map(|e| e.id).collect();
+
+    let eargs = EntryArgs {
+        context: ctx.kind(),
+        include_user_name: false,
+        include_subentries: false,
+        include_display_user: true,
+        include_read_state: true,
+        placeholder_host: false,
+    };
+    let out = serialize_entries(&call, &ctx, &slice, eargs).await?;
+    let url = format!(
+        "{}{}/discussion_topics/{}/entries",
+        call.origin,
+        ctx.api_prefix(),
+        topic.id
+    );
+    let link = page.link_header(&url, &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+/// `DiscussionTopicsApiController#view` (`GET /api/v1/{courses,groups}/:id/discussion_topics/:topic_id/view`).
+pub(crate) async fn view_action(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+
+    // Check `read_replies`
+    let gscope = context_base_scope(&ctx, Some(me));
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let mut perm = DiscPerm::load(&call, &gscope, &cw, &FilesScope::default()).await?;
+    let (can_read_replies, read_as_admin) = perm
+        .ask(|p| {
+            let dt = &p.facts.coursework.discussion_topics[&topic.id];
+            (
+                p.grants(dt, Some(UserId(me)), "read_replies"),
+                context_can(p, &ctx, Some(UserId(me)), "read_as_admin"),
+            )
+        })
+        .await?;
+    if !can_read_replies {
+        return Ok(unauthorized(&call));
+    }
+    if topic.anonymous() {
+        return Ok(not_found_anonymous(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    if ddb::has_brand_overrides(pool).await? {
+        return Err(Fallback("discussion_topic#view mobile brand overrides"));
+    }
+
+    // Check materialized view: if missing or stale, fallback to Rails (which enqueues/updates it).
+    let Some(mv) = ddb::find_materialized_view(pool, topic.id).await? else {
+        return Err(Fallback("discussion_topic#view no materialized view"));
+    };
+    let Some(raw_structure) = mv.json_structure.as_deref().filter(|s| !s.is_empty()) else {
+        return Err(Fallback("discussion_topic#view empty materialized view"));
+    };
+    if mv.updated_at < topic.updated_at {
+        return Err(Fallback("discussion_topic#view stale materialized view"));
+    }
+
+    let include_new_entries = call.params.boolean("include_new_entries");
+    let mut participant_ids = parse_yaml_i64_array(mv.participants_array.as_deref())?;
+    let mut entry_ids = parse_yaml_i64_array(mv.entry_ids_array.as_deref())?;
+
+    let mut new_entries_json: Vec<Value> = vec![];
+    if include_new_entries {
+        let all = ddb::all_topic_entries_ordered(pool, topic.id, topic.sort_by_rating).await?;
+        let existing_set: HashSet<i64> = entry_ids.iter().copied().collect();
+        let new_eids: Vec<i64> = all
+            .iter()
+            .filter(|e| !existing_set.contains(&e.id))
+            .map(|e| e.id)
+            .collect();
+        if !new_eids.is_empty() {
+            for e in &all {
+                if !existing_set.contains(&e.id) {
+                    if let Some(u) = e.user_id {
+                        if !participant_ids.contains(&u) {
+                            participant_ids.push(u);
+                        }
+                    }
+                    if let Some(ed) = e.editor_id {
+                        if !participant_ids.contains(&ed) {
+                            participant_ids.push(ed);
+                        }
+                    }
+                    entry_ids.push(e.id);
+                }
+            }
+            let eargs = EntryArgs {
+                context: ctx.kind(),
+                include_user_name: false,
+                include_subentries: false,
+                include_display_user: false,
+                include_read_state: false,
+                placeholder_host: false,
+            };
+            new_entries_json = serialize_entries(&call, &ctx, &new_eids, eargs).await?;
+        }
+    }
+
+    // Resolve placeholder URLs in structure: https://placeholder.example.com -> origin
+    let resolved_structure = raw_structure.replace("https://placeholder.example.com", &call.origin);
+    let mut view_val: Value =
+        serde_json::from_str(&resolved_structure).map_err(|_| Fallback("materialized_view json parse"))?;
+    if !call.enc.string_ids {
+        unstringify_ids(&mut view_val);
+    }
+
+    // Load participants
+    let include_context_card_info = call.params.boolean("include_context_card_info");
+    let include_enrollment_state =
+        call.params.get("include_enrollment_state").is_some_and(|s| !s.is_empty() && s != "false")
+            && read_as_admin;
+
+    let mut enroll_by_user: HashMap<i64, Vec<(String, String, Option<String>)>> = HashMap::new();
+    let enrollment_course_id = match &ctx {
+        ResolvedContext::Course(c) => Some(c.id),
+        ResolvedContext::Group(g) if g.context_type == "Course" => Some(g.context_id),
+        _ => None,
+    };
+    if (include_enrollment_state || include_context_card_info) && !participant_ids.is_empty() {
+        let Some(ecid) = enrollment_course_id else {
+            return Err(Fallback("view include_enrollment_state on non-course group"));
+        };
+        for (uid, kind, ws, es) in
+            ddb::enrollment_states_for_users_in_course(pool, ecid, &participant_ids).await?
+        {
+            enroll_by_user.entry(uid).or_default().push((kind, ws, es));
+        }
+    }
+
+    let rows = Rows::load(
+        pool,
+        &Need {
+            course: enrollment_course_id,
+            users: participant_ids.clone(),
+            viewer: Some(me),
+            ..Need::default()
+        },
+        call.ctx.domain_root_account.id,
+    )
+    .await?;
+    let mut p_gscope = rows.policy_scope(Some(me), call.ctx.domain_root_account.id);
+    if let ResolvedContext::Group(g) = &ctx {
+        p_gscope.groups.push(g.id);
+        p_gscope
+            .accounts
+            .extend([AccountId(g.account_id), AccountId(g.root_account_id)]);
+    }
+    let mut p_perm = DiscPerm::load(
+        &call,
+        &p_gscope,
+        &CourseworkScope::default(),
+        &FilesScope::default(),
+    )
+    .await?;
+
+    let mut sorted_pids = participant_ids.clone();
+    sorted_pids.sort_unstable();
+    sorted_pids.dedup();
+    let participants_json: Vec<Value> = p_perm
+        .ask(|p| -> Result<Vec<Value>, Fallback> {
+            let v = view(&call, p, &rows);
+            let mut out = Vec::new();
+            for &uid in &sorted_pids {
+                if !rows.users.contains_key(&uid) {
+                    continue;
+                }
+                let mut umap = match ctx.kind() {
+                    ContextKind::Course(cid) => v.user_display_json(uid, Some(cid), &[])?,
+                    ContextKind::Group(gid) => {
+                        let mut m = v.user_display_json(uid, None, &[])?;
+                        m.insert(
+                            "html_url".into(),
+                            format!("{}/groups/{gid}/users/{uid}", call.origin).into(),
+                        );
+                        m
+                    }
+                };
+                if include_enrollment_state {
+                    let enrolls = enroll_by_user.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
+                    let is_inactive = !enrolls.is_empty()
+                        && enrolls.iter().all(|(_, ws, es)| {
+                            es.as_deref() == Some("inactive") || ws == "inactive"
+                        });
+                    umap.insert("isInactive".into(), is_inactive.into());
+                }
+                if include_context_card_info {
+                    let enrolls = enroll_by_user.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
+                    let is_student = enrolls.iter().any(|(k, _, _)| k == "StudentEnrollment");
+                    umap.insert("is_student".into(), is_student.into());
+                    if let Some(ecid) = enrollment_course_id {
+                        umap.insert("course_id".into(), Value::String(ecid.to_string()));
+                    }
+                }
+                out.push(Value::Object(umap));
+            }
+            Ok(out)
+        })
+        .await??;
+
+    let read_ids: HashSet<i64> = ddb::read_entry_ids(pool, &entry_ids, me)
+        .await?
+        .into_iter()
+        .collect();
+    let unread_entries: Vec<Value> = entry_ids
+        .iter()
+        .copied()
+        .filter(|id| !read_ids.contains(id))
+        .map(|id| {
+            if call.enc.string_ids {
+                Value::String(id.to_string())
+            } else {
+                Value::from(id)
+            }
+        })
+        .collect();
+
+    let forced_ids = ddb::forced_read_state_entry_ids(pool, &entry_ids, me).await?;
+    let forced_entries: Vec<Value> = forced_ids
+        .into_iter()
+        .map(|id| {
+            if call.enc.string_ids {
+                Value::String(id.to_string())
+            } else {
+                Value::from(id)
+            }
+        })
+        .collect();
+
+    let mut entry_ratings = Map::new();
+    if topic.allow_rating {
+        let ratings: BTreeMap<i64, i32> = ddb::entry_ratings(pool, &entry_ids, me)
+            .await?
+            .into_iter()
+            .collect();
+        for (eid, rating) in ratings {
+            entry_ratings.insert(eid.to_string(), Value::from(rating));
+        }
+    }
+
+    let mut body = Map::new();
+    body.insert("unread_entries".into(), Value::Array(unread_entries));
+    body.insert("forced_entries".into(), Value::Array(forced_entries));
+    body.insert("entry_ratings".into(), Value::Object(entry_ratings));
+    body.insert("participants".into(), Value::Array(participants_json));
+    body.insert("view".into(), view_val);
+    body.insert("new_entries".into(), Value::Array(new_entries_json));
+    Ok(call.json(Value::Object(body)))
+}
+
+
+fn parse_yaml_i64_array(raw: Option<&str>) -> Result<Vec<i64>, Fallback> {
+    let Some(text) = raw else {
+        return Ok(vec![]);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "--- []" || trimmed == "[]" {
+        return Ok(vec![]);
+    }
+    let docs = yaml_rust2::YamlLoader::load_from_str(trimmed)
+        .map_err(|_| Fallback("materialized_view yaml parse"))?;
+    let Some(doc) = docs.first() else {
+        return Ok(vec![]);
+    };
+    let Some(arr) = doc.as_vec() else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        if let Some(i) = item.as_i64() {
+            out.push(i);
+        } else if let Some(s) = item.as_str() {
+            if let Ok(i) = s.parse::<i64>() {
+                out.push(i);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn unstringify_ids(val: &mut Value) {
+    match val {
+        Value::Array(arr) => {
+            for v in arr {
+                unstringify_ids(v);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k == "id" || k.ends_with("_id") {
+                    if let Value::String(s) = v {
+                        if let Ok(n) = s.parse::<i64>() {
+                            *v = Value::from(n);
+                            continue;
+                        }
+                    }
+                }
+                unstringify_ids(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// `DiscussionTopicsApiController#add_entry` (`POST .../entries`)
+pub(crate) async fn add_entry(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    // Check `:reply` / entry `:create` permission for fast-path 403
+    let gscope = context_base_scope(&ctx, Some(me));
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let mut perm = DiscPerm::load(&call, &gscope, &cw, &FilesScope::default()).await?;
+    let can_reply = perm
+        .ask(|p| {
+            let dt = &p.facts.coursework.discussion_topics[&topic.id];
+            p.grants(dt, Some(UserId(me)), "reply")
+        })
+        .await?;
+    if !can_reply && !topic.is_announcement() {
+        return Ok(unauthorized(&call));
+    }
+    // Entry creation runs `create_participants`, `broadcast_policy`, `SendToStream`,
+    // `LiveEvents`, `update_materialized_view`, `submission` creation, `mentions`.
+    Err(Fallback("discussion_entry#add_entry broadcasts/streams/submissions"))
+}
+
+/// `DiscussionTopicsApiController#add_reply` (`POST .../entries/:entry_id/replies`)
+pub(crate) async fn add_reply(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    entry_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let vids = visible_topic_ids(&call, &ctx, &topic, me).await?;
+    if ddb::find_active_entry_in_topics(pool, &vids, entry_id)
+        .await?
+        .is_none()
+    {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    Err(Fallback("discussion_entry#add_reply broadcasts/streams/submissions"))
+}
+
+/// `DiscussionEntriesController#update` (`PUT .../entries/:entry_id`)
+pub(crate) async fn update_entry(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    entry_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if call.params.has("attachment") || call.params.has("plaintext_message") {
+        return Err(Fallback("discussion_entry#update attachment or plaintext"));
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let ctx = match resolve_context(&call, &ctx_param).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
+    let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    let base_scope = context_base_scope(&ctx, Some(me));
+    let mut bperm = DiscPerm::load(
+        &call,
+        &base_scope,
+        &CourseworkScope::default(),
+        &FilesScope::default(),
+    )
+    .await?;
+    if !bperm
+        .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(topic) = ddb::find_topic(pool, ctx.context_type(), ctx.id(), topic_id, true).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(entry) = ddb::find_entry_in_topic(pool, topic.id, entry_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if entry.deleted() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        discussion_entries: vec![entry.id],
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let mut perm = DiscPerm::load(&call, &base_scope, &cw, &FilesScope::default()).await?;
+    let can_update = perm
+        .ask(|p| {
+            let de = &p.facts.coursework.discussion_entries[&entry.id];
+            p.grants(de, Some(UserId(me)), "update")
+        })
+        .await?;
+    if !can_update {
+        return Ok(unauthorized(&call));
+    }
+
+    // Extract message from `discussion_entry[message]` or top-level `message`
+    let new_msg: Option<&str> = call
+        .params
+        .get("discussion_entry[message]")
+        .or_else(|| call.params.get("message"));
+    if let Some(m) = new_msg {
+        // Conservative CanvasSanitize / process_incoming_html_content check
+        if m.contains(['<', '>', '&', '@']) || m.len() > 65_535 {
+            return Err(Fallback("discussion_entry#update html sanitize or mentions"));
+        }
+    }
+    if topic.root_topic_id.is_some() || ddb::any_active_notifications(pool).await? {
+        return Err(Fallback("discussion_entry#update root_topic or notifications"));
+    }
+    if ddb::find_materialized_view(pool, topic.id).await?.is_some() {
+        return Err(Fallback("discussion_entry#update materialized_view refresh"));
+    }
+
+    let remove_attachment = call
+        .params
+        .get("discussion_entry[remove_attachment]")
+        .or_else(|| call.params.get("remove_attachment"))
+        == Some("1")
+        || !call.params.has("attachment");
+
+    let updated = ddb::update_entry_message(
+        pool,
+        entry.id,
+        topic.id,
+        me,
+        entry.root_account_id,
+        entry.message.as_deref(),
+        entry.updated_at,
+        new_msg,
+        remove_attachment,
+        now,
+    )
+    .await?;
+
+    let eargs = EntryArgs {
+        context: ctx.kind(),
+        include_user_name: true,
+        include_subentries: false,
+        include_display_user: false,
+        include_read_state: true,
+        placeholder_host: false,
+    };
+    let mut out = serialize_entries(&call, &ctx, &[updated.id], eargs).await?;
+    Ok(call.json(out.pop().unwrap_or(Value::Null)))
+}
+
+/// `DiscussionEntriesController#destroy` (`DELETE .../entries/:entry_id`)
+pub(crate) async fn destroy_entry(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    entry_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let ctx = match resolve_context(&call, &ctx_param).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
+    let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    let base_scope = context_base_scope(&ctx, Some(me));
+    let mut bperm = DiscPerm::load(
+        &call,
+        &base_scope,
+        &CourseworkScope::default(),
+        &FilesScope::default(),
+    )
+    .await?;
+    if !bperm
+        .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(topic) = ddb::find_topic(pool, ctx.context_type(), ctx.id(), topic_id, true).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(entry) = ddb::find_entry_in_topic(pool, topic.id, entry_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        discussion_entries: vec![entry.id],
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let mut perm = DiscPerm::load(&call, &base_scope, &cw, &FilesScope::default()).await?;
+    let can_delete = perm
+        .ask(|p| {
+            let de = &p.facts.coursework.discussion_entries[&entry.id];
+            p.grants(de, Some(UserId(me)), "delete")
+        })
+        .await?;
+    if !can_delete {
+        return Ok(unauthorized(&call));
+    }
+
+    if topic.assignment_id.is_some()
+        || topic.require_initial_post
+        || topic.root_topic_id.is_some()
+        || ddb::find_materialized_view(pool, topic.id).await?.is_some()
+    {
+        return Err(Fallback("discussion_entry#destroy submission/mv/subscription side effects"));
+    }
+
+    ddb::soft_delete_entry(pool, entry.id, topic.id, me, now).await?;
+    Ok(no_content())
+}
+
+/// `DiscussionTopicsApiController#rate_entry` (`POST .../entries/:entry_id/rating`)
+pub(crate) async fn rate_entry(
+    call: Call,
+    ctx_param: ContextParam,
+    topic_raw: String,
+    entry_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+        Ok(pair) => pair,
+        Err(res) => return Ok(res),
+    };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    let entry_id = parse_local_id(&entry_raw, "non-numeric entry_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(entry) = ddb::find_entry_in_topic(pool, topic.id, entry_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let rating = call
+        .params
+        .get("rating")
+        .map(api::paginate::ruby_to_i)
+        .unwrap_or(0);
+    if rating != 0 && rating != 1 {
+        return Ok(call
+            .enc
+            .render(StatusCode::BAD_REQUEST, json!({ "message": "Invalid rating given" })));
+    }
+
+    let gscope = context_base_scope(&ctx, Some(me));
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        discussion_entries: vec![entry.id],
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..CourseworkScope::default()
+    };
+    let mut perm = DiscPerm::load(&call, &gscope, &cw, &FilesScope::default()).await?;
+    let can_rate = perm
+        .ask(|p| {
+            let de = &p.facts.coursework.discussion_entries[&entry.id];
+            p.grants(de, Some(UserId(me)), "rate")
+        })
+        .await?;
+    if !can_rate {
+        return Ok(unauthorized(&call));
+    }
+
+    if ddb::find_materialized_view(pool, topic.id).await?.is_some() {
+        return Err(Fallback("rate_entry materialized_view update"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    ddb::change_entry_rating(pool, entry.id, me, entry.root_account_id, rating as i32, now).await?;
+    Ok(no_content())
+}
