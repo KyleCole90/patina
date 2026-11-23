@@ -25,6 +25,7 @@ pub enum ObjKey {
     GroupMembership(i64),
     LearningOutcome(i64),
     Rubric(i64),
+    RubricAssociation(i64),
     Wiki(i64),
     WikiPage(i64),
 }
