@@ -1,0 +1,129 @@
+//! Pages built on the course and account shells (`page::CourseShell`,
+//! `page::AccountShell`): `DeveloperKeysController#index` as HTML and
+//! `AccessibilityController#index`.
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::get;
+use serde_json::{Map, Value, json};
+
+use super::ported;
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::{self, AccountShell, CourseShell, Crumb, Owner, Page, Req, Shell};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route("/accounts/{account_id}/developer_keys", ported(get(developer_keys)))
+        .route("/courses/{course_id}/accessibility", ported(get(accessibility)))
+}
+
+fn id(raw: &str) -> Result<i64, Fallback> {
+    raw.parse().map_err(|_| Fallback("non-numeric id"))
+}
+
+async fn developer_keys(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
+    page::serve(app, req, move |req| developer_keys_page(req, account)).await
+}
+
+/// `TokenScopes::LTI_SCOPES`, in order.
+const LTI_SCOPES: &[(&str, &str)] = &[
+    ("https://purl.imsglobal.org/spec/lti-reg/scope/registration.readonly", "Can view LTI registrations associated with the tool."),
+    ("https://purl.imsglobal.org/spec/lti-reg/scope/registration", "Can send automatic updates to be approved by an Administrator."),
+    ("https://purl.imsglobal.org/spec/lti-ags/scope/lineitem", "Can create and view assignment data in the gradebook associated with the tool."),
+    ("https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly", "Can view assignment data in the gradebook associated with the tool."),
+    ("https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly", "Can view submission data for assignments associated with the tool."),
+    ("https://purl.imsglobal.org/spec/lti-ags/scope/score", "Can create and update submission results for assignments associated with the tool."),
+    ("https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly", "Can retrieve user data associated with the context the tool is installed in."),
+    ("https://purl.imsglobal.org/spec/lti/scope/noticehandlers", "Can register to receive asynchronous notifications from Canvas."),
+    ("https://purl.imsglobal.org/spec/lti/scope/asset.readonly", "Can retrieve submissions from Document Processor Assignments."),
+    ("https://purl.imsglobal.org/spec/lti/scope/report", "Can send reports for Document Processor Assignments."),
+    ("https://purl.imsglobal.org/spec/lti/scope/eula/deployment", "Can reset EULA acceptance status."),
+    ("https://purl.imsglobal.org/spec/lti/scope/eula/user", "Can track if EULA has been accepted."),
+    ("https://canvas.instructure.com/lti/public_jwk/scope/update", "Can update public jwk for LTI services."),
+    ("https://canvas.instructure.com/lti/account_lookup/scope/show", "Can lookup Account information."),
+    ("https://canvas.instructure.com/lti-ags/progress/scope/show", "Can view Progress records associated with the context the tool is installed in."),
+    ("https://canvas.instructure.com/lti/page_content/show", "Can view the content of a page the tool is launched from."),
+];
+
+/// `SCOPES_MADE_VISIBLE_BY_FEATURE_FLAG[:lti_asset_processor]`.
+const ASSET_PROCESSOR_SCOPES: &[&str] = &[
+    "https://purl.imsglobal.org/spec/lti/scope/asset.readonly",
+    "https://purl.imsglobal.org/spec/lti/scope/report",
+    "https://purl.imsglobal.org/spec/lti/scope/eula/deployment",
+    "https://purl.imsglobal.org/spec/lti/scope/eula/user",
+];
+
+async fn developer_keys_page(req: Req, account: String) -> Result<Response, Fallback> {
+    let account = id(&account)?;
+    let shell = Shell::load(&req).await?;
+    // account_context is the domain root here; another account checks site admin
+    if account != shell.root.id {
+        return Err(Fallback("developer keys of another account"));
+    }
+    let ctx = AccountShell::load(&req, &shell, account, &[]).await?;
+    // require_manage_developer_keys
+    if !ctx.can("manage_developer_keys") {
+        return Err(Fallback("not authorized"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let asset_processor = shell.flag(Owner::Root, "lti_asset_processor");
+    let scopes: Map<String, Value> = LTI_SCOPES
+        .iter()
+        .filter(|(s, _)| asset_processor || !ASSET_PROCESSOR_SCOPES.contains(s))
+        .map(|(s, d)| (s.to_string(), json!(d)))
+        .collect();
+    let mut env = Map::new();
+    env.insert("accountEndpoint".into(), json!(format!("/api/v1/accounts/{account}/developer_keys")));
+    env.insert(
+        "enableTestClusterChecks".into(),
+        json!(canvas_db::settings::get(pool, "dev_key_test_cluster_checks_enabled").await?.is_some_and(|v| !v.trim().is_empty())),
+    );
+    env.insert("showApiGetWithBodyNotice".into(), json!(shell.root_settings.truthy("show_api_get_with_body_notice")));
+    env.insert("validLtiScopes".into(), Value::Object(scopes));
+    // read_only_mode? holds only for site admin keys
+    env.insert("devKeysReadOnly".into(), json!(false));
+    let page = ctx.page(Page {
+        title: Some("Developer Keys".into()),
+        js_bundles: vec!["developer_keys_v2"],
+        css_bundles: vec!["developer_keys"],
+        env,
+        crumbs: vec![Crumb::text("Developer Keys")],
+        active_tab: Some("developer_keys"),
+        content: r#"<div id="reactContent"></div>"#.into(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+async fn accessibility(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
+    page::serve(app, req, move |req| accessibility_page(req, course)).await
+}
+
+/// `Course::MAX_ACCESSIBILITY_SCAN_RESOURCES`.
+const MAX_SCAN_RESOURCES: i64 = 1000;
+
+async fn accessibility_page(req: Req, course: String) -> Result<Response, Fallback> {
+    let course = id(&course)?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, course, &["update"]).await?;
+    // check_authorized_action: the tab, then [:read, :update]
+    let tab = ctx.tabs().iter().any(|t| t.id == page::nav::TabId::Builtin(page::nav::TAB_ACCESSIBILITY));
+    if !tab || !(ctx.can("read") || ctx.can("update")) {
+        return Err(Fallback("not authorized"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let count = canvas_db::nav_tabs::accessibility_resource_count(pool, course).await?;
+    let mut env = Map::new();
+    env.insert("SCAN_DISABLED".into(), json!(count > MAX_SCAN_RESOURCES));
+    let page = ctx.page(Page {
+        title: Some("Accessibility Checker".into()),
+        js_bundles: vec!["accessibility_checker"],
+        env,
+        crumbs: vec![Crumb::text("Accessibility Checker")],
+        active_tab: Some("accessibility"),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
