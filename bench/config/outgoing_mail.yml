@@ -1,0 +1,6 @@
+production:
+  address: localhost
+  port: 1025
+  domain: canvas.bench
+  outgoing_address: canvas@canvas.bench
+  default_name: Canvas Bench

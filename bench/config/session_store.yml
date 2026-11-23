@@ -1,0 +1,3 @@
+production:
+  session_store: encrypted_cookie_store
+  expire_after: 86400
