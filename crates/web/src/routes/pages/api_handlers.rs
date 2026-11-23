@@ -1,0 +1,2003 @@
+//! All `WikiPagesApiController` handlers (course + group).
+
+use std::collections::{HashMap, HashSet};
+
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::pages_store::{self as db, BlockEditorRow, ListQuery, NewWikiPage, UpdateWikiPage, WikiPageRow, WikiRow};
+use canvas_policy::ids::UserId;
+use canvas_policy::wiki_page::{WikiContext, WikiPage as PolicyWikiPage};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value, json};
+
+use super::a11y_rules;
+use super::json::{
+    PageJsonOpts, build_revision_json, build_wiki_page_json, decode_version_yaml,
+    encode_version_yaml, has_mobile_brand_overrides, load_serializer_rows, lookup_map,
+    safe_incoming_html,
+};
+use super::{
+    ContextKind, PageContext, WikiPerm, ensure_wiki, errors_json, find_wiki_page,
+    is_pages_tab_enabled, iso8601, load_context, parse_iso8601_utc, tab_disabled_response,
+    titleize_ascii, unauthorized, url_for_title, value_to_bool,
+};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::routes::courses::ruby_array;
+
+type Outcome = Result<Response, Fallback>;
+
+const MAX_TITLE_LEN: usize = 255;
+const MAX_A11Y_HTML_SIZE: usize = 125 * 1024;
+const VALID_EDITING_ROLES: &[&str] = &["teachers", "students", "members", "public"];
+
+const GRANULAR_MANAGE_COURSE_CONTENT: &[&str] = &[
+    "manage_course_content_add",
+    "manage_course_content_edit",
+    "manage_course_content_delete",
+];
+
+// ============================================================================
+// GET /api/v1/{courses,groups}/:id/pages  (wiki_pages_api#index)
+// ============================================================================
+
+pub(crate) async fn index(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let (can_read, can_view_unpublished, can_update_wiki, read_as_admin, is_teacher_or_public) = perm
+        .ask(|p| {
+            let w = p.wiki(wiki.id);
+            let can_read = p.grants(w, me, "read");
+            let can_view_unpub = p.grants(w, me, "view_unpublished_items");
+            let can_update = p.grants(w, me, "update");
+            let (rad, teacher_or_pub) = match &ctx {
+                PageContext::Course(c) => {
+                    let cp = &p.facts.courses[&canvas_policy::ids::CourseId(c.id)];
+                    let rad = p.grants(cp, me, "read_as_admin");
+                    let enrolled = me.is_some_and(|u| {
+                        p.facts.enrollments.iter().any(|e| {
+                            e.course == cp.id && e.user == u && !e.deleted()
+                        })
+                    });
+                    let tp = if !enrolled {
+                        true
+                    } else {
+                        [
+                            "read_as_admin",
+                            "manage_grades",
+                            "manage_assignments_add",
+                            "manage_assignments_edit",
+                            "manage_assignments_delete",
+                            "manage_course_content_add",
+                            "manage_course_content_edit",
+                            "manage_course_content_delete",
+                        ]
+                        .iter()
+                        .any(|r| p.grants(cp, me, r))
+                    };
+                    (rad, tp)
+                }
+                PageContext::Group(_) => (false, true),
+            };
+            (can_read, can_view_unpub, can_update, rad, teacher_or_pub)
+        })
+        .await?;
+
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+    if !is_pages_tab_enabled(&ctx, read_as_admin)? {
+        return Ok(tab_disabled_response(&call, &ctx));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    if let Some(c) = ctx.course() {
+        if !is_teacher_or_public && db::course_has_differentiated_pages(pool, wiki.id).await? {
+            return Err(Fallback("differentiated assignments visibility"));
+        }
+        if can_update_wiki && db::course_has_master_course(pool, c.id).await? {
+            return Err(Fallback("master course restrictions"));
+        }
+    }
+
+    // SearchTermHelper.validate_search_term
+    let search_pattern = if let Some(term) = call.params.get("search_term") {
+        if term.trim().is_empty() {
+            None
+        } else if term.chars().count() < 2 {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "errors": [{
+                        "field": "search_term",
+                        "code": "invalid",
+                        "message": "2 or more characters is required"
+                    }]
+                }),
+            )));
+        } else {
+            let esc = term
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            Some(format!("%{esc}%"))
+        }
+    } else {
+        None
+    };
+
+    let published = if call.params.has("published") {
+        Some(call.params.boolean("published"))
+    } else {
+        None
+    };
+    let sort = match call.params.get("sort") {
+        Some(s @ ("title" | "updated_at" | "created_at" | "todo_date")) => Some(s),
+        _ => None,
+    };
+    let desc = call.params.get("order") == Some("desc");
+    let includes = ruby_array(&call.params, "include").unwrap_or_default();
+    let include_body = includes.iter().any(|i| i == "body");
+
+    let lq = ListQuery {
+        wiki_id: wiki.id,
+        published,
+        can_view_unpublished,
+        search_pattern,
+        sort,
+        desc,
+    };
+    let total = db::count_pages(pool, &lq).await?;
+    let Some(pager) = Page::from_params(&call.params, total as usize) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let range = pager.range();
+    let pages = db::list_pages(pool, &lq, pager.per_page, range.start as i64).await?;
+
+    let page_ids: Vec<i64> = pages.iter().map(|p| p.id).collect();
+    if ctx.conditional_release() && pages.iter().any(|p| p.assignment_id.is_some()) {
+        return Err(Fallback("wiki_page assignment_json"));
+    }
+    if include_body && !db::pages_with_module_tags(pool, &page_ids).await?.is_empty() {
+        return Err(Fallback("context_module_action read"));
+    }
+    if perm.horizon_block_content_editor(&ctx).await? {
+        return Err(Fallback("horizon_block_content_editor"));
+    }
+    let bce_enabled = perm.block_content_editor_enabled(&ctx).await?;
+    let be_flag = perm
+        .feature_enabled(ContextRef::Account(ctx.account_id()), "block_editor")
+        .await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+
+    let lookup_ids: Vec<i64> = if permanent_links {
+        pages.iter().filter_map(|p| p.current_lookup_id).collect()
+    } else {
+        vec![]
+    };
+    let lookups = lookup_map(db::lookup_slugs(pool, &lookup_ids).await?);
+    let block_editors: HashMap<i64, BlockEditorRow> = if bce_enabled || be_flag {
+        db::find_block_editors(pool, &page_ids)
+            .await?
+            .into_iter()
+            .map(|b| (b.context_id, b))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let user_ids: Vec<i64> = pages.iter().filter_map(|p| p.user_id).collect();
+    let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &page_ids).await?;
+    let has_brand = if include_body {
+        has_mobile_brand_overrides(&call, &ctx).await?
+    } else {
+        false
+    };
+    let opts = PageJsonOpts {
+        include_body,
+        block_editor_flag: be_flag,
+        block_content_editor_enabled: bce_enabled,
+        permanent_page_links: permanent_links,
+        has_brand_overrides: has_brand,
+    };
+
+    let items = perm
+        .ask(|p| {
+            pages
+                .iter()
+                .map(|pg| {
+                    let slug = pg
+                        .current_lookup_id
+                        .and_then(|lid| lookups.get(&lid))
+                        .map(String::as_str);
+                    build_wiki_page_json(
+                        &call,
+                        &ctx,
+                        &wiki,
+                        pg,
+                        slug,
+                        block_editors.get(&pg.id),
+                        p,
+                        &rows,
+                        opts,
+                    )
+                })
+                .collect::<Result<Vec<_>, Fallback>>()
+        })
+        .await??;
+
+    let base_url = format!("{}/api/v1/{}/{}/pages", call.origin, ctx.path_prefix(), ctx.id());
+    let link = pager.link_header(&base_url, &call.params);
+    Ok(api::with_link(call.json(Value::Array(items)), &link))
+}
+
+// ============================================================================
+// GET /api/v1/{courses,groups}/:id/{pages/:url_or_id, front_page}
+// ============================================================================
+
+pub(crate) async fn show(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    url_or_id: Option<String>,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    let page = match &url_or_id {
+        None => match wiki.get_front_page_url() {
+            Some(fu) => find_wiki_page(pool, wiki.id, fu, permanent_links).await?,
+            None => None,
+        },
+        Some(param) => find_wiki_page(pool, wiki.id, param, permanent_links).await?,
+    };
+    let Some(page) = page else {
+        let msg = if url_or_id.is_none() {
+            "No front page has been set"
+        } else {
+            "page not found"
+        };
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "message": msg }),
+        )));
+    };
+
+    check_da_single(&call, &ctx, &page, &mut perm).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
+    let can_read = perm
+        .ask(|p| p.grants(p.wiki_page(page.id), me, "read"))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    render_single_page(&call, &ctx, &wiki, &page, &mut perm, true).await
+}
+
+// ============================================================================
+// POST /api/v1/{courses,groups}/:id/pages  (wiki_pages_api#create)
+// ============================================================================
+
+pub(crate) async fn create(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    if perm.horizon_block_content_editor(&ctx).await? {
+        return Err(Fallback("horizon_block_content_editor"));
+    }
+    if call.params.has("wiki_page[assignment]") && ctx.conditional_release() {
+        return Err(Fallback("wiki_page linked assignment"));
+    }
+    if call.params.has("wiki_page[estimated_duration_attributes]") {
+        return Err(Fallback("wiki_page estimated_duration"));
+    }
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let (can_create, can_publish, can_update_wiki, can_edit_todo) = perm
+        .ask(|p| {
+            let w = p.wiki(wiki.id);
+            let create = me.is_some() && p.grants(w, me, "create_page");
+            let pub_p = p.grants(w, me, "publish_page");
+            let upd = p.grants(w, me, "update");
+            let todo = match &ctx {
+                PageContext::Course(c) => {
+                    p.grants(&p.facts.courses[&canvas_policy::ids::CourseId(c.id)], me, "manage_course_content_edit")
+                }
+                PageContext::Group(g) => {
+                    p.grants(&p.facts.group_facts.groups[&g.id], me, "manage_course_content_edit")
+                }
+            };
+            (create, pub_p, upd, todo)
+        })
+        .await?;
+    if !can_create {
+        return Ok(unauthorized(&call));
+    }
+
+    let initial_title = call
+        .params
+        .get("wiki_page[title]")
+        .map(str::to_string);
+    let initial_url = call
+        .params
+        .get("wiki_page[url_or_id]")
+        .or_else(|| call.params.get("url_or_id"))
+        .map(str::to_string);
+
+    let default_state = if can_publish { "unpublished" } else { "active" };
+    let default_roles = ctx
+        .default_wiki_editing_roles()
+        .unwrap_or_else(|| ctx.default_roles())
+        .to_string();
+
+    let draft = DraftPage {
+        title: initial_title,
+        url: initial_url,
+        body: None,
+        workflow_state: default_state.to_string(),
+        editing_roles: default_roles,
+        was_front_page: false,
+        is_new: true,
+        is_front_page_action: false,
+        set_front_page: false,
+        set_as_front_page: false,
+    };
+
+    perform_save(
+        &call,
+        &ctx,
+        &wiki,
+        None,
+        draft,
+        &mut perm,
+        can_update_wiki,
+        false,
+        can_edit_todo,
+    )
+    .await
+}
+
+// ============================================================================
+// PUT /api/v1/{courses,groups}/:id/{pages/:url_or_id, front_page}
+// ============================================================================
+
+pub(crate) async fn update(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    url_or_id: Option<String>,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    if perm.horizon_block_content_editor(&ctx).await? {
+        return Err(Fallback("horizon_block_content_editor"));
+    }
+    if call.params.has("wiki_page[assignment]") && ctx.conditional_release() {
+        return Err(Fallback("wiki_page linked assignment"));
+    }
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    let is_front_action = url_or_id.is_none();
+    let existing = match &url_or_id {
+        None => match wiki.get_front_page_url() {
+            Some(fu) => find_wiki_page(pool, wiki.id, fu, permanent_links).await?,
+            None => None,
+        },
+        Some(param) => find_wiki_page(pool, wiki.id, param, permanent_links).await?,
+    };
+
+    if let Some(ref pg) = existing {
+        check_da_single(&call, &ctx, pg, &mut perm).await?;
+        if pg.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
+            return Err(Fallback("master course child content restrictions"));
+        }
+        if !db::pages_with_module_tags(pool, &[pg.id]).await?.is_empty() {
+            return Err(Fallback("context_module_action contributed"));
+        }
+        if db::page_has_attachment_associations(pool, pg.id).await? {
+            return Err(Fallback("versioned attachment_associations"));
+        }
+    }
+
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let page_ids: Vec<i64> = existing.iter().map(|p| p.id).collect();
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &page_ids).await?;
+
+    let (can_do, can_update_wiki, can_update_page, can_publish, can_edit_todo) = perm
+        .ask(|p| {
+            let w = p.wiki(wiki.id);
+            let upd_wiki = p.grants(w, me, "update");
+            let pub_p = p.grants(w, me, "publish_page");
+            let todo = match &ctx {
+                PageContext::Course(c) => {
+                    p.grants(&p.facts.courses[&canvas_policy::ids::CourseId(c.id)], me, "manage_course_content_edit")
+                }
+                PageContext::Group(g) => {
+                    p.grants(&p.facts.group_facts.groups[&g.id], me, "manage_course_content_edit")
+                }
+            };
+            match &existing {
+                None => {
+                    let create = me.is_some() && p.grants(w, me, "create_page");
+                    (create, upd_wiki, false, pub_p, todo)
+                }
+                Some(pg) => {
+                    let wp = p.wiki_page(pg.id);
+                    let upd = p.grants(wp, me, "update");
+                    let upd_c = p.grants(wp, me, "update_content");
+                    (upd || upd_c, upd_wiki, upd, pub_p, todo)
+                }
+            }
+        })
+        .await?;
+
+    if !can_do {
+        return Ok(unauthorized(&call));
+    }
+
+    let draft = match &existing {
+        None => {
+            let init_url = url_or_id.clone();
+            let init_title = init_url
+                .as_deref()
+                .map(|u| titleize_ascii(u).ok_or(Fallback("non-ascii titleize")))
+                .transpose()?;
+            let mut state = if can_publish { "unpublished" } else { "active" }.to_string();
+            let mut set_fp = false;
+            let mut set_as_fp = false;
+            if is_front_action {
+                state = "active".to_string();
+                set_fp = true;
+                set_as_fp = true;
+            }
+            let default_roles = ctx
+                .default_wiki_editing_roles()
+                .unwrap_or_else(|| ctx.default_roles())
+                .to_string();
+            DraftPage {
+                title: init_title,
+                url: init_url,
+                body: None,
+                workflow_state: state,
+                editing_roles: default_roles,
+                was_front_page: false,
+                is_new: true,
+                is_front_page_action: is_front_action,
+                set_front_page: set_fp,
+                set_as_front_page: set_as_fp,
+            }
+        }
+        Some(pg) => {
+            let eff_url = pg.url.as_deref().unwrap_or("");
+            let was_fp = pg.workflow_state != "deleted"
+                && wiki.get_front_page_url().is_some_and(|fu| fu == eff_url);
+            DraftPage {
+                title: pg.title.clone(),
+                url: pg.url.clone(),
+                body: pg.body.clone(),
+                workflow_state: pg.workflow_state.clone(),
+                editing_roles: pg
+                    .editing_roles
+                    .clone()
+                    .unwrap_or_else(|| ctx.default_roles().to_string()),
+                was_front_page: was_fp,
+                is_new: false,
+                is_front_page_action: is_front_action,
+                set_front_page: false,
+                set_as_front_page: false,
+            }
+        }
+    };
+
+    perform_save(
+        &call,
+        &ctx,
+        &wiki,
+        existing.as_ref(),
+        draft,
+        &mut perm,
+        can_update_wiki,
+        can_update_page,
+        can_edit_todo,
+    )
+    .await
+}
+
+struct DraftPage {
+    title: Option<String>,
+    url: Option<String>,
+    body: Option<String>,
+    workflow_state: String,
+    editing_roles: String,
+    was_front_page: bool,
+    is_new: bool,
+    is_front_page_action: bool,
+    set_front_page: bool,
+    set_as_front_page: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_save(
+    call: &Call,
+    ctx: &PageContext,
+    wiki: &WikiRow,
+    existing: Option<&WikiPageRow>,
+    mut draft: DraftPage,
+    perm: &mut WikiPerm<'_>,
+    can_update_wiki: bool,
+    can_update_page: bool,
+    can_edit_todo: bool,
+) -> Outcome {
+    let params = &call.params;
+    // Broadcast notifications on notify_of_update
+    if params.has("wiki_page[notify_of_update]") && params.boolean("wiki_page[notify_of_update]") {
+        return Err(Fallback("notify_of_update broadcast"));
+    }
+
+    // Check scheduled publication feature & publish_at param
+    let scheduled_pub_enabled = perm
+        .feature_enabled(
+            ContextRef::Account(ctx.root_account_id()),
+            "scheduled_page_publication",
+        )
+        .await?;
+    let publish_at_param = params.has("wiki_page[publish_at]");
+    let publish_at_val = if publish_at_param {
+        match params.get("wiki_page[publish_at]") {
+            None | Some("") => None,
+            Some(s) => {
+                let dt = parse_iso8601_utc(s).ok_or(Fallback("unparseable publish_at"))?;
+                if scheduled_pub_enabled && dt > call.ctx.clock.now_naive() {
+                    // Enqueues delayed job `publish_if_scheduled`
+                    return Err(Fallback("scheduled_page_publication delayed job"));
+                }
+                Some(dt)
+            }
+        }
+    } else {
+        existing.and_then(|p| p.publish_at)
+    };
+
+    let bce_enabled = perm.block_content_editor_enabled(ctx).await?;
+    let be_flag = perm
+        .feature_enabled(ContextRef::Account(ctx.account_id()), "block_editor")
+        .await?;
+    let allow_be = bce_enabled || be_flag;
+
+    let mut allowed_fields: HashSet<&str> = HashSet::new();
+    if draft.is_new {
+        allowed_fields.insert("title");
+        allowed_fields.insert("body");
+        if allow_be {
+            allowed_fields.insert("block_editor_attributes");
+        }
+    }
+
+    // Parse workflow_state from published param
+    let mut workflow_state: Option<&'static str> = None;
+    if params.has("wiki_page[published]") {
+        match params.value("wiki_page[published]") {
+            Some(Param::Str(s)) if s.is_empty() => {}
+            Some(Param::Null) => {
+                workflow_state = Some("unpublished");
+            }
+            Some(v) => {
+                let b = v.text().is_some_and(value_to_bool);
+                workflow_state = Some(if b { "active" } else { "unpublished" });
+            }
+            None => {}
+        }
+    }
+
+    // Parse editing_roles
+    let mut parsed_roles: Option<Vec<String>> = None;
+    if params.has("wiki_page[editing_roles]") {
+        let raw = params.get("wiki_page[editing_roles]").unwrap_or("");
+        let roles: Vec<String> = if raw.is_empty() {
+            vec![]
+        } else {
+            raw.split(',').map(|r| r.trim().to_string()).collect()
+        };
+        let invalid = roles.iter().any(|r| !VALID_EDITING_ROLES.contains(&r.as_str()));
+        if invalid || roles.is_empty() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                errors_json(&[("editing_roles", "The provided editing roles are invalid")]),
+            )));
+        }
+        parsed_roles = Some(roles);
+    }
+
+    // Parse front_page
+    if params.has("wiki_page[front_page]") {
+        draft.set_as_front_page = params.boolean("wiki_page[front_page]");
+        if draft.was_front_page != draft.set_as_front_page {
+            draft.set_front_page = true;
+        }
+    }
+    let change_front_page = draft.set_front_page;
+
+    // Permission checks on fields (`get_update_params`)
+    let mut rejected: Vec<(&str, &str)> = Vec::new();
+    if can_update_wiki {
+        allowed_fields.clear();
+    } else {
+        if let Some(ws) = workflow_state {
+            if ws != draft.workflow_state && !allowed_fields.contains("published") {
+                rejected.push((
+                    "published",
+                    "You are not allowed to update the published state of this wiki page",
+                ));
+            }
+        }
+        if let Some(ref roles) = parsed_roles {
+            let existing_roles: Vec<&str> = if draft.editing_roles.is_empty() {
+                vec![]
+            } else {
+                draft.editing_roles.split(',').collect()
+            };
+            let changed = existing_roles.iter().any(|r| !roles.iter().any(|nr| nr == r))
+                || roles.iter().any(|r| !existing_roles.contains(&r.as_str()));
+            if changed && !allowed_fields.contains("editing_roles") {
+                rejected.push((
+                    "editing_roles",
+                    "You are not allowed to update the editing roles of this wiki page",
+                ));
+            }
+        }
+        if !can_update_page {
+            allowed_fields.insert("body");
+            if allow_be {
+                allowed_fields.insert("block_editor_attributes");
+            }
+            if params.has("wiki_page[title]") && !allowed_fields.contains("title") {
+                let new_title = params.get("wiki_page[title]");
+                if new_title != draft.title.as_deref() {
+                    rejected.push((
+                        "title",
+                        "You are not allowed to update the title of this wiki page",
+                    ));
+                }
+            }
+            if change_front_page && !can_update_wiki && !allowed_fields.contains("front_page") {
+                rejected.push((
+                    "front_page",
+                    "You are not allowed to change the wiki front page",
+                ));
+            }
+        }
+    }
+
+    if !rejected.is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            errors_json(&rejected),
+        )));
+    }
+
+    // Check valid front page
+    if change_front_page || workflow_state.is_some() {
+        let new_front_page = if change_front_page {
+            draft.set_as_front_page
+        } else {
+            draft.was_front_page && (!draft.is_new || draft.is_front_page_action)
+        };
+        let new_ws = workflow_state.unwrap_or(&draft.workflow_state);
+        if new_front_page && new_ws != "active" {
+            let mut errs = Vec::new();
+            let msg = "The front page cannot be unpublished";
+            if change_front_page {
+                errs.push(("front_page", msg));
+            }
+            if workflow_state.is_some() {
+                errs.push(("published", msg));
+            }
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                errors_json(&errs),
+            )));
+        }
+    }
+
+    // Apply allowed fields
+    let field_allowed = |name: &str| allowed_fields.is_empty() || allowed_fields.contains(name);
+
+    let new_title = if field_allowed("title") && params.has("wiki_page[title]") {
+        params.get("wiki_page[title]").map(str::to_string)
+    } else {
+        draft.title.clone()
+    };
+
+    let new_body = if field_allowed("body") && params.has("wiki_page[body]") {
+        let raw_body = params.get("wiki_page[body]");
+        let req_host = call
+            .origin
+            .split("://")
+            .nth(1)
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("");
+        safe_incoming_html(raw_body, req_host)?
+    } else {
+        draft.body.clone()
+    };
+
+    let new_roles = if field_allowed("editing_roles") {
+        parsed_roles
+            .map(|r| r.join(","))
+            .unwrap_or(draft.editing_roles.clone())
+    } else {
+        draft.editing_roles.clone()
+    };
+
+    let mut new_ws = workflow_state
+        .map(str::to_string)
+        .unwrap_or_else(|| draft.workflow_state.clone());
+
+    let mut new_publish_at = publish_at_val;
+    if existing.is_some_and(|p| p.workflow_state != new_ws) {
+        // ScheduledPublication#process_publish_at clears publish_at on explicit state change
+        new_publish_at = None;
+    } else if publish_at_param && scheduled_pub_enabled {
+        match new_publish_at {
+            None => new_ws = "unpublished".to_string(),
+            Some(dt) if dt <= call.ctx.clock.now_naive() => new_ws = "active".to_string(),
+            Some(_) => {}
+        }
+    }
+
+    // assign_todo_date
+    let mut new_todo_date = existing.and_then(|p| p.todo_date);
+    if can_edit_todo {
+        if let Some(raw_todo) = params.get("wiki_page[student_todo_at]") {
+            if !raw_todo.is_empty() {
+                new_todo_date = Some(
+                    parse_iso8601_utc(raw_todo).ok_or(Fallback("unparseable student_todo_at"))?,
+                );
+            }
+        }
+        if params.has("wiki_page[student_planner_checkbox]")
+            && !params.boolean("wiki_page[student_planner_checkbox]")
+        {
+            new_todo_date = None;
+        }
+    }
+
+    // Block editor attributes
+    let block_editor_input: Option<(Option<i64>, Option<String>, Value)> =
+        if allow_be && field_allowed("block_editor_attributes") && params.has("wiki_page[block_editor_attributes]") {
+            let Param::Hash(map) = params.value("wiki_page[block_editor_attributes]").unwrap() else {
+                return Err(Fallback("block_editor_attributes shape"));
+            };
+            let blocks_param = map.get("blocks").ok_or(Fallback("block_editor missing blocks"))?;
+            let blocks_json = param_to_json(blocks_param);
+            let time = map
+                .get("time")
+                .and_then(Param::text)
+                .and_then(|s| s.parse::<i64>().ok());
+            let version = map
+                .get("version")
+                .and_then(Param::text)
+                .map(str::to_string);
+            Some((time, version, blocks_json))
+        } else {
+            None
+        };
+
+    // Validate title (`validates_each :title`)
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+
+    let mut final_title = new_title.unwrap_or_default();
+    if final_title.trim().is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            errors_json(&[("title", "Title can't be blank")]),
+        )));
+    }
+    if final_title.chars().count() > MAX_TITLE_LEN {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            errors_json(&[("title", "Title can't exceed 255 characters")]),
+        )));
+    }
+    let base_url = url_for_title(&final_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
+    if base_url.trim().is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            errors_json(&[(
+                "title",
+                "Title must contain at least one letter or number",
+            )]),
+        )));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+
+    // `ensure_unique_title` (when permanent_page_links is OFF)
+    if !permanent_links {
+        if draft.is_new && final_title == "Front Page" {
+            // Check for baddies (rare case): fall back if any non-front-page has title "Front Page"
+            if db::existing_title_match(&mut tx, ctx.context_type(), ctx.id(), "Front Page", None).await? {
+                return Err(Fallback("ensure_unique_title Front Page baddies"));
+            }
+        }
+        let exclude = existing.map(|p| p.id);
+        if db::existing_title_match(&mut tx, ctx.context_type(), ctx.id(), &final_title, exclude).await? {
+            if ends_with_dash_digits(&final_title) {
+                tx.rollback().await.ok();
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    errors_json(&[(
+                        "title",
+                        "A page with this title already exists. Please choose a different title.",
+                    )]),
+                )));
+            }
+            let mut n = 2u32;
+            loop {
+                let suffix = format!("-{n}");
+                let max_prefix = MAX_TITLE_LEN.saturating_sub(suffix.len());
+                let prefix: String = final_title.chars().take(max_prefix).collect();
+                let candidate = format!("{prefix}{suffix}");
+                if !db::existing_title_match(&mut tx, ctx.context_type(), ctx.id(), &candidate, exclude).await? {
+                    final_title = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+    }
+
+    // `ensure_unique_url`
+    let base_url = url_for_title(&final_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
+    let exclude = existing.map(|p| p.id);
+    let existing_urls =
+        db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &base_url, exclude)
+            .await?;
+    let final_url = if existing_urls.iter().any(|u| u == &base_url) {
+        let mut n = 2u32;
+        loop {
+            let candidate = format!("{base_url}-{n}");
+            if !existing_urls.iter().any(|u| u == &candidate) {
+                break candidate;
+            }
+            n += 1;
+        }
+    } else {
+        base_url
+    };
+
+    // Determine `revised_at` and whether to create a `versions` row
+    let (mut saved, should_version, title_changed) = match existing {
+        None => {
+            let inserted = db::insert_wiki_page(
+                &mut tx,
+                &NewWikiPage {
+                    wiki_id: wiki.id,
+                    context_type: ctx.context_type(),
+                    context_id: ctx.id(),
+                    root_account_id: ctx.root_account_id(),
+                    title: &final_title,
+                    url: &final_url,
+                    body: new_body.as_deref(),
+                    workflow_state: &new_ws,
+                    user_id: me_id,
+                    editing_roles: &new_roles,
+                    protected_editing: false,
+                    todo_date: new_todo_date,
+                    publish_at: new_publish_at,
+                    now,
+                },
+            )
+            .await?;
+            (inserted, true, true)
+        }
+        Some(pg) => {
+            let title_changed = pg.title.as_deref() != Some(final_title.as_str());
+            let body_changed = pg.body.as_deref() != new_body.as_deref();
+            let ws_changed = pg.workflow_state != new_ws;
+            let url_changed = pg.url.as_deref() != Some(final_url.as_str());
+            let todo_changed = pg.todo_date != new_todo_date;
+            let pub_at_changed = pg.publish_at != new_publish_at;
+
+            let revised_at = if title_changed || body_changed || ws_changed || pg.revised_at.is_none() {
+                Some(now)
+            } else {
+                pg.revised_at
+            };
+            // `simply_versioned` excludes workflow_state, editing_roles, notify_of_update, user_id, updated_at
+            let worth_versioning = title_changed
+                || body_changed
+                || url_changed
+                || todo_changed
+                || pub_at_changed
+                || pg.revised_at != revised_at
+                || (ws_changed && pg.workflow_state == "deleted");
+
+            let updated = db::update_wiki_page(
+                &mut tx,
+                &UpdateWikiPage {
+                    id: pg.id,
+                    title: &final_title,
+                    url: &final_url,
+                    body: new_body.as_deref(),
+                    workflow_state: &new_ws,
+                    user_id: me_id.or(pg.user_id),
+                    editing_roles: Some(&new_roles),
+                    revised_at,
+                    todo_date: new_todo_date,
+                    publish_at: new_publish_at,
+                    now,
+                },
+            )
+            .await?;
+            (updated, worth_versioning, title_changed)
+        }
+    };
+
+    // `after_save :create_lookup` (runs on create or title change)
+    if title_changed {
+        let lid = db::create_lookup(
+            &mut tx,
+            saved.id,
+            ctx.context_type(),
+            ctx.id(),
+            ctx.root_account_id(),
+            &final_url,
+            now,
+        )
+        .await?;
+        saved.current_lookup_id = Some(lid);
+    }
+
+    // `simply_versioned` after_save
+    if should_version {
+        let yaml = encode_version_yaml(&saved);
+        db::insert_version(&mut tx, saved.id, &yaml, now).await?;
+    }
+
+    // `block_editor_attributes`
+    if let Some((time, version, blocks)) = block_editor_input {
+        let blocks_str = serde_json::to_string(&blocks).map_err(|_| Fallback("block_editor serialize"))?;
+        db::upsert_block_editor(
+            &mut tx,
+            saved.id,
+            ctx.root_account_id(),
+            time,
+            version.as_deref(),
+            &blocks_str,
+            now,
+        )
+        .await?;
+    }
+
+    // `process_front_page`
+    let mut updated_wiki = wiki.clone();
+    let is_now_front = updated_wiki
+        .get_front_page_url()
+        .is_some_and(|fu| fu == final_url);
+    if draft.set_front_page {
+        if draft.set_as_front_page && !is_now_front {
+            db::set_wiki_front_page(&mut tx, wiki.id, &final_url, saved.id, now).await?;
+            updated_wiki.has_no_front_page = Some(false);
+            updated_wiki.front_page_url = Some(final_url.clone());
+        } else if !draft.set_as_front_page {
+            db::unset_wiki_front_page(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
+            updated_wiki.has_no_front_page = Some(true);
+            updated_wiki.front_page_url = None;
+        }
+    } else if draft.was_front_page && !is_now_front {
+        db::set_wiki_front_page(&mut tx, wiki.id, &final_url, saved.id, now).await?;
+        updated_wiki.has_no_front_page = Some(false);
+        updated_wiki.front_page_url = Some(final_url.clone());
+    }
+
+    db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
+    if !draft.is_new {
+        db::touch_context_modules_for_page(&mut tx, saved.id, now).await?;
+    }
+
+    tx.commit().await?;
+
+    let mut perm = WikiPerm::load(call, ctx, wiki.id, &[saved.id]).await?;
+    render_single_page(call, ctx, &updated_wiki, &saved, &mut perm, true).await
+}
+
+// ============================================================================
+// DELETE /api/v1/{courses,groups}/:id/pages/:url_or_id  (wiki_pages_api#destroy)
+// ============================================================================
+
+pub(crate) async fn destroy(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    url_or_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "message": "page not found" }),
+        )));
+    };
+    check_da_single(&call, &ctx, &page, &mut perm).await?;
+    if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
+        return Err(Fallback("master course child content delete"));
+    }
+
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
+    let can_delete = perm
+        .ask(|p| p.grants(p.wiki_page(page.id), me, "delete"))
+        .await?;
+    if !can_delete {
+        return Ok(unauthorized(&call));
+    }
+
+    let eff_url = page.url.as_deref().unwrap_or("");
+    let was_front = page.workflow_state != "deleted"
+        && wiki.get_front_page_url().is_some_and(|fu| fu == eff_url);
+    if was_front {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            errors_json(&[("front_page", "The front page cannot be deleted")]),
+        )));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let deleted = db::update_wiki_page(
+        &mut tx,
+        &UpdateWikiPage {
+            id: page.id,
+            title: page.title.as_deref().unwrap_or(""),
+            url: page.url.as_deref().unwrap_or(""),
+            body: page.body.as_deref(),
+            workflow_state: "deleted",
+            user_id: page.user_id,
+            editing_roles: page.editing_roles.as_deref(),
+            revised_at: Some(now),
+            todo_date: page.todo_date,
+            publish_at: page.publish_at,
+            now,
+        },
+    )
+    .await?;
+    if !permanent_links {
+        db::delete_lookups(&mut tx, deleted.id).await?;
+    }
+    db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
+    tx.commit().await?;
+
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[deleted.id]).await?;
+    render_single_page(&call, &ctx, &wiki, &deleted, &mut perm, false).await
+}
+
+// ============================================================================
+// POST /api/v1/courses/:id/pages/:url_or_id/duplicate
+// ============================================================================
+
+pub(crate) async fn duplicate(
+    call: Call,
+    raw_id: String,
+    url_or_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, ContextKind::Course, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "message": "page not found" }),
+        )));
+    };
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
+    let can_create = perm
+        .ask(|p| p.grants(p.wiki_page(page.id), me, "create"))
+        .await?;
+    if !can_create {
+        return Ok(unauthorized(&call));
+    }
+    if page.workflow_state == "deleted" {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "cannot duplicate deleted page" }),
+        )));
+    }
+    if page.assignment_id.is_some() {
+        return Err(Fallback("duplicate wiki page with assignment"));
+    }
+
+    let orig_title = page.title.as_deref().unwrap_or("");
+    let copy_title = compute_copy_title(pool, wiki.id, orig_title).await?;
+    let base_url = url_for_title(&copy_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let existing_urls =
+        db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &base_url, None)
+            .await?;
+    let final_url = if existing_urls.iter().any(|u| u == &base_url) {
+        let mut n = 2u32;
+        loop {
+            let cand = format!("{base_url}-{n}");
+            if !existing_urls.iter().any(|u| u == &cand) {
+                break cand;
+            }
+            n += 1;
+        }
+    } else {
+        base_url
+    };
+
+    let mut dup = db::insert_wiki_page(
+        &mut tx,
+        &NewWikiPage {
+            wiki_id: wiki.id,
+            context_type: ctx.context_type(),
+            context_id: ctx.id(),
+            root_account_id: ctx.root_account_id(),
+            title: &copy_title,
+            url: &final_url,
+            body: page.body.as_deref(),
+            workflow_state: "unpublished",
+            user_id: page.user_id,
+            editing_roles: page
+                .editing_roles
+                .as_deref()
+                .unwrap_or_else(|| ctx.default_roles()),
+            protected_editing: page.protected_editing.unwrap_or(false),
+            todo_date: page.todo_date,
+            publish_at: None,
+            now,
+        },
+    )
+    .await?;
+
+    let lid = db::create_lookup(
+        &mut tx,
+        dup.id,
+        ctx.context_type(),
+        ctx.id(),
+        ctx.root_account_id(),
+        &final_url,
+        now,
+    )
+    .await?;
+    dup.current_lookup_id = Some(lid);
+
+    // Duplicate block_editor if present
+    if let Some(be) = db::find_block_editors(pool, &[page.id]).await?.pop() {
+        db::upsert_block_editor(
+            &mut tx,
+            dup.id,
+            ctx.root_account_id(),
+            be.time,
+            be.editor_version.as_deref(),
+            &be.blocks,
+            now,
+        )
+        .await?;
+    }
+
+    let yaml = encode_version_yaml(&dup);
+    db::insert_version(&mut tx, dup.id, &yaml, now).await?;
+    db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
+    tx.commit().await?;
+
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[dup.id]).await?;
+    render_single_page(&call, &ctx, &wiki, &dup, &mut perm, false).await
+}
+
+/// `DuplicatingObjects#get_copy_title(self, "Copy", self.title)`.
+async fn compute_copy_title(
+    pool: &canvas_db::PgPool,
+    wiki_id: i64,
+    entity_title: &str,
+) -> Result<String, Fallback> {
+    let normalize = |s: &str| s.replace(' ', "-").to_lowercase();
+    let norm = normalize(entity_title);
+    let is_multiple_copy = if let Some(idx) = norm.rfind("copy-") {
+        norm[idx + 5..].bytes().all(|b| b.is_ascii_digit())
+    } else {
+        false
+    };
+    let (potential_title, mut num_to_try) = if norm.ends_with("copy") || is_multiple_copy {
+        let digits: String = norm
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_digit())
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let next = digits.parse::<u32>().map(|n| n + 1).unwrap_or(2);
+        (entity_title.to_string(), next)
+    } else {
+        (format!("{entity_title} Copy"), 2)
+    };
+    let title_base = if is_multiple_copy {
+        potential_title
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .to_string()
+    } else {
+        format!("{potential_title} ")
+    };
+    let search_prefix = &title_base[..title_base.len().saturating_sub(1)];
+    let existing: HashSet<String> = db::titles_starting_with(pool, wiki_id, search_prefix)
+        .await?
+        .into_iter()
+        .map(|t| normalize(&t))
+        .collect();
+    if !existing.contains(&normalize(&potential_title)) {
+        return Ok(potential_title);
+    }
+    loop {
+        let attempt = format!("{title_base}{num_to_try}");
+        if !existing.contains(&normalize(&attempt)) {
+            return Ok(attempt);
+        }
+        num_to_try += 1;
+    }
+}
+
+// ============================================================================
+// Revisions: GET .../revisions, GET .../revisions/{latest,:rev}, POST .../revisions/:rev
+// ============================================================================
+
+pub(crate) async fn revisions(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    url_or_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "message": "page not found" }),
+        )));
+    };
+    check_da_single(&call, &ctx, &page, &mut perm).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
+    let can_rev = perm
+        .ask(|p| p.grants(p.wiki_page(page.id), me, "read_revisions"))
+        .await?;
+    if !can_rev {
+        return Ok(unauthorized(&call));
+    }
+
+    let total = db::count_versions(pool, page.id).await?;
+    let Some(pager) = Page::from_params(&call.params, total as usize) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let range = pager.range();
+    let versions = db::list_versions(pool, page.id, pager.per_page, range.start as i64).await?;
+    let latest = db::latest_version(pool, page.id).await?.and_then(|v| v.number);
+
+    let mut decoded = Vec::with_capacity(versions.len());
+    let mut user_ids = Vec::new();
+    for v in &versions {
+        let raw = v.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
+        let m = decode_version_yaml(raw)?;
+        if let Some(uid) = m.user_id {
+            user_ids.push(uid);
+        }
+        decoded.push(m);
+    }
+
+    let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
+    let items = perm
+        .ask(|p| {
+            versions
+                .iter()
+                .zip(decoded.iter())
+                .map(|(v, m)| build_revision_json(&call, &ctx, v, m, false, latest, p, &rows, false))
+                .collect::<Result<Vec<_>, Fallback>>()
+        })
+        .await??;
+
+    let eff_url = page.url.as_deref().unwrap_or(&url_or_id);
+    let base_url = format!(
+        "{}/api/v1/{}/{}/pages/{}/revisions",
+        call.origin,
+        ctx.path_prefix(),
+        ctx.id(),
+        eff_url
+    );
+    let link = pager.link_header(&base_url, &call.params);
+    Ok(api::with_link(call.json(Value::Array(items)), &link))
+}
+
+pub(crate) async fn show_revision(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    url_or_id: String,
+    revision_id: Option<String>,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "message": "page not found" }),
+        )));
+    };
+    check_da_single(&call, &ctx, &page, &mut perm).await?;
+
+    let (permission, ver) = match &revision_id {
+        Some(rev_str) => {
+            let num = api::paginate::ruby_to_i(rev_str) as i32;
+            let Some(v) = db::find_version(pool, page.id, num).await? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            ("read_revisions", v)
+        }
+        None => {
+            let Some(v) = db::latest_version(pool, page.id).await? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            ("read", v)
+        }
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.wiki_page(page.id), me, permission))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let include_content = if call.params.has("summary") {
+        !call.params.boolean("summary")
+    } else {
+        true
+    };
+    let latest = db::latest_version(pool, page.id).await?.and_then(|v| v.number);
+    let raw = ver.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
+    let model = decode_version_yaml(raw)?;
+    let user_ids = model.user_id.into_iter().collect();
+    let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
+    let has_brand = if include_content {
+        has_mobile_brand_overrides(&call, &ctx).await?
+    } else {
+        false
+    };
+    let body = perm
+        .ask(|p| {
+            build_revision_json(
+                &call,
+                &ctx,
+                &ver,
+                &model,
+                include_content,
+                latest,
+                p,
+                &rows,
+                has_brand,
+            )
+        })
+        .await??;
+    Ok(call.json(body))
+}
+
+pub(crate) async fn revert(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    url_or_id: String,
+    revision_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "message": "page not found" }),
+        )));
+    };
+    check_da_single(&call, &ctx, &page, &mut perm).await?;
+    if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
+        return Err(Fallback("master course child content revert"));
+    }
+
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
+    let allowed = perm
+        .ask(|p| {
+            let wp = p.wiki_page(page.id);
+            p.grants(wp, me, "read_revisions") && p.grants(wp, me, "update")
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let rev_num = api::paginate::ruby_to_i(&revision_id) as i32;
+    let Some(ver) = db::find_version(pool, page.id, rev_num).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let raw = ver.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
+    let rev_model = decode_version_yaml(raw)?;
+    let rev_title = rev_model.title.as_deref().unwrap_or("");
+    let rev_url = url_for_title(rev_title).ok_or(Fallback("non-trivial Stringex to_url"))?;
+    let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let existing_urls =
+        db::existing_urls_with_prefix(&mut tx, ctx.context_type(), ctx.id(), &rev_url, Some(page.id))
+            .await?;
+    let final_url = if existing_urls.iter().any(|u| u == &rev_url) {
+        let mut n = 2u32;
+        loop {
+            let cand = format!("{rev_url}-{n}");
+            if !existing_urls.iter().any(|u| u == &cand) {
+                break cand;
+            }
+            n += 1;
+        }
+    } else {
+        rev_url
+    };
+
+    let title_changed = page.title.as_deref() != Some(rev_title);
+    let body_changed = page.body.as_deref() != rev_model.body.as_deref();
+    let revised_at = if title_changed || body_changed || page.revised_at.is_none() {
+        Some(now)
+    } else {
+        page.revised_at
+    };
+
+    let mut saved = db::update_wiki_page(
+        &mut tx,
+        &UpdateWikiPage {
+            id: page.id,
+            title: rev_title,
+            url: &final_url,
+            body: rev_model.body.as_deref(),
+            workflow_state: &page.workflow_state,
+            user_id: me_id.or(page.user_id),
+            editing_roles: page.editing_roles.as_deref(),
+            revised_at,
+            todo_date: page.todo_date,
+            publish_at: page.publish_at,
+            now,
+        },
+    )
+    .await?;
+
+    if title_changed {
+        let lid = db::create_lookup(
+            &mut tx,
+            saved.id,
+            ctx.context_type(),
+            ctx.id(),
+            ctx.root_account_id(),
+            &final_url,
+            now,
+        )
+        .await?;
+        saved.current_lookup_id = Some(lid);
+    }
+
+    let worth_versioning = title_changed
+        || body_changed
+        || page.url.as_deref() != Some(final_url.as_str())
+        || page.revised_at != revised_at;
+    let new_ver = if worth_versioning {
+        let yaml = encode_version_yaml(&saved);
+        db::insert_version(&mut tx, saved.id, &yaml, now).await?
+    } else {
+        db::latest_version(pool, saved.id)
+            .await?
+            .ok_or(Fallback("missing latest version"))?
+    };
+
+    db::touch_wiki_and_context(&mut tx, wiki.id, ctx.context_type(), ctx.id(), now).await?;
+    tx.commit().await?;
+
+    let raw = new_ver.yaml.as_deref().ok_or(Fallback("empty version yaml"))?;
+    let model = decode_version_yaml(raw)?;
+    let user_ids = model.user_id.into_iter().collect();
+    let rows = load_serializer_rows(&call, &ctx, user_ids).await?;
+    let has_brand = has_mobile_brand_overrides(&call, &ctx).await?;
+    let body = perm
+        .ask(|p| {
+            build_revision_json(
+                &call,
+                &ctx,
+                &new_ver,
+                &model,
+                true,
+                new_ver.number,
+                p,
+                &rows,
+                has_brand,
+            )
+        })
+        .await??;
+    Ok(call.json(body))
+}
+
+// ============================================================================
+// GET /api/v1/{courses,groups}/:id/page_title_availability
+// ============================================================================
+
+pub(crate) async fn check_title_availability(
+    call: Call,
+    kind: ContextKind,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, kind, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    if !permanent_links {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let (can_read, read_as_admin) = perm
+        .ask(|p| {
+            let can_read = p.grants(p.wiki(wiki.id), me, "read");
+            let rad = ctx.course().is_some_and(|c| {
+                p.grants(&p.facts.courses[&canvas_policy::ids::CourseId(c.id)], me, "read_as_admin")
+            });
+            (can_read, rad)
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+    if !is_pages_tab_enabled(&ctx, read_as_admin)? {
+        return Ok(tab_disabled_response(&call, &ctx));
+    }
+    let Some(title) = call.params.get("title").filter(|t| !t.trim().is_empty()) else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": [{ "message": "title is missing" }] }),
+        )));
+    };
+    let exclude_id = call
+        .params
+        .get("current_page_id")
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.parse::<i64>().map_err(|_| Fallback("non-numeric current_page_id")))
+        .transpose()?;
+    let pool = call.ctx.app.db.default_pool();
+    let conflict = db::check_title_conflict(pool, wiki.id, title, exclude_id).await?;
+    Ok(call.json(json!({ "conflict": conflict })))
+}
+
+// ============================================================================
+// POST /api/v1/courses/:course_id/pages/:url_or_id/accessibility/scan
+// ============================================================================
+
+pub(crate) async fn accessibility_scan(
+    call: Call,
+    raw_id: String,
+    url_or_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    let ctx = match load_context(&call, ContextKind::Course, &raw_id, lang.as_deref()).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    let course = ctx.course().unwrap();
+    let wiki = ensure_wiki(&call, &ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[]).await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+    let Some(page) = find_wiki_page(pool, wiki.id, &url_or_id, permanent_links).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "message": "page not found" }),
+        )));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let can_manage = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&canvas_policy::ids::CourseId(course.id)];
+            GRANULAR_MANAGE_COURSE_CONTENT
+                .iter()
+                .any(|r| p.grants(c, me, r))
+        })
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+
+    // @context.a11y_checker_enabled?
+    let acct_a11y = perm
+        .feature_enabled(ContextRef::Account(course.account_id), "a11y_checker")
+        .await?;
+    let eap = perm
+        .feature_enabled(ContextRef::Course(course.id), "a11y_checker_eap")
+        .await?;
+    let ga1 = perm
+        .feature_enabled(ContextRef::Account(course.account_id), "a11y_checker_ga1")
+        .await?;
+    if !((acct_a11y && eap) || ga1) {
+        return Ok(unauthorized(&call));
+    }
+
+    let body_html = page.body.as_deref().unwrap_or("");
+    let now = call.ctx.clock.now_naive();
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let scan = db::upsert_page_a11y_scan(&mut tx, course.id, course.root_account_id, &page, now).await?;
+
+    let (final_scan, issues) = if body_html.len() > MAX_A11Y_HTML_SIZE {
+        let msg = "This content is too large to check. HTML body must not be greater than 125 KB.";
+        let s = db::finish_page_a11y_scan(&mut tx, scan.id, "failed", 0, Some(msg), now).await?;
+        (s, vec![])
+    } else {
+        let checked = canvas_a11y::check_content(body_html)
+            .map_err(|canvas_a11y::Unsupported(why)| Fallback(why))?;
+        db::delete_rescannable_issues(&mut tx, scan.id).await?;
+        let ga2 = perm
+            .feature_enabled(ContextRef::Account(perm.site_admin), "a11y_checker_ga2_features")
+            .await?;
+        if ga2 && !checked.is_empty() {
+            let limit: i64 = canvas_db::settings::get(pool, "a11y_checker_course_issue_limit")
+                .await?
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(2500);
+            let active = db::count_active_course_a11y_issues(&mut tx, course.id).await?;
+            if active + (checked.len() as i64) > limit {
+                let s = db::finish_page_a11y_scan(
+                    &mut tx,
+                    scan.id,
+                    "failed",
+                    0,
+                    Some("issue_limit_reached"),
+                    now,
+                )
+                .await?;
+                tx.commit().await?;
+                return Ok(call.json(a11y_scan_json(&s, &page, &[])?));
+            }
+        }
+        for iss in &checked {
+            let meta = json!({ "element": iss.element, "form": iss.form }).to_string();
+            db::insert_page_a11y_issue(
+                &mut tx,
+                scan.id,
+                course.id,
+                course.root_account_id,
+                page.id,
+                iss.rule_id,
+                &iss.path,
+                &meta,
+                now,
+            )
+            .await?;
+        }
+        let s = db::finish_page_a11y_scan(
+            &mut tx,
+            scan.id,
+            "completed",
+            checked.len() as i32,
+            None,
+            now,
+        )
+        .await?;
+        let active_issues = db::list_active_scan_issues(&mut tx, scan.id).await?;
+        (s, active_issues)
+    };
+
+    tx.commit().await?;
+    Ok(call.json(a11y_scan_json(&final_scan, &page, &issues)?))
+}
+
+fn a11y_scan_json(
+    scan: &db::A11yScanRow,
+    page: &WikiPageRow,
+    issues: &[db::A11yIssueRow],
+) -> Result<Value, Fallback> {
+    let completed = scan.workflow_state == "completed";
+    let mut issue_vals = Vec::new();
+    if completed {
+        for iss in issues {
+            let meta: Value =
+                serde_json::from_str(&iss.metadata).map_err(|_| Fallback("a11y issue metadata"))?;
+            let rule = a11y_rules::RULES.iter().find(|r| r.id == iss.rule_type);
+            let why = match rule.and_then(|r| r.why.as_ref()) {
+                None => Value::Null,
+                Some(a11y_rules::Text::One(s)) => json!(s),
+                Some(a11y_rules::Text::Many(v)) => json!(v),
+            };
+            issue_vals.push(json!({
+                "id": iss.id,
+                "rule_id": iss.rule_type,
+                "element": meta.get("element").cloned().unwrap_or(Value::Null),
+                "display_name": rule.and_then(|r| r.display_name),
+                "message": rule.and_then(|r| r.message),
+                "why": why,
+                "path": iss.node_path,
+                "issue_url": rule.and_then(|r| r.link),
+                "form": meta.get("form").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
+    let mut h = Map::new();
+    h.insert("id".into(), json!(scan.id));
+    h.insert("resource_id".into(), json!(page.id));
+    h.insert("resource_type".into(), json!("WikiPage"));
+    h.insert("resource_name".into(), json!(scan.resource_name));
+    h.insert("resource_workflow_state".into(), json!(scan.resource_workflow_state));
+    h.insert(
+        "resource_updated_at".into(),
+        json!(scan.resource_updated_at.map(iso8601).unwrap_or_default()),
+    );
+    h.insert(
+        "resource_url".into(),
+        json!(format!("/courses/{}/pages/{}", scan.course_id, page.id)),
+    );
+    h.insert(
+        "resource_scan_path".into(),
+        json!(format!(
+            "/api/v1/courses/{}/pages/{}/accessibility/scan",
+            scan.course_id, page.id
+        )),
+    );
+    h.insert("workflow_state".into(), json!(scan.workflow_state));
+    h.insert(
+        "error_message".into(),
+        json!(scan.error_message.as_deref().unwrap_or("")),
+    );
+    h.insert("issue_count".into(), json!(if completed { scan.issue_count } else { 0 }));
+    h.insert("issues".into(), Value::Array(issue_vals));
+    Ok(Value::Object(h))
+}
+
+// ============================================================================
+// Helpers
+// ============================================================================
+
+async fn check_da_single(
+    call: &Call,
+    ctx: &PageContext,
+    page: &WikiPageRow,
+    perm: &mut WikiPerm<'_>,
+) -> Result<(), Fallback> {
+    let Some(c) = ctx.course() else {
+        return Ok(());
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let has_da = page.only_visible_to_overrides
+        || page.assignment_id.is_some()
+        || db::page_has_active_overrides(pool, page.id).await?;
+    if !has_da {
+        return Ok(());
+    }
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let is_teacher_or_pub = perm
+        .ask(|p| {
+            let cp = &p.facts.courses[&canvas_policy::ids::CourseId(c.id)];
+            let enrolled = me.is_some_and(|u| {
+                p.facts
+                    .enrollments
+                    .iter()
+                    .any(|e| e.course == cp.id && e.user == u && !e.deleted())
+            });
+            if !enrolled {
+                return true;
+            }
+            [
+                "read_as_admin",
+                "manage_grades",
+                "manage_assignments_add",
+                "manage_assignments_edit",
+                "manage_assignments_delete",
+                "manage_course_content_add",
+                "manage_course_content_edit",
+                "manage_course_content_delete",
+            ]
+            .iter()
+            .any(|r| p.grants(cp, me, r))
+        })
+        .await?;
+    if !is_teacher_or_pub {
+        return Err(Fallback("differentiated assignments visibility"));
+    }
+    Ok(())
+}
+
+async fn render_single_page(
+    call: &Call,
+    ctx: &PageContext,
+    wiki: &WikiRow,
+    page: &WikiPageRow,
+    perm: &mut WikiPerm<'_>,
+    use_block_editor: bool,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    if ctx.conditional_release() && page.assignment_id.is_some() {
+        return Err(Fallback("wiki_page assignment_json"));
+    }
+    if !db::pages_with_module_tags(pool, &[page.id]).await?.is_empty() {
+        return Err(Fallback("context_module_action read"));
+    }
+    if use_block_editor && perm.horizon_block_content_editor(ctx).await? {
+        if !db::pages_with_external_refs(pool, &[page.id]).await?.is_empty() {
+            return Err(Fallback("horizon external_content_reference"));
+        }
+    }
+    let bce_enabled = perm.block_content_editor_enabled(ctx).await?;
+    let be_flag = perm
+        .feature_enabled(ContextRef::Account(ctx.account_id()), "block_editor")
+        .await?;
+    let permanent_links = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "permanent_page_links")
+        .await?;
+
+    let lookup_slug = if permanent_links {
+        if let Some(lid) = page.current_lookup_id {
+            db::lookup_slugs(pool, &[lid]).await?.pop().map(|(_, s)| s)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let be = if bce_enabled || be_flag {
+        db::find_block_editors(pool, &[page.id]).await?.pop()
+    } else {
+        None
+    };
+
+    let user_ids = page.user_id.into_iter().collect();
+    let rows = load_serializer_rows(call, ctx, user_ids).await?;
+    let has_brand = has_mobile_brand_overrides(call, ctx).await?;
+    let opts = PageJsonOpts {
+        include_body: true,
+        block_editor_flag: be_flag,
+        block_content_editor_enabled: bce_enabled,
+        permanent_page_links: permanent_links,
+        has_brand_overrides: has_brand,
+    };
+    let body = perm
+        .ask(|p| {
+            build_wiki_page_json(
+                call,
+                ctx,
+                wiki,
+                page,
+                lookup_slug.as_deref(),
+                be.as_ref(),
+                p,
+                &rows,
+                opts,
+            )
+        })
+        .await??;
+    Ok(call.json(body))
+}
+
+fn ends_with_dash_digits(s: &str) -> bool {
+    let Some(pos) = s.rfind('-') else {
+        return false;
+    };
+    let tail = &s[pos + 1..];
+    !tail.is_empty() && tail.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn param_to_json(p: &Param) -> Value {
+    match p {
+        Param::Null => Value::Null,
+        Param::Bool(b) => Value::Bool(*b),
+        Param::Str(s) => Value::String(s.clone()),
+        Param::Num(s) => serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone())),
+        Param::List(items) => Value::Array(items.iter().map(param_to_json).collect()),
+        Param::Hash(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), param_to_json(v)))
+                .collect(),
+        ),
+    }
+}
