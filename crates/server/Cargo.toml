@@ -13,6 +13,7 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 canvas-core = { path = "../core" }
 canvas-db = { path = "../db" }
 canvas-flags = { path = "../flags" }
+canvas-jobs = { path = "../jobs" }
 canvas-web = { path = "../web" }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tracing = "0.1"
