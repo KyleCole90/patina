@@ -250,21 +250,15 @@ pub async fn sections(pool: &PgPool, ids: &[i64]) -> Result<Vec<Section>, sqlx::
         .await
 }
 
-/// `course.active_course_sections.order(best_unicode_collation_key("name"), :id)`,
-/// optionally `search_by_attribute(:name, term)`.
-pub async fn active_sections(
-    pool: &PgPool,
-    course_id: i64,
-    search: Option<&str>,
-) -> Result<Vec<Section>, sqlx::Error> {
+/// `course.active_course_sections.order(best_unicode_collation_key("name"), :id)`.
+/// English picks the root ICU collation (`Canvas::ICU.choose_pg12_collation`).
+pub async fn active_sections(pool: &PgPool, course_id: i64) -> Result<Vec<Section>, sqlx::Error> {
     sqlx::query_as(&format!(
         "SELECT {SECTION_COLUMNS} FROM public.course_sections
          WHERE course_id = $1 AND workflow_state = 'active'
-           AND ($2::text IS NULL OR LOWER(name) LIKE '%' || LOWER($2) || '%')
-         ORDER BY CAST(LOWER(replace(name, '\\', '\\\\')) AS bytea), id"
+         ORDER BY (name COLLATE public.\"und-u-kn-true\"), id"
     ))
     .bind(course_id)
-    .bind(search)
     .fetch_all(pool)
     .await
 }
@@ -299,12 +293,13 @@ pub struct Course {
     pub workflow_state: String,
     pub grading_standard_id: Option<i64>,
     pub settings: Option<String>,
+    pub locale: Option<String>,
 }
 
 pub async fn courses(pool: &PgPool, ids: &[i64]) -> Result<Vec<Course>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, account_id, root_account_id, sis_source_id, integration_id, workflow_state,
-                grading_standard_id, settings
+                grading_standard_id, settings, locale
          FROM public.courses WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -320,6 +315,7 @@ pub struct Account {
     pub allowed_services: Option<String>,
     pub grading_standard_id: Option<i64>,
     pub settings: Option<String>,
+    pub default_locale: Option<String>,
 }
 
 /// The accounts and every ancestor.
@@ -328,7 +324,8 @@ pub async fn accounts_with_chain(pool: &PgPool, ids: &[i64]) -> Result<Vec<Accou
         "WITH RECURSIVE chain AS (
            SELECT * FROM public.accounts WHERE id = ANY($1)
            UNION SELECT a.* FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id)
-         SELECT id, parent_account_id, sis_source_id, allowed_services, grading_standard_id, settings FROM chain",
+         SELECT id, parent_account_id, sis_source_id, allowed_services, grading_standard_id, settings, default_locale
+         FROM chain",
     )
     .bind(ids)
     .fetch_all(pool)
@@ -368,8 +365,9 @@ pub async fn course_scores(pool: &PgPool, enrollment_ids: &[i64]) -> Result<Vec<
     .await
 }
 
-/// Active group memberships of `user_ids` in the course's active groups:
-/// `(user_id, group_id)` in membership id order.
+/// `GroupMembership.active_for_context_and_users(course, users)`:
+/// `(user_id, group_id)` in membership id order. Like Rails, it matches
+/// `groups.context_id` without the context type.
 pub async fn course_group_memberships(
     pool: &PgPool,
     course_id: i64,
@@ -378,9 +376,137 @@ pub async fn course_group_memberships(
     sqlx::query_as(
         "SELECT gm.user_id, gm.group_id FROM public.group_memberships gm
          JOIN public.groups g ON g.id = gm.group_id
-         WHERE g.context_type = 'Course' AND g.context_id = $1 AND g.workflow_state <> 'deleted'
-           AND gm.workflow_state = 'accepted' AND gm.user_id = ANY($2)
+         WHERE g.context_id = $1 AND g.workflow_state = 'available'
+           AND gm.workflow_state <> 'deleted' AND gm.user_id = ANY($2)
          ORDER BY gm.id",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `CoursesController#users`' `user_ids_with_diff_tags`: users with an
+/// accepted membership in a live non-collaborative group of the course.
+pub async fn users_with_differentiation_tags(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT gm.user_id FROM public.group_memberships gm
+         JOIN public.groups g ON g.id = gm.group_id
+         WHERE g.context_type = 'Course' AND g.context_id = $1 AND g.non_collaborative
+           AND gm.workflow_state = 'accepted' AND g.workflow_state <> 'deleted' AND gm.user_id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Which course users `Course#users_visible_to` keeps, by the viewer's
+/// enrollment visibility level.
+#[derive(Clone, Debug)]
+pub enum Visibility {
+    Full,
+    Sections(Vec<i64>),
+    SectionsLimited(Vec<i64>),
+    Limited,
+    /// Only these users (the viewer and whom they observe).
+    Restricted(Vec<i64>),
+}
+
+/// Which enrollments make a user part of the roster.
+#[derive(Clone, Copy, Debug)]
+pub enum Roster {
+    /// `users`: every live enrollment (`include_priors`).
+    All,
+    /// `all_current_users`: inactive included.
+    AllCurrent,
+    /// `current_users`
+    Current,
+}
+
+pub struct RosterQuery<'a> {
+    pub course_id: i64,
+    pub roster: Roster,
+    pub visibility: &'a Visibility,
+    /// `enrollment_state` param.
+    pub states: Option<&'a [String]>,
+    /// Validated `enrollment_type` param.
+    pub types: Option<&'a [String]>,
+    pub user_ids: Option<&'a [i64]>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+/// `UserSearch.scope_for(course, searcher, params)` with the default sort,
+/// paginated: user ids in `order_by_sortable_name` order.
+pub async fn roster_page(pool: &PgPool, q: &RosterQuery<'_>) -> Result<Vec<i64>, sqlx::Error> {
+    let roster = match q.roster {
+        Roster::All => "TRUE",
+        Roster::AllCurrent => "e.workflow_state NOT IN ('rejected', 'completed', 'deleted')",
+        Roster::Current => "e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
+    };
+    const LIMITED: &str = "e.type IN ('StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment', 'StudentViewEnrollment')";
+    let (vis, ids): (String, Vec<i64>) = match q.visibility {
+        Visibility::Full => ("TRUE".into(), vec![]),
+        Visibility::Sections(s) => ("e.course_section_id = ANY($5)".into(), s.clone()),
+        Visibility::SectionsLimited(s) => (format!("e.course_section_id = ANY($5) AND {LIMITED}"), s.clone()),
+        Visibility::Limited => (LIMITED.into(), vec![]),
+        Visibility::Restricted(u) => ("e.user_id = ANY($5)".into(), u.clone()),
+    };
+    sqlx::query_scalar(&format!(
+        "SELECT u.id FROM public.users u
+         WHERE u.id IN (
+           SELECT e.user_id FROM public.enrollments e
+           WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' AND {roster}
+             AND ($2::text[] IS NULL OR e.workflow_state = ANY($2))
+             AND ($3::text[] IS NULL OR e.type = ANY($3))
+             AND ($5::int8[] IS NOT NULL) AND {vis})
+           AND ($4::int8[] IS NULL OR u.id = ANY($4))
+         ORDER BY (u.sortable_name COLLATE public.\"und-u-kn-true\"), u.id
+         LIMIT $6 OFFSET $7"
+    ))
+    .bind(q.course_id)
+    .bind(q.states)
+    .bind(q.types)
+    .bind(q.user_ids)
+    .bind(&ids)
+    .bind(q.limit)
+    .bind(q.offset)
+    .fetch_all(pool)
+    .await
+}
+
+/// The viewer's enrollments in the course that `section_visibilities_for`
+/// reads: `(section, limit_privileges, type, associated_user, temporary,
+/// date state)`, workflow not deleted, rejected or inactive.
+pub async fn visibilities(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<(i64, bool, String, Option<i64>, bool, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.course_section_id, e.limit_privileges_to_course_section, e.type, e.associated_user_id,
+                e.temporary_enrollment_source_user_id IS NOT NULL, st.state
+         FROM public.enrollments e LEFT JOIN public.enrollment_states st ON st.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `@context.enrollments.where.not(workflow_state: %w[invited creation_pending
+/// rejected]).where(user_id:).distinct.pluck(:user_id)`
+pub async fn confirmed_user_ids(pool: &PgPool, course_id: i64, user_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments
+         WHERE course_id = $1 AND workflow_state <> 'deleted' AND user_id = ANY($2)
+           AND workflow_state NOT IN ('invited', 'creation_pending', 'rejected')",
     )
     .bind(course_id)
     .bind(user_ids)
