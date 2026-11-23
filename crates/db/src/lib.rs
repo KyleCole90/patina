@@ -26,6 +26,7 @@ pub mod users;
 pub use config::DbConfig;
 pub use shards::{Shard, Shards, default_shard_id};
 pub use sqlx::{Error, PgPool};
+pub use sqlx::PgConnection;
 
 /// `connection.verify!`: one round trip.
 pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
