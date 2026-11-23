@@ -1,0 +1,33 @@
+{
+  "_doc": "The bench endpoint mix. weight = requests to this template in rust/oracle/traffic/ from spec files with check-suite examples (rust/bench/mix/templates.tsv), except the GraphQL split, which README.md explains. Placeholders are filled per request from the seed fixtures; see k6/lib.js.",
+  "endpoints": [
+    {"name": "release_notes_unread",  "role": "student", "method": "GET",  "path": "/api/v1/release_notes/unread_count", "weight": 9209},
+    {"name": "graphql_course_work",   "role": "student", "method": "POST", "path": "/api/graphql", "weight": 8850, "graphql": true,
+     "body": {"query": "query BenchCourseWork($courseId: ID!) { course(id: $courseId) { name assignmentGroupsConnection { nodes { name assignmentsConnection { nodes { _id name dueAt pointsPossible submissionsConnection { nodes { grade score submittedAt state } } } } } } } }", "variables": {"courseId": "{course}"}}},
+    {"name": "conversations_unread",  "role": "student", "method": "GET",  "path": "/api/v1/conversations/unread_count", "weight": 7578},
+    {"name": "content_shares_unread", "role": "teacher", "method": "GET",  "path": "/api/v1/users/self/content_shares/unread_count", "weight": 5852},
+    {"name": "planner_items",         "role": "student", "method": "GET",  "path": "/api/v1/planner/items?start_date={start_date}&end_date={end_date}&per_page=50", "weight": 2695},
+    {"name": "calendar_events",       "role": "student", "method": "GET",  "path": "/api/v1/calendar_events?type=assignment&context_codes[]=course_{course}&start_date={start_date}&end_date={end_date}&per_page=50", "weight": 2552},
+    {"name": "course_sections",       "role": "teacher", "method": "GET",  "path": "/api/v1/courses/{course}/sections", "weight": 1448},
+    {"name": "assignment_groups",     "role": "student", "method": "GET",  "path": "/api/v1/courses/{course}/assignment_groups?include[]=assignments&include[]=submission", "weight": 1219},
+    {"name": "course_users",          "role": "teacher", "method": "GET",  "path": "/api/v1/courses/{course}/users?include[]=enrollments&per_page=50", "weight": 1146},
+    {"name": "gradebook",             "role": "teacher", "method": "GET",  "path": "/courses/{course}/gradebook", "weight": 993},
+    {"name": "modules_page",          "role": "student", "method": "GET",  "path": "/courses/{course}/modules", "weight": 957},
+    {"name": "gradebook_submissions", "role": "teacher", "method": "GET",  "path": "/api/v1/courses/{course}/students/submissions?student_ids[]=all&per_page=100", "weight": 895},
+    {"name": "dashboard",             "role": "student", "method": "GET",  "path": "/", "weight": 714},
+    {"name": "dashboard_cards",       "role": "student", "method": "GET",  "path": "/api/v1/dashboard/dashboard_cards", "weight": 594},
+    {"name": "course_home",           "role": "student", "method": "GET",  "path": "/courses/{course}", "weight": 538},
+    {"name": "assignment_page",       "role": "student", "method": "GET",  "path": "/courses/{course}/assignments/{assignment}", "weight": 391},
+    {"name": "discussion_page",       "role": "student", "method": "GET",  "path": "/courses/{course}/discussion_topics/{topic}", "weight": 355},
+    {"name": "modules_api",           "role": "student", "method": "GET",  "path": "/api/v1/courses/{course}/modules?include[]=items", "weight": 329},
+    {"name": "pages_api",             "role": "teacher", "method": "GET",  "path": "/api/v1/courses/{course}/pages", "weight": 307},
+    {"name": "create_discussion_entry", "role": "student", "method": "POST", "path": "/api/graphql", "weight": 300, "graphql": true,
+     "body": {"query": "mutation BenchCreateEntry($topicId: ID!, $message: String!) { createDiscussionEntry(input: {discussionTopicId: $topicId, message: $message}) { discussionEntry { _id } errors { message } } }", "variables": {"topicId": "{topic}", "message": "<p>bench reply {n}</p>"}}},
+    {"name": "assignments_index",     "role": "student", "method": "GET",  "path": "/courses/{course}/assignments", "weight": 232},
+    {"name": "grade_submission",      "role": "teacher", "method": "PUT",  "path": "/api/v1/courses/{course}/assignments/{assignment}/submissions/{student}", "weight": 190,
+     "form": {"submission[posted_grade]": "{grade}"}},
+    {"name": "course_enrollments",    "role": "admin",   "method": "GET",  "path": "/api/v1/courses/{course}/enrollments?per_page=50", "weight": 123},
+    {"name": "account_users",         "role": "admin",   "method": "GET",  "path": "/api/v1/accounts/{account}/users?per_page=50", "weight": 108},
+    {"name": "discussion_topics_api", "role": "student", "method": "GET",  "path": "/api/v1/courses/{course}/discussion_topics", "weight": 108}
+  ]
+}
