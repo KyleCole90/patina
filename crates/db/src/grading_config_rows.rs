@@ -455,3 +455,306 @@ pub async fn nullify_account_defaults(pool: &PgPool, standard: i64) -> Result<()
         .await
         .map(drop)
 }
+
+/// `course.grading_period_groups.any? { workflow_state == 'active' }`
+pub async fn course_has_active_group(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.grading_period_groups
+         WHERE course_id = $1 AND workflow_state = 'active')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The active `grading_period_group` linked from an enrollment term, if any.
+pub async fn term_active_group(pool: &PgPool, term_id: i64) -> Result<Option<Group>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT g.id, g.course_id, g.account_id, g.created_at, g.workflow_state, g.title,
+                g.weighted, g.display_totals_for_all_grading_periods
+         FROM public.enrollment_terms et
+           JOIN public.grading_period_groups g ON g.id = et.grading_period_group_id
+         WHERE et.id = $1 AND g.workflow_state = 'active'"
+    ))
+    .bind(term_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn group_active(pool: &PgPool, id: i64) -> Result<Option<Group>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {GROUP_COLS} FROM public.grading_period_groups WHERE id = $1 AND workflow_state = 'active'"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn group_term_ids(pool: &PgPool, group_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.enrollment_terms WHERE grading_period_group_id = $1")
+        .bind(group_id)
+        .fetch_all(pool)
+        .await
+}
+
+/// Active enrollment terms in `root_account_id` matching `ids`.
+pub async fn active_terms_in_account(pool: &PgPool, root_account_id: i64, ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT id FROM public.enrollment_terms
+         WHERE root_account_id = $1 AND workflow_state != 'deleted' AND id = ANY($2)",
+    )
+    .bind(root_account_id)
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// True if any non-deleted course lives in any of `term_ids`.
+pub async fn terms_have_active_courses(pool: &PgPool, term_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    if term_ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.courses
+         WHERE enrollment_term_id = ANY($1) AND workflow_state != 'deleted')",
+    )
+    .bind(term_ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// True if a course has active student enrollments, assignments, or scores that
+/// would require `recompute_student_scores` or `SubmissionLifecycleManager`.
+pub async fn course_has_score_deps(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.enrollments
+           WHERE course_id = $1 AND workflow_state != 'deleted'
+             AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+         ) OR EXISTS (
+           SELECT 1 FROM public.assignments
+           WHERE context_type = 'Course' AND context_id = $1 AND workflow_state != 'deleted'
+         ) OR EXISTS (
+           SELECT 1 FROM public.submissions
+           WHERE course_id = $1 AND workflow_state != 'deleted'
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn group_has_scores(pool: &PgPool, group_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.scores s
+             JOIN public.grading_periods gp ON gp.id = s.grading_period_id
+           WHERE gp.grading_period_group_id = $1 AND gp.workflow_state = 'active'
+             AND s.workflow_state = 'active'
+         )",
+    )
+    .bind(group_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn period_has_scores(pool: &PgPool, period_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.scores
+           WHERE grading_period_id = $1 AND workflow_state = 'active'
+         )",
+    )
+    .bind(period_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn insert_group(
+    conn: &mut sqlx::PgConnection,
+    account_id: i64,
+    title: Option<&str>,
+    weighted: Option<bool>,
+    display_totals: bool,
+    now: NaiveDateTime,
+) -> Result<Group, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO public.grading_period_groups
+           (account_id, root_account_id, title, weighted, display_totals_for_all_grading_periods,
+            workflow_state, created_at, updated_at)
+         VALUES ($1, $1, $2, $3, $4, 'active', $5, $5)
+         RETURNING {GROUP_COLS}"
+    ))
+    .bind(account_id)
+    .bind(title)
+    .bind(weighted)
+    .bind(display_totals)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn update_group(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    title: Option<&str>,
+    weighted: Option<bool>,
+    display_totals: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.grading_period_groups
+         SET title = $2, weighted = $3, display_totals_for_all_grading_periods = $4, updated_at = $5
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(weighted)
+    .bind(display_totals)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn set_group_terms(
+    conn: &mut sqlx::PgConnection,
+    group_id: i64,
+    removed: &[i64],
+    added: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if !removed.is_empty() {
+        sqlx::query(
+            "UPDATE public.enrollment_terms
+             SET grading_period_group_id = NULL, updated_at = $2
+             WHERE id = ANY($1) AND grading_period_group_id = $3",
+        )
+        .bind(removed)
+        .bind(now)
+        .bind(group_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if !added.is_empty() {
+        sqlx::query(
+            "UPDATE public.enrollment_terms
+             SET grading_period_group_id = $1, updated_at = $2
+             WHERE id = ANY($3)",
+        )
+        .bind(group_id)
+        .bind(now)
+        .bind(added)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn soft_delete_group(conn: &mut sqlx::PgConnection, group_id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.grading_period_groups SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+    )
+    .bind(group_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE public.grading_periods
+         SET workflow_state = 'deleted', updated_at = $2
+         WHERE grading_period_group_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(group_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query(
+        "UPDATE public.enrollment_terms
+         SET grading_period_group_id = NULL, updated_at = $2
+         WHERE grading_period_group_id = $1",
+    )
+    .bind(group_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn insert_period(
+    conn: &mut sqlx::PgConnection,
+    group_id: i64,
+    root_account_id: Option<i64>,
+    title: &str,
+    start_date: NaiveDateTime,
+    end_date: NaiveDateTime,
+    close_date: NaiveDateTime,
+    weight: Option<f64>,
+    now: NaiveDateTime,
+) -> Result<Period, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO public.grading_periods
+           (grading_period_group_id, root_account_id, title, start_date, end_date, close_date,
+            weight, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', $8, $8)
+         RETURNING {PERIOD_COLS}"
+    ))
+    .bind(group_id)
+    .bind(root_account_id)
+    .bind(title)
+    .bind(start_date)
+    .bind(end_date)
+    .bind(close_date)
+    .bind(weight)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn update_period(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    title: Option<&str>,
+    start_date: NaiveDateTime,
+    end_date: NaiveDateTime,
+    close_date: NaiveDateTime,
+    weight: Option<f64>,
+    now: NaiveDateTime,
+) -> Result<Period, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.grading_periods
+         SET title = $2, start_date = $3, end_date = $4, close_date = $5, weight = $6, updated_at = $7
+         WHERE id = $1
+         RETURNING {PERIOD_COLS}"
+    ))
+    .bind(id)
+    .bind(title)
+    .bind(start_date)
+    .bind(end_date)
+    .bind(close_date)
+    .bind(weight)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn soft_delete_period(conn: &mut sqlx::PgConnection, id: i64, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.grading_periods SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn group_root_account_id(pool: &PgPool, group_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT root_account_id FROM public.grading_period_groups WHERE id = $1")
+        .bind(group_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}

@@ -1,9 +1,10 @@
 //! Route group `grading-config` (rust/docs/route-groups.md): grading
-//! standards and schemes, grading periods and their sets. The JSON reads
-//! and the grading standard writes (form or JSON bodies) are ported; the HTML pages and the
-//! grading period and set writes (which recompute scores) stay on Rails.
+//! standards and schemes, grading periods and their sets, and the grading
+//! standards / account grading settings HTML pages.
 
 mod context;
+mod pages;
+mod period_writes;
 mod periods;
 mod standard_writes;
 mod standards;
@@ -11,7 +12,7 @@ mod standards;
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, patch, post, put};
 
 use self::context::{Meta, Outcome, Which, load_context, not_found};
 use self::standard_writes::ControllerWrite;
@@ -19,12 +20,31 @@ use self::standards::SchemeRead;
 use super::ported;
 use crate::AppState;
 use crate::api::{self, Call, Fallback};
+use crate::page;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/v1/courses/{course_id}/grading_periods", ported(get(course_periods)))
-        .route("/api/v1/courses/{course_id}/grading_periods/{id}", ported(get(course_period)))
-        .route("/api/v1/accounts/{account_id}/grading_period_sets", ported(get(period_sets)))
+        .route(
+            "/api/v1/courses/{course_id}/grading_periods/{id}",
+            ported(get(course_period).put(course_period_update).delete(course_period_destroy)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/grading_periods/{id}",
+            ported(delete(account_period_destroy)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/grading_period_sets",
+            ported(get(period_sets).post(period_sets_create)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/grading_period_sets/{id}",
+            ported(patch(period_sets_update).delete(period_sets_destroy)),
+        )
+        .route(
+            "/api/v1/grading_period_sets/{set_id}/grading_periods/batch_update",
+            ported(patch(period_batch_update)),
+        )
         .route("/api/v1/courses/{course_id}/grading_standards", ported(get(api_course_standards).post(api_course_create)))
         .route("/api/v1/accounts/{account_id}/grading_standards", ported(get(api_account_standards).post(api_account_create)))
         .route(
@@ -35,12 +55,20 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/accounts/{account_id}/grading_standards/{id}",
             ported(get(api_account_standard).put(api_account_update).delete(api_account_destroy)),
         )
-        .route("/courses/{course_id}/grading_standards", ported(get(course_standards).post(course_create)))
+        .route("/courses/{course_id}/grading_standards", ported(get(course_standards_or_page).post(course_create)))
         .route("/courses/{course_id}/grading_standards.json", ported(get(course_standards).post(course_create)))
-        .route("/accounts/{account_id}/grading_standards", ported(get(account_standards).post(account_create)))
+        .route("/accounts/{account_id}/grading_standards", ported(get(account_standards_or_page).post(account_create)))
         .route("/accounts/{account_id}/grading_standards.json", ported(get(account_standards).post(account_create)))
-        .route("/courses/{course_id}/grading_standards/{id}", ported(put(course_update).delete(course_destroy)))
-        .route("/accounts/{account_id}/grading_standards/{id}", ported(put(account_update).delete(account_destroy)))
+        .route("/accounts/{account_id}/grading_settings", ported(get(account_grading_settings_page)))
+        .route("/accounts/{account_id}/grading_settings/{*path}", ported(get(account_grading_settings_subpath)))
+        .route(
+            "/courses/{course_id}/grading_standards/{id}",
+            ported(put(course_update).delete(course_destroy).post(course_method_override)),
+        )
+        .route(
+            "/accounts/{account_id}/grading_standards/{id}",
+            ported(put(account_update).delete(account_destroy).post(account_method_override)),
+        )
         .route("/courses/{course_id}/grading_schemes", ported(get(course_scheme_details)))
         .route("/accounts/{account_id}/grading_schemes", ported(get(account_scheme_details)))
         .route("/courses/{course_id}/grading_scheme_summaries", ported(get(course_scheme_summaries)))
@@ -59,7 +87,12 @@ pub fn routes() -> Router<AppState> {
 enum Action {
     CoursePeriods,
     CoursePeriod,
+    PeriodUpdate,
+    PeriodDestroy,
     PeriodSets,
+    PeriodSetsCreate,
+    PeriodSetsUpdate,
+    PeriodSetsDestroy,
     ApiStandards,
     ApiStandard,
     ControllerIndex,
@@ -68,6 +101,7 @@ enum Action {
     ApiUpdate,
     ApiDestroy,
     ControllerWrite(ControllerWrite),
+    ControllerMethodOverride,
     Archive,
     SchemeUpdate,
 }
@@ -90,7 +124,13 @@ macro_rules! route {
 
 route!(course_periods, Which::Course, Action::CoursePeriods);
 route!(course_period, Which::Course, Action::CoursePeriod);
+route!(course_period_update, Which::Course, Action::PeriodUpdate, serve_json);
+route!(course_period_destroy, Which::Course, Action::PeriodDestroy);
+route!(account_period_destroy, Which::Account, Action::PeriodDestroy);
 route!(period_sets, Which::Account, Action::PeriodSets);
+route!(period_sets_create, Which::Account, Action::PeriodSetsCreate, serve_json);
+route!(period_sets_update, Which::Account, Action::PeriodSetsUpdate, serve_json);
+route!(period_sets_destroy, Which::Account, Action::PeriodSetsDestroy);
 route!(api_course_standards, Which::Course, Action::ApiStandards);
 route!(api_account_standards, Which::Account, Action::ApiStandards);
 route!(api_course_standard, Which::Course, Action::ApiStandard);
@@ -118,10 +158,70 @@ route!(course_update, Which::Course, Action::ControllerWrite(ControllerWrite::Up
 route!(account_update, Which::Account, Action::ControllerWrite(ControllerWrite::Update), serve_json);
 route!(course_destroy, Which::Course, Action::ControllerWrite(ControllerWrite::Destroy), serve_json);
 route!(account_destroy, Which::Account, Action::ControllerWrite(ControllerWrite::Destroy), serve_json);
+route!(course_method_override, Which::Course, Action::ControllerMethodOverride, serve_json);
+route!(account_method_override, Which::Account, Action::ControllerMethodOverride, serve_json);
 route!(course_archive, Which::Course, Action::Archive);
 route!(account_archive, Which::Account, Action::Archive);
 route!(course_scheme_update, Which::Course, Action::SchemeUpdate, serve_json);
 route!(account_scheme_update, Which::Account, Action::SchemeUpdate, serve_json);
+
+async fn account_standards_or_page(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let meta = Meta::read(&req);
+    if meta.wants_json {
+        let params = vec![("account_id".into(), account_id)];
+        api::serve(app, req, move |call| run(call, meta, Which::Account, Action::ControllerIndex, params)).await
+    } else {
+        page::serve(app, req, move |req| pages::account_grading_standards(req, account_id)).await
+    }
+}
+
+async fn course_standards_or_page(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let meta = Meta::read(&req);
+    if meta.wants_json {
+        let params = vec![("course_id".into(), course_id)];
+        api::serve(app, req, move |call| run(call, meta, Which::Course, Action::ControllerIndex, params)).await
+    } else {
+        page::serve(app, req, move |req| pages::course_grading_standards(req, course_id)).await
+    }
+}
+
+async fn account_grading_settings_page(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| pages::account_grading_settings(req, account_id)).await
+}
+
+async fn account_grading_settings_subpath(
+    State(app): State<AppState>,
+    Path((account_id, _path)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| pages::account_grading_settings(req, account_id)).await
+}
+
+async fn period_batch_update(
+    State(app): State<AppState>,
+    Path(set_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        if call.ctx.login.is_none() {
+            return Err(Fallback("anonymous request"));
+        }
+        period_writes::batch_update(&call, &set_id).await
+    })
+    .await
+}
 
 async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(String, String)>) -> Outcome {
     // the HTML-route actions answer JSON only through `respond_to format.json`
@@ -140,7 +240,12 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
     match action {
         Action::CoursePeriods => periods::course_index(&call, &ctx).await,
         Action::CoursePeriod => periods::course_show(&call, &ctx, id.unwrap_or_default()).await,
+        Action::PeriodUpdate => period_writes::period_update(&call, &ctx, id.unwrap_or_default()).await,
+        Action::PeriodDestroy => period_writes::period_destroy(&call, &ctx, id.unwrap_or_default()).await,
         Action::PeriodSets => periods::sets_index(&call, &ctx).await,
+        Action::PeriodSetsCreate => period_writes::sets_create(&call, &ctx).await,
+        Action::PeriodSetsUpdate => period_writes::sets_update(&call, &ctx, id.unwrap_or_default()).await,
+        Action::PeriodSetsDestroy => period_writes::sets_destroy(&call, &ctx, id.unwrap_or_default()).await,
         Action::ApiStandards => standards::api_read(&call, &ctx, None).await,
         Action::ApiStandard => standards::api_read(&call, &ctx, id).await,
         Action::ControllerIndex => standards::controller_index(&call, &meta, &ctx).await,
@@ -149,6 +254,18 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
         Action::ApiUpdate => standard_writes::api_update(&call, &ctx, id.unwrap_or_default()).await,
         Action::ApiDestroy => standard_writes::api_destroy(&call, &ctx, id.unwrap_or_default()).await,
         Action::ControllerWrite(w) => standard_writes::controller_write(&call, &meta, &ctx, w, id).await,
+        Action::ControllerMethodOverride => {
+            let method = call.params.get("_method").map(str::to_ascii_lowercase);
+            match method.as_deref() {
+                Some("put") | Some("patch") => {
+                    standard_writes::controller_write(&call, &meta, &ctx, ControllerWrite::Update, id).await
+                }
+                Some("delete") => {
+                    standard_writes::controller_write(&call, &meta, &ctx, ControllerWrite::Destroy, id).await
+                }
+                _ => Err(Fallback("POST without _method override")),
+            }
+        }
         Action::Archive => standard_writes::archive(&call, &meta, &ctx, id.unwrap_or_default()).await,
         Action::SchemeUpdate => standard_writes::scheme_update(&call, &meta, &ctx, id.unwrap_or_default()).await,
     }

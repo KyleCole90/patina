@@ -10,15 +10,15 @@ use super::context::{Context, Kind, On, Outcome, Perms, render_json_unauthorized
 use crate::api::{self, ApiError, Call, Fallback, Page};
 
 /// `GradingPeriodGroup#rights_status`, in `set_policy` order.
-struct GroupRights {
-    read: bool,
-    update: bool,
-    delete: bool,
-    create: bool,
+pub(super) struct GroupRights {
+    pub read: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub create: bool,
 }
 
 /// `GradingPeriodGroup#set_policy`.
-async fn group_rights(perms: &mut Perms<'_>, g: &Group) -> Result<GroupRights, Fallback> {
+pub(super) async fn group_rights(perms: &mut Perms<'_>, g: &Group) -> Result<GroupRights, Fallback> {
     // `course || root_account`
     let owner = match (g.course_id, g.account_id) {
         (Some(c), _) => On::Course(c),
@@ -37,7 +37,7 @@ async fn group_rights(perms: &mut Perms<'_>, g: &Group) -> Result<GroupRights, F
 
 /// `GradingPeriodSerializer`: every id a string, the period's rights
 /// (read, create, update, delete: its group's).
-fn period_json(p: &Period, g: &GroupRights, now: chrono::NaiveDateTime) -> Result<Value, Fallback> {
+pub(super) fn period_json(p: &Period, g: &GroupRights, now: chrono::NaiveDateTime) -> Result<Value, Fallback> {
     let close = p.close_date.ok_or(Fallback("grading period without a close date"))?;
     let t = |d: chrono::NaiveDateTime| api::json::time(d.and_utc());
     Ok(json!({
@@ -51,6 +51,20 @@ fn period_json(p: &Period, g: &GroupRights, now: chrono::NaiveDateTime) -> Resul
         "permissions": {"read": g.read, "create": g.create, "update": g.update, "delete": g.delete},
         "is_closed": now > close,
     }))
+}
+
+pub(super) fn set_json(g: &Group, periods: Vec<Value>, rights: &GroupRights) -> Value {
+    json!({
+        "id": g.id.to_string(),
+        "title": g.title,
+        "weighted": g.weighted,
+        "display_totals_for_all_grading_periods": g.display_totals_for_all_grading_periods,
+        "account_id": g.account_id.map(|a| a.to_string()),
+        "course_id": g.course_id.map(|c| c.to_string()),
+        "grading_periods": periods,
+        "permissions": {"read": rights.read, "update": rights.update, "delete": rights.delete, "create": rights.create},
+        "created_at": api::json::time(g.created_at.and_utc()),
+    })
 }
 
 /// `Api.jsonapi_meta`'s `pagination` hash for an ordinal page.
