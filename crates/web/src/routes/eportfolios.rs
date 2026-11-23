@@ -5,8 +5,6 @@
 //! `submission`) and `export` (which enqueues `ContentZipper`) fall back to Rails
 //! with named reasons.
 
-use std::cell::Cell;
-
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -15,6 +13,7 @@ use axum::routing::{get, patch, post, put};
 use canvas_core::id::GlobalId;
 use canvas_db::PgPool;
 use canvas_db::eportfolios::{self as store, EportfolioCategoryRow, EportfolioEntryRow, EportfolioRow};
+use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
 use canvas_policy::facts::{Facts, Settings};
 use canvas_policy::ids::{AccountId, UserId};
@@ -26,6 +25,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 use super::ported;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::policy_flags::PolicyFlags;
 use crate::proxy;
 
 pub fn routes() -> Router<AppState> {
@@ -39,14 +39,14 @@ pub fn routes() -> Router<AppState> {
         // EportfoliosController
         .route("/dashboard/eportfolios", ported(get(html_user_index)))
         .route("/eportfolios", ported(post(web_create)))
-        .route("/eportfolios/{id}", ported(get(web_show).put(web_update).delete(web_destroy)))
+        .route("/eportfolios/{id}", ported(get(web_show).put(web_update).delete(web_destroy).post(web_method_override)))
         .route("/eportfolios/{eportfolio_id}/recent_submissions", ported(get(web_recent_submissions)))
         .route("/eportfolios/{eportfolio_id}/export", ported(get(web_export)))
         // EportfolioCategoriesController
         .route("/eportfolios/{eportfolio_id}/categories", ported(get(cat_index).post(cat_create)))
         .route(
             "/eportfolios/{eportfolio_id}/categories/{id}",
-            ported(get(cat_show).put(cat_update).patch(cat_update).delete(cat_destroy)),
+            ported(get(cat_show).put(cat_update).patch(cat_update).delete(cat_destroy).post(cat_method_override)),
         )
         .route(
             "/eportfolios/{eportfolio_id}/categories/{category_id}/pages",
@@ -56,7 +56,7 @@ pub fn routes() -> Router<AppState> {
         .route("/eportfolios/{eportfolio_id}/entries", ported(post(entry_create)))
         .route(
             "/eportfolios/{eportfolio_id}/entries/{id}",
-            ported(patch(entry_update).put(entry_update).delete(entry_destroy)),
+            ported(patch(entry_update).put(entry_update).delete(entry_destroy).post(entry_method_override)),
         )
         .route(
             "/eportfolios/{eportfolio_id}/entries/{entry_id}/submissions/{submission_id}",
@@ -443,6 +443,78 @@ async fn entry_destroy(
     .await
 }
 
+async fn web_method_override(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    let xhr = is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        if call.ctx.login.is_none() {
+            return Ok(web_unauthenticated(&call));
+        }
+        let e = Env::new(&call, false, xhr).await?;
+        match method.as_deref() {
+            Some("put") | Some("patch") => web_update_action(&e, params).await.map(|r| e.finish(r)),
+            Some("delete") => web_destroy_action(&e, params).await.map(|r| e.finish(r)),
+            _ => Err(Fallback("POST without _method override")),
+        }
+    })
+    .await
+}
+
+async fn cat_method_override(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    let xhr = is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        if call.ctx.login.is_none() {
+            return Ok(web_unauthenticated(&call));
+        }
+        let e = Env::new(&call, false, xhr).await?;
+        match method.as_deref() {
+            Some("put") | Some("patch") => cat_update_action(&e, params).await.map(|r| e.finish(r)),
+            Some("delete") => cat_destroy_action(&e, params).await.map(|r| e.finish(r)),
+            _ => Err(Fallback("POST without _method override")),
+        }
+    })
+    .await
+}
+
+async fn entry_method_override(
+    State(app): State<AppState>,
+    Path(params): Path<Vec<(String, String)>>,
+    req: Request,
+) -> Response {
+    if !wants_json(&req) {
+        return fallback_req(app, req, "eportfolio HTML form").await;
+    }
+    let xhr = is_xhr(&req);
+    api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        if call.ctx.login.is_none() {
+            return Ok(web_unauthenticated(&call));
+        }
+        let e = Env::new(&call, false, xhr).await?;
+        match method.as_deref() {
+            Some("put") | Some("patch") => entry_update_action(&e, params).await.map(|r| e.finish(r)),
+            Some("delete") => entry_destroy_action(&e, params).await.map(|r| e.finish(r)),
+            _ => Err(Fallback("POST without _method override")),
+        }
+    })
+    .await
+}
+
 // --- Shared environment & policy evaluation ---
 
 struct Env<'a> {
@@ -515,9 +587,19 @@ impl<'a> Env<'a> {
         };
         let facts = load(self.pool, &scope).await?;
         if let Some(me) = self.me() {
-            let features = NoFlags { registry: &self.call.ctx.app.flags, asked: Cell::new(false) };
-            let policy = Policy::new(&facts, &features, self.now());
-            if policy.fake_student(UserId(me)) {
+            let site_admin_id = canvas_db::accounts::special(self.pool, "site_admin").await?.map(|a| a.id);
+            let fenv = FlagEnv {
+                pool: self.pool,
+                registry: &self.call.ctx.app.flags,
+                site_admin_id,
+                domain_root_account_id: Some(self.call.ctx.domain_root_account.id),
+                local: self.call.ctx.app.test_mode,
+            };
+            let now = self.now();
+            let is_fake = PolicyFlags::new(&self.call.ctx.app.flags)
+                .settle(&fenv, |flags| Policy::new(&facts, flags, now).fake_student(UserId(me)))
+                .await?;
+            if is_fake {
                 return Err(Fallback("student view user"));
             }
         }
@@ -538,30 +620,36 @@ impl<'a> Env<'a> {
             || (roots.contains(&root_id) && self.root_settings.not_false("enable_eportfolios"))
     }
 
-    fn user_grants_right(&self, facts: &Facts, target_user_id: i64, right: &'static str) -> Result<bool, Fallback> {
+    async fn user_grants_right(&self, facts: &Facts, target_user_id: i64, right: &'static str) -> Result<bool, Fallback> {
         let Some(me) = self.me() else {
             return Ok(false);
         };
-        let features = NoFlags { registry: &self.call.ctx.app.flags, asked: Cell::new(false) };
-        let policy = Policy::new(facts, &features, self.now());
         let Some(target) = facts.users.get(&UserId(target_user_id)) else {
             return Ok(false);
         };
-        let granted = policy.grants(target, Some(UserId(me)), right);
-        if features.asked.get() {
-            return Err(Fallback("feature flag in a permission rule"));
-        }
+        let site_admin_id = canvas_db::accounts::special(self.pool, "site_admin").await?.map(|a| a.id);
+        let fenv = FlagEnv {
+            pool: self.pool,
+            registry: &self.call.ctx.app.flags,
+            site_admin_id,
+            domain_root_account_id: Some(self.call.ctx.domain_root_account.id),
+            local: self.call.ctx.app.test_mode,
+        };
+        let now = self.now();
+        let granted = PolicyFlags::new(&self.call.ctx.app.flags)
+            .settle(&fenv, |flags| Policy::new(facts, flags, now).grants(target, Some(UserId(me)), right))
+            .await?;
         Ok(granted)
     }
 
-    fn can_moderate_owner(&self, facts: &Facts, owner_id: i64) -> Result<bool, Fallback> {
+    async fn can_moderate_owner(&self, facts: &Facts, owner_id: i64) -> Result<bool, Fallback> {
         let Some(me) = self.me() else {
             return Ok(false);
         };
         if owner_id == me {
             return Ok(false);
         }
-        self.user_grants_right(facts, owner_id, "moderate_user_content")
+        self.user_grants_right(facts, owner_id, "moderate_user_content").await
     }
 
     async fn can_create_eportfolio(&self, facts: &Facts) -> Result<bool, Fallback> {
@@ -585,7 +673,7 @@ impl<'a> Env<'a> {
         Ok(has_enrollment || has_account)
     }
 
-    fn ep_grants(&self, facts: &Facts, ep: &EportfolioRow, right: &str) -> Result<bool, Fallback> {
+    async fn ep_grants(&self, facts: &Facts, ep: &EportfolioRow, right: &str) -> Result<bool, Fallback> {
         let active = ep.workflow_state != "deleted";
         let deleted = ep.workflow_state == "deleted";
         let spam = is_spam(ep);
@@ -604,7 +692,7 @@ impl<'a> Env<'a> {
                 if ep.public == Some(true) && !spam && enabled {
                     return Ok(true);
                 }
-                if self.can_moderate_owner(facts, ep.user_id)? {
+                if self.can_moderate_owner(facts, ep.user_id).await? {
                     return Ok(true);
                 }
                 // Private portfolio with a session cookie may carry `session[:eportfolio_ids]`
@@ -620,20 +708,20 @@ impl<'a> Env<'a> {
                 if is_owner && enabled {
                     return Ok(true);
                 }
-                self.can_moderate_owner(facts, ep.user_id)
+                self.can_moderate_owner(facts, ep.user_id).await
             }
             "update" | "manage" => Ok(active && is_owner && enabled && !spam),
             "moderate" => {
                 if !active {
                     return Ok(false);
                 }
-                self.can_moderate_owner(facts, ep.user_id)
+                self.can_moderate_owner(facts, ep.user_id).await
             }
             "restore" => {
                 if !active && !deleted {
                     return Ok(false);
                 }
-                self.can_moderate_owner(facts, ep.user_id)
+                self.can_moderate_owner(facts, ep.user_id).await
             }
             _ => Err(Fallback("unknown eportfolio right")),
         }
@@ -642,12 +730,12 @@ impl<'a> Env<'a> {
     async fn ep_permissions_json(&self, facts: &Facts, ep: &EportfolioRow) -> Result<Value, Fallback> {
         Ok(json!({
             "create": self.can_create_eportfolio(facts).await?,
-            "read": self.ep_grants(facts, ep, "read")?,
-            "delete": self.ep_grants(facts, ep, "delete")?,
-            "update": self.ep_grants(facts, ep, "update")?,
-            "manage": self.ep_grants(facts, ep, "manage")?,
-            "moderate": self.ep_grants(facts, ep, "moderate")?,
-            "restore": self.ep_grants(facts, ep, "restore")?,
+            "read": self.ep_grants(facts, ep, "read").await?,
+            "delete": self.ep_grants(facts, ep, "delete").await?,
+            "update": self.ep_grants(facts, ep, "update").await?,
+            "manage": self.ep_grants(facts, ep, "manage").await?,
+            "moderate": self.ep_grants(facts, ep, "moderate").await?,
+            "restore": self.ep_grants(facts, ep, "restore").await?,
         }))
     }
 
@@ -751,7 +839,7 @@ async fn api_index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome
     let me = e.me().expect("require_user");
     let facts = e.load_facts(&[target_uid]).await?;
     let is_self = target_uid == me;
-    if !is_self && !e.user_grants_right(&facts, target_uid, "moderate_user_content")? {
+    if !is_self && !e.user_grants_right(&facts, target_uid, "moderate_user_content").await? {
         return Ok(e.unauthorized());
     }
     let include = e.call.params.array("include");
@@ -772,7 +860,7 @@ async fn api_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
         return Ok(e.call.error(ApiError::NotFound));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "read")? {
+    if !e.ep_grants(&facts, &ep, "read").await? {
         return Ok(e.unauthorized());
     }
     Ok(e.call.json(eportfolio_api_json(&ep)))
@@ -784,7 +872,7 @@ async fn api_delete_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         return Ok(e.call.error(ApiError::NotFound));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "delete")? {
+    if !e.ep_grants(&facts, &ep, "delete").await? {
         return Ok(e.unauthorized());
     }
     let deleted = store::soft_delete_eportfolio(e.pool, ep.id, e.now()).await?;
@@ -798,7 +886,7 @@ async fn api_pages_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome
         return Ok(e.call.error(ApiError::NotFound));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "read")? {
+    if !e.ep_grants(&facts, &ep, "read").await? {
         return Ok(e.unauthorized());
     }
     let rows = store::list_entries_for_eportfolio(e.pool, ep.id).await?;
@@ -820,7 +908,7 @@ async fn api_moderate_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         return Ok(e.call.error(ApiError::NotFound));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "moderate")? {
+    if !e.ep_grants(&facts, &ep, "moderate").await? {
         return Ok(e.unauthorized());
     }
     let spam_status = e.top_param("spam_status");
@@ -840,7 +928,7 @@ async fn api_moderate_all_action(e: &Env<'_>, params: Vec<(String, String)>) -> 
         return Ok(e.call.error(ApiError::NotFound));
     };
     let facts = e.load_facts(&[target_uid]).await?;
-    if !e.user_grants_right(&facts, target_uid, "moderate_user_content")? {
+    if !e.user_grants_right(&facts, target_uid, "moderate_user_content").await? {
         return Ok(e.unauthorized());
     }
     let spam_status = e.top_param("spam_status");
@@ -860,7 +948,7 @@ async fn api_restore_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outco
         return Ok(e.call.error(ApiError::NotFound));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "restore")? {
+    if !e.ep_grants(&facts, &ep, "restore").await? {
         return Ok(e.unauthorized());
     }
     if ep.spam_status.is_none() {
@@ -881,7 +969,7 @@ async fn web_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
         return Err(Fallback("verifier writes session"));
     }
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "read")? {
+    if !e.ep_grants(&facts, &ep, "read").await? {
         return Ok(e.unauthorized());
     }
     e.ensure_defaults(&ep).await?;
@@ -899,7 +987,7 @@ async fn web_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
                 }
             } else if me == ep.user_id {
                 Some(format!("{}/profile", e.call.origin))
-            } else if e.user_grants_right(&facts, ep.user_id, "view_statistics")? {
+            } else if e.user_grants_right(&facts, ep.user_id, "view_statistics").await? {
                 Some(format!("{}/users/{}", e.call.origin, ep.user_id))
             } else {
                 None
@@ -955,7 +1043,7 @@ async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    let (new_name, new_public, new_spam) = if e.ep_grants(&facts, &ep, "update")? {
+    let (new_name, new_public, new_spam) = if e.ep_grants(&facts, &ep, "update").await? {
         let name = e.nested_param("eportfolio", "name").or_else(|| ep.name.clone());
         if name.as_deref().is_some_and(|n| n.chars().count() > 255) {
             return Err(Fallback("eportfolio validation error"));
@@ -965,7 +1053,7 @@ async fn web_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
             None => ep.public,
         };
         (name, public, ep.spam_status.clone())
-    } else if e.ep_grants(&facts, &ep, "moderate")? {
+    } else if e.ep_grants(&facts, &ep, "moderate").await? {
         let spam = e.nested_param("eportfolio", "spam_status");
         if let Some(ref s) = spam {
             if !matches!(s.as_str(), "flagged_as_possible_spam" | "marked_as_safe" | "marked_as_spam") {
@@ -1006,7 +1094,7 @@ async fn web_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outco
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "delete")? {
+    if !e.ep_grants(&facts, &ep, "delete").await? {
         return Ok(e.unauthorized());
     }
     let deleted = store::soft_delete_eportfolio(e.pool, ep.id, e.now()).await?;
@@ -1022,10 +1110,10 @@ async fn web_recent_submissions_action(e: &Env<'_>, params: Vec<(String, String)
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "read")? {
+    if !e.ep_grants(&facts, &ep, "read").await? {
         return Ok(e.unauthorized());
     }
-    if e.ep_grants(&facts, &ep, "manage")? && e.me() == Some(ep.user_id) {
+    if e.ep_grants(&facts, &ep, "manage").await? && e.me() == Some(ep.user_id) {
         if store::user_has_recent_submissions(e.pool, ep.user_id).await? {
             return Err(Fallback("submission_json serializer"));
         }
@@ -1048,7 +1136,7 @@ async fn cat_index_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "read")? {
+    if !e.ep_grants(&facts, &ep, "read").await? {
         return Ok(e.unauthorized());
     }
     let cats = store::list_categories(e.pool, ep.id).await?;
@@ -1066,7 +1154,7 @@ async fn cat_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
         return Err(Fallback("verifier writes session"));
     }
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "read")? {
+    if !e.ep_grants(&facts, &ep, "read").await? {
         return Ok(e.unauthorized());
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
@@ -1074,7 +1162,7 @@ async fn cat_show_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome 
     };
     let entries = store::list_entries_for_category(e.pool, cat.id).await?;
     if entries.is_empty() {
-        if e.ep_grants(&facts, &ep, "update")? {
+        if e.ep_grants(&facts, &ep, "update").await? {
             if ep.spam_status.is_none() {
                 e.check_spam_settings_empty(false).await?;
             }
@@ -1106,7 +1194,7 @@ async fn cat_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "update")? {
+    if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let name = e
@@ -1152,7 +1240,7 @@ async fn cat_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcom
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "update")? {
+    if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
@@ -1190,7 +1278,7 @@ async fn cat_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outco
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "update")? {
+    if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
@@ -1208,7 +1296,7 @@ async fn cat_pages_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "read")? {
+    if !e.ep_grants(&facts, &ep, "read").await? {
         return Ok(e.unauthorized());
     }
     let Some(cat) = store::find_category(e.pool, ep.id, cat_id).await? else {
@@ -1246,7 +1334,7 @@ async fn entry_create_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "update")? {
+    if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let raw_cat_id = e
@@ -1321,7 +1409,7 @@ async fn entry_update_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outc
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "update")? {
+    if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let Some(entry) = store::find_entry(e.pool, ep.id, entry_id).await? else {
@@ -1405,7 +1493,7 @@ async fn entry_destroy_action(e: &Env<'_>, params: Vec<(String, String)>) -> Out
         return Err(Fallback("non-API 404 error page"));
     };
     let facts = e.load_facts(&[ep.user_id]).await?;
-    if !e.ep_grants(&facts, &ep, "update")? {
+    if !e.ep_grants(&facts, &ep, "update").await? {
         return Ok(e.unauthorized());
     }
     let Some(entry) = store::find_entry(e.pool, ep.id, entry_id).await? else {
@@ -1648,27 +1736,6 @@ fn generate_securish_uuid() -> String {
     buf.iter()
         .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
         .collect()
-}
-
-struct NoFlags<'a> {
-    registry: &'a canvas_flags::Registry,
-    asked: Cell<bool>,
-}
-
-impl canvas_policy::Features for NoFlags<'_> {
-    fn enabled(&self, _account: AccountId, _flag: &str) -> bool {
-        self.asked.set(true);
-        false
-    }
-
-    fn allowed(&self, _account: AccountId, _flag: &str) -> bool {
-        self.asked.set(true);
-        false
-    }
-
-    fn exists(&self, flag: &str) -> bool {
-        self.registry.exists(flag)
-    }
 }
 
 #[cfg(test)]
