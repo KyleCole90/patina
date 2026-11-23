@@ -3,6 +3,7 @@
 
 mod feature_flags;
 mod health;
+mod profile;
 
 use axum::Router;
 use axum::routing::{MethodRouter, get};
@@ -13,6 +14,8 @@ pub fn table() -> Router<AppState> {
     use feature_flags as ff;
     Router::new()
         .route("/health_check", ported(get(health::check)))
+        .route("/profile/communication", ported(get(profile::communication)))
+        .route("/account_notifications", ported(get(profile::past_global_announcements)))
         .route("/api/v1/accounts/{account_id}/features", ported(get(ff::account_index)))
         .route("/api/v1/courses/{course_id}/features", ported(get(ff::course_index)))
         .route("/api/v1/users/{user_id}/features", ported(get(ff::user_index)))

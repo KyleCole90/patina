@@ -1,0 +1,161 @@
+//! `ProfileController#communication` and
+//! `AccountNotificationsController#render_past_global_announcements`: pages
+//! in the user's profile navigation, rendered by the layout around an empty
+//! body the frontend fills in.
+
+use axum::extract::{Request, State};
+use axum::response::Response;
+use chrono::{DateTime, Datelike, Duration, NaiveDate, TimeZone, Timelike, Utc};
+use serde_json::{Value, json};
+
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::{self, Crumb, Page, Req, Shell, nav};
+
+pub async fn communication(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, communication_page).await
+}
+
+pub async fn past_global_announcements(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, past_global_announcements_page).await
+}
+
+/// `Notification::ALLOWED_PUSH_NOTIFICATION_CATEGORIES`.
+const PUSH_CATEGORIES: &str = "announcement,appointment_availability,appointment_cancelations,\
+calendar,conversation_message,course_content,discussion_mention,reported_reply,due_date,grading,\
+invitation,student_appointment_signups,submission_comment,discussion,discussion_entry";
+
+async fn communication_page(req: Req) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    // reject_student_view_student
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
+    // `@current_user.used_feature(:cc_prefs)` saves the user the first time
+    if !shell.user.features_used.as_deref().unwrap_or("").split(',').any(|f| f == "cc_prefs") {
+        return Err(Fallback("used_feature(:cc_prefs) write"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let categories = canvas_db::settings::get(pool, "allowed_push_notification_categories")
+        .await?
+        .unwrap_or_else(|| PUSH_CATEGORIES.into());
+    let grading = canvas_db::notifications::first_in_category(pool, "Grading").await?;
+    let send_scores = match grading {
+        Some(id) if shell.root_settings.not_false("allow_sending_scores_in_emails") => json!({
+            "name": "send_scores_in_emails",
+            "value": yaml_scalar(&shell.prefs, "send_scores_in_emails")?,
+            "label": "Include scores when alerting about grades.\nIf your email is not an institution email this means sensitive content will be sent outside of the institution.",
+            "id": format!("cat_{id}_option"),
+        }),
+        _ => Value::Null,
+    };
+    let login_account = canvas_db::users::first_login_account(pool, shell.user.id).await?.unwrap_or(0);
+    let (weekday, start, end) =
+        weekly_range(req.ctx.clock.now(), weekly_bucket(shell.shard, login_account, shell.user.id));
+    let mut env = serde_json::Map::new();
+    env.insert(
+        "NOTIFICATION_PREFERENCES_OPTIONS".into(),
+        json!({
+            "allowed_push_categories": categories.split(',').collect::<Vec<_>>(),
+            "send_scores_in_emails_text": send_scores,
+            // 6pm in the user's zone, America/Denver for a user without one
+            "daily_notification_time": "6pm",
+            "weekly_notification_range": { "weekday": weekday, "start_time": start, "end_time": end },
+            "read_privacy_info": yaml_scalar(&shell.prefs, "read_notification_privacy_info")?,
+            "account_privacy_notice": yaml_scalar(&shell.root_settings, "external_notification_warning")?,
+        }),
+    );
+    let short_name = shell.user.short_name().to_string();
+    let page = Page {
+        title: Some("Notification Settings".into()),
+        js_bundles: vec!["account_notification_settings"],
+        env,
+        crumbs: vec![Crumb::link(short_name, "/profile"), Crumb::text("Notification Settings")],
+        tabs: Some(nav::profile_tabs(&shell)),
+        active_tab: Some("notifications"),
+        context_asset: Some(format!("user_{}", shell.user.id)),
+        context_in_env: true,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+async fn past_global_announcements_page(req: Req) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    if canvas_db::unported::account_notifications(req.ctx.app.db.default_pool()).await? {
+        return Err(Fallback("global announcements to render"));
+    }
+    let mut env = serde_json::Map::new();
+    env.insert("global_notifications".into(), json!({ "current": [], "past": [] }));
+    let short_name = shell.user.short_name().to_string();
+    let page = Page {
+        js_bundles: vec!["past_global_announcements"],
+        env,
+        crumbs: vec![Crumb::link(short_name, "/profile"), Crumb::text("Global Announcements")],
+        tabs: Some(nav::profile_tabs(&shell)),
+        active_tab: Some("past_global_announcements"),
+        context_asset: Some(format!("user_{}", shell.user.id)),
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+/// A preference or setting the page prints as is: nil, a boolean, or a string.
+fn yaml_scalar(s: &canvas_policy::facts::Settings, key: &str) -> Result<Value, Fallback> {
+    use yaml_rust2::Yaml;
+    Ok(match s.get(key) {
+        None => Value::Null,
+        Some(Yaml::Boolean(b)) => json!(b),
+        Some(Yaml::String(v)) => json!(v),
+        Some(_) => return Err(Fallback("preference value")),
+    })
+}
+
+/// `User#weekly_notification_bucket`: the account's 6-hour window, then the
+/// user's minute in it.
+fn weekly_bucket(shard: i64, login_account: i64, user: i64) -> i64 {
+    const BUCKETS: i64 = 4;
+    const MINUTES: i64 = 24 * 60 / BUCKETS;
+    ((shard + login_account) % BUCKETS) * MINUTES + user % MINUTES
+}
+
+/// `User#weekly_notification_range` as the page prints it: the UTC weekday,
+/// and the start and end hours in America/Denver. The range is taken in
+/// January, so Eastern is UTC-5 and Denver UTC-7 with no DST.
+fn weekly_range(now: DateTime<Utc>, bucket: i64) -> (String, String, String) {
+    const EST: i64 = -5;
+    const MST: i64 = -7;
+    let year = (now + Duration::hours(EST)).year();
+    let jan1 = NaiveDate::from_ymd_opt(year, 1, 1).expect("January 1st");
+    let monday = jan1 - Duration::days(i64::from(jan1.weekday().num_days_from_monday())) + Duration::days(7);
+    // Saturday midnight Eastern, as UTC, plus the bucket
+    let saturday = Utc.from_utc_datetime(&(monday - Duration::days(2)).and_hms_opt(0, 0, 0).expect("midnight"))
+        - Duration::hours(EST);
+    let target = saturday + Duration::minutes(bucket) - Duration::minutes(30);
+    let start = target.with_minute(0).and_then(|t| t.with_second(0)).expect("on the hour");
+    let end = start + Duration::hours(2);
+    let tiny = |t: DateTime<Utc>| {
+        let h = (t + Duration::hours(MST)).hour();
+        let (h12, ampm) = match h {
+            0 => (12, "am"),
+            1..=11 => (h, "am"),
+            12 => (12, "pm"),
+            _ => (h - 12, "pm"),
+        };
+        format!("{h12}{ampm}")
+    };
+    (start.format("%A").to_string(), tiny(start), tiny(end))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn weekly_range_matches_rails() {
+        // Rails printed Saturday 2am-4am for user 24791, login account 13426, shard 86
+        let bucket = weekly_bucket(86, 13426, 24791);
+        let now = Utc.with_ymd_and_hms(2026, 11, 23, 7, 0, 0).unwrap();
+        assert_eq!(weekly_range(now, bucket), ("Saturday".into(), "2am".into(), "4am".into()));
+    }
+}
