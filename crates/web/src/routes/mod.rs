@@ -3,6 +3,7 @@
 
 mod accessibility;
 mod chrome;
+mod courses;
 mod context_pages;
 mod dev_keys;
 mod eportfolios;
