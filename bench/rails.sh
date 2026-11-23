@@ -29,6 +29,9 @@ rsync -a --delete --exclude /locales/generated \
   --exclude-from=<(git ls-files --others --ignored --exclude-standard config | sed 's|^config/|/|') \
   config/ "$overlay/"
 cp "$BENCH_DIR"/config/*.yml "$overlay/"
+# Rails credentials hold the services JWT secrets (canvas_security), which
+# pages that embed the rich content editor sign tokens with.
+cp -r "$BENCH_DIR/config/credentials" "$overlay/"
 
 # Same volumes as the compose web service, except tmp and log, which the
 # bench keeps to itself.
@@ -46,6 +49,8 @@ for pair in bundler:/home/docker/.bundle canvas-docker-gems:/home/docker/.gem \
 done
 env=(-e RAILS_ENV=production -e RUBY_YJIT_ENABLE=1
   -e ENCRYPTION_KEY=facdd3a131ddd8988b14f6e4e01039c93cfa0160 -e POSTGRES_PASSWORD=sekret
+  # Bench-only key for config/credentials/production.yml.enc; it guards nothing real.
+  -e RAILS_MASTER_KEY=87c51579dcd82661282cb0e555e48b96
   -e PUMA_WORKERS="${PUMA_WORKERS:-24}"
   # Point at a scratch database and Redis db while developing the bench.
   -e BENCH_DB="${BENCH_DB:-canvas_bench}" -e BENCH_REDIS_URL="${BENCH_REDIS_URL:-redis://bench-redis/0}")
