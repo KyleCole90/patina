@@ -542,10 +542,6 @@ async fn create_action(call: Call, src: CreateSource, lang: Option<String>) -> O
         CreateSource::Category(raw_cat) => {
             let (raw_cat, _) = strip_ext(&raw_cat);
             let cat = if let Some(sis) = raw_cat.strip_prefix("sis_group_category_id:") {
-                let can_sis = super::check_root_sis(&call).await?;
-                if !can_sis {
-                    return Ok(unauthorized(&call));
-                }
                 gdb::find_active_group_category_by_sis(pool, call.ctx.domain_root_account.id, sis)
                     .await?
             } else {

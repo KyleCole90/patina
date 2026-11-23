@@ -419,10 +419,6 @@ pub(crate) async fn find_course(call: &Call, raw: &str) -> Result<Result<CourseC
     let (raw, _) = strip_ext(raw);
     let pool = call.ctx.app.db.default_pool();
     let course = if let Some(sis) = raw.strip_prefix("sis_course_id:") {
-        let can_sis = check_root_sis(call).await?;
-        if !can_sis {
-            return Ok(Err(unauthorized(call)));
-        }
         gdb::find_course_by_sis(pool, call.ctx.domain_root_account.id, sis).await?
     } else {
         let id = local_id(raw)?;
@@ -462,10 +458,6 @@ pub(crate) async fn find_account(call: &Call, raw: &str) -> Result<Result<Accoun
         }
         other => {
             if let Some(sis) = other.strip_prefix("sis_account_id:") {
-                let can_sis = check_root_sis(call).await?;
-                if !can_sis {
-                    return Ok(Err(unauthorized(call)));
-                }
                 gdb::find_account_by_sis(pool, call.ctx.domain_root_account.id, sis).await?
             } else {
                 let id = local_id(other)?;
@@ -526,22 +518,6 @@ pub(crate) async fn load_context_obj(
         "Account" => Ok(gdb::find_account(pool, context_id).await?.map(ContextObj::Account)),
         _ => Err(Fallback("unsupported group context_type")),
     }
-}
-
-async fn check_root_sis(call: &Call) -> Result<bool, Fallback> {
-    let me = viewer_id(call);
-    let root = call.ctx.domain_root_account.id;
-    let scope = GroupScope {
-        users: me.map(UserId).into_iter().collect(),
-        accounts: vec![AccountId(root)],
-        ..Default::default()
-    };
-    let mut perm = Perm::load(call, &scope).await?;
-    perm.ask(|p| {
-        let a = p.account(AccountId(root));
-        p.grants(a, me.map(UserId), "read_sis") || p.grants(a, me.map(UserId), "manage_sis")
-    })
-    .await
 }
 
 pub(crate) async fn feature_enabled(

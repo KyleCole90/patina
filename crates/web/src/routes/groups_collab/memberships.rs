@@ -124,9 +124,6 @@ async fn resolve_user_id(call: &Call, raw: &str) -> Result<Result<i64, Response>
     }
     let pool = call.ctx.app.db.default_pool();
     if let Some(sis) = raw.strip_prefix("sis_user_id:") {
-        if !super::check_root_sis(call).await? {
-            return Ok(Err(unauthorized(call)));
-        }
         match gdb::find_user_id_by_sis(pool, call.ctx.domain_root_account.id, sis).await? {
             Some(uid) => Ok(Ok(uid)),
             None => Ok(Err(call.error(ApiError::NotFound))),
