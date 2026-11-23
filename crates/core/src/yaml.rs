@@ -200,6 +200,90 @@ pub fn encode(value: &Value) -> String {
     emitter.out
 }
 
+/// Extended Ruby value tree for Psych 5.3 YAML serialization of Ruby objects
+/// (such as `delayed_jobs.handler` payloads: `!ruby/struct:*`,
+/// `!ruby/ActiveRecord:*`, `!ruby/class`, `!ruby/module`, anchors/aliases, and
+/// complex mapping keys used by `Set` of hashes in `Delayed::Batch`).
+///
+/// Separate from [`Value`] so existing exhaustive matches on [`Value`] keep
+/// compiling unchanged.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RubyValue {
+    Nil,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    BigDecimal(String),
+    Str(String),
+    Binary(Vec<u8>),
+    Symbol(String),
+    Date(Date),
+    Time(Time),
+    DateTime(Time),
+    Array(Vec<RubyValue>),
+    Hash(Vec<(RubyValue, RubyValue)>),
+    HashWithIndifferentAccess(Vec<(RubyValue, RubyValue)>),
+    /// `!ruby/object:<Class>` with an instance-variable mapping.
+    Object {
+        class: String,
+        ivars: Vec<(RubyValue, RubyValue)>,
+    },
+    /// `!ruby/struct:<Class>` with struct members (and any trailing ivars).
+    Struct {
+        class: String,
+        fields: Vec<(RubyValue, RubyValue)>,
+    },
+    /// `!ruby/ActiveRecord:<Class> <id>`
+    ActiveRecord {
+        class: String,
+        id: i64,
+    },
+    /// `!ruby/class '<Name>'`
+    Class(String),
+    /// `!ruby/module '<Name>'`
+    Module(String),
+    /// `&<id> <inner>` (Psych object-identity anchor)
+    Anchor(u32, Box<RubyValue>),
+    /// `*<id>` (Psych alias to an earlier anchor)
+    Alias(u32),
+}
+
+impl From<Value> for RubyValue {
+    fn from(v: Value) -> Self {
+        match v {
+            Value::Nil => RubyValue::Nil,
+            Value::Bool(b) => RubyValue::Bool(b),
+            Value::Int(n) => RubyValue::Int(n),
+            Value::Float(x) => RubyValue::Float(x),
+            Value::BigDecimal(s) => RubyValue::BigDecimal(s),
+            Value::Str(s) => RubyValue::Str(s),
+            Value::Binary(b) => RubyValue::Binary(b),
+            Value::Symbol(s) => RubyValue::Symbol(s),
+            Value::Date(d) => RubyValue::Date(d),
+            Value::Time(t) => RubyValue::Time(t),
+            Value::DateTime(t) => RubyValue::DateTime(t),
+            Value::Array(items) => RubyValue::Array(items.into_iter().map(Into::into).collect()),
+            Value::Hash(entries) => {
+                RubyValue::Hash(entries.into_iter().map(|(k, v)| (k.into(), v.into())).collect())
+            }
+            Value::HashWithIndifferentAccess(entries) => RubyValue::HashWithIndifferentAccess(
+                entries.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            ),
+            Value::Object { class, ivars } => RubyValue::Object {
+                class,
+                ivars: ivars.into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+            },
+        }
+    }
+}
+
+/// Encode a [`RubyValue`] to Psych 5.3 / libyaml 0.2 YAML bytes.
+pub fn encode_ruby(value: &RubyValue) -> String {
+    let mut emitter = Emitter::new();
+    emitter.emit_ruby_document(value);
+    emitter.out
+}
+
 // ============================================================================
 // Decoder
 // ============================================================================
@@ -2300,6 +2384,267 @@ impl Emitter {
             }
         }
     }
+
+    fn emit_ruby_document(&mut self, value: &RubyValue) {
+        self.push_str("---");
+        match value {
+            RubyValue::Anchor(id, inner) if is_ruby_block_value(inner) => {
+                let _ = write!(self.out, " &{id}");
+                self.col += 2 + id.to_string().len();
+                self.emit_ruby_block_after_prefix(inner, 0, true);
+            }
+            v if is_ruby_block_value(v) => {
+                self.emit_ruby_block_after_prefix(v, 0, true);
+            }
+            _ => {
+                self.push_char(' ');
+                self.emit_ruby_inline_value(value, 0, false);
+                self.push_char('\n');
+            }
+        }
+    }
+
+    /// Emit a non-empty block collection after `---` (when `is_doc_root`) or
+    /// after `key:` (when `!is_doc_root`). Handles optional leading tag and
+    /// newline before emitting the indented body.
+    fn emit_ruby_block_after_prefix(&mut self, value: &RubyValue, indent: usize, is_doc_root: bool) {
+        let map_indent = if is_doc_root { 0 } else { indent + BEST_INDENT };
+        match value {
+            RubyValue::Array(items) if !items.is_empty() => {
+                self.push_char('\n');
+                self.emit_ruby_block_seq(items, indent, false);
+            }
+            RubyValue::Hash(entries) if !entries.is_empty() => {
+                self.push_char('\n');
+                self.emit_ruby_block_map(entries, map_indent, false);
+            }
+            RubyValue::HashWithIndifferentAccess(entries) if !entries.is_empty() => {
+                self.push_str(" !ruby/hash:ActiveSupport::HashWithIndifferentAccess\n");
+                self.emit_ruby_block_map(entries, map_indent, false);
+            }
+            RubyValue::Object { class, ivars } if !ivars.is_empty() => {
+                self.push_str(" !ruby/object:");
+                self.push_str(class);
+                self.push_char('\n');
+                self.emit_ruby_block_map(ivars, map_indent, false);
+            }
+            RubyValue::Struct { class, fields } if !fields.is_empty() => {
+                self.push_str(" !ruby/struct:");
+                self.push_str(class);
+                self.push_char('\n');
+                self.emit_ruby_block_map(fields, map_indent, false);
+            }
+            _ => unreachable!("called only for non-empty block values"),
+        }
+    }
+
+    fn emit_ruby_inline_value(&mut self, value: &RubyValue, indent: usize, is_key: bool) {
+        match value {
+            RubyValue::Nil => {}
+            RubyValue::Bool(b) => self.push_str(if *b { "true" } else { "false" }),
+            RubyValue::Int(n) => {
+                let s = n.to_string();
+                self.push_str(&s);
+            }
+            RubyValue::Float(x) => {
+                let s = format_ruby_float(*x);
+                self.push_str(&s);
+            }
+            RubyValue::BigDecimal(dump) => {
+                self.push_str("!ruby/object:BigDecimal ");
+                self.push_str(dump);
+            }
+            RubyValue::Date(d) => {
+                let mut s = String::new();
+                let _ = write!(s, "{:04}-{:02}-{:02}", d.year, d.month, d.day);
+                self.push_str(&s);
+            }
+            RubyValue::Time(t) => {
+                let s = format_ruby_time(t);
+                self.push_str(&s);
+            }
+            RubyValue::DateTime(t) => {
+                self.push_str("!ruby/object:DateTime ");
+                let s = format_ruby_time(t);
+                self.push_str(&s);
+            }
+            RubyValue::Symbol(sym) => {
+                if sym.is_empty() {
+                    if is_key {
+                        self.push_str("!ruby/symbol ''");
+                    } else {
+                        self.push_str("!ruby/symbol ");
+                    }
+                } else {
+                    let s = format!(":{sym}");
+                    self.emit_scalar(&s, None, ScalarStyle::Any, indent, is_key);
+                }
+            }
+            RubyValue::Binary(bytes) => {
+                let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                self.emit_scalar(&b64, Some("!binary"), ScalarStyle::Literal, indent, is_key);
+            }
+            RubyValue::Str(s) => {
+                let (tag, style) = psych_string_style(s);
+                self.emit_scalar(s, tag, style, indent, is_key);
+            }
+            RubyValue::ActiveRecord { class, id } => {
+                self.push_str("!ruby/ActiveRecord:");
+                self.push_str(class);
+                self.push_char(' ');
+                let s = id.to_string();
+                self.push_str(&s);
+            }
+            RubyValue::Class(name) => {
+                self.emit_scalar(name, Some("!ruby/class"), ScalarStyle::SingleQuoted, indent, is_key);
+            }
+            RubyValue::Module(name) => {
+                self.emit_scalar(name, Some("!ruby/module"), ScalarStyle::SingleQuoted, indent, is_key);
+            }
+            RubyValue::Array(items) if items.is_empty() => self.push_str("[]"),
+            RubyValue::Hash(entries) if entries.is_empty() => self.push_str("{}"),
+            RubyValue::HashWithIndifferentAccess(entries) if entries.is_empty() => {
+                self.push_str("!ruby/hash:ActiveSupport::HashWithIndifferentAccess {}");
+            }
+            RubyValue::Object { class, ivars } if ivars.is_empty() => {
+                self.push_str("!ruby/object:");
+                self.push_str(class);
+                self.push_str(" {}");
+            }
+            RubyValue::Struct { class, fields } if fields.is_empty() => {
+                self.push_str("!ruby/struct:");
+                self.push_str(class);
+                self.push_str(" {}");
+            }
+            RubyValue::Anchor(id, inner) => {
+                let s = format!("&{id} ");
+                self.push_str(&s);
+                self.emit_ruby_inline_value(inner, indent, is_key);
+            }
+            RubyValue::Alias(id) => {
+                let s = format!("*{id}");
+                self.push_str(&s);
+            }
+            _ => unreachable!("non-empty collections handled by block emitters"),
+        }
+    }
+
+    fn emit_ruby_block_seq(&mut self, items: &[RubyValue], indent: usize, first_inline: bool) {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 || !first_inline {
+                self.push_indent(indent);
+            }
+            self.push_str("- ");
+            self.emit_ruby_seq_or_key_item(item, indent);
+        }
+    }
+
+    /// Emit an item immediately after `"- "` or `"? "` at `indent`.
+    fn emit_ruby_seq_or_key_item(&mut self, item: &RubyValue, indent: usize) {
+        let sub_indent = indent + BEST_INDENT;
+        match item {
+            RubyValue::Anchor(id, inner) if is_ruby_block_value(inner) => {
+                let s = format!("&{id}");
+                self.push_str(&s);
+                match inner.as_ref() {
+                    RubyValue::Array(sub) => {
+                        self.push_char('\n');
+                        self.emit_ruby_block_seq(sub, sub_indent, false);
+                    }
+                    RubyValue::Hash(sub) => {
+                        self.push_char('\n');
+                        self.emit_ruby_block_map(sub, sub_indent, false);
+                    }
+                    RubyValue::HashWithIndifferentAccess(sub) => {
+                        self.push_str(" !ruby/hash:ActiveSupport::HashWithIndifferentAccess\n");
+                        self.emit_ruby_block_map(sub, sub_indent, false);
+                    }
+                    RubyValue::Object { class, ivars } => {
+                        self.push_str(" !ruby/object:");
+                        self.push_str(class);
+                        self.push_char('\n');
+                        self.emit_ruby_block_map(ivars, sub_indent, false);
+                    }
+                    RubyValue::Struct { class, fields } => {
+                        self.push_str(" !ruby/struct:");
+                        self.push_str(class);
+                        self.push_char('\n');
+                        self.emit_ruby_block_map(fields, sub_indent, false);
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            RubyValue::Array(sub) if !sub.is_empty() => {
+                self.emit_ruby_block_seq(sub, sub_indent, true);
+            }
+            RubyValue::Hash(sub) if !sub.is_empty() => {
+                self.emit_ruby_block_map(sub, sub_indent, true);
+            }
+            RubyValue::HashWithIndifferentAccess(sub) if !sub.is_empty() => {
+                self.push_str("!ruby/hash:ActiveSupport::HashWithIndifferentAccess\n");
+                self.emit_ruby_block_map(sub, sub_indent, false);
+            }
+            RubyValue::Object { class, ivars } if !ivars.is_empty() => {
+                self.push_str("!ruby/object:");
+                self.push_str(class);
+                self.push_char('\n');
+                self.emit_ruby_block_map(ivars, sub_indent, false);
+            }
+            RubyValue::Struct { class, fields } if !fields.is_empty() => {
+                self.push_str("!ruby/struct:");
+                self.push_str(class);
+                self.push_char('\n');
+                self.emit_ruby_block_map(fields, sub_indent, false);
+            }
+            _ => {
+                self.emit_ruby_inline_value(item, indent, false);
+                self.push_char('\n');
+            }
+        }
+    }
+
+    fn emit_ruby_block_map(&mut self, entries: &[(RubyValue, RubyValue)], indent: usize, first_inline: bool) {
+        for (i, (k, v)) in entries.iter().enumerate() {
+            if i > 0 || !first_inline {
+                self.push_indent(indent);
+            }
+            if is_ruby_block_value(k) {
+                self.push_str("? ");
+                self.emit_ruby_seq_or_key_item(k, indent);
+                self.push_indent(indent);
+                self.push_char(':');
+            } else {
+                self.emit_ruby_inline_value(k, indent, true);
+                self.push_char(':');
+            }
+            match v {
+                RubyValue::Anchor(id, inner) if is_ruby_block_value(inner) => {
+                    let s = format!(" &{id}");
+                    self.push_str(&s);
+                    self.emit_ruby_block_after_prefix(inner, indent, false);
+                }
+                v if is_ruby_block_value(v) => {
+                    self.emit_ruby_block_after_prefix(v, indent, false);
+                }
+                _ => {
+                    self.push_char(' ');
+                    self.emit_ruby_inline_value(v, indent, false);
+                    self.push_char('\n');
+                }
+            }
+        }
+    }
+}
+
+fn is_ruby_block_value(v: &RubyValue) -> bool {
+    match v {
+        RubyValue::Array(items) => !items.is_empty(),
+        RubyValue::Hash(entries) | RubyValue::HashWithIndifferentAccess(entries) => !entries.is_empty(),
+        RubyValue::Object { ivars, .. } => !ivars.is_empty(),
+        RubyValue::Struct { fields, .. } => !fields.is_empty(),
+        RubyValue::Anchor(_, inner) => is_ruby_block_value(inner),
+        _ => false,
+    }
 }
 
 /// Psych's `YAMLTree#visit_String` tag + style selection.
@@ -2589,5 +2934,90 @@ fn format_ruby_time(t: &Time) -> String {
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:09} {}{:02}:{:02}",
             t.year, t.month, t.day, t.hour, t.min, t.sec, t.nsec, sign, hh, mm
         )
+    }
+}
+
+#[cfg(test)]
+mod ruby_encode_tests {
+    use super::*;
+
+    #[test]
+    fn encodes_performable_method_byte_for_byte() {
+        let pm = RubyValue::Struct {
+            class: "Delayed::PerformableMethod".into(),
+            fields: vec![
+                (RubyValue::Str("object".into()), RubyValue::ActiveRecord { class: "User".into(), id: 38105 }),
+                (RubyValue::Str("method".into()), RubyValue::Symbol("update_root_account_ids".into())),
+                (RubyValue::Str("args".into()), RubyValue::Array(vec![])),
+                (RubyValue::Str("kwargs".into()), RubyValue::Hash(vec![])),
+                (RubyValue::Str("fail_cb".into()), RubyValue::Nil),
+                (RubyValue::Str("permanent_fail_cb".into()), RubyValue::Nil),
+                (RubyValue::Str("sender".into()), RubyValue::Nil),
+                (RubyValue::Str("sender_is_object".into()), RubyValue::Bool(true)),
+                (RubyValue::Str("sender_is_class".into()), RubyValue::Bool(false)),
+            ],
+        };
+        let expected = concat!(
+            "--- !ruby/struct:Delayed::PerformableMethod\n",
+            "object: !ruby/ActiveRecord:User 38105\n",
+            "method: :update_root_account_ids\n",
+            "args: []\n",
+            "kwargs: {}\n",
+            "fail_cb: \n",
+            "permanent_fail_cb: \n",
+            "sender: \n",
+            "sender_is_object: true\n",
+            "sender_is_class: false\n",
+        );
+        assert_eq!(encode_ruby(&pm), expected);
+    }
+
+    #[test]
+    fn encodes_class_module_and_batch_complex_keys() {
+        let shard = RubyValue::Object {
+            class: "Switchman::DefaultShard".into(),
+            ivars: vec![(RubyValue::Str("name".into()), RubyValue::Str("public".into()))],
+        };
+        let item1 = RubyValue::Hash(vec![
+            (RubyValue::Symbol("current_shard".into()), RubyValue::Anchor(1, Box::new(shard))),
+            (RubyValue::Symbol("object".into()), RubyValue::Class("ContentZipper".into())),
+        ]);
+        let item2 = RubyValue::Hash(vec![
+            (RubyValue::Symbol("current_shard".into()), RubyValue::Alias(1)),
+            (RubyValue::Symbol("object".into()), RubyValue::Module("Api".into())),
+        ]);
+        let batch = RubyValue::Struct {
+            class: "Delayed::Batch::PerformableBatch".into(),
+            fields: vec![
+                (RubyValue::Str("mode".into()), RubyValue::Symbol("serial".into())),
+                (
+                    RubyValue::Str("items".into()),
+                    RubyValue::Object {
+                        class: "Set".into(),
+                        ivars: vec![(
+                            RubyValue::Str("hash".into()),
+                            RubyValue::Hash(vec![
+                                (item1, RubyValue::Bool(true)),
+                                (item2, RubyValue::Bool(true)),
+                            ]),
+                        )],
+                    },
+                ),
+            ],
+        };
+        let expected = concat!(
+            "--- !ruby/struct:Delayed::Batch::PerformableBatch\n",
+            "mode: :serial\n",
+            "items: !ruby/object:Set\n",
+            "  hash:\n",
+            "    ? :current_shard: &1 !ruby/object:Switchman::DefaultShard\n",
+            "        name: public\n",
+            "      :object: !ruby/class 'ContentZipper'\n",
+            "    : true\n",
+            "    ? :current_shard: *1\n",
+            "      :object: !ruby/module 'Api'\n",
+            "    : true\n",
+        );
+        assert_eq!(encode_ruby(&batch), expected);
     }
 }
