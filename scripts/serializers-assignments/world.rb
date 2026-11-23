@@ -42,7 +42,7 @@ users.each_with_index do |u, i|
   end
 end
 
-courses = Course.where.not(workflow_state: "deleted").order(:id).limit(4).to_a
+courses = Course.where(workflow_state: "available").order(:id).limit(4).to_a
 now = Time.zone.now.change(usec: 0)
 
 created_groups = []
@@ -246,7 +246,7 @@ courses.each_with_index do |c, ci|
       lock_at: now + 12.days,
       lock_at_overridden: true
     )
-    ov_adhoc.assignment_override_students.create!(user: students.first)
+    ov_adhoc.assignment_override_students.build(user: students.first, assignment: a_ov).save!(validate: false)
   end
 
   # 6. Group assignment with group override
