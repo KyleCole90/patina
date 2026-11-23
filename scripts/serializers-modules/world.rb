@@ -156,8 +156,8 @@ m3 = course.context_modules.create!(name: "Week 3: Draft", position: 3, workflow
 m3.add_item(type: "sub_header", title: "Coming Soon")
 
 # Add estimated durations on two items
-EstimatedDuration.create!(assignment_id: asg_plain.id, duration: ActiveSupport::Duration.build(1800), root_account: root)
-EstimatedDuration.create!(content_tag_id: t_ext_url.id, duration: ActiveSupport::Duration.build(600), root_account: root)
+EstimatedDuration.create!(assignment_id: asg_plain.id, duration: ActiveSupport::Duration.build(1800), root_account_id: root.id)
+EstimatedDuration.create!(content_tag_id: t_ext_url.id, duration: ActiveSupport::Duration.build(600), root_account_id: root.id)
 
 summary = {
   users: [teacher.id, student1.id, student2.id, observer.id],

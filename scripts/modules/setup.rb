@@ -137,8 +137,8 @@ pt_url = pm1.add_item(type: "external_url", title: "Public Link", url: "https://
 pt_url.publish!
 
 # Estimated durations
-EstimatedDuration.create!(assignment_id: asg1.id, duration: ActiveSupport::Duration.build(1200), root_account: root)
-EstimatedDuration.create!(content_tag_id: t_url1.id, duration: ActiveSupport::Duration.build(300), root_account: root)
+EstimatedDuration.create!(assignment_id: asg1.id, duration: ActiveSupport::Duration.build(1200), root_account_id: root.id)
+EstimatedDuration.create!(content_tag_id: t_url1.id, duration: ActiveSupport::Duration.build(300), root_account_id: root.id)
 
 # Pre-evaluate progressions for teacher & student1 so progressions exist and are current
 [m1, m2].each do |m|
