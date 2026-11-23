@@ -14,7 +14,7 @@ rails() {
     "$web" bash -c "cd /usr/src/app && bin/rails runner $1" 2>&1 | grep -v -e 'DEPRECATION WARNING' -e 'level=warning'
 }
 if [[ "${1:-}" != "--no-seed" ]]; then
-  rails rust/scripts/serializers-assignments/world.rb | tee "$out/world.log" | grep '^{' >"$out/world.json"
+  rails rust/scripts/serializers-assignments/world.rb | tee "$out/world.log" | grep '^{"users":' >"$out/world.json"
 fi
 rails rust/scripts/serializers-assignments/record.rb
 ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' canvas-lms-postgres-1)

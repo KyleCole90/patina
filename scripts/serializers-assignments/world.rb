@@ -186,9 +186,9 @@ courses.each_with_index do |c, ci|
     grading_type: "percent",
     submission_types: "online_url",
     omit_from_final_grade: true,
-    hide_in_gradebook: true,
     workflow_state: "unpublished"
   )
+  a_unpub.update_column(:hide_in_gradebook, true)
 
   # 3. Future unlock_at (locked for students) + duplicate_of a_basic
   a_locked_future = c.assignments.create!(

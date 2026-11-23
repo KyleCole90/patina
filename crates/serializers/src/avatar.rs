@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn crypto_matches_ruby() {
-        assert_eq!(md5_hex(b"hello@example.com"), "2c2b6f0f02967113b8963512a21b9d50");
+        assert_eq!(md5_hex(b"hello@example.com"), "cb8419c1d471d55fbca0d63d1fb2b6ac");
         // Verified against `Canvas::Security.create_jwt({lti_assignment_id: "abc"})` in Rails:
         let header = b64url_nopad(br#"{"typ":"JWT","alg":"HS256"}"#);
         let payload = b64url_nopad(br#"{"lti_assignment_id":"abc"}"#);
