@@ -426,6 +426,9 @@ async fn course_show_inner(
     raw_course: String,
     raw_id: String,
 ) -> Result<Response, Fallback> {
+    if raw_id == "new" {
+        return Err(Fallback("wiki_pages#new"));
+    }
     let cid = parse_id(&raw_course)?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
