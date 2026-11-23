@@ -1,0 +1,88 @@
+//! What `FeatureFlagsController`'s writes save: `feature_flags` rows, the
+//! context `touch` their cache clearing does, and the root account
+//! `settings` the early access program POST sets.
+
+use chrono::NaiveDateTime;
+use sqlx::{PgConnection, PgPool};
+
+use crate::feature_flags::{ContextRef, FlagRow};
+
+/// `users.root_account_ids`, which a user's flag copies.
+pub async fn user_root_account_ids(pool: &PgPool, user: i64) -> Result<Vec<i64>, sqlx::Error> {
+    let ids: Option<Vec<i64>> = sqlx::query_scalar("SELECT root_account_ids FROM public.users WHERE id = $1")
+        .bind(user)
+        .fetch_optional(pool)
+        .await?;
+    Ok(ids.unwrap_or_default())
+}
+
+pub async fn insert(
+    conn: &mut PgConnection,
+    context: ContextRef,
+    feature: &str,
+    state: &str,
+    root_account_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<FlagRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.feature_flags (context_id, context_type, feature, state, created_at, updated_at, root_account_ids)
+         VALUES ($1, $2, $3, $4, $5, $5, $6)
+         RETURNING id, context_id, context_type, feature, state",
+    )
+    .bind(context.id())
+    .bind(context.type_name())
+    .bind(feature)
+    .bind(state)
+    .bind(now)
+    .bind(root_account_ids)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn update_state(conn: &mut PgConnection, id: i64, state: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.feature_flags SET state = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(state)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+pub async fn delete(conn: &mut PgConnection, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.feature_flags WHERE id = $1").bind(id).execute(conn).await.map(drop)
+}
+
+/// `context.touch`.
+pub async fn touch(conn: &mut PgConnection, context: ContextRef, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    let table = match context {
+        ContextRef::Account(_) => "accounts",
+        ContextRef::Course(_) => "courses",
+        ContextRef::User(_) => "users",
+    };
+    sqlx::query(&format!("UPDATE public.{table} SET updated_at = $2 WHERE id = $1"))
+        .bind(context.id())
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+/// `accounts.settings`, the YAML `serialize :settings` stores.
+pub async fn account_settings(pool: &PgPool, account: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT settings FROM public.accounts WHERE id = $1")
+        .bind(account)
+        .fetch_one(pool)
+        .await
+}
+
+/// `account.save` after only `settings` changed.
+pub async fn set_account_settings(pool: &PgPool, account: i64, yaml: &str, now: NaiveDateTime) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(account)
+        .bind(yaml)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
