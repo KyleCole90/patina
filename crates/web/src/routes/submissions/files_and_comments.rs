@@ -667,29 +667,15 @@ async fn comment_api_destroy_action(
 
     // `Account#service_enabled?(:avatars)` is ON by default unless disabled via `-avatars`
     // or an explicit allowlist omitting `avatars`.
-    let avatars_on = {
-        let mut on = true;
-        if let Some(allowed) = rows
-            .base
-            .accounts
-            .get(&ctx.course.root_account_id)
-            .and_then(|a| a.row.allowed_services.as_deref())
-        {
-            for (i, switch) in allowed.split(',').filter(|s| !s.is_empty()).enumerate() {
-                let (flag, name) = match switch.as_bytes()[0] {
-                    b'+' | b'-' => (&switch[..1], &switch[1..]),
-                    _ => ("", switch),
-                };
-                if i == 0 && flag.is_empty() {
-                    on = false;
-                }
-                if name == "avatars" {
-                    on = flag != "-";
-                }
-            }
-        }
-        on
-    };
+    let avatars_on = rows
+        .base
+        .accounts
+        .get(&ctx.course.root_account_id)
+        .map_or(true, |a| {
+            canvas_serializers::submissions_ext::avatars_service_enabled(
+                a.row.allowed_services.as_deref(),
+            )
+        });
     let grade_as_group = asg.group_category_id.is_some() && !asg.grade_group_students_individually;
     let display_avatars = avatars_on && !grade_as_group;
 
@@ -713,18 +699,9 @@ async fn comment_api_destroy_action(
     resp.insert("draft".into(), comment.draft.into());
     resp.insert("attempt".into(), comment.attempt.into());
     if display_avatars {
-        let avatar_key = match comment.author_id {
-            Some(uid) if uid != 0 => {
-                let s = uid.to_string();
-                let mac = canvas_core::crypto::hmac_sha1_hex(ek.as_bytes(), s.as_bytes());
-                format!("{uid}-{}", &mac[..10])
-            }
-            _ => "0".to_string(),
-        };
-        resp.insert(
-            "avatar_path".into(),
-            Value::String(format!("/images/users/{avatar_key}")),
-        );
+        let avatar_path =
+            canvas_serializers::submissions_ext::comment_avatar_path(&ek, comment.author_id);
+        resp.insert("avatar_path".into(), Value::String(avatar_path));
     }
     let publishable = comment.draft && comment.author_id == Some(viewer);
     resp.insert("publishable".into(), publishable.into());

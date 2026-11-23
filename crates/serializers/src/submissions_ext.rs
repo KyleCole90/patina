@@ -420,9 +420,22 @@ fn user_type_in_course(p: &Policy<'_>, course_id: i64, user_id: Option<i64>) -> 
     None
 }
 
+/// Computes `SubmissionComment#avatar_path` (`/images/users/<id>-<hmac10>` or `/images/users/0`).
+pub fn comment_avatar_path(encryption_key: &str, author_id: Option<i64>) -> String {
+    let avatar_key = match author_id {
+        Some(aid) if aid != 0 => {
+            let s = aid.to_string();
+            let sig = &hmac_sha1_hex(encryption_key.as_bytes(), s.as_bytes())[..10];
+            format!("{aid}-{sig}")
+        }
+        _ => "0".to_string(),
+    };
+    format!("/images/users/{avatar_key}")
+}
+
 /// `Account#service_enabled?(:avatars)`: ON by default unless disabled via `-avatars`
 /// or an explicit allowlist that omits `avatars`.
-fn avatars_service_enabled(allowed_services: Option<&str>) -> bool {
+pub fn avatars_service_enabled(allowed_services: Option<&str>) -> bool {
     let mut on = true;
     for (i, switch) in allowed_services
         .unwrap_or("")
