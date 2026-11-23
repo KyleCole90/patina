@@ -33,6 +33,7 @@ pub enum ObjKey {
     Wiki(i64),
     WikiPage(i64),
     ContextModule(i64),
+    ContentTag(i64),
 }
 
 pub type When<M> = fn(&Policy<'_>, &M, Option<UserId>) -> bool;
