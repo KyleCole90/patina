@@ -1312,15 +1312,15 @@ pub async fn wiki_front_page_urls(
     if wiki_ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let rows: Vec<(i64, Option<String>)> =
-        sqlx::query_as("SELECT id, front_page_url FROM public.wikis WHERE id = ANY($1)")
-            .bind(wiki_ids)
-            .fetch_all(pool)
-            .await?;
-    Ok(rows
-        .into_iter()
-        .filter_map(|(id, u)| u.map(|s| (id, s)))
-        .collect())
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, COALESCE(front_page_url, 'front-page')
+         FROM public.wikis
+         WHERE id = ANY($1) AND COALESCE(has_no_front_page, FALSE) = FALSE",
+    )
+    .bind(wiki_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 pub async fn wiki_page_id_by_url(
