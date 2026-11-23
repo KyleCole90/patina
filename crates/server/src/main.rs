@@ -72,6 +72,16 @@ async fn run() -> Result<(), String> {
         upstream,
         flags,
     });
+    if !app.test_mode {
+        // a job worker beside the server; test mode drains on `run_jobs`
+        let app = app.clone();
+        tokio::spawn(async move {
+            let name = format!("{}:{}", env::var("HOSTNAME").unwrap_or_else(|_| "rust".into()), std::process::id());
+            let now = || canvas_jobs::chrono::Utc::now().naive_utc();
+            let env = canvas_jobs::worker::Env { pool: app.db.default_pool(), flags: &app.flags, local: false, now: &now };
+            canvas_jobs::worker::run(&env, &name).await
+        });
+    }
     let port = env::var("PORT").unwrap_or_else(|_| "3000".into());
     let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
         .await
