@@ -7,8 +7,9 @@
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
+use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store::{self as gdb, GroupCategoryRow};
-use canvas_flags::{ContextRef, Env as FlagEnv, Target};
+use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::enrollment_facts::load_groups;
 use canvas_policy::ids::AccountId;
 use canvas_policy::Policy;

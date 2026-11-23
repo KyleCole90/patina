@@ -1,14 +1,14 @@
 //! `CollaborationsController` and `ConferencesController` API handlers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
+use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store::{
     self as gdb, CollaborationRow, CollaboratorRow, WebConferenceRow,
 };
 use canvas_db::serializer_rows::{self as sdb, Roster, RosterQuery, Visibility};
-use canvas_flags::ContextRef;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
 use canvas_serializers::user::UserArgs;

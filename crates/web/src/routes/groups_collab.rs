@@ -16,11 +16,12 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use axum::routing::{get, post};
 use canvas_core::id::GlobalId;
+use canvas_db::feature_flags::ContextRef;
 use canvas_db::groups_collab_store::{
     self as gdb, AccountContextRow, CourseContextRow, GroupCategoryRow, GroupMembershipRow,
     GroupRow,
 };
-use canvas_flags::{ContextRef, Env as FlagEnv, Target};
+use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};

@@ -8,8 +8,8 @@ use axum::response::{IntoResponse, Response};
 use canvas_db::groups_collab_store::{
     self as gdb, GroupCategoryRow, GroupRow, NewGroup, NewGroupCategory, UpdateGroup,
 };
+use canvas_db::feature_flags::ContextRef;
 use canvas_db::serializer_rows as sdb;
-use canvas_flags::ContextRef;
 use canvas_policy::ids::{AccountId, UserId};
 use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::{Map, Value, json};
