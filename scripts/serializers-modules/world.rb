@@ -137,11 +137,12 @@ m2 = course.context_modules.create!(
   name: "Week 2: Advanced",
   position: 2,
   unlock_at: 5.days.from_now.change(usec: 0),
-  prerequisites: "module_#{m1.id}",
   publish_final_grade: true,
   requirement_count: 1,
   workflow_state: "active"
 )
+m2.prerequisites = "module_#{m1.id}"
+m2.save!
 t2_sub = m2.add_item(type: "sub_header", title: "Part 2")
 t2_sub.publish!
 t2_url = m2.add_item(type: "external_url", title: "Spec Link", url: "https://example.org/spec", new_tab: false)

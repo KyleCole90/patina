@@ -115,9 +115,10 @@ m1.save!
 m2 = course.context_modules.create!(
   name: "Module Two",
   position: 2,
-  prerequisites: "module_#{m1.id}",
   workflow_state: "active"
 )
+m2.prerequisites = "module_#{m1.id}"
+m2.save!
 t2_url = m2.add_item(type: "external_url", title: "Ref Link", url: "https://example.org/ref", new_tab: false)
 t2_url.publish!
 
