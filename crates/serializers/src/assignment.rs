@@ -1990,6 +1990,19 @@ impl AssignmentView<'_> {
             return out;
         }
         // Student / non-admin: collect ADHOC, Group, CourseSection, Course overrides matching `uid`.
+        let is_student = self.user_has_been_student(a.context_id, uid);
+        let first_cat_group: Option<i64> = if !is_student {
+            a.group_category_id.and_then(|cat_id| {
+                self.rows
+                    .groups
+                    .values()
+                    .filter(|g| g.group_category_id == Some(cat_id))
+                    .map(|g| g.id)
+                    .min()
+            })
+        } else {
+            None
+        };
         let student_secs: Vec<i64> = cw
             .cw_enrollments
             .iter()
@@ -2008,11 +2021,17 @@ impl AssignmentView<'_> {
                     .override_students
                     .get(&o.id)
                     .is_some_and(|us| us.contains(&uid)),
-                Some("Group") => o.set_id.is_some_and(|gid| {
-                    cw.group_memberships
-                        .iter()
-                        .any(|gm| gm.group_id == gid && gm.user_id == UserId(uid))
-                }),
+                Some("Group") => {
+                    if is_student {
+                        o.set_id.is_some_and(|gid| {
+                            cw.group_memberships
+                                .iter()
+                                .any(|gm| gm.group_id == gid && gm.user_id == UserId(uid))
+                        })
+                    } else {
+                        o.set_id.is_some() && o.set_id == first_cat_group
+                    }
+                }
                 Some("CourseSection") => o.set_id.is_some_and(|s| student_secs.contains(&s)),
                 Some("Course") => o.set_id == Some(a.context_id),
                 _ => false,
@@ -2100,8 +2119,24 @@ impl AssignmentView<'_> {
                         && viewer_enrs
                             .iter()
                             .all(|e| e.kind == canvas_policy::facts::EnrollmentType::StudentView);
-                    if is_only_fake_student && !self.view.course_can(cid, "read_as_admin") {
+                    let is_admin = self.view.course_can(cid, "read_as_admin");
+                    if is_only_fake_student && !is_admin {
                         raw_sids.into_iter().filter(|&id| id == uid).collect()
+                    } else if is_admin || !viewer_enrs.is_empty() {
+                        // `Course#enrollments_visible_to` uses `current_enrollments` (excludes completed/deleted/rejected/inactive).
+                        let current_enrolled: HashSet<i64> = cw
+                            .cw_enrollments
+                            .iter()
+                            .filter(|e| {
+                                e.course_id == CourseId(cid)
+                                    && !matches!(
+                                        e.workflow_state.as_str(),
+                                        "deleted" | "rejected" | "inactive" | "completed"
+                                    )
+                            })
+                            .map(|e| e.user_id.0)
+                            .collect();
+                        raw_sids.into_iter().filter(|id| current_enrolled.contains(id)).collect()
                     } else {
                         raw_sids
                     }

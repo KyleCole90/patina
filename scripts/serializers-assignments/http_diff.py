@@ -51,6 +51,37 @@ def send(base, path, who, session, string_ids):
         r = e
     return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
 
+def normalize_allowed(status, body):
+    """Normalizes the two documented non-deterministic fields:
+    1. Rails 500 `error_report_id` (auto-incremented DB sequence when proxied to Rails).
+    2. `assignment_visibility` order (Rails `AssignmentVisibilityService` uses SQL UNION with no ORDER BY)."""
+    if status == 500:
+        try:
+            obj = json.loads(body)
+            if isinstance(obj, dict) and "error_report_id" in obj:
+                obj["error_report_id"] = 0
+                return json.dumps(obj, sort_keys=False).encode()
+        except Exception:
+            pass
+    if b'"assignment_visibility":[' in body:
+        try:
+            def norm(v):
+                if isinstance(v, list):
+                    return [norm(x) for x in v]
+                if isinstance(v, dict):
+                    out = {}
+                    for k, val in v.items():
+                        if k == "assignment_visibility" and isinstance(val, list):
+                            out[k] = sorted(val)
+                        else:
+                            out[k] = norm(val)
+                    return out
+                return v
+            return json.dumps(norm(json.loads(body)), separators=(",", ":")).encode()
+        except Exception:
+            pass
+    return body
+
 def compare(a, b):
     problems = []
     if a[0] != b[0]:
@@ -60,7 +91,7 @@ def compare(a, b):
             problems.append(f"{h}: rails {a[1].get(h)!r} rust {b[1].get(h)!r}")
     if ("etag" in a[1]) != ("etag" in b[1]):
         problems.append(f"etag rails {a[1].get('etag')} rust {b[1].get('etag')}")
-    if a[2] != b[2]:
+    if normalize_allowed(a[0], a[2]) != normalize_allowed(b[0], b[2]):
         problems.append(f"body differs:\n      rails {a[2][:600]!r}\n      rust  {b[2][:600]!r}")
     return problems
 

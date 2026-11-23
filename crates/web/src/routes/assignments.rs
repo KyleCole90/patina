@@ -248,7 +248,13 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
         })
         .await?;
     if !allowed {
-        return Ok(unauthorized(&call));
+        let mut res = unauthorized(&call);
+        // `assignment_groups#index` skips `require_user` and hits `render_unauthorized_action`,
+        // which calls `set_no_cache_headers` (`Cache-Control: no-store`, `Pragma: no-cache`) even on 401.
+        let h = res.headers_mut();
+        h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        return Ok(res);
     }
 
     let all_group_ids = adb::course_active_assignment_group_ids(pool, course.id).await?;
@@ -257,7 +263,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     let base_url = format!("{}/api/v1/courses/{raw}/assignment_groups", call.origin);
     let link = page.link_header(&base_url, params);
 
-    let mut includes = ruby_array(params, "include").unwrap_or_default();
+    let includes = ruby_array(params, "include").unwrap_or_default();
     let excludes = ruby_array(params, "exclude_response_fields").unwrap_or_default();
     let override_dates = if params.has("override_assignment_dates") {
         params.boolean("override_assignment_dates")
