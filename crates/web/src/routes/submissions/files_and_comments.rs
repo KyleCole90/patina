@@ -275,7 +275,7 @@ async fn submission_create_file_action(
 
     // Check `allowed_extensions` (stored as YAML array in Postgres, e.g. "---\n- txt\n- pdf\n")
     if let Some(raw_exts) = asg.allowed_extensions.as_deref() {
-        let allowed: Vec<String> = match canvas_core::yaml::parse(raw_exts) {
+        let allowed: Vec<String> = match canvas_core::yaml::decode(raw_exts) {
             Ok(canvas_core::yaml::Value::Array(items)) => items
                 .into_iter()
                 .filter_map(|v| match v {
