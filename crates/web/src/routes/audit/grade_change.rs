@@ -215,18 +215,34 @@ pub async fn for_course_and_other(
         grader_id,
     };
 
-    let mut path = format!("/api/v1/audit/grade_change/courses/{}", course.id);
-    if restrict_override {
-        path.push_str("/assignments/override");
-    } else if let Some(a) = &assignment {
-        path.push_str(&format!("/assignments/{}", a.id));
+    // `send(url_method, route_args)` fills path segments from `request.path_parameters`
+    // and serializes `route_args` (`assignment`, `course`, `grader`, `student`, without `_id`)
+    // as sorted query params on the Link base URL.
+    let mut path = format!("/api/v1/audit/grade_change/courses/{}", p.course_id);
+    if let Some(raw_a) = &p.assignment_id {
+        path.push_str(&format!("/assignments/{raw_a}"));
     }
+    if let Some(raw_g) = &p.grader_id {
+        path.push_str(&format!("/graders/{raw_g}"));
+    }
+    if let Some(raw_s) = &p.student_id {
+        path.push_str(&format!("/students/{raw_s}"));
+    }
+    let mut route_q = Vec::new();
+    if restrict_override {
+        route_q.push("assignment=override".to_string());
+    } else if let Some(a) = &assignment {
+        route_q.push(format!("assignment={}", a.id));
+    }
+    route_q.push(format!("course={}", course.id));
     if let Some(g) = grader_id {
-        path.push_str(&format!("/graders/{g}"));
+        route_q.push(format!("grader={g}"));
     }
     if let Some(s) = student_id {
-        path.push_str(&format!("/students/{s}"));
+        route_q.push(format!("student={s}"));
     }
+    path.push('?');
+    path.push_str(&route_q.join("&"));
 
     let remove_anonymous = p.student_id.as_deref().is_some_and(|s| !s.is_empty());
     render_events(&call, &filter, &path, Some(&course), remove_anonymous).await

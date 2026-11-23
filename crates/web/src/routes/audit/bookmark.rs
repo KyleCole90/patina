@@ -210,7 +210,7 @@ impl MergedPage {
 }
 
 /// `Api.build_links_from_hash(Api.build_links_hash(base_url, meta))` for a
-/// `BookmarkedCollection` (no `prev`, no `last`).
+/// `BookmarkedCollection` (no `prev`; `last` equals `current` when `next` is `None`).
 pub fn link_header(
     origin: &str,
     path: &str,
@@ -219,14 +219,17 @@ pub fn link_header(
     current_page: &str,
     next_page: Option<&str>,
 ) -> String {
-    let mut base = format!("{origin}{path}?");
+    let sep = if path.contains('?') { '&' } else { '?' };
+    let mut base = format!("{origin}{path}{sep}");
     let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
     if !query.is_empty() {
         base.push_str(&query);
         base.push('&');
     }
+    let last_page = next_page.is_none().then_some(current_page);
     let rels = [
         ("next", next_page),
+        ("last", last_page),
         ("current", Some(current_page)),
         ("first", Some("first")),
     ];
@@ -241,7 +244,7 @@ pub fn link_header(
         size += link.len();
         kept.push((rel, link));
     }
-    ["current", "next", "first"]
+    ["current", "next", "first", "last"]
         .iter()
         .filter_map(|r| kept.iter().find(|(k, _)| k == r))
         .map(|(r, l)| format!("<{l}>; rel=\"{r}\""))
