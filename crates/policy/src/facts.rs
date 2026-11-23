@@ -40,6 +40,7 @@ pub struct Facts {
     pub files: crate::files_facts::FilesFacts,
     pub outcomes_rubrics: crate::outcomes_rubrics_facts::OutcomesRubricsFacts,
     pub wiki: crate::wiki_page::WikiFacts,
+    pub modules: crate::modules_facts::ModulesFacts,
 }
 
 #[derive(Clone, Debug)]
