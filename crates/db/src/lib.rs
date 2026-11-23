@@ -18,6 +18,7 @@ pub mod grading_config_rows;
 pub mod inbox_store;
 pub mod nav_tabs;
 pub mod notifications;
+pub mod pacing_rows;
 pub mod polls_ai;
 pub mod pseudonyms;
 pub mod serializer_rows;
