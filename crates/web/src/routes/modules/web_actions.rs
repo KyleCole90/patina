@@ -19,7 +19,7 @@ use serde_json::{Map, Value, json};
 use super::{
     ModPerm, Outcome, accept_header, accept_language, check_english, find_course,
     modules_visible_to, no_content, parse_id, progression_is_outdated, redirect_302,
-    require_web_user, unauthorized, wants_json,
+    require_web_user, wants_json, web_json, web_status_json, web_unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
@@ -284,12 +284,12 @@ async fn show_module_action(
         .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "read"))
         .await?;
     if !can_read {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, false);
     }
 
     if !wants_json(accept.as_deref()) {
         let loc = format!("{}/courses/{}/modules#module_{}", call.origin, course.id, cm.id);
-        return redirect_302(&loc);
+        return redirect_302(&loc, true);
     }
 
     Err(Fallback("context_modules#show json content_tags"))
@@ -323,7 +323,7 @@ async fn toggle_collapse_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
         .await?;
     if !can_read {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, false);
     }
 
     if !call.params.has("collapse") {
@@ -359,11 +359,11 @@ async fn toggle_collapse_action(
 
     if !wants_json(accept.as_deref()) {
         let loc = format!("{}/courses/{}/modules", call.origin, course.id);
-        return redirect_302(&loc);
+        return redirect_302(&loc, true);
     }
 
     if updated.collapsed == Some(true) {
-        return Ok(call.json(progression_as_json(&updated)?));
+        return Ok(web_json(&call, progression_as_json(&updated)?));
     }
 
     // Expanding: render visible content_tags as Rails `ContentTag#as_json` array
@@ -388,7 +388,7 @@ async fn toggle_collapse_action(
                 .is_some_and(|a| a.quiz_lti);
         out.push(content_tag_as_json(t, quiz_lti)?);
     }
-    Ok(call.json(Value::Array(out)))
+    Ok(web_json(&call, Value::Array(out)))
 }
 
 /// `ContextModulesController#toggle_collapse_all` (41 reqs).
@@ -416,7 +416,7 @@ async fn toggle_collapse_all_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
         .await?;
     if !can_read {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, false);
     }
 
     if !call.params.has("collapse") {
@@ -495,7 +495,7 @@ async fn progressions_action(
         })
         .await?;
     if !can_read {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, is_json);
     }
 
     let modules_perf = perm
@@ -507,7 +507,7 @@ async fn progressions_action(
             let mid = parse_id(raw_mid, "non-numeric context_module_id")?;
             active_mods.retain(|m| m.id == mid);
             if active_mods.is_empty() {
-                return Ok(call.enc.render(StatusCode::NOT_FOUND, json!([])));
+                return Ok(web_status_json(&call, StatusCode::NOT_FOUND, json!([])));
             }
         }
     }
@@ -536,7 +536,7 @@ async fn progressions_action(
                 }
                 out.push(progression_as_json(p)?);
             }
-            return Ok(call.json(Value::Array(out)));
+            return Ok(web_json(&call, Value::Array(out)));
         }
         // Teacher viewing all progressions: check large_roster (Course#large_roster = >100 students)
         let mod_ids: Vec<i64> = active_mods.iter().map(|m| m.id).collect();
@@ -552,7 +552,7 @@ async fn progressions_action(
             }
             out.push(progression_as_json(p)?);
         }
-        return Ok(call.json(Value::Array(out)));
+        return Ok(web_json(&call, Value::Array(out)));
     }
 
     if is_student {
@@ -574,7 +574,7 @@ async fn progressions_action(
             }
             out.push(progression_as_json(p)?);
         }
-        return Ok(call.json(Value::Array(out)));
+        return Ok(web_json(&call, Value::Array(out)));
     }
 
     // Observer / public user: module progressions don't apply, unlock_at still does
@@ -597,7 +597,7 @@ async fn progressions_action(
             })
         })
         .collect();
-    Ok(call.json(Value::Array(out)))
+    Ok(web_json(&call, Value::Array(out)))
 }
 
 /// `ContextModulesController#item_redirect` (30 reqs).
@@ -650,10 +650,10 @@ async fn item_redirect_action(
         })
         .await?;
     if !can_read {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, false);
     }
     if (tag.unpublished() || cm.unpublished()) && !can_view_unpub {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, false);
     }
 
     // Only serve pure redirect types when progression is already up-to-date and not collapsed
@@ -707,7 +707,7 @@ async fn item_redirect_action(
         }
         _ => return Err(Fallback("item_redirect html/external content type")),
     };
-    redirect_302(&loc)
+    redirect_302(&loc, true)
 }
 
 async fn module_redirect_action(
@@ -749,7 +749,7 @@ async fn module_redirect_action(
         })
         .await?;
     if !can_read {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, false);
     }
 
     if !is_teacher && mdb::course_has_selective_release_overrides(pool, course.id).await? {

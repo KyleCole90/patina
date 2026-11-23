@@ -17,7 +17,8 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ModPerm, Outcome, accept_language, check_english, find_course, module_items_visible_to,
-    modules_visible_to, parse_id, progression_is_outdated, unauthorized,
+    modules_visible_to, parse_id, progression_is_outdated, web_json, web_status_json,
+    web_unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
@@ -93,7 +94,7 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
         })
         .await?;
     if !can_read {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, false);
     }
 
     let modules_perf = perm
@@ -106,7 +107,7 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
             let mid = parse_id(raw_mid, "non-numeric context_module_id")?;
             let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
             if !vis_mods.iter().any(|m| m.id == mid) {
-                return Ok(call.enc.render(StatusCode::NOT_FOUND, json!({})));
+                return Ok(web_status_json(&call, StatusCode::NOT_FOUND, json!({})));
             }
             all_tags.retain(|t| t.context_module_id == Some(mid));
         }
@@ -298,7 +299,7 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
         info.insert(tag.id.to_string(), Value::Object(entry));
     }
 
-    Ok(call.json(Value::Object(info)))
+    Ok(web_json(&call, Value::Object(info)))
 }
 
 /// `ContextModulesController#content_tag_estimated_duration_data` (21 reqs).
@@ -326,7 +327,7 @@ async fn estimated_duration_info_action(
         .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
         .await?;
     if !can_read {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, false);
     }
 
     let modules_perf = perm
@@ -338,7 +339,7 @@ async fn estimated_duration_info_action(
             let mid = parse_id(raw_mid, "non-numeric context_module_id")?;
             let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
             if !vis_mods.iter().any(|m| m.id == mid) {
-                return Ok(call.enc.render(StatusCode::NOT_FOUND, json!({})));
+                return Ok(web_status_json(&call, StatusCode::NOT_FOUND, json!({})));
             }
             all_tags.retain(|t| t.context_module_id == Some(mid));
         }
@@ -426,7 +427,7 @@ async fn estimated_duration_info_action(
         }
     }
 
-    Ok(call.json(Value::Object(info)))
+    Ok(web_json(&call, Value::Object(info)))
 }
 
 /// `ContextModulesController#content_tag_master_course_data` (43 reqs).
@@ -460,13 +461,13 @@ async fn master_course_info_action(
         })
         .await?;
     if !can_read_admin {
-        return Ok(unauthorized(&call));
+        return web_unauthorized(&call, false);
     }
 
     let is_child = mdb::is_child_course(pool, course.id).await?;
     let is_master = mdb::is_master_course(pool, course.id).await?;
     if !is_child && !is_master {
-        return Ok(call.json(json!({})));
+        return Ok(web_json(&call, json!({})));
     }
 
     let modules_perf = perm
@@ -478,9 +479,11 @@ async fn master_course_info_action(
             let mid = parse_id(raw_mid, "non-numeric context_module_id")?;
             let vis_mods = modules_visible_to(pool, &mut perm, &course, me).await?;
             if !vis_mods.iter().any(|m| m.id == mid) {
-                return Ok(call
-                    .enc
-                    .render(StatusCode::NOT_FOUND, json!({ "tag_restrictions": {} })));
+                return Ok(web_status_json(
+                    &call,
+                    StatusCode::NOT_FOUND,
+                    json!({ "tag_restrictions": {} }),
+                ));
             }
             all_tags.retain(|t| t.context_module_id == Some(mid));
         }
@@ -520,7 +523,7 @@ async fn master_course_info_action(
         }
     }
 
-    Ok(call.json(json!({ "tag_restrictions": restrictions })))
+    Ok(web_json(&call, json!({ "tag_restrictions": restrictions })))
 }
 
 fn parse_restrictions_yaml(raw: Option<&str>) -> Result<Value, Fallback> {
@@ -583,7 +586,7 @@ async fn prerequisites_action(
     };
 
     let Some(uid) = me else {
-        return Ok(call.json(json!({})));
+        return Ok(web_json(&call, json!({})));
     };
     let all_mod_ids: Vec<i64> = active_mods.iter().map(|m| m.id).collect();
     let progs = mdb::progressions_for_user(pool, uid, &all_mod_ids).await?;
@@ -650,7 +653,7 @@ async fn prerequisites_action(
             if mp.workflow_state == "completed" {
                 continue;
             }
-            let pres = prereqs_needing_finishing(&call, course.id, m, mp, &active_tags, None)?;
+            let pres = prereqs_needing_finishing(course.id, m, mp, &active_tags, None)?;
             out_mods.push(json!({
                 "id": m.id,
                 "name": m.name,
@@ -658,14 +661,14 @@ async fn prerequisites_action(
                 "locked": mp.workflow_state == "locked",
             }));
         }
-        return Ok(call.json(json!({ "locked": true, "modules": out_mods })));
+        return Ok(web_json(&call, json!({ "locked": true, "modules": out_mods })));
     }
 
     if cm.require_sequential_progress == Some(true)
         && tag.and_then(|t| t.position).is_some_and(|tp| cur_pos < tp)
     {
-        let pres = prereqs_needing_finishing(&call, course.id, cm, prog, &active_tags, tag)?;
-        return Ok(call.json(json!({
+        let pres = prereqs_needing_finishing(course.id, cm, prog, &active_tags, tag)?;
+        return Ok(web_json(&call, json!({
             "locked": true,
             "modules": [{
                 "id": cm.id,
@@ -676,11 +679,10 @@ async fn prerequisites_action(
         })));
     }
 
-    Ok(call.json(json!({ "locked": false })))
+    Ok(web_json(&call, json!({ "locked": false })))
 }
 
 fn prereqs_needing_finishing(
-    call: &Call,
     course_id: i64,
     cm: &mdb::ContextModuleRow,
     prog: &mdb::ProgressionRow,
@@ -719,7 +721,7 @@ fn prereqs_needing_finishing(
             && (cm.require_sequential_progress != Some(true)
                 || tag.position.unwrap_or(0) <= cur_pos);
         out.push(json!({
-            "url": format!("{}/courses/{}/modules/items/{}", call.origin, course_id, tag.id),
+            "url": format!("/courses/{}/modules/items/{}", course_id, tag.id),
             "id": tag.id,
             "context_module_id": cm.id,
             "title": tag.title,

@@ -176,6 +176,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(api_items::redirect)),
         )
         .route(
+            "/courses/{course_id}/module_item_redirect/{id}",
+            ported(get(api_items::redirect)),
+        )
+        .route(
             "/api/v1/courses/{course_id}/modules/items/{id}/duplicate",
             ported(post(api_items::duplicate)),
         )
@@ -386,6 +390,35 @@ pub(crate) fn unauthorized(call: &Call) -> Response {
     res
 }
 
+pub(crate) fn web_unauthorized(call: &Call, json_format: bool) -> Result<Response, Fallback> {
+    if !json_format {
+        return Err(Fallback("web unauthorized response"));
+    }
+    let mut res = unauthorized(call);
+    res.headers_mut().remove(header::WWW_AUTHENTICATE);
+    Ok(res)
+}
+
+pub(crate) fn web_json(call: &Call, value: serde_json::Value) -> Response {
+    let mut res = call.json(value);
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    res
+}
+
+pub(crate) fn web_status_json(
+    call: &Call,
+    status: StatusCode,
+    value: serde_json::Value,
+) -> Response {
+    let mut res = call.enc.render(status, value);
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    res
+}
+
 pub(crate) fn bad_request_msg(call: &Call, msg: &str) -> Response {
     call.enc
         .render(StatusCode::BAD_REQUEST, serde_json::json!({ "message": msg }))
@@ -405,11 +438,22 @@ pub(crate) fn no_content() -> Response {
     StatusCode::NO_CONTENT.into_response()
 }
 
-pub(crate) fn redirect_302(loc: &str) -> Result<Response, Fallback> {
-    if HeaderValue::from_str(loc).is_err() {
-        return Err(Fallback("invalid redirect header"));
+pub(crate) fn redirect_302(loc: &str, web_headers: bool) -> Result<Response, Fallback> {
+    let hv = HeaderValue::from_str(loc).map_err(|_| Fallback("invalid redirect header"))?;
+    let mut res = StatusCode::FOUND.into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(header::LOCATION, hv);
+    if web_headers {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    } else {
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     }
-    Ok(crate::redirect::found(loc))
+    Ok(res)
 }
 
 pub(crate) fn ruby_array(params: &Params, key: &str) -> Vec<String> {

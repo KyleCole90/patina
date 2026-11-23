@@ -246,9 +246,13 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
                     )
                     .await?;
                 if perm_links {
-                    return Err(Fallback("item_sequence permanent_page_links"));
+                    match mdb::wiki_page_id_by_lookup_slug(pool, course.id, raw_asset_id).await? {
+                        Some(id) => Some(id),
+                        None => mdb::wiki_page_id_by_url(pool, wid, raw_asset_id).await?,
+                    }
+                } else {
+                    mdb::wiki_page_id_by_url(pool, wid, raw_asset_id).await?
                 }
-                mdb::wiki_page_id_by_url(pool, wid, raw_asset_id).await?
             } else {
                 None
             }
@@ -1033,7 +1037,7 @@ async fn redirect_action(
         return Err(Fallback("external_url redirect progression write"));
     }
     let url = tag.url.as_deref().ok_or(Fallback("external_url missing url"))?;
-    redirect_302(url)
+    redirect_302(url, false)
 }
 
 async fn progression_action_guard(

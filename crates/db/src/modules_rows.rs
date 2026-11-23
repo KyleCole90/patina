@@ -1338,6 +1338,25 @@ pub async fn wiki_page_id_by_url(
     .await
 }
 
+pub async fn wiki_page_id_by_lookup_slug(
+    pool: &PgPool,
+    course_id: i64,
+    slug: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT wpl.wiki_page_id
+         FROM public.wiki_page_lookups wpl
+         JOIN public.wiki_pages wp ON wp.id = wpl.wiki_page_id
+         WHERE wpl.context_type = 'Course' AND wpl.context_id = $1
+           AND wpl.slug = $2 AND wp.workflow_state <> 'deleted'
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(slug)
+    .fetch_optional(pool)
+    .await
+}
+
 pub async fn attachments_meta(
     pool: &PgPool,
     ids: &[i64],

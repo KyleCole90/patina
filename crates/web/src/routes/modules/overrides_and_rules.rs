@@ -751,13 +751,10 @@ async fn serialize_rules(
 }
 
 fn opt_bound(b: Option<f64>) -> Value {
-    // Postgres `numeric` serializes as string in Rails ActiveRecord JSON (BigDecimal -> string)!
     match b {
-        Some(f) => Value::String(if f.fract() == 0.0 {
-            format!("{f:.1}")
-        } else {
-            format!("{f}")
-        }),
+        Some(f) => serde_json::Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
         None => Value::Null,
     }
 }
