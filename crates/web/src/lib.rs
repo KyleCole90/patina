@@ -5,6 +5,7 @@ pub mod api;
 mod auth;
 mod conditional;
 pub mod ctx;
+pub mod file_store;
 pub mod page;
 mod policy_flags;
 pub mod proxy;
