@@ -4,8 +4,7 @@
 //! rights with `can`, and hands its [`Page`] to `page` for the tabs, crumbs
 //! and context `ENV`. See rust/docs/page-shell.md.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::nav_tabs::{self as db, NavAccount, NavCourse, NavTool};
@@ -13,7 +12,7 @@ use canvas_flags::{Env, Target};
 use canvas_policy::facts::{EnrollmentType, Facts, Settings};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::load::{Scope, load};
-use canvas_policy::{Features, Model, Policy};
+use canvas_policy::{Model, Policy};
 use serde_json::json;
 use yaml_rust2::Yaml;
 
@@ -21,6 +20,7 @@ use super::env::ContextEnv;
 use super::nav::{self, AccountFacts, CourseFacts, Crumb, Tab, TabId, ToolTab};
 use super::{Owner, Page, Req, Shell};
 use crate::api::Fallback;
+use crate::policy_flags::PolicyFlags;
 
 /// A course page's `@context`.
 pub struct CourseShell {
@@ -374,7 +374,7 @@ fn manageable(facts: &Facts, flags: &Flags, id: i64, root: bool, name: &str) -> 
         _ => {}
     }
     p.account_allows.is_none_or(|allows| {
-        let policy = Policy::new(facts, flags, chrono::Utc::now().naive_utc());
+        let policy = Policy::new(facts, &flags.policy, chrono::Utc::now().naive_utc());
         allows(&policy, AccountId(id))
     })
 }
@@ -462,19 +462,19 @@ fn tool_tabs(tools: &[NavTool], placement: &str, scope: impl Fn(&NavTool) -> boo
     Ok(out)
 }
 
-/// Flag answers for a page: loaded on demand, and the sync `Features`
-/// policy asks through, which answers from what's loaded and records what
-/// it missed so [`Flags::rights`] can load it and ask again.
+/// Flag answers for a page, loaded on demand, plus the ones policy's
+/// rules ask for through [`PolicyFlags`].
 struct Flags<'a> {
     env: &'a Env<'a>,
     targets: HashMap<ContextRef, Target>,
     known: HashMap<(ContextRef, String), (bool, bool)>,
-    missed: RefCell<HashSet<(i64, String)>>,
+    /// What policy's rules have asked for, for [`manageable`] to reuse.
+    policy: PolicyFlags<'a>,
 }
 
 impl<'a> Flags<'a> {
     async fn new(env: &'a Env<'a>) -> Result<Flags<'a>, Fallback> {
-        Ok(Flags { env, targets: HashMap::new(), known: HashMap::new(), missed: RefCell::default() })
+        Ok(Flags { env, targets: HashMap::new(), known: HashMap::new(), policy: PolicyFlags::new(env.registry) })
     }
 
     async fn load(&mut self, ctx: ContextRef, flag: &str) -> Result<(bool, bool), Fallback> {
@@ -501,8 +501,7 @@ impl<'a> Flags<'a> {
         self.known[&(ctx, flag.to_string())].0
     }
 
-    /// `obj.grants_right?(user, right)` for each of `names`. The rules run
-    /// until they ask for no flag the last round didn't load.
+    /// `obj.grants_right?(user, right)` for each of `names`.
     async fn rights<M: Model>(
         &mut self,
         facts: &Facts,
@@ -511,41 +510,13 @@ impl<'a> Flags<'a> {
         names: &[&'static str],
         now: chrono::NaiveDateTime,
     ) -> Result<HashMap<&'static str, bool>, Fallback> {
-        for _ in 0..5 {
-            let answers: HashMap<&'static str, bool> = {
-                let p = Policy::new(facts, &*self, now);
+        let answers = self
+            .policy
+            .settle(self.env, |flags| {
+                let p = Policy::new(facts, flags, now);
                 names.iter().map(|&r| (r, M::right(r).is_some() && p.grants(obj, Some(UserId(me)), r))).collect()
-            };
-            let missed: Vec<_> = self.missed.get_mut().drain().collect();
-            if missed.is_empty() {
-                return Ok(answers);
-            }
-            for (account, flag) in missed {
-                self.load(ContextRef::Account(account), &flag).await?;
-            }
-        }
-        Err(Fallback("policy flags did not settle"))
-    }
-
-    fn ask(&self, account: AccountId, flag: &str) -> (bool, bool) {
-        match self.known.get(&(ContextRef::Account(account.0), flag.to_string())) {
-            Some(&v) => v,
-            None => {
-                self.missed.borrow_mut().insert((account.0, flag.to_string()));
-                (false, false)
-            }
-        }
-    }
-}
-
-impl Features for Flags<'_> {
-    fn enabled(&self, account: AccountId, flag: &str) -> bool {
-        self.ask(account, flag).0
-    }
-    fn allowed(&self, account: AccountId, flag: &str) -> bool {
-        self.ask(account, flag).1
-    }
-    fn exists(&self, flag: &str) -> bool {
-        self.env.registry.exists(flag)
+            })
+            .await?;
+        Ok(answers)
     }
 }
