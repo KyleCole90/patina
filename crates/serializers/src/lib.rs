@@ -19,6 +19,7 @@ pub mod account;
 pub mod attachment;
 pub mod course;
 pub mod enrollment;
+pub mod group;
 pub mod section;
 mod sis;
 pub mod user;
