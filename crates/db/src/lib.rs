@@ -9,6 +9,7 @@ pub mod config;
 pub mod developer_keys;
 pub mod feature_flags;
 pub mod grants;
+pub mod grading_config_rows;
 pub mod notifications;
 pub mod pseudonyms;
 pub mod settings;
