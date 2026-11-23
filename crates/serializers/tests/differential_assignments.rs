@@ -54,6 +54,7 @@ struct Case {
     kind: String,
     viewer: Option<i64>,
     string_ids: bool,
+    now: Option<chrono::NaiveDateTime>,
     args: Value,
     json: String,
 }
@@ -237,7 +238,7 @@ async fn setup() -> Option<Setup> {
     };
     let pool = PgPool::connect(&url).await.unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
-    let registry = Registry::load(&[&root.join("config/feature_flags")], Environment::Test).unwrap();
+    let registry = Registry::load(&[&root.join("config/feature_flags")], Environment::Ci).unwrap();
     let site_admin = canvas_db::accounts::special(&pool, "site_admin").await.unwrap().map(|a| a.id);
     let domain_root = canvas_db::accounts::special(&pool, "default").await.unwrap().unwrap().id;
     let mut files: Vec<_> = std::fs::read_dir(&path).unwrap().map(|f| f.unwrap().path()).collect();
@@ -248,10 +249,15 @@ async fn setup() -> Option<Setup> {
         .filter(|l| !l.trim().is_empty())
         .map(|l| {
             let v: Value = serde_json::from_str(l).unwrap();
+            let now = v["now"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.naive_utc());
             Case {
                 kind: v["kind"].as_str().unwrap().into(),
                 viewer: v["viewer"].as_i64(),
                 string_ids: v["string_ids"].as_bool().unwrap(),
+                now,
                 args: v["args"].clone(),
                 json: v["json"].as_str().unwrap().into(),
             }
@@ -267,7 +273,7 @@ async fn setup() -> Option<Setup> {
 }
 
 async fn rebuild(s: &Setup, c: &Case, tamper: bool) -> Result<String, Unported> {
-    let now = chrono::Utc::now().naive_utc();
+    let now = c.now.unwrap_or_else(|| chrono::Utc::now().naive_utc());
     let mut rows = AssignmentRows::load(&s.pool, &need(c), s.domain_root, now).await.unwrap();
     if tamper {
         for a in rows.assignments.values_mut() {

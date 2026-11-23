@@ -25,6 +25,7 @@ pub struct LockInfo {
     pub can_view: Option<bool>,
     pub context_module: Option<ContextModuleLock>,
     pub manually_locked: Option<bool>,
+    pub missing_permission: Option<String>,
 }
 
 impl LockInfo {
@@ -42,6 +43,9 @@ impl LockInfo {
         }
         if let Some(ml) = self.manually_locked {
             m.insert("manually_locked".into(), ml.into());
+        }
+        if let Some(mp) = &self.missing_permission {
+            m.insert("missing_permission".into(), Value::String(mp.clone()));
         }
         m.insert("asset_string".into(), Value::String(self.asset_string.clone()));
         if let Some(cm) = &self.context_module {
@@ -147,7 +151,7 @@ pub fn lock_explanation(
             if cm.workflow_state != "unpublished" {
                 let modules_url = format!("{origin}/courses/{cid}/modules#module_{}", cm.id);
                 let prereq_path = format!(
-                    "/courses/{cid}/modules/{}/prerequisites_needing_finishing/{}",
+                    "/courses/{cid}/modules/{}/prerequisites/{}",
                     cm.id, info.asset_string
                 );
                 html.push_str("<br>");

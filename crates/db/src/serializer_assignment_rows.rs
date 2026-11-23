@@ -947,16 +947,18 @@ pub async fn accounts_have_brand_overrides(
 
 /// Active students in a course (for `include[]=assignment_visibility`).
 pub async fn course_student_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT DISTINCT user_id FROM public.enrollments
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM public.enrollments
          WHERE course_id = $1
            AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
            AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')
-         ORDER BY user_id",
+         ORDER BY id",
     )
     .bind(course_id)
     .fetch_all(pool)
-    .await
+    .await?;
+    let mut seen = std::collections::HashSet::with_capacity(rows.len());
+    Ok(rows.into_iter().filter(|id| seen.insert(*id)).collect())
 }
 
 /// Needs grading count per assignment for a non-moderated (or grades-published) assignment,

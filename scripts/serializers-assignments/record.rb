@@ -32,9 +32,10 @@ class Case
     viewer = viewer_id && User.find(viewer_id)
     host = host_for(@controller_class, string_ids)
     host.instance_variable_set(:@current_user, viewer)
+    now = Time.now.utc.iso8601(6)
     value = yield(host, viewer)
     json = ActiveSupport::JSON.encode(host.send(:json_cast, value))
-    @out.puts({ kind: @kind, viewer: viewer_id, string_ids:, args:, json: }.to_json)
+    @out.puts({ kind: @kind, viewer: viewer_id, string_ids:, now:, args:, json: }.to_json)
   rescue => e
     warn "#{@kind} #{args.inspect}: #{e.class}: #{e.message}\n  #{e.backtrace.first(4).join("\n  ")}"
   end

@@ -1172,7 +1172,7 @@ impl AssignmentView<'_> {
             } else if active_ra.is_some() {
                 return Err(Unported("assignment_json ab_guid_through_rubric"));
             } else {
-                hash.insert("ab_guid".into(), Value::Null);
+                hash.insert("ab_guid".into(), json!([]));
             }
         }
 
@@ -1224,7 +1224,20 @@ impl AssignmentView<'_> {
             let truncated = raw_description.map(|d| ruby_truncate(d, 1000, "... (truncated)"));
             payload_map.insert("lti_assignment_description".into(), opt(truncated));
         }
-        let payload = b64url_nopad(Value::Object(payload_map).to_string().as_bytes());
+        // Ruby ActiveSupport::JSON.encode escapes `<`, `>`, `&` as `\u003c`, `\u003e`, `\u0026`.
+        let raw_json = Value::Object(payload_map).to_string();
+        let mut escaped = String::with_capacity(raw_json.len());
+        for c in raw_json.chars() {
+            match c {
+                '<' => escaped.push_str("\\u003c"),
+                '>' => escaped.push_str("\\u003e"),
+                '&' => escaped.push_str("\\u0026"),
+                '\u{2028}' => escaped.push_str("\\u2028"),
+                '\u{2029}' => escaped.push_str("\\u2029"),
+                _ => escaped.push(c),
+            }
+        }
+        let payload = b64url_nopad(escaped.as_bytes());
         let signing_input = format!("{header}.{payload}");
         let sig = b64url_nopad(&hmac_sha256_bytes(self.jwt_key.as_bytes(), signing_input.as_bytes()));
         format!("{signing_input}.{sig}")
@@ -1549,6 +1562,7 @@ impl AssignmentView<'_> {
                 can_view: None,
                 context_module: None,
                 manually_locked: None,
+                missing_permission: None,
             }));
         }
         if a.could_be_locked {
@@ -1570,6 +1584,7 @@ impl AssignmentView<'_> {
                                     unlock_at: cm.unlock_at,
                                 }),
                                 manually_locked: None,
+                                missing_permission: None,
                             }));
                         }
                         if cm.unlock_at.is_some_and(|u| u > now) {
@@ -1587,6 +1602,7 @@ impl AssignmentView<'_> {
                                     unlock_at: cm.unlock_at,
                                 }),
                                 manually_locked: None,
+                                missing_permission: None,
                             }));
                         }
                         if cm.prerequisites.as_deref().is_some_and(|p| !p.trim().is_empty() && p.trim() != "--- []")
@@ -1606,6 +1622,7 @@ impl AssignmentView<'_> {
                 can_view: Some(true),
                 context_module: None,
                 manually_locked: None,
+                missing_permission: None,
             }));
         }
         if self.assignment_is_discussion_topic(a) {
@@ -1619,6 +1636,7 @@ impl AssignmentView<'_> {
                     can_view: Some(true),
                     context_module: None,
                     manually_locked: Some(true),
+                    missing_permission: None,
                 }));
             }
             if dt.delayed_post_at.is_some_and(|d| d > now) {
@@ -1629,6 +1647,7 @@ impl AssignmentView<'_> {
                     can_view: None,
                     context_module: None,
                     manually_locked: None,
+                    missing_permission: None,
                 }));
             }
             if dt.lock_at.is_some_and(|l| l < now) {
@@ -1639,13 +1658,14 @@ impl AssignmentView<'_> {
                     can_view: Some(true),
                     context_module: None,
                     manually_locked: None,
+                    missing_permission: None,
                 }));
             }
         }
         if self.assignment_is_quiz(a) {
             let q = &self.rows.quizzes[&a.id];
-            let q_asset = format!("quiz_{}", q.id);
-            if q.unlock_at.is_some_and(|u| u > now) {
+            let q_asset = format!("quizzes:quiz_{}", q.id);
+            if !paces && q.unlock_at.is_some_and(|u| u > now) {
                 return Ok(Some(LockInfo {
                     asset_string: q_asset,
                     unlock_at: q.unlock_at,
@@ -1653,9 +1673,10 @@ impl AssignmentView<'_> {
                     can_view: None,
                     context_module: None,
                     manually_locked: None,
+                    missing_permission: None,
                 }));
             }
-            if q.lock_at.is_some_and(|l| l < now) {
+            if !paces && q.lock_at.is_some_and(|l| l <= now) {
                 return Ok(Some(LockInfo {
                     asset_string: q_asset,
                     unlock_at: None,
@@ -1663,6 +1684,19 @@ impl AssignmentView<'_> {
                     can_view: Some(true),
                     context_module: None,
                     manually_locked: None,
+                    missing_permission: None,
+                }));
+            }
+            let course_public = self.view.p.facts.courses[&CourseId(course_id)].is_public;
+            if !course_public && !self.view.course_can(course_id, "participate_as_student") {
+                return Ok(Some(LockInfo {
+                    asset_string: q_asset,
+                    unlock_at: None,
+                    lock_at: None,
+                    can_view: None,
+                    context_module: None,
+                    manually_locked: None,
+                    missing_permission: Some("participate_as_student".into()),
                 }));
             }
         }
@@ -2035,8 +2069,8 @@ impl AssignmentView<'_> {
         if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
             return Err(Unported("all_dates with context_module overrides"));
         }
-        let user_ovs: Vec<&adb::AssignmentOverride> = match self.view.viewer {
-            None => all_ovs.clone(),
+        let (user_ovs, filter_group_titles): (Vec<&adb::AssignmentOverride>, bool) = match self.view.viewer {
+            None => (all_ovs.clone(), false),
             Some(uid) => {
                 // Check observer with observed students.
                 let is_observer = self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
@@ -2049,10 +2083,19 @@ impl AssignmentView<'_> {
                 if is_observer && !self.user_has_been_admin(a.context_id, uid) {
                     return Err(Unported("all_dates for observer with observed students"));
                 }
-                if self.user_has_been_student(a.context_id, uid) || self.user_has_been_admin(a.context_id, uid) {
-                    self.overrides_for_user(a, uid, &all_ovs)
+                let has_observer = self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
+                    e.course_id == CourseId(a.context_id)
+                        && e.user_id == UserId(uid)
+                        && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+                });
+                if self.user_has_been_student(a.context_id, uid)
+                    || self.user_has_been_admin(a.context_id, uid)
+                    || has_observer
+                {
+                    (self.overrides_for_user(a, uid, &all_ovs), true)
                 } else {
-                    all_ovs.clone()
+                    (all_ovs.clone(), false)
                 }
             }
         };
@@ -2081,7 +2124,8 @@ impl AssignmentView<'_> {
             m.insert("due_at".into(), time(o.due_at));
             m.insert("unlock_at".into(), time(o.unlock_at));
             m.insert("lock_at".into(), time(o.lock_at));
-            let hide_group_title = o.set_type.as_deref() == Some("Group")
+            let hide_group_title = filter_group_titles
+                && o.set_type.as_deref() == Some("Group")
                 && o.set_id.is_some_and(|gid| {
                     !self
                         .view
