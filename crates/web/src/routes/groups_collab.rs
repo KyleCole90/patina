@@ -60,7 +60,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/groups/{group_id}/permissions", ported(get(groups::permissions)))
         .route("/api/v1/groups/{group_id}/permissions.json", ported(get(groups::permissions)))
         .route("/api/v1/groups/{group_id}/preview_html", ported(post(groups::preview_html)))
+        .route("/api/v1/groups/{group_id}/preview_html.json", ported(post(groups::preview_html)))
         .route("/api/v1/groups/{group_id}/invite", ported(post(groups::invite)))
+        .route("/api/v1/groups/{group_id}/invite.json", ported(post(groups::invite)))
         .route("/api/v1/groups/{group_id}/activity_stream", ported(get(groups::activity_stream)))
         .route("/api/v1/groups/{group_id}/activity_stream.json", ported(get(groups::activity_stream)))
         .route("/api/v1/groups/{group_id}/activity_stream/summary", ported(get(groups::activity_stream_summary)))
@@ -110,6 +112,10 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/group_categories/{group_category_id}/users.json", ported(get(categories::users)))
         .route(
             "/api/v1/group_categories/{group_category_id}/assign_unassigned_members",
+            ported(post(categories::assign_unassigned_members)),
+        )
+        .route(
+            "/api/v1/group_categories/{group_category_id}/assign_unassigned_members.json",
             ported(post(categories::assign_unassigned_members)),
         )
         .route(

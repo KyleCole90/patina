@@ -2646,3 +2646,173 @@ pub async fn has_student_context_card_tool(
     .fetch_one(pool)
     .await
 }
+
+/// `AssetUserAccess.log` upsert for Course/Group views (`log_api_asset_access`).
+#[allow(clippy::too_many_arguments)]
+pub async fn log_asset_access(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    display_name: Option<&str>,
+    membership_type: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
+        "SELECT id, view_score FROM public.asset_user_accesses \
+         WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(asset_code)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some((id, view_score)) = existing {
+        sqlx::query(
+            "UPDATE public.asset_user_accesses \
+             SET view_score = $2, last_access = $3, updated_at = $3, \
+                 membership_type = COALESCE(membership_type, $4) \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(view_score.unwrap_or(0.0) + 1.0)
+        .bind(now)
+        .bind(membership_type)
+        .execute(pool)
+        .await
+        .map(drop)
+    } else {
+        sqlx::query(
+            "INSERT INTO public.asset_user_accesses \
+             (asset_code, asset_group_code, user_id, context_id, context_type, \
+              last_access, created_at, updated_at, asset_category, view_score, \
+              action_level, display_name, membership_type, root_account_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10)",
+        )
+        .bind(asset_code)
+        .bind(asset_group_code)
+        .bind(user_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(now)
+        .bind(asset_category)
+        .bind(display_name)
+        .bind(membership_type)
+        .bind(root_account_id)
+        .execute(pool)
+        .await
+        .map(drop)
+    }
+}
+
+pub async fn user_course_membership_type(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, Error> {
+    sqlx::query_scalar(
+        "SELECT type FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY CASE workflow_state WHEN 'active' THEN 0 WHEN 'invited' THEN 1 \
+                  WHEN 'creation_pending' THEN 2 ELSE 3 END, id ASC \
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn user_has_group_membership(
+    pool: &PgPool,
+    group_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.group_memberships \
+         WHERE group_id = $1 AND user_id = $2 AND workflow_state <> 'deleted')",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Filter an already-scoped, ordered list of user IDs using `UserSearch.for_user_in_context` rules,
+/// preserving the original `candidate_ids` order.
+pub async fn filter_user_ids_by_search(
+    pool: &PgPool,
+    candidate_ids: &[i64],
+    root_account_id: i64,
+    search_term: &str,
+    include_login: bool,
+    include_email: bool,
+    include_sis: bool,
+) -> Result<Vec<i64>, Error> {
+    if candidate_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let escaped = search_term
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    let pattern = format!("%{escaped}%");
+    let id_match: Option<i64> = if !search_term.is_empty()
+        && search_term.bytes().all(|b| b.is_ascii_digit())
+    {
+        search_term.parse::<i64>().ok().filter(|&id| id > 0)
+    } else {
+        None
+    };
+
+    let matched: Vec<i64> = sqlx::query_scalar(
+        "SELECT u.id FROM public.users u \
+         WHERE u.id = ANY($1) AND ( \
+             lower(COALESCE(u.name, u.short_name, '')) LIKE lower($2) \
+             OR ($3::bigint IS NOT NULL AND u.id = $3) \
+             OR ($4 AND EXISTS ( \
+                 SELECT 1 FROM public.pseudonyms p \
+                 WHERE p.user_id = u.id AND p.account_id = $7 \
+                   AND p.workflow_state = 'active' \
+                   AND lower(p.unique_id) LIKE lower($2) \
+             )) \
+             OR ($5 AND EXISTS ( \
+                 SELECT 1 FROM public.communication_channels cc \
+                 WHERE cc.user_id = u.id \
+                   AND cc.workflow_state IN ('active', 'unconfirmed') \
+                   AND cc.path_type = 'email' \
+                   AND lower(cc.path) LIKE lower($2) \
+             )) \
+             OR ($6 AND EXISTS ( \
+                 SELECT 1 FROM public.pseudonyms p \
+                 WHERE p.user_id = u.id AND p.account_id = $7 \
+                   AND p.workflow_state IN ('active', 'suspended') \
+                   AND (lower(p.sis_user_id) LIKE lower($2) \
+                        OR lower(p.integration_id) LIKE lower($2)) \
+             )) \
+         )",
+    )
+    .bind(candidate_ids)
+    .bind(&pattern)
+    .bind(id_match)
+    .bind(include_login)
+    .bind(include_email)
+    .bind(include_sis)
+    .bind(root_account_id)
+    .fetch_all(pool)
+    .await?;
+
+    let set: std::collections::HashSet<i64> = matched.into_iter().collect();
+    Ok(candidate_ids
+        .iter()
+        .copied()
+        .filter(|id| set.contains(id))
+        .collect())
+}

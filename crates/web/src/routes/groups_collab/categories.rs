@@ -239,9 +239,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if call.params.get("search_term").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("UserSearch.for_user_in_context"));
-    }
+    let search_term = call.params.get("search_term").filter(|s| !s.is_empty());
     let cat = match find_group_category(&call, &raw_id).await? {
         Ok(c) => c,
         Err(res) => return Ok(res),
@@ -257,8 +255,8 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
     let pool = call.ctx.app.db.default_pool();
 
     let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
-    let (base_ok, manage_tags_ok, read_roster, admin) = perm
-        .ask(|p| {
+    let (base_ok, manage_tags_ok, read_roster, admin, include_login, include_email, include_sis) =
+        perm.ask(|p| {
             let base_ok = match &ctx {
                 ContextObj::Course(_) => ctx.grants(p, me.map(UserId), "read_roster"),
                 ContextObj::Account(_) => ctx.grants(p, me.map(UserId), "read"),
@@ -275,11 +273,37 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
             ]
             .iter()
             .any(|r| ctx.grants(p, me.map(UserId), r));
-            (base_ok, manage_tags_ok, read_roster, admin)
+            let include_login = ctx.grants(p, me.map(UserId), "view_user_logins");
+            let include_email = ctx.grants(p, me.map(UserId), "read_email_addresses");
+            let include_sis = ctx.grants_any(p, me.map(UserId), &["read_sis", "manage_sis"]);
+            (
+                base_ok,
+                manage_tags_ok,
+                read_roster,
+                admin,
+                include_login,
+                include_email,
+                include_sis,
+            )
         })
         .await?;
     if !base_ok || !manage_tags_ok {
         return Ok(unauthorized(&call));
+    }
+
+    if let Some(term) = search_term {
+        if !term.trim().is_empty() && term.chars().count() < 2 {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "errors": [{
+                        "field": "search_term",
+                        "code": "invalid",
+                        "message": "2 or more characters is required"
+                    }]
+                }),
+            )));
+        }
     }
 
     let exclude_groups = if call.params.boolean("unassigned") {
@@ -288,35 +312,57 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         vec![]
     };
 
-    let all_uids = match &ctx {
-        ContextObj::Account(a) => gdb::list_account_user_ids(pool, a.id, &exclude_groups).await?,
-        ContextObj::Course(c) => {
-            // Section visibility matching `Course#users_visible_to`
-            let mut vis = match me {
-                Some(uid) => sdb::visibilities(pool, c.id, uid).await?,
-                None => vec![],
-            };
-            vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
-            let limited_to_sections = !vis.is_empty() && vis.iter().all(|v| v.1);
-            let sec_ids: Vec<i64> = vis.iter().map(|v| v.0).collect();
+    let all_uids = if search_term.is_some_and(|t| t.trim().is_empty()) {
+        vec![]
+    } else {
+        let scoped = match &ctx {
+            ContextObj::Account(a) => {
+                gdb::list_account_user_ids(pool, a.id, &exclude_groups).await?
+            }
+            ContextObj::Course(c) => {
+                // Section visibility matching `Course#users_visible_to`
+                let mut vis = match me {
+                    Some(uid) => sdb::visibilities(pool, c.id, uid).await?,
+                    None => vec![],
+                };
+                vis.retain(|(_, _, _, _, temporary, state)| {
+                    !temporary || state.as_deref() == Some("active")
+                });
+                let limited_to_sections = !vis.is_empty() && vis.iter().all(|v| v.1);
+                let sec_ids: Vec<i64> = vis.iter().map(|v| v.0).collect();
 
-            let (vis_users, vis_sections, active_only) = if !read_roster && !admin {
-                let u: Vec<i64> = vis.iter().filter_map(|v| v.3).chain(me).collect();
-                (Some(u), None, true)
-            } else if limited_to_sections {
-                (None, Some(sec_ids), !admin)
-            } else {
-                (None, None, !admin)
-            };
-            gdb::list_course_category_user_ids(
+                let (vis_users, vis_sections, active_only) = if !read_roster && !admin {
+                    let u: Vec<i64> = vis.iter().filter_map(|v| v.3).chain(me).collect();
+                    (Some(u), None, true)
+                } else if limited_to_sections {
+                    (None, Some(sec_ids), !admin)
+                } else {
+                    (None, None, !admin)
+                };
+                gdb::list_course_category_user_ids(
+                    pool,
+                    c.id,
+                    vis_users.as_deref(),
+                    vis_sections.as_deref(),
+                    active_only,
+                    &exclude_groups,
+                )
+                .await?
+            }
+        };
+        if let Some(term) = search_term {
+            gdb::filter_user_ids_by_search(
                 pool,
-                c.id,
-                vis_users.as_deref(),
-                vis_sections.as_deref(),
-                active_only,
-                &exclude_groups,
+                &scoped,
+                ctx.root_account_id(),
+                term,
+                include_login,
+                include_email,
+                include_sis,
             )
             .await?
+        } else {
+            scoped
         }
     };
 

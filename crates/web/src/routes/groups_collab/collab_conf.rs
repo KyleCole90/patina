@@ -283,101 +283,147 @@ async fn collaborations_api_index(
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if is_token_request(&call) {
-        // `log_api_asset_access` writes `asset_user_accesses` on token requests
-        return Err(Fallback("log_api_asset_access on collaborations#api_index"));
-    }
 
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call);
 
-    let (ctx_type, ctx_id, account_id, base_path, can_read, can_manage_content, can_edit, can_delete, can_create) =
-        match ctx_in {
-            CollabContext::Course(raw) => {
-                let course = match find_course(&call, &raw).await? {
-                    Ok(c) => c,
-                    Err(res) => return Ok(res),
-                };
-                let ctx = ContextObj::Course(course.clone());
-                check_context_english(&call, &ctx).await?;
-                if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
-                    return Err(Fallback("collaborations not configured redirect"));
-                }
-                let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
-                let (read, manage, edit, del, create) = perm
-                    .ask(|p| {
-                        (
-                            ctx.grants(p, me.map(UserId), "read"),
-                            ctx.grants_any(p, me.map(UserId), GRANULAR_MANAGE_COURSE_CONTENT),
-                            ctx.grants(p, me.map(UserId), "manage_course_content_edit"),
-                            ctx.grants(p, me.map(UserId), "manage_course_content_delete"),
-                            ctx.grants(p, me.map(UserId), "create_collaborations"),
-                        )
-                    })
-                    .await?;
-                if !read {
-                    return Ok(unauthorized(&call));
-                }
-                if course_tab_hidden(&course, "collaborations")? {
-                    return Err(Fallback("collaborations tab disabled"));
-                }
-                (
-                    "Course",
-                    course.id,
-                    course.account_id,
-                    format!("/api/v1/courses/{}/collaborations", course.id),
-                    read,
-                    manage,
-                    edit,
-                    del,
-                    create,
-                )
+    let (
+        ctx_type,
+        ctx_id,
+        root_account_id,
+        ctx_name,
+        base_path,
+        can_read,
+        can_manage_content,
+        can_edit,
+        can_delete,
+        can_create,
+    ) = match ctx_in {
+        CollabContext::Course(raw) => {
+            let course = match find_course(&call, &raw).await? {
+                Ok(c) => c,
+                Err(res) => return Ok(res),
+            };
+            let ctx = ContextObj::Course(course.clone());
+            check_context_english(&call, &ctx).await?;
+            if !check_collaborations_configured(&call, "Course", course.id, course.account_id).await? {
+                return Err(Fallback("collaborations not configured redirect"));
             }
-            CollabContext::Group(raw) => {
-                let group = match find_group(&call, &raw).await? {
-                    Ok(g) => g,
-                    Err(res) => return Ok(res),
-                };
-                if !check_collaborations_configured(&call, "Group", group.id, group.account_id).await? {
-                    return Err(Fallback("collaborations not configured redirect"));
-                }
-                let scope = GroupScope {
-                    users: me.map(UserId).into_iter().collect(),
-                    groups: vec![group.id],
-                    ..Default::default()
-                };
-                let mut perm = Perm::load(&call, &scope).await?;
-                let (read, manage, edit, del, create) = perm
-                    .ask(|p| {
-                        let pg = &p.facts.group_facts.groups[&group.id];
-                        (
-                            p.grants(pg, me.map(UserId), "read"),
-                            GRANULAR_MANAGE_COURSE_CONTENT
-                                .iter()
-                                .any(|r| p.grants(pg, me.map(UserId), r)),
-                            p.grants(pg, me.map(UserId), "manage_course_content_edit"),
-                            p.grants(pg, me.map(UserId), "manage_course_content_delete"),
-                            p.grants(pg, me.map(UserId), "create_collaborations"),
-                        )
-                    })
-                    .await?;
-                if !read {
-                    return Ok(unauthorized(&call));
-                }
-                (
-                    "Group",
-                    group.id,
-                    group.account_id,
-                    format!("/api/v1/groups/{}/collaborations", group.id),
-                    read,
-                    manage,
-                    edit,
-                    del,
-                    create,
-                )
+            let mut perm = Perm::load(&call, &ctx.scope(me)).await?;
+            let (read, manage, edit, del, create) = perm
+                .ask(|p| {
+                    (
+                        ctx.grants(p, me.map(UserId), "read"),
+                        ctx.grants_any(p, me.map(UserId), GRANULAR_MANAGE_COURSE_CONTENT),
+                        ctx.grants(p, me.map(UserId), "manage_course_content_edit"),
+                        ctx.grants(p, me.map(UserId), "manage_course_content_delete"),
+                        ctx.grants(p, me.map(UserId), "create_collaborations"),
+                    )
+                })
+                .await?;
+            if !read {
+                return Ok(unauthorized(&call));
             }
-        };
-    let _ = (account_id, can_read);
+            if course_tab_hidden(&course, "collaborations")? {
+                return Err(Fallback("collaborations tab disabled"));
+            }
+            (
+                "Course",
+                course.id,
+                course.root_account_id,
+                course.name.clone(),
+                format!("/api/v1/courses/{}/collaborations", course.id),
+                read,
+                manage,
+                edit,
+                del,
+                create,
+            )
+        }
+        CollabContext::Group(raw) => {
+            let group = match find_group(&call, &raw).await? {
+                Ok(g) => g,
+                Err(res) => return Ok(res),
+            };
+            if !check_collaborations_configured(&call, "Group", group.id, group.account_id).await? {
+                return Err(Fallback("collaborations not configured redirect"));
+            }
+            let scope = GroupScope {
+                users: me.map(UserId).into_iter().collect(),
+                groups: vec![group.id],
+                ..Default::default()
+            };
+            let mut perm = Perm::load(&call, &scope).await?;
+            let (read, manage, edit, del, create) = perm
+                .ask(|p| {
+                    let pg = &p.facts.group_facts.groups[&group.id];
+                    (
+                        p.grants(pg, me.map(UserId), "read"),
+                        GRANULAR_MANAGE_COURSE_CONTENT
+                            .iter()
+                            .any(|r| p.grants(pg, me.map(UserId), r)),
+                        p.grants(pg, me.map(UserId), "manage_course_content_edit"),
+                        p.grants(pg, me.map(UserId), "manage_course_content_delete"),
+                        p.grants(pg, me.map(UserId), "create_collaborations"),
+                    )
+                })
+                .await?;
+            if !read {
+                return Ok(unauthorized(&call));
+            }
+            (
+                "Group",
+                group.id,
+                group.root_account_id,
+                group.name.clone(),
+                format!("/api/v1/groups/{}/collaborations", group.id),
+                read,
+                manage,
+                edit,
+                del,
+                create,
+            )
+        }
+    };
+    let _ = can_read;
+
+    if is_token_request(&call)
+        && call.params.get("page").map_or(0, api::paginate::ruby_to_i) <= 1
+    {
+        if let Some(uid) = me {
+            let mtype = match ctx_type {
+                "Course" => gdb::user_course_membership_type(pool, ctx_id, uid).await?,
+                "Group" => {
+                    if gdb::user_has_group_membership(pool, ctx_id, uid).await? {
+                        Some("GroupMembership".to_string())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            };
+            let asset_code = format!(
+                "collaborations:{}_{}",
+                ctx_type.to_ascii_lowercase(),
+                ctx_id
+            );
+            let now = call.ctx.clock.now_naive();
+            let _ = gdb::log_asset_access(
+                pool,
+                uid,
+                ctx_type,
+                ctx_id,
+                root_account_id,
+                &asset_code,
+                "collaborations",
+                "other",
+                ctx_name.as_deref(),
+                mtype.as_deref(),
+                now,
+            )
+            .await;
+        }
+    }
 
     let list = gdb::list_external_tool_collaborations(
         pool,
@@ -605,9 +651,6 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if is_token_request(&call) {
-        return Err(Fallback("log_api_asset_access on conferences#index"));
-    }
 
     let pool = call.ctx.app.db.default_pool();
     let me = viewer_id(&call).expect("require_user");
@@ -638,7 +681,7 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
         return Err(Fallback("conference_selection_lti_placement enabled"));
     }
 
-    let (ctx_type, ctx_id, base_path, can_manage_content) = match ctx_in {
+    let (ctx_type, ctx_id, root_account_id, ctx_name, base_path, can_manage_content) = match ctx_in {
         ConfContext::Course(raw) => {
             let course = match find_course(&call, &raw).await? {
                 Ok(c) => c,
@@ -664,6 +707,8 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
             (
                 "Course",
                 course.id,
+                course.root_account_id,
+                course.name.clone(),
                 format!("/api/v1/courses/{}/conferences", course.id),
                 manage,
             )
@@ -696,11 +741,45 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
             (
                 "Group",
                 group.id,
+                group.root_account_id,
+                group.name.clone(),
                 format!("/api/v1/groups/{}/conferences", group.id),
                 manage,
             )
         }
     };
+
+    if is_token_request(&call)
+        && call.params.get("page").map_or(0, api::paginate::ruby_to_i) <= 1
+    {
+        let mtype = match ctx_type {
+            "Course" => gdb::user_course_membership_type(pool, ctx_id, me).await?,
+            "Group" => {
+                if gdb::user_has_group_membership(pool, ctx_id, me).await? {
+                    Some("GroupMembership".to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        let asset_code = format!("conferences:{}_{}", ctx_type.to_ascii_lowercase(), ctx_id);
+        let now = call.ctx.clock.now_naive();
+        let _ = gdb::log_asset_access(
+            pool,
+            me,
+            ctx_type,
+            ctx_id,
+            root_account_id,
+            &asset_code,
+            "conferences",
+            "other",
+            ctx_name.as_deref(),
+            mtype.as_deref(),
+            now,
+        )
+        .await;
+    }
 
     let participant_filter = if can_manage_content { None } else { Some(me) };
     let list = gdb::list_context_conferences(
@@ -728,9 +807,8 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if is_token_request(&call) {
-        return Err(Fallback("log_api_asset_access on conferences#for_user"));
-    }
+    // Note: `conferences#for_user` calls `log_api_asset_access(["conferences"], ...)`,
+    // which returns immediately in Rails because `@context` is nil.
     let pool = call.ctx.app.db.default_pool();
     if gdb::count_shards(pool).await? > 1 {
         return Err(Fallback("multi-shard conferences#for_user"));

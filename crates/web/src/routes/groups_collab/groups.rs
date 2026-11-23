@@ -299,9 +299,7 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);
     }
-    if call.params.get("search_term").is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("UserSearch.for_user_in_context"));
-    }
+    let search_term = call.params.get("search_term").filter(|s| !s.is_empty());
     let group = match find_group(&call, &raw_id).await? {
         Ok(g) => g,
         Err(res) => return Ok(res),
@@ -313,13 +311,18 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    let can_read = perm
+    let (can_read, include_login, include_email, include_sis) = perm
         .ask(|p| {
-            p.facts
-                .group_facts
-                .groups
-                .get(&group.id)
-                .is_some_and(|g| p.grants(g, me.map(UserId), "read"))
+            let Some(g) = p.facts.group_facts.groups.get(&group.id) else {
+                return (false, false, false, false);
+            };
+            (
+                p.grants(g, me.map(UserId), "read"),
+                p.grants(g, me.map(UserId), "view_user_logins"),
+                p.grants(g, me.map(UserId), "read_email_addresses"),
+                p.grants(g, me.map(UserId), "read_sis")
+                    || p.grants(g, me.map(UserId), "manage_sis"),
+            )
         })
         .await?;
     if !can_read {
@@ -345,14 +348,50 @@ async fn users_action(call: Call, raw_id: String, lang: Option<String>) -> Outco
         None
     };
 
-    let all_uids = gdb::list_group_user_ids(
-        pool,
-        group.id,
-        course_id,
-        include_inactive,
-        visible_students.as_deref(),
-    )
-    .await?;
+    let all_uids = if let Some(term) = search_term {
+        if term.trim().is_empty() {
+            vec![]
+        } else if term.chars().count() < 2 {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "errors": [{
+                        "field": "search_term",
+                        "code": "invalid",
+                        "message": "2 or more characters is required"
+                    }]
+                }),
+            )));
+        } else {
+            let scoped = gdb::list_group_user_ids(
+                pool,
+                group.id,
+                course_id,
+                include_inactive,
+                visible_students.as_deref(),
+            )
+            .await?;
+            gdb::filter_user_ids_by_search(
+                pool,
+                &scoped,
+                group.root_account_id,
+                term,
+                include_login,
+                include_email,
+                include_sis,
+            )
+            .await?
+        }
+    } else {
+        gdb::list_group_user_ids(
+            pool,
+            group.id,
+            course_id,
+            include_inactive,
+            visible_students.as_deref(),
+        )
+        .await?
+    };
 
     let (stem, _) = strip_ext(&raw_id);
     let base_path = format!("/api/v1/groups/{stem}/users");
@@ -1202,10 +1241,208 @@ pub async fn invite(State(app): State<AppState>, req: Request) -> Response {
     proxy_with_reason(app, req, "UserList email invite and notifications").await
 }
 
-pub async fn activity_stream(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "stream_items serializer").await
+pub async fn activity_stream(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        activity_stream_action(call, group_id, lang)
+    })
+    .await
 }
 
-pub async fn activity_stream_summary(State(app): State<AppState>, req: Request) -> Response {
-    proxy_with_reason(app, req, "stream_items summary").await
+async fn activity_stream_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    if call.params.get("context_code").is_some()
+        || call.params.get("asset_type").is_some()
+        || !call.params.list("asset_type").is_empty()
+        || call.params.get("notification_categories").is_some()
+        || !call.params.list("notification_categories").is_empty()
+    {
+        return Err(Fallback("group activity_stream filtered query"));
+    }
+    let group = match find_group(&call, &raw_id).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    let me = viewer_id(&call).expect("require_user");
+    if group.non_collaborative {
+        let Some(ctx) = load_context_obj(&call, &group.context_type, group.context_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+        let allowed = perm
+            .ask(|p| ctx.grants_any(p, Some(UserId(me)), super::GRANULAR_MANAGE_TAGS))
+            .await?;
+        if !allowed {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNAUTHORIZED,
+                json!({ "message": "Not authorized to manage differentiation tag." }),
+            )));
+        }
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, Some(UserId(me)), "read"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if canvas_db::dashboard_rows::has_visible_stream_items(
+        pool,
+        me,
+        Some(("Group", group.id)),
+        None,
+    )
+    .await?
+    {
+        return Err(Fallback("group activity_stream non-empty stream_item_json"));
+    }
+    let per_page = call
+        .params
+        .get("per_page")
+        .map_or(21, api::paginate::ruby_to_i)
+        .clamp(1, 100);
+    let page = api::Page {
+        current: call
+            .params
+            .get("page")
+            .map_or(1, |p| api::paginate::ruby_to_i(p) as i128),
+        per_page,
+        total: 0,
+    };
+    if page.current < 1 {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let base = format!("{}/api/v1/groups/{}/activity_stream", call.origin, group.id);
+    let link = page.link_header(&base, &call.params);
+    Ok(api::with_link(call.json(json!([])), &link))
+}
+
+pub async fn activity_stream_summary(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        activity_stream_summary_action(call, group_id, lang)
+    })
+    .await
+}
+
+async fn activity_stream_summary_action(
+    call: Call,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let group = match find_group(&call, &raw_id).await? {
+        Ok(g) => g,
+        Err(res) => return Ok(res),
+    };
+    let me = viewer_id(&call).expect("require_user");
+    if group.non_collaborative {
+        let Some(ctx) = load_context_obj(&call, &group.context_type, group.context_id).await? else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let mut perm = Perm::load(&call, &ctx.scope(Some(me))).await?;
+        let allowed = perm
+            .ask(|p| ctx.grants_any(p, Some(UserId(me)), super::GRANULAR_MANAGE_TAGS))
+            .await?;
+        if !allowed {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNAUTHORIZED,
+                json!({ "message": "Not authorized to manage differentiation tag." }),
+            )));
+        }
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        groups: vec![group.id],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| {
+            p.facts
+                .group_facts
+                .groups
+                .get(&group.id)
+                .is_some_and(|g| p.grants(g, Some(UserId(me)), "read"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let (rows, ann_rows) = canvas_db::dashboard_rows::stream_summary_counts(
+        pool,
+        me,
+        Some(("Group", group.id)),
+        None,
+    )
+    .await?;
+
+    let mut full: std::collections::BTreeMap<(String, Option<String>, String), i64> =
+        std::collections::BTreeMap::new();
+    for r in rows {
+        *full
+            .entry((r.asset_type, r.notification_category, r.workflow_state))
+            .or_insert(0) += r.count;
+    }
+    for (wf_state, ann_count) in ann_rows {
+        full.insert(("Announcement".into(), None, wf_state.clone()), ann_count);
+        if let Some(dt_entry) = full.get_mut(&("DiscussionTopic".into(), None, wf_state)) {
+            *dt_entry -= ann_count;
+        }
+    }
+    let mut totals: std::collections::BTreeMap<(String, Option<String>), i64> =
+        std::collections::BTreeMap::new();
+    let mut unreads: std::collections::BTreeMap<(String, Option<String>), i64> =
+        std::collections::BTreeMap::new();
+    for ((atype, cat, wf), count) in full {
+        let key = (atype, cat);
+        if wf == "unread" {
+            *unreads.entry(key.clone()).or_insert(0) += count;
+        }
+        *totals.entry(key).or_insert(0) += count;
+    }
+    let mut items: Vec<(String, Value)> = totals
+        .into_iter()
+        .map(|((atype, cat), count)| {
+            let unread = unreads
+                .get(&(atype.clone(), cat.clone()))
+                .copied()
+                .unwrap_or(0);
+            let mut m = Map::new();
+            m.insert("type".into(), json!(atype));
+            m.insert("notification_category".into(), json!(cat));
+            m.insert("count".into(), json!(count));
+            m.insert("unread_count".into(), json!(unread));
+            (atype, Value::Object(m))
+        })
+        .collect();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    let summary: Vec<Value> = items.into_iter().map(|(_, v)| v).collect();
+    Ok(call.json(Value::Array(summary)))
 }
