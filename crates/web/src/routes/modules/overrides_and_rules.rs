@@ -17,7 +17,7 @@ use super::{
     find_course, parse_id, require_user, ruby_array, unauthorized,
 };
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 
 pub(crate) async fn overrides_index(
     State(app): State<AppState>,
@@ -205,17 +205,7 @@ async fn overrides_index_action(
         HashSet::new()
     } else {
         let uid = me.ok_or(Fallback("no user"))?;
-        let limited_sections = perm
-            .facts
-            .enrollments
-            .iter()
-            .any(|e| {
-                e.course == CourseId(course.id)
-                    && e.user == UserId(uid)
-                    && !e.deleted()
-                    && e.limit_privileges_to_course_section
-            });
-        if limited_sections {
+        if mdb::user_has_section_limited_enrollment(pool, course.id, uid).await? {
             return Err(Fallback("module_assignment_overrides limited section visibility"));
         }
         mdb::course_student_user_ids(pool, course.id, None).await?
@@ -284,9 +274,9 @@ async fn overrides_bulk_update_action(
 
     // Validate overrides array shape if present
     if let Some(val) = call.params.value("overrides") {
-        if !val.is_array() {
+        let Param::List(items) = val else {
             return Ok(bad_request_err(&call, "List of overrides required"));
-        }
+        };
         let allow_tags = perm
             .ask(|p| {
                 let acc = AccountId(course.account_id);
@@ -294,11 +284,11 @@ async fn overrides_bulk_update_action(
                     .0
             })
             .await?;
-        for ov in val.as_array().unwrap() {
-            let has_group = ov.get("group_id").is_some_and(is_present);
-            let has_sec = ov.get("course_section_id").is_some_and(is_present);
-            let has_studs = ov.get("student_ids").is_some_and(is_present);
-            let has_id = ov.get("id").is_some_and(is_present);
+        for ov in items {
+            let has_group = ov.get("group_id").is_some_and(param_present);
+            let has_sec = ov.get("course_section_id").is_some_and(param_present);
+            let has_studs = ov.get("student_ids").is_some_and(param_present);
+            let has_id = ov.get("id").is_some_and(param_present);
             if allow_tags && has_group {
                 if has_studs && has_sec {
                     return Ok(bad_request_err(
@@ -344,12 +334,12 @@ async fn overrides_bulk_update_action(
     Err(Fallback("module_assignment_overrides bulk_update SubmissionLifecycleManager"))
 }
 
-fn is_present(v: &Value) -> bool {
+fn param_present(v: &Param) -> bool {
     match v {
-        Value::Null => false,
-        Value::String(s) => !s.trim().is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        Value::Object(m) => !m.is_empty(),
+        Param::Null => false,
+        Param::Str(s) => !s.trim().is_empty(),
+        Param::List(a) => !a.is_empty(),
+        Param::Hash(m) => !m.is_empty(),
         _ => true,
     }
 }

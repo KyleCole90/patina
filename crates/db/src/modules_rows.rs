@@ -1243,6 +1243,25 @@ pub async fn user_has_any_enrollment_in_course(
     Ok(hit.is_some())
 }
 
+pub async fn user_has_section_limited_enrollment(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let hit: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2
+           AND workflow_state <> 'deleted'
+           AND limit_privileges_to_course_section = TRUE
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(hit.is_some())
+}
+
 pub async fn user_all_enrollments_completed_in_course(
     pool: &PgPool,
     course_id: i64,

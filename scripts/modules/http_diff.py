@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""HTTP parity diff for route group `modules`: compares Rails vs Rust on
+status, headers, ETag/304, body bytes (normal + canvas-string-ids), and writes.
+Usage: http_diff.py RAILS_URL RUST_URL SETUP_JSON"""
+
+import json
+import sys
+import urllib.error
+import urllib.request
+
+rails, rust, s = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3]))
+HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate", "location"]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+opener = urllib.request.build_opener(NoRedirect())
+
+
+def send(base, method, path, who=None, auth_mode="session", extra=None, body=None, content_type=None):
+    h = {"Host": "www.example.com", "X-Canvas-Test-Reset": "1"}
+    if who:
+        if auth_mode == "token":
+            h["Authorization"] = "Bearer " + s[f"{who}_tok"]
+        else:
+            h["X-Canvas-Test-Pseudonym"] = str(s[f"{who}_pid"])
+    if content_type:
+        h["Content-Type"] = content_type
+    if extra:
+        h.update(extra)
+    data = body.encode("utf-8") if isinstance(body, str) else body
+    req = urllib.request.Request(base + path, data=data, headers=h, method=method)
+    try:
+        r = opener.open(req)
+        return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+
+c = s["course"]
+pc = s["public_course"]
+mc = s["master_course"]
+m1, m2, m3 = s["m1"], s["m2"], s["m3"]
+
+read_cases = []
+
+# 1. content_tag_assignment_data (1,358 reqs)
+for who in ["teacher", "student1", "observer", "outsider", None]:
+    read_cases.append(("GET", f"/courses/{c}/modules/items/assignment_info", who, "session"))
+read_cases.append(("GET", f"/courses/{pc}/modules/items/assignment_info", None, "session"))
+
+# 2. content_tag_estimated_duration_info (21 reqs)
+for who in ["teacher", "student1", "outsider", None]:
+    read_cases.append(("GET", f"/courses/{c}/modules/items/estimated_duration_info", who, "session"))
+
+# 3. content_tag_master_course_info (43 reqs)
+for who in ["teacher", "student1"]:
+    read_cases.append(("GET", f"/courses/{c}/modules/items/master_course_info", who, "session"))
+    read_cases.append(("GET", f"/courses/{mc}/modules/items/master_course_info", who, "session"))
+
+# 4. content_tag_prerequisites_needing_finishing (14 reqs)
+for who in ["student1", "teacher"]:
+    read_cases.append(("GET", f"/courses/{c}/modules/{m1}/prerequisites/content_tag_{s['t_wp2']}", who, "session"))
+    read_cases.append(("GET", f"/courses/{c}/modules/{m2}/prerequisites/content_tag_{s['t2_url']}", who, "session"))
+
+# 5. progressions (297 reqs)
+for who in ["teacher", "student1", "observer", "outsider", None]:
+    read_cases.append(("GET", f"/courses/{c}/modules/progressions.json", who, "session"))
+read_cases.append(("GET", f"/courses/{c}/modules/progressions.json?user_id={s['student1_id']}", "teacher", "session"))
+read_cases.append(("GET", f"/courses/{pc}/modules/progressions.json", None, "session"))
+
+# 6. item_sequence (778 reqs)
+for who in ["teacher", "student1", "observer", "outsider", None]:
+    read_cases.append(("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=Assignment&asset_id={s['asg1']}", who, "session"))
+read_cases.extend([
+    ("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=ModuleItem&asset_id={s['t_wp1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=Page&asset_id={s['wp1_url']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=File&asset_id={s['att1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=Quiz&asset_id={s['quiz1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=Discussion&asset_id={s['disc1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=Invalid&asset_id=1", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=Assignment", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=Assignment&asset_id=999999", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_sequence?asset_type=Assignment&asset_id={s['asg1']}", "teacher", "token"),
+])
+
+# 7. context_modules_api#index & #show (329 + 32 reqs)
+for who in ["teacher", "student1", "observer", "outsider", None]:
+    read_cases.append(("GET", f"/api/v1/courses/{c}/modules", who, "session"))
+    read_cases.append(("GET", f"/api/v1/courses/{c}/modules/{m1}", who, "session"))
+read_cases.extend([
+    ("GET", f"/api/v1/courses/{c}/modules?include[]=items", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules?include[]=items&per_page=1&page=1", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules?include[]=items&per_page=1&page=2", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules?search_term=One", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules?include[]=items&search_term=Docs", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules?student_id={s['student1_id']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m3}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m3}", "student1", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/999999", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}?include[]=items", "student1", "session"),
+])
+
+# 8. context_module_items_api#index & #show (71 + 16 reqs)
+for who in ["teacher", "student1", "outsider", None]:
+    read_cases.append(("GET", f"/api/v1/courses/{c}/modules/{m1}/items", who, "session"))
+    read_cases.append(("GET", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_asg1']}", who, "session"))
+read_cases.extend([
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items?per_page=3&page=1", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items?per_page=3&page=2", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items?search_term=Docs", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items?only[]=title&only[]=type", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_asg1']}?include[]=content_details", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_asg1']}?include[]=content_details", "student1", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_url1']}?include[]=content_details", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_wp1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_att1']}?include[]=content_details", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_tool1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_sub']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_asg_unpub']}", "student1", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules/{m1}/items/999999", "teacher", "session"),
+])
+
+# 9. module_assignment_overrides#index (65 reqs)
+for who in ["teacher", "student1", None]:
+    read_cases.append(("GET", f"/api/v1/courses/{c}/modules/{m2}/assignment_overrides", who, "session"))
+read_cases.append(("GET", f"/api/v1/courses/{c}/modules/{m1}/assignment_overrides", "teacher", "session"))
+read_cases.append(("GET", f"/api/v1/courses/{c}/modules/999999/assignment_overrides", "teacher", "session"))
+
+# 10. conditional_release/rules#index & #show (24 + 4 reqs)
+for who in ["teacher", "student1", "outsider", None]:
+    read_cases.append(("GET", f"/api/v1/courses/{c}/mastery_paths/rules", who, "session"))
+read_cases.extend([
+    ("GET", f"/api/v1/courses/{c}/mastery_paths/rules?include[]=all", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/mastery_paths/rules?active=true", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/mastery_paths/rules?trigger_assignment_id={s['asg1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/mastery_paths/rules/{s['rule1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/mastery_paths/rules/{s['rule1']}?include[]=all", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/mastery_paths/rules/999999", "teacher", "session"),
+])
+
+# 11. redirects (item_redirect, api redirect)
+for tid in [s["t_asg1"], s["t_wp1"], s["t_att1"], s["t_disc1"], s["t_quiz1"]]:
+    read_cases.append(("GET", f"/courses/{c}/modules/items/{tid}", "teacher", "session"))
+read_cases.extend([
+    ("GET", f"/api/v1/courses/{c}/module_item_redirect/{s['t_url1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_redirect/{s['t_asg1']}", "teacher", "session"),
+    ("GET", f"/api/v1/courses/{c}/module_item_redirect/{s['t3_url']}", "student1", "session"),
+])
+
+# 12. Validation / auth error parity on write endpoints (no DB mutation)
+error_cases = [
+    ("POST", f"/api/v1/courses/{c}/modules", "student1", "session", json.dumps({"module": {"name": "Nope"}}), "application/json"),
+    ("POST", f"/api/v1/courses/{c}/modules", "teacher", "session", json.dumps({}), "application/json"),
+    ("POST", f"/api/v1/courses/{c}/modules", "teacher", "session", json.dumps({"module": {"name": ""}}), "application/json"),
+    ("PUT", f"/api/v1/courses/{c}/modules", "teacher", "session", json.dumps({}), "application/json"),
+    ("PUT", f"/api/v1/courses/{c}/modules", "teacher", "session", json.dumps({"event": "bogus"}), "application/json"),
+    ("PUT", f"/api/v1/courses/{c}/modules", "teacher", "session", json.dumps({"event": "delete"}), "application/json"),
+    ("PUT", f"/api/v1/courses/{c}/modules", "teacher", "session", json.dumps({"event": "delete", "module_ids": [999999]}), "application/json"),
+    ("PUT", f"/api/v1/courses/{c}/modules", "student1", "session", json.dumps({"event": "delete", "module_ids": [m1]}), "application/json"),
+    ("POST", f"/api/v1/courses/{c}/modules/{m1}/items", "teacher", "session", json.dumps({}), "application/json"),
+    ("POST", f"/api/v1/courses/{c}/modules/{m1}/items", "student1", "session", json.dumps({"module_item": {"type": "SubHeader", "title": "x"}}), "application/json"),
+    ("POST", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_asg1']}/select_mastery_path", "student1", "session", json.dumps({}), "application/json"),
+    ("PUT", f"/api/v1/courses/{c}/modules/{m2}/assignment_overrides", "teacher", "session", json.dumps({"overrides": "not_array"}), "application/json"),
+    ("PUT", f"/api/v1/courses/{c}/modules/{m2}/assignment_overrides", "teacher", "session", json.dumps({"overrides": [{}]}), "application/json"),
+    ("PUT", f"/api/v1/courses/{c}/modules/{m2}/assignment_overrides", "teacher", "session", json.dumps({"overrides": [{"course_section_id": 1, "student_ids": [1]}]}), "application/json"),
+    ("GET", f"/api/v1/courses/{c}/mastery_paths/stats/students_per_range", "teacher", "session", None, None),
+    ("GET", f"/api/v1/courses/{c}/mastery_paths/stats/students_per_range", "student1", "session", None, None),
+    ("GET", f"/api/v1/courses/{c}/mastery_paths/stats/student_details?trigger_assignment={s['asg1']}", "teacher", "session", None, None),
+]
+
+diffs = 0
+same = 0
+
+
+def check_pair(label, a, b, allow_order_path=None):
+    global diffs, same
+    problems = []
+    if a[0] != b[0]:
+        problems.append(f"status rails {a[0]} rust {b[0]}")
+    for h in HEADERS:
+        if a[1].get(h) != b[1].get(h):
+            problems.append(f"{h}: rails {a[1].get(h)!r} rust {b[1].get(h)!r}")
+    if a[0] == 200 and ("etag" in a[1]) != ("etag" in b[1]):
+        problems.append(f"etag rails {a[1].get('etag')} rust {b[1].get('etag')}")
+    try:
+        ja, jb = json.loads(a[2] or b"null"), json.loads(b[2] or b"null")
+    except ValueError:
+        ja, jb = a[2], b[2]
+
+    if allow_order_path == "item_sequence" and isinstance(ja, dict) and isinstance(jb, dict):
+        # Rails `needed_tags.values.map(&:context_module).uniq` comes from `WHERE id IN (...)` without ORDER BY
+        ja_n = {**ja, "modules": sorted(ja.get("modules", []), key=lambda x: x["id"])}
+        jb_n = {**jb, "modules": sorted(jb.get("modules", []), key=lambda x: x["id"])}
+        if ja_n != jb_n:
+            problems.append(f"body differs: rails {a[2][:400]!r}\n      rust  {b[2][:400]!r}")
+    elif ja != jb:
+        problems.append(f"body differs: rails {a[2][:400]!r}\n      rust  {b[2][:400]!r}")
+    elif a[2] != b[2] and allow_order_path != "item_sequence":
+        problems.append(f"body bytes differ (key order/escaping):\n      rails {a[2][:300]!r}\n      rust  {b[2][:300]!r}")
+    if problems:
+        diffs += 1
+        print(f"DIFF {label}\n  " + "\n  ".join(problems))
+    else:
+        same += 1
+
+
+for method, path, who, mode in read_cases:
+    norm = "item_sequence" if "module_item_sequence" in path else None
+    for extra in [None, {"Accept": "application/json+canvas-string-ids"}]:
+        a = send(rails, method, path, who, mode, extra)
+        b = send(rust, method, path, who, mode, extra)
+        check_pair(f"{method} {path} who={who} mode={mode} extra={extra}", a, b, allow_order_path=norm)
+        if b[0] == 200 and "etag" in b[1]:
+            c304 = send(rust, method, path, who, mode, {**(extra or {}), "If-None-Match": b[1]["etag"]})
+            if c304[0] != 304:
+                diffs += 1
+                print(f"DIFF 304 {path} who={who}: got {c304[0]}")
+
+for method, path, who, mode, body, ct in error_cases:
+    a = send(rails, method, path, who, mode, body=body, content_type=ct)
+    b = send(rust, method, path, who, mode, body=body, content_type=ct)
+    check_pair(f"{method} {path} who={who} body={body}", a, b)
+
+# 13. Write parity checks (collapse, collapse_all, create module, delete rule)
+write_same = 0
+write_diffs = 0
+
+
+def norm_dynamic(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in ("id", "position", "created_at", "updated_at", "lock_version", "evaluated_at"):
+                out[k] = "<NORM>"
+            elif k == "items_url" and isinstance(v, str):
+                out[k] = "/api/v1/courses/<C>/modules/<M>/items"
+            else:
+                out[k] = norm_dynamic(v)
+        return out
+    if isinstance(obj, list):
+        return [norm_dynamic(x) for x in obj]
+    return obj
+
+
+# collapse true then false (on m1 for teacher)
+for val in ["true", "false"]:
+    a = send(rails, "POST", f"/courses/{c}/modules/{m1}/collapse", "teacher", "session",
+             extra={"Accept": "application/json"}, body=f"collapse={val}",
+             content_type="application/x-www-form-urlencoded")
+    b = send(rust, "POST", f"/courses/{c}/modules/{m1}/collapse", "teacher", "session",
+             extra={"Accept": "application/json"}, body=f"collapse={val}",
+             content_type="application/x-www-form-urlencoded")
+    ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+    if a[0] == b[0] and ja == jb:
+        write_same += 1
+    else:
+        write_diffs += 1
+        print(f"WRITE DIFF collapse={val}: rails=({a[0]}, {str(ja)[:300]}) rust=({b[0]}, {str(jb)[:300]})")
+
+# collapse_all_modules
+a = send(rails, "POST", f"/courses/{c}/collapse_all_modules", "teacher", "session",
+         body="collapse=false", content_type="application/x-www-form-urlencoded")
+b = send(rust, "POST", f"/courses/{c}/collapse_all_modules", "teacher", "session",
+         body="collapse=false", content_type="application/x-www-form-urlencoded")
+if a[0] == b[0] == 204:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF collapse_all: rails={a[0]} rust={b[0]}")
+
+# create module via API
+a = send(rails, "POST", f"/api/v1/courses/{c}/modules", "teacher", "session",
+         body=json.dumps({"module": {"name": "Created Module"}}), content_type="application/json")
+b = send(rust, "POST", f"/api/v1/courses/{c}/modules", "teacher", "session",
+         body=json.dumps({"module": {"name": "Created Module"}}), content_type="application/json")
+ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+if a[0] == b[0] == 200 and ja == jb:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF create module: rails=({a[0]}, {ja}) rust=({b[0]}, {jb})")
+
+# delete conditional_release rule
+a = send(rails, "DELETE", f"/api/v1/courses/{c}/mastery_paths/rules/{s['rule_del_rails']}", "teacher", "session")
+b = send(rust, "DELETE", f"/api/v1/courses/{c}/mastery_paths/rules/{s['rule_del_rust']}", "teacher", "session")
+if a[0] == b[0] == 200 and a[2] == b[2]:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF delete rule: rails=({a[0]}, {a[2]}) rust=({b[0]}, {b[2]})")
+
+print(f"reads: {same} same, {diffs} differ | writes: {write_same} same, {write_diffs} differ")
+sys.exit(1 if (diffs or write_diffs) else 0)
