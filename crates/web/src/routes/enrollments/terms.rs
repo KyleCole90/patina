@@ -150,7 +150,7 @@ fn override_web_json(o: &TermOverrideRow) -> Value {
     m.insert("updated_at".into(), format_iso8601_opt(Some(o.updated_at)));
     m.insert("root_account_id".into(), o.root_account_id.map_or(Value::Null, Into::into));
     m.insert("stuck_sis_fields".into(), o.stuck_sis_fields.clone().map_or(Value::Null, Into::into));
-    Value::Object(m)
+    json!({"enrollment_dates_override": Value::Object(m)})
 }
 
 async fn load_account_for_terms_api(
