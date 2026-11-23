@@ -852,7 +852,14 @@ pub async fn complete_upload(call: Call, id: i64) -> Result<Response, Fallback> 
         }
     }
 
-    // Special context callbacks (e.g. SisBatch, ContentMigration, GradebookUpload) fall back to Rails.
+    // Bail before mutating DB on unported serializer includes or special context callbacks.
+    let req_includes = call.params.array("include");
+    if req_includes.iter().any(|s| s == "preview_url") {
+        return Err(Fallback("create_success preview_url (canvadoc)"));
+    }
+    if req_includes.iter().any(|s| s == "avatar") {
+        return Err(Fallback("create_success avatar_json"));
+    }
     if !matches!(
         att.context_type.as_deref(),
         Some("Course" | "Group" | "User" | "Account" | "Assignment" | "Submission")
@@ -864,14 +871,8 @@ pub async fn complete_upload(call: Call, id: i64) -> Result<Response, Fallback> 
     let on_dup_mode = on_dup.unwrap_or("overwrite");
     let att = handle_duplicates(pool, &att, on_dup_mode, None, now).await?;
 
-    let req_includes = call.params.array("include");
     let mut includes = Vec::new();
-    if req_includes.iter().any(|s| s == "avatar") {
-        includes.push("avatar".to_string());
-    }
-    if req_includes.iter().any(|s| s == "preview_url") {
-        includes.push("preview_url".to_string());
-    } else if matches!(
+    if matches!(
         att.context_type.as_deref(),
         Some("User" | "Course" | "Group")
     ) {
