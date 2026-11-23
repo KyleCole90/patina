@@ -785,10 +785,17 @@ async fn conferences_for_user_action(call: Call, lang: Option<String>) -> Outcom
         return Err(Fallback("conferences#for_user bookmarked Link header"));
     }
 
+    if let Some(p) = call.params.get("page") {
+        if p != "first" {
+            return Err(Fallback("conferences#for_user bookmarked page param"));
+        }
+    }
     let rendered = render_conferences_json(&call, &list, lti_placement).await?;
     let base = format!("{}/api/v1/conferences", call.origin);
     let page = api::Page::from_params(&call.params, list.len()).ok_or(Fallback("invalid page"))?;
-    let link = page.link_header(&base, &call.params);
+    let link = page
+        .link_header(&base, &call.params)
+        .replace("page=1&", "page=first&");
     Ok(api::with_link(
         call.json(json!({ "conferences": rendered })),
         &link,

@@ -609,8 +609,10 @@ pub async fn insert_group(conn: &mut PgConnection, g: &NewGroup<'_>) -> Result<G
         "INSERT INTO public.groups \
          (name, description, context_type, context_id, account_id, root_account_id, \
           group_category_id, join_level, is_public, max_membership, storage_quota, \
-          sis_source_id, non_collaborative, workflow_state, default_view, uuid, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'available', 'feed', $14, $15, $15) \
+          sis_source_id, stuck_sis_fields, non_collaborative, workflow_state, default_view, uuid, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, \
+                 CASE WHEN $1 IS NOT NULL AND $1 <> '' THEN 'name' ELSE NULL END, \
+                 $13, 'available', 'feed', $14, $15, $15) \
          RETURNING {GROUP_COLS}"
     ))
     .bind(g.name)
@@ -2301,7 +2303,7 @@ pub async fn any_collaboration_plugin_or_tool(
 ) -> Result<bool, Error> {
     let plugin: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM public.plugin_settings \
-         WHERE name IN ('etherpad', 'google_drive', 'google_docs') AND (disabled IS NULL OR disabled = false))",
+         WHERE name IN ('etherpad', 'google_drive') AND (disabled IS NULL OR disabled = false))",
     )
     .fetch_one(pool)
     .await?;
