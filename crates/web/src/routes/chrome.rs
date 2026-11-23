@@ -7,29 +7,34 @@
 use std::sync::OnceLock;
 
 use axum::Router;
+use axum::body::{Body, to_bytes};
 use axum::extract::{Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use canvas_core::id::GlobalId;
-use canvas_db::chrome_counts;
+use canvas_core::yaml::{self, Value as YamlVal};
+use canvas_db::accounts;
+use canvas_db::chrome_counts::{self, NewErrorReport};
+use canvas_db::feature_flags::ContextRef;
+use canvas_flags::{Env, Target};
+use canvas_policy::Policy;
 use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::load::{Scope, load};
 use hmac::{Hmac, Mac};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::Sha512;
 
 use super::ported;
-use crate::api::{self, ApiError, Call, Encoding, Fallback, Params};
-use canvas_db::accounts;
-use canvas_db::feature_flags::ContextRef;
-use canvas_flags::{Env, Target};
-
+use crate::api::{self, ApiError, Call, Encoding, Fallback, Param, Params};
 use crate::auth::Login;
 use crate::ctx::{Ctx, CtxError};
 use crate::page::english_only;
+use crate::policy_flags::PolicyFlags;
 use crate::{AppState, page, proxy};
 
 pub fn routes() -> Router<AppState> {
@@ -43,6 +48,9 @@ pub fn routes() -> Router<AppState> {
         )
         .route("/post_message_forwarding", ported(get(post_message_forwarding)))
         .route("/help_links", ported(get(help_links)))
+        .route("/favicon.ico", ported(get(favicon)))
+        .route("/api/v1/error_reports", ported(post(error_reports_create)))
+        .route("/courses/{course_id}/canvas_career_validation", ported(get(horizon_validate_course)))
 }
 
 type Outcome = Result<Response, Fallback>;
@@ -133,15 +141,51 @@ pub async fn content_shares_unread_count(
 }
 
 /// `get_user_param` then `authorized_action(@user, @current_user, :read)`.
-/// Only the caller's own shares are ported: every other user needs the
-/// User policy's other `:read` rules.
 async fn content_shares(call: Call, user_id: String) -> Outcome {
     let me = authed!(call).user.id;
-    let own = user_id == "self" || GlobalId::parse(&user_id).is_some_and(|id| id.shard() == 0 && id.0 == me);
-    if !own {
-        return Err(Fallback("content shares of another user"));
+    let pool = call.ctx.app.db.default_pool();
+    let target_id = if user_id == "self" {
+        me
+    } else {
+        let gid = GlobalId::parse(&user_id).ok_or(Fallback("non-numeric user_id"))?;
+        if gid.shard() != 0 {
+            return Err(Fallback("cross-shard user_id"));
+        }
+        gid.0
+    };
+    if target_id != me {
+        if canvas_db::users::profile(pool, target_id).await?.is_none() {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        let site_admin_id = accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        let mut scope_accounts = vec![AccountId(call.ctx.domain_root_account.id)];
+        if let Some(sa) = site_admin_id {
+            scope_accounts.push(AccountId(sa));
+        }
+        let facts = load(
+            pool,
+            &Scope { users: vec![UserId(me), UserId(target_id)], accounts: scope_accounts, courses: vec![] },
+        )
+        .await?;
+        let Some(target_user) = facts.users.get(&UserId(target_id)) else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let env = Env {
+            pool,
+            registry: &call.ctx.app.flags,
+            site_admin_id,
+            domain_root_account_id: Some(call.ctx.domain_root_account.id),
+            local: call.ctx.app.test_mode,
+        };
+        let now = call.ctx.clock.now_naive();
+        let granted = PolicyFlags::new(&call.ctx.app.flags)
+            .settle(&env, |flags| Policy::new(&facts, flags, now).grants(target_user, Some(UserId(me)), "read"))
+            .await?;
+        if !granted {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
     }
-    let count = chrome_counts::unread_received_shares(call.ctx.app.db.default_pool(), me).await?;
+    let count = chrome_counts::unread_received_shares(pool, target_id).await?;
     Ok(call.json(json!({ "unread_count": count })))
 }
 
@@ -266,9 +310,7 @@ async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
     if settings.truthy("require_user") {
         return Err(Fallback("account privacy"));
     }
-    if settings.get("custom_help_links").is_some() {
-        return Err(Fallback("custom help links"));
-    }
+    let has_custom = settings.get("custom_help_links").is_some() || settings.truthy("new_custom_help_links");
     // set_locale: English only
     if root.default_locale.is_some() {
         return Err(Fallback("root locale"));
@@ -305,44 +347,53 @@ async fn help_links_for(ctx: Ctx, parts: &Parts) -> Outcome {
     let target = Target::load(&env, ContextRef::Account(root.id)).await?.ok_or(Fallback("flag target"))?;
     let ada = env.feature_enabled(&target, "ada_chatbot").await?;
     let feedback = canvas_db::settings::get(pool, "show_feedback_link").await?.as_deref() == Some("true");
-    // `instructor_question` is the one link not available_to "user"
-    let student = match me {
-        Some(id) if feedback => chrome_counts::student_in_root(pool, id, root.id).await?,
-        _ => false,
+    let links = if has_custom {
+        let roles = match me {
+            Some(id) => user_roles(pool, id, root.id, site_admin).await?,
+            None => vec![],
+        };
+        build_custom_help_links(root.settings.as_deref(), ada, feedback, &roles)?
+    } else {
+        // `instructor_question` is the one link not available_to "user"
+        let student = match me {
+            Some(id) if feedback => chrome_counts::student_in_root(pool, id, root.id).await?,
+            _ => false,
+        };
+        let everyone = json!(["user", "student", "teacher", "admin", "observer", "unenrolled"]);
+        let link = |available_to: Value, text: &str, subtext: &str, url: &str, id: &str, featured: bool, headline: &str| {
+            json!({
+                "available_to": available_to, "text": text, "subtext": subtext, "url": url,
+                "type": "default", "id": id, "is_featured": featured, "is_new": false,
+                "feature_headline": headline,
+            })
+        };
+        // `instantiate_links` puts the featured link (the guides) first
+        let mut links = vec![link(
+            everyone.clone(), "Search the Canvas Guides", "Find answers to common questions.",
+            "https://community.instructure.com/en/all-guides", "search_the_canvas_guides", true,
+            "Little lost? Try here first!",
+        )];
+        if feedback && student {
+            links.push(link(
+                json!(["student"]), "Ask Your Instructor a Question",
+                "Questions are submitted to your instructor.", "#teacher_feedback", "instructor_question",
+                false, "",
+            ));
+        }
+        if feedback {
+            links.push(link(
+                everyone.clone(), "Report a Problem", "If Canvas misbehaves, tell us about it.",
+                "#create_ticket", "report_a_problem", false, "",
+            ));
+        }
+        if ada {
+            links.push(link(
+                everyone, "Ask Panda Bot", "Get instant help from our Virtual Assistant.", "#ada_chatbot",
+                "ada_chatbot", false, "",
+            ));
+        }
+        links
     };
-    let everyone = json!(["user", "student", "teacher", "admin", "observer", "unenrolled"]);
-    let link = |available_to: Value, text: &str, subtext: &str, url: &str, id: &str, featured: bool, headline: &str| {
-        json!({
-            "available_to": available_to, "text": text, "subtext": subtext, "url": url,
-            "type": "default", "id": id, "is_featured": featured, "is_new": false,
-            "feature_headline": headline,
-        })
-    };
-    // `instantiate_links` puts the featured link (the guides) first
-    let mut links = vec![link(
-        everyone.clone(), "Search the Canvas Guides", "Find answers to common questions.",
-        "https://community.instructure.com/en/all-guides", "search_the_canvas_guides", true,
-        "Little lost? Try here first!",
-    )];
-    if feedback && student {
-        links.push(link(
-            json!(["student"]), "Ask Your Instructor a Question",
-            "Questions are submitted to your instructor.", "#teacher_feedback", "instructor_question",
-            false, "",
-        ));
-    }
-    if feedback {
-        links.push(link(
-            everyone.clone(), "Report a Problem", "If Canvas misbehaves, tell us about it.",
-            "#create_ticket", "report_a_problem", false, "",
-        ));
-    }
-    if ada {
-        links.push(link(
-            everyone, "Ask Panda Bot", "Get instant help from our Virtual Assistant.", "#ada_chatbot",
-            "ada_chatbot", false, "",
-        ));
-    }
     let mut res = Encoding::default().render(StatusCode::OK, Value::Array(links));
     let h = res.headers_mut();
     // cache_buster, which skips XHRs
@@ -405,6 +456,509 @@ fn decode_parent_domain(token: &str, key: &str) -> Result<Option<String>, Fallba
         Some(Value::String(d)) => Ok(Some(d.clone())),
         Some(_) => Err(Fallback("forwarding token claims")),
     }
+}
+
+async fn user_roles(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    root_id: i64,
+    site_admin_id: Option<i64>,
+) -> Result<Vec<&'static str>, Fallback> {
+    let mut roles = vec!["user"];
+    let (types, is_admin, is_root_admin) =
+        chrome_counts::user_roles_facts(pool, user_id, root_id, site_admin_id).await?;
+    let (prefs, sv) = chrome_counts::fake_student_facts(pool, user_id).await?;
+    let is_fake = sv && Settings::parse(prefs.as_deref()).truthy("fake_student");
+    if types.iter().any(|t| t == "StudentEnrollment" || t == "StudentViewEnrollment") {
+        roles.push("student");
+    }
+    if is_fake {
+        roles.push("fake_student");
+    }
+    if types.iter().any(|t| t == "ObserverEnrollment") {
+        roles.push("observer");
+    }
+    if types.iter().any(|t| matches!(t.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment")) {
+        roles.push("teacher");
+    }
+    if is_admin {
+        roles.push("admin");
+        if is_root_admin {
+            roles.push("root_admin");
+        }
+    }
+    Ok(roles)
+}
+
+fn yaml_key(k: &YamlVal) -> Option<&str> {
+    match k {
+        YamlVal::Str(s) | YamlVal::Symbol(s) => Some(s.as_str()),
+        _ => None,
+    }
+}
+
+fn yaml_to_json(v: &YamlVal) -> Result<Value, Fallback> {
+    Ok(match v {
+        YamlVal::Nil => Value::Null,
+        YamlVal::Bool(b) => json!(b),
+        YamlVal::Int(n) => json!(n),
+        YamlVal::Float(f) => json!(f),
+        YamlVal::Str(s) | YamlVal::Symbol(s) => json!(s),
+        YamlVal::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(yaml_to_json(item)?);
+            }
+            Value::Array(out)
+        }
+        YamlVal::Hash(pairs) | YamlVal::HashWithIndifferentAccess(pairs) => {
+            let mut m = Map::new();
+            for (k, val) in pairs {
+                let ks = yaml_key(k).ok_or(Fallback("custom help links key"))?;
+                m.insert(ks.to_string(), yaml_to_json(val)?);
+            }
+            Value::Object(m)
+        }
+        _ => return Err(Fallback("custom help links value")),
+    })
+}
+
+fn is_ruby_blank(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => true,
+        Some(Value::String(s)) => s.trim().is_empty(),
+        Some(Value::Array(a)) => a.is_empty(),
+        Some(Value::Object(o)) => o.is_empty(),
+        _ => false,
+    }
+}
+
+fn default_help_links(ada: bool, feedback: bool) -> Vec<Map<String, Value>> {
+    let everyone = json!(["user", "student", "teacher", "admin", "observer", "unenrolled"]);
+    let mk = |available_to: Value, text: &str, subtext: &str, url: &str, id: &str, featured: bool, headline: &str| {
+        let mut m = Map::new();
+        m.insert("available_to".into(), available_to);
+        m.insert("text".into(), json!(text));
+        m.insert("subtext".into(), json!(subtext));
+        m.insert("url".into(), json!(url));
+        m.insert("type".into(), json!("default"));
+        m.insert("id".into(), json!(id));
+        m.insert("is_featured".into(), json!(featured));
+        m.insert("is_new".into(), json!(false));
+        m.insert("feature_headline".into(), json!(headline));
+        m
+    };
+    let mut all = vec![
+        mk(
+            json!(["student"]), "Ask Your Instructor a Question",
+            "Questions are submitted to your instructor.", "#teacher_feedback", "instructor_question",
+            false, "",
+        ),
+        mk(
+            everyone.clone(), "Search the Canvas Guides", "Find answers to common questions.",
+            "https://community.instructure.com/en/all-guides", "search_the_canvas_guides", true,
+            "Little lost? Try here first!",
+        ),
+        mk(
+            everyone.clone(), "Report a Problem", "If Canvas misbehaves, tell us about it.",
+            "#create_ticket", "report_a_problem", false, "",
+        ),
+    ];
+    if ada {
+        all.push(mk(
+            everyone, "Ask Panda Bot", "Get instant help from our Virtual Assistant.", "#ada_chatbot",
+            "ada_chatbot", false, "",
+        ));
+    }
+    if !feedback {
+        all.retain(|m| {
+            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+            id != "report_a_problem" && id != "instructor_question"
+        });
+    }
+    all
+}
+
+/// `Account#help_links` + `InfoController#help_links` role filtering when
+/// `custom_help_links` or `new_custom_help_links` is set in `accounts.settings`.
+fn build_custom_help_links(
+    raw_settings: Option<&str>,
+    ada: bool,
+    feedback: bool,
+    roles: &[&str],
+) -> Result<Vec<Value>, Fallback> {
+    let raw = raw_settings.ok_or(Fallback("custom help links yaml"))?;
+    let doc = yaml::decode(raw).map_err(|_| Fallback("custom help links yaml"))?;
+    let pairs = match &doc {
+        YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
+        _ => return Err(Fallback("custom help links yaml")),
+    };
+    let get = |name: &str| pairs.iter().find(|(k, _)| yaml_key(k) == Some(name)).map(|(_, v)| v);
+    let new_custom = matches!(get("new_custom_help_links"), Some(YamlVal::Bool(true)));
+    let defaults = default_help_links(ada, feedback);
+    let custom_links: Option<Vec<Map<String, Value>>> = match get("custom_help_links") {
+        None | Some(YamlVal::Nil) => None,
+        Some(YamlVal::Array(arr)) if arr.is_empty() => None,
+        Some(YamlVal::Array(arr)) => {
+            let mut mapped = Vec::new();
+            for item in arr {
+                let Value::Object(mut m) = yaml_to_json(item)? else {
+                    return Err(Fallback("custom help links entry"));
+                };
+                if is_ruby_blank(m.get("type")) {
+                    m.insert("type".into(), json!("custom"));
+                }
+                let is_default_type = m.get("type").and_then(Value::as_str) == Some("default");
+                let id_str = m.get("id").and_then(Value::as_str);
+                let default_link = if is_default_type {
+                    id_str.and_then(|id| defaults.iter().find(|d| d.get("id").and_then(Value::as_str) == Some(id)))
+                } else {
+                    None
+                };
+                if is_default_type && default_link.is_none() && is_ruby_blank(m.get("text")) {
+                    continue;
+                }
+                if let Some(dl) = default_link {
+                    for k in ["text", "subtext", "url", "no_new_window", "feature_headline"] {
+                        let missing_or_falsy = match m.get(k) {
+                            None | Some(Value::Null) | Some(Value::Bool(false)) => true,
+                            _ => false,
+                        };
+                        if missing_or_falsy {
+                            if let Some(dv) = dl.get(k) {
+                                m.insert(k.into(), dv.clone());
+                            } else if k == "no_new_window" {
+                                m.insert(k.into(), Value::Null);
+                            }
+                        }
+                    }
+                    if !m.contains_key("is_featured") {
+                        m.insert("is_featured".into(), dl["is_featured"].clone());
+                    }
+                    if !m.contains_key("is_new") {
+                        m.insert("is_new".into(), dl["is_new"].clone());
+                    }
+                }
+                mapped.push(m);
+            }
+            Some(mapped)
+        }
+        _ => return Err(Fallback("custom help links type")),
+    };
+
+    let mut result = if new_custom {
+        custom_links.unwrap_or_else(|| defaults.clone())
+    } else {
+        let mut combined = defaults;
+        if let Some(extra) = custom_links {
+            combined.extend(extra);
+        }
+        combined
+    };
+
+    // filtered_links
+    if !feedback {
+        result.retain(|m| {
+            let id = m.get("id").and_then(Value::as_str).unwrap_or("");
+            id != "report_a_problem" && id != "instructor_question"
+        });
+    }
+
+    // instantiate_links: partition featured first
+    let (mut featured, not_featured): (Vec<_>, Vec<_>) =
+        result.into_iter().partition(|m| m.get("is_featured").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))));
+    featured.extend(not_featured);
+
+    // InfoController#help_links role filter
+    let out: Vec<Value> = featured
+        .into_iter()
+        .filter(|m| {
+            let Some(Value::Array(avail)) = m.get("available_to") else { return false };
+            avail.iter().any(|r| {
+                let Some(rs) = r.as_str() else { return false };
+                rs == "user" || roles.contains(&rs) || (roles == ["user"] && rs == "unenrolled")
+            })
+        })
+        .map(Value::Object)
+        .collect();
+    Ok(out)
+}
+
+/// `GET /favicon.ico`: static file served from `public/favicon.ico`.
+pub async fn favicon(State(app): State<AppState>, req: Request) -> Response {
+    static FAVICON: OnceLock<Option<Vec<u8>>> = OnceLock::new();
+    let bytes = FAVICON.get_or_init(|| {
+        let root = std::env::var("CANVAS_ROOT").unwrap_or_else(|_| ".".into());
+        std::fs::read(format!("{root}/public/favicon.ico")).ok()
+    });
+    let Some(bytes) = bytes.as_ref() else {
+        let (parts, body) = req.into_parts();
+        return proxy::forward_parts(&app, parts, body, "no public/favicon.ico").await;
+    };
+    let mut res = (StatusCode::OK, bytes.clone()).into_response();
+    res.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static("image/vnd.microsoft.icon"));
+    res
+}
+
+/// `POST /api/v1/error_reports` (`ErrorsController#create`).
+/// Skips CSRF and `require_user`, matching the controller's `skip_before_action`.
+pub async fn error_reports_create(State(app): State<AppState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, 1 << 20).await else {
+        return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
+    };
+    let outcome = match Ctx::build(&app, &parts).await {
+        Ok(ctx) => create_error_report(ctx, &parts, &bytes).await,
+        Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
+        Err(e) => return e.into_response(),
+    };
+    match outcome {
+        Ok(res) => res,
+        Err(Fallback(why)) => proxy::forward_parts(&app, parts, Body::from(bytes), why).await,
+    }
+}
+
+fn param_to_yaml(p: &Param) -> YamlVal {
+    match p {
+        Param::Str(s) => YamlVal::Str(s.clone()),
+        Param::Num(s) => {
+            if let Ok(i) = s.parse::<i64>() {
+                YamlVal::Int(i)
+            } else if let Ok(f) = s.parse::<f64>() {
+                YamlVal::Float(f)
+            } else {
+                YamlVal::Str(s.clone())
+            }
+        }
+        Param::Bool(b) => YamlVal::Bool(*b),
+        Param::Null => YamlVal::Nil,
+        Param::List(items) => YamlVal::Array(items.iter().map(param_to_yaml).collect()),
+        Param::Hash(map) => YamlVal::Hash(
+            map.iter().map(|(k, v)| (YamlVal::Str(k.clone()), param_to_yaml(v))).collect(),
+        ),
+    }
+}
+
+fn truncate_ruby(s: &str, max: usize, omission: &str) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let keep = max.saturating_sub(omission.chars().count());
+    let mut out: String = s.chars().take(keep).collect();
+    out.push_str(omission);
+    out
+}
+
+async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
+    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
+        return Err(Fallback("check_pending_otp"));
+    }
+    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
+    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
+    if !body.is_empty() {
+        let ct = h("content-type").unwrap_or("");
+        if ct.starts_with("application/x-www-form-urlencoded") {
+            params = params.with_form(body);
+        } else if ct.starts_with("application/json") {
+            match serde_json::from_slice(body) {
+                Ok(serde_json::Value::Object(map)) => params = params.with_json(map),
+                _ => return Err(Fallback("JSON body that isn't an object")),
+            }
+        } else {
+            return Err(Fallback("non-form request body"));
+        }
+    }
+    if params.malformed() {
+        return Err(Fallback("param shape Rack refuses"));
+    }
+    let pool = ctx.app.db.default_pool();
+    if chrome_counts::any_enabled_plugin(pool).await? {
+        return Err(Fallback("enabled plugin for error_reports"));
+    }
+    // Check captcha settings
+    if canvas_db::settings::get(pool, "captcha_type").await?.is_some_and(|v| !v.trim().is_empty()) {
+        return Err(Fallback("captcha validation"));
+    }
+    let error_map = match params.value("error") {
+        Some(Param::Hash(m)) => m.clone(),
+        None => Default::default(),
+        _ => return Err(Fallback("error param not a hash")),
+    };
+    // Honeypot field
+    if error_map.get("username").and_then(Param::text).is_some_and(|s| !s.trim().is_empty()) {
+        return Ok(StatusCode::BAD_REQUEST.into_response());
+    }
+    // Updating an existing ErrorReport by id or session[:last_error_id]
+    if error_map.get("id").and_then(Param::text).is_some_and(|s| !s.trim().is_empty()) {
+        return Err(Fallback("existing error_report id"));
+    }
+    let reporter_id = match &ctx.login {
+        Some(login) => {
+            let (prefs, sv) = chrome_counts::fake_student_facts(pool, login.user.id).await?;
+            if sv && Settings::parse(prefs.as_deref()).truthy("fake_student") {
+                login.real.as_ref().map(|r| r.user.id)
+            } else {
+                Some(login.user.id)
+            }
+        }
+        None => None,
+    };
+    let str_field = |k: &str| error_map.get(k).and_then(Param::text).map(str::to_string);
+    let subject = str_field("subject");
+    let comments = str_field("comments");
+    let url = str_field("url");
+    let message = str_field("message").map(|m| truncate_ruby(&m, 1024, "...<truncated>"));
+    let category = str_field("category");
+    let backtrace = str_field("backtrace").unwrap_or_default();
+    let user_agent = h("user-agent").map(str::to_string);
+    let request_method = Some("POST");
+    let email = match str_field("email").filter(|s| !s.is_empty()) {
+        Some(e) => e,
+        None => match reporter_id {
+            Some(uid) => match chrome_counts::user_email(pool, uid).await? {
+                Some(e) if !e.is_empty() => e,
+                _ => "unknown-localhost@instructure.example.com".into(),
+            },
+            None => "unknown-localhost@instructure.example.com".into(),
+        },
+    };
+    let http_env_val = match error_map.get("http_env") {
+        Some(p) => param_to_yaml(p),
+        None => {
+            let mut env_pairs = vec![
+                (YamlVal::Str("REQUEST_METHOD".into()), YamlVal::Str("POST".into())),
+                (YamlVal::Str("REQUEST_URI".into()), YamlVal::Str(parts.uri.to_string())),
+            ];
+            if let Some(ua) = &user_agent {
+                env_pairs.push((YamlVal::Str("HTTP_USER_AGENT".into()), YamlVal::Str(ua.clone())));
+            }
+            if let Some(host) = h("host") {
+                env_pairs.push((YamlVal::Str("HTTP_HOST".into()), YamlVal::Str(host.to_string())));
+            }
+            YamlVal::Hash(env_pairs)
+        }
+    };
+    let http_env_yaml = yaml::encode(&http_env_val);
+    let mut data_pairs: Vec<(YamlVal, YamlVal)> = Vec::new();
+    const COLUMNS: &[&str] = &[
+        "id", "created_at", "updated_at", "data", "username",
+        "subject", "comments", "email", "url", "message", "category",
+        "backtrace", "user_agent", "request_method", "http_env",
+        "request_context_id", "user_id", "account_id", "during_tests", "zendesk_ticket_id",
+    ];
+    for (k, v) in &error_map {
+        if !COLUMNS.contains(&k.as_str()) {
+            data_pairs.push((YamlVal::Str(k.clone()), param_to_yaml(v)));
+        }
+    }
+    if let Some(uid) = reporter_id {
+        if !data_pairs.iter().any(|(k, _)| yaml_key(k) == Some("user_roles")) {
+            let site_admin = accounts::special(pool, "site_admin").await?.map(|a| a.id);
+            let roles = user_roles(pool, uid, ctx.domain_root_account.id, site_admin).await?;
+            data_pairs.push((YamlVal::Str("user_roles".into()), YamlVal::Str(roles.join(","))));
+        }
+    }
+    let data_yaml = yaml::encode(&YamlVal::Hash(data_pairs));
+    let mut req_id_bytes = [0u8; 16];
+    getrandom::fill(&mut req_id_bytes).expect("OS randomness");
+    let request_context_id = format!(
+        "{:08x}-{:04x}-{:04x}-{:04x}-{:012x}",
+        u32::from_be_bytes([req_id_bytes[0], req_id_bytes[1], req_id_bytes[2], req_id_bytes[3]]),
+        u16::from_be_bytes([req_id_bytes[4], req_id_bytes[5]]),
+        u16::from_be_bytes([req_id_bytes[6], req_id_bytes[7]]),
+        u16::from_be_bytes([req_id_bytes[8], req_id_bytes[9]]),
+        u64::from_be_bytes([0, 0, req_id_bytes[10], req_id_bytes[11], req_id_bytes[12], req_id_bytes[13], req_id_bytes[14], req_id_bytes[15]]),
+    );
+    let now = ctx.clock.now_naive();
+    let id = chrome_counts::insert_error_report(
+        pool,
+        &NewErrorReport {
+            subject: subject.as_deref(),
+            comments: comments.as_deref(),
+            email: Some(&email),
+            url: url.as_deref(),
+            message: message.as_deref(),
+            category: category.as_deref(),
+            backtrace: &backtrace,
+            user_agent: user_agent.as_deref(),
+            request_method,
+            http_env: &http_env_yaml,
+            data: &data_yaml,
+            request_context_id: &request_context_id,
+            user_id: reporter_id,
+            account_id: ctx.domain_root_account.id,
+            during_tests: ctx.app.test_mode,
+        },
+        now,
+    )
+    .await?;
+    let enc = Encoding::from_headers(&parts.headers);
+    Ok(enc.render(StatusCode::OK, json!({ "logged": true, "id": id })))
+}
+
+/// `GET /courses/:course_id/canvas_career_validation` (`HorizonController#validate_course`).
+pub async fn horizon_validate_course(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let wants_json = req.uri().path().ends_with(".json")
+        || req
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|a| a.contains("application/json"));
+    api::serve(app, req, move |call| async move {
+        let Some(login) = &call.ctx.login else {
+            return Err(Fallback("anonymous horizon validation"));
+        };
+        if login.pseudonym.is_none() {
+            return Err(Fallback("require_user without a pseudonym"));
+        }
+        let gid = GlobalId::parse(&course_id).filter(|g| g.shard() == 0).ok_or(Fallback("non-numeric course_id"))?;
+        let pool = call.ctx.app.db.default_pool();
+        if !chrome_counts::course_active(pool, gid.0).await? {
+            return Err(Fallback("course not found"));
+        }
+        let me = login.user.id;
+        let site_admin_id = accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        let facts = load(
+            pool,
+            &Scope { users: vec![UserId(me)], accounts: vec![], courses: vec![CourseId(gid.0)] },
+        )
+        .await?;
+        let Some(course) = facts.courses.get(&CourseId(gid.0)) else {
+            return Err(Fallback("course facts"));
+        };
+        let env = Env {
+            pool,
+            registry: &call.ctx.app.flags,
+            site_admin_id,
+            domain_root_account_id: Some(call.ctx.domain_root_account.id),
+            local: call.ctx.app.test_mode,
+        };
+        let now = call.ctx.clock.now_naive();
+        let granted = PolicyFlags::new(&call.ctx.app.flags)
+            .settle(&env, |flags| Policy::new(&facts, flags, now).grants(course, Some(UserId(me)), "manage_courses_admin"))
+            .await?;
+        if !granted {
+            if wants_json {
+                let mut res = call.error(ApiError::Json(
+                    StatusCode::FORBIDDEN,
+                    json!({"status": "unauthorized", "errors": [{"message": "user not authorized to perform that action"}]}),
+                ));
+                res.headers_mut().insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+                res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                return Ok(res);
+            }
+            return Err(Fallback("unauthorized HTML page"));
+        }
+        if chrome_counts::horizon_has_entities(pool, gid.0).await? {
+            return Err(Fallback("horizon course entities"));
+        }
+        Ok(call.json(json!({ "errors": {} })))
+    })
+    .await
 }
 
 #[cfg(test)]
