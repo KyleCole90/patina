@@ -175,12 +175,12 @@ fn adjacent_links(dom: &Dom, e: Id) -> Result<bool, Unsupported> {
 
 // Headings
 
-fn h_tag(dom: &Dom, e: Id) -> bool {
+pub(crate) fn h_tag(dom: &Dom, e: Id) -> bool {
     let t = dom.tag_name(e);
     t.len() == 2 && t.starts_with('h') && (b'1'..=b'6').contains(&t.as_bytes()[1])
 }
 
-fn headings_sequence(dom: &Dom, e: Id) -> Result<bool, Unsupported> {
+pub(crate) fn headings_sequence(dom: &Dom, e: Id) -> Result<bool, Unsupported> {
     let tag = dom.tag_name(e);
     if !matches!(tag.as_str(), "h2" | "h3" | "h4" | "h5" | "h6") {
         return Ok(false);
@@ -195,7 +195,7 @@ fn headings_sequence(dom: &Dom, e: Id) -> Result<bool, Unsupported> {
 
 /// `walk_up_tree`: the nearest heading before `e`, searching earlier
 /// siblings (and their last nested heading), then up the ancestors.
-fn prior_heading(dom: &Dom, e: Id) -> Result<Option<Id>, Unsupported> {
+pub(crate) fn prior_heading(dom: &Dom, e: Id) -> Result<Option<Id>, Unsupported> {
     if let Some(h) = search_prev_siblings(dom, e)? {
         return Ok(Some(h));
     }
@@ -242,9 +242,9 @@ fn search_prev_siblings(dom: &Dom, e: Id) -> Result<Option<Id>, Unsupported> {
 
 // Images
 
-const IMG_ALT_MAX_LENGTH: usize = 200;
+pub(crate) const IMG_ALT_MAX_LENGTH: usize = 200;
 
-static IMAGE_FILENAME: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static IMAGE_FILENAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?im)[^\t\n\x0B\x0C\r ]+(.*?)\.(jpg|jpeg|png|gif|svg|bmp|webp)$").unwrap()
 });
 
@@ -379,7 +379,7 @@ fn oj_float(d: f64) -> Value {
 
 /// Ruby's `\s` is ASCII and its `^` is a line start.
 const S: &str = r"[\t\n\x0B\x0C\r ]";
-static LIST_LIKE: LazyLock<Regex> = LazyLock::new(|| {
+pub(crate) static LIST_LIKE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(&format!(
         r"(?m)^{S}*(?:[*|\-]){S}+|^{S}*(?:([A-Z]{{1,4}}|[a-z]{{1,4}}|[0-9]{{1,4}})[.|)]){S}+"
     ))
@@ -389,12 +389,12 @@ static ROMAN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)\A(i{1,3}|iv|v|vi{1,3}|ix|x{1,3}|xi{1,3}|xiv|xv|xvi{1,3}|xix|xx)\z").unwrap()
 });
 
-fn is_list(dom: &Dom, e: Id) -> bool {
+pub(crate) fn is_list(dom: &Dom, e: Id) -> bool {
     dom.tag_name(e) == "p" && LIST_LIKE.is_match(&dom.text(e))
 }
 
 /// `determine_list_type(elem).first(2)`: ordered, and its marker type.
-fn list_type(dom: &Dom, e: Id) -> (bool, Option<&'static str>) {
+pub(crate) fn list_type(dom: &Dom, e: Id) -> (bool, Option<&'static str>) {
     let text = dom.text(e);
     let Some(start) = LIST_LIKE.captures(&text).and_then(|c| c.get(1)) else {
         return (false, None);

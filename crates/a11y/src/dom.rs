@@ -37,7 +37,7 @@ pub(crate) struct Node {
 }
 
 pub(crate) struct Dom {
-    nodes: Vec<Node>,
+    pub(crate) nodes: Vec<Node>,
     pub body: Id,
 }
 
