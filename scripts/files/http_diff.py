@@ -252,6 +252,7 @@ def normalizer():
         text = re.sub(r'"folder_id":\d+', '"folder_id":0', text)
         text = re.sub(r'"parent_folder_id":\d+', '"parent_folder_id":0', text)
         text = re.sub(r'"context_id":\d+', '"context_id":0', text)
+        text = re.sub(r'/courses/\d+/', '/courses/0/', text)
         text = re.sub(r'/folders/\d+/', '/folders/0/', text)
         text = re.sub(r'/files/\d+/', '/files/0/', text)
         text = re.sub(r'verifier=[^"&]+', 'verifier=<v>', text)

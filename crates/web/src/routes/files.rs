@@ -2544,6 +2544,17 @@ async fn file_show_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
+    if call.params.boolean("view") {
+        return Err(Fallback("files api_show view=true"));
+    }
+    if call
+        .params
+        .get("access_token")
+        .is_some_and(|s| s.contains('.'))
+    {
+        return Err(Fallback("files api_show inst_access jwt"));
+    }
+
     let viewer = viewer_id(&call);
     let verifier = call.params.get("verifier");
     let location = call.params.get("location");
@@ -2556,6 +2567,13 @@ async fn file_show_action(
         },
     )
     .await?;
+    let att_root = AccountId(att.root_account_id.unwrap_or(call.ctx.domain_root_account.id));
+    if perm
+        .ask(|p| p.feature_enabled(att_root, "allow_limited_access_for_students"))
+        .await?
+    {
+        return Err(Fallback("limited access for students"));
+    }
     let now = call.ctx.clock.now_naive();
     let allowed = check_attachment_access(
         pool,
@@ -3681,6 +3699,12 @@ async fn check_attachment_access(
     let sub_ids = fdb::submission_ids_for_attachment(pool, att.id).await?;
     if !sub_ids.is_empty() {
         return Err(Fallback("submission-associated attachment access"));
+    }
+    if !matches!(
+        att.context_type.as_deref(),
+        Some("Course" | "Group" | "User" | "Account")
+    ) {
+        return Err(Fallback("unported attachment context_type"));
     }
     let ok = perm
         .ask(|p| {

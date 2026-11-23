@@ -457,7 +457,7 @@ pub fn attachment_json(
                 }
                 Value::Object(umap)
             }
-            _ => Value::Null,
+            _ => Value::Object(Map::new()),
         };
         m.insert("user".into(), user_val);
     }

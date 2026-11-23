@@ -1107,6 +1107,9 @@ pub async fn send_local_file(
         if let Ok(v) = HeaderValue::from_str(&expires) {
             headers.insert(header::EXPIRES, v);
         }
+    } else {
+        headers.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     Ok(resp)
 }
