@@ -1,0 +1,2372 @@
+//! Database queries for the `inbox` route group (`ConversationsController` and
+//! `SearchController`). Reads core tables (`users`, `courses`, `enrollments`,
+//! `course_sections`, `groups`, `group_memberships`, `accounts`, `folders`,
+//! `enrollment_terms`, `pseudonyms`, `account_users`, `user_account_associations`)
+//! and reads/writes `conversations`, `conversation_participants`,
+//! `conversation_messages`, `conversation_message_participants`,
+//! `conversation_batches`, and `stream_item_instances`.
+
+use chrono::NaiveDateTime;
+use sqlx::{Error, FromRow, PgPool};
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ConversationRow {
+    pub id: i64,
+    pub private_hash: Option<String>,
+    pub has_attachments: bool,
+    pub has_media_objects: bool,
+    pub tags: Option<String>,
+    pub root_account_ids: Option<String>,
+    pub subject: Option<String>,
+    pub context_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ConversationParticipantRow {
+    pub id: i64,
+    pub conversation_id: i64,
+    pub user_id: i64,
+    pub last_message_at: Option<NaiveDateTime>,
+    pub subscribed: Option<bool>,
+    pub workflow_state: String,
+    pub last_authored_at: Option<NaiveDateTime>,
+    pub has_attachments: bool,
+    pub has_media_objects: bool,
+    pub message_count: Option<i32>,
+    pub label: Option<String>,
+    pub tags: Option<String>,
+    pub visible_last_authored_at: Option<NaiveDateTime>,
+    pub root_account_ids: Option<String>,
+    pub private_hash: Option<String>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ConversationMessageRow {
+    pub id: i64,
+    pub conversation_id: Option<i64>,
+    pub author_id: Option<i64>,
+    pub created_at: Option<NaiveDateTime>,
+    pub generated: Option<bool>,
+    pub body: Option<String>,
+    pub forwarded_message_ids: Option<String>,
+    pub media_comment_id: Option<String>,
+    pub media_comment_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub asset_id: Option<i64>,
+    pub asset_type: Option<String>,
+    pub attachment_ids: Option<String>,
+    pub has_attachments: Option<bool>,
+    pub has_media_objects: Option<bool>,
+    pub root_account_ids: Option<String>,
+    pub automated: bool,
+    pub inbox_settings_ooo_hash: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ConversationMessageWithTags {
+    pub id: i64,
+    pub conversation_id: Option<i64>,
+    pub author_id: Option<i64>,
+    pub created_at: Option<NaiveDateTime>,
+    pub generated: Option<bool>,
+    pub body: Option<String>,
+    pub forwarded_message_ids: Option<String>,
+    pub media_comment_id: Option<String>,
+    pub media_comment_type: Option<String>,
+    pub attachment_ids: Option<String>,
+    pub has_attachments: Option<bool>,
+    pub has_media_objects: Option<bool>,
+    pub root_account_ids: Option<String>,
+    pub cmp_tags: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DeletedMessageRow {
+    pub cmp_id: i64,
+    pub user_id: Option<i64>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub message_id: i64,
+    pub conversation_id: Option<i64>,
+    pub author_id: Option<i64>,
+    pub created_at: Option<NaiveDateTime>,
+    pub generated: Option<bool>,
+    pub body: Option<String>,
+    pub forwarded_message_ids: Option<String>,
+    pub media_comment_id: Option<String>,
+    pub media_comment_type: Option<String>,
+    pub attachment_ids: Option<String>,
+    pub has_attachments: Option<bool>,
+    pub has_media_objects: Option<bool>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ConversationBatchRow {
+    pub id: i64,
+    pub workflow_state: String,
+    pub user_id: i64,
+    pub recipient_ids: Option<String>,
+    pub root_conversation_message_id: i64,
+    pub conversation_message_ids: Option<String>,
+    pub tags: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub context_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub subject: Option<String>,
+    pub group: Option<bool>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct UserBrief {
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub uuid: Option<String>,
+    pub pronouns: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+    pub avatar_state: Option<String>,
+    pub workflow_state: String,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ParticipantUserRow {
+    pub conversation_id: i64,
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub uuid: Option<String>,
+    pub pronouns: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+    pub avatar_state: Option<String>,
+    pub workflow_state: String,
+    pub updated_at: NaiveDateTime,
+    pub last_authored_at: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseBrief {
+    pub id: i64,
+    pub name: Option<String>,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    pub conclude_at: Option<NaiveDateTime>,
+    pub restrict_enrollments_to_course_dates: Option<bool>,
+    pub enrollment_term_id: i64,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CatalogCourseRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub public_description: Option<String>,
+    pub open_enrollment: Option<bool>,
+    pub self_enrollment: Option<bool>,
+    pub self_enrollment_code: Option<String>,
+    pub course_code: Option<String>,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub enrollment_term_id: i64,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SectionBrief {
+    pub id: i64,
+    pub name: String,
+    pub course_id: i64,
+    pub workflow_state: String,
+    pub default_section: Option<bool>,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub restrict_enrollments_to_section_dates: Option<bool>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GroupBrief {
+    pub id: i64,
+    pub name: Option<String>,
+    pub context_type: String,
+    pub context_id: i64,
+    pub workflow_state: String,
+    pub non_collaborative: bool,
+    pub group_category_id: Option<i64>,
+    pub category_name: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct EnrollmentTermBrief {
+    pub id: i64,
+    pub name: Option<String>,
+    pub end_at: Option<NaiveDateTime>,
+    pub sis_source_id: Option<String>,
+    pub workflow_state: String,
+    pub default_term: bool,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct TermOverrideRow {
+    pub enrollment_term_id: i64,
+    pub enrollment_type: String,
+    pub end_at: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AccountBrief {
+    pub id: i64,
+    pub name: Option<String>,
+    pub parent_account_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+    pub workflow_state: String,
+    pub settings: Option<String>,
+    pub allowed_services: Option<String>,
+    pub default_locale: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct UserEnrollmentContextRow {
+    pub user_id: i64,
+    pub course_id: i64,
+    pub course_section_id: i64,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub workflow_state: String,
+    pub associated_user_id: Option<i64>,
+    pub limit_privileges_to_course_section: bool,
+    pub temporary_enrollment_source_user_id: Option<i64>,
+    pub date_state: Option<String>,
+    pub course_workflow_state: String,
+}
+
+const CONV_COLS: &str = "id, private_hash, has_attachments, has_media_objects, tags, \
+    root_account_ids, subject, context_type, context_id, updated_at";
+
+const CP_COLS: &str = "id, conversation_id, user_id, last_message_at, subscribed, \
+    workflow_state, last_authored_at, has_attachments, has_media_objects, message_count, \
+    label, tags, visible_last_authored_at, root_account_ids, private_hash, updated_at";
+
+const MSG_COLS: &str = "id, conversation_id, author_id, created_at, generated, body, \
+    forwarded_message_ids, media_comment_id, media_comment_type, context_id, context_type, \
+    asset_id, asset_type, attachment_ids, has_attachments, has_media_objects, \
+    root_account_ids, automated, inbox_settings_ooo_hash";
+
+/// Count of switchman shards; >1 means a multi-shard test environment.
+pub async fn shard_count(pool: &PgPool) -> Result<i64, Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM public.switchman_shards")
+        .fetch_one(pool)
+        .await
+}
+
+/// Reset `users.unread_conversations_count` if out of sync with visible unread CPs.
+pub async fn reset_unread_conversations_counter(pool: &PgPool, user_id: i64) -> Result<(), Error> {
+    let unread: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.conversation_participants \
+         WHERE user_id = $1 AND last_message_at IS NOT NULL AND workflow_state = 'unread'",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    sqlx::query(
+        "UPDATE public.users SET unread_conversations_count = $2 \
+         WHERE id = $1 AND unread_conversations_count IS DISTINCT FROM $2",
+    )
+    .bind(user_id)
+    .bind(unread as i32)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `Conversation#reset_unread_counts` for a list of users.
+pub async fn reset_unread_counts_for_users(pool: &PgPool, user_ids: &[i64]) -> Result<(), Error> {
+    if user_ids.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT user_id, COUNT(*) FROM public.conversation_participants \
+         WHERE user_id = ANY($1) AND last_message_at IS NOT NULL AND workflow_state = 'unread' \
+         GROUP BY user_id",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut map = std::collections::HashMap::with_capacity(rows.len());
+    for (uid, cnt) in rows {
+        map.insert(uid, cnt as i32);
+    }
+    for &uid in user_ids {
+        let cnt = *map.get(&uid).unwrap_or(&0);
+        sqlx::query(
+            "UPDATE public.users SET unread_conversations_count = $2 \
+             WHERE id = $1 AND unread_conversations_count IS DISTINCT FROM $2",
+        )
+        .bind(uid)
+        .bind(cnt)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// `ConversationParticipant#update_unread_count`.
+pub async fn bump_unread_count(
+    pool: &PgPool,
+    user_id: i64,
+    delta: i32,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE public.users \
+         SET unread_conversations_count = GREATEST(COALESCE(unread_conversations_count, 0) + $2, 0), \
+             updated_at = $3 \
+         WHERE id = $1",
+    )
+    .bind(user_id)
+    .bind(delta)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `User#conversation_attachments_folder`: find or create `'my files'` root folder
+/// and `'conversation attachments'` subfolder for the user.
+pub async fn get_or_create_conversation_attachments_folder(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, Error> {
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.folders \
+         WHERE context_type = 'User' AND context_id = $1 \
+           AND workflow_state <> 'deleted' AND name = 'conversation attachments' \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+
+    let root_id: i64 = match sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.folders \
+         WHERE context_type = 'User' AND context_id = $1 \
+           AND parent_folder_id IS NULL AND workflow_state <> 'deleted' AND name = 'my files' \
+         ORDER BY id LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        Some(id) => id,
+        None => {
+            sqlx::query_scalar(
+                "INSERT INTO public.folders \
+                 (name, full_name, context_id, context_type, parent_folder_id, workflow_state, \
+                  created_at, updated_at, root_account_id) \
+                 VALUES ('my files', 'my files', $1, 'User', NULL, 'visible', $2, $2, $3) \
+                 ON CONFLICT DO NOTHING RETURNING id",
+            )
+            .bind(user_id)
+            .bind(now)
+            .bind(root_account_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(0)
+        }
+    };
+    let root_id = if root_id == 0 {
+        sqlx::query_scalar(
+            "SELECT id FROM public.folders \
+             WHERE context_type = 'User' AND context_id = $1 \
+               AND parent_folder_id IS NULL AND workflow_state <> 'deleted' AND name = 'my files' \
+             ORDER BY id LIMIT 1",
+        )
+        .bind(user_id)
+        .fetch_one(pool)
+        .await?
+    } else {
+        root_id
+    };
+
+    let sub_id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.folders \
+         (name, full_name, context_id, context_type, parent_folder_id, workflow_state, \
+          created_at, updated_at, root_account_id) \
+         VALUES ('conversation attachments', 'my files/conversation attachments', $1, 'User', $2, \
+                 'visible', $3, $3, $4) \
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(root_id)
+    .bind(now)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(sub_id)
+}
+
+/// Active non-deleted course enrollment types for `inbox_settings_student?`.
+pub async fn active_inbox_enrollment_types(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<Vec<String>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.type FROM public.enrollments e \
+         JOIN public.courses c ON c.id = e.course_id \
+         WHERE e.user_id = $1 AND e.root_account_id = $2 \
+           AND e.workflow_state = 'active' AND c.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Sub-account ids in `root_account_id` associated with `user_id` (`valid_account_context?`).
+pub async fn user_associated_sub_accounts(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT a.id FROM public.accounts a \
+         JOIN public.user_account_associations uaa ON uaa.account_id = a.id \
+         WHERE uaa.user_id = $1 AND a.root_account_id = $2 AND a.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether the user has an active `account_users` row (`AccountUser.active.where(user_id:).exists?`).
+pub async fn user_has_active_account_user(pool: &PgPool, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.account_users \
+         WHERE user_id = $1 AND workflow_state = 'active')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether user has the `"admin"` role on `site_admin` (`user.roles(Account.site_admin).include?("admin")`).
+pub async fn user_is_site_admin(pool: &PgPool, user_id: i64, site_admin_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.account_users au \
+           JOIN public.accounts a ON a.id = au.account_id \
+           WHERE au.user_id = $1 AND au.workflow_state = 'active' \
+             AND (au.account_id = $2 OR a.root_account_id = $2) \
+         )",
+    )
+    .bind(user_id)
+    .bind(site_admin_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Conversation.find_by(id:)`.
+pub async fn find_conversation(pool: &PgPool, id: i64) -> Result<Option<ConversationRow>, Error> {
+    sqlx::query_as(&format!("SELECT {CONV_COLS} FROM public.conversations WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn find_conversations(pool: &PgPool, ids: &[i64]) -> Result<Vec<ConversationRow>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(&format!(
+        "SELECT {CONV_COLS} FROM public.conversations WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Find a user's `ConversationParticipant` for `conversation_id`.
+pub async fn find_participant(
+    pool: &PgPool,
+    user_id: i64,
+    conversation_id: i64,
+    allow_deleted: bool,
+) -> Result<Option<ConversationParticipantRow>, Error> {
+    let extra = if allow_deleted { "" } else { " AND message_count > 0" };
+    sqlx::query_as(&format!(
+        "SELECT {CP_COLS} FROM public.conversation_participants \
+         WHERE user_id = $1 AND conversation_id = $2{extra} LIMIT 1"
+    ))
+    .bind(user_id)
+    .bind(conversation_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_participants_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<ConversationParticipantRow>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(&format!(
+        "SELECT {CP_COLS} FROM public.conversation_participants \
+         WHERE id = ANY($1) \
+         ORDER BY visible_last_authored_at DESC, last_message_at DESC, id DESC"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conversation_participant_user_ids(
+    pool: &PgPool,
+    conversation_id: i64,
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM public.conversation_participants WHERE conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conversation_participant_count(
+    pool: &PgPool,
+    conversation_id: i64,
+) -> Result<i64, Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.conversation_participants WHERE conversation_id = $1",
+    )
+    .bind(conversation_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Scope for `ConversationsController#infer_scope`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConversationScope {
+    Inbox,
+    Unread,
+    Starred,
+    Sent,
+    Archived,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FilterMode {
+    Or,
+    And,
+}
+
+/// List `ConversationParticipantRow` for `user_id` under `scope`, `filters`, and `filter_mode`.
+/// If `require_messages` is true, adds `message_count > 0` (as in `index`).
+/// If `restrict_conversation_ids` is Some, restricts to those conversation IDs (`infer_visibility`).
+pub async fn list_conversation_participants(
+    pool: &PgPool,
+    user_id: i64,
+    scope: ConversationScope,
+    filters: &[String],
+    filter_mode: FilterMode,
+    require_messages: bool,
+    restrict_conversation_ids: Option<&[i64]>,
+) -> Result<Vec<ConversationParticipantRow>, Error> {
+    let mut wheres: Vec<String> = vec!["cp.user_id = $1".into()];
+    let order = match scope {
+        ConversationScope::Inbox => {
+            wheres.push("cp.last_message_at IS NOT NULL".into());
+            wheres.push("cp.workflow_state IN ('read', 'unread')".into());
+            "cp.last_message_at DESC, cp.conversation_id DESC"
+        }
+        ConversationScope::Unread => {
+            wheres.push("cp.last_message_at IS NOT NULL".into());
+            wheres.push("cp.workflow_state = 'unread'".into());
+            "cp.last_message_at DESC, cp.conversation_id DESC"
+        }
+        ConversationScope::Archived => {
+            wheres.push("cp.last_message_at IS NOT NULL".into());
+            wheres.push("cp.workflow_state = 'archived'".into());
+            "cp.last_message_at DESC, cp.conversation_id DESC"
+        }
+        ConversationScope::Starred => {
+            wheres.push("cp.label = 'starred'".into());
+            "cp.updated_at DESC, cp.conversation_id DESC"
+        }
+        ConversationScope::Sent => {
+            wheres.push("cp.visible_last_authored_at IS NOT NULL".into());
+            "cp.visible_last_authored_at DESC, cp.conversation_id DESC"
+        }
+    };
+    if require_messages {
+        wheres.push("cp.message_count > 0".into());
+    }
+
+    let mut bind_idx = 2usize;
+    let mut text_binds: Vec<String> = Vec::new();
+    let mut i64_array_binds: Vec<Vec<i64>> = Vec::new();
+    let mut i64_binds: Vec<i64> = Vec::new();
+
+    // Order of bind types: we'll track slots via an enum.
+    enum Bind {
+        Text(String),
+        I64Array(Vec<i64>),
+        I64(i64),
+    }
+    let mut binds: Vec<Bind> = Vec::new();
+
+    if let Some(ids) = restrict_conversation_ids {
+        wheres.push(format!("cp.conversation_id = ANY(${bind_idx})"));
+        binds.push(Bind::I64Array(ids.to_vec()));
+        bind_idx += 1;
+    }
+
+    if !filters.is_empty() {
+        let mut user_filter_ids: Vec<i64> = Vec::new();
+        let mut tag_conditions: Vec<String> = Vec::new();
+
+        for f in filters {
+            if let Some(rest) = f.strip_prefix("user_") {
+                if let Ok(uid) = rest.parse::<i64>() {
+                    user_filter_ids.push(uid);
+                    continue;
+                }
+            }
+            // course_N, group_N, section_N or raw tag: delimiter-bounded wildcard match
+            let escaped = escape_like(f);
+            let pat = format!("%,{escaped},%");
+            tag_conditions.push(format!("(',' || COALESCE(cp.tags, '') || ',') LIKE ${bind_idx}"));
+            binds.push(Bind::Text(pat));
+            bind_idx += 1;
+        }
+
+        let mut all_conds: Vec<String> = Vec::new();
+        if !user_filter_ids.is_empty() {
+            if filter_mode == FilterMode::Or || user_filter_ids.len() == 1 {
+                all_conds.push(format!(
+                    "EXISTS (SELECT 1 FROM public.conversation_participants cp2 \
+                     WHERE cp2.conversation_id = cp.conversation_id AND cp2.user_id = ANY(${bind_idx}))"
+                ));
+                binds.push(Bind::I64Array(user_filter_ids));
+                bind_idx += 1;
+            } else {
+                let count = user_filter_ids.len() as i64;
+                all_conds.push(format!(
+                    "(SELECT COUNT(*) FROM public.conversation_participants cp2 \
+                      WHERE cp2.conversation_id = cp.conversation_id AND cp2.user_id = ANY(${bind_idx})) = ${}",
+                    bind_idx + 1
+                ));
+                binds.push(Bind::I64Array(user_filter_ids));
+                binds.push(Bind::I64(count));
+                bind_idx += 2;
+            }
+        }
+        all_conds.extend(tag_conditions);
+
+        let _ = (&mut text_binds, &mut i64_array_binds, &mut i64_binds, bind_idx);
+
+        if all_conds.is_empty() {
+            return Ok(vec![]);
+        }
+        let sep = if filter_mode == FilterMode::Or { " OR " } else { " AND " };
+        wheres.push(format!("({})", all_conds.join(sep)));
+    }
+
+    let sql = format!(
+        "SELECT {CP_COLS} FROM public.conversation_participants cp \
+         WHERE {} ORDER BY {order}",
+        wheres.join(" AND ")
+    );
+    let mut q = sqlx::query_as::<_, ConversationParticipantRow>(&sql).bind(user_id);
+    for b in binds {
+        q = match b {
+            Bind::Text(s) => q.bind(s),
+            Bind::I64Array(v) => q.bind(v),
+            Bind::I64(n) => q.bind(n),
+        };
+    }
+    q.fetch_all(pool).await
+}
+
+/// `Conversation.preload_participants`: users in each conversation ordered by
+/// `last_authored_at DESC NULLS LAST, COALESCE(short_name, name) COLLATE "und-u-kn-true"`.
+pub async fn preload_participants(
+    pool: &PgPool,
+    conversation_ids: &[i64],
+) -> Result<Vec<ParticipantUserRow>, Error> {
+    if conversation_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT cp.conversation_id, u.id, u.name, u.short_name, u.sortable_name, u.uuid, \
+                u.pronouns, u.avatar_image_url, u.avatar_image_source, u.avatar_state, \
+                u.workflow_state, u.updated_at, cp.last_authored_at \
+         FROM public.users u \
+         JOIN public.conversation_participants cp ON cp.user_id = u.id \
+         WHERE cp.conversation_id = ANY($1) \
+         ORDER BY cp.last_authored_at DESC NULLS LAST, \
+                  (COALESCE(u.short_name, u.name) COLLATE public.\"und-u-kn-true\"), u.id",
+    )
+    .bind(conversation_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Latest human non-deleted message per `(conversation_id, user_id)` (optionally filtered by `author_id`).
+pub async fn preload_latest_messages(
+    pool: &PgPool,
+    user_id: i64,
+    conversation_ids: &[i64],
+    author_id: Option<i64>,
+) -> Result<Vec<ConversationMessageWithTags>, Error> {
+    if conversation_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let author_clause = if author_id.is_some() {
+        " AND cm.author_id = $3"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT DISTINCT ON (cm.conversation_id) \
+                cm.id, cm.conversation_id, cm.author_id, cm.created_at, cm.generated, cm.body, \
+                cm.forwarded_message_ids, cm.media_comment_id, cm.media_comment_type, \
+                cm.attachment_ids, cm.has_attachments, cm.has_media_objects, \
+                cm.root_account_ids, cmp.tags AS cmp_tags \
+         FROM public.conversation_messages cm \
+         JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
+         WHERE cm.conversation_id = ANY($1) AND cmp.user_id = $2 \
+           AND NOT COALESCE(cm.generated, false) \
+           AND (cmp.workflow_state <> 'deleted' OR cmp.workflow_state IS NULL){author_clause} \
+         ORDER BY cm.conversation_id DESC, cm.created_at DESC, cm.id DESC"
+    );
+    let mut q = sqlx::query_as::<_, ConversationMessageWithTags>(&sql)
+        .bind(conversation_ids)
+        .bind(user_id);
+    if let Some(aid) = author_id {
+        q = q.bind(aid);
+    }
+    q.fetch_all(pool).await
+}
+
+/// `cp.messages`: all non-deleted messages for `(conversation_id, user_id)`, newest first.
+pub async fn participant_messages(
+    pool: &PgPool,
+    conversation_id: i64,
+    user_id: i64,
+) -> Result<Vec<ConversationMessageWithTags>, Error> {
+    sqlx::query_as(
+        "SELECT cm.id, cm.conversation_id, cm.author_id, cm.created_at, cm.generated, cm.body, \
+                cm.forwarded_message_ids, cm.media_comment_id, cm.media_comment_type, \
+                cm.attachment_ids, cm.has_attachments, cm.has_media_objects, \
+                cm.root_account_ids, cmp.tags AS cmp_tags \
+         FROM public.conversation_messages cm \
+         JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
+         WHERE cm.conversation_id = $1 AND cmp.user_id = $2 \
+           AND (cmp.workflow_state <> 'deleted' OR cmp.workflow_state IS NULL) \
+         ORDER BY cm.created_at DESC, cm.id DESC",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_messages_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<ConversationMessageRow>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(&format!(
+        "SELECT {MSG_COLS} FROM public.conversation_messages WHERE id = ANY($1) ORDER BY created_at DESC, id DESC"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `message.conversation_message_participants.pluck(:user_id)` batched across messages.
+pub async fn message_participating_user_ids(
+    pool: &PgPool,
+    message_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, Error> {
+    if message_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT conversation_message_id, user_id \
+         FROM public.conversation_message_participants \
+         WHERE conversation_message_id = ANY($1) AND user_id IS NOT NULL \
+         ORDER BY id",
+    )
+    .bind(message_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether any message in `message_ids` has `attachment_associations` rows.
+pub async fn messages_have_attachment_associations(
+    pool: &PgPool,
+    message_ids: &[i64],
+) -> Result<bool, Error> {
+    if message_ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.attachment_associations \
+         WHERE context_type = 'ConversationMessage' AND context_id = ANY($1))",
+    )
+    .bind(message_ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Users` by IDs.
+pub async fn users_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<UserBrief>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, short_name, sortable_name, uuid, pronouns, \
+                avatar_image_url, avatar_image_source, avatar_state, workflow_state, updated_at \
+         FROM public.users WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `AddressBook.available(user_ids)`: registered/pre_registered users sorted by sortable_name, id.
+pub async fn available_users_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<UserBrief>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, short_name, sortable_name, uuid, pronouns, \
+                avatar_image_url, avatar_image_source, avatar_state, workflow_state, updated_at \
+         FROM public.users \
+         WHERE id = ANY($1) AND workflow_state IN ('registered', 'pre_registered') \
+         ORDER BY (sortable_name COLLATE public.\"und-u-kn-true\"), id",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Resolve `uuid:<uuid>` strings to `(uuid, user_id)`.
+pub async fn users_by_uuids(pool: &PgPool, uuids: &[String]) -> Result<Vec<(String, i64)>, Error> {
+    if uuids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as("SELECT uuid, id FROM public.users WHERE uuid = ANY($1) AND uuid IS NOT NULL")
+        .bind(uuids)
+        .fetch_all(pool)
+        .await
+}
+
+/// Resolve `sis_user_id:<sis>` to a `user_id` (`api_find(User, "sis_user_id:...")`).
+pub async fn find_user_by_sis_id(
+    pool: &PgPool,
+    root_account_id: i64,
+    sis_user_id: &str,
+) -> Result<Option<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT p.user_id FROM public.pseudonyms p \
+         JOIN public.users u ON u.id = p.user_id \
+         WHERE p.account_id = $1 AND p.sis_user_id = $2 \
+           AND p.workflow_state <> 'deleted' AND u.workflow_state <> 'deleted' \
+         ORDER BY p.id LIMIT 1",
+    )
+    .bind(root_account_id)
+    .bind(sis_user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Context.names_by_context_types_and_ids` for Course, Group, Account.
+pub async fn course_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') FROM public.courses WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn group_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') FROM public.groups WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn account_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') FROM public.accounts WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active enrollments of `user_id` in `course_ids` (`contexts_for`).
+pub async fn user_active_enrollment_types_in_courses(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+) -> Result<Vec<(i64, String)>, Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT course_id, type FROM public.enrollments \
+         WHERE user_id = $1 AND course_id = ANY($2) AND workflow_state = 'active' \
+         ORDER BY id",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Accepted group memberships of `user_id` in `group_ids` (`contexts_for`).
+pub async fn user_accepted_group_ids(
+    pool: &PgPool,
+    user_id: i64,
+    group_ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    if group_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT group_id FROM public.group_memberships \
+         WHERE user_id = $1 AND group_id = ANY($2) AND workflow_state = 'accepted'",
+    )
+    .bind(user_id)
+    .bind(group_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Conversation#mark_all_as_read!`.
+pub async fn mark_all_as_read(pool: &PgPool, user_id: i64) -> Result<u64, Error> {
+    let res = sqlx::query(
+        "UPDATE public.conversation_participants SET workflow_state = 'read' \
+         WHERE user_id = $1 AND last_message_at IS NOT NULL AND workflow_state = 'unread'",
+    )
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    if res.rows_affected() > 0 {
+        sqlx::query("UPDATE public.users SET unread_conversations_count = 0 WHERE id = $1")
+            .bind(user_id)
+            .execute(pool)
+            .await?;
+    }
+    Ok(res.rows_affected())
+}
+
+/// `Conversation#delete_for_all`.
+pub async fn delete_conversation_for_all(pool: &PgPool, conversation_id: i64) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM public.stream_item_instances \
+         WHERE stream_item_id IN ( \
+           SELECT id FROM public.stream_items \
+           WHERE asset_type = 'Conversation' AND asset_id = $1 \
+         )",
+    )
+    .bind(conversation_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM public.conversation_message_participants \
+         WHERE conversation_message_id IN ( \
+           SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
+         )",
+    )
+    .bind(conversation_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM public.conversation_participants WHERE conversation_id = $1")
+        .bind(conversation_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+/// `ConversationMessageParticipant.query_deleted(user_id, options)`.
+pub async fn query_deleted_messages(
+    pool: &PgPool,
+    user_ids: &[i64],
+    conversation_id: Option<i64>,
+    deleted_before: Option<NaiveDateTime>,
+    deleted_after: Option<NaiveDateTime>,
+) -> Result<Vec<DeletedMessageRow>, Error> {
+    sqlx::query_as(
+        "SELECT cmp.id AS cmp_id, cmp.user_id, cmp.deleted_at, \
+                cm.id AS message_id, cm.conversation_id, cm.author_id, cm.created_at, \
+                cm.generated, cm.body, cm.forwarded_message_ids, cm.media_comment_id, \
+                cm.media_comment_type, cm.attachment_ids, cm.has_attachments, cm.has_media_objects \
+         FROM public.conversation_message_participants cmp \
+         JOIN public.conversation_messages cm ON cm.id = cmp.conversation_message_id \
+         WHERE cmp.workflow_state = 'deleted' \
+           AND cmp.user_id = ANY($1) \
+           AND ($2::int8 IS NULL OR cm.conversation_id = $2) \
+           AND ($3::timestamp IS NULL OR cmp.deleted_at < $3) \
+           AND ($4::timestamp IS NULL OR cmp.deleted_at > $4) \
+         ORDER BY cmp.deleted_at DESC, cmp.id DESC",
+    )
+    .bind(user_ids)
+    .bind(conversation_id)
+    .bind(deleted_before)
+    .bind(deleted_after)
+    .fetch_all(pool)
+    .await
+}
+
+/// `ConversationsController#restore_message`.
+pub async fn restore_message_participant(
+    pool: &PgPool,
+    user_id: i64,
+    conversation_id: i64,
+    message_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, Error> {
+    let mut tx = pool.begin().await?;
+    let restored_msg_ids: Vec<i64> = sqlx::query_scalar(
+        "UPDATE public.conversation_message_participants \
+         SET workflow_state = 'active', deleted_at = NULL, updated_at = $3 \
+         WHERE user_id = $1 AND conversation_message_id = $2 \
+         RETURNING conversation_message_id",
+    )
+    .bind(user_id)
+    .bind(message_id)
+    .bind(now)
+    .fetch_all(&mut *tx)
+    .await?;
+
+    let (count, latest): (i64, Option<NaiveDateTime>) = sqlx::query_as(
+        "SELECT COUNT(cm.id), MAX(cm.created_at) \
+         FROM public.conversation_messages cm \
+         JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
+         WHERE cm.conversation_id = $1 AND cmp.user_id = $2 \
+           AND (cmp.workflow_state <> 'deleted' OR cmp.workflow_state IS NULL)",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE public.conversation_participants \
+         SET message_count = $3, last_message_at = $4, updated_at = $5 \
+         WHERE conversation_id = $1 AND user_id = $2",
+    )
+    .bind(conversation_id)
+    .bind(user_id)
+    .bind(count as i32)
+    .bind(latest)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(restored_msg_ids)
+}
+
+/// `ConversationBatch.in_progress.order(:id)` for `user_id`.
+pub async fn in_progress_batches(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<ConversationBatchRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state, user_id, recipient_ids, root_conversation_message_id, \
+                conversation_message_ids, tags, created_at, updated_at, \
+                context_type, context_id, subject, \"group\" \
+         FROM public.conversation_batches \
+         WHERE user_id = $1 AND workflow_state IN ('created', 'sending') \
+         ORDER BY id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Soft-delete message participants for `(conversation_id, user_id)`.
+/// If `message_ids` is None, soft-deletes all messages in the conversation.
+pub async fn soft_delete_message_participants(
+    pool: &PgPool,
+    conversation_id: i64,
+    user_id: i64,
+    message_ids: Option<&[i64]>,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    match message_ids {
+        None => {
+            sqlx::query(
+                "UPDATE public.conversation_message_participants \
+                 SET workflow_state = 'deleted', deleted_at = $3, updated_at = $3 \
+                 WHERE user_id = $2 AND conversation_message_id IN ( \
+                   SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
+                 )",
+            )
+            .bind(conversation_id)
+            .bind(user_id)
+            .bind(now)
+            .execute(pool)
+            .await?;
+        }
+        Some(ids) => {
+            if !ids.is_empty() {
+                sqlx::query(
+                    "UPDATE public.conversation_message_participants \
+                     SET workflow_state = 'deleted', deleted_at = $4, updated_at = $4 \
+                     WHERE user_id = $2 AND conversation_message_id = ANY($3) \
+                       AND conversation_message_id IN ( \
+                         SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
+                       )",
+                )
+                .bind(conversation_id)
+                .bind(user_id)
+                .bind(ids)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+            // If only generated messages remain, soft-delete all too
+            let has_human: bool = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                   SELECT 1 FROM public.conversation_messages cm \
+                   JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
+                   WHERE cm.conversation_id = $1 AND cmp.user_id = $2 \
+                     AND NOT COALESCE(cm.generated, false) \
+                     AND (cmp.workflow_state <> 'deleted' OR cmp.workflow_state IS NULL) \
+                 )",
+            )
+            .bind(conversation_id)
+            .bind(user_id)
+            .fetch_one(pool)
+            .await?;
+            if !has_human {
+                sqlx::query(
+                    "UPDATE public.conversation_message_participants \
+                     SET workflow_state = 'deleted', deleted_at = $3, updated_at = $3 \
+                     WHERE user_id = $2 AND conversation_message_id IN ( \
+                       SELECT id FROM public.conversation_messages WHERE conversation_id = $1 \
+                     )",
+                )
+                .bind(conversation_id)
+                .bind(user_id)
+                .bind(now)
+                .execute(pool)
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Update `conversation_participants` row after `update` / `remove_messages` / `destroy`.
+#[allow(clippy::too_many_arguments)]
+pub async fn save_participant(
+    pool: &PgPool,
+    cp: &ConversationParticipantRow,
+    now: NaiveDateTime,
+) -> Result<ConversationParticipantRow, Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.conversation_participants \
+         SET workflow_state = $2, subscribed = $3, label = $4, tags = $5, \
+             message_count = $6, last_message_at = $7, has_attachments = $8, \
+             has_media_objects = $9, visible_last_authored_at = $10, updated_at = $11 \
+         WHERE id = $1 RETURNING {CP_COLS}"
+    ))
+    .bind(cp.id)
+    .bind(&cp.workflow_state)
+    .bind(cp.subscribed)
+    .bind(&cp.label)
+    .bind(&cp.tags)
+    .bind(cp.message_count)
+    .bind(cp.last_message_at)
+    .bind(cp.has_attachments)
+    .bind(cp.has_media_objects)
+    .bind(cp.visible_last_authored_at)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// Find existing private conversation by `private_hash` for `user_id`.
+pub async fn find_private_conversation_by_hash(
+    pool: &PgPool,
+    user_id: i64,
+    private_hash: &str,
+) -> Result<Option<ConversationRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT c.id, c.private_hash, c.has_attachments, c.has_media_objects, c.tags, \
+                c.root_account_ids, c.subject, c.context_type, c.context_id, c.updated_at \
+         FROM public.conversation_participants cp \
+         JOIN public.conversations c ON c.id = cp.conversation_id \
+         WHERE cp.user_id = $1 AND cp.private_hash = $2 LIMIT 1"
+    ))
+    .bind(user_id)
+    .bind(private_hash)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Find existing private conversation by legacy contextless `private_hash` matching `(context_type, context_id)`.
+pub async fn find_legacy_private_conversation(
+    pool: &PgPool,
+    user_id: i64,
+    legacy_hash: &str,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Option<ConversationRow>, Error> {
+    sqlx::query_as(
+        "SELECT c.id, c.private_hash, c.has_attachments, c.has_media_objects, c.tags, \
+                c.root_account_ids, c.subject, c.context_type, c.context_id, c.updated_at \
+         FROM public.conversation_participants cp \
+         JOIN public.conversations c ON c.id = cp.conversation_id \
+         WHERE cp.user_id = $1 AND cp.private_hash = $2 \
+           AND c.context_type = $3 AND c.context_id = $4 LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(legacy_hash)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Create a new `conversations` row and its `conversation_participants` rows.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_conversation_with_participants(
+    pool: &PgPool,
+    private_hash: Option<&str>,
+    subject: Option<&str>,
+    context_type: Option<&str>,
+    context_id: Option<i64>,
+    tags: &str,
+    root_account_ids: &str,
+    user_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<ConversationRow, Error> {
+    let mut tx = pool.begin().await?;
+    let conv: ConversationRow = sqlx::query_as(&format!(
+        "INSERT INTO public.conversations \
+         (private_hash, has_attachments, has_media_objects, tags, root_account_ids, \
+          subject, context_type, context_id, updated_at) \
+         VALUES ($1, false, false, $2, $3, $4, $5, $6, $7) RETURNING {CONV_COLS}"
+    ))
+    .bind(private_hash)
+    .bind(tags)
+    .bind(root_account_ids)
+    .bind(subject)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    for &uid in user_ids {
+        sqlx::query(
+            "INSERT INTO public.conversation_participants \
+             (conversation_id, user_id, workflow_state, subscribed, has_attachments, \
+              has_media_objects, message_count, tags, root_account_ids, private_hash, updated_at) \
+             VALUES ($1, $2, 'read', true, false, false, 0, '', $3, $4, $5)",
+        )
+        .bind(conv.id)
+        .bind(uid)
+        .bind(root_account_ids)
+        .bind(private_hash)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(conv)
+}
+
+/// Update `conversations` tags, root_account_ids, has_attachments, has_media_objects, updated_at.
+pub async fn update_conversation_meta(
+    pool: &PgPool,
+    id: i64,
+    tags: &str,
+    root_account_ids: &str,
+    has_attachments: bool,
+    has_media_objects: bool,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE public.conversations \
+         SET tags = $2, root_account_ids = $3, has_attachments = $4, \
+             has_media_objects = $5, updated_at = $6 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(tags)
+    .bind(root_account_ids)
+    .bind(has_attachments)
+    .bind(has_media_objects)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn touch_conversation(pool: &PgPool, id: i64, now: NaiveDateTime) -> Result<(), Error> {
+    sqlx::query("UPDATE public.conversations SET updated_at = $2 WHERE id = $1")
+        .bind(id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Insert a `conversation_messages` row.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_conversation_message(
+    pool: &PgPool,
+    conversation_id: Option<i64>,
+    author_id: i64,
+    body: &str,
+    generated: bool,
+    automated: bool,
+    context_type: Option<&str>,
+    context_id: Option<i64>,
+    forwarded_message_ids: Option<&str>,
+    has_attachments: bool,
+    has_media_objects: bool,
+    root_account_ids: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<ConversationMessageRow, Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO public.conversation_messages \
+         (conversation_id, author_id, created_at, generated, body, forwarded_message_ids, \
+          context_id, context_type, has_attachments, has_media_objects, root_account_ids, \
+          automated, updated_at) \
+         VALUES ($1, $2, $13, $3, $4, $5, $7, $6, $8, $9, $10, $11, $12) \
+         RETURNING {MSG_COLS}"
+    ))
+    .bind(conversation_id)
+    .bind(author_id)
+    .bind(generated)
+    .bind(body)
+    .bind(forwarded_message_ids)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(has_attachments)
+    .bind(has_media_objects)
+    .bind(root_account_ids)
+    .bind(automated)
+    .bind(now)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// All `conversation_participants` for a conversation.
+pub async fn participants_for_conversation(
+    pool: &PgPool,
+    conversation_id: i64,
+) -> Result<Vec<ConversationParticipantRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {CP_COLS} FROM public.conversation_participants WHERE conversation_id = $1 ORDER BY id"
+    ))
+    .bind(conversation_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Insert/replace `conversation_message_participants` rows and increment `message_count`
+/// and update `conversation_participants.tags`/`root_account_ids`.
+pub struct MessageParticipantInsert {
+    pub conversation_message_id: i64,
+    pub conversation_participant_id: i64,
+    pub user_id: i64,
+    pub tags: Option<String>,
+    pub root_account_ids: String,
+}
+
+pub async fn upsert_message_participants(
+    pool: &PgPool,
+    message_id: i64,
+    rows: &[MessageParticipantInsert],
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let user_ids: Vec<i64> = rows.iter().map(|r| r.user_id).collect();
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "DELETE FROM public.conversation_message_participants \
+         WHERE conversation_message_id = $1 AND user_id = ANY($2)",
+    )
+    .bind(message_id)
+    .bind(&user_ids)
+    .execute(&mut *tx)
+    .await?;
+
+    for r in rows {
+        sqlx::query(
+            "INSERT INTO public.conversation_message_participants \
+             (conversation_message_id, conversation_participant_id, user_id, tags, \
+              workflow_state, root_account_ids, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, 'active', $5, $6, $6)",
+        )
+        .bind(r.conversation_message_id)
+        .bind(r.conversation_participant_id)
+        .bind(r.user_id)
+        .bind(r.tags.as_deref())
+        .bind(&r.root_account_ids)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await
+}
+
+/// Increment `message_count` on `conversation_participants` by participant IDs.
+pub async fn increment_participant_message_counts(
+    pool: &PgPool,
+    cp_ids: &[i64],
+    root_account_ids: &str,
+) -> Result<(), Error> {
+    if cp_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE public.conversation_participants \
+         SET message_count = COALESCE(message_count, 0) + 1, root_account_ids = $2 \
+         WHERE id = ANY($1)",
+    )
+    .bind(cp_ids)
+    .bind(root_account_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn update_participant_tags(
+    pool: &PgPool,
+    cp_id: i64,
+    tags: &str,
+    root_account_ids: &str,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE public.conversation_participants \
+         SET tags = $2, root_account_ids = $3, updated_at = $4 WHERE id = $1",
+    )
+    .bind(cp_id)
+    .bind(tags)
+    .bind(root_account_ids)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `Conversation#update_participants` SQL updates.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_participants_after_message(
+    pool: &PgPool,
+    conversation_id: i64,
+    author_id: i64,
+    message_created_at: NaiveDateTime,
+    only_user_ids: Option<&[i64]>,
+    skip_user_ids: &[i64],
+    update_for_skips: bool,
+    has_attachments: bool,
+    has_media_objects: bool,
+) -> Result<(), Error> {
+    // 1. Non-skipped participants who have NULL last_message_at or subscribed = true
+    match only_user_ids {
+        Some(only) => {
+            sqlx::query(
+                "UPDATE public.conversation_participants \
+                 SET last_message_at = $2, workflow_state = 'unread' \
+                 WHERE conversation_id = $1 AND user_id = ANY($3) \
+                   AND NOT (user_id = ANY($4)) \
+                   AND (last_message_at IS NULL OR COALESCE(subscribed, true))",
+            )
+            .bind(conversation_id)
+            .bind(message_created_at)
+            .bind(only)
+            .bind(skip_user_ids)
+            .execute(pool)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "UPDATE public.conversation_participants \
+                 SET last_message_at = $2, workflow_state = 'unread' \
+                 WHERE conversation_id = $1 \
+                   AND NOT (user_id = ANY($3)) \
+                   AND (last_message_at IS NULL OR COALESCE(subscribed, true))",
+            )
+            .bind(conversation_id)
+            .bind(message_created_at)
+            .bind(skip_user_ids)
+            .execute(pool)
+            .await?;
+        }
+    }
+
+    // 2. Skipped participants (typically the sender)
+    let lma_expr = if update_for_skips {
+        "last_message_at = CASE WHEN last_message_at IS NULL OR last_message_at < $2 THEN $2 ELSE last_message_at END"
+    } else {
+        // When update_for_skips is false, Rails builds:
+        // (last_message_at IS NULL OR last_message_at < val) AND last_message_at IS NOT NULL AND user_id NOT IN (skip_ids)
+        // which is always false for rows in `where(user_id: skip_ids)` -> leaves last_message_at unchanged!
+        "last_message_at = last_message_at"
+    };
+    let ws_expr = if update_for_skips {
+        ", workflow_state = CASE WHEN workflow_state = 'archived' THEN 'read' ELSE workflow_state END"
+    } else {
+        ""
+    };
+    let only_clause = if only_user_ids.is_some() {
+        " AND user_id = ANY($5)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "UPDATE public.conversation_participants \
+         SET {lma_expr}, \
+             last_authored_at = CASE WHEN (last_authored_at IS NULL OR last_authored_at < $2) AND user_id = $3 THEN $2 ELSE last_authored_at END, \
+             visible_last_authored_at = CASE WHEN (visible_last_authored_at IS NULL OR visible_last_authored_at < $2) AND user_id = $3 THEN $2 ELSE visible_last_authored_at END \
+             {ws_expr} \
+         WHERE conversation_id = $1 AND user_id = ANY($4){only_clause}"
+    );
+    let mut q = sqlx::query(&sql)
+        .bind(conversation_id)
+        .bind(message_created_at)
+        .bind(author_id)
+        .bind(skip_user_ids);
+    if let Some(only) = only_user_ids {
+        q = q.bind(only);
+    }
+    q.execute(pool).await?;
+
+    if has_attachments {
+        sqlx::query(
+            "UPDATE public.conversation_participants SET has_attachments = true \
+             WHERE conversation_id = $1 AND has_attachments = false",
+        )
+        .bind(conversation_id)
+        .execute(pool)
+        .await?;
+    }
+    if has_media_objects {
+        sqlx::query(
+            "UPDATE public.conversation_participants SET has_media_objects = true \
+             WHERE conversation_id = $1 AND has_media_objects = false",
+        )
+        .bind(conversation_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Add new participants to a group conversation (`Conversation#add_participants`).
+#[allow(clippy::too_many_arguments)]
+pub async fn add_group_participants(
+    pool: &PgPool,
+    conversation_id: i64,
+    current_user_id: i64,
+    new_user_ids: &[i64],
+    no_messages: bool,
+    has_attachments: bool,
+    has_media_objects: bool,
+    root_account_ids: &str,
+    now: NaiveDateTime,
+) -> Result<bool, Error> {
+    if new_user_ids.is_empty() {
+        return Ok(false);
+    }
+    let (last_message_at, message_count): (Option<NaiveDateTime>, i32) = if no_messages {
+        (None, 0)
+    } else {
+        let (lma, cnt): (Option<NaiveDateTime>, i64) = sqlx::query_as(
+            "SELECT MAX(created_at), COUNT(*) FROM public.conversation_messages \
+             WHERE conversation_id = $1 AND NOT COALESCE(generated, false)",
+        )
+        .bind(conversation_id)
+        .fetch_one(pool)
+        .await?;
+        let Some(lma) = lma else {
+            return Ok(false);
+        };
+        (Some(lma), cnt as i32)
+    };
+
+    let mut tx = pool.begin().await?;
+    // Increment unread_conversations_count for added users
+    sqlx::query(
+        "UPDATE public.users \
+         SET unread_conversations_count = COALESCE(unread_conversations_count, 0) + 1, \
+             updated_at = $2 \
+         WHERE id = ANY($1)",
+    )
+    .bind(new_user_ids)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    for &uid in new_user_ids {
+        sqlx::query(
+            "INSERT INTO public.conversation_participants \
+             (conversation_id, user_id, workflow_state, last_message_at, subscribed, \
+              has_attachments, has_media_objects, message_count, root_account_ids, updated_at) \
+             VALUES ($1, $2, 'unread', $3, true, $4, $5, $6, $7, $8)",
+        )
+        .bind(conversation_id)
+        .bind(uid)
+        .bind(last_message_at)
+        .bind(has_attachments)
+        .bind(has_media_objects)
+        .bind(message_count)
+        .bind(root_account_ids)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    if !no_messages {
+        sqlx::query(
+            "INSERT INTO public.conversation_message_participants \
+             (conversation_message_id, conversation_participant_id, user_id, workflow_state, \
+              root_account_ids, created_at, updated_at) \
+             SELECT cm.id, cp.id, cp.user_id, 'active', $4, $5, $5 \
+             FROM public.conversation_messages cm \
+             JOIN public.conversation_participants cp ON cp.conversation_id = cm.conversation_id \
+             JOIN public.conversation_message_participants cmp ON cmp.conversation_message_id = cm.id \
+             WHERE cm.conversation_id = $1 AND cmp.user_id = $2 AND cp.user_id = ANY($3)",
+        )
+        .bind(conversation_id)
+        .bind(current_user_id)
+        .bind(new_user_ids)
+        .bind(root_account_ids)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+/// Active `user_id`s already participating in `message_id`.
+pub async fn active_message_participant_user_ids(
+    pool: &PgPool,
+    message_id: i64,
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM public.conversation_message_participants \
+         WHERE conversation_message_id = $1 AND user_id IS NOT NULL \
+           AND (workflow_state <> 'deleted' OR workflow_state IS NULL)",
+    )
+    .bind(message_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Count how many of `message_ids` belong to `conversation_id`.
+pub async fn count_messages_in_conversation(
+    pool: &PgPool,
+    conversation_id: i64,
+    message_ids: &[i64],
+) -> Result<i64, Error> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.conversation_messages \
+         WHERE conversation_id = $1 AND id = ANY($2)",
+    )
+    .bind(conversation_id)
+    .bind(message_ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// Count how many of `message_ids` the user is a `conversation_message_participants` row for.
+pub async fn count_user_message_participants(
+    pool: &PgPool,
+    user_id: i64,
+    message_ids: &[i64],
+) -> Result<i64, Error> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.conversation_message_participants \
+         WHERE user_id = $1 AND conversation_message_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(message_ids)
+    .fetch_one(pool)
+    .await
+}
+
+/// Insert a `conversation_batches` row.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_conversation_batch(
+    pool: &PgPool,
+    user_id: i64,
+    root_message_id: i64,
+    recipient_ids: &str,
+    tags: &str,
+    context_type: Option<&str>,
+    context_id: Option<i64>,
+    subject: Option<&str>,
+    is_group: bool,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<ConversationBatchRow, Error> {
+    sqlx::query_as(
+        "INSERT INTO public.conversation_batches \
+         (workflow_state, user_id, recipient_ids, root_conversation_message_id, \
+          conversation_message_ids, tags, created_at, updated_at, context_type, \
+          context_id, subject, \"group\") \
+         VALUES ($1, $2, $3, $4, '', $5, $10, $10, $6, $7, $8, $9) \
+         RETURNING id, workflow_state, user_id, recipient_ids, root_conversation_message_id, \
+                   conversation_message_ids, tags, created_at, updated_at, \
+                   context_type, context_id, subject, \"group\"",
+    )
+    .bind(workflow_state)
+    .bind(user_id)
+    .bind(recipient_ids)
+    .bind(root_message_id)
+    .bind(tags)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(subject)
+    .bind(is_group)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn finish_conversation_batch(
+    pool: &PgPool,
+    batch_id: i64,
+    workflow_state: &str,
+    conversation_message_ids: &str,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE public.conversation_batches \
+         SET workflow_state = $2, conversation_message_ids = $3, updated_at = $4 \
+         WHERE id = $1",
+    )
+    .bind(batch_id)
+    .bind(workflow_state)
+    .bind(conversation_message_ids)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Context, Enrollment, Group, Section, and AddressBook queries
+// ---------------------------------------------------------------------------
+
+pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<CourseBrief>, Error> {
+    sqlx::query_as(
+        "SELECT id, name, account_id, root_account_id, workflow_state, conclude_at, \
+                restrict_enrollments_to_course_dates, enrollment_term_id \
+         FROM public.courses WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_courses(pool: &PgPool, ids: &[i64]) -> Result<Vec<CourseBrief>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, account_id, root_account_id, workflow_state, conclude_at, \
+                restrict_enrollments_to_course_dates, enrollment_term_id \
+         FROM public.courses WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_section(pool: &PgPool, id: i64) -> Result<Option<SectionBrief>, Error> {
+    sqlx::query_as(
+        "SELECT id, name, course_id, workflow_state, default_section, \
+                start_at, end_at, restrict_enrollments_to_section_dates \
+         FROM public.course_sections WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn sections_for_courses(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<SectionBrief>, Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, course_id, workflow_state, default_section, \
+                start_at, end_at, restrict_enrollments_to_section_dates \
+         FROM public.course_sections \
+         WHERE course_id = ANY($1) AND workflow_state <> 'deleted' \
+         ORDER BY (name COLLATE public.\"und-u-kn-true\"), id",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_group(pool: &PgPool, id: i64) -> Result<Option<GroupBrief>, Error> {
+    sqlx::query_as(
+        "SELECT g.id, g.name, g.context_type, g.context_id, g.workflow_state, \
+                g.non_collaborative, g.group_category_id, gc.name AS category_name \
+         FROM public.groups g \
+         LEFT JOIN public.group_categories gc ON gc.id = g.group_category_id \
+         WHERE g.id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_groups(pool: &PgPool, ids: &[i64]) -> Result<Vec<GroupBrief>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT g.id, g.name, g.context_type, g.context_id, g.workflow_state, \
+                g.non_collaborative, g.group_category_id, gc.name AS category_name \
+         FROM public.groups g \
+         LEFT JOIN public.group_categories gc ON gc.id = g.group_category_id \
+         WHERE g.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn active_groups_in_courses(
+    pool: &PgPool,
+    course_ids: &[i64],
+    non_collaborative: Option<bool>,
+) -> Result<Vec<GroupBrief>, Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let nc_clause = match non_collaborative {
+        Some(true) => " AND g.non_collaborative = true",
+        Some(false) => " AND g.non_collaborative = false",
+        None => "",
+    };
+    sqlx::query_as(&format!(
+        "SELECT g.id, g.name, g.context_type, g.context_id, g.workflow_state, \
+                g.non_collaborative, g.group_category_id, gc.name AS category_name \
+         FROM public.groups g \
+         LEFT JOIN public.group_categories gc ON gc.id = g.group_category_id \
+         WHERE g.context_type = 'Course' AND g.context_id = ANY($1) \
+           AND g.workflow_state <> 'deleted'{nc_clause}"
+    ))
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_account(pool: &PgPool, id: i64) -> Result<Option<AccountBrief>, Error> {
+    sqlx::query_as(
+        "SELECT id, name, parent_account_id, root_account_id, workflow_state, \
+                settings, allowed_services, default_locale \
+         FROM public.accounts WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_accounts(pool: &PgPool, ids: &[i64]) -> Result<Vec<AccountBrief>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, parent_account_id, root_account_id, workflow_state, \
+                settings, allowed_services, default_locale \
+         FROM public.accounts WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_enrollment_terms(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<EnrollmentTermBrief>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, end_at, sis_source_id, workflow_state, \
+                (sis_source_id IS NULL AND name = 'Default Term') AS default_term \
+         FROM public.enrollment_terms WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn term_date_overrides(
+    pool: &PgPool,
+    term_ids: &[i64],
+) -> Result<Vec<TermOverrideRow>, Error> {
+    if term_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT enrollment_term_id, enrollment_type, end_at \
+         FROM public.enrollment_dates_overrides \
+         WHERE context_type = 'EnrollmentTerm' AND enrollment_term_id = ANY($1)",
+    )
+    .bind(term_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// All live enrollments of `user_id` (plus `enrollment_states.state` and `courses.workflow_state`),
+/// used for `User#conversation_context_codes`, `MessageableUser::Calculator`, and `load_all_contexts`.
+pub async fn user_enrollments_with_course_state(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<Vec<UserEnrollmentContextRow>, Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT e.user_id, e.course_id, e.course_section_id, e.type, e.workflow_state, \
+                e.associated_user_id, COALESCE(e.limit_privileges_to_course_section, false) AS limit_privileges_to_course_section, \
+                e.temporary_enrollment_source_user_id, st.state AS date_state, \
+                c.workflow_state AS course_workflow_state \
+         FROM public.enrollments e \
+         JOIN public.courses c ON c.id = e.course_id \
+         LEFT JOIN public.enrollment_states st ON st.enrollment_id = e.id \
+         WHERE e.user_id = ANY($1) AND e.workflow_state <> 'deleted' AND c.workflow_state <> 'deleted'",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// User's accepted collaborative group memberships (with group + course workflow state).
+#[derive(Clone, Debug, FromRow)]
+pub struct UserGroupRow {
+    pub user_id: i64,
+    pub group_id: i64,
+    pub group_workflow_state: String,
+    pub non_collaborative: bool,
+    pub context_type: String,
+    pub context_id: i64,
+    pub course_workflow_state: Option<String>,
+}
+
+pub async fn user_group_memberships(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<Vec<UserGroupRow>, Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT gm.user_id, gm.group_id, g.workflow_state AS group_workflow_state, \
+                g.non_collaborative, g.context_type, g.context_id, \
+                c.workflow_state AS course_workflow_state \
+         FROM public.group_memberships gm \
+         JOIN public.groups g ON g.id = gm.group_id \
+         LEFT JOIN public.courses c ON g.context_type = 'Course' AND c.id = g.context_id \
+         WHERE gm.user_id = ANY($1) AND gm.workflow_state = 'accepted' \
+           AND g.workflow_state <> 'deleted'",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.observee_enrollments.pluck(:user_id)` — observers observing `user_id`.
+pub async fn linked_observer_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE type = 'ObserverEnrollment' AND associated_user_id = $1 \
+           AND workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.observer_enrollments.active.where(course_id:).pluck(:associated_user_id)`.
+pub async fn observed_student_ids_in_course(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT associated_user_id FROM public.enrollments \
+         WHERE type = 'ObserverEnrollment' AND user_id = $1 AND course_id = $2 \
+           AND workflow_state = 'active' AND associated_user_id IS NOT NULL",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.enrollments.where(type: 'ObserverEnrollment').distinct.pluck(:associated_user_id)`.
+pub async fn all_observed_student_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT associated_user_id FROM public.enrollments \
+         WHERE type = 'ObserverEnrollment' AND user_id = $1 \
+           AND workflow_state <> 'deleted' AND associated_user_id IS NOT NULL",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.associated_accounts` ids (from `user_account_associations`).
+pub async fn user_associated_account_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT account_id FROM public.user_account_associations WHERE user_id = $1",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active admin enrollments (Teacher/TA/Designer) user_ids in a course.
+pub async fn course_active_admin_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 AND workflow_state = 'active' \
+           AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active/invited current users in a course (`course.current_users.pluck(:id, :name)`).
+pub async fn course_current_user_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e \
+         JOIN public.courses c ON c.id = e.course_id \
+         WHERE e.course_id = $1 \
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+           AND c.workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Course enrollments for all users in `course_ids` (used by `MessageableUser` calculator).
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseEnrollmentRow {
+    pub user_id: i64,
+    pub course_id: i64,
+    pub course_section_id: i64,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub workflow_state: String,
+    pub course_workflow_state: String,
+    pub user_name: Option<String>,
+    pub user_short_name: Option<String>,
+    pub user_sortable_name: Option<String>,
+    pub user_uuid: Option<String>,
+    pub user_pronouns: Option<String>,
+    pub user_avatar_image_url: Option<String>,
+    pub user_avatar_image_source: Option<String>,
+    pub user_avatar_state: Option<String>,
+    pub user_workflow_state: String,
+    pub user_updated_at: NaiveDateTime,
+}
+
+pub async fn enrollments_in_courses(
+    pool: &PgPool,
+    course_ids: &[i64],
+    only_user_ids: Option<&[i64]>,
+    strict_checks: bool,
+) -> Result<Vec<CourseEnrollmentRow>, Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let user_filter = if strict_checks {
+        "u.workflow_state IN ('registered', 'pre_registered')"
+    } else {
+        "TRUE"
+    };
+    let only_clause = if only_user_ids.is_some() {
+        " AND e.user_id = ANY($2)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT e.user_id, e.course_id, e.course_section_id, e.type, e.workflow_state, \
+                c.workflow_state AS course_workflow_state, \
+                u.name AS user_name, u.short_name AS user_short_name, \
+                u.sortable_name AS user_sortable_name, u.uuid AS user_uuid, \
+                u.pronouns AS user_pronouns, u.avatar_image_url AS user_avatar_image_url, \
+                u.avatar_image_source AS user_avatar_image_source, \
+                u.avatar_state AS user_avatar_state, u.workflow_state AS user_workflow_state, \
+                u.updated_at AS user_updated_at \
+         FROM public.enrollments e \
+         JOIN public.courses c ON c.id = e.course_id \
+         JOIN public.users u ON u.id = e.user_id \
+         WHERE e.course_id = ANY($1) AND e.type <> 'StudentViewEnrollment' \
+           AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed') \
+           AND c.workflow_state <> 'deleted' AND {user_filter}{only_clause} \
+         ORDER BY (u.sortable_name COLLATE public.\"und-u-kn-true\"), u.id, e.id"
+    );
+    let mut q = sqlx::query_as::<_, CourseEnrollmentRow>(&sql).bind(course_ids);
+    if let Some(uids) = only_user_ids {
+        q = q.bind(uids);
+    }
+    q.fetch_all(pool).await
+}
+
+/// Group memberships for all users in `group_ids`.
+#[derive(Clone, Debug, FromRow)]
+pub struct GroupMemberRow {
+    pub user_id: i64,
+    pub group_id: i64,
+    pub user_name: Option<String>,
+    pub user_short_name: Option<String>,
+    pub user_sortable_name: Option<String>,
+    pub user_uuid: Option<String>,
+    pub user_pronouns: Option<String>,
+    pub user_avatar_image_url: Option<String>,
+    pub user_avatar_image_source: Option<String>,
+    pub user_avatar_state: Option<String>,
+    pub user_workflow_state: String,
+    pub user_updated_at: NaiveDateTime,
+}
+
+pub async fn members_in_groups(
+    pool: &PgPool,
+    group_ids: &[i64],
+    only_user_ids: Option<&[i64]>,
+    strict_checks: bool,
+) -> Result<Vec<GroupMemberRow>, Error> {
+    if group_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let user_filter = if strict_checks {
+        "u.workflow_state IN ('registered', 'pre_registered')"
+    } else {
+        "TRUE"
+    };
+    let only_clause = if only_user_ids.is_some() {
+        " AND gm.user_id = ANY($2)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT gm.user_id, gm.group_id, \
+                u.name AS user_name, u.short_name AS user_short_name, \
+                u.sortable_name AS user_sortable_name, u.uuid AS user_uuid, \
+                u.pronouns AS user_pronouns, u.avatar_image_url AS user_avatar_image_url, \
+                u.avatar_image_source AS user_avatar_image_source, \
+                u.avatar_state AS user_avatar_state, u.workflow_state AS user_workflow_state, \
+                u.updated_at AS user_updated_at \
+         FROM public.group_memberships gm \
+         JOIN public.users u ON u.id = gm.user_id \
+         WHERE gm.group_id = ANY($1) AND gm.workflow_state = 'accepted' \
+           AND {user_filter}{only_clause} \
+         ORDER BY (u.sortable_name COLLATE public.\"und-u-kn-true\"), u.id"
+    );
+    let mut q = sqlx::query_as::<_, GroupMemberRow>(&sql).bind(group_ids);
+    if let Some(uids) = only_user_ids {
+        q = q.bind(uids);
+    }
+    q.fetch_all(pool).await
+}
+
+/// Users associated with `account_ids` (`visible_account_user_scope`).
+pub async fn users_in_accounts(
+    pool: &PgPool,
+    account_ids: &[i64],
+    only_user_ids: Option<&[i64]>,
+    strict_checks: bool,
+) -> Result<Vec<UserBrief>, Error> {
+    if account_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let user_filter = if strict_checks {
+        "u.workflow_state IN ('registered', 'pre_registered')"
+    } else {
+        "TRUE"
+    };
+    let only_clause = if only_user_ids.is_some() {
+        " AND u.id = ANY($2)"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT u.id, u.name, u.short_name, u.sortable_name, u.uuid, u.pronouns, \
+                u.avatar_image_url, u.avatar_image_source, u.avatar_state, \
+                u.workflow_state, u.updated_at \
+         FROM public.users u \
+         WHERE EXISTS ( \
+           SELECT 1 FROM public.user_account_associations uaa \
+           WHERE uaa.user_id = u.id AND uaa.account_id = ANY($1) \
+         ) AND {user_filter}{only_clause} \
+         ORDER BY (u.sortable_name COLLATE public.\"und-u-kn-true\"), u.id"
+    );
+    let mut q = sqlx::query_as::<_, UserBrief>(&sql).bind(account_ids);
+    if let Some(uids) = only_user_ids {
+        q = q.bind(uids);
+    }
+    q.fetch_all(pool).await
+}
+
+/// Active/pending-by-date user IDs in a course (`group.participating_users_in_context`).
+pub async fn course_active_or_pending_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.user_id FROM public.enrollments e \
+         JOIN public.enrollment_states st ON st.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = ANY($2) \
+           AND e.workflow_state <> 'deleted' \
+           AND st.restricted_access = false \
+           AND st.state IN ('active', 'invited', 'pending_invited', 'pending_active')",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Sort `(key_str, id)` pairs using Postgres's root ICU collation `public."und-u-kn-true"`.
+/// Returns the original indices in sorted order.
+pub async fn icu_sort_order(pool: &PgPool, keys: &[String]) -> Result<Vec<usize>, Error> {
+    if keys.len() <= 1 {
+        return Ok((0..keys.len()).collect());
+    }
+    let idxs: Vec<i64> = sqlx::query_scalar(
+        "SELECT ord - 1 FROM unnest($1::text[]) WITH ORDINALITY AS t(val, ord) \
+         ORDER BY (val COLLATE public.\"und-u-kn-true\"), ord",
+    )
+    .bind(keys)
+    .fetch_all(pool)
+    .await?;
+    Ok(idxs.into_iter().map(|i| i as usize).collect())
+}
+
+/// Compare two strings with Postgres's `public."und-u-kn-true"` collation?
+/// Better: sort `(sortable_name, id)` directly in SQL or compare via `icu_sort_order`.
+/// `SearchController#all_courses` query.
+pub async fn catalog_courses(
+    pool: &PgPool,
+    root_account_id: i64,
+    search: Option<&str>,
+    public_only: bool,
+    open_enrollment_only: bool,
+) -> Result<Vec<CatalogCourseRow>, Error> {
+    let mut wheres = vec![
+        "root_account_id = $1".to_string(),
+        "indexed = true".to_string(),
+        "workflow_state = 'available'".to_string(),
+    ];
+    if public_only {
+        wheres.push("is_public = true".into());
+    }
+    if open_enrollment_only {
+        wheres.push("open_enrollment = true".into());
+    }
+    let search_like = search.filter(|s| !s.trim().is_empty()).map(|s| {
+        format!("%{}%", escape_like(&s.to_lowercase()))
+    });
+    let search_id: Option<i64> = search.and_then(|s| s.trim().parse::<i64>().ok());
+    if search_like.is_some() {
+        wheres.push(
+            "(LOWER(COALESCE(name, '') || ' ' || COALESCE(sis_source_id, '') || ' ' || COALESCE(course_code, '')) LIKE $2 \
+              OR ($3::int8 IS NOT NULL AND id = $3))"
+                .into(),
+        );
+    }
+    let sql = format!(
+        "SELECT id, name, public_description, open_enrollment, self_enrollment, \
+                self_enrollment_code, course_code, account_id, root_account_id, \
+                enrollment_term_id, workflow_state, created_at, updated_at \
+         FROM public.courses WHERE {} ORDER BY created_at ASC",
+        wheres.join(" AND ")
+    );
+    let mut q = sqlx::query_as::<_, CatalogCourseRow>(&sql).bind(root_account_id);
+    if let Some(pat) = search_like {
+        q = q.bind(pat).bind(search_id);
+    }
+    q.fetch_all(pool).await
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
