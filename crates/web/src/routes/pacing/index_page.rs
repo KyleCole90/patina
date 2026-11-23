@@ -8,16 +8,16 @@ use canvas_db::pacing_rows::{self as db, CoursePaceRow};
 use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::Policy;
 use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
-use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::enrollment_facts::load_groups;
 use canvas_policy::facts::Settings;
-use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::course::CourseArgs;
 use canvas_serializers::{Need, Rows, View};
 use serde_json::{Map, Value, json};
 
 use super::presenter::{
     CourseDateRange, PaceModel, TagBundle, applied_pace_json, blackout_date_json, calendar_event_json,
-    course_pace_json, fmt_opt_time, pace_context_json, progress_json,
+    course_pace_json, fmt_opt_time, pace_context_json,
 };
 use super::{GRANULAR_MANAGE_COURSE_CONTENT, resolve_load_and_run_progress};
 use crate::api::Fallback;
@@ -143,7 +143,7 @@ pub async fn course_pacing_page(req: Req, raw_course: String) -> Result<Response
             .await?;
     }
     let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
-    let (mut course_json_map, by_assignment_id) = pflags
+    let (course_json_map, by_assignment_id) = pflags
         .settle(&fenv, |features| {
             let p = Policy::new(&facts, features, now);
             let v = View {

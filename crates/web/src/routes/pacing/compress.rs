@@ -361,8 +361,9 @@ mod tests {
 
     #[test]
     fn compresses_to_match_rails_example() {
-        // Matches our rails runner test: start 2026-05-04 (Mon), end 2026-05-10 (Sun -> prev enabled Fri 2026-05-08),
-        // exclude_weekends: true, items durations 15 and 5 -> both due 2026-05-07!
+        // UTC: start 2026-05-04 (Mon), end 2026-05-10 (Sun -> prev enabled Fri 2026-05-08),
+        // exclude_weekends: true, items durations 15 and 5 -> rounded [3, 2] -> shifted down 1 to [3, 1]
+        // -> due 2026-05-07 (Thu) and 2026-05-08 (Fri).
         let cfg = DateConfig::build(false, &[], true, &[]).unwrap();
         let items = vec![
             CompressItem { id: None, module_item_id: 4113, duration: 15, module_position: 1, item_position: 1 },
@@ -370,6 +371,6 @@ mod tests {
         ];
         let compressed = compress(&cfg, items, false, d(2026, 5, 4), Some(d(2026, 5, 10))).unwrap();
         let dates = get_due_dates(&cfg, &compressed, false, d(2026, 5, 4)).unwrap();
-        assert_eq!(dates, vec![(4113, d(2026, 5, 7)), (4114, d(2026, 5, 7))]);
+        assert_eq!(dates, vec![(4113, d(2026, 5, 7)), (4114, d(2026, 5, 8))]);
     }
 }

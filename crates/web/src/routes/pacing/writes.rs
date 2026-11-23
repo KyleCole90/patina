@@ -5,14 +5,13 @@
 //! - `PUT /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#update`)
 //! - `DELETE /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#destroy`)
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use axum::http::StatusCode;
-use axum::response::Response;
 use canvas_db::pacing_rows::{
     self as db, BlackoutDateInput, CoursePaceRow, CourseRow, PaceModuleItemWriteInput, PaceWriteInput,
 };
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::NaiveDate;
 use serde_json::{Map, Value, json};
 
 use super::compress::{self, CompressItem, DateConfig};
