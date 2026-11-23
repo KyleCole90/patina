@@ -9,6 +9,7 @@ pub mod auditors;
 pub mod audit_rows;
 pub mod calendar_rows;
 pub mod chrome_counts;
+pub mod courses_rows;
 pub mod dashboard_rows;
 pub mod config;
 pub mod developer_keys;
