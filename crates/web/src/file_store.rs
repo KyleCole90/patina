@@ -43,7 +43,7 @@ use canvas_policy::ids::{AccountId, UserId};
 use canvas_serializers::attachment::{
     AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
 };
-use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta};
 use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
 use sha2::{Sha256, Sha512};
@@ -167,7 +167,7 @@ impl LocalStore {
     }
 
     /// Writes `bytes` to the `attachment_fu` path, creating parent directories and setting `0644`.
-    pub async fn write(
+    pub fn write(
         &self,
         path_id: i64,
         filename: &str,
@@ -175,13 +175,13 @@ impl LocalStore {
     ) -> std::io::Result<StoredFile> {
         let path = self.full_filename(path_id, filename);
         if let Some(parent) = path.parent() {
-            tokio::fs::create_dir_all(parent).await?;
+            std::fs::create_dir_all(parent)?;
         }
-        tokio::fs::write(&path, bytes).await?;
+        std::fs::write(&path, bytes)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = tokio::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).await;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644));
         }
         Ok(StoredFile {
             path,
@@ -190,9 +190,9 @@ impl LocalStore {
         })
     }
 
-    pub async fn read(&self, path_id: i64, filename: &str) -> std::io::Result<Vec<u8>> {
+    pub fn read(&self, path_id: i64, filename: &str) -> std::io::Result<Vec<u8>> {
         let path = self.full_filename(path_id, filename);
-        tokio::fs::read(path).await
+        std::fs::read(path)
     }
 
     pub fn exists(&self, path_id: i64, filename: &str) -> bool {
@@ -204,7 +204,7 @@ impl LocalStore {
 pub async fn resolve_storage_location(
     pool: &canvas_db::PgPool,
     att: &AttachmentRow,
-) -> Result<Option<(i64, String)>, sqlx::Error> {
+) -> Result<Option<(i64, String)>, canvas_db::Error> {
     if let Some(root_id) = att.root_attachment_id {
         if let Some(root) = fdb::attachment_by_id(pool, root_id).await? {
             let fname = root.filename.or_else(|| att.filename.clone());
@@ -736,7 +736,6 @@ async fn receive_upload_inner(
     // Actually in test mode local storage, writing the bytes works for all files; thumbnails are only created if requested.
     let stored = store
         .write(att.id, &fname, &uploaded.bytes)
-        .await
         .map_err(|_| Fallback("local file write error"))?;
 
     let att = fdb::update_uploaded_attachment(
@@ -1055,7 +1054,7 @@ pub async fn send_local_file(
     let Some((path_id, fname)) = resolve_storage_location(pool, att).await? else {
         return Err(Fallback("attachment has no filename"));
     };
-    let bytes = match store.read(path_id, &fname).await {
+    let bytes = match store.read(path_id, &fname) {
         Ok(b) => b,
         Err(_) => return Err(Fallback("local file missing on disk")),
     };
@@ -1145,7 +1144,7 @@ pub async fn handle_duplicates(
     method: &str,
     custom_name: Option<&str>,
     now: NaiveDateTime,
-) -> Result<AttachmentRow, sqlx::Error> {
+) -> Result<AttachmentRow, canvas_db::Error> {
     let Some(folder_id) = att.folder_id else {
         return Ok(att.clone());
     };
@@ -1783,7 +1782,7 @@ mod tests {
     #[test]
     fn policy_sign_and_decode_round_trip() {
         let key = "facdd3a131ddd8988b14f6e4e01039c93cfa0160";
-        let now = Utc::now().naive_utc();
+        let now = chrono::Utc::now().naive_utc();
         let exp = (now + TimeDelta::minutes(10))
             .format("%Y-%m-%dT%H:%M:%SZ")
             .to_string();
