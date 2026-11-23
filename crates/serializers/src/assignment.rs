@@ -1473,7 +1473,7 @@ impl AssignmentView<'_> {
                         && cw
                             .group_memberships
                             .iter()
-                            .any(|gm| gm.group_id == gid && gm.user_id == UserId(uid) && gm.workflow_state == "accepted")
+                            .any(|gm| gm.group_id == gid && gm.user_id == UserId(uid))
                 })
         });
         if !visible {
@@ -1911,7 +1911,7 @@ impl AssignmentView<'_> {
                 Some("Group") => o.set_id.is_some_and(|gid| {
                     cw.group_memberships
                         .iter()
-                        .any(|gm| gm.group_id == gid && gm.user_id == UserId(uid) && gm.workflow_state == "accepted")
+                        .any(|gm| gm.group_id == gid && gm.user_id == UserId(uid))
                 }),
                 Some("CourseSection") => o.set_id.is_some_and(|s| student_secs.contains(&s)),
                 Some("Course") => o.set_id == Some(a.context_id),
@@ -1998,6 +1998,7 @@ impl AssignmentView<'_> {
                         .view
                         .p
                         .facts
+                        .group_facts
                         .groups
                         .get(&gid)
                         .is_some_and(|pg| self.view.p.grants(pg, self.view.viewer.map(UserId), "read"));
@@ -2086,6 +2087,7 @@ impl AssignmentView<'_> {
                         .view
                         .p
                         .facts
+                        .group_facts
                         .groups
                         .get(&gid)
                         .is_some_and(|pg| self.view.p.grants(pg, self.view.viewer.map(UserId), "read"))
