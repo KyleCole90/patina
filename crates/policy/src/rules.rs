@@ -15,6 +15,7 @@ pub enum ObjKey {
     Course(CourseId),
     User(UserId),
     Pseudonym(i64),
+    Assignment(i64),
     Enrollment(i64),
     CourseSection(i64),
     Group(i64),
