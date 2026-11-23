@@ -1463,7 +1463,7 @@ impl<'a> Parser<'a> {
                     tokenize_scalar(raw)
                 }
             }
-            Some("!!str") | Some("tag:yaml.org,2002:str") => Ok(Value::Str(raw.to_string())),
+            Some("!str") | Some("!!str") | Some("tag:yaml.org,2002:str") => Ok(Value::Str(raw.to_string())),
             Some("!!null") | Some("tag:yaml.org,2002:null") => Ok(Value::Nil),
             Some("!ruby/symbol") => Ok(Value::Symbol(raw.to_string())),
             Some("!ruby/object:BigDecimal") => {
