@@ -3,6 +3,7 @@
 
 mod accessibility;
 mod chrome;
+mod context_pages;
 mod dev_keys;
 mod eportfolios;
 mod feature_flags;
