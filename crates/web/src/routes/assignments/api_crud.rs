@@ -1199,7 +1199,7 @@ async fn create_extensions_action(
     let Some(Param::List(items)) = call.params.value("assignment_extensions") else {
         return Ok(call.enc.render(
             StatusCode::BAD_REQUEST,
-            json!({ "errors": [{ "message": "missing required key :assignment_extensions" }] }),
+            json!({ "status": "bad_request", "message": "missing required key :assignment_extensions" }),
         ));
     };
 

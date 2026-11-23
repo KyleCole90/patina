@@ -189,7 +189,8 @@ pub async fn create_assignment_group(
            sis_source_id, integration_data, context_id, context_type, context_code, \
            root_account_id, workflow_state, created_at, updated_at \
          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Course', $9, $10, 'available', $11, $11) \
-         RETURNING id, name, position, group_weight, sis_source_id, integration_data, rules, context_id",
+         RETURNING id, name, position, group_weight, sis_source_id, integration_data, rules, \
+                   context_id, context_type, workflow_state",
     )
     .bind(input.name)
     .bind(input.default_assignment_name)
@@ -239,7 +240,8 @@ pub async fn update_assignment_group(
            name = $1, default_assignment_name = $2, position = $3, group_weight = $4, \
            rules = $5, sis_source_id = $6, integration_data = $7, updated_at = $8 \
          WHERE id = $9 \
-         RETURNING id, name, position, group_weight, sis_source_id, integration_data, rules, context_id",
+         RETURNING id, name, position, group_weight, sis_source_id, integration_data, rules, \
+                   context_id, context_type, workflow_state",
     )
     .bind(input.name)
     .bind(input.default_assignment_name)
@@ -341,35 +343,89 @@ pub async fn move_assignments_and_destroy_group(
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query("UPDATE assignment_groups SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2")
-        .bind(now)
-        .bind(from_group_id)
+    let deleted_pos: Option<i32> = sqlx::query_scalar(
+        "UPDATE assignment_groups SET workflow_state = 'deleted', updated_at = $1 \
+         WHERE id = $2 RETURNING position",
+    )
+    .bind(now)
+    .bind(from_group_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+
+    if let Some(pos) = deleted_pos {
+        sqlx::query(
+            "UPDATE assignment_groups SET position = position - 1 \
+             WHERE context_id = $1 AND context_type = 'Course' \
+               AND workflow_state = 'available' AND position > $2",
+        )
+        .bind(course_id)
+        .bind(pos)
         .execute(&mut *tx)
         .await?;
+    }
 
     tx.commit().await?;
     Ok(())
 }
 
-/// Reorder assignment groups in a course and return the resulting ID list ordered by position.
+/// Reorder assignment groups in a course matching `acts_as_list#update_order(ids)`
+/// (scope: `context: course, workflow_state: "available"`), then return all group IDs
+/// ordered by `(position, id)` like `@context.assignment_groups.pluck(:id)`.
 pub async fn reorder_assignment_groups(
     pool: &PgPool,
     course_id: i64,
     order: &[i64],
-    now: NaiveDateTime,
+    _now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    for (idx, gid) in order.iter().enumerate() {
-        sqlx::query(
-            "UPDATE assignment_groups SET position = $1, updated_at = $2 \
-             WHERE id = $3 AND context_id = $4 AND context_type = 'Course' AND workflow_state <> 'deleted'",
+    let mut done_ids: Vec<i64> = Vec::new();
+    for &id in order {
+        if id > 0 && !done_ids.contains(&id) {
+            done_ids.push(id);
+        }
+    }
+    if !done_ids.is_empty() {
+        let rows: Vec<(i64, Option<i32>)> = sqlx::query_as(
+            "SELECT id, position FROM assignment_groups \
+             WHERE context_id = $1 AND context_type = 'Course' AND workflow_state = 'available' \
+             ORDER BY position NULLS LAST, id",
         )
-        .bind((idx + 1) as i32)
-        .bind(now)
-        .bind(*gid)
         .bind(course_id)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
+
+        let moving_positions: Vec<Option<i32>> = rows
+            .iter()
+            .filter(|(id, _)| done_ids.contains(id))
+            .map(|(_, pos)| *pos)
+            .collect();
+
+        for (id, cur_pos) in &rows {
+            let new_pos = if let Some(idx) = done_ids.iter().position(|&d| d == *id) {
+                Some((idx + 1) as i32)
+            } else if let Some(p) = *cur_pos {
+                let mut shifted = p;
+                for (i, mp) in moving_positions.iter().enumerate() {
+                    if let Some(mpos) = *mp {
+                        if p <= mpos {
+                            shifted = p + (moving_positions.len() - i) as i32;
+                            break;
+                        }
+                    }
+                }
+                Some(shifted)
+            } else {
+                None
+            };
+            if new_pos != *cur_pos {
+                sqlx::query("UPDATE assignment_groups SET position = $1 WHERE id = $2")
+                    .bind(new_pos)
+                    .bind(*id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        }
     }
     let ids: Vec<i64> = sqlx::query_scalar(
         "SELECT id FROM assignment_groups \

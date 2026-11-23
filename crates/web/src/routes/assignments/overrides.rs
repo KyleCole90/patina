@@ -965,7 +965,7 @@ async fn interpret_override_input(
             set_id = Some(sec.id);
             set_name = Some(sec.name);
         } else {
-            errors.push(format!("unknown section id \"{raw_sid}\""));
+            errors.push(format!("unknown section id {raw_sid}"));
         }
     }
 

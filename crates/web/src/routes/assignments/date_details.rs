@@ -945,6 +945,14 @@ async fn show_quiz_action(
         "visible_to_everyone".into(),
         compute_visible_to_everyone(quiz.only_visible_to_overrides, &all_ovs).into(),
     );
+    let gc_id = if let Some(aid) = quiz.assignment_id {
+        store::find_active_assignment_meta(pool, course.id, aid)
+            .await?
+            .and_then(|a| a.group_category_id)
+    } else {
+        None
+    };
+    hash.insert("group_category_id".into(), gc_id.map_or(Value::Null, Value::from));
     hash.insert("graded".into(), true.into());
     if let Some(raw_rest) = store::master_course_child_restrictions_raw(pool, "Quizzes::Quiz", quiz.id).await? {
         if let Some(locks) = blueprint_date_locks(Some(&raw_rest)) {
