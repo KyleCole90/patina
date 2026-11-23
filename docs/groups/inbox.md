@@ -1,0 +1,21 @@
+# Route group `inbox`
+
+**Ported (20 of 20 actions; `conversations#unread_count` is owned by `chrome`):** `conversations#index` (HTML & API), `#create` (API & web), `#show`, `#update`, `#destroy`, `#add_message`, `#add_recipients`, `#remove_messages`, `#delete_for_all`, `#deleted_index`, `#restore_message`, `#mark_all_as_read`, `#batches`, `#batch_update` (400 validation in Rust; valid delayed job proxied), plus `search#recipients` (API, HTML/JSON, `/api/v1/conversations/find_recipients`) and `search#all_courses` (HTML/XHR). Implements `AddressBook` search/permissions, synthetic/section/group contexts, ICU sorting, message/participant JSON, `application/json+canvas-string-ids`, `ENV.CONVERSATIONS`, and `search/all_courses` HTML/XHR.
+**Fallbacks (named):** attachments/Attachment JSON (`attachment_ids`, `forwarded_message_ids` with attachments/media, `media_comment_id`), `ConversationParticipant.batch_update` delayed job, `mode=async` batch delayed job, `inbox_settings` / `restrict_student_access` / `temporary_enrollments` flags, differentiation tags, cross-shard IDs, masquerading, custom attachment/gravatar avatars, `all_courses` anonymous HTML (`page without a login`), and shared `page::Shell::load` guards on `GET /conversations` (`unported rows`, `user preferences`, `layout param`, `user locale, time zone or pronouns`).
+
+## Gates
+1. **HTTP parity** (`rust/scripts/inbox/http_diff.sh`, slot 5): **115 of 115 reads** byte-identical (status, headers, body, including `application/json+canvas-string-ids`, `GET /conversations` `ENV.CONVERSATIONS`, and `GET /search/all_courses` HTML/XHR) and **29 of 29 writes** identical in response JSON and final DB rows (`conversations`, `conversation_participants`, `conversation_messages`, `conversation_message_participants`, `folders`, `users`; allowed diff: unordered `participating_user_ids` on newly inserted messages). Rust served 143/144 requests (1 proxied: `user locale, time zone or pronouns`).
+2. **Check suite** (8 files, 214 examples, `both-modes.sh` SLOT=5): `conversations_api_spec` 117/117 external (350s) & 117/117 rust (259s); `search_api_spec` 26/26 (69s) & 26/26 (58s); `all_courses_spec` 3/3 (16s) & 3/3 (18s); `conversations_submission_comments_spec` 2/2 (37s) & 2/2 (37s); `conversations_search_and_select_spec` 5/5 (57s) & 5/5 (55s); `conversations_replying_spec` 11/11 (135s) & 11/11 (129s); `conversations_spec` 20/20 (169s) & 20/20 (176s); `conversations_message_sending_spec` 30/30 (256s) & 30/30 (272s). **214/214 pass in both modes, 0 failures.**
+3. **Served by Rust** during gate 2: **221 of 264** inbox requests (**83.7%** overall; **108/130 = 83.1%** API, **113/130 = 86.9%** `GET /conversations` HTML). Proxied (43), all named: `ConversationParticipant.batch_update delayed job` 11, `unported rows` 10, `conversation message media_comment` 7, `user preferences` 6, `page without a login` 4, `async conversation batch delayed job` 2, `forwarded message with attachments/media` 2, `layout param` 1.
+4. **Negative control:** forcing `recipients_action` to return `[]` failed **26 of 26** examples in `spec/apis/v1/search_api_spec.rb` (57s, e.g. `:54`, `:71`, `:86`, `:98`). After revert and rebuild from `rust-port` `b098aa05009` (passing `/health_check`), **26/26** pass (43s).
+
+## Cost
+| | |
+|---|---|
+| Wall clock (UTC) | 2026-11-23T20:22:38Z to 2026-11-23T22:04:45Z |
+| Ruby lines covered | 3031 (1697 code), per `route-groups.md` |
+| Rust added | 9676 (`db/src/inbox_store.rs` 2372, `web/src/routes/inbox*.rs` 7304); scripts 675 |
+| Commits | `2e48aa031b2`, `d29fc914d8b`, `0cafce3a873`, `8e9a30622cd`, `71faffc092a`, `8479a8e68bc`, `fbca8e817b2`, `32914b8f40d`, and this report |
+| Shared-layer changes | None (only `register-line.sh` entries in `db/src/lib.rs` and `web/src/routes/mod.rs`) |
+
+**Blocked / slowed:** concurrent wave-2 compile errors on shared HEAD (`outcomes_rubrics_writes.rs`, `serializers/src/assignment.rs`) broke workspace builds; worked around with a detached worktree `/scratch/wt/inbox` off `d29fc914d8b` for gates 1–3, then rebuilt cleanly from `rust-port` `b098aa05009` for gate 4. `.git/index.lock` contention across parallel workers was resolved by wrapping commits in `flock /tmp/rust-port-register.lock`.
