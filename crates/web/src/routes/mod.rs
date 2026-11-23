@@ -25,6 +25,7 @@ mod pacing;
 mod polls_ai;
 mod profile;
 mod sis_jobs;
+mod submissions;
 mod users;
 
 use axum::Router;
