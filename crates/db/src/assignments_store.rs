@@ -1,0 +1,1803 @@
+//! Database queries and writes for the `assignments` route group:
+//! assignment groups, assignments CRUD, assignment overrides, assignment
+//! extensions, and learning object dates (`date_details`).
+
+use chrono::{NaiveDate, NaiveDateTime};
+use sqlx::{FromRow, PgPool};
+
+use crate::serializer_assignment_rows::{AssignmentGroup, AssignmentOverride};
+
+/// Look up an active assignment group in a course.
+pub async fn find_active_assignment_group(
+    pool: &PgPool,
+    course_id: i64,
+    group_id: i64,
+) -> Result<Option<AssignmentGroup>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, position, group_weight, sis_source_id, integration_data, rules, context_id \
+         FROM assignment_groups \
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course' AND workflow_state <> 'deleted'",
+    )
+    .bind(group_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Look up any (even deleted) assignment group in a course (for web controller / fallback checks).
+pub async fn group_active_assignment_count(
+    pool: &PgPool,
+    course_id: i64,
+    group_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let (count,): (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM assignments \
+         WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+           AND assignment_group_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(group_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(count)
+}
+
+/// Whether the course has any student enrollment that `recompute_student_scores` would touch.
+pub async fn course_has_student_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM enrollments \
+           WHERE course_id = $1 \
+             AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+             AND workflow_state NOT IN ('deleted', 'rejected') \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether the course has any grading periods configured (course-level or term-level).
+pub async fn course_has_grading_periods(
+    pool: &PgPool,
+    course_id: i64,
+    enrollment_term_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM grading_periods gp \
+           JOIN grading_period_groups gpg ON gpg.id = gp.grading_period_group_id \
+           WHERE gp.workflow_state <> 'deleted' AND gpg.workflow_state <> 'deleted' \
+             AND (gpg.course_id = $1 OR ( \
+               $2::bigint IS NOT NULL AND gpg.id = ( \
+                 SELECT grading_period_group_id FROM enrollment_terms WHERE id = $2 \
+               ) \
+             )) \
+         )",
+    )
+    .bind(course_id)
+    .bind(enrollment_term_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether an object is child content of a blueprint/master course.
+pub async fn is_master_course_child_content(
+    pool: &PgPool,
+    content_type: &str,
+    content_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM master_courses_child_content_tags \
+           WHERE content_type = $1 AND content_id = $2 \
+         )",
+    )
+    .bind(content_type)
+    .bind(content_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Master course child content tag restrictions YAML (if child content).
+pub async fn master_course_child_restrictions_raw(
+    pool: &PgPool,
+    content_type: &str,
+    content_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT restrictions FROM master_courses_child_content_tags \
+         WHERE content_type = $1 AND content_id = $2 LIMIT 1",
+    )
+    .bind(content_type)
+    .bind(content_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(r,)| r))
+}
+
+/// Next `position` for a new assignment group in a course (`acts_as_list` bottom).
+pub async fn next_assignment_group_position(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i32, sqlx::Error> {
+    let (max_pos,): (Option<i32>,) = sqlx::query_as(
+        "SELECT MAX(position) FROM assignment_groups \
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state = 'available'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(max_pos.unwrap_or(0) + 1)
+}
+
+pub struct NewAssignmentGroup<'a> {
+    pub course_id: i64,
+    pub root_account_id: Option<i64>,
+    pub name: &'a str,
+    pub default_assignment_name: &'a str,
+    pub position: i32,
+    pub group_weight: f64,
+    pub rules: Option<&'a str>,
+    pub sis_source_id: Option<&'a str>,
+    pub integration_data: Option<&'a str>,
+    pub now: NaiveDateTime,
+}
+
+/// Insert a new active assignment group and touch `courses.updated_at`.
+pub async fn create_assignment_group(
+    pool: &PgPool,
+    input: &NewAssignmentGroup<'_>,
+) -> Result<AssignmentGroup, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let context_code = format!("course_{}", input.course_id);
+    let group: AssignmentGroup = sqlx::query_as(
+        "INSERT INTO assignment_groups ( \
+           name, default_assignment_name, position, group_weight, rules, \
+           sis_source_id, integration_data, context_id, context_type, context_code, \
+           root_account_id, workflow_state, created_at, updated_at \
+         ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'Course', $9, $10, 'available', $11, $11) \
+         RETURNING id, name, position, group_weight, sis_source_id, integration_data, rules, context_id",
+    )
+    .bind(input.name)
+    .bind(input.default_assignment_name)
+    .bind(input.position)
+    .bind(input.group_weight)
+    .bind(input.rules)
+    .bind(input.sis_source_id)
+    .bind(input.integration_data)
+    .bind(input.course_id)
+    .bind(&context_code)
+    .bind(input.root_account_id)
+    .bind(input.now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
+        .bind(input.now)
+        .bind(input.course_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(group)
+}
+
+pub struct UpdateAssignmentGroup<'a> {
+    pub id: i64,
+    pub course_id: i64,
+    pub name: &'a str,
+    pub default_assignment_name: &'a str,
+    pub position: Option<i32>,
+    pub group_weight: f64,
+    pub rules: Option<&'a str>,
+    pub sis_source_id: Option<&'a str>,
+    pub integration_data: Option<&'a str>,
+    pub now: NaiveDateTime,
+}
+
+/// Update an existing assignment group and touch `courses.updated_at`.
+pub async fn update_assignment_group(
+    pool: &PgPool,
+    input: &UpdateAssignmentGroup<'_>,
+) -> Result<AssignmentGroup, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let group: AssignmentGroup = sqlx::query_as(
+        "UPDATE assignment_groups SET \
+           name = $1, default_assignment_name = $2, position = $3, group_weight = $4, \
+           rules = $5, sis_source_id = $6, integration_data = $7, updated_at = $8 \
+         WHERE id = $9 \
+         RETURNING id, name, position, group_weight, sis_source_id, integration_data, rules, context_id",
+    )
+    .bind(input.name)
+    .bind(input.default_assignment_name)
+    .bind(input.position)
+    .bind(input.group_weight)
+    .bind(input.rules)
+    .bind(input.sis_source_id)
+    .bind(input.integration_data)
+    .bind(input.now)
+    .bind(input.id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
+        .bind(input.now)
+        .bind(input.course_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(group)
+}
+
+/// Move active assignments from `from_group_id` to `to_group_id` and reorder positions.
+pub async fn move_assignments_and_destroy_group(
+    pool: &PgPool,
+    course_id: i64,
+    from_group_id: i64,
+    to_group_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+
+    if let Some(target_id) = to_group_id {
+        let mut order: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM assignments \
+             WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+               AND assignment_group_id = $2 AND workflow_state <> 'deleted' \
+             ORDER BY position NULLS LAST, due_at NULLS LAST, title NULLS LAST, id",
+        )
+        .bind(course_id)
+        .bind(target_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let moved: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM assignments \
+             WHERE context_id = $1 AND context_type = 'Course' AND type = 'Assignment' \
+               AND assignment_group_id = $2 AND workflow_state <> 'deleted' \
+             ORDER BY position NULLS LAST, due_at NULLS LAST, title NULLS LAST, id",
+        )
+        .bind(course_id)
+        .bind(from_group_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        if !moved.is_empty() {
+            sqlx::query(
+                "UPDATE assignments SET assignment_group_id = $1, updated_at = $2 \
+                 WHERE id = ANY($3)",
+            )
+            .bind(target_id)
+            .bind(now)
+            .bind(&moved)
+            .execute(&mut *tx)
+            .await?;
+            order.extend(moved);
+        }
+
+        for (idx, aid) in order.iter().enumerate() {
+            sqlx::query("UPDATE assignments SET position = $1 WHERE id = $2")
+                .bind((idx + 1) as i32)
+                .bind(*aid)
+                .execute(&mut *tx)
+                .await?;
+        }
+
+        sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
+            .bind(now)
+            .bind(target_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    // Soft-delete active scores for this assignment group (matches `AssignmentGroup#destroy_scores`).
+    sqlx::query(
+        "UPDATE scores SET workflow_state = 'deleted', updated_at = $1 \
+         WHERE assignment_group_id = $2 AND workflow_state = 'active' \
+           AND enrollment_id IN ( \
+             SELECT id FROM enrollments \
+             WHERE course_id = $3 \
+               AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+               AND workflow_state <> 'completed' \
+           )",
+    )
+    .bind(now)
+    .bind(from_group_id)
+    .bind(course_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE assignment_groups SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(from_group_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Reorder assignment groups in a course and return the resulting ID list ordered by position.
+pub async fn reorder_assignment_groups(
+    pool: &PgPool,
+    course_id: i64,
+    order: &[i64],
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for (idx, gid) in order.iter().enumerate() {
+        sqlx::query(
+            "UPDATE assignment_groups SET position = $1, updated_at = $2 \
+             WHERE id = $3 AND context_id = $4 AND context_type = 'Course' AND workflow_state <> 'deleted'",
+        )
+        .bind((idx + 1) as i32)
+        .bind(now)
+        .bind(*gid)
+        .bind(course_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM assignment_groups \
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted' \
+         ORDER BY position NULLS LAST, id",
+    )
+    .bind(course_id)
+    .fetch_all(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(ids)
+}
+
+// ---------------------------------------------------------------------------
+// Assignments CRUD + helpers
+// ---------------------------------------------------------------------------
+
+/// Find an active assignment's ID in a course (`@context.active_assignments.find`).
+pub async fn find_active_assignment_id(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM assignments \
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course' \
+           AND type = 'Assignment' AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Active assignment summary for write validation & lifecycle checks.
+#[derive(Debug, Clone, FromRow)]
+pub struct AssignmentWriteMeta {
+    pub id: i64,
+    pub context_id: i64,
+    pub root_account_id: Option<i64>,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub assignment_group_id: Option<i64>,
+    pub points_possible: Option<f64>,
+    pub grading_type: Option<String>,
+    pub grading_standard_id: Option<i64>,
+    pub submission_types: Option<String>,
+    pub workflow_state: String,
+    pub position: Option<i32>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub all_day: bool,
+    pub all_day_date: Option<NaiveDate>,
+    pub only_visible_to_overrides: bool,
+    pub omit_from_final_grade: bool,
+    pub hide_in_gradebook: bool,
+    pub post_to_sis: bool,
+    pub peer_reviews: bool,
+    pub automatic_peer_reviews: bool,
+    pub peer_review_count: Option<i32>,
+    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub intra_group_peer_reviews: bool,
+    pub anonymous_peer_reviews: bool,
+    pub group_category_id: Option<i64>,
+    pub grade_group_students_individually: bool,
+    pub moderated_grading: bool,
+    pub anonymous_grading: bool,
+    pub grader_count: Option<i32>,
+    pub final_grader_id: Option<i64>,
+    pub grader_comments_visible_to_graders: bool,
+    pub graders_anonymous_to_graders: bool,
+    pub grader_names_visible_to_final_grader: bool,
+    pub allowed_attempts: Option<i32>,
+    pub allowed_extensions: Option<String>,
+    pub important_dates: bool,
+    pub sis_source_id: Option<String>,
+    pub integration_id: Option<String>,
+    pub integration_data: Option<String>,
+    pub annotatable_attachment_id: Option<i64>,
+    pub has_sub_assignments: bool,
+    pub version_number: Option<i32>,
+    pub muted: bool,
+    pub created_at: Option<NaiveDateTime>,
+}
+
+pub async fn find_active_assignment_meta(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+) -> Result<Option<AssignmentWriteMeta>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, root_account_id, title, description, assignment_group_id, \
+           points_possible, grading_type, grading_standard_id, submission_types, workflow_state, \
+           position, due_at, unlock_at, lock_at, all_day, all_day_date, \
+           only_visible_to_overrides, omit_from_final_grade, hide_in_gradebook, post_to_sis, \
+           peer_reviews, automatic_peer_reviews, peer_review_count, peer_reviews_due_at, \
+           intra_group_peer_reviews, anonymous_peer_reviews, group_category_id, \
+           grade_group_students_individually, moderated_grading, anonymous_grading, \
+           grader_count, final_grader_id, grader_comments_visible_to_graders, \
+           graders_anonymous_to_graders, grader_names_visible_to_final_grader, \
+           allowed_attempts, allowed_extensions, important_dates, sis_source_id, \
+           integration_id, integration_data, annotatable_attachment_id, has_sub_assignments, \
+           version_number, muted, created_at \
+         FROM assignments \
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course' \
+           AND type = 'Assignment' AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether the assignment belongs to any active context module (relevant for `context_module_action(:read)`).
+pub async fn assignment_in_any_context_module(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM content_tags \
+           WHERE content_type = 'Assignment' AND content_id = $1 \
+             AND tag_type = 'context_module' AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether the assignment has any graded submissions (`@assignment.submissions.graded.exists?`).
+pub async fn assignment_has_graded_submissions(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM submissions \
+           WHERE assignment_id = $1 AND workflow_state = 'graded' \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether the assignment has any active submissions at all.
+pub async fn assignment_has_any_submissions(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM submissions \
+           WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether the assignment has any linked quiz, discussion_topic, wiki_page, or external_tool_tag.
+pub async fn assignment_has_submittables_or_tags(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT ( \
+           EXISTS(SELECT 1 FROM quizzes WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM discussion_topics WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM wiki_pages WHERE assignment_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE content_type = 'Assignment' AND content_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM content_tags WHERE context_type = 'Assignment' AND context_id = $1 AND workflow_state <> 'deleted') \
+           OR EXISTS(SELECT 1 FROM assignments WHERE parent_assignment_id = $1 AND workflow_state <> 'deleted') \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether `notifications` table has any broadcast notifications enabled that might fire.
+pub async fn any_notifications_exist(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as("SELECT EXISTS(SELECT 1 FROM notifications)")
+        .fetch_one(pool)
+        .await?;
+    Ok(exists)
+}
+
+/// Find the first active assignment group for a course, or create the default `"Assignments"` group.
+pub async fn ensure_default_assignment_group(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<AssignmentGroup, sqlx::Error> {
+    let existing: Option<AssignmentGroup> = sqlx::query_as(
+        "SELECT id, name, position, group_weight, sis_source_id, integration_data, rules, context_id \
+         FROM assignment_groups \
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted' \
+         ORDER BY position NULLS LAST, id LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(g) = existing {
+        return Ok(g);
+    }
+    create_assignment_group(
+        pool,
+        &NewAssignmentGroup {
+            course_id,
+            root_account_id,
+            name: "Assignments",
+            default_assignment_name: "Assignment",
+            position: 1,
+            group_weight: 0.0,
+            rules: None,
+            sis_source_id: None,
+            integration_data: None,
+            now,
+        },
+    )
+    .await
+}
+
+pub async fn next_assignment_position(
+    pool: &PgPool,
+    assignment_group_id: i64,
+) -> Result<i32, sqlx::Error> {
+    let (max_pos,): (Option<i32>,) = sqlx::query_as(
+        "SELECT MAX(position) FROM assignments \
+         WHERE assignment_group_id = $1 AND type = 'Assignment' AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_group_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(max_pos.unwrap_or(0) + 1)
+}
+
+/// Whether a `group_category_id` belongs to this course and is not deleted.
+pub async fn course_group_category_exists(
+    pool: &PgPool,
+    course_id: i64,
+    group_category_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM group_categories \
+           WHERE id = $1 AND context_type = 'Course' AND context_id = $2 AND deleted_at IS NULL \
+         )",
+    )
+    .bind(group_category_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether a `grading_standard_id` is available to the course (course or its account chain).
+pub async fn find_grading_standard_for_course(
+    pool: &PgPool,
+    course_id: i64,
+    account_chain_ids: &[i64],
+    standard_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM grading_standards \
+           WHERE id = $1 AND workflow_state <> 'deleted' \
+             AND ((context_type = 'Course' AND context_id = $2) \
+                  OR (context_type = 'Account' AND context_id = ANY($3))) \
+         )",
+    )
+    .bind(standard_id)
+    .bind(course_id)
+    .bind(account_chain_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+pub struct NewAssignmentRow<'a> {
+    pub course_id: i64,
+    pub root_account_id: Option<i64>,
+    pub assignment_group_id: i64,
+    pub title: &'a str,
+    pub description: Option<&'a str>,
+    pub position: i32,
+    pub points_possible: Option<f64>,
+    pub grading_type: &'a str,
+    pub grading_standard_id: Option<i64>,
+    pub submission_types: &'a str,
+    pub workflow_state: &'a str,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub all_day: bool,
+    pub all_day_date: Option<NaiveDate>,
+    pub only_visible_to_overrides: bool,
+    pub omit_from_final_grade: bool,
+    pub hide_in_gradebook: bool,
+    pub post_to_sis: bool,
+    pub peer_reviews: bool,
+    pub automatic_peer_reviews: bool,
+    pub peer_review_count: i32,
+    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub intra_group_peer_reviews: bool,
+    pub anonymous_peer_reviews: bool,
+    pub group_category_id: Option<i64>,
+    pub grade_group_students_individually: bool,
+    pub allowed_attempts: Option<i32>,
+    pub allowed_extensions: Option<&'a str>,
+    pub important_dates: bool,
+    pub sis_source_id: Option<&'a str>,
+    pub integration_id: Option<&'a str>,
+    pub integration_data: Option<&'a str>,
+    pub lti_context_id: &'a str,
+    pub time_zone_edited: Option<&'a str>,
+    pub muted: bool,
+    pub now: NaiveDateTime,
+}
+
+/// Insert a new assignment (simple case, no submittables/external_tool/moderated/student_annotation).
+pub async fn create_assignment(
+    pool: &PgPool,
+    input: &NewAssignmentRow<'_>,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO assignments ( \
+           context_id, context_type, root_account_id, assignment_group_id, type, \
+           title, description, position, points_possible, grading_type, grading_standard_id, \
+           submission_types, workflow_state, due_at, unlock_at, lock_at, all_day, all_day_date, \
+           only_visible_to_overrides, omit_from_final_grade, hide_in_gradebook, post_to_sis, \
+           peer_reviews, automatic_peer_reviews, peer_review_count, peer_reviews_due_at, \
+           intra_group_peer_reviews, anonymous_peer_reviews, group_category_id, \
+           grade_group_students_individually, allowed_attempts, allowed_extensions, \
+           important_dates, sis_source_id, integration_id, integration_data, \
+           lti_context_id, time_zone_edited, muted, could_be_locked, \
+           created_at, updated_at \
+         ) VALUES ( \
+           $1, 'Course', $2, $3, 'Assignment', \
+           $4, $5, $6, $7, $8, $9, \
+           $10, $11, $12, $13, $14, $15, $16, \
+           $17, $18, $19, $20, \
+           $21, $22, $23, $24, \
+           $25, $26, $27, \
+           $28, $29, $30, \
+           $31, $32, $33, $34, \
+           $35, $36, $37, false, \
+           $38, $38 \
+         ) RETURNING id",
+    )
+    .bind(input.course_id)
+    .bind(input.root_account_id)
+    .bind(input.assignment_group_id)
+    .bind(input.title)
+    .bind(input.description)
+    .bind(input.position)
+    .bind(input.points_possible)
+    .bind(input.grading_type)
+    .bind(input.grading_standard_id)
+    .bind(input.submission_types)
+    .bind(input.workflow_state)
+    .bind(input.due_at)
+    .bind(input.unlock_at)
+    .bind(input.lock_at)
+    .bind(input.all_day)
+    .bind(input.all_day_date)
+    .bind(input.only_visible_to_overrides)
+    .bind(input.omit_from_final_grade)
+    .bind(input.hide_in_gradebook)
+    .bind(input.post_to_sis)
+    .bind(input.peer_reviews)
+    .bind(input.automatic_peer_reviews)
+    .bind(input.peer_review_count)
+    .bind(input.peer_reviews_due_at)
+    .bind(input.intra_group_peer_reviews)
+    .bind(input.anonymous_peer_reviews)
+    .bind(input.group_category_id)
+    .bind(input.grade_group_students_individually)
+    .bind(input.allowed_attempts)
+    .bind(input.allowed_extensions)
+    .bind(input.important_dates)
+    .bind(input.sis_source_id)
+    .bind(input.integration_id)
+    .bind(input.integration_data)
+    .bind(input.lti_context_id)
+    .bind(input.time_zone_edited)
+    .bind(input.muted)
+    .bind(input.now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
+        .bind(input.now)
+        .bind(input.assignment_group_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub struct UpdateAssignmentRow<'a> {
+    pub id: i64,
+    pub old_assignment_group_id: Option<i64>,
+    pub assignment_group_id: Option<i64>,
+    pub title: &'a str,
+    pub description: Option<&'a str>,
+    pub position: Option<i32>,
+    pub points_possible: Option<f64>,
+    pub grading_type: &'a str,
+    pub grading_standard_id: Option<i64>,
+    pub submission_types: &'a str,
+    pub workflow_state: &'a str,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub all_day: bool,
+    pub all_day_date: Option<NaiveDate>,
+    pub only_visible_to_overrides: bool,
+    pub omit_from_final_grade: bool,
+    pub hide_in_gradebook: bool,
+    pub post_to_sis: bool,
+    pub peer_reviews: bool,
+    pub automatic_peer_reviews: bool,
+    pub peer_review_count: Option<i32>,
+    pub peer_reviews_due_at: Option<NaiveDateTime>,
+    pub intra_group_peer_reviews: bool,
+    pub anonymous_peer_reviews: bool,
+    pub group_category_id: Option<i64>,
+    pub grade_group_students_individually: bool,
+    pub allowed_attempts: Option<i32>,
+    pub allowed_extensions: Option<&'a str>,
+    pub important_dates: bool,
+    pub sis_source_id: Option<&'a str>,
+    pub integration_id: Option<&'a str>,
+    pub integration_data: Option<&'a str>,
+    pub time_zone_edited: Option<&'a str>,
+    pub now: NaiveDateTime,
+}
+
+/// Update an existing assignment row (simple case, no submissions/submittables/overrides).
+pub async fn update_assignment(
+    pool: &PgPool,
+    input: &UpdateAssignmentRow<'_>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE assignments SET \
+           assignment_group_id = $1, title = $2, description = $3, position = $4, \
+           points_possible = $5, grading_type = $6, grading_standard_id = $7, \
+           submission_types = $8, workflow_state = $9, due_at = $10, unlock_at = $11, \
+           lock_at = $12, all_day = $13, all_day_date = $14, only_visible_to_overrides = $15, \
+           omit_from_final_grade = $16, hide_in_gradebook = $17, post_to_sis = $18, \
+           peer_reviews = $19, automatic_peer_reviews = $20, peer_review_count = $21, \
+           peer_reviews_due_at = $22, intra_group_peer_reviews = $23, \
+           anonymous_peer_reviews = $24, group_category_id = $25, \
+           grade_group_students_individually = $26, allowed_attempts = $27, \
+           allowed_extensions = $28, important_dates = $29, sis_source_id = $30, \
+           integration_id = $31, integration_data = $32, \
+           time_zone_edited = COALESCE($33, time_zone_edited), updated_at = $34 \
+         WHERE id = $35",
+    )
+    .bind(input.assignment_group_id)
+    .bind(input.title)
+    .bind(input.description)
+    .bind(input.position)
+    .bind(input.points_possible)
+    .bind(input.grading_type)
+    .bind(input.grading_standard_id)
+    .bind(input.submission_types)
+    .bind(input.workflow_state)
+    .bind(input.due_at)
+    .bind(input.unlock_at)
+    .bind(input.lock_at)
+    .bind(input.all_day)
+    .bind(input.all_day_date)
+    .bind(input.only_visible_to_overrides)
+    .bind(input.omit_from_final_grade)
+    .bind(input.hide_in_gradebook)
+    .bind(input.post_to_sis)
+    .bind(input.peer_reviews)
+    .bind(input.automatic_peer_reviews)
+    .bind(input.peer_review_count)
+    .bind(input.peer_reviews_due_at)
+    .bind(input.intra_group_peer_reviews)
+    .bind(input.anonymous_peer_reviews)
+    .bind(input.group_category_id)
+    .bind(input.grade_group_students_individually)
+    .bind(input.allowed_attempts)
+    .bind(input.allowed_extensions)
+    .bind(input.important_dates)
+    .bind(input.sis_source_id)
+    .bind(input.integration_id)
+    .bind(input.integration_data)
+    .bind(input.time_zone_edited)
+    .bind(input.now)
+    .bind(input.id)
+    .execute(&mut *tx)
+    .await?;
+
+    if let Some(old_gid) = input.old_assignment_group_id {
+        if input.assignment_group_id != Some(old_gid) {
+            sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
+                .bind(input.now)
+                .bind(old_gid)
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    if let Some(new_gid) = input.assignment_group_id {
+        sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
+            .bind(input.now)
+            .bind(new_gid)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Soft-delete a standalone assignment with no submissions/submittables/module tags.
+pub async fn soft_delete_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+    assignment_group_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE assignment_override_students SET workflow_state = 'deleted', updated_at = $1 \
+         WHERE assignment_id = $2 AND workflow_state = 'active'",
+    )
+    .bind(now)
+    .bind(assignment_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE assignment_overrides SET workflow_state = 'deleted', updated_at = $1 \
+         WHERE assignment_id = $2 AND workflow_state = 'active'",
+    )
+    .bind(now)
+    .bind(assignment_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE assignments SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2",
+    )
+    .bind(now)
+    .bind(assignment_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if let Some(gid) = assignment_group_id {
+        sqlx::query("UPDATE assignment_groups SET updated_at = $1 WHERE id = $2")
+            .bind(now)
+            .bind(gid)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Check if an account's `settings` YAML has `sis_default_grade_export` or `default_post_to_sis` or `allow_assign_to_differentiation_tags`.
+pub async fn course_post_policy_manual(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(bool,)> = sqlx::query_as(
+        "SELECT post_manually FROM post_policies \
+         WHERE course_id = $1 AND assignment_id IS NULL LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some_and(|(m,)| m))
+}
+
+// ---------------------------------------------------------------------------
+// Assignment Extensions
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ExtensionSubmission {
+    pub id: i64,
+    pub user_id: i64,
+    pub extra_attempts: Option<i32>,
+}
+
+/// Load submissions for `AssignmentExtensionsController#create` (matching `@context.submissions.where(user_id:, assignment_id:)`).
+pub async fn submissions_for_extensions(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<ExtensionSubmission>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, user_id, extra_attempts FROM submissions \
+         WHERE course_id = $1 AND assignment_id = $2 AND user_id = ANY($3) \
+           AND workflow_state <> 'deleted' \
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Batch update `extra_attempts` on submissions in a transaction.
+pub async fn update_submissions_extra_attempts(
+    pool: &PgPool,
+    updates: &[(i64, Option<i32>)],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for &(sub_id, extra) in updates {
+        sqlx::query("UPDATE submissions SET extra_attempts = $1, updated_at = $2 WHERE id = $3")
+            .bind(extra)
+            .bind(now)
+            .bind(sub_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Assignment Overrides
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct GroupLookup {
+    pub id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub group_category_id: Option<i64>,
+    pub name: Option<String>,
+    pub non_collaborative: bool,
+    pub workflow_state: String,
+}
+
+/// Find an active group by id (for `group_alias` and override create/update).
+pub async fn find_active_group_for_course(
+    pool: &PgPool,
+    group_id: i64,
+    course_id: Option<i64>,
+) -> Result<Option<GroupLookup>, sqlx::Error> {
+    if let Some(cid) = course_id {
+        sqlx::query_as(
+            "SELECT id, context_id, context_type, group_category_id, name, non_collaborative, workflow_state \
+             FROM groups \
+             WHERE id = $1 AND context_type = 'Course' AND context_id = $2 \
+               AND workflow_state <> 'deleted'",
+        )
+        .bind(group_id)
+        .bind(cid)
+        .fetch_optional(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT id, context_id, context_type, group_category_id, name, non_collaborative, workflow_state \
+             FROM groups \
+             WHERE id = $1 AND context_type = 'Course' AND group_category_id IS NOT NULL \
+               AND workflow_state <> 'deleted'",
+        )
+        .bind(group_id)
+        .fetch_optional(pool)
+        .await
+    }
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct SectionLookup {
+    pub id: i64,
+    pub course_id: i64,
+    pub name: String,
+    pub nonxlist_course_id: Option<i64>,
+}
+
+/// Find an active course section by id (optionally scoped to a course).
+pub async fn find_active_section(
+    pool: &PgPool,
+    section_id: i64,
+    course_id: Option<i64>,
+) -> Result<Option<SectionLookup>, sqlx::Error> {
+    if let Some(cid) = course_id {
+        sqlx::query_as(
+            "SELECT id, course_id, name, nonxlist_course_id FROM course_sections \
+             WHERE id = $1 AND course_id = $2 AND workflow_state <> 'deleted'",
+        )
+        .bind(section_id)
+        .bind(cid)
+        .fetch_optional(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT id, course_id, name, nonxlist_course_id FROM course_sections \
+             WHERE id = $1 AND workflow_state <> 'deleted'",
+        )
+        .bind(section_id)
+        .fetch_optional(pool)
+        .await
+    }
+}
+
+/// All users who are (or have been) students in a course (`@course.all_students`).
+/// Matches `StudentEnrollment` + `StudentViewEnrollment` where `workflow_state <> 'deleted'`.
+#[derive(Debug, Clone, FromRow)]
+pub struct CourseStudentRef {
+    pub user_id: i64,
+}
+
+pub async fn course_all_student_ids(
+    pool: &PgPool,
+    course_id: i64,
+    candidate_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if candidate_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM enrollments \
+         WHERE course_id = $1 \
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state NOT IN ('deleted', 'rejected') \
+           AND user_id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(candidate_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Check if an active override already exists for `(assignment_id, set_type, set_id)` excluding `exclude_id`.
+pub async fn active_override_exists_for_set(
+    pool: &PgPool,
+    assignment_id: i64,
+    set_type: &str,
+    set_id: i64,
+    exclude_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM assignment_overrides \
+           WHERE assignment_id = $1 AND set_type = $2 AND set_id = $3 \
+             AND workflow_state = 'active' AND ($4::bigint IS NULL OR id <> $4) \
+         )",
+    )
+    .bind(assignment_id)
+    .bind(set_type)
+    .bind(set_id)
+    .bind(exclude_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Check if any of `user_ids` already have an active `assignment_override_students` row for this assignment
+/// on a different override (`exclude_override_id`).
+pub async fn active_override_student_conflict(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_ids: &[i64],
+    exclude_override_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(false);
+    }
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM assignment_override_students \
+           WHERE assignment_id = $1 AND user_id = ANY($2) AND workflow_state = 'active' \
+             AND ($3::bigint IS NULL OR assignment_override_id <> $3) \
+         )",
+    )
+    .bind(assignment_id)
+    .bind(user_ids)
+    .bind(exclude_override_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Load a single active override by ID.
+pub async fn find_override_by_id(
+    pool: &PgPool,
+    override_id: i64,
+) -> Result<Option<AssignmentOverride>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_id, quiz_id, context_module_id, discussion_topic_id, \
+           wiki_page_id, attachment_id, parent_override_id, set_type, set_id, title, \
+           workflow_state, due_at_overridden, due_at, all_day, all_day_date, \
+           unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, unassign_item \
+         FROM assignment_overrides WHERE id = $1",
+    )
+    .bind(override_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Active overrides for a quiz, discussion_topic, or wiki_page (plus any context_module overrides for it).
+pub async fn active_overrides_for_object(
+    pool: &PgPool,
+    col: &str,
+    object_id: i64,
+    content_type: &str,
+) -> Result<Vec<AssignmentOverride>, sqlx::Error> {
+    // Only allow known column names to prevent any SQL injection.
+    let filter = match col {
+        "assignment_id" => "assignment_id = $1",
+        "quiz_id" => "quiz_id = $1",
+        "discussion_topic_id" => "discussion_topic_id = $1",
+        "wiki_page_id" => "wiki_page_id = $1",
+        _ => return Ok(vec![]),
+    };
+    let sql = format!(
+        "SELECT id, assignment_id, quiz_id, context_module_id, discussion_topic_id, \
+           wiki_page_id, attachment_id, parent_override_id, set_type, set_id, title, \
+           workflow_state, due_at_overridden, due_at, all_day, all_day_date, \
+           unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, unassign_item \
+         FROM assignment_overrides \
+         WHERE workflow_state = 'active' \
+           AND ({filter} OR context_module_id IN ( \
+             SELECT context_module_id FROM content_tags \
+             WHERE content_type = $2 AND content_id = $1 \
+               AND tag_type = 'context_module' AND workflow_state <> 'deleted' \
+               AND context_module_id IS NOT NULL \
+           )) \
+         ORDER BY id"
+    );
+    sqlx::query_as(&sql)
+        .bind(object_id)
+        .bind(content_type)
+        .fetch_all(pool)
+        .await
+}
+
+/// Active overrides on an assignment (strictly `assignment_id = $1` OR `context_module_id IN ...`).
+pub async fn all_active_overrides_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<AssignmentOverride>, sqlx::Error> {
+    active_overrides_for_object(pool, "assignment_id", assignment_id, "Assignment").await
+}
+
+pub struct OverrideWrite<'a> {
+    pub assignment_id: i64,
+    pub assignment_version: i32,
+    pub quiz_id: Option<i64>,
+    pub quiz_version: Option<i32>,
+    pub root_account_id: Option<i64>,
+    pub set_type: &'a str,
+    pub set_id: Option<i64>,
+    pub title: &'a str,
+    pub due_at_overridden: bool,
+    pub due_at: Option<NaiveDateTime>,
+    pub all_day: Option<bool>,
+    pub all_day_date: Option<NaiveDate>,
+    pub unlock_at_overridden: bool,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at_overridden: bool,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unassign_item: bool,
+    pub student_ids: Option<&'a [i64]>,
+    pub now: NaiveDateTime,
+}
+
+/// Create a new `assignment_overrides` row (and optional `assignment_override_students`) and touch assignment.
+pub async fn create_assignment_override(
+    pool: &PgPool,
+    input: &OverrideWrite<'_>,
+) -> Result<AssignmentOverride, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let ov: AssignmentOverride = sqlx::query_as(
+        "INSERT INTO assignment_overrides ( \
+           assignment_id, assignment_version, quiz_id, quiz_version, root_account_id, \
+           set_type, set_id, title, workflow_state, \
+           due_at_overridden, due_at, all_day, all_day_date, \
+           unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, \
+           unassign_item, created_at, updated_at \
+         ) VALUES ( \
+           $1, $2, $3, $4, $5, \
+           $6, $7, $8, 'active', \
+           $9, $10, $11, $12, \
+           $13, $14, $15, $16, \
+           $17, $18, $18 \
+         ) RETURNING id, assignment_id, quiz_id, context_module_id, discussion_topic_id, \
+           wiki_page_id, attachment_id, parent_override_id, set_type, set_id, title, \
+           workflow_state, due_at_overridden, due_at, all_day, all_day_date, \
+           unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, unassign_item",
+    )
+    .bind(input.assignment_id)
+    .bind(input.assignment_version)
+    .bind(input.quiz_id)
+    .bind(input.quiz_version)
+    .bind(input.root_account_id)
+    .bind(input.set_type)
+    .bind(input.set_id)
+    .bind(input.title)
+    .bind(input.due_at_overridden)
+    .bind(input.due_at)
+    .bind(input.all_day)
+    .bind(input.all_day_date)
+    .bind(input.unlock_at_overridden)
+    .bind(input.unlock_at)
+    .bind(input.lock_at_overridden)
+    .bind(input.lock_at)
+    .bind(input.unassign_item)
+    .bind(input.now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if let Some(sids) = input.student_ids {
+        for &uid in sids {
+            sqlx::query(
+                "INSERT INTO assignment_override_students ( \
+                   assignment_id, assignment_override_id, user_id, quiz_id, \
+                   workflow_state, root_account_id, created_at, updated_at \
+                 ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $6)",
+            )
+            .bind(input.assignment_id)
+            .bind(ov.id)
+            .bind(uid)
+            .bind(input.quiz_id)
+            .bind(input.root_account_id)
+            .bind(input.now)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    sqlx::query("UPDATE assignments SET updated_at = $1 WHERE id = $2")
+        .bind(input.now)
+        .bind(input.assignment_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(ov)
+}
+
+/// Update an existing `assignment_overrides` row (and sync `assignment_override_students` if provided).
+pub async fn update_assignment_override(
+    pool: &PgPool,
+    override_id: i64,
+    input: &OverrideWrite<'_>,
+) -> Result<AssignmentOverride, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let ov: AssignmentOverride = sqlx::query_as(
+        "UPDATE assignment_overrides SET \
+           title = $1, due_at_overridden = $2, due_at = $3, all_day = $4, all_day_date = $5, \
+           unlock_at_overridden = $6, unlock_at = $7, lock_at_overridden = $8, lock_at = $9, \
+           unassign_item = $10, updated_at = $11 \
+         WHERE id = $12 \
+         RETURNING id, assignment_id, quiz_id, context_module_id, discussion_topic_id, \
+           wiki_page_id, attachment_id, parent_override_id, set_type, set_id, title, \
+           workflow_state, due_at_overridden, due_at, all_day, all_day_date, \
+           unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, unassign_item",
+    )
+    .bind(input.title)
+    .bind(input.due_at_overridden)
+    .bind(input.due_at)
+    .bind(input.all_day)
+    .bind(input.all_day_date)
+    .bind(input.unlock_at_overridden)
+    .bind(input.unlock_at)
+    .bind(input.lock_at_overridden)
+    .bind(input.lock_at)
+    .bind(input.unassign_item)
+    .bind(input.now)
+    .bind(override_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    if let Some(sids) = input.student_ids {
+        let existing: Vec<i64> = sqlx::query_scalar(
+            "SELECT user_id FROM assignment_override_students \
+             WHERE assignment_override_id = $1 AND workflow_state = 'active'",
+        )
+        .bind(override_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let to_delete: Vec<i64> = existing
+            .iter()
+            .copied()
+            .filter(|uid| !sids.contains(uid))
+            .collect();
+        if !to_delete.is_empty() {
+            sqlx::query(
+                "DELETE FROM assignment_override_students \
+                 WHERE assignment_override_id = $1 AND user_id = ANY($2)",
+            )
+            .bind(override_id)
+            .bind(&to_delete)
+            .execute(&mut *tx)
+            .await?;
+        }
+        for &uid in sids {
+            if !existing.contains(&uid) {
+                sqlx::query(
+                    "INSERT INTO assignment_override_students ( \
+                       assignment_id, assignment_override_id, user_id, quiz_id, \
+                       workflow_state, root_account_id, created_at, updated_at \
+                     ) VALUES ($1, $2, $3, $4, 'active', $5, $6, $6)",
+                )
+                .bind(input.assignment_id)
+                .bind(override_id)
+                .bind(uid)
+                .bind(input.quiz_id)
+                .bind(input.root_account_id)
+                .bind(input.now)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+
+    sqlx::query("UPDATE assignments SET updated_at = $1 WHERE id = $2")
+        .bind(input.now)
+        .bind(input.assignment_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(ov)
+}
+
+/// Soft-delete an override and its `assignment_override_students` rows, touching the assignment.
+pub async fn destroy_assignment_override(
+    pool: &PgPool,
+    override_id: i64,
+    assignment_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE assignment_override_students SET workflow_state = 'deleted', updated_at = $1 \
+         WHERE assignment_override_id = $2 AND workflow_state = 'active'",
+    )
+    .bind(now)
+    .bind(override_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE assignment_overrides SET workflow_state = 'deleted', updated_at = $1 WHERE id = $2",
+    )
+    .bind(now)
+    .bind(override_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE assignments SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(assignment_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Check if an override has active child overrides (e.g. checkpoints or peer review).
+pub async fn override_has_children(pool: &PgPool, override_id: i64) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM assignment_overrides \
+           WHERE parent_override_id = $1 AND workflow_state = 'active' \
+         )",
+    )
+    .bind(override_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+// ---------------------------------------------------------------------------
+// Learning Object Dates (`date_details`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct WikiPageDatesRow {
+    pub id: i64,
+    pub wiki_id: i64,
+    pub context_id: i64,
+    pub assignment_id: Option<i64>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+    pub workflow_state: String,
+    pub url: Option<String>,
+}
+
+/// Find an active wiki page in a course by `url_or_id` (matching `Wiki#find_page`).
+pub async fn find_course_wiki_page(
+    pool: &PgPool,
+    course_id: i64,
+    url_or_id: &str,
+) -> Result<Option<WikiPageDatesRow>, sqlx::Error> {
+    let wiki_id: Option<i64> = sqlx::query_scalar(
+        "SELECT wiki_id FROM courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    let Some(wiki_id) = wiki_id else {
+        return Ok(None);
+    };
+
+    if let Some(id_str) = url_or_id.strip_prefix("page_id:") {
+        if let Ok(pid) = id_str.parse::<i64>() {
+            return sqlx::query_as(
+                "SELECT id, wiki_id, context_id, assignment_id, unlock_at, lock_at, \
+                   only_visible_to_overrides, workflow_state, url \
+                 FROM wiki_pages \
+                 WHERE wiki_id = $1 AND id = $2 AND workflow_state <> 'deleted'",
+            )
+            .bind(wiki_id)
+            .bind(pid)
+            .fetch_optional(pool)
+            .await;
+        }
+    }
+
+    // First look up by `url` (case-insensitive / lowercased slug).
+    let by_url: Option<WikiPageDatesRow> = sqlx::query_as(
+        "SELECT id, wiki_id, context_id, assignment_id, unlock_at, lock_at, \
+           only_visible_to_overrides, workflow_state, url \
+         FROM wiki_pages \
+         WHERE wiki_id = $1 AND url = $2 AND workflow_state <> 'deleted' LIMIT 1",
+    )
+    .bind(wiki_id)
+    .bind(url_or_id)
+    .fetch_optional(pool)
+    .await?;
+    if by_url.is_some() {
+        return Ok(by_url);
+    }
+
+    // If numeric, fall back to `id` lookup (matches `Wiki#find_page`).
+    if let Ok(pid) = url_or_id.parse::<i64>() {
+        return sqlx::query_as(
+            "SELECT id, wiki_id, context_id, assignment_id, unlock_at, lock_at, \
+               only_visible_to_overrides, workflow_state, url \
+             FROM wiki_pages \
+             WHERE wiki_id = $1 AND id = $2 AND workflow_state <> 'deleted' LIMIT 1",
+        )
+        .bind(wiki_id)
+        .bind(pid)
+        .fetch_optional(pool)
+        .await;
+    }
+
+    Ok(None)
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct DiscussionTopicDatesRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub assignment_id: Option<i64>,
+    pub group_category_id: Option<i64>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub delayed_post_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+    pub is_section_specific: bool,
+    pub workflow_state: String,
+}
+
+/// Find a discussion topic in a course (`@context.discussion_topics.find`).
+pub async fn find_course_discussion_topic(
+    pool: &PgPool,
+    course_id: i64,
+    topic_id: i64,
+) -> Result<Option<DiscussionTopicDatesRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, assignment_id, group_category_id, unlock_at, delayed_post_at, \
+           lock_at, only_visible_to_overrides, is_section_specific, workflow_state \
+         FROM discussion_topics \
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course'",
+    )
+    .bind(topic_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct DiscussionSectionVisibility {
+    pub id: i64,
+    pub discussion_topic_id: i64,
+    pub course_section_id: i64,
+}
+
+/// Active `discussion_topic_section_visibilities` not already covered by a `CourseSection` override.
+pub async fn discussion_section_visibilities(
+    pool: &PgPool,
+    topic_id: i64,
+    covered_section_ids: &[i64],
+) -> Result<Vec<DiscussionSectionVisibility>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, discussion_topic_id, course_section_id \
+         FROM discussion_topic_section_visibilities \
+         WHERE discussion_topic_id = $1 AND workflow_state = 'active' \
+           AND NOT (course_section_id = ANY($2)) \
+         ORDER BY id",
+    )
+    .bind(topic_id)
+    .bind(covered_section_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct QuizDatesRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub assignment_id: Option<i64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+    pub workflow_state: String,
+}
+
+/// Find an active quiz in a course (`@context.active_quizzes.find`).
+pub async fn find_course_quiz(
+    pool: &PgPool,
+    course_id: i64,
+    quiz_id: i64,
+) -> Result<Option<QuizDatesRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, assignment_id, due_at, unlock_at, lock_at, \
+           only_visible_to_overrides, workflow_state \
+         FROM quizzes \
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course' \
+           AND workflow_state <> 'deleted'",
+    )
+    .bind(quiz_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Load `(user_id, name)` for adhoc override student name decoration (`include_names: true`).
+pub async fn user_names_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as("SELECT id, name FROM users WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// Load `(context_module_id, name)` for override `context_module_name` decoration.
+pub async fn context_module_names_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as("SELECT id, name FROM context_modules WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// Load child overrides (for checkpoint `sub_assignment_due_dates` or `peer_review_dates`).
+#[derive(Debug, Clone, FromRow)]
+pub struct ChildOverrideInfo {
+    pub id: i64,
+    pub parent_override_id: i64,
+    pub assignment_id: Option<i64>,
+    pub sub_assignment_tag: Option<String>,
+    pub assignment_type: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+}
+
+pub async fn child_overrides_for_parents(
+    pool: &PgPool,
+    parent_override_ids: &[i64],
+) -> Result<Vec<ChildOverrideInfo>, sqlx::Error> {
+    if parent_override_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ao.id, ao.parent_override_id, ao.assignment_id, \
+           a.sub_assignment_tag, a.type AS assignment_type, \
+           ao.due_at, ao.unlock_at, ao.lock_at \
+         FROM assignment_overrides ao \
+         LEFT JOIN assignments a ON a.id = ao.assignment_id \
+         WHERE ao.parent_override_id = ANY($1) AND ao.workflow_state = 'active' \
+         ORDER BY ao.id",
+    )
+    .bind(parent_override_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Load active `SubAssignment` rows for a parent assignment (for `checkpoints` in `date_details`).
+#[derive(Debug, Clone, FromRow)]
+pub struct SubAssignmentDatesRow {
+    pub id: i64,
+    pub sub_assignment_tag: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+}
+
+pub async fn sub_assignments_for_parent(
+    pool: &PgPool,
+    parent_assignment_id: i64,
+) -> Result<Vec<SubAssignmentDatesRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, sub_assignment_tag, due_at, unlock_at, lock_at, only_visible_to_overrides \
+         FROM assignments \
+         WHERE parent_assignment_id = $1 AND type = 'SubAssignment' AND workflow_state <> 'deleted' \
+         ORDER BY id",
+    )
+    .bind(parent_assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Load active `PeerReviewSubAssignment` row for a parent assignment.
+#[derive(Debug, Clone, FromRow)]
+pub struct PeerReviewSubDatesRow {
+    pub id: i64,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+}
+
+pub async fn peer_review_sub_for_parent(
+    pool: &PgPool,
+    parent_assignment_id: i64,
+) -> Result<Option<PeerReviewSubDatesRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, due_at, unlock_at, lock_at, only_visible_to_overrides \
+         FROM assignments \
+         WHERE parent_assignment_id = $1 AND type = 'PeerReviewSubAssignment' \
+           AND workflow_state <> 'deleted' \
+         LIMIT 1",
+    )
+    .bind(parent_assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Load `CourseSection` names by IDs (for overrides on non-assignment objects).
+pub async fn section_names_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as("SELECT id, name FROM course_sections WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// Load groups by IDs for override rendering.
+pub async fn groups_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<GroupLookup>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, group_category_id, name, non_collaborative, workflow_state \
+         FROM groups WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Update `unlock_at`, `lock_at`, `only_visible_to_overrides` on an ungraded wiki page.
+pub async fn update_wiki_page_dates(
+    pool: &PgPool,
+    page_id: i64,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+    only_visible_to_overrides: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE wiki_pages SET unlock_at = $1, lock_at = $2, \
+           only_visible_to_overrides = $3, updated_at = $4 \
+         WHERE id = $5",
+    )
+    .bind(unlock_at)
+    .bind(lock_at)
+    .bind(only_visible_to_overrides)
+    .bind(now)
+    .bind(page_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Update `unlock_at`/`delayed_post_at`, `lock_at`, `only_visible_to_overrides` on an ungraded discussion topic.
+pub async fn update_discussion_topic_dates(
+    pool: &PgPool,
+    topic_id: i64,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+    only_visible_to_overrides: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE discussion_topics SET unlock_at = $1, delayed_post_at = $1, lock_at = $2, \
+           only_visible_to_overrides = $3, updated_at = $4 \
+         WHERE id = $5",
+    )
+    .bind(unlock_at)
+    .bind(lock_at)
+    .bind(only_visible_to_overrides)
+    .bind(now)
+    .bind(topic_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
