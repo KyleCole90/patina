@@ -17,6 +17,7 @@ use serde_json::{Map, Value};
 
 pub mod account;
 pub mod assignment;
+pub mod assignment_group;
 pub mod attachment;
 pub mod course;
 pub mod enrollment;
