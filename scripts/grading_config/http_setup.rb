@@ -46,7 +46,7 @@ outsider, outsider_p, outsider_tok = user("outsider")
 
 std = ->(ctx, title, extra = {}) { GradingStandard.create!({ context: ctx, title:, data: GradingStandard.default_grading_scheme }.merge(extra)) }
 root_std = std.(root, "Root Scheme")
-std.(root, "zeta root", data: { "Pass" => 0.5, "Fail" => 0.0 })
+zeta = std.(root, "zeta root", data: { "Pass" => 0.5, "Fail" => 0.0 })
 points = std.(root, "Points", points_based: true, scaling_factor: 4.0, data: { "A" => 0.9, "B" => 0.75, "F" => 0.0 })
 sub_std = std.(sub, "Sub Scheme")
 course_std = std.(course, "Course Scheme", data: { "Great" => 0.8, "Okay" => 0.4, "Bad" => 0.0 })
@@ -77,7 +77,7 @@ puts JSON.generate({
                      course: course.id, plain: plain.id, legacy: legacy.id, assignment: a.id,
                      tokens: { admin: admin_tok, subadmin: subadmin_tok, teacher: teacher_tok, student: student_tok, outsider: outsider_tok },
                      pseudonyms: { admin: admin_p.id, subadmin: subadmin_p.id, teacher: teacher_p.id, student: student_p.id, outsider: outsider_p.id },
-                     standards: { root: root_std.id, points: points.id, sub: sub_std.id, course: course_std.id, archived: archived.id,
+                     standards: { root: root_std.id, zeta: zeta.id, points: points.id, sub: sub_std.id, course: course_std.id, archived: archived.id,
                                   deleted: deleted.id, used: used.id, plain: plain_std.id },
                      sets: { year: set.id, empty: empty_set.id, course_group: cgroup.id },
                      periods: { q1: gp1.id, q2: gp2.id, gone: gone.id, legacy: lp.id },

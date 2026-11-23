@@ -18,7 +18,7 @@ BEGIN; SET LOCAL session_replication_role = replica;
 DELETE FROM public.grading_standards; INSERT INTO public.grading_standards SELECT * FROM gc_snap.gs;
 UPDATE public.accounts a SET grading_standard_id = s.grading_standard_id, updated_at = s.updated_at
   FROM gc_snap.acct s WHERE a.id = s.id;
-SELECT setval('public.grading_standards_id_seq', (SELECT last_value FROM gc_snap.seq));
+SELECT setval('public.grading_standards_id_seq', (SELECT last_value FROM gc_snap.seq)) IS NOT NULL AS ok \g /dev/null
 COMMIT;
 SQL
 ;;

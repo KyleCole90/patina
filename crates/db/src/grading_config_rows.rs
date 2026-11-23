@@ -446,3 +446,12 @@ pub async fn name_of(pool: &PgPool, table: &str, id: i64) -> Result<Option<Optio
         .fetch_optional(pool)
         .await
 }
+
+/// `has_many :accounts, dependent: :nullify`, as `GradingStandard#destroy` runs it.
+pub async fn nullify_account_defaults(pool: &PgPool, standard: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.accounts SET grading_standard_id = NULL WHERE grading_standard_id = $1")
+        .bind(standard)
+        .execute(pool)
+        .await
+        .map(drop)
+}

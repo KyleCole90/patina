@@ -44,6 +44,10 @@ fn scalar_name(s: &str) -> Option<String> {
     if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
         return Some(inner.replace("''", "'"));
     }
+    if let Some(inner) = s.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        // escapes are left to Rails
+        return (!inner.contains(['\\', '"'])).then(|| inner.to_string());
+    }
     if s.is_empty() || s.starts_with(['"', '!', '&', '*', '[', '{', '|', '>', '%', '@', '`', '?', ':', '-', '#', ' '])
         || s.contains(": ") || s.contains(" #") || is_special_plain(s)
     {
@@ -263,7 +267,9 @@ impl<'p, 'a> Render<'p, 'a> {
 
     /// `standard.as_json(methods: JSON_METHODS, permissions: { user: })`
     /// in `GradingStandardsController`.
-    pub async fn controller_json(&mut self, s: &Std) -> Result<Value, Fallback> {
+    /// `leading` names the attributes this request wrote, which ActiveRecord's
+    /// lazy attribute set lists first.
+    pub async fn controller_json(&mut self, s: &Std, leading: &[&str]) -> Result<Value, Fallback> {
         let r = &s.row;
         let context_name = self.name(&r.context_type, r.context_id).await?;
         let display_name = match r.user_id {
@@ -289,6 +295,11 @@ impl<'p, 'a> Render<'p, 'a> {
         h.insert("root_account_id".into(), json!(r.root_account_id));
         h.insert("points_based".into(), json!(r.points_based));
         h.insert("scaling_factor".into(), json!(r.scaling_factor));
+        let mut h: Map<String, Value> = leading
+            .iter()
+            .filter_map(|k| h.get(*k).map(|v| (k.to_string(), v.clone())))
+            .chain(h.iter().filter(|(k, _)| !leading.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())))
+            .collect();
         h.insert("display_name".into(), json!(display_name));
         h.insert("assessed_assignment?".into(), json!(assessed));
         h.insert("context_name".into(), json!(context_name));
@@ -379,7 +390,7 @@ pub async fn controller_index(call: &Call, meta: &Meta, ctx: &Context) -> Outcom
     let scope = r.scope_for_context(false, true).await?;
     let mut out = Vec::new();
     for s in r.load_sorted(&scope).await? {
-        out.push(r.controller_json(&s).await?);
+        out.push(r.controller_json(&s, &[]).await?);
     }
     Ok(finish(call, meta, call.json(Value::Array(out))))
 }
@@ -527,6 +538,7 @@ mod tests {
         assert_eq!(data[0], ("A".into(), Num { v: 0.94, int: false }));
         assert_eq!(data[2], ("yes".into(), Num { v: 0.0, int: true }));
         assert!(parse_data("---\n- - \"A\\u00e9\"\n  - 0.9\n").is_none());
+        assert_eq!(parse_data("---\n- - \"Y\"\n  - 0.9\n").unwrap()[0].0, "Y");
         assert!(parse_data("---\n- - A\n  - !ruby/object:BigDecimal 18:0.9e0\n").is_none());
         assert_eq!(parse_data("--- []\n").unwrap(), vec![]);
     }

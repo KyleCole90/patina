@@ -83,13 +83,6 @@ impl Context {
         }
     }
 
-    pub fn root_account_id(&self) -> i64 {
-        match &self.kind {
-            Kind::Course(c) => c.root_account_id,
-            Kind::Account(a) => a.root_id(),
-        }
-    }
-
     pub fn grading_standard_id(&self) -> Option<i64> {
         match &self.kind {
             Kind::Course(c) => c.grading_standard_id,
