@@ -1,0 +1,398 @@
+//! The columns the API serializers read (`lib/api/v1/{user,section}.rb`),
+//! loaded by id in one query per table. Callers batch: a page of users is
+//! one call to each function, never one per row.
+
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgPool};
+
+#[derive(Clone, Debug, FromRow)]
+pub struct User {
+    pub id: i64,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub short_name: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub workflow_state: String,
+    pub merged_into_user_id: Option<i64>,
+    pub pronouns: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+    pub avatar_state: Option<String>,
+    pub locale: Option<String>,
+    /// `serialize :preferences`: Psych YAML with symbol keys.
+    pub preferences: Option<String>,
+}
+
+pub async fn users(pool: &PgPool, ids: &[i64]) -> Result<Vec<User>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, sortable_name, short_name, created_at, workflow_state, merged_into_user_id,
+                pronouns, avatar_image_url, avatar_image_source, avatar_state, locale, preferences
+         FROM public.users WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct Pseudonym {
+    pub id: i64,
+    pub user_id: i64,
+    pub account_id: i64,
+    pub unique_id: String,
+    pub sis_user_id: Option<String>,
+    pub integration_id: Option<String>,
+    pub sis_batch_id: Option<i64>,
+    pub workflow_state: String,
+    pub position: Option<i32>,
+}
+
+/// Every login of `user_ids`, deleted ones included, in `position` order
+/// (`has_many :pseudonyms, -> { ordered }`).
+pub async fn pseudonyms(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<Pseudonym>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, account_id, unique_id, sis_user_id, integration_id, sis_batch_id,
+                workflow_state, position
+         FROM public.pseudonyms WHERE user_id = ANY($1) ORDER BY position, id",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn pseudonyms_by_id(pool: &PgPool, ids: &[i64]) -> Result<Vec<Pseudonym>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, account_id, unique_id, sis_user_id, integration_id, sis_batch_id,
+                workflow_state, position
+         FROM public.pseudonyms WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `User#email_channel`: the first unretired email channel by position.
+pub async fn emails(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (user_id) user_id, path FROM public.communication_channels
+         WHERE user_id = ANY($1) AND path_type = 'email' AND workflow_state <> 'retired'
+         ORDER BY user_id, position, id",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct Profile {
+    pub user_id: i64,
+    pub bio: Option<String>,
+    pub title: Option<String>,
+    pub pronunciation: Option<String>,
+}
+
+pub async fn profiles(pool: &PgPool, user_ids: &[i64]) -> Result<Vec<Profile>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT user_id, bio, title, pronunciation FROM public.user_profiles WHERE user_id = ANY($1)",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct Enrollment {
+    pub id: i64,
+    pub root_account_id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub course_section_id: i64,
+    pub associated_user_id: Option<i64>,
+    pub temporary_enrollment_source_user_id: Option<i64>,
+    pub temporary_enrollment_pairing_id: Option<i64>,
+    pub limit_privileges_to_course_section: bool,
+    pub workflow_state: String,
+    pub updated_at: NaiveDateTime,
+    pub created_at: NaiveDateTime,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    #[sqlx(rename = "type")]
+    pub kind: String,
+    pub role_id: i64,
+    pub last_activity_at: Option<NaiveDateTime>,
+    pub last_attended_at: Option<NaiveDateTime>,
+    pub total_activity_time: Option<i32>,
+    pub sis_batch_id: Option<i64>,
+    pub sis_pseudonym_id: Option<i64>,
+}
+
+const ENROLLMENT_COLUMNS: &str = "e.id, e.root_account_id, e.user_id, e.course_id, e.course_section_id,
+    e.associated_user_id, e.temporary_enrollment_source_user_id, e.temporary_enrollment_pairing_id,
+    e.limit_privileges_to_course_section, e.workflow_state, e.updated_at, e.created_at, e.start_at,
+    e.end_at, e.type, e.role_id, e.last_activity_at, e.last_attended_at, e.total_activity_time,
+    e.sis_batch_id, e.sis_pseudonym_id";
+
+pub async fn enrollments(pool: &PgPool, ids: &[i64]) -> Result<Vec<Enrollment>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {ENROLLMENT_COLUMNS} FROM public.enrollments e WHERE e.id = ANY($1)"))
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// Which of a course's enrollments `CoursesController#users` passes to
+/// `user_json` (`enrollment_scope`).
+pub enum EnrollmentFilter<'a> {
+    /// `where(workflow_state: params[:enrollment_state])`
+    States(&'a [String]),
+    /// `all_active_or_pending`: inactive included.
+    AllActiveOrPending,
+    /// `active_or_pending`
+    ActiveOrPending,
+}
+
+/// `@context.enrollments.where(user_id:).joins(:course_section)
+/// .order("course_sections.name")`, filtered, optionally to `types`.
+pub async fn course_enrollments_for_users(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    filter: EnrollmentFilter<'_>,
+    types: Option<&[String]>,
+) -> Result<Vec<Enrollment>, sqlx::Error> {
+    let (states, fixed) = match filter {
+        EnrollmentFilter::States(s) => (Some(s), "TRUE"),
+        EnrollmentFilter::AllActiveOrPending => (None, "e.workflow_state NOT IN ('rejected', 'completed', 'deleted')"),
+        EnrollmentFilter::ActiveOrPending => {
+            (None, "e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')")
+        }
+    };
+    sqlx::query_as(&format!(
+        "SELECT {ENROLLMENT_COLUMNS} FROM public.enrollments e
+         INNER JOIN public.course_sections s ON s.id = e.course_section_id
+         WHERE e.course_id = $1 AND e.workflow_state <> 'deleted' AND e.user_id = ANY($2)
+           AND ($3::text[] IS NULL OR e.workflow_state = ANY($3)) AND {fixed}
+           AND ($4::text[] IS NULL OR e.type = ANY($4))
+         ORDER BY s.name"
+    ))
+    .bind(course_id)
+    .bind(user_ids)
+    .bind(states)
+    .bind(types)
+    .fetch_all(pool)
+    .await
+}
+
+/// `user.not_ended_enrollments.all_student.where(course_id:)` for each
+/// user: an observer's observed student's enrollments.
+pub async fn not_ended_student_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<Enrollment>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {ENROLLMENT_COLUMNS} FROM public.enrollments e
+         WHERE e.course_id = $1 AND e.user_id = ANY($2)
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+         ORDER BY e.id"
+    ))
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `SisPseudonym.preload_enrollment_data`: per user, the course's first
+/// enrollment (by id) that names a SIS pseudonym.
+pub async fn enrollment_sis_pseudonyms(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (user_id) user_id, sis_pseudonym_id FROM public.enrollments
+         WHERE course_id = $1 AND workflow_state <> 'deleted' AND user_id = ANY($2)
+           AND sis_pseudonym_id IS NOT NULL
+         ORDER BY user_id, id",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct Section {
+    pub id: i64,
+    pub name: String,
+    pub course_id: i64,
+    pub nonxlist_course_id: Option<i64>,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub restrict_enrollments_to_section_dates: Option<bool>,
+    pub created_at: NaiveDateTime,
+    pub sis_source_id: Option<String>,
+    pub integration_id: Option<String>,
+    pub sis_batch_id: Option<i64>,
+    pub workflow_state: String,
+}
+
+const SECTION_COLUMNS: &str = "id, name, course_id, nonxlist_course_id, start_at, end_at,
+    restrict_enrollments_to_section_dates, created_at, sis_source_id, integration_id, sis_batch_id,
+    workflow_state";
+
+pub async fn sections(pool: &PgPool, ids: &[i64]) -> Result<Vec<Section>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {SECTION_COLUMNS} FROM public.course_sections WHERE id = ANY($1)"))
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// `course.active_course_sections.order(best_unicode_collation_key("name"), :id)`,
+/// optionally `search_by_attribute(:name, term)`.
+pub async fn active_sections(
+    pool: &PgPool,
+    course_id: i64,
+    search: Option<&str>,
+) -> Result<Vec<Section>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {SECTION_COLUMNS} FROM public.course_sections
+         WHERE course_id = $1 AND workflow_state = 'active'
+           AND ($2::text IS NULL OR LOWER(name) LIKE '%' || LOWER($2) || '%')
+         ORDER BY CAST(LOWER(replace(name, '\\', '\\\\')) AS bytea), id"
+    ))
+    .bind(course_id)
+    .bind(search)
+    .fetch_all(pool)
+    .await
+}
+
+/// Per section: `section.students.not_fake_student.count` (`total_students`)
+/// and `enrollments.not_fake.active_or_pending_by_date_ignoring_access.count`
+/// (`user_count`).
+pub async fn section_counts(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id,
+           (SELECT COUNT(*) FROM public.enrollments e JOIN public.users u ON u.id = e.user_id
+             WHERE e.course_section_id = s.id AND e.type = 'StudentEnrollment'
+               AND e.workflow_state NOT IN ('deleted', 'completed', 'rejected', 'inactive')),
+           (SELECT COUNT(*) FROM public.enrollments e JOIN public.enrollment_states st ON st.enrollment_id = e.id
+             WHERE e.course_section_id = s.id AND e.workflow_state <> 'deleted'
+               AND e.type <> 'StudentViewEnrollment'
+               AND st.state IN ('active', 'invited', 'pending_invited', 'pending_active'))
+         FROM public.course_sections s WHERE s.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct Course {
+    pub id: i64,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub sis_source_id: Option<String>,
+    pub integration_id: Option<String>,
+    pub workflow_state: String,
+    pub grading_standard_id: Option<i64>,
+    pub settings: Option<String>,
+}
+
+pub async fn courses(pool: &PgPool, ids: &[i64]) -> Result<Vec<Course>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, account_id, root_account_id, sis_source_id, integration_id, workflow_state,
+                grading_standard_id, settings
+         FROM public.courses WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct Account {
+    pub id: i64,
+    pub parent_account_id: Option<i64>,
+    pub sis_source_id: Option<String>,
+    pub allowed_services: Option<String>,
+    pub grading_standard_id: Option<i64>,
+    pub settings: Option<String>,
+}
+
+/// The accounts and every ancestor.
+pub async fn accounts_with_chain(pool: &PgPool, ids: &[i64]) -> Result<Vec<Account>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH RECURSIVE chain AS (
+           SELECT * FROM public.accounts WHERE id = ANY($1)
+           UNION SELECT a.* FROM public.accounts a JOIN chain c ON a.id = c.parent_account_id)
+         SELECT id, parent_account_id, sis_source_id, allowed_services, grading_standard_id, settings FROM chain",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn role_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as("SELECT id, name FROM public.roles WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct Score {
+    pub enrollment_id: i64,
+    pub current_score: Option<f64>,
+    pub final_score: Option<f64>,
+    pub unposted_current_score: Option<f64>,
+    pub unposted_final_score: Option<f64>,
+    pub override_score: Option<f64>,
+    pub current_points: Option<f64>,
+    pub unposted_current_points: Option<f64>,
+}
+
+/// The course scores (`Score.params_for_course`) of the enrollments.
+pub async fn course_scores(pool: &PgPool, enrollment_ids: &[i64]) -> Result<Vec<Score>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT enrollment_id, current_score::float8, final_score::float8, unposted_current_score::float8,
+                unposted_final_score::float8, override_score::float8, current_points::float8,
+                unposted_current_points::float8
+         FROM public.scores
+         WHERE enrollment_id = ANY($1) AND course_score AND workflow_state <> 'deleted'",
+    )
+    .bind(enrollment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active group memberships of `user_ids` in the course's active groups:
+/// `(user_id, group_id)` in membership id order.
+pub async fn course_group_memberships(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT gm.user_id, gm.group_id FROM public.group_memberships gm
+         JOIN public.groups g ON g.id = gm.group_id
+         WHERE g.context_type = 'Course' AND g.context_id = $1 AND g.workflow_state <> 'deleted'
+           AND gm.workflow_state = 'accepted' AND gm.user_id = ANY($2)
+         ORDER BY gm.id",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether any live tool could add a roster custom link
+/// (`CustomSidebarLinksHelper::TOOL_IDS`).
+pub async fn any_admin_analytics_tool(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM public.context_external_tools
+                        WHERE tool_id = 'admin-analytics' AND workflow_state <> 'deleted')",
+    )
+    .fetch_one(pool)
+    .await
+}
