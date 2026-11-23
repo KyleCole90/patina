@@ -1,0 +1,2389 @@
+//! Postgres rows and queries for the `discussions` route group and
+//! `canvas_serializers::discussion`: `discussion_topics`, `discussion_entries`,
+//! `discussion_topic_participants`, `discussion_entry_participants`,
+//! `discussion_topic_section_visibilities`, `discussion_topic_materialized_views`,
+//! `external_feeds`, `external_feed_entries`, `discussion_topic_insights`, and
+//! `discussion_topic_insight_entries`.
+
+use std::collections::HashMap;
+
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgPool};
+
+pub const TOPIC_COLS: &str = "\
+    id, title, message, context_id, context_type, type, user_id, workflow_state, \
+    last_reply_at, created_at, updated_at, delayed_post_at, posted_at, assignment_id, \
+    attachment_id, deleted_at, root_topic_id, could_be_locked, cloned_item_id, context_code, \
+    position, external_feed_id, editor_id, podcast_enabled, podcast_has_student_posts, \
+    require_initial_post, discussion_type, lock_at, pinned, locked, group_category_id, \
+    allow_rating, only_graders_can_rate, sort_by_rating, todo_date, is_section_specific, \
+    root_account_id, anonymous_state, is_anonymous_author, reply_to_entry_required_count, \
+    unlock_at, only_visible_to_overrides, summary_enabled, edited_at, sort_order, \
+    sort_order_locked, expanded, expanded_locked";
+
+pub const ENTRY_COLS: &str = "\
+    id, message, discussion_topic_id, user_id, parent_id, created_at, updated_at, \
+    attachment_id, workflow_state, deleted_at, editor_id, root_entry_id, depth, \
+    rating_count, rating_sum, root_account_id, is_anonymous_author, edited_at";
+
+#[derive(Clone, Debug, FromRow)]
+pub struct TopicRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub message: Option<String>,
+    pub context_id: i64,
+    pub context_type: String,
+    #[sqlx(rename = "type")]
+    pub kind: Option<String>,
+    pub user_id: Option<i64>,
+    pub workflow_state: String,
+    pub last_reply_at: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub delayed_post_at: Option<NaiveDateTime>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub assignment_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub root_topic_id: Option<i64>,
+    pub could_be_locked: bool,
+    pub cloned_item_id: Option<i64>,
+    pub context_code: Option<String>,
+    pub position: Option<i32>,
+    pub external_feed_id: Option<i64>,
+    pub editor_id: Option<i64>,
+    pub podcast_enabled: bool,
+    pub podcast_has_student_posts: bool,
+    pub require_initial_post: bool,
+    pub discussion_type: Option<String>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub pinned: bool,
+    pub locked: bool,
+    pub group_category_id: Option<i64>,
+    pub allow_rating: bool,
+    pub only_graders_can_rate: bool,
+    pub sort_by_rating: bool,
+    pub todo_date: Option<NaiveDateTime>,
+    pub is_section_specific: bool,
+    pub root_account_id: i64,
+    pub anonymous_state: Option<String>,
+    pub is_anonymous_author: bool,
+    pub reply_to_entry_required_count: i32,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+    pub summary_enabled: bool,
+    pub edited_at: Option<NaiveDateTime>,
+    pub sort_order: String,
+    pub sort_order_locked: bool,
+    pub expanded: bool,
+    pub expanded_locked: bool,
+}
+
+impl TopicRow {
+    pub fn is_announcement(&self) -> bool {
+        self.kind.as_deref() == Some("Announcement")
+    }
+
+    /// `DiscussionTopic#delayed_post_at` / `#unlock_at`
+    pub fn effective_delayed_post_at(&self) -> Option<NaiveDateTime> {
+        self.unlock_at.or(self.delayed_post_at)
+    }
+
+    /// `DiscussionTopic#published?` / `Announcement#published?`
+    pub fn published(&self) -> bool {
+        if self.is_announcement() {
+            return true;
+        }
+        self.workflow_state != "unpublished"
+    }
+
+    pub fn root_topic(&self) -> bool {
+        self.root_topic_id.is_none() && self.group_category_id.is_some()
+    }
+
+    pub fn anonymous(&self) -> bool {
+        self.anonymous_state.is_some()
+    }
+
+    pub fn effective_discussion_type(&self) -> &str {
+        self.discussion_type.as_deref().unwrap_or("not_threaded")
+    }
+
+    pub fn asset_string(&self) -> String {
+        if self.is_announcement() {
+            format!("announcement_{}", self.id)
+        } else {
+            format!("discussion_topic_{}", self.id)
+        }
+    }
+
+    pub fn effective_context_code(&self) -> String {
+        let prefix = match self.context_type.as_str() {
+            "Course" => "course",
+            "Group" => "group",
+            other => other,
+        };
+        format!("{prefix}_{}", self.context_id)
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct EntryRow {
+    pub id: i64,
+    pub message: Option<String>,
+    pub discussion_topic_id: Option<i64>,
+    pub user_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub attachment_id: Option<i64>,
+    pub workflow_state: Option<String>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub editor_id: Option<i64>,
+    pub root_entry_id: Option<i64>,
+    pub depth: Option<i32>,
+    pub rating_count: Option<i32>,
+    pub rating_sum: Option<i32>,
+    pub root_account_id: i64,
+    pub is_anonymous_author: bool,
+    pub edited_at: Option<NaiveDateTime>,
+}
+
+impl EntryRow {
+    pub fn deleted(&self) -> bool {
+        self.workflow_state.as_deref() == Some("deleted")
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct TopicParticipantRow {
+    pub id: i64,
+    pub discussion_topic_id: i64,
+    pub user_id: i64,
+    pub unread_entry_count: i32,
+    pub workflow_state: String,
+    pub subscribed: Option<bool>,
+    pub root_account_id: i64,
+    pub sort_order: String,
+    pub expanded: Option<bool>,
+    pub summary_enabled: bool,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct EntryParticipantRow {
+    pub id: i64,
+    pub discussion_entry_id: i64,
+    pub user_id: i64,
+    pub workflow_state: String,
+    pub forced_read_state: Option<bool>,
+    pub rating: Option<i32>,
+    pub root_account_id: i64,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct MaterializedViewRow {
+    pub discussion_topic_id: i64,
+    pub json_structure: Option<String>,
+    pub participants_array: Option<String>,
+    pub entry_ids_array: Option<String>,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ExternalFeedRow {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub title: Option<String>,
+    pub url: String,
+    pub header_match: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub verbosity: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GroupRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub workflow_state: String,
+    pub context_id: i64,
+    pub context_type: String,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub uuid: String,
+    pub group_category_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseExtraRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub uuid: Option<String>,
+    pub workflow_state: String,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub time_zone: Option<String>,
+    pub settings: Option<String>,
+    pub locale: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubAssignmentCheckpointRow {
+    pub id: i64,
+    pub parent_assignment_id: i64,
+    pub sub_assignment_tag: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct InsightRow {
+    pub id: i64,
+    pub discussion_topic_id: i64,
+    pub user_id: i64,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct InsightEntryRow {
+    pub id: i64,
+    pub discussion_topic_insight_id: i64,
+    pub discussion_entry_id: i64,
+    pub entry_workflow_state: Option<String>,
+    pub entry_user_id: Option<i64>,
+    pub version_message: Option<String>,
+    pub version_updated_at: NaiveDateTime,
+    pub user_short_name: Option<String>,
+    pub user_name: Option<String>,
+    pub ai_evaluation_text: String,
+    pub ai_evaluation_human_reviewer_id: Option<i64>,
+    pub ai_evaluation_human_feedback_liked: bool,
+    pub ai_evaluation_human_feedback_disliked: bool,
+    pub ai_evaluation_human_feedback_notes: String,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct RootTopicFieldsRow {
+    pub id: i64,
+    pub delayed_post_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+}
+
+// ---------------------------------------------------------------------------
+// Batch lookups for serializers
+// ---------------------------------------------------------------------------
+
+pub async fn topics_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<TopicRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let sql = format!("SELECT {TOPIC_COLS} FROM discussion_topics WHERE id = ANY($1)");
+    sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
+}
+
+pub async fn entries_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<EntryRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let sql = format!("SELECT {ENTRY_COLS} FROM discussion_entries WHERE id = ANY($1)");
+    sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
+}
+
+pub async fn root_topic_fields(pool: &PgPool, ids: &[i64]) -> Result<Vec<RootTopicFieldsRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, COALESCE(unlock_at, delayed_post_at) AS delayed_post_at, lock_at \
+         FROM discussion_topics WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn topic_participants_for_user(
+    pool: &PgPool,
+    topic_ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<TopicParticipantRow>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, discussion_topic_id, user_id, unread_entry_count, workflow_state, \
+                subscribed, root_account_id, sort_order, expanded, summary_enabled \
+         FROM discussion_topic_participants \
+         WHERE discussion_topic_id = ANY($1) AND user_id = $2",
+    )
+    .bind(topic_ids)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn entry_participants_for_user(
+    pool: &PgPool,
+    entry_ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<EntryParticipantRow>, sqlx::Error> {
+    if entry_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, discussion_entry_id, user_id, workflow_state, forced_read_state, \
+                rating, root_account_id \
+         FROM discussion_entry_participants \
+         WHERE discussion_entry_id = ANY($1) AND user_id = $2",
+    )
+    .bind(entry_ids)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn child_topics_for_roots(
+    pool: &PgPool,
+    root_ids: &[i64],
+) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
+    if root_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT root_topic_id, id, context_id \
+         FROM discussion_topics \
+         WHERE root_topic_id = ANY($1) AND workflow_state <> 'deleted' \
+         ORDER BY id ASC",
+    )
+    .bind(root_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn subentry_counts_by_topic(
+    pool: &PgPool,
+    topic_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT discussion_topic_id, COUNT(*)::bigint \
+         FROM discussion_entries \
+         WHERE discussion_topic_id = ANY($1) AND workflow_state <> 'deleted' \
+         GROUP BY discussion_topic_id",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn section_visibilities_for_topics(
+    pool: &PgPool,
+    topic_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT dtsv.discussion_topic_id, dtsv.course_section_id \
+         FROM discussion_topic_section_visibilities dtsv \
+         JOIN course_sections cs ON cs.id = dtsv.course_section_id \
+         WHERE dtsv.discussion_topic_id = ANY($1) \
+           AND dtsv.workflow_state <> 'deleted' \
+         ORDER BY dtsv.id ASC",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active-or-pending non-fake enrollment counts per section (matches
+/// `Enrollment.where(course_section_id:).not_fake.active_or_pending_by_date_ignoring_access.group(:course_section_id).count`).
+pub async fn section_user_counts(
+    pool: &PgPool,
+    section_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if section_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT e.course_section_id, COUNT(*)::bigint \
+         FROM enrollments e \
+         JOIN enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_section_id = ANY($1) \
+           AND e.type <> 'StudentViewEnrollment' \
+           AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active') \
+         GROUP BY e.course_section_id",
+    )
+    .bind(section_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `context.enrollments.not_fake.active_or_pending_by_date_ignoring_access.distinct.count(:user_id)`
+/// (when `distinct = true`, used by `discussion_topics_api_json`) or `.count` (when `distinct = false`,
+/// used by single-topic `discussion_topic_api_json`).
+pub async fn course_user_count(
+    pool: &PgPool,
+    course_id: i64,
+    distinct_users: bool,
+) -> Result<i64, sqlx::Error> {
+    let sql = if distinct_users {
+        "SELECT COUNT(DISTINCT e.user_id)::bigint \
+         FROM enrollments e \
+         JOIN enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 \
+           AND e.type <> 'StudentViewEnrollment' \
+           AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')"
+    } else {
+        "SELECT COUNT(*)::bigint \
+         FROM enrollments e \
+         JOIN enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 \
+           AND e.type <> 'StudentViewEnrollment' \
+           AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')"
+    };
+    sqlx::query_scalar(sql).bind(course_id).fetch_one(pool).await
+}
+
+/// Assignment IDs (or their sub-assignments) that have real student submissions
+/// (`Assignment.assignment_ids_with_submissions` + `assignment_ids_with_sub_assignment_submissions`).
+pub async fn assignment_ids_with_submissions(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT a.id \
+         FROM assignments a \
+         JOIN submissions s ON s.assignment_id = a.id \
+         WHERE a.id = ANY($1) \
+           AND s.workflow_state <> 'deleted' \
+           AND (s.submitted_at IS NOT NULL OR s.score IS NOT NULL OR s.grade IS NOT NULL \
+                OR s.workflow_state IN ('submitted', 'graded', 'pending_review')) \
+           AND EXISTS ( \
+               SELECT 1 FROM enrollments e \
+               WHERE e.course_id = a.context_id AND e.user_id = s.user_id \
+                 AND e.type = 'StudentEnrollment' \
+                 AND e.workflow_state <> 'deleted' \
+           ) \
+         UNION \
+         SELECT DISTINCT sub_a.parent_assignment_id \
+         FROM assignments sub_a \
+         JOIN submissions s ON s.assignment_id = sub_a.id \
+         WHERE sub_a.parent_assignment_id = ANY($1) \
+           AND sub_a.workflow_state <> 'deleted' \
+           AND s.workflow_state <> 'deleted' \
+           AND (s.submitted_at IS NOT NULL OR s.score IS NOT NULL OR s.grade IS NOT NULL \
+                OR s.workflow_state IN ('submitted', 'graded', 'pending_review')) \
+           AND EXISTS ( \
+               SELECT 1 FROM enrollments e \
+               WHERE e.course_id = sub_a.context_id AND e.user_id = s.user_id \
+                 AND e.type = 'StudentEnrollment' \
+                 AND e.workflow_state <> 'deleted' \
+           )",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Topic IDs (including root topics via their child topics) that have active
+/// entries by any real student enrolled in the topic's course (or group's course / group members).
+pub async fn topic_ids_with_student_entries(
+    pool: &PgPool,
+    topic_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT dt.id \
+         FROM discussion_topics dt \
+         JOIN discussion_entries de ON ( \
+             de.discussion_topic_id = dt.id \
+             OR de.discussion_topic_id IN ( \
+                 SELECT ct.id FROM discussion_topics ct \
+                 WHERE ct.root_topic_id = dt.id AND ct.workflow_state <> 'deleted' \
+             ) \
+         ) \
+         WHERE dt.id = ANY($1) \
+           AND de.workflow_state <> 'deleted' \
+           AND ( \
+               (dt.context_type = 'Course' AND EXISTS ( \
+                   SELECT 1 FROM enrollments e \
+                   WHERE e.course_id = dt.context_id \
+                     AND e.user_id = de.user_id \
+                     AND e.type = 'StudentEnrollment' \
+                     AND e.workflow_state <> 'deleted' \
+               )) \
+               OR (dt.context_type = 'Group' AND EXISTS ( \
+                   SELECT 1 FROM group_memberships gm \
+                   WHERE gm.group_id = dt.context_id \
+                     AND gm.user_id = de.user_id \
+                     AND gm.workflow_state <> 'deleted' \
+               )) \
+           )",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn topic_poster_ids(
+    pool: &PgPool,
+    topic_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT DISTINCT discussion_topic_id, user_id \
+         FROM discussion_entries \
+         WHERE discussion_topic_id = ANY($1) \
+           AND workflow_state <> 'deleted' \
+           AND user_id IS NOT NULL",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn topic_all_entry_user_ids(
+    pool: &PgPool,
+    topic_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT DISTINCT discussion_topic_id, user_id \
+         FROM discussion_entries \
+         WHERE discussion_topic_id = ANY($1) AND user_id IS NOT NULL",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_admin_user_ids(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT DISTINCT course_id, user_id \
+         FROM enrollments \
+         WHERE course_id = ANY($1) \
+           AND workflow_state = 'active' \
+           AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_active_group_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT gm.group_id \
+         FROM group_memberships gm \
+         JOIN groups g ON g.id = gm.group_id \
+         WHERE gm.user_id = $1 \
+           AND gm.workflow_state = 'accepted' \
+           AND g.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_observer_associated_ids(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT DISTINCT course_id, associated_user_id \
+         FROM enrollments \
+         WHERE user_id = $1 \
+           AND course_id = ANY($2) \
+           AND type = 'ObserverEnrollment' \
+           AND workflow_state = 'active' \
+           AND associated_user_id IS NOT NULL",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn sub_assignments_for_assignments(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<SubAssignmentCheckpointRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, parent_assignment_id, sub_assignment_tag, due_at \
+         FROM assignments \
+         WHERE parent_assignment_id = ANY($1) AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn groups_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<GroupRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, workflow_state, context_id, context_type, account_id, \
+                root_account_id, uuid, group_category_id \
+         FROM groups WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn courses_extra_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<CourseExtraRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, uuid, workflow_state, account_id, root_account_id, \
+                time_zone, settings, locale \
+         FROM courses WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// First active/non-deleted enrollment UUID for `@context_enrollment.feed_code` (`enrollment_<uuid>`).
+pub async fn context_enrollment_uuid(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT uuid FROM enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND workflow_state IN ('active', 'invited', 'completed', 'creation_pending') \
+           AND uuid IS NOT NULL \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map(|o| o.flatten())
+}
+
+/// Recent active replies for each root entry (up to 11 per root entry, newest first).
+pub async fn recent_replies_for_root_entries(
+    pool: &PgPool,
+    root_entry_ids: &[i64],
+) -> Result<Vec<EntryRow>, sqlx::Error> {
+    if root_entry_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let sql = format!(
+        "SELECT {ENTRY_COLS} FROM ( \
+            SELECT {ENTRY_COLS}, \
+                   ROW_NUMBER() OVER (PARTITION BY root_entry_id ORDER BY created_at DESC, id DESC) AS rn \
+            FROM discussion_entries \
+            WHERE root_entry_id = ANY($1) AND workflow_state <> 'deleted' \
+         ) sub WHERE rn <= 11 \
+         ORDER BY root_entry_id ASC, created_at DESC, id DESC"
+    );
+    sqlx::query_as(&sql).bind(root_entry_ids).fetch_all(pool).await
+}
+
+pub async fn topics_with_ungraded_overrides(
+    pool: &PgPool,
+    topic_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT discussion_topic_id \
+         FROM assignment_overrides \
+         WHERE discussion_topic_id = ANY($1) AND workflow_state = 'active'",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn topics_with_module_tags(
+    pool: &PgPool,
+    topic_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT content_id \
+         FROM content_tags \
+         WHERE content_type = 'DiscussionTopic' \
+           AND tag_type = 'context_module' \
+           AND workflow_state <> 'deleted' \
+           AND content_id = ANY($1)",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_is_blueprint_child(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM master_courses_child_subscriptions \
+            WHERE child_course_id = $1 AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn has_brand_overrides(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM brand_configs \
+            WHERE mobile_css_overrides IS NOT NULL OR mobile_js_overrides IS NOT NULL \
+         )",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Announcements API & Discussion Topics Index queries
+// ---------------------------------------------------------------------------
+
+pub struct AnnouncementsQuery<'a> {
+    pub course_ids: &'a [i64],
+    pub include_unpublished: bool,
+    pub active_only: bool,
+    pub latest_only: bool,
+    pub start_date: NaiveDateTime,
+    pub end_date: NaiveDateTime,
+    pub available_after: Option<NaiveDateTime>,
+    pub now: NaiveDateTime,
+    pub skip_section_filtering: bool,
+    pub viewer_id: i64,
+    pub visible_ungraded_topic_ids: &'a [i64],
+    pub full_course_observer_course_ids: &'a [i64],
+    pub user_and_observed_ids: &'a [i64],
+    pub limit: i64,
+    pub offset: i64,
+}
+
+/// `AnnouncementsApiController#index`: returns `(rows, total_count)` or page rows.
+/// We fetch `limit + 1` to check `has_more` if needed, plus total count for pagination `Link` headers.
+pub async fn list_announcements(
+    pool: &PgPool,
+    q: &AnnouncementsQuery<'_>,
+) -> Result<(Vec<TopicRow>, i64), sqlx::Error> {
+    if q.course_ids.is_empty() {
+        return Ok((vec![], 0));
+    }
+
+    let state_cond = if q.include_unpublished && !q.active_only {
+        "dt.workflow_state <> 'deleted'"
+    } else {
+        "dt.workflow_state = 'active' \
+         AND ((dt.unlock_at IS NULL AND dt.delayed_post_at IS NULL) \
+              OR (dt.unlock_at < $4 OR dt.delayed_post_at < $4))"
+    };
+
+    let avail_cond = if q.available_after.is_some() {
+        "AND (dt.lock_at IS NULL OR dt.lock_at > $5)"
+    } else {
+        ""
+    };
+
+    let vis_cond = if q.skip_section_filtering {
+        ""
+    } else {
+        "AND ( \
+            dt.context_id = ANY($6) \
+            OR (dt.is_section_specific = FALSE AND dt.id = ANY($7)) \
+            OR (dt.is_section_specific = TRUE AND EXISTS ( \
+                SELECT 1 FROM discussion_topic_section_visibilities dtsv \
+                WHERE dtsv.discussion_topic_id = dt.id \
+                  AND dtsv.workflow_state <> 'deleted' \
+                  AND EXISTS ( \
+                      SELECT 1 FROM enrollments e \
+                      WHERE e.user_id = ANY($8) \
+                        AND e.workflow_state IN ('active', 'invited', 'creation_pending') \
+                        AND e.course_section_id = dtsv.course_section_id \
+                  ) \
+            )) \
+         )"
+    };
+
+    let where_sql = format!(
+        "dt.type = 'Announcement' \
+         AND dt.context_type = 'Course' \
+         AND dt.context_id = ANY($1) \
+         AND {state_cond} \
+         AND COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) BETWEEN $2 AND $3 \
+         {avail_cond} \
+         {vis_cond}"
+    );
+
+    let (count_sql, select_sql) = if q.latest_only {
+        (
+            format!(
+                "SELECT COUNT(*)::bigint FROM ( \
+                    SELECT DISTINCT ON (dt.context_id) dt.id \
+                    FROM discussion_topics dt \
+                    WHERE {where_sql} \
+                    ORDER BY dt.context_id, COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) DESC \
+                 ) sub"
+            ),
+            format!(
+                "SELECT DISTINCT ON (dt.context_id) {TOPIC_COLS} \
+                 FROM discussion_topics dt \
+                 WHERE {where_sql} \
+                 ORDER BY dt.context_id, COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) DESC \
+                 LIMIT $9 OFFSET $10"
+            ),
+        )
+    } else {
+        (
+            format!("SELECT COUNT(*)::bigint FROM discussion_topics dt WHERE {where_sql}"),
+            format!(
+                "SELECT {TOPIC_COLS} \
+                 FROM discussion_topics dt \
+                 WHERE {where_sql} \
+                 ORDER BY COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) DESC \
+                 LIMIT $9 OFFSET $10"
+            ),
+        )
+    };
+
+    let total: i64 = sqlx::query_scalar(&count_sql)
+        .bind(q.course_ids)
+        .bind(q.start_date)
+        .bind(q.end_date)
+        .bind(q.now)
+        .bind(q.available_after)
+        .bind(q.full_course_observer_course_ids)
+        .bind(q.visible_ungraded_topic_ids)
+        .bind(q.user_and_observed_ids)
+        .fetch_one(pool)
+        .await?;
+
+    let rows: Vec<TopicRow> = sqlx::query_as(&select_sql)
+        .bind(q.course_ids)
+        .bind(q.start_date)
+        .bind(q.end_date)
+        .bind(q.now)
+        .bind(q.available_after)
+        .bind(q.full_course_observer_course_ids)
+        .bind(q.visible_ungraded_topic_ids)
+        .bind(q.user_and_observed_ids)
+        .bind(q.limit)
+        .bind(q.offset)
+        .fetch_all(pool)
+        .await?;
+
+    Ok((rows, total))
+}
+
+/// `User.observing_full_course(course).where(id: user).exists?`:
+/// An active observer enrollment in `course_id` with `associated_user_id IS NULL`.
+pub async fn user_is_observing_full_course(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT course_id FROM enrollments \
+         WHERE user_id = $1 AND course_id = ANY($2) \
+           AND type = 'ObserverEnrollment' \
+           AND workflow_state = 'active' \
+           AND associated_user_id IS NULL",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `UngradedDiscussionVisibleToStudentRepository.visibility_query` for `(user_ids, course_ids)`.
+pub async fn ungraded_discussion_topics_visible(
+    pool: &PgPool,
+    user_ids: &[i64],
+    course_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if user_ids.is_empty() || course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "( \
+            SELECT DISTINCT o.id \
+            FROM discussion_topics o \
+            JOIN enrollments e ON e.course_id = o.context_id AND o.context_type = 'Course' \
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+              AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+            LEFT JOIN content_tags t ON t.content_id = o.id AND t.content_type = 'DiscussionTopic' \
+              AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted' \
+            LEFT JOIN context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted' \
+            LEFT JOIN assignment_overrides ao ON m.id = ao.context_module_id AND ao.workflow_state = 'active' \
+            WHERE e.user_id = ANY($1) AND e.course_id = ANY($2) \
+              AND o.workflow_state NOT IN ('deleted', 'unpublished') \
+              AND o.only_visible_to_overrides = FALSE \
+              AND (m.id IS NULL OR (ao.context_module_id IS NULL AND m.workflow_state <> 'deleted')) \
+         ) \
+         UNION \
+         ( \
+            SELECT DISTINCT o.id \
+            FROM discussion_topics o \
+            JOIN enrollments e ON e.course_id = o.context_id AND o.context_type = 'Course' \
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+              AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+            LEFT JOIN content_tags t ON t.content_id = o.id AND t.content_type = 'DiscussionTopic' \
+              AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted' \
+            LEFT JOIN context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted' \
+            INNER JOIN assignment_overrides ao ON e.course_section_id = ao.set_id \
+              AND ao.set_type = 'CourseSection' \
+              AND (ao.discussion_topic_id = o.id OR m.id = ao.context_module_id) \
+              AND ao.workflow_state = 'active' \
+            WHERE e.user_id = ANY($1) AND e.course_id = ANY($2) \
+              AND o.workflow_state NOT IN ('deleted', 'unpublished') \
+              AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE) \
+              AND ao.unassign_item = FALSE \
+         ) \
+         EXCEPT \
+         ( \
+            SELECT DISTINCT o.id \
+            FROM discussion_topics o \
+            JOIN enrollments e ON e.course_id = o.context_id AND o.context_type = 'Course' \
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+              AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+            INNER JOIN assignment_overrides ao ON e.course_section_id = ao.set_id \
+              AND ao.set_type = 'CourseSection' AND ao.discussion_topic_id = o.id \
+              AND ao.workflow_state = 'active' \
+            WHERE e.user_id = ANY($1) AND e.course_id = ANY($2) \
+              AND o.workflow_state NOT IN ('deleted', 'unpublished') \
+              AND ao.unassign_item = TRUE \
+         ) \
+         UNION \
+         ( \
+            SELECT DISTINCT o.id \
+            FROM discussion_topics o \
+            JOIN enrollments e ON e.course_id = o.context_id AND o.context_type = 'Course' \
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+              AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+            LEFT JOIN content_tags t ON t.content_id = o.id AND t.content_type = 'DiscussionTopic' \
+              AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted' \
+            LEFT JOIN context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted' \
+            INNER JOIN assignment_overrides ao ON (ao.discussion_topic_id = o.id OR m.id = ao.context_module_id) \
+              AND ao.set_type = 'ADHOC' AND ao.workflow_state = 'active' \
+            INNER JOIN assignment_override_students aos ON ao.id = aos.assignment_override_id \
+              AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted' \
+            WHERE e.user_id = ANY($1) AND e.course_id = ANY($2) \
+              AND o.workflow_state NOT IN ('deleted', 'unpublished') \
+              AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE) \
+              AND ao.unassign_item = FALSE \
+         ) \
+         EXCEPT \
+         ( \
+            SELECT DISTINCT o.id \
+            FROM discussion_topics o \
+            JOIN enrollments e ON e.course_id = o.context_id AND o.context_type = 'Course' \
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+              AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+            INNER JOIN assignment_overrides ao ON o.id = ao.discussion_topic_id \
+              AND ao.set_type = 'ADHOC' AND ao.workflow_state = 'active' \
+            INNER JOIN assignment_override_students aos ON ao.id = aos.assignment_override_id \
+              AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted' \
+            WHERE e.user_id = ANY($1) AND e.course_id = ANY($2) \
+              AND o.workflow_state NOT IN ('deleted', 'unpublished') \
+              AND ao.unassign_item = TRUE \
+         ) \
+         UNION \
+         ( \
+            SELECT DISTINCT o.id \
+            FROM discussion_topics o \
+            JOIN enrollments e ON e.course_id = o.context_id AND o.context_type = 'Course' \
+              AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+              AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+            INNER JOIN assignment_overrides ao ON e.course_id = ao.set_id \
+              AND ao.set_type = 'Course' AND o.id = ao.discussion_topic_id \
+              AND ao.workflow_state = 'active' \
+            WHERE e.user_id = ANY($1) AND e.course_id = ANY($2) \
+              AND o.workflow_state NOT IN ('deleted', 'unpublished') \
+         )",
+    )
+    .bind(user_ids)
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Graded discussion topics visible to students via `assignment_overrides` / `assignments`.
+pub async fn graded_discussion_topics_visible(
+    pool: &PgPool,
+    user_ids: &[i64],
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT dt.id FROM discussion_topics dt \
+         JOIN assignments o ON o.id = dt.assignment_id \
+         WHERE dt.context_type = 'Course' AND dt.context_id = $2 \
+           AND dt.workflow_state <> 'deleted' \
+           AND o.id IN ( \
+               SELECT DISTINCT o2.id FROM assignments o2 \
+               JOIN enrollments e ON e.course_id = o2.context_id \
+                 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+                 AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+               LEFT JOIN content_tags t ON t.content_id = o2.id AND t.content_type = 'Assignment' \
+                 AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted' \
+               LEFT JOIN context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted' \
+               LEFT JOIN assignment_overrides ao ON m.id = ao.context_module_id AND ao.workflow_state = 'active' \
+               WHERE e.user_id = ANY($1) AND e.course_id = $2 \
+                 AND o2.workflow_state NOT IN ('deleted', 'unpublished') \
+                 AND o2.only_visible_to_overrides = FALSE \
+                 AND (m.id IS NULL OR (ao.context_module_id IS NULL AND m.workflow_state <> 'deleted')) \
+               UNION \
+               SELECT DISTINCT o2.id FROM assignments o2 \
+               JOIN enrollments e ON e.course_id = o2.context_id \
+                 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+                 AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+               INNER JOIN assignment_overrides ao ON e.course_section_id = ao.set_id \
+                 AND ao.set_type = 'CourseSection' AND ao.assignment_id = o2.id \
+                 AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE \
+               WHERE e.user_id = ANY($1) AND e.course_id = $2 \
+                 AND o2.workflow_state NOT IN ('deleted', 'unpublished') \
+               UNION \
+               SELECT DISTINCT o2.id FROM assignments o2 \
+               JOIN enrollments e ON e.course_id = o2.context_id \
+                 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+                 AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+               INNER JOIN assignment_overrides ao ON ao.assignment_id = o2.id \
+                 AND ao.set_type = 'ADHOC' AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE \
+               INNER JOIN assignment_override_students aos ON ao.id = aos.assignment_override_id \
+                 AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted' \
+               WHERE e.user_id = ANY($1) AND e.course_id = $2 \
+                 AND o2.workflow_state NOT IN ('deleted', 'unpublished') \
+               UNION \
+               SELECT DISTINCT o2.id FROM assignments o2 \
+               JOIN enrollments e ON e.course_id = o2.context_id \
+                 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+                 AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+               INNER JOIN assignment_overrides ao ON ao.assignment_id = o2.id \
+                 AND ao.set_type = 'Group' AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE \
+               INNER JOIN group_memberships gm ON gm.group_id = ao.set_id \
+                 AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted' \
+               WHERE e.user_id = ANY($1) AND e.course_id = $2 \
+                 AND o2.workflow_state NOT IN ('deleted', 'unpublished') \
+           )",
+    )
+    .bind(user_ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopicOrderBy {
+    Position,
+    RecentActivity,
+    Title,
+    PostedAt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinnedFilter {
+    Any,
+    Pinned,
+    Unpinned,
+}
+
+pub struct TopicsIndexQuery<'a> {
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub only_announcements: bool,
+    pub order_by: TopicOrderBy,
+    pub pinned: PinnedFilter,
+    pub filter_unread_for: Option<i64>,
+    pub restrict_announcement_dates_now: Option<NaiveDateTime>,
+    pub restrict_to_ids: Option<&'a [i64]>,
+    pub restrict_sections_for_user: Option<i64>,
+    pub group_course_visible_root_ids: Option<&'a [i64]>,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+pub async fn list_context_topics(
+    pool: &PgPool,
+    q: &TopicsIndexQuery<'_>,
+) -> Result<(Vec<TopicRow>, i64), sqlx::Error> {
+    let type_cond = if q.only_announcements {
+        "dt.type = 'Announcement'"
+    } else {
+        "dt.type IS NULL"
+    };
+    let pinned_cond = match q.pinned {
+        PinnedFilter::Any => "",
+        PinnedFilter::Pinned => "AND dt.pinned = TRUE",
+        PinnedFilter::Unpinned => "AND dt.pinned IS NOT TRUE",
+    };
+    let unread_join = if q.filter_unread_for.is_some() {
+        "LEFT OUTER JOIN discussion_topic_participants dtp \
+           ON dtp.discussion_topic_id = dt.id AND dtp.user_id = $3"
+    } else {
+        ""
+    };
+    let unread_cond = if q.filter_unread_for.is_some() {
+        "AND (dtp.id IS NULL OR dtp.workflow_state <> 'read' OR dtp.unread_entry_count > 0)"
+    } else {
+        ""
+    };
+    let ann_date_cond = if q.restrict_announcement_dates_now.is_some() {
+        "AND ((dt.unlock_at IS NULL AND dt.delayed_post_at IS NULL) OR (dt.unlock_at < $4 OR dt.delayed_post_at < $4)) \
+         AND (dt.lock_at IS NULL OR dt.lock_at > $4)"
+    } else {
+        ""
+    };
+    let ids_cond = if q.restrict_to_ids.is_some() {
+        "AND dt.id = ANY($5)"
+    } else {
+        ""
+    };
+    let sec_cond = if q.restrict_sections_for_user.is_some() {
+        "AND (dt.context_type <> 'Course' OR dt.is_section_specific = FALSE OR EXISTS ( \
+            SELECT 1 FROM discussion_topic_section_visibilities dtsv \
+            WHERE dtsv.discussion_topic_id = dt.id \
+              AND dtsv.workflow_state <> 'deleted' \
+              AND EXISTS ( \
+                  SELECT 1 FROM enrollments e \
+                  WHERE e.user_id = $6 \
+                    AND e.workflow_state IN ('active', 'invited', 'creation_pending') \
+                    AND e.course_section_id = dtsv.course_section_id \
+              ) \
+         ))"
+    } else {
+        ""
+    };
+    let group_root_cond = if q.group_course_visible_root_ids.is_some() {
+        "AND (dt.root_topic_id IS NULL OR dt.root_topic_id = ANY($7) OR dt.id = ANY($7))"
+    } else {
+        ""
+    };
+    let order_sql = match q.order_by {
+        TopicOrderBy::Position => {
+            "dt.position DESC, dt.created_at DESC, dt.id DESC"
+        }
+        TopicOrderBy::RecentActivity => {
+            "dt.last_reply_at DESC, dt.created_at DESC, dt.id DESC"
+        }
+        TopicOrderBy::Title => {
+            "LOWER(COALESCE(dt.title, '')) ASC, dt.position ASC, dt.created_at DESC, dt.id DESC"
+        }
+        TopicOrderBy::PostedAt => {
+            "COALESCE(dt.unlock_at, dt.delayed_post_at, dt.posted_at, dt.created_at) DESC, dt.created_at DESC, dt.id DESC"
+        }
+    };
+
+    let from_where = format!(
+        "FROM discussion_topics dt {unread_join} \
+         WHERE dt.context_type = $1 AND dt.context_id = $2 \
+           AND dt.workflow_state <> 'deleted' \
+           AND {type_cond} \
+           {pinned_cond} {unread_cond} {ann_date_cond} {ids_cond} {sec_cond} {group_root_cond}"
+    );
+
+    let count_sql = format!("SELECT COUNT(*)::bigint {from_where}");
+    let select_sql = format!(
+        "SELECT dt.id, dt.title, dt.message, dt.context_id, dt.context_type, dt.type, dt.user_id, \
+                dt.workflow_state, dt.last_reply_at, dt.created_at, dt.updated_at, dt.delayed_post_at, \
+                dt.posted_at, dt.assignment_id, dt.attachment_id, dt.deleted_at, dt.root_topic_id, \
+                dt.could_be_locked, dt.cloned_item_id, dt.context_code, dt.position, dt.external_feed_id, \
+                dt.editor_id, dt.podcast_enabled, dt.podcast_has_student_posts, dt.require_initial_post, \
+                dt.discussion_type, dt.lock_at, dt.pinned, dt.locked, dt.group_category_id, \
+                dt.allow_rating, dt.only_graders_can_rate, dt.sort_by_rating, dt.todo_date, \
+                dt.is_section_specific, dt.root_account_id, dt.anonymous_state, dt.is_anonymous_author, \
+                dt.reply_to_entry_required_count, dt.unlock_at, dt.only_visible_to_overrides, \
+                dt.summary_enabled, dt.edited_at, dt.sort_order, dt.sort_order_locked, \
+                dt.expanded, dt.expanded_locked \
+         {from_where} \
+         ORDER BY {order_sql} \
+         LIMIT $8 OFFSET $9"
+    );
+
+    let empty: &[i64] = &[];
+    let total: i64 = sqlx::query_scalar(&count_sql)
+        .bind(q.context_type)
+        .bind(q.context_id)
+        .bind(q.filter_unread_for.unwrap_or(0))
+        .bind(q.restrict_announcement_dates_now)
+        .bind(q.restrict_to_ids.unwrap_or(empty))
+        .bind(q.restrict_sections_for_user.unwrap_or(0))
+        .bind(q.group_course_visible_root_ids.unwrap_or(empty))
+        .fetch_one(pool)
+        .await?;
+
+    let rows: Vec<TopicRow> = sqlx::query_as(&select_sql)
+        .bind(q.context_type)
+        .bind(q.context_id)
+        .bind(q.filter_unread_for.unwrap_or(0))
+        .bind(q.restrict_announcement_dates_now)
+        .bind(q.restrict_to_ids.unwrap_or(empty))
+        .bind(q.restrict_sections_for_user.unwrap_or(0))
+        .bind(q.group_course_visible_root_ids.unwrap_or(empty))
+        .bind(q.limit)
+        .bind(q.offset)
+        .fetch_all(pool)
+        .await?;
+
+    Ok((rows, total))
+}
+
+// ---------------------------------------------------------------------------
+// Single topic & entries lookups
+// ---------------------------------------------------------------------------
+
+pub async fn find_topic(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    topic_id: i64,
+    active_only: bool,
+) -> Result<Option<TopicRow>, sqlx::Error> {
+    let active_cond = if active_only {
+        "AND workflow_state <> 'deleted'"
+    } else {
+        ""
+    };
+    let sql = format!(
+        "SELECT {TOPIC_COLS} FROM discussion_topics \
+         WHERE context_type = $1 AND context_id = $2 AND id = $3 {active_cond} LIMIT 1"
+    );
+    sqlx::query_as(&sql)
+        .bind(context_type)
+        .bind(context_id)
+        .bind(topic_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn list_root_entries(
+    pool: &PgPool,
+    topic_ids: &[i64],
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<EntryRow>, i64), sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok((vec![], 0));
+    }
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM discussion_entries \
+         WHERE discussion_topic_id = ANY($1) AND root_entry_id IS NULL AND workflow_state <> 'deleted'",
+    )
+    .bind(topic_ids)
+    .fetch_one(pool)
+    .await?;
+
+    let sql = format!(
+        "SELECT {ENTRY_COLS} FROM discussion_entries \
+         WHERE discussion_topic_id = ANY($1) AND root_entry_id IS NULL AND workflow_state <> 'deleted' \
+         ORDER BY created_at DESC, id DESC \
+         LIMIT $2 OFFSET $3"
+    );
+    let rows = sqlx::query_as(&sql)
+        .bind(topic_ids)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+    Ok((rows, total))
+}
+
+pub async fn find_root_entry_in_topics(
+    pool: &PgPool,
+    topic_ids: &[i64],
+    entry_id: i64,
+) -> Result<Option<EntryRow>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT {ENTRY_COLS} FROM discussion_entries \
+         WHERE discussion_topic_id = ANY($1) AND root_entry_id IS NULL \
+           AND workflow_state <> 'deleted' AND id = $2 LIMIT 1"
+    );
+    sqlx::query_as(&sql)
+        .bind(topic_ids)
+        .bind(entry_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn find_active_entry_in_topics(
+    pool: &PgPool,
+    topic_ids: &[i64],
+    entry_id: i64,
+) -> Result<Option<EntryRow>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!(
+        "SELECT {ENTRY_COLS} FROM discussion_entries \
+         WHERE discussion_topic_id = ANY($1) AND workflow_state <> 'deleted' AND id = $2 LIMIT 1"
+    );
+    sqlx::query_as(&sql)
+        .bind(topic_ids)
+        .bind(entry_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn find_entry_in_topic(
+    pool: &PgPool,
+    topic_id: i64,
+    entry_id: i64,
+) -> Result<Option<EntryRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {ENTRY_COLS} FROM discussion_entries \
+         WHERE discussion_topic_id = $1 AND id = $2 LIMIT 1"
+    );
+    sqlx::query_as(&sql)
+        .bind(topic_id)
+        .bind(entry_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn list_reply_entries(
+    pool: &PgPool,
+    root_entry_id: i64,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<EntryRow>, i64), sqlx::Error> {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM discussion_entries \
+         WHERE root_entry_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(root_entry_id)
+    .fetch_one(pool)
+    .await?;
+
+    let sql = format!(
+        "SELECT {ENTRY_COLS} FROM discussion_entries \
+         WHERE root_entry_id = $1 AND workflow_state <> 'deleted' \
+         ORDER BY created_at DESC, id DESC \
+         LIMIT $2 OFFSET $3"
+    );
+    let rows = sqlx::query_as(&sql)
+        .bind(root_entry_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?;
+    Ok((rows, total))
+}
+
+pub async fn list_topic_entries_by_ids(
+    pool: &PgPool,
+    topic_id: i64,
+    ids: &[i64],
+) -> Result<Vec<EntryRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let sql = format!(
+        "SELECT {ENTRY_COLS} FROM discussion_entries \
+         WHERE discussion_topic_id = $1 AND id = ANY($2) \
+         ORDER BY id ASC"
+    );
+    sqlx::query_as(&sql)
+        .bind(topic_id)
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn find_materialized_view(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<Option<MaterializedViewRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT discussion_topic_id, json_structure, participants_array, entry_ids_array, updated_at \
+         FROM discussion_topic_materialized_views \
+         WHERE discussion_topic_id = $1 LIMIT 1",
+    )
+    .bind(topic_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn all_topic_entries_ordered(
+    pool: &PgPool,
+    topic_id: i64,
+    sort_by_rating: bool,
+) -> Result<Vec<EntryRow>, sqlx::Error> {
+    let order = if sort_by_rating {
+        "COALESCE(parent_id, 0) ASC, COALESCE(rating_sum, 0) DESC, created_at ASC, id ASC"
+    } else {
+        "created_at ASC, id ASC"
+    };
+    let sql = format!(
+        "SELECT {ENTRY_COLS} FROM discussion_entries \
+         WHERE discussion_topic_id = $1 ORDER BY {order}"
+    );
+    sqlx::query_as(&sql).bind(topic_id).fetch_all(pool).await
+}
+
+pub async fn read_entry_ids(
+    pool: &PgPool,
+    entry_ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if entry_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT discussion_entry_id FROM discussion_entry_participants \
+         WHERE user_id = $1 AND discussion_entry_id = ANY($2) AND workflow_state = 'read'",
+    )
+    .bind(user_id)
+    .bind(entry_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn forced_read_state_entry_ids(
+    pool: &PgPool,
+    entry_ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if entry_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT discussion_entry_id FROM discussion_entry_participants \
+         WHERE user_id = $1 AND discussion_entry_id = ANY($2) AND forced_read_state = TRUE",
+    )
+    .bind(user_id)
+    .bind(entry_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn entry_ratings(
+    pool: &PgPool,
+    entry_ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<(i64, i32)>, sqlx::Error> {
+    if entry_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT discussion_entry_id, rating FROM discussion_entry_participants \
+         WHERE user_id = $1 AND discussion_entry_id = ANY($2) AND rating IS NOT NULL",
+    )
+    .bind(user_id)
+    .bind(entry_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn enrollment_states_for_users_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, String, String, Option<String>)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT e.user_id, e.type, e.workflow_state, es.state \
+         FROM enrollments e \
+         LEFT JOIN enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = ANY($2)",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Read state / subscription / rating writes
+// ---------------------------------------------------------------------------
+
+pub async fn update_stream_item_read_state(
+    pool: &PgPool,
+    asset_type: &str,
+    asset_id: i64,
+    user_id: i64,
+    new_state: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE stream_item_instances sii \
+         SET workflow_state = $1 \
+         FROM stream_items si \
+         WHERE sii.stream_item_id = si.id \
+           AND si.asset_type = $2 AND si.asset_id = $3 \
+           AND sii.user_id = $4",
+    )
+    .bind(new_state)
+    .bind(asset_type)
+    .bind(asset_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn has_context_module_tag(
+    pool: &PgPool,
+    topic_id: i64,
+    assignment_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM content_tags \
+            WHERE tag_type = 'context_module' AND workflow_state <> 'deleted' \
+              AND ((content_type = 'DiscussionTopic' AND content_id = $1) \
+                   OR ($2::bigint IS NOT NULL AND content_type = 'Assignment' AND content_id = $2)) \
+         )",
+    )
+    .bind(topic_id)
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub struct TopicParticipantUpsert<'a> {
+    pub topic_id: i64,
+    pub user_id: i64,
+    pub root_account_id: i64,
+    pub default_unread_count: i32,
+    pub default_subscribed: bool,
+    pub summary_enabled: bool,
+    pub new_state: Option<&'a str>,
+    pub offset: i32,
+    pub new_count: Option<i32>,
+    pub subscribed: Option<bool>,
+    pub now: NaiveDateTime,
+}
+
+pub async fn upsert_topic_participant(
+    pool: &PgPool,
+    u: &TopicParticipantUpsert<'_>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let existing: Option<(i64, i32, String, Option<bool>)> = sqlx::query_as(
+        "SELECT id, unread_entry_count, workflow_state, subscribed \
+         FROM discussion_topic_participants \
+         WHERE discussion_topic_id = $1 AND user_id = $2 FOR UPDATE",
+    )
+    .bind(u.topic_id)
+    .bind(u.user_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some((id, mut count, mut state, mut sub)) = existing {
+        if let Some(ns) = u.new_state {
+            state = ns.to_string();
+        }
+        if u.offset != 0 {
+            count += u.offset;
+        }
+        if let Some(nc) = u.new_count {
+            count = nc;
+        }
+        if count < 0 {
+            count = 0;
+        }
+        if let Some(s) = u.subscribed {
+            sub = Some(s);
+        }
+        sqlx::query(
+            "UPDATE discussion_topic_participants \
+             SET workflow_state = $1, unread_entry_count = $2, subscribed = $3, updated_at = $4 \
+             WHERE id = $5",
+        )
+        .bind(&state)
+        .bind(count)
+        .bind(sub)
+        .bind(u.now)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        let state = u.new_state.unwrap_or("unread");
+        let mut count = u.new_count.unwrap_or(u.default_unread_count + u.offset);
+        if count < 0 {
+            count = 0;
+        }
+        let sub = u.subscribed.unwrap_or(u.default_subscribed);
+        sqlx::query(
+            "INSERT INTO discussion_topic_participants \
+             (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
+              root_account_id, created_at, updated_at, sort_order, summary_enabled, \
+              show_pinned_entries, has_unread_pinned_entry) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7, 'inherit', $8, FALSE, FALSE)",
+        )
+        .bind(u.topic_id)
+        .bind(u.user_id)
+        .bind(count)
+        .bind(state)
+        .bind(sub)
+        .bind(u.root_account_id)
+        .bind(u.now)
+        .bind(u.summary_enabled)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Upserts one `discussion_entry_participants` row for `mark_entry_read` / `mark_entry_unread`.
+/// Returns `true` if the row was inserted or updated.
+pub async fn upsert_entry_read_state(
+    pool: &PgPool,
+    entry_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    new_state: &str,
+    forced: Option<bool>,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let read_at = (new_state == "read").then_some(now);
+    let res = if let Some(f) = forced {
+        sqlx::query(
+            "INSERT INTO discussion_entry_participants \
+             (discussion_entry_id, user_id, root_account_id, workflow_state, read_at, forced_read_state, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7) \
+             ON CONFLICT (discussion_entry_id, user_id) \
+             DO UPDATE SET workflow_state = EXCLUDED.workflow_state, \
+                           read_at = EXCLUDED.read_at, \
+                           forced_read_state = EXCLUDED.forced_read_state, \
+                           updated_at = EXCLUDED.updated_at \
+             WHERE (discussion_entry_participants.workflow_state, discussion_entry_participants.forced_read_state) \
+                   IS DISTINCT FROM (EXCLUDED.workflow_state, EXCLUDED.forced_read_state)",
+        )
+        .bind(entry_id)
+        .bind(user_id)
+        .bind(root_account_id)
+        .bind(new_state)
+        .bind(read_at)
+        .bind(f)
+        .bind(now)
+        .execute(pool)
+        .await?
+    } else {
+        sqlx::query(
+            "INSERT INTO discussion_entry_participants \
+             (discussion_entry_id, user_id, root_account_id, workflow_state, read_at, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6) \
+             ON CONFLICT (discussion_entry_id, user_id) \
+             DO UPDATE SET workflow_state = EXCLUDED.workflow_state, \
+                           read_at = EXCLUDED.read_at, \
+                           updated_at = EXCLUDED.updated_at \
+             WHERE discussion_entry_participants.workflow_state IS DISTINCT FROM EXCLUDED.workflow_state",
+        )
+        .bind(entry_id)
+        .bind(user_id)
+        .bind(root_account_id)
+        .bind(new_state)
+        .bind(read_at)
+        .bind(now)
+        .execute(pool)
+        .await?
+    };
+    Ok(res.rows_affected() > 0)
+}
+
+pub async fn bulk_mark_topic_entries_read_state(
+    pool: &PgPool,
+    topic_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    new_state: &str,
+    forced: Option<bool>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if new_state == "unread" && forced.is_none() {
+        sqlx::query(
+            "UPDATE discussion_entry_participants \
+             SET workflow_state = 'unread', updated_at = $1 \
+             WHERE user_id = $2 \
+               AND discussion_entry_id IN (SELECT id FROM discussion_entries WHERE discussion_topic_id = $3) \
+               AND workflow_state <> 'unread'",
+        )
+        .bind(now)
+        .bind(user_id)
+        .bind(topic_id)
+        .execute(pool)
+        .await?;
+        return Ok(());
+    }
+    let read_at = (new_state == "read").then_some(now);
+    if let Some(f) = forced {
+        sqlx::query(
+            "INSERT INTO discussion_entry_participants \
+             (discussion_entry_id, user_id, root_account_id, workflow_state, read_at, forced_read_state, created_at, updated_at) \
+             SELECT id, $2, $3, $4, $5, $6, $7, $7 \
+             FROM discussion_entries \
+             WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted' \
+             ON CONFLICT (discussion_entry_id, user_id) \
+             DO UPDATE SET workflow_state = EXCLUDED.workflow_state, \
+                           read_at = EXCLUDED.read_at, \
+                           forced_read_state = EXCLUDED.forced_read_state, \
+                           updated_at = EXCLUDED.updated_at \
+             WHERE (discussion_entry_participants.workflow_state, discussion_entry_participants.forced_read_state) \
+                   IS DISTINCT FROM (EXCLUDED.workflow_state, EXCLUDED.forced_read_state)",
+        )
+        .bind(topic_id)
+        .bind(user_id)
+        .bind(root_account_id)
+        .bind(new_state)
+        .bind(read_at)
+        .bind(f)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO discussion_entry_participants \
+             (discussion_entry_id, user_id, root_account_id, workflow_state, read_at, created_at, updated_at) \
+             SELECT id, $2, $3, $4, $5, $6, $6 \
+             FROM discussion_entries \
+             WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted' \
+             ON CONFLICT (discussion_entry_id, user_id) \
+             DO UPDATE SET workflow_state = EXCLUDED.workflow_state, \
+                           read_at = EXCLUDED.read_at, \
+                           updated_at = EXCLUDED.updated_at \
+             WHERE discussion_entry_participants.workflow_state IS DISTINCT FROM EXCLUDED.workflow_state",
+        )
+        .bind(topic_id)
+        .bind(user_id)
+        .bind(root_account_id)
+        .bind(new_state)
+        .bind(read_at)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// `DiscussionEntry#change_rating`. Updates `discussion_entry_participants` and
+/// `discussion_entries.rating_count` / `rating_sum`. Returns `true` if rating changed.
+pub async fn change_entry_rating(
+    pool: &PgPool,
+    entry_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    new_rating: i32,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // Lock entry row like `lock!` in Ruby
+    let _locked: Option<(i64,)> =
+        sqlx::query_as("SELECT id FROM discussion_entries WHERE id = $1 FOR UPDATE")
+            .bind(entry_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let old_rating: Option<i32> = sqlx::query_scalar(
+        "SELECT rating FROM discussion_entry_participants \
+         WHERE discussion_entry_id = $1 AND user_id = $2",
+    )
+    .bind(entry_id)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .flatten();
+
+    if old_rating == Some(new_rating) {
+        tx.rollback().await?;
+        return Ok(false);
+    }
+
+    sqlx::query(
+        "INSERT INTO discussion_entry_participants \
+         (discussion_entry_id, user_id, root_account_id, workflow_state, rating, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'unread', $4, $5, $5) \
+         ON CONFLICT (discussion_entry_id, user_id) \
+         DO UPDATE SET rating = EXCLUDED.rating, updated_at = EXCLUDED.updated_at",
+    )
+    .bind(entry_id)
+    .bind(user_id)
+    .bind(root_account_id)
+    .bind(new_rating)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    let count_delta: i32 = 1 - if old_rating.is_some() { 1 } else { 0 };
+    let sum_delta: i32 = new_rating - old_rating.unwrap_or(0);
+    sqlx::query(
+        "UPDATE discussion_entries \
+         SET rating_count = COALESCE(rating_count, 0) + $1, \
+             rating_sum = COALESCE(rating_sum, 0) + $2 \
+         WHERE id = $3",
+    )
+    .bind(count_delta)
+    .bind(sum_delta)
+    .bind(entry_id)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
+// ---------------------------------------------------------------------------
+// External feeds
+// ---------------------------------------------------------------------------
+
+pub async fn list_external_feeds(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<ExternalFeedRow>, i64), sqlx::Error> {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM external_feeds WHERE context_type = $1 AND context_id = $2",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_one(pool)
+    .await?;
+
+    let rows: Vec<ExternalFeedRow> = sqlx::query_as(
+        "SELECT id, user_id, context_id, context_type, title, url, header_match, \
+                created_at, updated_at, verbosity \
+         FROM external_feeds \
+         WHERE context_type = $1 AND context_id = $2 \
+         ORDER BY id ASC LIMIT $3 OFFSET $4",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok((rows, total))
+}
+
+pub async fn external_feed_entries_counts(
+    pool: &PgPool,
+    feed_ids: &[i64],
+) -> Result<HashMap<i64, i64>, sqlx::Error> {
+    if feed_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT external_feed_id, COUNT(*)::bigint \
+         FROM external_feed_entries \
+         WHERE external_feed_id = ANY($1) \
+         GROUP BY external_feed_id",
+    )
+    .bind(feed_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn find_external_feed(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    feed_id: i64,
+) -> Result<Option<ExternalFeedRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, context_id, context_type, title, url, header_match, \
+                created_at, updated_at, verbosity \
+         FROM external_feeds \
+         WHERE context_type = $1 AND context_id = $2 AND id = $3 LIMIT 1",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(feed_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn external_feed_duplicate_exists(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    url: &str,
+    verbosity: &str,
+    header_match: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM external_feeds \
+            WHERE context_type = $1 AND context_id = $2 \
+              AND url = $3 AND verbosity = $4 \
+              AND header_match IS NOT DISTINCT FROM $5 \
+         )",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(url)
+    .bind(verbosity)
+    .bind(header_match)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn create_external_feed(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    user_id: i64,
+    url: &str,
+    header_match: Option<&str>,
+    verbosity: &str,
+    now: NaiveDateTime,
+) -> Result<ExternalFeedRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO external_feeds \
+         (user_id, context_id, context_type, consecutive_failures, refresh_at, url, \
+          header_match, verbosity, created_at, updated_at) \
+         VALUES ($1, $2, $3, 0, $7, $4, $5, $6, $7, $7) \
+         RETURNING id, user_id, context_id, context_type, title, url, header_match, \
+                   created_at, updated_at, verbosity",
+    )
+    .bind(user_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(url)
+    .bind(header_match)
+    .bind(verbosity)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn destroy_external_feed(
+    pool: &PgPool,
+    feed_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let entries_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM external_feed_entries WHERE external_feed_id = $1",
+    )
+    .bind(feed_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM external_feed_entries WHERE external_feed_id = $1")
+        .bind(feed_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("UPDATE discussion_topics SET external_feed_id = NULL WHERE external_feed_id = $1")
+        .bind(feed_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM external_feeds WHERE id = $1")
+        .bind(feed_id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(entries_count)
+}
+
+// ---------------------------------------------------------------------------
+// Insights
+// ---------------------------------------------------------------------------
+
+pub async fn latest_insight(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<Option<InsightRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, discussion_topic_id, user_id, workflow_state, created_at \
+         FROM discussion_topic_insights \
+         WHERE discussion_topic_id = $1 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(topic_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn processed_insight_entries(
+    pool: &PgPool,
+    topic_id: i64,
+    insight_id: i64,
+    locale: &str,
+) -> Result<Vec<InsightEntryRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (ie.discussion_entry_id) \
+                ie.id, ie.discussion_topic_insight_id, ie.discussion_entry_id, \
+                de.workflow_state AS entry_workflow_state, \
+                de.user_id AS entry_user_id, \
+                dev.message AS version_message, \
+                dev.updated_at AS version_updated_at, \
+                u.short_name AS user_short_name, \
+                u.name AS user_name, \
+                ie.ai_evaluation::text AS ai_evaluation_text, \
+                ie.ai_evaluation_human_reviewer_id, \
+                ie.ai_evaluation_human_feedback_liked, \
+                ie.ai_evaluation_human_feedback_disliked, \
+                ie.ai_evaluation_human_feedback_notes \
+         FROM discussion_topic_insight_entries ie \
+         JOIN discussion_entries de ON de.id = ie.discussion_entry_id \
+         JOIN discussion_entry_versions dev ON dev.id = ie.discussion_entry_version_id \
+         LEFT JOIN users u ON u.id = de.user_id \
+         WHERE ie.discussion_topic_id = $1 \
+           AND ie.locale = $2 \
+           AND (de.workflow_state <> 'deleted' OR ie.discussion_topic_insight_id = $3) \
+         ORDER BY ie.discussion_entry_id ASC, ie.created_at DESC",
+    )
+    .bind(topic_id)
+    .bind(locale)
+    .bind(insight_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn topic_student_root_entries_count(
+    pool: &PgPool,
+    topic_id: i64,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint \
+         FROM discussion_entries de \
+         WHERE de.discussion_topic_id = $1 \
+           AND de.parent_id IS NULL \
+           AND de.workflow_state <> 'deleted' \
+           AND EXISTS ( \
+               SELECT 1 FROM enrollments e \
+               WHERE e.course_id = $2 AND e.user_id = de.user_id \
+                 AND e.workflow_state = 'active' AND e.type = 'StudentEnrollment' \
+           )",
+    )
+    .bind(topic_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Writes for entries, topics, reorder, destroy
+// ---------------------------------------------------------------------------
+
+pub async fn update_entry_message(
+    pool: &PgPool,
+    entry_id: i64,
+    topic_id: i64,
+    editor_id: i64,
+    root_account_id: i64,
+    old_message: Option<&str>,
+    old_updated_at: NaiveDateTime,
+    new_message: Option<&str>,
+    remove_attachment: bool,
+    now: NaiveDateTime,
+) -> Result<EntryRow, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let message_changed = old_message != new_message;
+
+    let sql = format!(
+        "UPDATE discussion_entries \
+         SET message = COALESCE($1, message), \
+             editor_id = $2, \
+             attachment_id = CASE WHEN $3 THEN NULL ELSE attachment_id END, \
+             edited_at = CASE WHEN $4 THEN $5 ELSE edited_at END, \
+             updated_at = $5 \
+         WHERE id = $6 \
+         RETURNING {ENTRY_COLS}"
+    );
+    let updated: EntryRow = sqlx::query_as(&sql)
+        .bind(new_message)
+        .bind(editor_id)
+        .bind(remove_attachment)
+        .bind(message_changed)
+        .bind(now)
+        .bind(entry_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    if message_changed {
+        let max_ver: Option<i64> = sqlx::query_scalar(
+            "SELECT MAX(version) FROM discussion_entry_versions WHERE discussion_entry_id = $1",
+        )
+        .bind(entry_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let mut next_ver = max_ver.unwrap_or(0);
+        if max_ver.is_none() && old_message.is_some() {
+            next_ver = 1;
+            sqlx::query(
+                "INSERT INTO discussion_entry_versions \
+                 (discussion_entry_id, root_account_id, user_id, version, message, created_at, updated_at) \
+                 VALUES ($1, $2, $3, 1, $4, $5, $5)",
+            )
+            .bind(entry_id)
+            .bind(root_account_id)
+            .bind(editor_id)
+            .bind(old_message)
+            .bind(old_updated_at)
+            .execute(&mut *tx)
+            .await?;
+        }
+        sqlx::query(
+            "INSERT INTO discussion_entry_versions \
+             (discussion_entry_id, root_account_id, user_id, version, message, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6)",
+        )
+        .bind(entry_id)
+        .bind(root_account_id)
+        .bind(editor_id)
+        .bind(next_ver + 1)
+        .bind(updated.message.as_deref())
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    // Touch discussion topic (and root topic if any) so materialized view knows it's stale
+    sqlx::query("UPDATE discussion_topics SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(topic_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(updated)
+}
+
+pub async fn soft_delete_entry(
+    pool: &PgPool,
+    entry_id: i64,
+    topic_id: i64,
+    editor_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE discussion_entries \
+         SET workflow_state = 'deleted', deleted_at = $1, editor_id = $2, updated_at = $1 \
+         WHERE id = $3",
+    )
+    .bind(now)
+    .bind(editor_id)
+    .bind(entry_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // Decrement unread_entry_count for topic participants who hadn't read this entry
+    sqlx::query(
+        "UPDATE discussion_topic_participants \
+         SET unread_entry_count = GREATEST(unread_entry_count - 1, 0), updated_at = $1 \
+         WHERE discussion_topic_id = $2 \
+           AND user_id NOT IN ( \
+               SELECT user_id FROM discussion_entry_participants \
+               WHERE discussion_entry_id = $3 AND workflow_state = 'read' \
+           )",
+    )
+    .bind(now)
+    .bind(topic_id)
+    .bind(entry_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE discussion_topics SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(topic_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(())
+}
+
+/// Soft-deletes a non-graded, non-child-having topic cleanly (`DiscussionTopic#destroy`).
+pub async fn soft_delete_topic(
+    pool: &PgPool,
+    topic_id: i64,
+    now: NaiveDateTime,
+) -> Result<TopicRow, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE content_tags SET workflow_state = 'deleted', updated_at = $1 \
+         WHERE content_type = 'DiscussionTopic' AND content_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(now)
+    .bind(topic_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE discussion_topic_section_visibilities SET workflow_state = 'deleted', updated_at = $1 \
+         WHERE discussion_topic_id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(now)
+    .bind(topic_id)
+    .execute(&mut *tx)
+    .await?;
+
+    let sql = format!(
+        "UPDATE discussion_topics \
+         SET workflow_state = 'deleted', deleted_at = $1, updated_at = $1 \
+         WHERE id = $2 RETURNING {TOPIC_COLS}"
+    );
+    let row: TopicRow = sqlx::query_as(&sql)
+        .bind(now)
+        .bind(topic_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub async fn reorder_pinned_topics(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    order_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<Option<Vec<i64>>, sqlx::Error> {
+    let existing: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM discussion_topics \
+         WHERE context_type = $1 AND context_id = $2 \
+           AND workflow_state <> 'deleted' AND type IS NULL AND pinned = TRUE \
+           AND id = ANY($3)",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(order_ids)
+    .fetch_all(pool)
+    .await?;
+
+    if existing.len() != order_ids.len() {
+        return Ok(None);
+    }
+
+    let mut tx = pool.begin().await?;
+    for (idx, id) in order_ids.iter().enumerate() {
+        sqlx::query("UPDATE discussion_topics SET position = $1, updated_at = $2 WHERE id = $3")
+            .bind((idx + 1) as i32)
+            .bind(now)
+            .bind(*id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+
+    let new_order: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM discussion_topics \
+         WHERE context_type = $1 AND context_id = $2 \
+           AND workflow_state <> 'deleted' AND type IS NULL AND pinned = TRUE \
+         ORDER BY position ASC, created_at DESC, id DESC",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(Some(new_order))
+}
+
+pub async fn any_active_notifications(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM notifications)")
+        .fetch_one(pool)
+        .await
+}
+
+/// Checks if a topic has any child topics or stream items or smart search triggers
+/// that need Ruby callbacks on delete.
+pub async fn topic_has_child_topics(pool: &PgPool, topic_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM discussion_topics WHERE root_topic_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_has_active_observers(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM enrollments \
+            WHERE course_id = $1 AND workflow_state = 'active' \
+              AND type = 'ObserverEnrollment' AND associated_user_id IS NOT NULL \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_name_by_id(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}
+
+/// Check if an account/course has any active external tools or LTI asset processors on discussions.
+pub async fn max_pinned_position(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    is_announcement: bool,
+) -> Result<i32, sqlx::Error> {
+    let pos: Option<i32> = if is_announcement {
+        sqlx::query_scalar(
+            "SELECT MAX(position) FROM discussion_topics \
+             WHERE context_type = $1 AND context_id = $2 AND type = 'Announcement'",
+        )
+        .bind(context_type)
+        .bind(context_id)
+        .fetch_one(pool)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT MAX(position) FROM discussion_topics \
+             WHERE context_type = $1 AND context_id = $2 AND pinned = TRUE",
+        )
+        .bind(context_type)
+        .bind(context_id)
+        .fetch_one(pool)
+        .await?
+    };
+    Ok(pos.unwrap_or(0))
+}
