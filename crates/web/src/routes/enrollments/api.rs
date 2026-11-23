@@ -247,6 +247,40 @@ async fn render_enrollments_json(
         .cloned()
         .collect();
 
+    let mut fgo_flags: HashMap<i64, bool> = HashMap::new();
+    let fgo_cids: Vec<i64> = rows
+        .courses
+        .iter()
+        .filter(|(_, c)| c.settings.truthy("allow_final_grade_override"))
+        .map(|(&cid, _)| cid)
+        .collect();
+    if !fgo_cids.is_empty() {
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("no site admin"))?
+            .id;
+        let fenv = canvas_flags::Env {
+            pool,
+            registry: &call.ctx.app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(call.ctx.domain_root_account.id),
+            local: call.ctx.app.test_mode,
+        };
+        for cid in fgo_cids {
+            let on = if let Some(t) = canvas_flags::Target::load(
+                &fenv,
+                canvas_db::feature_flags::ContextRef::Course(cid),
+            )
+            .await?
+            {
+                fenv.feature_enabled(&t, "final_grades_override").await?
+            } else {
+                false
+            };
+            fgo_flags.insert(cid, on);
+        }
+    }
+
     Perm::load(call, &rows.policy_scope(me, call.ctx.domain_root_account.id))
         .await?
         .ask(|p| {
@@ -257,8 +291,16 @@ async fn render_enrollments_json(
                     let e = &rows.enrollments[&eid];
                     let opts = Opts { user: e.user_id, sis_pseudonym: None };
                     let tstate = temp_states.get(&eid).map(String::as_str);
-                    let mut base =
-                        v.enrollment_json_ext(eid, includes, &[], &opts, context_course_id, tstate)?;
+                    let fgo_on = Some(fgo_flags.get(&e.course_id).copied().unwrap_or(false));
+                    let mut base = v.enrollment_json_ext(
+                        eid,
+                        includes,
+                        &[],
+                        &opts,
+                        context_course_id,
+                        tstate,
+                        fgo_on,
+                    )?;
                     if include_providers {
                         if let Some(pid) = e.temporary_enrollment_source_user_id {
                             if let Some(prov) = rows.users.get(&pid) {
