@@ -2151,7 +2151,7 @@ async fn validate_create_context(
         } else if group.context_type == "Account" {
             let a = inbox_store::find_account(pool, group.context_id).await?;
             (
-                a.map(|a| a.root_account_id.unwrap_or(a.id)),
+                a.map(|a| a.root_account_id.filter(|&id| id != 0).unwrap_or(a.id)),
                 Some(format!("account_{}", group.context_id)),
             )
         } else {
@@ -2165,7 +2165,7 @@ async fn validate_create_context(
         let Some(acc) = inbox_store::find_account(pool, aid).await? else {
             return Ok(Err(render_error(call, "context_code", "invalid", StatusCode::BAD_REQUEST)));
         };
-        if acc.root_account_id.is_some() {
+        if acc.root_account_id != Some(0) {
             return Ok(Err(render_error(call, "context_code", "invalid", StatusCode::BAD_REQUEST)));
         }
         let sub_accounts = inbox_store::user_associated_sub_accounts(pool, me, aid).await?;

@@ -2229,6 +2229,7 @@ async fn build_matching_contexts(
 
     // Sort: when search present -> (state_rank, type_rank, ICU(name), id); else (ICU(name), id)
     if result.len() > 1 {
+        result.sort_by_key(|e| e.id);
         let names: Vec<String> = result.iter().map(|e| e.name.clone()).collect();
         let icu_order = inbox_store::icu_sort_order(pool, &names).await?;
         let mut icu_rank = vec![0usize; result.len()];
