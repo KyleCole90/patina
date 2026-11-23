@@ -269,7 +269,7 @@ async fn course_outcomes_page(req: Req, raw_course: String) -> Result<Response, 
         &req,
         "Course",
         course_id,
-        &ctx.course.name,
+        ctx.course.name.as_deref().unwrap_or("ROOT"),
         ctx.course.root_account_id,
     )
     .await?;
@@ -404,7 +404,7 @@ async fn account_outcomes_page(req: Req, raw_account: String) -> Result<Response
         &req,
         "Account",
         account_id,
-        &ctx.account.name,
+        ctx.account.name.as_deref().unwrap_or("ROOT"),
         root_acct_id,
     )
     .await?;
@@ -544,7 +544,7 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
         &req,
         "Course",
         course_id,
-        &ctx.course.name,
+        ctx.course.name.as_deref().unwrap_or("ROOT"),
         ctx.course.root_account_id,
     )
     .await?;
@@ -593,7 +593,7 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
         .course_code
         .as_deref()
         .filter(|s| !s.is_empty())
-        .unwrap_or(&ctx.course.name);
+        .unwrap_or(ctx.course.name.as_deref().unwrap_or(""));
     let rubrics_url = format!("{}/courses/{course_id}/rubrics", req.base_url());
     env.insert(
         "breadcrumbs".into(),
@@ -637,7 +637,7 @@ async fn account_rubrics_page(req: Req, raw_account: String) -> Result<Response,
         &req,
         "Account",
         account_id,
-        &ctx.account.name,
+        ctx.account.name.as_deref().unwrap_or("ROOT"),
         root_acct_id,
     )
     .await?;
