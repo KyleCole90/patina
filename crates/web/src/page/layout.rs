@@ -171,6 +171,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if right_side.is_some() {
         body.push("with-right-side".into());
     }
+    if page.padless {
+        body.push("padless-content".into());
+    }
+    if js_env.get("WIKI_PAGE").is_some_and(|v| !v.is_null()) {
+        body.push("pages".into());
+    }
     body.push(page.active_tab.unwrap_or_default().to_string());
     if shell.flag(Owner::User, "underline_all_links") {
         body.push("Underline-All-Links__enabled".into());
@@ -221,7 +227,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 inst => Tpl::from_safe_string(json_for_html(&json!({
                     "environment": if req.ctx.app.test_mode { "test" } else { "production" },
                     "logPageViews": true,
-                    "editorButtons": [],
+                    "editorButtons": page.editor_buttons,
                 }))),
                 env => Tpl::from_safe_string(json_for_html(&js_env)),
                 handlebars_index => Tpl::from_safe_string(a.handlebars_index.clone()),
@@ -235,6 +241,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 instui_topnav,
                 crumbs,
                 enhanced_rubrics,
+                observer_picker => course.is_some_and(|c| c.observer_picker),
+                student_view_href => page.student_view_button,
                 tabs => (!tabs.is_empty()).then_some(tabs),
                 nav_name => nav::nav_name(path),
                 hide_menu_text => nav::hide_menu_text(path),

@@ -49,6 +49,8 @@ pub struct CourseEnv {
     pub features: Vec<(&'static str, Value)>,
     /// `badge_counts.submissions`.
     pub badge: i32,
+    /// `@context_enrollment&.observer?`: renders `#observer-picker-mountpoint`.
+    pub observer_picker: bool,
 }
 
 pub struct AccountEnv {

@@ -86,6 +86,14 @@
 
           <div id="nutrition_facts_container"></div>
           <div class="right-of-crumbs right-of-crumbs-no-reverse">
+{%- if observer_picker %}
+            <div id='observer-picker-mountpoint' style="margin: 3px;"></div>
+{%- endif %}
+{%- if student_view_href %}
+            <a class="btn btn-top-nav" id="easy_student_view" aria-label="View as Student" rel="nofollow" data-method="post" href="{{ student_view_href }}">
+              <i class="icon-student-view"></i> View as Student
+</a>
+{%- endif %}
 {%- if top_nav %}
               <div id="top-nav-tools-mount-point"></div>
 {%- endif %}

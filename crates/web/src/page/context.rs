@@ -29,6 +29,8 @@ pub struct CourseShell {
     tabs: Vec<Tab>,
     crumb: Crumb,
     env: ContextEnv,
+    editor_buttons: Vec<serde_json::Value>,
+    hidden_tabs: Vec<TabId>,
 }
 
 /// An account page's `@context`.
@@ -38,6 +40,7 @@ pub struct AccountShell {
     tabs: Vec<Tab>,
     crumbs: Vec<Crumb>,
     env: ContextEnv,
+    editor_buttons: Vec<serde_json::Value>,
 }
 
 impl CourseShell {
@@ -47,17 +50,35 @@ impl CourseShell {
         *self.rights.get(right).unwrap_or_else(|| panic!("course right {right} was not loaded"))
     }
 
+    /// Checked version of [`CourseShell::can`]: returns `None` if `right` was not loaded.
+    pub fn try_can(&self, right: &str) -> Option<bool> {
+        self.rights.get(right).copied()
+    }
+
     /// The tabs `tab_enabled?` reads.
     pub fn tabs(&self) -> &[Tab] {
         &self.tabs
     }
 
-    /// `page` with the course's tabs, its crumb first, and its `ENV`.
+    /// `tab_enabled?(id, no_render: true)` for a built-in `TAB_*` constant.
+    pub fn tab_enabled(&self, id: i64) -> bool {
+        self.tabs.iter().any(|t| t.id == TabId::Builtin(id))
+    }
+
+    /// `course.tab_hidden?(id)` for a built-in `TAB_*` constant.
+    pub fn tab_hidden(&self, id: i64) -> bool {
+        self.hidden_tabs.iter().any(|t| *t == TabId::Builtin(id))
+    }
+
+    /// `page` with the course's tabs, its crumb first, its `INST.editorButtons`, and its `ENV`.
     pub fn page(self, mut page: Page) -> Page {
         page.crumbs.insert(0, self.crumb);
         page.tabs = Some(self.tabs);
         page.context_asset = Some(self.env.asset_string.clone());
         page.context = Some(self.env);
+        if page.editor_buttons.is_empty() {
+            page.editor_buttons = self.editor_buttons;
+        }
         page
     }
 
@@ -79,6 +100,7 @@ impl CourseShell {
             return Err(Fallback("LTI 2 apps or plugin settings"));
         }
         let config = tab_configuration(course.tab_configuration.as_deref())?;
+        let hidden_tabs: Vec<TabId> = config.iter().filter(|(_, h)| *h).map(|(id, _)| id.clone()).collect();
 
         let facts = load(
             pool,
@@ -137,12 +159,25 @@ impl CourseShell {
             && facts.enrollments.iter().any(|e| {
                 e.user == UserId(me) && e.course == CourseId(id) && e.kind == EnrollmentType::Student && e.active_by_date()
             });
+        let user_course_enrollments: Vec<_> = facts
+            .enrollments
+            .iter()
+            .filter(|e| e.user == UserId(me) && e.course == CourseId(id) && e.workflow_state == "active")
+            .collect();
+        let is_observer = !user_course_enrollments.is_empty()
+            && user_course_enrollments.iter().all(|e| e.kind == EnrollmentType::Observer);
         // set_badge_counts_for: Rails creates the row on a first visit
         let now = req.ctx.clock.now_naive();
         let badge = match db::badge_count(pool, id, me).await? {
             Some(b) if b.unread_count == 0 || (now - b.updated_at).num_seconds() < 1800 => b.unread_count,
             Some(_) => return Err(Fallback("stale badge count")),
-            None if is_student => return Err(Fallback("first badge count for a student")),
+            None if is_student => {
+                if canvas_db::page_env_store::student_has_course_submissions(pool, id, me).await? {
+                    return Err(Fallback("first badge count for a student"));
+                }
+                db::create_badge_count(pool, id, me, shell.root.id, now).await?;
+                0
+            }
             None => {
                 db::create_badge_count(pool, id, me, shell.root.id, now).await?;
                 0
@@ -189,6 +224,7 @@ impl CourseShell {
                 ping_url: format!("{}/api/v1/courses/{id}/ping", shell.base_url),
                 features,
                 badge,
+                observer_picker: is_observer,
             }),
             account: None,
             current_context: (can("read") || can("read_as_admin")).then(|| {
@@ -204,7 +240,21 @@ impl CourseShell {
         if course.term_name.as_deref().is_some_and(|n| n != "Default Term") {
             return Err(Fallback("term subtitle"));
         }
-        Ok(CourseShell { course, rights, tabs, crumb, env })
+        let editor_buttons = if shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "editor_button")) {
+            let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+            super::rce::editor_buttons(
+                pool,
+                &shell.base_url,
+                shell.shard,
+                super::rce::ToolContext::Course(id),
+                &chain_rows,
+                |r| rights.get(r).copied(),
+            )
+            .await?
+        } else {
+            vec![]
+        };
+        Ok(CourseShell { course, rights, tabs, crumb, env, editor_buttons, hidden_tabs })
     }
 }
 
@@ -219,7 +269,7 @@ impl AccountShell {
         &self.tabs
     }
 
-    /// `page` with the account's tabs, its crumbs first, and its `ENV`.
+    /// `page` with the account's tabs, its crumbs first, its `INST.editorButtons`, and its `ENV`.
     pub fn page(self, mut page: Page) -> Page {
         let mut crumbs = self.crumbs;
         crumbs.append(&mut page.crumbs);
@@ -227,6 +277,9 @@ impl AccountShell {
         page.tabs = Some(self.tabs);
         page.context_asset = Some(self.env.asset_string.clone());
         page.context = Some(self.env);
+        if page.editor_buttons.is_empty() {
+            page.editor_buttons = self.editor_buttons;
+        }
         page
     }
 
@@ -328,7 +381,21 @@ impl AccountShell {
                 json!({ "id": id, "name": name, "type": "Account", "url": format!("{}/accounts/{id}", shell.base_url) })
             }),
         };
-        Ok(AccountShell { account, rights, tabs, crumbs, env })
+        let editor_buttons = if shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "editor_button")) {
+            let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, id).await?;
+            super::rce::editor_buttons(
+                pool,
+                &shell.base_url,
+                shell.shard,
+                super::rce::ToolContext::Account(id),
+                &chain_rows,
+                |r| rights.get(r).copied(),
+            )
+            .await?
+        } else {
+            vec![]
+        };
+        Ok(AccountShell { account, rights, tabs, crumbs, env, editor_buttons })
     }
 }
 
@@ -412,18 +479,16 @@ fn tab_configuration(text: Option<&str>) -> Result<Vec<(TabId, bool)>, Fallback>
     Ok(out)
 }
 
-/// The placements a tool may have and the port still render every page
-/// with: the course and account tabs read them, nothing else does.
-const NAV_PLACEMENTS: &[&str] = &["course_navigation", "account_navigation"];
-
-/// Whether the layout can render with these tools: LTI 1.1, no other
+/// Whether the layout can render with these tools: LTI 1.1, no unsupported
 /// placement, and none the tab code treats specially.
 pub(super) fn tools_supported(tools: &[NavTool]) -> bool {
     tools.iter().all(|t| {
         t.lti_version == "1.1"
             && t.developer_key_id.is_none()
             && t.tool_id.is_none()
-            && t.placements.iter().all(|p| NAV_PLACEMENTS.contains(&p.as_str()))
+            && t.placements
+                .iter()
+                .all(|p| super::rce::SUPPORTED_TOOL_PLACEMENTS.contains(&p.as_str()))
     })
 }
 

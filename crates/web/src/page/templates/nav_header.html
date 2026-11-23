@@ -17,8 +17,13 @@
 {%- endif %}
 
   <div id="nutrition_facts_mobile_container"></div>
-
+{%- if student_view_href %}
+  <a class="Button Button--icon-action-rev Button--large mobile-header-student-view" id="mobile-student-view" aria-label="View as Student" role="button" rel="nofollow" data-method="post" href="{{ student_view_href }}">
+    <i class="icon-student-view"></i>
+</a>
+{%- else %}
     <div class="mobile-header-space"></div>
+{%- endif %}
 {%- if top_nav %}
     <div id="mobile-top-nav-tools-mount-point"></div>
 {%- endif %}

@@ -120,6 +120,14 @@ pub struct Page {
     pub instui_topnav: bool,
     /// Extra `<head>` HTML from `content_for_head` (e.g. Atom feed link).
     pub head_extra: String,
+    /// `@padless`: adds `padless-content` to `<body>` after `with-right-side`.
+    pub padless: bool,
+    /// `INST.editorButtons`, set by [`CourseShell::page`] / [`AccountShell::page`]
+    /// or directly by a handler.
+    pub editor_buttons: Vec<Value>,
+    /// `show_student_view_button?`: when `Some(href)` (e.g. `/courses/:id/student_view/1`),
+    /// renders the mobile and desktop "View as Student" buttons.
+    pub student_view_button: Option<String>,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't
