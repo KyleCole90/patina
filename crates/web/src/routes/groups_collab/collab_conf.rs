@@ -836,7 +836,6 @@ async fn render_conferences_json(
         m.insert("duration".into(), json!(c.duration.map(|d| d as i64)));
         m.insert("ended_at".into(), canvas_serializers::time(c.ended_at));
         m.insert("started_at".into(), canvas_serializers::time(c.started_at));
-        m.insert("join_url".into(), Value::Null);
         m.insert("conference_key".into(), json!(c.conference_key));
         m.insert("context_type".into(), json!(c.context_type));
         m.insert("context_id".into(), json!(c.context_id));
@@ -847,6 +846,14 @@ async fn render_conferences_json(
         m.insert("long_running".into(), Value::Bool(long_running));
         m.insert("user_settings".into(), json!({}));
         m.insert("recordings".into(), json!([]));
+        let url_prefix = match c.context_type.as_str() {
+            "Course" => format!("/courses/{}/conferences/{}", c.context_id, c.id),
+            "Group" => format!("/groups/{}/conferences/{}", c.context_id, c.id),
+            "Account" => format!("/accounts/{}/conferences/{}", c.context_id, c.id),
+            _ => return Err(Fallback("conference unknown context_type")),
+        };
+        m.insert("url".into(), Value::String(url_prefix));
+        m.insert("join_url".into(), Value::Null);
         if lti_placement {
             m.insert("lti_settings".into(), Value::Null);
         }
@@ -856,13 +863,6 @@ async fn render_conferences_json(
         m.insert("users".into(), json!(u));
         m.insert("invitees".into(), json!(inv));
         m.insert("attendees".into(), json!(att));
-        let url_prefix = match c.context_type.as_str() {
-            "Course" => format!("/courses/{}/conferences/{}", c.context_id, c.id),
-            "Group" => format!("/groups/{}/conferences/{}", c.context_id, c.id),
-            "Account" => format!("/accounts/{}/conferences/{}", c.context_id, c.id),
-            _ => return Err(Fallback("conference unknown context_type")),
-        };
-        m.insert("url".into(), Value::String(format!("{}{url_prefix}", call.origin)));
         out.push(Value::Object(m));
     }
     Ok(out)
