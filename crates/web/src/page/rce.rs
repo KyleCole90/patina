@@ -1,0 +1,583 @@
+//! Rich Content Editor (`rce_js_env`, `rce_js_env_base`) and LTI launch tool
+//! helpers (`external_tools_display_hashes`, `editor_buttons`) for HTML pages.
+//!
+//! Ports:
+//! - `lib/services/rich_content.rb` (`Services::RichContent.env_for`)
+//! - `app/controllers/application_controller.rb` (`rce_js_env_base`, `rce_js_env`,
+//!   `external_tools_display_hashes`, `external_tool_display_hash`)
+//! - `app/helpers/application_helper.rb` (`editor_buttons`)
+//! - `app/models/context_external_tool.rb` (`editor_button_json`, `visible?`,
+//!   `visible_with_permission_check?`, `label_for`, `extension_setting`)
+
+use canvas_db::PgPool;
+use canvas_db::page_env_store::{self as db, AccountSettingRow, ExternalToolRow};
+use canvas_policy::facts::Settings;
+use serde_json::{Map, Value, json};
+use yaml_rust2::Yaml;
+
+use super::env_helpers::{account_inherited_bool, account_inherited_i64_list};
+use crate::api::Fallback;
+
+/// Context facts needed by `rce_js_env` / `rce_js_env_base`.
+#[derive(Clone, Debug)]
+pub enum RceContext {
+    Course {
+        account_id: i64,
+        can_upload_files: bool,
+        can_edit_files: bool,
+        read_as_admin: bool,
+        files_tab_enabled: bool,
+    },
+    Account {
+        account_id: i64,
+        can_upload_files: bool,
+        can_edit_files: bool,
+    },
+    Group {
+        account_id: Option<i64>,
+        can_upload_files: bool,
+        can_edit_files: bool,
+    },
+    User,
+    None,
+}
+
+impl RceContext {
+    fn can_upload_files(&self) -> bool {
+        match *self {
+            RceContext::Course { can_upload_files, .. }
+            | RceContext::Account { can_upload_files, .. }
+            | RceContext::Group { can_upload_files, .. } => can_upload_files,
+            RceContext::User | RceContext::None => false,
+        }
+    }
+
+    fn can_edit_files(&self) -> bool {
+        match *self {
+            RceContext::Course { can_edit_files, .. }
+            | RceContext::Account { can_edit_files, .. }
+            | RceContext::Group { can_edit_files, .. } => can_edit_files,
+            RceContext::User | RceContext::None => false,
+        }
+    }
+
+    fn account_id(&self) -> Option<i64> {
+        match *self {
+            RceContext::Course { account_id, .. } | RceContext::Account { account_id, .. } => {
+                Some(account_id)
+            }
+            RceContext::Group { account_id, .. } => account_id,
+            RceContext::User | RceContext::None => None,
+        }
+    }
+}
+
+/// Inputs to [`rce_js_env_base`] and [`rce_js_env`].
+pub struct RceInputs<'a> {
+    pub pool: &'a PgPool,
+    pub test_mode: bool,
+    /// `request.host_with_port` (non-empty when building JWT).
+    pub domain: &'a str,
+    pub has_user: bool,
+    pub context: RceContext,
+    /// Optional preloaded account chain (root-first) to avoid an extra query.
+    pub account_chain: Option<&'a [AccountSettingRow]>,
+}
+
+/// `ApplicationController#rce_js_env_base` / `Services::RichContent.env_for`.
+///
+/// Emits `RICH_CONTENT_APP_HOST`, optional `JWT`, `RICH_CONTENT_CAN_UPLOAD_FILES`,
+/// and `RICH_CONTENT_CAN_EDIT_FILES` in Rails key order.
+pub async fn rce_js_env_base(inputs: &RceInputs<'_>) -> Result<Map<String, Value>, Fallback> {
+    if !inputs.test_mode {
+        return Err(Fallback("rce_js_env outside test mode"));
+    }
+    if db::has_dynamic_settings_override(inputs.pool, "config/canvas/rich-content-service").await? {
+        return Err(Fallback("rich-content-service dynamic setting override"));
+    }
+    let mut map = Map::new();
+    // In test mode config/dynamic_settings.yml has no `test:` section -> nil.
+    map.insert("RICH_CONTENT_APP_HOST".into(), Value::Null);
+    if inputs.has_user && !inputs.domain.is_empty() {
+        // config/credentials.test.yml lacks canvas_security.{signing,encryption}_secret
+        // -> CanvasSecurity::InvalidJwtKey -> "InvalidJwtKey".
+        map.insert("JWT".into(), Value::String("InvalidJwtKey".into()));
+    }
+    map.insert(
+        "RICH_CONTENT_CAN_UPLOAD_FILES".into(),
+        json!(inputs.has_user && inputs.context.can_upload_files()),
+    );
+    map.insert(
+        "RICH_CONTENT_CAN_EDIT_FILES".into(),
+        json!(inputs.has_user && inputs.context.can_edit_files()),
+    );
+    Ok(map)
+}
+
+/// `ApplicationController#rce_js_env`.
+///
+/// Merges [`rce_js_env_base`] plus `RICH_CONTENT_FILES_TAB_DISABLED` (for courses)
+/// and `RICH_CONTENT_INST_RECORD_TAB_DISABLED` into `env` (overwriting existing keys).
+pub async fn insert_rce_js_env(
+    env: &mut Map<String, Value>,
+    inputs: &RceInputs<'_>,
+) -> Result<(), Fallback> {
+    let mut rce = rce_js_env_base(inputs).await?;
+    if let RceContext::Course {
+        read_as_admin,
+        files_tab_enabled,
+        ..
+    } = inputs.context
+    {
+        rce.insert(
+            "RICH_CONTENT_FILES_TAB_DISABLED".into(),
+            json!(!read_as_admin && !files_tab_enabled),
+        );
+    }
+    let media_disabled = if let Some(chain) = inputs.account_chain {
+        account_inherited_bool(chain, "disable_rce_media_uploads", false)
+    } else if let Some(aid) = inputs.context.account_id() {
+        let chain = db::account_chain_settings(inputs.pool, aid).await?;
+        account_inherited_bool(&chain, "disable_rce_media_uploads", false)
+    } else {
+        false
+    };
+    rce.insert("RICH_CONTENT_INST_RECORD_TAB_DISABLED".into(), json!(media_disabled));
+    for (k, v) in rce {
+        env.insert(k, v);
+    }
+    Ok(())
+}
+
+/// Placements whose tools are handled by `page/nav.rs`, `page/rce.rs`, or
+/// action-level `external_tools_display_hashes` without altering global chrome.
+pub const SUPPORTED_TOOL_PLACEMENTS: &[&str] = &[
+    "course_navigation",
+    "account_navigation",
+    "editor_button",
+    "wiki_page_menu",
+    "wiki_index_menu",
+    "assignment_menu",
+    "assignment_index_menu",
+    "assignment_group_menu",
+    "discussion_topic_menu",
+    "quiz_menu",
+    "student_context_card",
+    "link_selection",
+    "homework_submission",
+    "assignment_selection",
+    "resource_selection",
+];
+
+/// Context descriptor for LTI tool queries (`external_tools_display_hashes`, `editor_buttons`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolContext {
+    Course(i64),
+    Account(i64),
+    Group(i64),
+}
+
+impl ToolContext {
+    fn db_type(self) -> &'static str {
+        match self {
+            ToolContext::Course(_) => "Course",
+            ToolContext::Account(_) => "Account",
+            ToolContext::Group(_) => "Group",
+        }
+    }
+
+    fn url_segment(self) -> &'static str {
+        match self {
+            ToolContext::Course(_) => "courses",
+            ToolContext::Account(_) => "accounts",
+            ToolContext::Group(_) => "groups",
+        }
+    }
+
+    fn id(self) -> i64 {
+        match self {
+            ToolContext::Course(id) | ToolContext::Account(id) | ToolContext::Group(id) => id,
+        }
+    }
+}
+
+/// `ApplicationController#external_tools_display_hashes(type, context, custom_settings)`.
+///
+/// `can_right` evaluates `context.grants_right?(current_user, right)` for rights
+/// checked by visibility (`participate_as_student`, `read_as_admin`) and any
+/// tool `required_permissions`. Returning `None` for an unloaded permission falls back.
+pub async fn external_tools_display_hashes(
+    pool: &PgPool,
+    base_url: &str,
+    placement: &str,
+    context: ToolContext,
+    account_chain_ids: &[i64],
+    custom_settings: &[&str],
+    can_right: impl Fn(&str) -> Option<bool>,
+) -> Result<Vec<Value>, Fallback> {
+    if matches!(context, ToolContext::Group(_)) {
+        return Ok(vec![]);
+    }
+    let tools = db::active_tools_with_placement(
+        pool,
+        context.db_type(),
+        context.id(),
+        account_chain_ids,
+        placement,
+    )
+    .await?;
+    let mut out = Vec::with_capacity(tools.len());
+    for tool in &tools {
+        if tool.lti_version != "1.1" || tool.developer_key_id.is_some() {
+            return Err(Fallback("LTI 1.3 display tool"));
+        }
+        if tool.tool_id.as_deref() == Some("admin_analytics") {
+            return Err(Fallback("admin_analytics tool"));
+        }
+        let s = Settings::parse(tool.settings.as_deref());
+        let vis = ext_setting_str(&s, placement, "visibility");
+        if !tool_visible(vis.as_deref(), &can_right)? {
+            continue;
+        }
+        if let Some(req_perms) = ext_setting_str(&s, placement, "required_permissions") {
+            let mut ok = true;
+            for p in req_perms.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                let Some(granted) = can_right(p) else {
+                    return Err(Fallback("unloaded tool required_permissions"));
+                };
+                if !granted {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+        }
+        let mut h = Map::new();
+        h.insert("id".into(), json!(tool.id));
+        h.insert("title".into(), Value::String(label_for(tool, &s, placement)));
+        h.insert(
+            "base_url".into(),
+            Value::String(format!(
+                "{}/{}/{}/external_tools/{}?launch_type={}",
+                base_url,
+                context.url_segment(),
+                context.id(),
+                tool.id,
+                placement
+            )),
+        );
+        if let Some(tid) = tool.tool_id.as_deref().filter(|t| !t.is_empty()) {
+            h.insert("tool_id".into(), Value::String(tid.to_string()));
+        }
+        // Standard extension settings (always emitted even when null, after .compact)
+        let mut ext_keys: Vec<&str> = vec!["icon_url", "canvas_icon_class"];
+        for &k in custom_settings {
+            if !ext_keys.contains(&k) {
+                ext_keys.push(k);
+            }
+        }
+        for key in ext_keys {
+            let val = ext_setting_value(tool, &s, placement, key)?;
+            h.insert(key.into(), val);
+        }
+        if custom_settings.contains(&"base_title") {
+            h.insert("base_title".into(), Value::String(default_label(tool, &s)));
+        }
+        if custom_settings.contains(&"external_url") {
+            h.insert(
+                "external_url".into(),
+                tool.url.as_deref().map_or(Value::Null, |u| Value::String(u.to_string())),
+            );
+        }
+        out.push(Value::Object(h));
+    }
+    Ok(out)
+}
+
+/// `ApplicationHelper#editor_buttons` + `ContextExternalTool.editor_button_json`.
+///
+/// Builds the `INST.editorButtons` array for a Course or Account context.
+/// Note: `INST` is NOT run through `StringifyIds`, so `id` remains an integer.
+pub async fn editor_buttons(
+    pool: &PgPool,
+    base_url: &str,
+    shard: i64,
+    context: ToolContext,
+    account_chain: &[AccountSettingRow],
+    can_right: impl Fn(&str) -> Option<bool>,
+) -> Result<Vec<Value>, Fallback> {
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let tools = db::active_tools_with_placement(
+        pool,
+        context.db_type(),
+        context.id(),
+        &account_ids,
+        "editor_button",
+    )
+    .await?;
+    if tools.is_empty() {
+        return Ok(vec![]);
+    }
+    let on_by_default_raw =
+        canvas_db::settings::get(pool, "rce_always_on_developer_key_ids").await?.unwrap_or_default();
+    let on_by_default_ids: Vec<i64> = on_by_default_raw
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let favorite_ids = account_inherited_i64_list(account_chain, "rce_favorite_tool_ids");
+    let mut out = Vec::with_capacity(tools.len());
+    for tool in &tools {
+        if tool.lti_version != "1.1" || tool.developer_key_id.is_some() {
+            return Err(Fallback("LTI 1.3 editor_button tool"));
+        }
+        let s = Settings::parse(tool.settings.as_deref());
+        let vis = ext_setting_str(&s, "editor_button", "visibility");
+        if !tool_visible(vis.as_deref(), &can_right)? {
+            continue;
+        }
+        let canvas_icon_class = ext_setting_str(&s, "editor_button", "canvas_icon_class");
+        let mut icon_url = ext_setting_str(&s, "editor_button", "icon_url");
+        if icon_url.as_deref().is_none_or(str::is_empty)
+            && canvas_icon_class.as_deref().is_none_or(str::is_empty)
+        {
+            let encoded_name: String =
+                form_urlencoded::byte_serialize(tool.name.as_bytes()).collect();
+            icon_url = Some(format!("{base_url}/lti/tool_default_icon?name={encoded_name}"));
+        }
+        let desc = match tool.description.as_deref() {
+            None | Some("") => String::new(),
+            Some(_) => return Err(Fallback("editor_button markdown description")),
+        };
+        let global_tool_id = shard * 10_000_000_000_000 + tool.id;
+        let favorite = match &favorite_ids {
+            Some(ids) => ids.contains(&global_tool_id),
+            None => tool.is_rce_favorite,
+        };
+        let on_by_default = tool
+            .developer_key_id
+            .is_some_and(|dk| on_by_default_ids.contains(&(shard * 10_000_000_000_000 + dk)));
+        let url = ext_setting_str(&s, "editor_button", "url").or_else(|| tool.url.clone());
+        let width = ext_setting_i64(&s, "editor_button", "selection_width").unwrap_or(800);
+        let height = ext_setting_i64(&s, "editor_button", "selection_height").unwrap_or(400);
+        let use_tray = ext_setting_bool(&s, "editor_button", "use_tray");
+        let mut h = Map::new();
+        h.insert("name".into(), Value::String(label_for(tool, &s, "editor_button")));
+        h.insert("id".into(), json!(tool.id));
+        h.insert("favorite".into(), json!(favorite));
+        h.insert("url".into(), url.map_or(Value::Null, Value::String));
+        h.insert("icon_url".into(), icon_url.map_or(Value::Null, Value::String));
+        h.insert(
+            "canvas_icon_class".into(),
+            canvas_icon_class.map_or(Value::Null, Value::String),
+        );
+        h.insert("width".into(), json!(width));
+        h.insert("height".into(), json!(height));
+        h.insert("use_tray".into(), json!(use_tray));
+        h.insert("on_by_default".into(), json!(on_by_default));
+        h.insert("description".into(), Value::String(desc));
+        out.push(Value::Object(h));
+    }
+    Ok(out)
+}
+
+/// `ContextExternalTool.visible?(visibility, user, context)`.
+fn tool_visible(
+    visibility: Option<&str>,
+    can_right: &impl Fn(&str) -> Option<bool>,
+) -> Result<bool, Fallback> {
+    match visibility {
+        None | Some("") | Some("public") => Ok(true),
+        Some("members") => {
+            let p = can_right("participate_as_student").ok_or(Fallback("tool visibility right"))?;
+            let a = can_right("read_as_admin").ok_or(Fallback("tool visibility right"))?;
+            Ok(p || a)
+        }
+        Some("admins") => {
+            let a = can_right("read_as_admin").ok_or(Fallback("tool visibility right"))?;
+            Ok(a)
+        }
+        Some(_) => Ok(true),
+    }
+}
+
+fn placement_hash<'a>(s: &'a Settings, placement: &str) -> Option<&'a yaml_rust2::yaml::Hash> {
+    match s.get(placement) {
+        Some(Yaml::Hash(h)) => Some(h),
+        _ => None,
+    }
+}
+
+fn hash_lookup<'a>(h: &'a yaml_rust2::yaml::Hash, key: &str) -> Option<&'a Yaml> {
+    h.get(&Yaml::String(key.to_string()))
+        .or_else(|| h.get(&Yaml::String(format!(":{key}"))))
+        .filter(|v| !v.is_null())
+}
+
+fn ext_setting_yaml<'a>(s: &'a Settings, placement: &str, key: &str) -> Option<&'a Yaml> {
+    placement_hash(s, placement)
+        .and_then(|h| hash_lookup(h, key))
+        .or_else(|| s.get(key).filter(|v| !v.is_null()))
+}
+
+fn ext_setting_str(s: &Settings, placement: &str, key: &str) -> Option<String> {
+    match ext_setting_yaml(s, placement, key)? {
+        Yaml::String(v) => Some(v.clone()),
+        Yaml::Integer(i) => Some(i.to_string()),
+        _ => None,
+    }
+}
+
+fn ext_setting_i64(s: &Settings, placement: &str, key: &str) -> Option<i64> {
+    match ext_setting_yaml(s, placement, key)? {
+        Yaml::Integer(i) => Some(*i),
+        Yaml::String(v) => v.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+fn ext_setting_bool(s: &Settings, placement: &str, key: &str) -> bool {
+    match ext_setting_yaml(s, placement, key) {
+        Some(Yaml::Boolean(b)) => *b,
+        Some(Yaml::String(v)) => matches!(
+            v.to_ascii_lowercase().as_str(),
+            "yes" | "y" | "true" | "t" | "on" | "1"
+        ),
+        Some(Yaml::Integer(i)) => *i != 0,
+        _ => false,
+    }
+}
+
+fn ext_setting_value(
+    tool: &ExternalToolRow,
+    s: &Settings,
+    placement: &str,
+    key: &str,
+) -> Result<Value, Fallback> {
+    if let Some(y) = ext_setting_yaml(s, placement, key) {
+        return Ok(yaml_to_json(y));
+    }
+    match key {
+        "enabled" => Ok(json!(true)),
+        "url" | "target_link_uri" => {
+            Ok(tool.url.as_deref().map_or(Value::Null, |u| Value::String(u.to_string())))
+        }
+        "selection_width" => Ok(json!(800)),
+        "selection_height" => Ok(json!(400)),
+        _ => Ok(Value::Null),
+    }
+}
+
+fn yaml_to_json(y: &Yaml) -> Value {
+    match y {
+        Yaml::Null => Value::Null,
+        Yaml::Boolean(b) => json!(b),
+        Yaml::Integer(i) => json!(i),
+        Yaml::Real(r) => r
+            .parse::<f64>()
+            .ok()
+            .and_then(serde_json::Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        Yaml::String(s) => Value::String(s.clone()),
+        Yaml::Array(a) => Value::Array(a.iter().map(yaml_to_json).collect()),
+        Yaml::Hash(h) => {
+            let mut m = Map::new();
+            for (k, v) in h {
+                let ks = match k {
+                    Yaml::String(s) => s.strip_prefix(':').unwrap_or(s).to_string(),
+                    Yaml::Integer(i) => i.to_string(),
+                    _ => continue,
+                };
+                m.insert(ks, yaml_to_json(v));
+            }
+            Value::Object(m)
+        }
+        _ => Value::Null,
+    }
+}
+
+fn label_for(tool: &ExternalToolRow, s: &Settings, placement: &str) -> String {
+    if let Some(p) = placement_hash(s, placement) {
+        if let Some(Yaml::Hash(labels)) = hash_lookup(p, "labels") {
+            if let Some(Yaml::String(en)) = hash_lookup(labels, "en") {
+                if !en.is_empty() {
+                    return en.clone();
+                }
+            }
+        }
+        if let Some(Yaml::String(text)) = hash_lookup(p, "text") {
+            if !text.is_empty() {
+                return text.clone();
+            }
+        }
+    }
+    default_label(tool, s)
+}
+
+fn default_label(tool: &ExternalToolRow, s: &Settings) -> String {
+    if let Some(Yaml::Hash(labels)) = s.get("labels") {
+        if let Some(Yaml::String(en)) = hash_lookup(labels, "en") {
+            if !en.is_empty() {
+                return en.clone();
+            }
+        }
+    }
+    if let Some(Yaml::String(text)) = s.get("text") {
+        if !text.is_empty() {
+            return text.clone();
+        }
+    }
+    if !tool.name.is_empty() {
+        tool.name.clone()
+    } else {
+        "External Tool".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn label_for_falls_back_through_placement_and_tool_name() {
+        let tool = ExternalToolRow {
+            id: 7,
+            context_type: Some("Course".into()),
+            context_id: Some(1),
+            name: "My Tool".into(),
+            url: Some("http://example.com".into()),
+            description: None,
+            settings: Some("---\nwiki_page_menu:\n  text: Page Menu\n".into()),
+            workflow_state: "public".into(),
+            tool_id: None,
+            developer_key_id: None,
+            is_rce_favorite: false,
+            lti_version: "1.1".into(),
+        };
+        let s = Settings::parse(tool.settings.as_deref());
+        assert_eq!(label_for(&tool, &s, "wiki_page_menu"), "Page Menu");
+        assert_eq!(label_for(&tool, &s, "wiki_index_menu"), "My Tool");
+    }
+
+    #[test]
+    fn visibility_rules_match_rails() {
+        let teacher = |r: &str| match r {
+            "read_as_admin" => Some(true),
+            "participate_as_student" => Some(false),
+            _ => None,
+        };
+        let student = |r: &str| match r {
+            "read_as_admin" => Some(false),
+            "participate_as_student" => Some(true),
+            _ => None,
+        };
+        assert!(tool_visible(Some("admins"), &teacher).unwrap());
+        assert!(!tool_visible(Some("admins"), &student).unwrap());
+        assert!(tool_visible(Some("members"), &student).unwrap());
+        assert!(tool_visible(Some("public"), &student).unwrap());
+        assert!(tool_visible(None, &student).unwrap());
+    }
+}
