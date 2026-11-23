@@ -145,14 +145,19 @@ async fn user_dashboard_action(req: Req) -> Outcome {
     let show_recent_activity = effective_view == "activity";
     let show_cards = effective_view == "cards";
 
-    // Build `manually_created_courses_account` check — if it doesn't exist yet, Rails would create it!
+    // Build `manually_created_courses_account` (find existing or create like Rails).
     let mcc_from_settings = shell
         .root_settings
         .get("manually_created_courses_account_id")
         .and_then(|v| v.as_i64());
-    let Some(mcc_id) = db::find_mcc_account_id(pool, root_id, mcc_from_settings).await? else {
-        return Err(Fallback("manually_created_courses_account creation"));
-    };
+    let mcc_id = find_or_create_mcc_account(
+        pool,
+        root_id,
+        shell.root.settings.as_deref(),
+        mcc_from_settings,
+        req.ctx.clock.now_naive(),
+    )
+    .await?;
 
     // Load policy facts for root_id + mcc_id + user's courses
     let mut courses_for_planner_json: Value = Value::Bool(false);
@@ -744,9 +749,14 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
         let mcc_from_settings = root_settings
             .get("manually_created_courses_account_id")
             .and_then(|v| v.as_i64());
-        let Some(mcc_id) = db::find_mcc_account_id(pool, root_id, mcc_from_settings).await? else {
-            return Err(Fallback("manually_created_courses_account creation"));
-        };
+        let mcc_id = find_or_create_mcc_account(
+            pool,
+            root_id,
+            root_layout.settings.as_deref(),
+            mcc_from_settings,
+            call.ctx.clock.now_naive(),
+        )
+        .await?;
         let scope = GroupScope {
             users: vec![UserId(me)],
             accounts: vec![AccountId(root_id), AccountId(mcc_id)],
@@ -837,11 +847,15 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
     };
     let target = Target::account(&fenv, root_id).await?;
     let instui_nav = fenv.feature_enabled(&target, "instui_nav").await?;
-    let html = if instui_nav {
-        "<div class=\"page_header_container\">\n    <h1 class=\"page_header\">\n        Recent Activity\n    </h1>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n</ul>\n\n  \n\n"
+    let facts = db::dashboard_html_facts(pool, me, None).await?;
+    let mut html = if instui_nav {
+        "<div class=\"page_header_container\">\n    <h1 class=\"page_header\">\n        Recent Activity\n    </h1>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n</ul>\n\n".to_string()
     } else {
-        "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity\n    </h2>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n</ul>\n\n  \n\n"
+        "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity\n    </h2>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n</ul>\n\n".to_string()
     };
+    if facts.has_active_enrollment {
+        html.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n\n      </span>\n    </div>\n  </div>\n</div>\n");
+    }
     let mut res = (StatusCode::OK, html).into_response();
     res.headers_mut().insert(
         header::CONTENT_TYPE,
@@ -910,4 +924,33 @@ async fn show_k5_dashboard_action(call: Call) -> Outcome {
     }
     let _ = me;
     Ok(call.json(json!({ "show_k5_dashboard": false, "use_classic_font": false })))
+}
+
+async fn find_or_create_mcc_account(
+    pool: &canvas_db::PgPool,
+    root_id: i64,
+    root_settings_raw: Option<&str>,
+    from_settings: Option<i64>,
+    now: chrono::NaiveDateTime,
+) -> Result<i64, Fallback> {
+    if let Some(id) = db::find_mcc_account_id(pool, root_id, from_settings).await? {
+        return Ok(id);
+    }
+    const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut rand_bytes = [0u8; 40];
+    getrandom::fill(&mut rand_bytes).expect("OS randomness");
+    let uuid: String = rand_bytes
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect();
+    let lti_guid = format!("{uuid}:canvas-lms");
+    let mcc_id = db::create_mcc_account(pool, root_id, &uuid, &lti_guid, now).await?;
+    let mut settings = decode_prefs_hash(root_settings_raw)?;
+    pref_hash_set(
+        &mut settings,
+        "manually_created_courses_account_id",
+        Yaml::Int(mcc_id),
+    );
+    db::update_account_settings(pool, root_id, &yaml::encode(&Yaml::Hash(settings)), now).await?;
+    Ok(mcc_id)
 }

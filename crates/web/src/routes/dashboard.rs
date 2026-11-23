@@ -120,6 +120,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(activity::user_stream_summary)),
         )
         .route(
+            "/api/v1/users/self/activity_stream/summary.json",
+            ported(get(activity::user_stream_summary)),
+        )
+        .route(
             "/api/v1/users/self/activity_stream",
             ported(get(activity::user_activity_stream).delete(activity::ignore_all_stream_items)),
         )

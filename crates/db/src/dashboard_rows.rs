@@ -318,12 +318,15 @@ pub async fn courses_with_primary_enrollment(
                 enrollments.created_at AS primary_enrollment_date
          FROM public.courses
          INNER JOIN public.enrollments ON enrollments.course_id = courses.id
+         INNER JOIN public.enrollment_states es ON es.enrollment_id = enrollments.id
          LEFT JOIN public.enrollment_terms et ON et.id = courses.enrollment_term_id
          LEFT JOIN public.roles r ON r.id = enrollments.role_id
          LEFT JOIN public.wikis w ON w.id = courses.wiki_id
          LEFT JOIN public.wiki_pages wp ON wp.wiki_id = w.id AND wp.url = w.front_page_url AND wp.workflow_state <> 'deleted'
          WHERE courses.workflow_state <> 'deleted'
            AND enrollments.user_id = $1
+           AND es.restricted_access = false
+           AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
            AND {current_and_invited}
            {observee_cond}
            {fav_cond}
@@ -1562,12 +1565,12 @@ pub async fn stream_summary_counts(
     }
 
     let sql = format!(
-        "SELECT si.asset_type, si.notification_category, sii.workflow_state, count(*)::bigint AS count
+        "SELECT si.asset_type, si.notification_category, COALESCE(sii.workflow_state, '') AS workflow_state, count(*)::bigint AS count
          FROM public.stream_item_instances sii
          INNER JOIN public.stream_items si ON si.id = sii.stream_item_id
          WHERE sii.user_id = $1 AND sii.hidden = false
            {where_extra}
-         GROUP BY si.asset_type, si.notification_category, sii.workflow_state"
+         GROUP BY si.asset_type, si.notification_category, COALESCE(sii.workflow_state, '')"
     );
     let rows: Vec<StreamSummaryRow> = if let Some((ct, cid)) = context {
         sqlx::query_as(&sql).bind(user_id).bind(ct).bind(cid).fetch_all(pool).await?
@@ -1583,7 +1586,7 @@ pub async fn stream_summary_counts(
     let has_dt = rows.iter().any(|r| r.asset_type == "DiscussionTopic");
     let ann_rows: Vec<(String, i64)> = if has_dt {
         let ann_sql = format!(
-            "SELECT sii.workflow_state, count(*)::bigint AS count
+            "SELECT COALESCE(sii.workflow_state, '') AS workflow_state, count(*)::bigint AS count
              FROM public.stream_item_instances sii
              INNER JOIN public.stream_items si ON si.id = sii.stream_item_id
              INNER JOIN public.discussion_topics dt ON dt.id = si.asset_id
@@ -1591,7 +1594,7 @@ pub async fn stream_summary_counts(
                AND si.asset_type = 'DiscussionTopic'
                AND dt.type = 'Announcement'
                {where_extra}
-             GROUP BY sii.workflow_state"
+             GROUP BY COALESCE(sii.workflow_state, '')"
         );
         if let Some((ct, cid)) = context {
             sqlx::query_as(&ann_sql).bind(user_id).bind(ct).bind(cid).fetch_all(pool).await?
@@ -1967,6 +1970,44 @@ pub async fn find_mcc_account_id(
     .bind(root_account_id)
     .fetch_optional(pool)
     .await
+}
+
+/// Create the `Manually-Created Courses` sub-account under `root_account_id`.
+pub async fn create_mcc_account(
+    pool: &PgPool,
+    root_account_id: i64,
+    uuid: &str,
+    lti_guid: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.accounts
+           (name, workflow_state, parent_account_id, root_account_id, external_status,
+            uuid, lti_guid, created_at, updated_at)
+         VALUES ('Manually-Created Courses', 'active', $1, $1, 'active', $2, $3, $4, $4)
+         RETURNING id",
+    )
+    .bind(root_account_id)
+    .bind(uuid)
+    .bind(lti_guid)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_account_settings(
+    pool: &PgPool,
+    account_id: i64,
+    settings_yaml: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(account_id)
+        .bind(settings_yaml)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
 }
 
 pub async fn has_recent_feedback(
