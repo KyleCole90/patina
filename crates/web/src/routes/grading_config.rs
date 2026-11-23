@@ -1,9 +1,112 @@
-//! Route group `grading-config` (rust/docs/route-groups.md). Owned by one worker.
+//! Route group `grading-config` (rust/docs/route-groups.md): grading
+//! standards and schemes, grading periods and their sets. The JSON reads are
+//! ported; the HTML pages and the period writes (score recomputes) stay on
+//! Rails.
+
+mod context;
+mod periods;
+mod standards;
 
 use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::get;
 
+use self::context::{Meta, Outcome, Which, load_context, not_found};
+use self::standards::SchemeRead;
+use super::ported;
 use crate::AppState;
+use crate::api::{self, Call, Fallback};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/api/v1/courses/{course_id}/grading_periods", ported(get(course_periods)))
+        .route("/api/v1/courses/{course_id}/grading_periods/{id}", ported(get(course_period)))
+        .route("/api/v1/accounts/{account_id}/grading_period_sets", ported(get(period_sets)))
+        .route("/api/v1/courses/{course_id}/grading_standards", ported(get(api_course_standards)))
+        .route("/api/v1/accounts/{account_id}/grading_standards", ported(get(api_account_standards)))
+        .route("/api/v1/courses/{course_id}/grading_standards/{id}", ported(get(api_course_standard)))
+        .route("/api/v1/accounts/{account_id}/grading_standards/{id}", ported(get(api_account_standard)))
+        .route("/courses/{course_id}/grading_standards", ported(get(course_standards)))
+        .route("/courses/{course_id}/grading_standards.json", ported(get(course_standards)))
+        .route("/accounts/{account_id}/grading_standards", ported(get(account_standards)))
+        .route("/accounts/{account_id}/grading_standards.json", ported(get(account_standards)))
+        .route("/courses/{course_id}/grading_schemes", ported(get(course_scheme_details)))
+        .route("/accounts/{account_id}/grading_schemes", ported(get(account_scheme_details)))
+        .route("/courses/{course_id}/grading_scheme_summaries", ported(get(course_scheme_summaries)))
+        .route("/accounts/{account_id}/grading_scheme_summaries", ported(get(account_scheme_summaries)))
+        .route("/courses/{course_id}/grading_schemes/default", ported(get(course_default_scheme)))
+        .route("/accounts/{account_id}/grading_schemes/default", ported(get(account_default_scheme)))
+        .route("/accounts/{account_id}/grading_schemes/account_default", ported(get(account_set_default)))
+        .route("/courses/{course_id}/grading_schemes/{id}", ported(get(course_scheme)))
+        .route("/accounts/{account_id}/grading_schemes/{id}", ported(get(account_scheme)))
+}
+
+/// What a route hands its action: the context kind and the path params.
+#[derive(Clone, Copy)]
+enum Action {
+    CoursePeriods,
+    CoursePeriod,
+    PeriodSets,
+    ApiStandards,
+    ApiStandard,
+    ControllerIndex,
+    Scheme(SchemeRead),
+}
+
+macro_rules! route {
+    ($name:ident, $which:expr, $action:expr) => {
+        async fn $name(
+            State(app): State<AppState>,
+            Path(params): Path<Vec<(String, String)>>,
+            req: Request,
+        ) -> Response {
+            let meta = Meta::read(&req);
+            api::serve(app, req, move |call| run(call, meta, $which, $action, params)).await
+        }
+    };
+}
+
+route!(course_periods, Which::Course, Action::CoursePeriods);
+route!(course_period, Which::Course, Action::CoursePeriod);
+route!(period_sets, Which::Account, Action::PeriodSets);
+route!(api_course_standards, Which::Course, Action::ApiStandards);
+route!(api_account_standards, Which::Account, Action::ApiStandards);
+route!(api_course_standard, Which::Course, Action::ApiStandard);
+route!(api_account_standard, Which::Account, Action::ApiStandard);
+route!(course_standards, Which::Course, Action::ControllerIndex);
+route!(account_standards, Which::Account, Action::ControllerIndex);
+route!(course_scheme_details, Which::Course, Action::Scheme(SchemeRead::DetailList));
+route!(account_scheme_details, Which::Account, Action::Scheme(SchemeRead::DetailList));
+route!(course_scheme_summaries, Which::Course, Action::Scheme(SchemeRead::SummaryList));
+route!(account_scheme_summaries, Which::Account, Action::Scheme(SchemeRead::SummaryList));
+route!(course_default_scheme, Which::Course, Action::Scheme(SchemeRead::Default));
+route!(account_default_scheme, Which::Account, Action::Scheme(SchemeRead::Default));
+route!(account_set_default, Which::Account, Action::Scheme(SchemeRead::AccountDefault));
+route!(course_scheme, Which::Course, Action::Scheme(SchemeRead::Show));
+route!(account_scheme, Which::Account, Action::Scheme(SchemeRead::Show));
+
+async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(String, String)>) -> Outcome {
+    // the HTML-route actions answer JSON only through `respond_to format.json`
+    if !call.ctx.api && !meta.wants_json {
+        return Err(Fallback("grading page as HTML"));
+    }
+    // an anonymous request answers from filters the port doesn't run
+    if call.ctx.login.is_none() {
+        return Err(Fallback("anonymous request"));
+    }
+    let raw = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
+    let id = params.get(1).map(|(_, v)| v.as_str());
+    let Some(ctx) = load_context(&call, which, raw).await? else {
+        return not_found(&call);
+    };
+    match action {
+        Action::CoursePeriods => periods::course_index(&call, &ctx).await,
+        Action::CoursePeriod => periods::course_show(&call, &ctx, id.unwrap_or_default()).await,
+        Action::PeriodSets => periods::sets_index(&call, &ctx).await,
+        Action::ApiStandards => standards::api_read(&call, &ctx, None).await,
+        Action::ApiStandard => standards::api_read(&call, &ctx, id).await,
+        Action::ControllerIndex => standards::controller_index(&call, &meta, &ctx).await,
+        Action::Scheme(read) => standards::scheme_read(&call, &meta, &ctx, read, id).await,
+    }
 }

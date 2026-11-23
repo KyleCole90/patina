@@ -1,0 +1,541 @@
+//! `GradingStandard` (app/models/grading_standard.rb) and the reads of
+//! `GradingStandardsController#index` (JSON), `GradingStandardsApiController`
+//! and `GradingSchemesJsonController`.
+
+use std::collections::HashMap;
+
+use canvas_db::grading_config_rows::{self as rows, Scope, Standard, States};
+use serde_json::{Map, Value, json};
+
+use super::context::{Context, Kind, Meta, On, Outcome, Perms, finish, not_found, unauthorized};
+use crate::api::{Call, Fallback};
+
+/// A lower bound as YAML stored it: an Integer or a Float in Ruby.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Num {
+    pub v: f64,
+    pub int: bool,
+}
+
+impl Num {
+    pub fn json(self) -> Value {
+        if self.int { json!(self.v as i64) } else { json!(self.v) }
+    }
+}
+
+/// `serialize :data` as Psych writes an array of `[name, lower_bound]`
+/// pairs. `None` for any YAML this reader doesn't cover.
+pub fn parse_data(yaml: &str) -> Option<Vec<(String, Num)>> {
+    let body = yaml.strip_prefix("---")?;
+    if body.trim() == "[]" {
+        return Some(vec![]);
+    }
+    let mut lines = body.strip_prefix('\n')?.lines();
+    let mut out = Vec::new();
+    while let Some(line) = lines.next() {
+        let name = scalar_name(line.strip_prefix("- - ")?)?;
+        let value = number(lines.next()?.strip_prefix("  - ")?)?;
+        out.push((name, value));
+    }
+    Some(out)
+}
+
+fn scalar_name(s: &str) -> Option<String> {
+    if let Some(inner) = s.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')) {
+        return Some(inner.replace("''", "'"));
+    }
+    if s.is_empty() || s.starts_with(['"', '!', '&', '*', '[', '{', '|', '>', '%', '@', '`', '?', ':', '-', '#', ' '])
+        || s.contains(": ") || s.contains(" #") || is_special_plain(s)
+    {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Plain scalars YAML reads as something other than a string.
+fn is_special_plain(s: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "y", "Y", "yes", "Yes", "YES", "n", "N", "no", "No", "NO", "true", "True", "TRUE", "false",
+        "False", "FALSE", "on", "On", "ON", "off", "Off", "OFF", "null", "Null", "NULL", "~",
+    ];
+    WORDS.contains(&s) || s.parse::<f64>().is_ok() || s.starts_with(|c: char| c.is_ascii_digit() || c == '.')
+}
+
+fn number(s: &str) -> Option<Num> {
+    if s.bytes().all(|b| b.is_ascii_digit()) && !s.is_empty() {
+        return s.parse::<i64>().ok().map(|n| Num { v: n as f64, int: true });
+    }
+    let plain = s.strip_prefix('-').unwrap_or(s);
+    let (whole, frac) = plain.split_once('.')?;
+    if whole.is_empty() || !whole.bytes().all(|b| b.is_ascii_digit()) || frac.is_empty()
+        || !frac.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse::<f64>().ok().map(|v| Num { v, int: false })
+}
+
+/// A grading standard with its data read.
+pub struct Std {
+    pub row: Standard,
+    pub data: Vec<(String, Num)>,
+}
+
+impl Std {
+    pub fn read(row: Standard) -> Result<Std, Fallback> {
+        // `data` upgrades version 1 rows in memory
+        if row.version != Some(2) {
+            return Err(Fallback("grading standard data version"));
+        }
+        let data = parse_data(row.data.as_deref().unwrap_or(""))
+            .ok_or(Fallback("grading standard data YAML"))?;
+        Ok(Std { row, data })
+    }
+
+    /// `data_with_calculated_value`
+    fn data_with_calculated_value(&self) -> Value {
+        let points = self.row.points_based;
+        Value::Array(
+            self.data
+                .iter()
+                .map(|(name, value)| {
+                    let calculated = if points {
+                        decimal_round2(value.v * self.row.scaling_factor)
+                    } else {
+                        ruby_round(value.v * 100.0, 2)
+                    };
+                    json!({"name": name, "value": value.json(), "calculated_value": calculated})
+                })
+                .collect(),
+        )
+    }
+
+    /// `data` as `as_json` writes it: `[[name, value], ...]`.
+    fn data_pairs(&self) -> Value {
+        Value::Array(self.data.iter().map(|(n, v)| json!([n, v.json()])).collect())
+    }
+
+    /// `formatted_data`
+    fn data_named(&self) -> Value {
+        Value::Array(self.data.iter().map(|(n, v)| json!({"name": n, "value": v.json()})).collect())
+    }
+}
+
+/// `Float#round(digits)` for small digits (`rb_float_round`, `round_half_up`).
+pub fn ruby_round(x: f64, digits: i32) -> f64 {
+    let s = 10f64.powi(digits);
+    let xs = x * s;
+    let mut f = xs.round();
+    if x > 0.0 {
+        if (f + 0.5) / s <= x {
+            f += 1.0;
+        }
+    } else if (f - 0.5) / s >= x {
+        f -= 1.0;
+    }
+    f / s
+}
+
+/// `(float * BigDecimal).round(2)`: the float's shortest decimal times an
+/// exact two-place factor, rounded half up, as a float.
+fn decimal_round2(product_of_float_and_cents: f64) -> f64 {
+    // both factors carry at most 4 + 2 decimal places, so the product is
+    // exact at 6 places once rounded there
+    let micro = (product_of_float_and_cents * 1e6).round() as i128;
+    let cents = (micro + if micro >= 0 { 5000 } else { -5000 }) / 10000;
+    cents as f64 / 100.0
+}
+
+/// What one request knows about the standards it renders.
+pub struct Render<'p, 'a> {
+    pub call: &'a Call,
+    pub perms: &'p mut Perms<'a>,
+    pub ctx: &'a Context,
+    /// `Account.site_admin.feature_enabled?(:archived_grading_schemes)`
+    pub archived_flag: bool,
+    names: HashMap<(String, i64), Option<String>>,
+}
+
+impl<'p, 'a> Render<'p, 'a> {
+    pub async fn new(call: &'a Call, perms: &'p mut Perms<'a>, ctx: &'a Context) -> Result<Render<'p, 'a>, Fallback> {
+        let archived_flag = perms.site_admin_flag("archived_grading_schemes").await?;
+        Ok(Render { call, perms, ctx, archived_flag, names: HashMap::new() })
+    }
+
+    fn pool(&self) -> &canvas_db::PgPool {
+        self.call.ctx.app.db.default_pool()
+    }
+
+    async fn name(&mut self, ty: &str, id: i64) -> Result<String, Fallback> {
+        let key = (ty.to_string(), id);
+        if !self.names.contains_key(&key) {
+            let name = rows::name_of(self.pool(), ty, id).await?.ok_or(Fallback("standard context row"))?;
+            self.names.insert(key.clone(), name);
+        }
+        self.names[&key].clone().ok_or(Fallback("nil context name"))
+    }
+
+    /// `standard.grants_right?(user, :manage)`: its context's `manage_grading_schemes`.
+    pub async fn manage(&mut self, s: &Standard) -> Result<bool, Fallback> {
+        let on = match (s.context_type.as_str(), &self.ctx.kind) {
+            ("Course", Kind::Course(c)) if c.id == s.context_id => On::Course(c.id),
+            ("Account", _) if self.ctx.chain.iter().any(|a| a.id == s.context_id) => On::Account(s.context_id),
+            _ => return Err(Fallback("standard outside the context's chain")),
+        };
+        self.perms.grants(on, "manage_grading_schemes").await
+    }
+
+    /// `assessed_assignment?`
+    pub async fn assessed(&self, s: &Standard) -> Result<bool, Fallback> {
+        if self.archived_flag && rows::default_for_an_account(self.pool(), s.id).await? {
+            return Ok(true);
+        }
+        Ok(rows::graded_assignment(self.pool(), s.id).await?)
+    }
+
+    /// `used_as_default?`
+    async fn used_as_default(&self, s: &Standard) -> Result<bool, Fallback> {
+        let now = self.call.ctx.clock.now_naive();
+        Ok(rows::default_for_a_live_course(self.pool(), s.id, now).await?
+            || rows::default_for_an_account(self.pool(), s.id).await?)
+    }
+
+    /// `GradingStandard.for(context, include_archived:, include_parent_accounts:)`
+    pub async fn scope_for_context(&self, include_archived: bool, include_parents: bool) -> Result<Scope, Fallback> {
+        let codes = self.ctx.context_codes();
+        if !self.archived_flag {
+            return Ok(Scope::Codes(States::Active, codes));
+        }
+        Ok(match &self.ctx.kind {
+            Kind::Account(a) if include_parents => Scope::Codes(States::NonDeleted, codes),
+            Kind::Account(a) => Scope::Context(States::NonDeleted, "Account", a.id),
+            Kind::Course(c) => {
+                let states = if include_archived { States::NonDeleted } else { States::Active };
+                let scope = Scope::Codes(states, codes);
+                match self.archived_default(c.grading_standard_id).await? {
+                    None => scope,
+                    Some(id) => {
+                        let mut ids = self.ids(&scope).await?;
+                        ids.push(id);
+                        Scope::Ids(ids)
+                    }
+                }
+            }
+        })
+    }
+
+    /// `GradingStandard.for(assignment, include_archived:)`
+    pub async fn scope_for_assignment(&self, assignment: &rows::Assignment, include_archived: bool) -> Result<Scope, Fallback> {
+        if !self.archived_flag {
+            return Ok(Scope::Codes(States::Active, vec![format!("assignment_{}", assignment.id)]));
+        }
+        let states = if include_archived { States::NonDeleted } else { States::Active };
+        let mut ids = self.ids(&Scope::Codes(states, self.ctx.context_codes())).await?;
+        ids.extend(self.archived_default(self.ctx.grading_standard_id()).await?);
+        ids.extend(self.archived_default(assignment.grading_standard_id).await?);
+        Ok(Scope::Ids(ids))
+    }
+
+    async fn ids(&self, scope: &Scope) -> Result<Vec<i64>, Fallback> {
+        Ok(rows::standards(self.pool(), scope).await?.into_iter().map(|s| s.id).collect())
+    }
+
+    /// The standard `id` names, when it is archived.
+    async fn archived_default(&self, id: Option<i64>) -> Result<Option<i64>, Fallback> {
+        let Some(id) = id else { return Ok(None) };
+        let row = rows::standard(self.pool(), id).await?;
+        Ok(row.filter(|s| s.workflow_state == "archived").map(|s| s.id))
+    }
+
+    /// `grading_standard_json` (`Api::V1::GradingStandard`).
+    pub fn api_json(&self, s: &Std) -> Value {
+        let r = &s.row;
+        json!({
+            "id": r.id,
+            "title": r.title,
+            "context_type": r.context_type,
+            "context_id": r.context_id,
+            "scaling_factor": r.scaling_factor,
+            "points_based": r.points_based,
+            "grading_scheme": s.data_with_calculated_value(),
+        })
+    }
+
+    /// `standard.as_json(methods: JSON_METHODS, permissions: { user: })`
+    /// in `GradingStandardsController`.
+    pub async fn controller_json(&mut self, s: &Std) -> Result<Value, Fallback> {
+        let r = &s.row;
+        let context_name = self.name(&r.context_type, r.context_id).await?;
+        let display_name = match r.user_id {
+            Some(u) => format!("{}, {context_name}", self.name("User", u).await?),
+            None => context_name.clone(),
+        };
+        let assessed = self.assessed(r).await?;
+        let manage = self.manage(r).await?;
+        let mut h = Map::new();
+        h.insert("id".into(), json!(r.id));
+        h.insert("title".into(), json!(r.title));
+        h.insert("data".into(), s.data_pairs());
+        h.insert("context_id".into(), json!(r.context_id));
+        h.insert("context_type".into(), json!(r.context_type));
+        h.insert("created_at".into(), json!(time(r.created_at)));
+        h.insert("updated_at".into(), json!(time(r.updated_at)));
+        h.insert("user_id".into(), json!(r.user_id));
+        h.insert("usage_count".into(), json!(r.usage_count));
+        h.insert("context_code".into(), json!(r.context_code));
+        h.insert("workflow_state".into(), json!(r.workflow_state));
+        h.insert("migration_id".into(), json!(r.migration_id));
+        h.insert("version".into(), json!(r.version));
+        h.insert("root_account_id".into(), json!(r.root_account_id));
+        h.insert("points_based".into(), json!(r.points_based));
+        h.insert("scaling_factor".into(), json!(r.scaling_factor));
+        h.insert("display_name".into(), json!(display_name));
+        h.insert("assessed_assignment?".into(), json!(assessed));
+        h.insert("context_name".into(), json!(context_name));
+        h.insert("permissions".into(), json!({"manage": manage}));
+        Ok(json!({"grading_standard": h}))
+    }
+
+    /// `base_grading_scheme_json`
+    async fn base_scheme_json(&mut self, s: &Std) -> Result<Map<String, Value>, Fallback> {
+        let r = &s.row;
+        let context_name = self.name(&r.context_type, r.context_id).await?;
+        let manage = self.manage(r).await?;
+        let mut h = Map::new();
+        h.insert("id".into(), json!(r.id.to_string()));
+        h.insert("title".into(), json!(r.title));
+        h.insert("scaling_factor".into(), json!(r.scaling_factor));
+        h.insert("points_based".into(), json!(r.points_based));
+        h.insert("context_type".into(), json!(r.context_type));
+        h.insert("context_id".into(), json!(r.context_id));
+        h.insert("workflow_state".into(), json!(r.workflow_state));
+        h.insert("context_name".into(), json!(context_name));
+        h.insert("permissions".into(), json!({"manage": manage}));
+        h.insert("data".into(), s.data_named());
+        Ok(h)
+    }
+
+    /// `to_grading_scheme_json`
+    pub async fn scheme_json(&mut self, s: &Std) -> Result<Value, Fallback> {
+        let mut h = self.base_scheme_json(s).await?;
+        h.insert("assessed_assignment".into(), json!(self.assessed(&s.row).await?));
+        h.insert("used_as_default".into(), json!(self.used_as_default(&s.row).await?));
+        Ok(Value::Object(h))
+    }
+
+    /// `default_to_json`: an unsaved default standard built on the context.
+    async fn default_json(&mut self) -> Result<Value, Fallback> {
+        let manage = match &self.ctx.kind {
+            Kind::Course(c) => On::Course(c.id),
+            Kind::Account(a) => On::Account(a.id),
+        };
+        let manage = self.perms.grants(manage, "manage_grading_schemes").await?;
+        let context_name = self.ctx.name().ok_or(Fallback("nil context name"))?.to_string();
+        let data: Vec<Value> = DEFAULT_SCHEME.iter().map(|(n, v)| json!({"name": n, "value": v})).collect();
+        Ok(json!({
+            "id": "",
+            "title": "Default Canvas Grading Scheme",
+            "scaling_factor": 1.0,
+            "points_based": false,
+            "context_type": self.ctx.type_name(),
+            "context_id": self.ctx.id(),
+            "workflow_state": null,
+            "context_name": context_name,
+            "permissions": {"manage": manage},
+            "data": data,
+        }))
+    }
+
+    async fn load_sorted(&self, scope: &Scope) -> Result<Vec<Std>, Fallback> {
+        rows::standards_sorted(self.pool(), scope).await?.into_iter().map(Std::read).collect()
+    }
+}
+
+/// `GradingStandard.default_grading_scheme`, highest first.
+pub const DEFAULT_SCHEME: &[(&str, f64)] = &[
+    ("A", 0.94), ("A-", 0.9), ("B+", 0.87), ("B", 0.84), ("B-", 0.8), ("C+", 0.77), ("C", 0.74),
+    ("C-", 0.7), ("D+", 0.67), ("D", 0.64), ("D-", 0.61), ("F", 0.0),
+];
+
+fn time(t: chrono::NaiveDateTime) -> String {
+    crate::api::json::time(t.and_utc())
+}
+
+fn on_context(ctx: &Context) -> On {
+    match &ctx.kind {
+        Kind::Course(c) => On::Course(c.id),
+        Kind::Account(a) => On::Account(a.id),
+    }
+}
+
+/// `GradingStandardsController#index` as JSON: `authorized_action(@context,
+/// :manage_grading_schemes)`, then `GradingStandard.for(@context).sorted.limit(100)`.
+pub async fn controller_index(call: &Call, meta: &Meta, ctx: &Context) -> Outcome {
+    let mut perms = Perms::load(call, ctx).await?;
+    if !perms.grants(on_context(ctx), "manage_grading_schemes").await? {
+        return Ok(unauthorized(call));
+    }
+    let mut r = Render::new(call, &mut perms, ctx).await?;
+    let scope = r.scope_for_context(false, true).await?;
+    let mut out = Vec::new();
+    for s in r.load_sorted(&scope).await? {
+        out.push(r.controller_json(&s).await?);
+    }
+    Ok(finish(call, meta, call.json(Value::Array(out))))
+}
+
+/// `GradingStandardsApiController#context_index` and `#context_show`.
+pub async fn api_read(call: &Call, ctx: &Context, id: Option<&str>) -> Outcome {
+    let mut perms = Perms::load(call, ctx).await?;
+    if !perms.grants(on_context(ctx), "read").await? {
+        return Ok(unauthorized(call));
+    }
+    let r = Render::new(call, &mut perms, ctx).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let all = rows::context_standards(pool, ctx.type_name(), ctx.id()).await?;
+    match id {
+        None => {
+            let list = all.into_iter().map(|s| Std::read(s).map(|s| r.api_json(&s))).collect::<Result<Vec<_>, _>>()?;
+            Ok(call.json(Value::Array(list)))
+        }
+        Some(raw) => {
+            let Some(s) = find_by_param(all, raw)? else {
+                return not_found(call);
+            };
+            Ok(call.json(r.api_json(&Std::read(s)?)))
+        }
+    }
+}
+
+/// `relation.find(params[:id])` over already-loaded rows.
+pub fn find_by_param(rows: Vec<Standard>, raw: &str) -> Result<Option<Standard>, Fallback> {
+    let id = crate::api::paginate::ruby_to_i(raw);
+    if id.to_string() != raw {
+        return Err(Fallback("non-numeric standard id"));
+    }
+    Ok(rows.into_iter().find(|s| s.id == id))
+}
+
+/// Which `GradingSchemesJsonController` read.
+#[derive(Clone, Copy, Debug)]
+pub enum SchemeRead {
+    DetailList,
+    SummaryList,
+    Show,
+    Default,
+    AccountDefault,
+}
+
+pub async fn scheme_read(call: &Call, meta: &Meta, ctx: &Context, action: SchemeRead, id: Option<&str>) -> Outcome {
+    let mut perms = Perms::load(call, ctx).await?;
+    let read_right = match ctx.kind {
+        Kind::Course(_) => "read_as_admin",
+        Kind::Account(_) => "read",
+    };
+    // `validate_read_permission`
+    if matches!(action, SchemeRead::DetailList | SchemeRead::SummaryList | SchemeRead::Show)
+        && !perms.grants(on_context(ctx), read_right).await?
+    {
+        return Ok(finish(call, meta, unauthorized(call)));
+    }
+    let include_archived = call.params.get("include_archived") == Some("true");
+    let pool = call.ctx.app.db.default_pool();
+    let mut r = Render::new(call, &mut perms, ctx).await?;
+    let body = match action {
+        SchemeRead::SummaryList => {
+            let s = scheme_scope(&r, call, ctx, include_archived, true).await?;
+            let list = r.load_sorted(&s).await?;
+            Value::Array(
+                list.iter()
+                    .map(|s| json!({"title": s.row.title, "id": s.row.id.to_string(), "context_type": s.row.context_type}))
+                    .collect(),
+            )
+        }
+        SchemeRead::DetailList => {
+            let s = scheme_scope(&r, call, ctx, include_archived, false).await?;
+            let mut out = Vec::new();
+            for s in r.load_sorted(&s).await? {
+                out.push(r.scheme_json(&s).await?);
+            }
+            Value::Array(out)
+        }
+        SchemeRead::Show => {
+            let s = scheme_scope(&r, call, ctx, include_archived, true).await?;
+            let found = find_by_param(rows::standards(pool, &s).await?, id.unwrap_or_default())?;
+            let Some(row) = found else {
+                return not_found(call);
+            };
+            r.scheme_json(&Std::read(row)?).await?
+        }
+        SchemeRead::Default => {
+            if !ctx.english(call).await? {
+                return Err(Fallback("translated default scheme title"));
+            }
+            r.default_json().await?
+        }
+        SchemeRead::AccountDefault => {
+            if !r.perms.site_admin_flag("default_account_grading_scheme").await? {
+                // the action returns without rendering
+                return Ok(finish(call, meta, no_content()));
+            }
+            if !r.perms.grants(on_context(ctx), "read").await? {
+                return Ok(finish(call, meta, unauthorized(call)));
+            }
+            match ctx.grading_standard_id() {
+                None => Value::Null,
+                Some(id) => {
+                    let row = rows::standard(pool, id).await?.ok_or(Fallback("dangling grading_standard_id"))?;
+                    r.scheme_json(&Std::read(row)?).await?
+                }
+            }
+        }
+    };
+    Ok(finish(call, meta, call.json(body)))
+}
+
+/// `grading_standards_for_context(include_parent_accounts:)`
+async fn scheme_scope(r: &Render<'_, '_>, call: &Call, ctx: &Context, include_archived: bool, include_parents: bool) -> Result<Scope, Fallback> {
+    let Some(raw) = call.params.get("assignment_id") else {
+        return r.scope_for_context(include_archived, include_parents).await;
+    };
+    let Kind::Course(c) = &ctx.kind else {
+        return Err(Fallback("assignment_id on an account"));
+    };
+    let id = crate::api::paginate::ruby_to_i(raw);
+    if id.to_string() != raw {
+        return Err(Fallback("non-numeric assignment id"));
+    }
+    match rows::course_assignment(call.ctx.app.db.default_pool(), c.id, id).await? {
+        Some(a) => r.scope_for_assignment(&a, include_archived).await,
+        None => Err(Fallback("assignment not found")),
+    }
+}
+
+pub fn no_content() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    axum::http::StatusCode::NO_CONTENT.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_psych_scheme_data() {
+        let yaml = "---\n- - A\n  - 0.94\n- - B+\n  - 0.5\n- - 'yes'\n  - 0\n";
+        let data = parse_data(yaml).unwrap();
+        assert_eq!(data[0], ("A".into(), Num { v: 0.94, int: false }));
+        assert_eq!(data[2], ("yes".into(), Num { v: 0.0, int: true }));
+        assert!(parse_data("---\n- - \"A\\u00e9\"\n  - 0.9\n").is_none());
+        assert!(parse_data("---\n- - A\n  - !ruby/object:BigDecimal 18:0.9e0\n").is_none());
+        assert_eq!(parse_data("--- []\n").unwrap(), vec![]);
+    }
+
+    #[test]
+    fn rounds_like_ruby() {
+        assert_eq!(ruby_round(0.945 * 100.0, 2), 94.5);
+        assert_eq!(ruby_round(0.94 * 100.0, 2), 94.0);
+        assert_eq!(decimal_round2(0.9 * 4.0), 3.6);
+        assert_eq!(decimal_round2(0.7525 * 3.33), 2.51);
+    }
+}
