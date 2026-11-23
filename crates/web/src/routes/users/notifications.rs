@@ -308,7 +308,7 @@ async fn ensure_all_policies(
 async fn find_notification_by_param(
     pool: &canvas_db::PgPool,
     raw_name: &str,
-) -> Result<Option<db::NotificationRow>, sqlx::Error> {
+) -> Result<Option<db::NotificationRow>, canvas_db::Error> {
     let target_name = if raw_name == "Confirm SMS Communication Channel" {
         raw_name.to_string()
     } else {
