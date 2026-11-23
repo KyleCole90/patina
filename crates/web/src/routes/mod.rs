@@ -49,6 +49,7 @@ pub fn table() -> Router<AppState> {
         .merge(audit::routes())
         .merge(ff::routes())
         .merge(jobs::routes())
+        .merge(pacing::routes())
         .merge(sis_jobs::routes())
         .merge(polls_ai::routes())
 }
