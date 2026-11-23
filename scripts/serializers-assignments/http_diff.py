@@ -4,11 +4,12 @@ Sends every check-suite query shape across seeded courses and viewer roles
 (student, teacher, observer, admin, outsider, anonymous) with and without
 string ids, comparing status, headers, ETag presence, and body bytes.
 Usage: http_diff.py RAILS_URL RUST_URL WORLD_JSON DB"""
-import json, random, subprocess, sys, urllib.request, urllib.error
+import datetime, json, random, subprocess, sys, urllib.request, urllib.error
 
 rails, rust, world, db = sys.argv[1], sys.argv[2], json.load(open(sys.argv[3])), sys.argv[4]
 HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate"]
 R = random.Random(4242)
+NOW = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 def sql(q):
     out = subprocess.run(
@@ -36,6 +37,8 @@ def send(base, path, who, session, string_ids):
     h = {
         "Host": "www.example.com",
         "X-Canvas-Test-Reset": "1",
+        "X-Canvas-Test-Now": NOW,
+        "X-Canvas-Test-Time-Frozen": "1",
         "Accept": "application/json+canvas-string-ids" if string_ids else "application/json",
     }
     if who and session:
