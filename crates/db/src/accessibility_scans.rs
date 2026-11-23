@@ -267,3 +267,271 @@ pub async fn summary(pool: &PgPool, course_id: i64, f: &Filters) -> Result<Summa
     .collect();
     Ok(Summary { active, resolved, by_rule_type })
 }
+
+#[derive(Clone, Debug, FromRow, PartialEq)]
+pub struct IssueDetail {
+    pub id: i64,
+    pub course_id: i64,
+    pub accessibility_resource_scan_id: i64,
+    pub rule_type: String,
+    pub node_path: Option<String>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub wiki_page_id: Option<i64>,
+    pub assignment_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub discussion_topic_id: Option<i64>,
+    pub announcement_id: Option<i64>,
+    pub is_syllabus: bool,
+}
+
+const ISSUE_DETAIL_COLS: &str = "id, course_id, accessibility_resource_scan_id, rule_type, \
+    node_path, workflow_state, created_at, wiki_page_id, assignment_id, attachment_id, \
+    discussion_topic_id, announcement_id, is_syllabus";
+
+/// `AccessibilityIssue.find(issue_id)` (`Accessibility::ContentLoader`).
+pub async fn find_issue_by_id(pool: &PgPool, id: i64) -> Result<Option<IssueDetail>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {ISSUE_DETAIL_COLS} FROM public.accessibility_issues WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `@context.accessibility_issues.find(params[:id])`.
+pub async fn find_course_issue(pool: &PgPool, course_id: i64, id: i64) -> Result<Option<IssueDetail>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {ISSUE_DETAIL_COLS} FROM public.accessibility_issues WHERE course_id = $1 AND id = $2"
+    ))
+    .bind(course_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ResourceContent {
+    pub html: Option<String>,
+    pub updated_at: Option<NaiveDateTime>,
+    /// `wiki_id` for `WikiPage`, `assignment_id` for `DiscussionTopic`/`Announcement`.
+    pub extra_id: Option<i64>,
+}
+
+pub async fn load_wiki_page(
+    pool: &PgPool,
+    id: i64,
+    course_id: Option<i64>,
+) -> Result<Option<ResourceContent>, sqlx::Error> {
+    match course_id {
+        Some(cid) => {
+            sqlx::query_as(
+                "SELECT wp.body AS html, wp.updated_at, wp.wiki_id AS extra_id
+                 FROM public.wiki_pages wp
+                 INNER JOIN public.courses c ON c.wiki_id = wp.wiki_id
+                 WHERE c.id = $1 AND wp.id = $2",
+            )
+            .bind(cid)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+        }
+        None => {
+            sqlx::query_as("SELECT body AS html, updated_at, wiki_id AS extra_id FROM public.wiki_pages WHERE id = $1")
+                .bind(id)
+                .fetch_optional(pool)
+                .await
+        }
+    }
+}
+
+pub async fn load_assignment(
+    pool: &PgPool,
+    id: i64,
+    course_id: Option<i64>,
+) -> Result<Option<ResourceContent>, sqlx::Error> {
+    match course_id {
+        Some(cid) => {
+            sqlx::query_as(
+                "SELECT description AS html, updated_at, NULL::bigint AS extra_id
+                 FROM public.assignments
+                 WHERE context_type = 'Course' AND context_id = $1 AND id = $2 AND type = 'Assignment'",
+            )
+            .bind(cid)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT description AS html, updated_at, NULL::bigint AS extra_id
+                 FROM public.assignments
+                 WHERE id = $1 AND type = 'Assignment'",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+        }
+    }
+}
+
+pub async fn load_discussion_topic(
+    pool: &PgPool,
+    id: i64,
+    course_id: Option<i64>,
+) -> Result<Option<ResourceContent>, sqlx::Error> {
+    match course_id {
+        Some(cid) => {
+            sqlx::query_as(
+                "SELECT message AS html, updated_at, assignment_id AS extra_id
+                 FROM public.discussion_topics
+                 WHERE context_type = 'Course' AND context_id = $1 AND id = $2",
+            )
+            .bind(cid)
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT message AS html, updated_at, assignment_id AS extra_id
+                 FROM public.discussion_topics
+                 WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+        }
+    }
+}
+
+pub async fn load_syllabus(pool: &PgPool, course_id: i64) -> Result<Option<ResourceContent>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT syllabus_body AS html, updated_at, NULL::bigint AS extra_id
+         FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn update_wiki_page_body(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    id: i64,
+    wiki_id: Option<i64>,
+    course_id: i64,
+    body: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.wiki_pages SET body = $1, revised_at = $2, updated_at = $2 WHERE id = $3")
+        .bind(body)
+        .bind(now)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    if let Some(wid) = wiki_id {
+        sqlx::query("UPDATE public.wikis SET updated_at = $1 WHERE id = $2")
+            .bind(now)
+            .bind(wid)
+            .execute(&mut **tx)
+            .await?;
+    }
+    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(course_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_assignment_description(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    id: i64,
+    course_id: i64,
+    description: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET description = $1, updated_at = $2 WHERE id = $3")
+        .bind(description)
+        .bind(now)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(course_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_discussion_topic_message(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    id: i64,
+    course_id: i64,
+    message: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.discussion_topics SET message = $1, edited_at = $2, updated_at = $2 WHERE id = $3")
+        .bind(message)
+        .bind(now)
+        .bind(id)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(course_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_course_syllabus(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    course_id: i64,
+    syllabus_body: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.courses SET syllabus_body = $1, syllabus_updated_at = $2, updated_at = $2 WHERE id = $3",
+    )
+    .bind(syllabus_body)
+    .bind(now)
+    .bind(course_id)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
+pub async fn update_issue_and_scan_count(
+    tx: &mut sqlx::Transaction<'_, Postgres>,
+    issue_id: i64,
+    scan_id: i64,
+    workflow_state: &str,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.accessibility_issues
+         SET workflow_state = $1, updated_by_id = $2, updated_at = $3
+         WHERE id = $4",
+    )
+    .bind(workflow_state)
+    .bind(user_id)
+    .bind(now)
+    .bind(issue_id)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE public.accessibility_resource_scans
+         SET issue_count = (
+             SELECT COUNT(*)::int FROM public.accessibility_issues
+             WHERE accessibility_resource_scan_id = $1 AND workflow_state = 'active'
+         ),
+         updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(scan_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}

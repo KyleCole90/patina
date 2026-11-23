@@ -12,7 +12,7 @@ use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, patch};
 use canvas_core::id::GlobalId;
 use canvas_db::accessibility_scans::{self as db, Filters, ResourceColumn, ResourceTable, Scan, Sort, SortKey};
 use canvas_db::feature_flags::ContextRef;
@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use super::ported;
 use crate::AppState;
-use crate::api::{self, Call, Fallback, Page};
+use crate::api::{self, Call, Fallback, Page, Param};
 use crate::policy_flags::PolicyFlags;
 
 pub fn routes() -> Router<AppState> {
@@ -33,6 +33,8 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/accessibility/course_scan", ported(get(course_scan).post(create_course_scan)))
         .route("/courses/{course_id}/accessibility/issue_summary", ported(get(issue_summary)))
         .route("/courses/{course_id}/accessibility/resource_scan", ported(get(resource_scan)))
+        .route("/courses/{course_id}/accessibility/preview", ported(get(preview_show).post(preview_create)))
+        .route("/courses/{course_id}/accessibility_issues/{id}", ported(patch(update_issue)))
 }
 
 type Outcome = Result<Response, Fallback>;
@@ -72,6 +74,25 @@ async fn issue_summary(State(app): State<AppState>, Path(course): Path<String>, 
 async fn resource_scan(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
     let x = extra(course, &req);
     api::serve(app, req, move |call| index_resource_scans(call, x)).await
+}
+
+async fn preview_show(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
+    let x = extra(course, &req);
+    api::serve(app, req, move |call| show_preview(call, x)).await
+}
+
+async fn preview_create(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {
+    let x = extra(course, &req);
+    api::serve_json(app, req, move |call| create_preview(call, x)).await
+}
+
+async fn update_issue(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let x = extra(course, &req);
+    api::serve_json(app, req, move |call| patch_issue(call, x, id)).await
 }
 
 /// The course after `require_context` and the controllers'
@@ -266,12 +287,15 @@ fn filters(call: &Call, x: &Extra) -> Result<Filters, Fallback> {
         return Err(Fallback("filters param type"));
     }
     let given = |name: &str| lists.get(name).filter(|v| !v.is_empty());
-    if given("fromDate").is_some() || given("toDate").is_some() || given("workflowStates").is_some() {
-        return Err(Fallback("date or workflow state filter"));
+    if given("fromDate").is_some() || given("toDate").is_some() {
+        return Err(Fallback("date filter"));
     }
     let mut f = Filters::default();
     if let Some(rules) = given("ruleTypes") {
         f.rule_types = rules.clone();
+    }
+    if let Some(states) = given("workflowStates") {
+        f.workflow_states = states.clone();
     }
     if let Some(types) = given("artifactTypes") {
         f.resource_columns = Some(
@@ -354,39 +378,57 @@ async fn index_resource_scans(call: Call, x: Extra) -> Outcome {
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
 
-/// `scan.resource` as `scan_attributes` names it, plus `context_url`.
+/// `scan.resource` as `scan_attributes` names it, plus `context_url` and `resource_scan_path`.
 struct Resource {
     id: i64,
     class: String,
     url: String,
+    scan_path: Option<String>,
 }
 
 async fn resource(pool: &canvas_db::PgPool, scan: &Scan) -> Result<Resource, Fallback> {
-    if scan.is_syllabus {
-        return Err(Fallback("syllabus scan"));
-    }
     let course = scan.course_id;
+    if scan.is_syllabus {
+        return Ok(Resource {
+            id: course,
+            class: "Syllabus".into(),
+            url: format!("/courses/{course}/assignments/syllabus"),
+            scan_path: Some(format!("/courses/{course}/syllabus")),
+        });
+    }
     let sti = |table, id| async move {
         db::resource_type(pool, table, id).await?.ok_or(Fallback("scan resource row"))
     };
     Ok(match (scan.wiki_page_id, scan.assignment_id, scan.discussion_topic_id, scan.announcement_id) {
-        (Some(id), ..) => Resource { id, class: "WikiPage".into(), url: format!("/courses/{course}/pages/{id}") },
+        (Some(id), ..) => {
+            Resource { id, class: "WikiPage".into(), url: format!("/courses/{course}/pages/{id}"), scan_path: None }
+        }
         (_, Some(id), ..) => {
             // belongs_to :assignment finds only `type = 'Assignment'` rows
             if sti(ResourceTable::Assignments, id).await?.as_deref() != Some("Assignment") {
                 return Err(Fallback("assignment subclass"));
             }
-            Resource { id, class: "Assignment".into(), url: format!("/courses/{course}/assignments/{id}") }
+            Resource {
+                id,
+                class: "Assignment".into(),
+                url: format!("/courses/{course}/assignments/{id}"),
+                scan_path: None,
+            }
         }
         (_, _, Some(id), _) => {
             let class = sti(ResourceTable::DiscussionTopics, id).await?.unwrap_or_else(|| "DiscussionTopic".into());
-            Resource { id, class, url: format!("/courses/{course}/discussion_topics/{id}") }
+            Resource { id, class, url: format!("/courses/{course}/discussion_topics/{id}"), scan_path: None }
         }
         (_, _, _, Some(id)) => {
             if sti(ResourceTable::DiscussionTopics, id).await?.as_deref() != Some("Announcement") {
                 return Err(Fallback("announcement row of another type"));
             }
-            Resource { id, class: "Announcement".into(), url: format!("/courses/{course}/announcements/{id}") }
+            Resource {
+                id,
+                class: "Announcement".into(),
+                url: format!("/courses/{course}/announcements/{id}"),
+                scan_path: None,
+            }
         }
         _ => return Err(Fallback("scan without a page, assignment or topic")),
     })
@@ -404,7 +446,7 @@ async fn scan_json(pool: &canvas_db::PgPool, scan: &Scan, issues: &[&db::Issue])
     h.insert("resource_workflow_state".into(), json!(scan.resource_workflow_state));
     h.insert("resource_updated_at".into(), json!(scan.resource_updated_at.map(iso8601).unwrap_or_default()));
     h.insert("resource_url".into(), json!(r.url));
-    h.insert("resource_scan_path".into(), Value::Null);
+    h.insert("resource_scan_path".into(), json!(r.scan_path));
     h.insert("workflow_state".into(), json!(scan.workflow_state));
     h.insert("error_message".into(), json!(scan.error_message.clone().unwrap_or_default()));
     h.insert("closed_at".into(), json!(scan.closed_at.map(iso8601)));
@@ -443,4 +485,287 @@ fn issue_json(issue: &db::Issue) -> Result<Value, Fallback> {
         "issue_url": rule.and_then(|r| r.link),
         "form": meta(&issue.form)?,
     }))
+}
+
+#[derive(Clone, Copy)]
+enum IssueResource {
+    WikiPage(i64),
+    Assignment(i64),
+    DiscussionTopic(i64),
+    Syllabus(i64),
+}
+
+fn issue_resource(issue: &db::IssueDetail) -> Result<IssueResource, Fallback> {
+    if issue.is_syllabus {
+        Ok(IssueResource::Syllabus(issue.course_id))
+    } else if let Some(id) = issue.wiki_page_id {
+        Ok(IssueResource::WikiPage(id))
+    } else if let Some(id) = issue.assignment_id {
+        Ok(IssueResource::Assignment(id))
+    } else if let Some(id) = issue.discussion_topic_id.or(issue.announcement_id) {
+        Ok(IssueResource::DiscussionTopic(id))
+    } else {
+        Err(Fallback("unsupported accessibility issue resource"))
+    }
+}
+
+async fn load_issue_resource(
+    pool: &canvas_db::PgPool,
+    target: IssueResource,
+) -> Result<Option<db::ResourceContent>, canvas_db::Error> {
+    match target {
+        IssueResource::WikiPage(id) => db::load_wiki_page(pool, id, None).await,
+        IssueResource::Assignment(id) => db::load_assignment(pool, id, None).await,
+        IssueResource::DiscussionTopic(id) => db::load_discussion_topic(pool, id, None).await,
+        IssueResource::Syllabus(course_id) => db::load_syllabus(pool, course_id).await,
+    }
+}
+
+fn param_opt_str(p: Option<&Param>) -> Result<Option<String>, Fallback> {
+    match p {
+        None | Some(Param::Null) => Ok(None),
+        Some(Param::Str(s)) => Ok(Some(s.clone())),
+        Some(Param::Num(n)) => Ok(Some(n.clone())),
+        Some(Param::Bool(b)) => Ok(Some(b.to_string())),
+        _ => Err(Fallback("non-scalar accessibility param")),
+    }
+}
+
+fn param_i64(p: Option<&Param>) -> Result<Option<i64>, Fallback> {
+    match p {
+        None | Some(Param::Null) => Ok(None),
+        Some(Param::Str(s)) => {
+            if s.trim().is_empty() {
+                return Ok(None);
+            }
+            let id = GlobalId::parse(s).ok_or(Fallback("non-numeric accessibility id"))?;
+            if id.shard() != 0 {
+                return Err(Fallback("cross-shard id"));
+            }
+            Ok(Some(id.0))
+        }
+        Some(Param::Num(n)) => n.parse::<i64>().map(Some).map_err(|_| Fallback("non-numeric accessibility id")),
+        _ => Err(Fallback("non-numeric accessibility id")),
+    }
+}
+
+/// `Accessibility::PreviewController#show`.
+async fn show_preview(call: Call, x: Extra) -> Outcome {
+    let c = check(&call, &x).await?;
+    let raw_issue = call.params.get("issue_id").filter(|v| !v.trim().is_empty());
+    let Some(raw_issue) = raw_issue else {
+        return head(&x, StatusCode::BAD_REQUEST);
+    };
+    let issue_id = GlobalId::parse(raw_issue).ok_or(Fallback("non-numeric issue_id"))?;
+    if issue_id.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    let Some(issue) = db::find_issue_by_id(c.env.pool, issue_id.0).await? else {
+        return Err(Fallback("preview issue not found"));
+    };
+    let target = issue_resource(&issue)?;
+    let Some(res) = load_issue_resource(c.env.pool, target).await? else {
+        return Err(Fallback("preview resource not found"));
+    };
+    if res.updated_at.is_some_and(|u| u > issue.created_at) {
+        return Ok(call.enc.render(
+            StatusCode::CONFLICT,
+            json!({ "error": "Resource has been updated since this issue was detected" }),
+        ));
+    }
+    if let Some(path) = issue.node_path.as_deref().filter(|p| !p.trim().is_empty()) {
+        let html = res.html.as_deref().unwrap_or("");
+        match canvas_a11y::fix::preview_element(html, &issue.rule_type, path).map_err(|u| Fallback(u.0))? {
+            Some((content, metadata)) => {
+                let mut obj = Map::new();
+                obj.insert("content".into(), json!(content));
+                for (k, v) in metadata {
+                    obj.insert(k, v);
+                }
+                Ok(call.json(Value::Object(obj)))
+            }
+            None => Ok(call.enc.render(
+                StatusCode::NOT_FOUND,
+                json!({ "error": format!("Element not found at path: {path}") }),
+            )),
+        }
+    } else {
+        Ok(call.json(json!({ "content": res.html })))
+    }
+}
+
+/// `Accessibility::PreviewController#create`.
+async fn create_preview(call: Call, x: Extra) -> Outcome {
+    let c = check(&call, &x).await?;
+    let Some(rule) = param_opt_str(call.params.value("rule"))? else {
+        return Err(Fallback("preview create without rule"));
+    };
+    let Some(content_type) = param_opt_str(call.params.value("content_type"))? else {
+        return Err(Fallback("preview create without content_type"));
+    };
+    let content_id = param_i64(call.params.value("content_id"))?;
+    let path = param_opt_str(call.params.value("path"))?;
+    let value = param_opt_str(call.params.value("value"))?;
+
+    let res = match content_type.as_str() {
+        "Page" => {
+            let id = content_id.ok_or(Fallback("preview create without content_id"))?;
+            db::load_wiki_page(c.env.pool, id, Some(c.course)).await?
+        }
+        "Assignment" => {
+            let id = content_id.ok_or(Fallback("preview create without content_id"))?;
+            db::load_assignment(c.env.pool, id, Some(c.course)).await?
+        }
+        "DiscussionTopic" | "Announcement" => {
+            let id = content_id.ok_or(Fallback("preview create without content_id"))?;
+            db::load_discussion_topic(c.env.pool, id, Some(c.course)).await?
+        }
+        "Syllabus" => db::load_syllabus(c.env.pool, c.course).await?,
+        _ => return Err(Fallback("unsupported preview content_type")),
+    };
+    let Some(res) = res else {
+        return Err(Fallback("preview create resource not found"));
+    };
+    let Some(path_str) = path.as_deref().filter(|p| !p.trim().is_empty()) else {
+        return Err(Fallback("preview create without path"));
+    };
+    let outcome = canvas_a11y::fix::run_fix(
+        res.html.as_deref().unwrap_or(""),
+        &rule,
+        path_str,
+        value.as_deref(),
+        true,
+    )
+    .map_err(|u| Fallback(u.0))?;
+
+    let mut obj = Map::new();
+    obj.insert("content".into(), json!(outcome.content));
+    obj.insert("path".into(), json!(outcome.path));
+    if let Some(err) = &outcome.error {
+        obj.insert("error".into(), json!(err));
+    }
+    for (k, v) in outcome.metadata {
+        obj.insert(k, v);
+    }
+    let status = if outcome.error.is_none() { StatusCode::OK } else { StatusCode::BAD_REQUEST };
+    Ok(call.enc.render(status, Value::Object(obj)))
+}
+
+/// `AccessibilityIssuesController#update`.
+async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
+    let c = check(&call, &x).await?;
+    let me = call.ctx.login.as_ref().expect("check verified login").user.id;
+    // Course#tab_enabled?(TAB_ACCESSIBILITY) also requires a granular content permission
+    let can_manage = grants_any(
+        &c.env,
+        me,
+        c.course,
+        &["manage_course_content_add", "manage_course_content_edit", "manage_course_content_delete"],
+        call.ctx.clock.now_naive(),
+    )
+    .await?;
+    if !can_manage {
+        return Err(Fallback("accessibility tab unauthorized"));
+    }
+
+    let issue_id = GlobalId::parse(&raw_id).ok_or(Fallback("non-numeric issue id"))?;
+    if issue_id.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    let Some(issue) = db::find_course_issue(c.env.pool, c.course, issue_id.0).await? else {
+        return Err(Fallback("issue not found"));
+    };
+
+    let workflow_state = param_opt_str(call.params.value("workflow_state"))?;
+    let Some(state) = workflow_state.as_deref().filter(|s| matches!(*s, "resolved" | "dismissed")) else {
+        return Ok(call.enc.render(StatusCode::UNPROCESSABLE_ENTITY, json!({ "error": "Invalid workflow_state" })));
+    };
+
+    let now = call.ctx.clock.now_naive();
+    if state == "resolved" {
+        if !call.params.has("value") {
+            return Ok(call.enc.render(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!({ "error": "Value is required for resolved state" }),
+            ));
+        }
+        let value = param_opt_str(call.params.value("value"))?;
+        let allow_nil = matches!(issue.rule_type.as_str(), "img-alt" | "img-alt-filename" | "img-alt-length");
+        match value.as_deref() {
+            None if allow_nil => {}
+            None => {
+                return Ok(call.enc.render(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({ "error": "Value is required for resolved state" }),
+                ));
+            }
+            Some(v) if v.trim().is_empty() => {
+                return Ok(call.enc.render(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    json!({ "error": "Value is required for resolved state" }),
+                ));
+            }
+            Some(v) => {
+                if v.contains('<') || v.contains('>') || v.contains('&') {
+                    return Err(Fallback("value needs Sanitize.clean"));
+                }
+            }
+        }
+
+        let target = issue_resource(&issue)?;
+        if matches!(target, IssueResource::Syllabus(_))
+            && c.env.feature_enabled(&c.account, "syllabus_versioning").await?
+        {
+            return Err(Fallback("syllabus versioning"));
+        }
+        let Some(res) = load_issue_resource(c.env.pool, target).await? else {
+            return Err(Fallback("issue resource not found"));
+        };
+        if matches!(target, IssueResource::DiscussionTopic(_)) && res.extra_id.is_some() {
+            return Err(Fallback("graded discussion topic fix"));
+        }
+        let Some(path_str) = issue.node_path.as_deref().filter(|p| !p.trim().is_empty()) else {
+            return Err(Fallback("issue without node_path"));
+        };
+        let outcome = canvas_a11y::fix::run_fix(
+            res.html.as_deref().unwrap_or(""),
+            &issue.rule_type,
+            path_str,
+            value.as_deref(),
+            false,
+        )
+        .map_err(|u| Fallback(u.0))?;
+        if let Some(err) = outcome.error {
+            return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "error": err })));
+        }
+        let Some(fixed_html) = outcome.content else {
+            return Err(Fallback("fix produced no content"));
+        };
+
+        let mut tx = c.env.pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+        match target {
+            IssueResource::WikiPage(id) => {
+                db::update_wiki_page_body(&mut tx, id, res.extra_id, c.course, &fixed_html, now).await?;
+            }
+            IssueResource::Assignment(id) => {
+                db::update_assignment_description(&mut tx, id, c.course, &fixed_html, now).await?;
+            }
+            IssueResource::DiscussionTopic(id) => {
+                db::update_discussion_topic_message(&mut tx, id, c.course, &fixed_html, now).await?;
+            }
+            IssueResource::Syllabus(course_id) => {
+                db::update_course_syllabus(&mut tx, course_id, &fixed_html, now).await?;
+            }
+        }
+        db::update_issue_and_scan_count(&mut tx, issue.id, issue.accessibility_resource_scan_id, state, me, now)
+            .await?;
+        tx.commit().await?;
+    } else {
+        let mut tx = c.env.pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+        db::update_issue_and_scan_count(&mut tx, issue.id, issue.accessibility_resource_scan_id, state, me, now)
+            .await?;
+        tx.commit().await?;
+    }
+
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
