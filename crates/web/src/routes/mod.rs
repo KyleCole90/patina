@@ -10,6 +10,7 @@ mod courses;
 mod dashboard;
 mod context_pages;
 mod dev_keys;
+mod discussions;
 mod enrollments;
 mod eportfolios;
 mod feature_flags;
