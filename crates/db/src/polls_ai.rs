@@ -1,0 +1,764 @@
+//! Queries for route group `polls-ai`:
+//! `polling_polls`, `polling_poll_choices`, `polling_poll_sessions`,
+//! `polling_poll_submissions`, `ai_experiences`, `ai_conversations`,
+//! `ai_experience_context_files`, plus read-only lookups on `courses`,
+//! `course_sections`, and `enrollments`.
+
+use chrono::NaiveDateTime;
+use sqlx::{Error, FromRow, PgPool};
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PollRow {
+    pub id: i64,
+    pub question: Option<String>,
+    pub description: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub user_id: i64,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PollChoiceRow {
+    pub id: i64,
+    pub text: Option<String>,
+    pub is_correct: bool,
+    pub poll_id: i64,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub position: Option<i32>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PollSessionRow {
+    pub id: i64,
+    pub is_published: bool,
+    pub has_public_results: bool,
+    pub course_id: i64,
+    pub course_section_id: Option<i64>,
+    pub poll_id: i64,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PollSubmissionRow {
+    pub id: i64,
+    pub poll_id: i64,
+    pub poll_choice_id: i64,
+    pub user_id: i64,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub poll_session_id: i64,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AiExperienceRow {
+    pub id: i64,
+    pub root_account_id: i64,
+    pub account_id: i64,
+    pub course_id: i64,
+    pub title: String,
+    pub description: Option<String>,
+    pub facts: Option<String>,
+    pub learning_objective: String,
+    pub pedagogical_guidance: String,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub llm_conversation_context_id: Option<String>,
+    pub context_index_status: String,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AiConversationRow {
+    pub id: i64,
+    pub root_account_id: i64,
+    pub account_id: i64,
+    pub course_id: i64,
+    pub user_id: i64,
+    pub ai_experience_id: i64,
+    pub llm_conversation_id: String,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+const POLL_COLS: &str = "id, question, description, created_at, updated_at, user_id";
+const CHOICE_COLS: &str = "id, text, is_correct, poll_id, created_at, updated_at, position";
+const SESSION_COLS: &str =
+    "id, is_published, has_public_results, course_id, course_section_id, poll_id, created_at, updated_at";
+const SUBMISSION_COLS: &str =
+    "id, poll_id, poll_choice_id, user_id, created_at, updated_at, poll_session_id";
+const AI_EXP_COLS: &str = "id, root_account_id, account_id, course_id, title, description, facts, \
+    learning_objective, pedagogical_guidance, workflow_state, created_at, updated_at, \
+    llm_conversation_context_id, context_index_status";
+const AI_CONV_COLS: &str = "id, root_account_id, account_id, course_id, user_id, \
+    ai_experience_id, llm_conversation_id, workflow_state, created_at, updated_at";
+
+// ---------------------------------------------------------------------------
+// Polls
+// ---------------------------------------------------------------------------
+
+pub async fn list_polls_for_user(pool: &PgPool, user_id: i64) -> Result<Vec<PollRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {POLL_COLS} FROM polling_polls WHERE user_id = $1 ORDER BY created_at DESC"
+    ))
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_poll(pool: &PgPool, id: i64) -> Result<Option<PollRow>, Error> {
+    sqlx::query_as(&format!("SELECT {POLL_COLS} FROM polling_polls WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn create_poll(
+    pool: &PgPool,
+    user_id: i64,
+    question: &str,
+    description: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<PollRow, Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO polling_polls (user_id, question, description, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $4) RETURNING {POLL_COLS}"
+    ))
+    .bind(user_id)
+    .bind(question)
+    .bind(description)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_poll(
+    pool: &PgPool,
+    id: i64,
+    question: Option<&str>,
+    description: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<PollRow, Error> {
+    sqlx::query_as(&format!(
+        "UPDATE polling_polls SET question = $2, description = $3, updated_at = $4 \
+         WHERE id = $1 RETURNING {POLL_COLS}"
+    ))
+    .bind(id)
+    .bind(question)
+    .bind(description)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn delete_poll_cascade(pool: &PgPool, id: i64) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM polling_poll_submissions WHERE poll_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM polling_poll_sessions WHERE poll_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM polling_poll_choices WHERE poll_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM polling_polls WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+pub async fn poll_total_results(pool: &PgPool, poll_id: i64) -> Result<Vec<(i64, i64)>, Error> {
+    sqlx::query_as(
+        "SELECT poll_choice_id, COUNT(*)::bigint FROM polling_poll_submissions \
+         WHERE poll_id = $1 GROUP BY poll_choice_id ORDER BY poll_choice_id",
+    )
+    .bind(poll_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn poll_session_course_ids(pool: &PgPool, poll_id: i64) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar("SELECT DISTINCT course_id FROM polling_poll_sessions WHERE poll_id = $1")
+        .bind(poll_id)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn user_has_active_teacher_enrollment(pool: &PgPool, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM enrollments \
+         WHERE user_id = $1 AND type = 'TeacherEnrollment' AND workflow_state <> 'deleted')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn poll_has_session_for_user_enrollments(
+    pool: &PgPool,
+    poll_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM polling_poll_sessions \
+           WHERE poll_id = $1 \
+             AND course_id IN (SELECT course_id FROM enrollments WHERE user_id = $2 AND workflow_state <> 'deleted') \
+             AND (course_section_id IS NULL OR course_section_id IN (SELECT course_section_id FROM enrollments WHERE user_id = $2 AND workflow_state <> 'deleted')) \
+         )",
+    )
+    .bind(poll_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn poll_closed_and_viewable_for(
+    pool: &PgPool,
+    poll_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM polling_poll_sessions s \
+           INNER JOIN polling_poll_submissions sub ON sub.poll_session_id = s.id \
+           WHERE s.poll_id = $1 \
+             AND sub.user_id = $2 \
+             AND s.is_published = FALSE \
+             AND s.course_id IN (SELECT course_id FROM enrollments WHERE user_id = $2 AND workflow_state <> 'deleted') \
+             AND (s.course_section_id IS NULL OR s.course_section_id IN (SELECT course_section_id FROM enrollments WHERE user_id = $2 AND workflow_state <> 'deleted')) \
+         )",
+    )
+    .bind(poll_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Poll Choices
+// ---------------------------------------------------------------------------
+
+pub async fn list_poll_choices(pool: &PgPool, poll_id: i64) -> Result<Vec<PollChoiceRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {CHOICE_COLS} FROM polling_poll_choices WHERE poll_id = $1 ORDER BY position ASC"
+    ))
+    .bind(poll_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_poll_choice(
+    pool: &PgPool,
+    poll_id: i64,
+    id: i64,
+) -> Result<Option<PollChoiceRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {CHOICE_COLS} FROM polling_poll_choices WHERE poll_id = $1 AND id = $2"
+    ))
+    .bind(poll_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn create_poll_choice(
+    pool: &PgPool,
+    poll_id: i64,
+    text: &str,
+    is_correct: bool,
+    position: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<PollChoiceRow, Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO polling_poll_choices (poll_id, text, is_correct, position, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $5) RETURNING {CHOICE_COLS}"
+    ))
+    .bind(poll_id)
+    .bind(text)
+    .bind(is_correct)
+    .bind(position)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_poll_choice(
+    pool: &PgPool,
+    id: i64,
+    text: Option<&str>,
+    is_correct: bool,
+    position: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<PollChoiceRow, Error> {
+    sqlx::query_as(&format!(
+        "UPDATE polling_poll_choices SET text = $2, is_correct = $3, position = $4, updated_at = $5 \
+         WHERE id = $1 RETURNING {CHOICE_COLS}"
+    ))
+    .bind(id)
+    .bind(text)
+    .bind(is_correct)
+    .bind(position)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn delete_poll_choice_cascade(pool: &PgPool, id: i64) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM polling_poll_submissions WHERE poll_choice_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM polling_poll_choices WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+// ---------------------------------------------------------------------------
+// Poll Sessions
+// ---------------------------------------------------------------------------
+
+pub async fn list_poll_sessions(pool: &PgPool, poll_id: i64) -> Result<Vec<PollSessionRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {SESSION_COLS} FROM polling_poll_sessions WHERE poll_id = $1 ORDER BY id ASC"
+    ))
+    .bind(poll_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_poll_session(
+    pool: &PgPool,
+    poll_id: i64,
+    id: i64,
+) -> Result<Option<PollSessionRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {SESSION_COLS} FROM polling_poll_sessions WHERE poll_id = $1 AND id = $2"
+    ))
+    .bind(poll_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn list_available_poll_sessions(
+    pool: &PgPool,
+    user_id: i64,
+    is_published: bool,
+) -> Result<Vec<PollSessionRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {SESSION_COLS} FROM polling_poll_sessions \
+         WHERE is_published = $2 \
+           AND course_id IN (SELECT course_id FROM enrollments WHERE user_id = $1 AND workflow_state <> 'deleted') \
+           AND (course_section_id IS NULL OR course_section_id IN (SELECT course_section_id FROM enrollments WHERE user_id = $1 AND workflow_state <> 'deleted')) \
+         ORDER BY id ASC"
+    ))
+    .bind(user_id)
+    .bind(is_published)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn create_poll_session(
+    pool: &PgPool,
+    poll_id: i64,
+    course_id: i64,
+    course_section_id: Option<i64>,
+    has_public_results: bool,
+    now: NaiveDateTime,
+) -> Result<PollSessionRow, Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO polling_poll_sessions \
+         (poll_id, course_id, course_section_id, is_published, has_public_results, created_at, updated_at) \
+         VALUES ($1, $2, $3, FALSE, $4, $5, $5) RETURNING {SESSION_COLS}"
+    ))
+    .bind(poll_id)
+    .bind(course_id)
+    .bind(course_section_id)
+    .bind(has_public_results)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_poll_session(
+    pool: &PgPool,
+    id: i64,
+    course_id: i64,
+    course_section_id: Option<i64>,
+    has_public_results: bool,
+    now: NaiveDateTime,
+) -> Result<PollSessionRow, Error> {
+    sqlx::query_as(&format!(
+        "UPDATE polling_poll_sessions \
+         SET course_id = $2, course_section_id = $3, has_public_results = $4, updated_at = $5 \
+         WHERE id = $1 RETURNING {SESSION_COLS}"
+    ))
+    .bind(id)
+    .bind(course_id)
+    .bind(course_section_id)
+    .bind(has_public_results)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn set_poll_session_published(
+    pool: &PgPool,
+    id: i64,
+    is_published: bool,
+    now: NaiveDateTime,
+) -> Result<PollSessionRow, Error> {
+    sqlx::query_as(&format!(
+        "UPDATE polling_poll_sessions SET is_published = $2, updated_at = $3 \
+         WHERE id = $1 RETURNING {SESSION_COLS}"
+    ))
+    .bind(id)
+    .bind(is_published)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn delete_poll_session_cascade(pool: &PgPool, id: i64) -> Result<(), Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM polling_poll_submissions WHERE poll_session_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM polling_poll_sessions WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+pub async fn poll_session_results(
+    pool: &PgPool,
+    poll_session_id: i64,
+) -> Result<Vec<(i64, i64)>, Error> {
+    sqlx::query_as(
+        "SELECT poll_choice_id, COUNT(*)::bigint FROM polling_poll_submissions \
+         WHERE poll_session_id = $1 GROUP BY poll_choice_id ORDER BY poll_choice_id",
+    )
+    .bind(poll_session_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn poll_session_has_submission_from(
+    pool: &PgPool,
+    poll_session_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM polling_poll_submissions WHERE poll_session_id = $1 AND user_id = $2)",
+    )
+    .bind(poll_session_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Poll Submissions
+// ---------------------------------------------------------------------------
+
+pub async fn list_poll_submissions_for_session(
+    pool: &PgPool,
+    poll_session_id: i64,
+    user_id: Option<i64>,
+) -> Result<Vec<PollSubmissionRow>, Error> {
+    match user_id {
+        Some(uid) => {
+            sqlx::query_as(&format!(
+                "SELECT {SUBMISSION_COLS} FROM polling_poll_submissions \
+                 WHERE poll_session_id = $1 AND user_id = $2 ORDER BY id ASC"
+            ))
+            .bind(poll_session_id)
+            .bind(uid)
+            .fetch_all(pool)
+            .await
+        }
+        None => {
+            sqlx::query_as(&format!(
+                "SELECT {SUBMISSION_COLS} FROM polling_poll_submissions \
+                 WHERE poll_session_id = $1 ORDER BY id ASC"
+            ))
+            .bind(poll_session_id)
+            .fetch_all(pool)
+            .await
+        }
+    }
+}
+
+pub async fn find_poll_submission(
+    pool: &PgPool,
+    poll_session_id: i64,
+    id: i64,
+) -> Result<Option<PollSubmissionRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {SUBMISSION_COLS} FROM polling_poll_submissions \
+         WHERE poll_session_id = $1 AND id = $2"
+    ))
+    .bind(poll_session_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn create_poll_submission(
+    pool: &PgPool,
+    poll_id: i64,
+    poll_session_id: i64,
+    poll_choice_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<PollSubmissionRow, Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO polling_poll_submissions \
+         (poll_id, poll_session_id, poll_choice_id, user_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $5) RETURNING {SUBMISSION_COLS}"
+    ))
+    .bind(poll_id)
+    .bind(poll_session_id)
+    .bind(poll_choice_id)
+    .bind(user_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Read-only course / section lookups
+// ---------------------------------------------------------------------------
+
+pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<CourseRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, account_id, root_account_id, workflow_state, name FROM courses WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn course_section_belongs_to_course(
+    pool: &PgPool,
+    course_id: i64,
+    section_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM course_sections WHERE id = $1 AND course_id = $2)",
+    )
+    .bind(section_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// AI Experiences & AI Conversations
+// ---------------------------------------------------------------------------
+
+pub async fn list_ai_experiences(
+    pool: &PgPool,
+    course_id: i64,
+    published_only: bool,
+    workflow_state: Option<&str>,
+) -> Result<Vec<AiExperienceRow>, Error> {
+    let mut sql = format!(
+        "SELECT {AI_EXP_COLS} FROM ai_experiences \
+         WHERE course_id = $1 AND workflow_state <> 'deleted'"
+    );
+    if published_only {
+        sql.push_str(" AND workflow_state = 'published'");
+    }
+    if workflow_state.is_some() {
+        sql.push_str(" AND workflow_state = $2");
+    }
+    sql.push_str(" ORDER BY id ASC");
+    let mut q = sqlx::query_as(&sql).bind(course_id);
+    if let Some(ws) = workflow_state {
+        q = q.bind(ws);
+    }
+    q.fetch_all(pool).await
+}
+
+pub async fn find_ai_experience(pool: &PgPool, id: i64) -> Result<Option<AiExperienceRow>, Error> {
+    sqlx::query_as(&format!("SELECT {AI_EXP_COLS} FROM ai_experiences WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_ai_experience(
+    pool: &PgPool,
+    root_account_id: i64,
+    account_id: i64,
+    course_id: i64,
+    title: &str,
+    description: Option<&str>,
+    facts: Option<&str>,
+    learning_objective: &str,
+    pedagogical_guidance: &str,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<AiExperienceRow, Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO ai_experiences \
+         (root_account_id, account_id, course_id, title, description, facts, \
+          learning_objective, pedagogical_guidance, workflow_state, context_index_status, \
+          created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'not_started', $10, $10) \
+         RETURNING {AI_EXP_COLS}"
+    ))
+    .bind(root_account_id)
+    .bind(account_id)
+    .bind(course_id)
+    .bind(title)
+    .bind(description)
+    .bind(facts)
+    .bind(learning_objective)
+    .bind(pedagogical_guidance)
+    .bind(workflow_state)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_ai_experience(
+    pool: &PgPool,
+    id: i64,
+    title: &str,
+    description: Option<&str>,
+    facts: Option<&str>,
+    learning_objective: &str,
+    pedagogical_guidance: &str,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<AiExperienceRow, Error> {
+    sqlx::query_as(&format!(
+        "UPDATE ai_experiences \
+         SET title = $2, description = $3, facts = $4, learning_objective = $5, \
+             pedagogical_guidance = $6, workflow_state = $7, updated_at = $8 \
+         WHERE id = $1 RETURNING {AI_EXP_COLS}"
+    ))
+    .bind(id)
+    .bind(title)
+    .bind(description)
+    .bind(facts)
+    .bind(learning_objective)
+    .bind(pedagogical_guidance)
+    .bind(workflow_state)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn soft_delete_ai_experience(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<AiExperienceRow>, Error> {
+    sqlx::query_as(&format!(
+        "UPDATE ai_experiences SET workflow_state = 'deleted' \
+         WHERE id = $1 AND workflow_state <> 'deleted' RETURNING {AI_EXP_COLS}"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn has_student_conversations(
+    pool: &PgPool,
+    ai_experience_id: i64,
+    course_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM ai_conversations \
+           INNER JOIN enrollments ON enrollments.user_id = ai_conversations.user_id \
+           WHERE ai_conversations.ai_experience_id = $1 \
+             AND ai_conversations.workflow_state <> 'deleted' \
+             AND enrollments.course_id = $2 \
+             AND enrollments.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+             AND enrollments.workflow_state NOT IN ('deleted', 'rejected') \
+         )",
+    )
+    .bind(ai_experience_id)
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn has_context_files(pool: &PgPool, ai_experience_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM ai_experience_context_files WHERE ai_experience_id = $1)",
+    )
+    .bind(ai_experience_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn latest_ai_conversation_for_user(
+    pool: &PgPool,
+    ai_experience_id: i64,
+    user_id: i64,
+) -> Result<Option<AiConversationRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {AI_CONV_COLS} FROM ai_conversations \
+         WHERE ai_experience_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY updated_at DESC LIMIT 1"
+    ))
+    .bind(ai_experience_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn active_ai_conversation_for_user(
+    pool: &PgPool,
+    ai_experience_id: i64,
+    user_id: i64,
+) -> Result<Option<AiConversationRow>, Error> {
+    sqlx::query_as(&format!(
+        "SELECT {AI_CONV_COLS} FROM ai_conversations \
+         WHERE ai_experience_id = $1 AND user_id = $2 AND workflow_state = 'active' \
+         ORDER BY id ASC LIMIT 1"
+    ))
+    .bind(ai_experience_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn complete_ai_conversation(pool: &PgPool, id: i64) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE ai_conversations SET workflow_state = 'completed' \
+         WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .execute(pool)
+    .await
+    .map(drop)
+}
