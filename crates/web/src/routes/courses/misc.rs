@@ -586,7 +586,10 @@ async fn students_action(call: Call, raw_course: String, lang: Option<String>) -
         Visibility::Limited
     };
 
-    let types = vec!["StudentEnrollment".to_string()];
+    let types = vec![
+        "StudentEnrollment".to_string(),
+        "StudentViewEnrollment".to_string(),
+    ];
     let states = vec!["active".to_string()];
     let ids = sdb::roster_page(
         pool,
@@ -622,7 +625,7 @@ async fn students_action(call: Call, raw_course: String, lang: Option<String>) -
                     v.user_json(&UserArgs {
                         user: uid,
                         includes: &[],
-                        course: None,
+                        course: Some(course.id),
                         enrollments: None,
                         excludes: &[],
                     })
@@ -686,6 +689,7 @@ async fn recent_students_action(call: Call, raw_course: String, lang: Option<Str
 
     let uids: Vec<i64> = items.iter().map(|(id, _)| *id).collect();
     let need = Need {
+        course: Some(course.id),
         users: uids.clone(),
         ..Need::default()
     };
@@ -704,7 +708,7 @@ async fn recent_students_action(call: Call, raw_course: String, lang: Option<Str
                     let mut obj = v.user_json(&UserArgs {
                         user: uid,
                         includes: &[],
-                        course: None,
+                        course: Some(course.id),
                         enrollments: None,
                         excludes: &[],
                     })?;
@@ -764,6 +768,7 @@ async fn student_view_student_action(
         return Err(Fallback("create test student"));
     };
     let need = Need {
+        course: Some(course.id),
         users: vec![test_uid],
         ..Need::default()
     };
@@ -779,7 +784,7 @@ async fn student_view_student_action(
             v.user_json(&UserArgs {
                 user: test_uid,
                 includes: &[],
-                course: None,
+                course: Some(course.id),
                 enrollments: None,
                 excludes: &[],
             })
@@ -806,7 +811,7 @@ async fn content_share_users_action(
     let Some(term) = call.params.get("search_term") else {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
-            json!({ "errors": [{ "message": "Search term required" }] }),
+            json!({ "status": "bad_request", "message": "Search term required" }),
         )));
     };
 
@@ -915,7 +920,11 @@ async fn activity_stream_action(call: Call, raw_course: String, lang: Option<Str
     if cdb::course_has_stream_items(pool, course.id, me).await? {
         return Err(Fallback("non-empty course activity_stream"));
     }
-    let page = Page::from_params(&call.params, 0).ok_or(Fallback("invalid page"))?;
+    // `CoursesController#activity_stream` passes `default_per_page: 21` (actually `max_per_page: 21` / `per_page: 21`)
+    let mut page = Page::from_params(&call.params, 0).ok_or(Fallback("invalid page"))?;
+    if call.params.get("per_page").is_none() {
+        page.per_page = 21;
+    }
     let link = page.link_header(
         &format!("{}/api/v1/courses/{}/activity_stream", call.origin, course.id),
         &call.params,
@@ -957,7 +966,20 @@ async fn todo_items_action(call: Call, raw_course: String, lang: Option<String>)
     if cdb::course_has_active_assignments(pool, course.id).await? {
         return Err(Fallback("course todo_items with published assignments"));
     }
-    Ok(call.json(Value::Array(vec![])))
+    let per_page = call
+        .params
+        .get("per_page")
+        .map_or(api::paginate::PER_PAGE, api::paginate::ruby_to_i)
+        .clamp(1, api::paginate::MAX_PER_PAGE);
+    let mut base = format!("{}/api/v1/courses/{}/todo?", call.origin, course.id);
+    let query = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    if !query.is_empty() {
+        base.push_str(&query);
+        base.push('&');
+    }
+    let url = format!("{base}page=first&per_page={per_page}");
+    let link = format!("<{url}>; rel=\"current\",<{url}>; rel=\"first\",<{url}>; rel=\"last\"");
+    Ok(api::with_link(call.json(Value::Array(vec![])), &link))
 }
 
 async fn effective_due_dates_action(
@@ -1084,17 +1106,7 @@ async fn user_progress_action(
 
     let pool = call.ctx.app.db.default_pool();
     // `target_user = api_find(@context.users, params[:user_id])`
-    let in_course: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.enrollments
-            WHERE course_id = $1 AND user_id = $2
-              AND workflow_state IN ('active', 'invited', 'completed', 'inactive', 'creation_pending')
-        )",
-    )
-    .bind(course.id)
-    .bind(target_uid)
-    .fetch_one(pool)
-    .await?;
+    let in_course = cdb::user_in_course(pool, course.id, target_uid).await?;
     if !in_course {
         return Ok(call.error(ApiError::NotFound));
     }
@@ -1122,18 +1134,7 @@ async fn user_progress_action(
     let module_based = modules
         .iter()
         .any(|m| has_completion_requirements(m.completion_requirements.as_deref()));
-    let is_student: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.enrollments
-            WHERE course_id = $1 AND user_id = $2
-              AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
-              AND workflow_state <> 'deleted'
-        )",
-    )
-    .bind(course.id)
-    .bind(target_uid)
-    .fetch_one(pool)
-    .await?;
+    let is_student = cdb::user_is_student_in_course(pool, course.id, target_uid).await?;
 
     if !module_based || !is_student {
         return Ok(call.error(ApiError::Json(
@@ -1324,7 +1325,7 @@ async fn conversion_job_status_action(
     match cdb::latest_course_progress_by_created_at(
         pool,
         course.id,
-        "convert_differentiation_tag_overrides_to_adhoc",
+        "convert_tag_overrides_to_adhoc_overrides",
     )
     .await?
     {
@@ -1381,7 +1382,7 @@ async fn convert_tag_overrides_action(
     if cdb::has_active_course_progress(
         pool,
         course.id,
-        "convert_differentiation_tag_overrides_to_adhoc",
+        "convert_tag_overrides_to_adhoc_overrides",
     )
     .await?
     {

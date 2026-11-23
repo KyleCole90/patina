@@ -16,8 +16,8 @@ use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
 use crate::routes::courses::settings::{english_context_full, param_to_bool, resolve_inherited_bool};
 use crate::routes::courses::{
-    Outcome, Perm, accept_language, english, find_course_full, require_user, ruby_array,
-    strip_json, unauthorized, view,
+    Outcome, Perm, accept_language, apply_test_mode_default_tz, english, find_course_full,
+    require_user, ruby_array, strip_json, unauthorized, view,
 };
 
 pub async fn api_show(
@@ -173,7 +173,8 @@ async fn api_show_action(
         viewer: me,
         ..Need::default()
     };
-    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    apply_test_mode_default_tz(&call, &mut rows);
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),
@@ -550,7 +551,8 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
         viewer: me,
         ..Need::default()
     };
-    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    apply_test_mode_default_tz(&call, &mut rows);
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),

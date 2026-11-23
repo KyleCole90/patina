@@ -256,6 +256,22 @@ pub(crate) fn accept_language(req: &Request) -> Option<String> {
     req.headers().get("accept-language").and_then(|v| v.to_str().ok()).map(str::to_string)
 }
 
+pub(crate) fn test_host(req: &Request) -> Option<String> {
+    req.headers().get("x-canvas-test-host").and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
+/// Matches `rust/harness/rails_test_mode.rb`: in test mode,
+/// `Account.time_zone_attribute_defaults[:default_time_zone] = "UTC"`.
+pub(crate) fn apply_test_mode_default_tz(call: &Call, rows: &mut Rows) {
+    if call.ctx.app.test_mode {
+        for a in rows.account_details.values_mut() {
+            if a.root_account_id == 0 && a.default_time_zone.is_none() {
+                a.default_time_zone = Some("UTC".into());
+            }
+        }
+    }
+}
+
 /// `set_locale`, which runs before `require_user`: the port answers only
 /// where Rails would pick English. Saves `browser_locale` as Rails does.
 pub(crate) async fn english(call: &Call, accept_language: Option<&str>) -> Result<(), Fallback> {
@@ -331,9 +347,17 @@ pub(crate) fn require_user(call: &Call) -> Result<Option<Response>, Fallback> {
     }
 }
 
-/// `render_unauthorized_action`.
+/// `render_unauthorized_action` (always sets `set_no_cache_headers` for both 401 and 403).
 pub(crate) fn unauthorized(call: &Call) -> Response {
-    call.error(if call.ctx.login.is_some() { ApiError::Unauthorized } else { ApiError::Unauthenticated })
+    if call.ctx.login.is_some() {
+        call.error(ApiError::Unauthorized)
+    } else {
+        let mut res = call.error(ApiError::Unauthenticated);
+        let h = res.headers_mut();
+        h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+        res
+    }
 }
 
 /// One request's policy facts, with flags loaded as the rules ask for them.

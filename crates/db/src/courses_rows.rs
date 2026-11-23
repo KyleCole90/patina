@@ -1077,7 +1077,7 @@ pub async fn recent_students_page(
     .await?;
 
     let rows: Vec<(i64, Option<NaiveDateTime>)> = sqlx::query_as(
-        "SELECT u.id, MAX(COALESCE(p.current_login_at, p.last_login_at)) AS last_login
+        "SELECT u.id, MAX(p.current_login_at) AS last_login
          FROM public.users u
          JOIN public.enrollments e ON e.user_id = u.id
          LEFT JOIN public.pseudonyms p
@@ -1161,7 +1161,7 @@ pub async fn content_share_users_page(
               AND au.workflow_state = 'active' AND a.workflow_state = 'active'
               AND (a.id = $1 OR a.root_account_id = $1)
               AND (
-                (r.built_in = true AND r.base_role_type = 'AccountMembership')
+                (r.workflow_state = 'built_in' AND r.base_role_type = 'AccountMembership')
                 OR EXISTS (
                   SELECT 1 FROM public.role_overrides ro
                   WHERE ro.role_id = r.id AND ro.permission = 'manage_course_content_add'
@@ -1180,7 +1180,7 @@ pub async fn content_share_users_page(
               AND au.workflow_state = 'active' AND a.workflow_state = 'active'
               AND (a.id = $1 OR a.root_account_id = $1)
               AND (
-                (r.built_in = true AND r.base_role_type = 'AccountMembership')
+                (r.workflow_state = 'built_in' AND r.base_role_type = 'AccountMembership')
                 OR EXISTS (
                   SELECT 1 FROM public.role_overrides ro
                   WHERE ro.role_id = r.id AND ro.permission = 'manage_course_content_add'
@@ -1576,7 +1576,7 @@ pub async fn insert_syllabus_a11y_issue(
         "INSERT INTO public.accessibility_issues
             (accessibility_resource_scan_id, course_id, root_account_id,
              rule_type, node_path, metadata, workflow_state, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $7)",
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, 'active', $7, $7)",
     )
     .bind(scan_id)
     .bind(course_id)
@@ -1730,7 +1730,6 @@ pub struct CourseRoleRow {
     pub id: i64,
     pub name: String,
     pub base_role_type: String,
-    pub built_in: bool,
     pub workflow_state: String,
 }
 
@@ -1739,14 +1738,14 @@ pub async fn course_roles_for_account(
     root_account_id: i64,
 ) -> Result<Vec<CourseRoleRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, name, base_role_type, built_in, workflow_state
+        "SELECT id, name, base_role_type, workflow_state
          FROM public.roles
-         WHERE (root_account_id = $1 OR built_in = true)
+         WHERE root_account_id = $1
            AND base_role_type IN (
              'StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment',
              'DesignerEnrollment', 'ObserverEnrollment'
            )
-           AND workflow_state = 'active'
+           AND workflow_state IN ('active', 'built_in')
          ORDER BY id ASC",
     )
     .bind(root_account_id)
@@ -1826,4 +1825,60 @@ pub async fn icu_sort_order(pool: &PgPool, keys: &[String]) -> Result<Vec<usize>
     .fetch_all(pool)
     .await?;
     Ok(ordered.into_iter().map(|i| i as usize).collect())
+}
+
+pub async fn user_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.enrollments
+            WHERE course_id = $1 AND user_id = $2
+              AND workflow_state IN ('active', 'invited', 'completed', 'inactive', 'creation_pending')
+        )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_is_student_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.enrollments
+            WHERE course_id = $1 AND user_id = $2
+              AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+              AND workflow_state <> 'deleted'
+        )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub type ExternalToolTabRow = (i64, String, Option<String>, Option<String>, Option<i64>);
+
+pub async fn context_external_tools_for_tabs(
+    pool: &PgPool,
+    context_type: &str,
+    context_ids: &[i64],
+) -> Result<Vec<ExternalToolTabRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, settings, tool_id, developer_key_id
+         FROM public.context_external_tools
+         WHERE context_type = $1 AND context_id = ANY($2) AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(context_type)
+    .bind(context_ids)
+    .fetch_all(pool)
+    .await
 }

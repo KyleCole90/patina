@@ -24,7 +24,7 @@ use crate::routes::courses::settings::{
 };
 use crate::routes::courses::{
     Outcome, Perm, accept_language, english, find_course_full, require_user, ruby_array,
-    strip_json, unauthorized,
+    strip_json, test_host, unauthorized,
 };
 
 pub async fn user_tabs(
@@ -33,7 +33,8 @@ pub async fn user_tabs(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| user_tabs_action(call, user_id, lang)).await
+    let host = test_host(&req);
+    api::serve(app, req, move |call| user_tabs_action(call, user_id, lang, host)).await
 }
 
 pub async fn course_tabs(
@@ -42,7 +43,8 @@ pub async fn course_tabs(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| course_tabs_action(call, course_id, lang)).await
+    let host = test_host(&req);
+    api::serve(app, req, move |call| course_tabs_action(call, course_id, lang, host)).await
 }
 
 pub async fn account_tabs(
@@ -51,7 +53,8 @@ pub async fn account_tabs(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| account_tabs_action(call, account_id, lang)).await
+    let host = test_host(&req);
+    api::serve(app, req, move |call| account_tabs_action(call, account_id, lang, host)).await
 }
 
 pub async fn group_tabs(
@@ -60,7 +63,8 @@ pub async fn group_tabs(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| group_tabs_action(call, group_id, lang)).await
+    let host = test_host(&req);
+    api::serve(app, req, move |call| group_tabs_action(call, group_id, lang, host)).await
 }
 
 pub async fn update_course_tab(
@@ -69,17 +73,27 @@ pub async fn update_course_tab(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let host = test_host(&req);
     api::serve_json(app, req, move |call| {
-        update_course_tab_action(call, course_id, tab_id, lang)
+        update_course_tab_action(call, course_id, tab_id, lang, host)
     })
     .await
+}
+
+fn context_origin(host: Option<&str>) -> String {
+    format!("http://{}", host.unwrap_or("localhost"))
 }
 
 // ============================================================================
 // `GET /api/v1/users/:user_id/tabs` (221 reqs in check suite!)
 // ============================================================================
 
-async fn user_tabs_action(call: Call, raw_user: String, lang: Option<String>) -> Outcome {
+async fn user_tabs_action(
+    call: Call,
+    raw_user: String,
+    lang: Option<String>,
+    host: Option<String>,
+) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -173,10 +187,11 @@ async fn user_tabs_action(call: Call, raw_user: String, lang: Option<String>) ->
         "/account_notifications",
     ));
 
+    let ctx_origin = context_origin(host.as_deref());
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_to_json(t, i + 1, &call.origin, "users", target_uid))
+        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "users", target_uid))
         .collect();
     Ok(call.json(Value::Array(out)))
 }
@@ -185,7 +200,12 @@ async fn user_tabs_action(call: Call, raw_user: String, lang: Option<String>) ->
 // `GET /api/v1/courses/:course_id/tabs` & `PUT /api/v1/courses/:course_id/tabs/:tab_id`
 // ============================================================================
 
-async fn course_tabs_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+async fn course_tabs_action(
+    call: Call,
+    raw_course: String,
+    lang: Option<String>,
+    host: Option<String>,
+) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -209,10 +229,11 @@ async fn course_tabs_action(call: Call, raw_course: String, lang: Option<String>
         return Ok(call.error(ApiError::NotFound));
     }
 
+    let ctx_origin = context_origin(host.as_deref());
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_to_json(t, i + 1, &call.origin, "courses", course.id))
+        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "courses", course.id))
         .collect();
     Ok(call.json(Value::Array(out)))
 }
@@ -222,6 +243,7 @@ async fn update_course_tab_action(
     raw_course: String,
     raw_tab: String,
     lang: Option<String>,
+    host: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
@@ -356,14 +378,20 @@ async fn update_course_tab_action(
     cdb::update_course_tab_configuration(pool, course.id, &encoded, call.ctx.clock.now_naive())
         .await?;
 
-    Ok(call.json(tab_to_json(&tab, tab_pos, &call.origin, "courses", course.id)))
+    let ctx_origin = context_origin(host.as_deref());
+    Ok(call.json(tab_to_json(&tab, tab_pos, &ctx_origin, &call.origin, "courses", course.id)))
 }
 
 // ============================================================================
 // `GET /api/v1/accounts/:account_id/tabs`
 // ============================================================================
 
-async fn account_tabs_action(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+async fn account_tabs_action(
+    call: Call,
+    raw_account: String,
+    lang: Option<String>,
+    host: Option<String>,
+) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -455,10 +483,11 @@ async fn account_tabs_action(call: Call, raw_account: String, lang: Option<Strin
     };
     let can = |r: &str| rights.get(r).copied().unwrap_or(false);
     let tabs = nav::account_tabs(&af, &can);
+    let ctx_origin = context_origin(host.as_deref());
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_to_json(t, i + 1, &call.origin, "accounts", account.id))
+        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "accounts", account.id))
         .collect();
     Ok(call.json(Value::Array(out)))
 }
@@ -467,7 +496,12 @@ async fn account_tabs_action(call: Call, raw_account: String, lang: Option<Strin
 // `GET /api/v1/groups/:group_id/tabs`
 // ============================================================================
 
-async fn group_tabs_action(call: Call, raw_group: String, lang: Option<String>) -> Outcome {
+async fn group_tabs_action(
+    call: Call,
+    raw_group: String,
+    lang: Option<String>,
+    host: Option<String>,
+) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -529,10 +563,11 @@ async fn group_tabs_action(call: Call, raw_group: String, lang: Option<String>) 
         tabs.push(Tab::link(8, "Collaborations", "collaborations", format!("{b}/lti_collaborations")));
     }
 
+    let ctx_origin = context_origin(host.as_deref());
     let out: Vec<Value> = tabs
         .iter()
         .enumerate()
-        .map(|(i, t)| tab_to_json(t, i + 1, &call.origin, "groups", group.id))
+        .map(|(i, t)| tab_to_json(t, i + 1, &ctx_origin, &call.origin, "groups", group.id))
         .collect();
     Ok(call.json(Value::Array(out)))
 }
@@ -643,16 +678,7 @@ async fn load_tool_tabs(
     context_type: &str,
     context_ids: &[i64],
 ) -> Result<Vec<ToolTab>, Fallback> {
-    let rows: Vec<(i64, String, Option<String>, Option<String>, Option<i64>)> = sqlx::query_as(
-        "SELECT id, name, settings, tool_id, developer_key_id
-         FROM public.context_external_tools
-         WHERE context_type = $1 AND context_id = ANY($2) AND workflow_state <> 'deleted'
-         ORDER BY id ASC",
-    )
-    .bind(context_type)
-    .bind(context_ids)
-    .fetch_all(pool)
-    .await?;
+    let rows = cdb::context_external_tools_for_tabs(pool, context_type, context_ids).await?;
 
     let mut out = Vec::new();
     for (id, name, settings, tool_id, dev_key_id) in rows {
@@ -742,11 +768,18 @@ fn parse_tab_config_pairs(raw: Option<&str>) -> Result<Vec<(TabId, bool)>, Fallb
 }
 
 /// `Api::V1::Tab#tab_json`.
-fn tab_to_json(tab: &Tab, position: usize, origin: &str, ctx_plural: &str, ctx_id: i64) -> Value {
+fn tab_to_json(
+    tab: &Tab,
+    position: usize,
+    ctx_origin: &str,
+    req_origin: &str,
+    ctx_plural: &str,
+    ctx_id: i64,
+) -> Value {
     let mut m = Map::new();
     m.insert("id".into(), json!(tab.css_class));
     m.insert("html_url".into(), json!(tab.href));
-    m.insert("full_url".into(), json!(format!("{origin}{}", tab.href)));
+    m.insert("full_url".into(), json!(format!("{ctx_origin}{}", tab.href)));
     m.insert("position".into(), json!(position));
     if tab.hidden {
         m.insert("hidden".into(), json!(true));
@@ -772,7 +805,7 @@ fn tab_to_json(tab: &Tab, position: usize, origin: &str, ctx_plural: &str, ctx_i
             m.insert(
                 "url".into(),
                 json!(format!(
-                    "{origin}/api/v1/{ctx_plural}/{ctx_id}/external_tools/sessionless_launch?id={tool_id}&launch_type={launch_type}"
+                    "{req_origin}/api/v1/{ctx_plural}/{ctx_id}/external_tools/sessionless_launch?id={tool_id}&launch_type={launch_type}"
                 )),
             );
         }

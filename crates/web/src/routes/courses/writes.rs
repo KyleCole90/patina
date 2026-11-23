@@ -586,7 +586,8 @@ async fn render_updated_course_json(call: &Call, course_id: i64, me: i64) -> Out
         viewer: Some(me),
         ..Need::default()
     };
-    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    crate::routes::courses::apply_test_mode_default_tz(call, &mut rows);
     let mut perm = Perm::load(
         call,
         &rows.policy_scope(Some(me), call.ctx.domain_root_account.id),
