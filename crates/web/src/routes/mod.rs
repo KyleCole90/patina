@@ -12,6 +12,7 @@ mod feature_flags;
 mod grading_config;
 mod health;
 mod jobs;
+mod polls_ai;
 mod profile;
 
 use axum::Router;
