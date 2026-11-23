@@ -43,7 +43,7 @@ pub async fn upsert_outcome_proficiency(
     .fetch_optional(&mut *tx)
     .await?;
 
-    let prof = match existing {
+    let prof: OutcomeProficiencyRow = match existing {
         Some(p) => {
             sqlx::query_as(
                 "UPDATE outcome_proficiencies SET workflow_state = 'active', updated_at = $2 \
