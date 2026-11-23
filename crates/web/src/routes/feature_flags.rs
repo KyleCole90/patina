@@ -1,6 +1,8 @@
 //! `FeatureFlagsController`: index, show, and enabled_features for
 //! accounts, courses, and users (`app/controllers/feature_flags_controller.rb`,
-//! `lib/api/v1/feature_flag.rb`). Writes stay on Rails.
+//! `lib/api/v1/feature_flag.rb`). The writes are in `writes`.
+
+mod writes;
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
@@ -13,6 +15,8 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
+
+pub use writes::routes;
 
 #[derive(Clone, Copy)]
 enum Scope {
@@ -83,11 +87,18 @@ struct Authorized<'a> {
 
 type Outcome = Result<Response, Fallback>;
 
-async fn authorize<'a>(
+/// The request after `require_user` and `get_context`.
+struct Loaded<'a> {
+    env: Env<'a>,
+    target: Target,
+    user: i64,
+}
+
+async fn load_context<'a>(
     call: &'a Call,
     scope: Scope,
     params: &[(String, String)],
-) -> Result<Result<Authorized<'a>, ApiError>, Fallback> {
+) -> Result<Result<Loaded<'a>, ApiError>, Fallback> {
     let Some(login) = &call.ctx.login else {
         return Ok(Err(ApiError::Unauthenticated));
     };
@@ -149,6 +160,18 @@ async fn authorize<'a>(
         }
         return Ok(Err(ApiError::NotFound));
     }
+    Ok(Ok(Loaded { env, target, user }))
+}
+
+async fn authorize<'a>(
+    call: &'a Call,
+    scope: Scope,
+    params: &[(String, String)],
+) -> Result<Result<Authorized<'a>, ApiError>, Fallback> {
+    let Loaded { env, target, user } = match load_context(call, scope, params).await? {
+        Ok(l) => l,
+        Err(e) => return Ok(Err(e)),
+    };
     match grants_read(&env, &target, user).await? {
         Grant::Yes => {}
         Grant::No => return Ok(Err(ApiError::Unauthorized)),
