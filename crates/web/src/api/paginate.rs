@@ -9,7 +9,9 @@ pub const MAX_PER_PAGE: i64 = 100;
 /// One page of a collection of `total` items.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Page {
-    pub current: i64,
+    /// Ruby's page number is a Bignum past i64; i128 covers any page a URL
+    /// carries in practice and keeps the Link header's numbers exact.
+    pub current: i128,
     pub per_page: i64,
     pub total: i64,
 }
@@ -25,7 +27,7 @@ impl Page {
         let current = match params.get("page") {
             None | Some("") => 1,
             Some(p) => {
-                let n = ruby_to_i(p);
+                let n = ruby_to_i128(p);
                 if n < 1 {
                     return None;
                 }
@@ -39,14 +41,16 @@ impl Page {
         })
     }
 
-    pub fn last(&self) -> i64 {
-        ((self.total + self.per_page - 1) / self.per_page).max(1)
+    pub fn last(&self) -> i128 {
+        i128::from(((self.total + self.per_page - 1) / self.per_page).max(1))
     }
 
     /// The index range of this page's items; empty past the end.
     pub fn range(&self) -> std::ops::Range<usize> {
-        let start = ((self.current - 1) * self.per_page).min(self.total);
-        let end = (start + self.per_page).min(self.total);
+        // `page` can be any number a client sends; saturate instead of overflowing
+        let total = i128::from(self.total);
+        let start = (self.current - 1).saturating_mul(i128::from(self.per_page)).min(total);
+        let end = (start + i128::from(self.per_page)).min(total);
         start as usize..end as usize
     }
 
@@ -57,8 +61,8 @@ impl Page {
     /// `Api.build_links_from_hash(build_links_hash(base_url, meta))`, joined
     /// with `,`. `base_url` is the absolute URL without a query.
     pub fn link_header(&self, base_url: &str, params: &Params) -> String {
-        let next = (self.current < self.last()).then_some(self.current + 1);
-        let prev = (self.current > 1).then_some(self.current - 1);
+        let next = (self.current < self.last()).then(|| self.current + 1);
+        let prev = (self.current > 1).then(|| self.current - 1);
         let rels = [
             ("current", Some(self.current)),
             ("next", next),
@@ -95,7 +99,12 @@ impl Page {
 }
 
 /// `String#to_i`: leading digits after optional whitespace and sign, else 0.
+/// Saturates where Ruby would grow a Bignum.
 pub fn ruby_to_i(s: &str) -> i64 {
+    ruby_to_i128(s).clamp(i64::MIN.into(), i64::MAX.into()) as i64
+}
+
+fn ruby_to_i128(s: &str) -> i128 {
     let s = s.trim_start();
     let (sign, rest) = match s.as_bytes().first() {
         Some(b'-') => (-1, &s[1..]),
@@ -103,7 +112,10 @@ pub fn ruby_to_i(s: &str) -> i64 {
         _ => (1, s),
     };
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<i64>().map_or(0, |n| sign * n)
+    if digits.is_empty() {
+        return 0;
+    }
+    digits.parse::<i128>().map_or(if sign < 0 { i128::MIN } else { i128::MAX }, |n| sign * n)
 }
 
 #[cfg(test)]
@@ -129,5 +141,20 @@ mod tests {
         assert_eq!(empty.last(), 1);
         assert!(Page::from_params(&Params::from_query("page=0"), 5).is_none());
         assert_eq!(Page::from_params(&Params::from_query("per_page=500"), 5).unwrap().per_page, 100);
+        assert!(Page::from_params(&Params::from_query("page=-1"), 5).is_none());
+        // past the end, however far: an empty page with prev, first and last links
+        // as Rails answers: page=99999999999999999999999 on 25 items
+        let huge = "99999999999999999999999";
+        let p = Page::from_params(&Params::from_query(&format!("page={huge}")), 25).unwrap();
+        assert_eq!(p.range(), 25..25);
+        assert_eq!(
+            p.link_header("http://x/f", &Params::from_query("")),
+            format!("<http://x/f?page={huge}&per_page=10>; rel=\"current\",\
+                     <http://x/f?page=99999999999999999999998&per_page=10>; rel=\"prev\",\
+                     <http://x/f?page=1&per_page=10>; rel=\"first\",\
+                     <http://x/f?page=3&per_page=10>; rel=\"last\"")
+        );
+        let max = Page::from_params(&Params::from_query(&format!("page={}", i64::MAX)), 25).unwrap();
+        assert_eq!(max.range(), 25..25);
     }
 }
