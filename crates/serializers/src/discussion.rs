@@ -9,7 +9,6 @@ use canvas_db::discussions_store::{
     self as ddb, CourseExtraRow, EntryParticipantRow, EntryRow, ExternalFeedRow, GroupRow,
     RootTopicFieldsRow, SubAssignmentCheckpointRow, TopicParticipantRow, TopicRow,
 };
-use canvas_policy::Policy;
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
@@ -628,25 +627,43 @@ impl<'a> DiscussionView<'a> {
         }
     }
 
+    fn inherited_bool_setting(&self, account_id: i64, key: &str, default: bool) -> bool {
+        let mut chain = Vec::new();
+        let mut cur = Some(account_id);
+        while let Some(aid) = cur {
+            chain.push(aid);
+            cur = self
+                .view
+                .rows
+                .accounts
+                .get(&aid)
+                .and_then(|a| a.row.parent_account_id);
+        }
+        let mut val = default;
+        for aid in chain.into_iter().rev() {
+            let Some(acc) = self.view.rows.accounts.get(&aid) else {
+                continue;
+            };
+            if let Some((v, locked)) = acc.settings.inheritable(key) {
+                val = v;
+                if locked {
+                    return val;
+                }
+            }
+        }
+        val
+    }
+
     fn course_lock_all_announcements(&self, course_id: i64) -> bool {
         let Some(c) = self.rows.courses_extra.get(&course_id) else {
             return false;
         };
-        let cs = Settings::parse(c.settings.as_deref());
-        if cs.has("lock_all_announcements") {
-            return cs.truthy("lock_all_announcements");
+        if self.inherited_bool_setting(c.account_id, "lock_all_announcements", false) {
+            return true;
         }
-        // Check account chain inherited setting
-        let mut cur = Some(c.account_id);
-        while let Some(aid) = cur {
-            if let Some(acc) = self.view.rows.accounts.get(&aid) {
-                if acc.settings.has("lock_all_announcements") {
-                    return acc.settings.truthy("lock_all_announcements");
-                }
-                cur = acc.row.parent_account_id;
-            } else {
-                break;
-            }
+        let cs = Settings::parse(c.settings.as_deref());
+        if cs.get("lock_all_announcements").is_some() {
+            return cs.truthy("lock_all_announcements");
         }
         false
     }
@@ -663,20 +680,7 @@ impl<'a> DiscussionView<'a> {
                 };
                 match g.context_type.as_str() {
                     "Course" => self.course_lock_all_announcements(g.context_id),
-                    "Account" => {
-                        let mut cur = Some(g.context_id);
-                        while let Some(aid) = cur {
-                            if let Some(acc) = self.view.rows.accounts.get(&aid) {
-                                if acc.settings.has("lock_all_announcements") {
-                                    return acc.settings.truthy("lock_all_announcements");
-                                }
-                                cur = acc.row.parent_account_id;
-                            } else {
-                                break;
-                            }
-                        }
-                        false
-                    }
+                    "Account" => self.inherited_bool_setting(g.context_id, "lock_all_announcements", false),
                     _ => false,
                 }
             }
