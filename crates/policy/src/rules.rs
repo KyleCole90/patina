@@ -17,6 +17,7 @@ pub enum ObjKey {
     Pseudonym(i64),
     Assignment(i64),
     Submission(i64),
+    DiscussionTopic(i64),
     Enrollment(i64),
     CourseSection(i64),
     Group(i64),
