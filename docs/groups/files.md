@@ -1,0 +1,25 @@
+# Route group `files` + File storage & uploads (shared piece 8)
+
+**Part 1 (shared piece 8):** Built `canvas_db::files_store` (`db/src/files_store.rs`), `Folder`/`Attachment` policy rules (`policy/src/{files_facts,folder,attachment}.rs`), `attachment_json`/`folder_json`/`usage_rights_json` (`serializers/src/attachment.rs`), and `canvas_web::file_store` (`web/src/file_store.rs`: upload preflight, `attachment_fu` partitioned `tmp/files` store from `rust/config/file_store.yml`, multipart `POST /files_api` + `create_success`, verifier download). Top-documented API ready for `files`, `submissions`, `discussions`, `inbox`, `quizzes`, `migrations`, and `users`.
+**Part 2 (`files` routes, 64 of 87 ported — 2,943 of 3,353 check-suite requests, 87.8%):** `folders#show`, `#api_index`, `#list_folders_and_files`, `#list_all_folders`, `#list_all_folders_and_files`, `#duplicates`, `#resolve_path`, `#create`, `#update`, `#api_destroy`, `#create_file`, `#copy_file`, `#media_folder`, `#icon_maker_folder`; `files#api_index`, `#api_quota`, `#api_show`, `#api_update`, `#destroy`, `#api_create` (`/files_api`), `#api_create_success`, `#api_capture`, `#create_pending`, `#public_url`, `#file_ref`, `#reset_verifier`, `#icon_metadata`, download (`files#show` `/download`); `usage_rights#licenses`, `#set_usage_rights`, `#remove_usage_rights`.
+**Not started (23 routes, 410 requests):** HTML pages (`files#index` 246, `files#react_files` 37, `files#show`/`show_relative`/`inline_view` 29, `file_previews#show` 26, `media_objects` 34), `folders#copy_folder` (9), `files#rce_linked_file_instfs_ids` (9), `content_shares` (18), `canvadoc_sessions#create` (2).
+**Fallbacks (named):** multi-page `BookmarkedCollection` links/cursors, `destroy` with `replace=true`, `preview_url` (Canvadoc)/`avatar` includes, `allow_limited_access_for_students`, Horizon `view=true`, `safer files domain redirect`, blueprint restrictions, complex module prerequisites, `location`/JWT verifiers, non-CGUA attachment contexts, S3/InstFS storage, trailing-slash `/by_path/`.
+
+## Gates
+- **Policy differential** (`scripts/files/policy_diff.sh`): 2,992 of 2,992 triples match (1,152 `Folder` + 1,840 `Attachment`), 0 mismatches. Negative control (flipped lock): 93 caught.
+- **Serializer differential** (`scripts/files/serializer_diff.sh`): 317 of 317 byte-identical (173 `attachment_json` + 144 `folder_json`), 0 mismatches, 0 unported. Negative control (tampered rows): 100 of 100 caught. `file_store::tests`: 5/5 pass.
+1. **HTTP parity** (`scripts/files/http_diff.sh`, slot 8): 161 of 161 reads and 13 of 13 writes (including 3-step upload + local download) identical, 0 differ. Normalized: random `uuid`, timestamps, IDs, `attachment_fu` filename prefix, `upload_params`. Rust served 174 of 175 requests (99.4%; 1 `safer files domain redirect`).
+2. **Check suite** (`both-modes.sh` SLOT=8, 7 primary files, 368 examples; Rails-only vs Rust in one session): `usage_rights_api` 18/18 vs 18/18; `folders_controller_api` 132/132 vs 132/132; `files_controller_api` 144/182 vs 144/182 (same 38 in-process stub failures after `1f4e72fad9a` fixed `:392` 1/1 in both modes); Selenium `files_show` 2/2 vs 2/2, `new_files_student` 9/9 vs 9/9, `files_v2/files_student` 9/9 vs 9/9, `new_files_folders` 16/16 vs 16/16 (149s vs 203s). 0 Rust-only failures.
+3. **Served by Rust** during gate 2: 617 of 749 total requests (82.4%; 316/316 ported API hits in Selenium; 301/351 in API specs). Top named fallbacks: `file destroy with replace=true` 4, `bookmarked pagination page` 4, `bookmarked collection multi-page Link` 4, `limited access for students` 3, `files api_show view=true` 2, `attachment preview_url (canvadoc)` 2. Remaining proxied hits were unported HTML pages (38), trailing-slash `/by_path/` (31), and unported endpoints (`copy_folder` 9, `rce_linked_file_instfs_ids` 9, `courses#create_file` 7).
+4. **Negative control:** forcing `render_attachment_list` to return `[]` failed 4 examples in `spec/selenium/files/new_files_student_spec.rb` (`:50`, `:76`, `:87`, `:98`). After revert + rebuild, 9/9 pass.
+
+## Cost
+| | |
+|---|---|
+| Wall clock (UTC) | 2026-11-23T20:22:59Z to 2026-11-23T22:01:23Z (1h38m) |
+| Ruby lines covered | 4,892 (2,874 code) for `files` per route-groups.md, plus shared piece 8 |
+| Rust added | 10,310 (`db` 2,168, `policy` 1,061 + test 227, `serializers` 950 + test 281, `file_store` 1,800, `routes/files` 3,823); scripts 845 |
+| Commits | `e29599edb72`, `dbefbf278e2`, `287a10c1fc2`, `4d734bc7a48`, `c3cae3378e4`, `8a40d857283`, `87640bbbe86`, `3538545bafe`, `1f4e72fad9a`, 11 `register-line` commits, and this report |
+| Shared-layer changes | None (only module/variant registrations via `register-line.sh`). |
+
+**What slowed me:** Shared checkout had temporarily broken wave-2 code from other workers, so builds ran cleanly in detached worktree `/scratch/wt/files` on wave-1 green base `83979c90a06` + our files only. Feature flag env for `RAILS_ENV=test` needed `Environment::Ci` (not `Environment::Test`). `complete_upload` initially mutated `file_state` before falling back on `include[]=preview_url`; caught by Gate 2 (`:392`) and fixed in `1f4e72fad9a`.
