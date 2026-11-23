@@ -1,0 +1,385 @@
+//! `Api::V1::User#user_json` and `#user_display_json`.
+
+use canvas_db::serializer_rows::User;
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, UserId};
+use serde_json::{Map, Value, json};
+
+use crate::{Json, Unported, View, opt, service_enabled, time};
+
+/// The includes `user_json` reads that the port doesn't build.
+const UNPORTED_INCLUDES: &[(&str, &str)] = &[
+    ("deleted_pseudonyms", "user_json deleted_pseudonyms"),
+    ("avatar_state", "user_json avatar_state"),
+    ("sections", "user_json sections"),
+    ("group_ids", "user_json group_ids"),
+    ("effective_locale", "user_json effective_locale"),
+    ("confirmation_url", "user_json confirmation_url"),
+    ("last_login", "user_json last_login"),
+    ("permissions", "user_json permissions"),
+    ("time_zone", "user_json time_zone"),
+    ("lti_id", "user_json lti_id"),
+    ("uuid", "user_json uuid"),
+    ("current_grading_period_scores", "grading periods"),
+    ("temporary_enrollment_providers", "temporary enrollment providers"),
+];
+
+/// One `user_json` call.
+pub struct UserArgs<'a> {
+    pub user: i64,
+    pub includes: &'a [String],
+    /// The `@context` (and `context`) course; `None` for no course.
+    pub course: Option<i64>,
+    /// The enrollments passed in, in order; `None` when the call passes none.
+    pub enrollments: Option<&'a [i64]>,
+    pub excludes: &'a [String],
+}
+
+fn has(list: &[String], name: &str) -> bool {
+    list.iter().any(|s| s == name)
+}
+
+impl View<'_> {
+    pub fn user(&self, id: i64) -> &User {
+        self.rows.users.get(&id).unwrap_or_else(|| panic!("user {id} not loaded"))
+    }
+
+    /// `user_json(user, @current_user, session, includes, context, enrollments, excludes)`.
+    pub fn user_json(&self, a: &UserArgs) -> Json {
+        if let Some((_, why)) = UNPORTED_INCLUDES.iter().find(|(i, _)| has(a.includes, i)) {
+            return Err(Unported(why));
+        }
+        let u = self.user(a.user);
+        let mut json = Map::new();
+        json.insert("id".into(), u.id.into());
+        json.insert("name".into(), opt(u.name.clone()));
+        json.insert("created_at".into(), time(Some(u.created_at)));
+        json.insert("sortable_name".into(), sortable_name(u).into());
+        json.insert("short_name".into(), opt(u.short_name.clone().or_else(|| u.name.clone())));
+
+        let not_pseudonym = !has(a.excludes, "pseudonym");
+        let admin = self.user_json_is_admin(a.course);
+        let mut sis_pseudonym = None;
+        if has(a.includes, "sis_user_id") || (not_pseudonym && admin) {
+            let p = self.implicit_sis(u.id, a.course);
+            sis_pseudonym = p.filter(|p| p.sis_user_id.is_some());
+            if self.can_read_sis_data(a.course) {
+                json.insert("sis_user_id".into(), opt(p.and_then(|p| p.sis_user_id.clone())));
+                json.insert("integration_id".into(), opt(p.and_then(|p| p.integration_id.clone())));
+            }
+            if not_pseudonym && admin {
+                if self.account_can(self.domain_root, "manage_sis") {
+                    json.insert("sis_import_id".into(), opt(p.and_then(|p| p.sis_batch_id)));
+                }
+                let course = a.course.expect("admin implies a context");
+                if let Some(p) = p.filter(|_| self.course_can(course, "view_user_logins")) {
+                    json.insert("login_id".into(), p.unique_id.clone().into());
+                }
+            }
+        }
+        if let Some(pronouns) = self.pronouns(u) {
+            json.insert("pronouns".into(), pronouns.into());
+        }
+        if u.workflow_state == "deleted" {
+            if let Some(m) = u.merged_into_user_id {
+                json.insert("merged_into_user_id".into(), m.into());
+            }
+        }
+        if self.avatars_on(self.user_account(u)) && has(a.includes, "avatar_url") {
+            json.insert("avatar_url".into(), opt(self.avatar_url(u)?));
+        }
+        if has(a.includes, "last_name") || has(a.includes, "first_name") {
+            let (given, surname, _) = name_parts(Some(&sortable_name(u)), true);
+            if has(a.includes, "last_name") {
+                json.insert("last_name".into(), surname.unwrap_or_default().into());
+            }
+            if has(a.includes, "first_name") {
+                json.insert("first_name".into(), given.unwrap_or_default().into());
+            }
+        }
+        if let Some(ids) = a.enrollments {
+            let opts = crate::enrollment::Opts { user: u.id, sis_pseudonym };
+            let list = ids
+                .iter()
+                .map(|id| self.enrollment_json(*id, a.includes, a.excludes, &opts, a.course).map(Value::Object))
+                .collect::<Result<Vec<_>, _>>()?;
+            json.insert("enrollments".into(), list.into());
+        }
+        let personal = !has(a.excludes, "personal_info");
+        if has(a.includes, "email") && personal {
+            let course = a.course.ok_or(Unported("user_json email without a context"))?;
+            if self.course_can(course, "read_email_addresses") {
+                json.insert("email".into(), opt(self.rows.emails.get(&u.id).cloned()));
+            }
+        }
+        let root = &self.account(self.domain_root).settings;
+        if personal && root.truthy("enable_profiles") {
+            let profile = self.rows.profiles.get(&u.id);
+            let field = |f: fn(&canvas_db::serializer_rows::Profile) -> &Option<String>| {
+                opt(profile.and_then(|p| f(p).clone()))
+            };
+            if has(a.includes, "bio") {
+                json.insert("bio".into(), field(|p| &p.bio));
+            }
+            if has(a.includes, "title") {
+                json.insert("title".into(), field(|p| &p.title));
+            }
+            if has(a.includes, "pronunciation") && root.truthy("enable_name_pronunciation") {
+                json.insert("pronunciation".into(), field(|p| &p.pronunciation));
+            }
+        }
+        if has(a.includes, "locale") {
+            json.insert("locale".into(), opt(u.locale.clone()));
+        }
+        if has(a.includes, "terms_of_use") {
+            let prefs = Settings::parse(u.preferences.as_deref());
+            json.insert("terms_of_use".into(), prefs.truthy("accepted_terms").into());
+        }
+        if has(a.includes, "custom_links") {
+            if self.rows.admin_analytics_tool {
+                return Err(Unported("roster custom links from an admin analytics tool"));
+            }
+            json.insert("custom_links".into(), json!([]));
+        }
+        Ok(json)
+    }
+
+    /// `user_display_json(user, parent_context, includes)`.
+    pub fn user_display_json(&self, user: i64, course: Option<i64>, includes: &[String]) -> Json {
+        let u = self.user(user);
+        let html_url = match course {
+            Some(c) => format!("/courses/{c}/users/{}", u.id),
+            None => format!("/users/{}", u.id),
+        };
+        let mut json = Map::new();
+        json.insert("id".into(), u.id.into());
+        json.insert("anonymous_id".into(), base36(u.id).into());
+        json.insert("display_name".into(), opt(u.short_name.clone().or_else(|| u.name.clone())));
+        json.insert("avatar_image_url".into(), opt(self.avatar_url(u)?));
+        json.insert("html_url".into(), self.url(&html_url));
+        json.insert("pronouns".into(), opt(self.pronouns(u)));
+        if has(includes, "avatar_is_fallback") && self.avatars_on(self.domain_root) {
+            json.insert("avatar_is_fallback".into(), u.avatar_image_url.is_none().into());
+        }
+        let prefs = Settings::parse(u.preferences.as_deref());
+        if prefs.truthy("fake_student") {
+            return Err(Unported("user_display_json fake_student"));
+        }
+        if has(includes, "email") {
+            if let Some(email) = self.rows.emails.get(&u.id).filter(|e| !e.is_empty()) {
+                json.insert("email".into(), email.clone().into());
+            }
+        }
+        Ok(json)
+    }
+
+    /// `user_json_is_admin?(context, current_user)` for a course context.
+    fn user_json_is_admin(&self, course: Option<i64>) -> bool {
+        let (Some(course), Some(me)) = (course, self.viewer) else {
+            return false;
+        };
+        let c = self.course(course);
+        ["manage_students", "read_sis", "view_user_logins"].iter().any(|r| self.course_can(course, r))
+            || self.p.facts.account_users.iter().any(|au| {
+                au.active && au.user == UserId(me) && au.account == AccountId(c.row.account_id)
+            })
+            || self.account_can(self.root_of(c.row.account_id), "manage_sis")
+    }
+
+    fn root_of(&self, account: i64) -> i64 {
+        *self.chain(account).last().unwrap()
+    }
+
+    /// `user_can_read_sis_data?(@current_user, context)`.
+    pub(crate) fn can_read_sis_data(&self, course: Option<i64>) -> bool {
+        let reads = match course {
+            Some(c) => self.course_can(c, "read_sis"),
+            None => self.account_can(self.domain_root, "read_sis"),
+        };
+        reads || self.account_can(self.domain_root, "manage_sis")
+    }
+
+    /// `User#account`: the first live login's account, else `Account.default`.
+    fn user_account(&self, u: &User) -> i64 {
+        self.rows
+            .pseudonyms
+            .get(&u.id)
+            .and_then(|l| l.iter().find(|p| p.workflow_state != "deleted"))
+            .map_or(self.p.facts.default_account.0, |p| p.account_id)
+    }
+
+    fn avatars_on(&self, account: i64) -> bool {
+        service_enabled(self.account(account).row.allowed_services.as_deref(), "avatars")
+    }
+
+    /// `User#pronouns` with the domain root account as the current one.
+    fn pronouns(&self, u: &User) -> Option<String> {
+        if !self.account(self.domain_root).settings.truthy("can_add_pronouns") {
+            return None;
+        }
+        let p = u.pronouns.as_deref()?;
+        Some(
+            match p {
+                "she_her" => "She/Her",
+                "he_him" => "He/Him",
+                "they_them" => "They/Them",
+                other => other,
+            }
+            .to_string(),
+        )
+    }
+
+    /// `AvatarHelper.avatar_url_for_user(user, request, root_account: @domain_root_account)`.
+    fn avatar_url(&self, u: &User) -> Result<Option<String>, Unported> {
+        let fallback = format!("{}/images/messages/avatar-50.png", self.origin);
+        if !self.avatars_on(self.domain_root) {
+            return Ok(Some(fallback));
+        }
+        let setting = self.account(self.domain_root).settings.str("avatars").unwrap_or("enabled").to_string();
+        if setting == "disabled" {
+            return Ok(Some(fallback));
+        }
+        let source = u.avatar_image_source.as_deref();
+        let mut url = None;
+        let approved = u.avatar_state.as_deref() == Some("approved");
+        if setting == "enabled" || (setting == "enabled_pending" && approved) || setting == "sis_only" {
+            if let Some(image) = &u.avatar_image_url {
+                if matches!(source, Some("attachment" | "external")) && self.file_association_access(u.id) {
+                    return Err(Unported("avatar_location with file_association_access"));
+                }
+                url = Some(image.clone());
+            }
+        }
+        if url.is_none() && setting == "enabled" && source == Some("gravatar") {
+            return Err(Unported("gravatar avatar"));
+        }
+        let url = url.unwrap_or(fallback);
+        if let Some(rest) = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")) {
+            if rest.split_once('/').is_some_and(|(_, path)| path.starts_with("images/thumbnails/")) {
+                return Err(Unported("avatar thumbnail on another domain"));
+            }
+            return Ok(Some(url));
+        }
+        Ok(Some(if url.is_empty() { url } else { format!("{}{url}", self.origin) }))
+    }
+
+    /// `associated_root_accounts.any? { feature_enabled?(:file_association_access) }`.
+    fn file_association_access(&self, user: i64) -> bool {
+        self.p.facts.user_accounts.iter().any(|(u, a, _)| {
+            *u == UserId(user) && self.p.is_root(*a) && self.p.feature_enabled(*a, "file_association_access")
+        })
+    }
+}
+
+fn base36(mut n: i64) -> String {
+    let digits = b"0123456789abcdefghijklmnopqrstuvwxyz";
+    let mut out = Vec::new();
+    loop {
+        out.push(digits[(n % 36) as usize]);
+        n /= 36;
+        if n == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    String::from_utf8(out).unwrap()
+}
+
+/// `User#sortable_name`: the column, else `User.last_name_first(name)`.
+pub fn sortable_name(u: &User) -> String {
+    if let Some(s) = &u.sortable_name {
+        return s.clone();
+    }
+    let (given, surname, suffix) = name_parts(u.name.as_deref(), false);
+    let given = [given, suffix].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    match surname {
+        Some(s) => format!("{s}, {given}").trim().to_string(),
+        None => given,
+    }
+}
+
+/// `User::SUFFIXES`, matched against a whole word.
+fn is_suffix(s: &str) -> bool {
+    matches!(
+        &s.to_lowercase()[..],
+        "sr" | "sr." | "snr" | "snr." | "jr" | "jr." | "jnr" | "jnr." | "senior" | "junior" | "ii" | "iii"
+            | "iv" | "v" | "vi" | "esq" | "esq." | "esquire"
+    )
+}
+
+const WS: &[char] = &[' ', '\t', '\n', '\r', '\x0c', '\x0b'];
+
+/// `User.name_parts(name, likely_already_surname_first:)`: given, surname, suffix.
+pub fn name_parts(name: Option<&str>, likely_surname_first: bool) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(name) = name else { return (None, None, None) };
+    let stripped = name.trim_matches(|c| WS.contains(&c) || c == '\0');
+    // `split(/\s*,\s*/, 3)`
+    let mut parts: Vec<String> = Vec::new();
+    if !stripped.is_empty() {
+        let raw: Vec<&str> = stripped.splitn(3, ',').collect();
+        for (i, p) in raw.iter().enumerate() {
+            let mut p: &str = p;
+            if i > 0 {
+                p = p.trim_start_matches(WS);
+            }
+            if i + 1 < raw.len() {
+                p = p.trim_end_matches(WS);
+            }
+            parts.push(p.to_string());
+        }
+    }
+    let mut it = parts.into_iter();
+    let (mut surname, mut given, mut suffix) = (it.next(), it.next(), it.next());
+    if let Some(s) = suffix.clone().filter(|s| !is_suffix(s)) {
+        given = Some(format!("{} {s}", given.unwrap_or_default()));
+        suffix = None;
+    }
+    match &given {
+        Some(g) => {
+            if !likely_surname_first
+                && suffix.is_none()
+                && surname.as_deref().is_some_and(|s| s.contains(WS))
+                && is_suffix(g)
+            {
+                suffix = given.take();
+                given = surname.take();
+            }
+        }
+        None => {
+            given = Some(stripped.to_string());
+            surname = None;
+        }
+    }
+    let mut given_parts: Vec<String> =
+        given.unwrap_or_default().split(WS).filter(|s| !s.is_empty()).map(str::to_string).collect();
+    if suffix.is_none() && given_parts.len() > 1 && given_parts.last().is_some_and(|l| is_suffix(l)) {
+        suffix = given_parts.pop();
+    }
+    if surname.is_none() && given_parts.len() > 1 {
+        surname = given_parts.pop();
+    }
+    let given = (!given_parts.is_empty()).then(|| given_parts.join(" "));
+    (given, surname, suffix)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parts(n: &str, first: bool) -> (Option<String>, Option<String>, Option<String>) {
+        name_parts(Some(n), first)
+    }
+
+    #[test]
+    fn splits_names_like_rails() {
+        let s = |x: &str| Some(x.to_string());
+        // `User.name_parts` in a Rails console
+        assert_eq!(parts("Doe, John", true), (s("John"), s("Doe"), None));
+        assert_eq!(parts("Ho, Chi, Min", true), (s("Chi Min"), s("Ho"), None));
+        assert_eq!(parts("John Doe Sr.", false), (s("John"), s("Doe"), s("Sr.")));
+        assert_eq!(parts("Madonna", false), (s("Madonna"), None, None));
+        assert_eq!(parts("Smith, Jr., Bob", true), (s("Jr. Bob"), s("Smith"), None));
+        assert_eq!(parts("John Doe, Sr.", false), (s("John"), s("Doe"), s("Sr.")));
+        assert_eq!(base36(31483), "oaj");
+    }
+}

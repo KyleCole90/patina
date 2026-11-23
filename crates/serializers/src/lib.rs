@@ -1,0 +1,264 @@
+//! The core API serializers (`lib/api/v1/{user,section}.rb`) as pure
+//! functions over rows loaded in batches ([`Rows`]) and one request's
+//! [`Policy`]. A serializer returns the JSON object Rails builds, keys in
+//! Rails' order, or [`Unported`] naming the input it doesn't model, so the
+//! caller can hand the request to Rails.
+
+use std::collections::{BTreeSet, HashMap};
+
+use canvas_db::serializer_rows as db;
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value};
+
+pub mod enrollment;
+pub mod section;
+mod sis;
+pub mod user;
+
+/// The serializer met an input the port doesn't model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unported(pub &'static str);
+
+pub type Json = Result<Map<String, Value>, Unported>;
+
+pub struct Course {
+    pub row: db::Course,
+    pub settings: Settings,
+}
+
+pub struct Account {
+    pub row: db::Account,
+    pub settings: Settings,
+}
+
+/// What a serializer call needs loaded.
+#[derive(Clone, Debug, Default)]
+pub struct Need {
+    /// The `@context` course.
+    pub course: Option<i64>,
+    pub users: Vec<i64>,
+    pub enrollments: Vec<i64>,
+    pub sections: Vec<i64>,
+    /// Observed students' enrollments in `course` (`include[]=observed_users`).
+    pub observed: bool,
+    /// Section `total_students` and `user_count`.
+    pub section_counts: bool,
+}
+
+/// Every row the serializers read, loaded once per request.
+#[derive(Default)]
+pub struct Rows {
+    pub users: HashMap<i64, db::User>,
+    /// Per user, every login in position order.
+    pub pseudonyms: HashMap<i64, Vec<db::Pseudonym>>,
+    pub pseudonyms_by_id: HashMap<i64, db::Pseudonym>,
+    pub emails: HashMap<i64, String>,
+    pub profiles: HashMap<i64, db::Profile>,
+    pub enrollments: HashMap<i64, db::Enrollment>,
+    pub sections: HashMap<i64, db::Section>,
+    pub courses: HashMap<i64, Course>,
+    pub accounts: HashMap<i64, Account>,
+    pub roles: HashMap<i64, String>,
+    pub scores: HashMap<i64, db::Score>,
+    /// `@_sis_enrollment_pseudonym_cache` of the context course.
+    pub enrollment_sis: HashMap<i64, i64>,
+    /// Observed user -> their not-ended student enrollments in the course.
+    pub observed: HashMap<i64, Vec<i64>>,
+    pub section_counts: HashMap<i64, (i64, i64)>,
+    pub admin_analytics_tool: bool,
+}
+
+fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
+    ids.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+impl Rows {
+    /// About a dozen queries, however many rows.
+    pub async fn load(pool: &canvas_db::PgPool, need: &Need, domain_root: i64) -> Result<Rows, canvas_db::Error> {
+        let mut rows = Rows::default();
+        let mut enrollments = db::enrollments(pool, &uniq(need.enrollments.iter().copied())).await?;
+        if let (true, Some(course)) = (need.observed, need.course) {
+            let observed = uniq(
+                enrollments
+                    .iter()
+                    .filter(|e| e.kind == "ObserverEnrollment")
+                    .filter_map(|e| e.associated_user_id),
+            );
+            for e in db::not_ended_student_enrollments(pool, course, &observed).await? {
+                rows.observed.entry(e.user_id).or_default().push(e.id);
+                enrollments.push(e);
+            }
+        }
+        let user_ids = uniq(need.users.iter().copied().chain(enrollments.iter().map(|e| e.user_id)));
+        let section_ids = uniq(need.sections.iter().copied().chain(enrollments.iter().map(|e| e.course_section_id)));
+        let sections = db::sections(pool, &section_ids).await?;
+        let course_ids = uniq(
+            need.course
+                .into_iter()
+                .chain(enrollments.iter().map(|e| e.course_id))
+                .chain(sections.iter().map(|s| s.course_id)),
+        );
+        let courses = db::courses(pool, &course_ids).await?;
+        let students: Vec<i64> = enrollments.iter().filter(|e| enrollment::is_student(&e.kind)).map(|e| e.id).collect();
+        for s in db::course_scores(pool, &students).await? {
+            rows.scores.insert(s.enrollment_id, s);
+        }
+        rows.roles = db::role_names(pool, &uniq(enrollments.iter().map(|e| e.role_id))).await?.into_iter().collect();
+        if let Some(course) = need.course {
+            rows.enrollment_sis = db::enrollment_sis_pseudonyms(pool, course, &user_ids).await?.into_iter().collect();
+        }
+        for u in db::users(pool, &user_ids).await? {
+            rows.users.insert(u.id, u);
+        }
+        let logins = db::pseudonyms(pool, &user_ids).await?;
+        let extra = uniq(
+            rows.enrollment_sis
+                .values()
+                .copied()
+                .chain(enrollments.iter().filter_map(|e| e.sis_pseudonym_id))
+                .filter(|id| !logins.iter().any(|p| p.id == *id)),
+        );
+        for p in logins.into_iter().chain(db::pseudonyms_by_id(pool, &extra).await?) {
+            rows.pseudonyms_by_id.insert(p.id, p.clone());
+            if user_ids.contains(&p.user_id) {
+                rows.pseudonyms.entry(p.user_id).or_default().push(p);
+            }
+        }
+        for list in rows.pseudonyms.values_mut() {
+            list.sort_by_key(|p| (p.position, p.id));
+            list.dedup_by_key(|p| p.id);
+        }
+        rows.emails = db::emails(pool, &user_ids).await?.into_iter().collect();
+        for p in db::profiles(pool, &user_ids).await? {
+            rows.profiles.insert(p.user_id, p);
+        }
+        let account_ids = uniq(
+            courses
+                .iter()
+                .flat_map(|c| [c.account_id, c.root_account_id])
+                .chain(rows.pseudonyms_by_id.values().map(|p| p.account_id))
+                .chain([domain_root])
+                .chain(canvas_db::accounts::special(pool, "default").await?.map(|a| a.id)),
+        );
+        for a in db::accounts_with_chain(pool, &account_ids).await? {
+            let settings = Settings::parse(a.settings.as_deref());
+            rows.accounts.insert(a.id, Account { row: a, settings });
+        }
+        for c in courses {
+            let settings = Settings::parse(c.settings.as_deref());
+            rows.courses.insert(c.id, Course { row: c, settings });
+        }
+        if need.section_counts {
+            let counts = db::section_counts(pool, &section_ids).await?;
+            rows.section_counts = counts.into_iter().map(|(id, t, u)| (id, (t, u))).collect();
+        }
+        rows.admin_analytics_tool = db::any_admin_analytics_tool(pool).await?;
+        rows.sections = sections.into_iter().map(|s| (s.id, s)).collect();
+        rows.enrollments = enrollments.into_iter().map(|e| (e.id, e)).collect();
+        Ok(rows)
+    }
+
+    /// What the policy loader must load for these rows and `viewer`.
+    pub fn policy_scope(&self, viewer: Option<i64>, domain_root: i64) -> GroupScope {
+        GroupScope {
+            users: uniq(self.users.keys().copied().chain(viewer)).into_iter().map(UserId).collect(),
+            accounts: uniq(self.accounts.keys().copied().chain([domain_root])).into_iter().map(AccountId).collect(),
+            courses: uniq(self.courses.keys().copied()).into_iter().map(CourseId).collect(),
+            enrollments: uniq(self.enrollments.keys().copied()),
+            course_sections: uniq(self.sections.keys().copied()),
+            ..GroupScope::default()
+        }
+    }
+}
+
+/// One request's serializer inputs: the viewer, the rows, the permissions.
+pub struct View<'a> {
+    pub p: &'a Policy<'a>,
+    pub rows: &'a Rows,
+    /// `@current_user`.
+    pub viewer: Option<i64>,
+    /// `@domain_root_account`.
+    pub domain_root: i64,
+    /// `request.base_url`, for absolute URLs.
+    pub origin: &'a str,
+}
+
+impl View<'_> {
+    fn me(&self) -> Option<UserId> {
+        self.viewer.map(UserId)
+    }
+
+    pub fn course_can(&self, course: i64, right: &str) -> bool {
+        self.p.grants(&self.p.facts.courses[&CourseId(course)], self.me(), right)
+    }
+
+    pub fn account_can(&self, account: i64, right: &str) -> bool {
+        self.p.grants(self.p.account(AccountId(account)), self.me(), right)
+    }
+
+    fn account(&self, id: i64) -> &Account {
+        self.rows.accounts.get(&id).unwrap_or_else(|| panic!("account {id} not loaded"))
+    }
+
+    fn course(&self, id: i64) -> &Course {
+        self.rows.courses.get(&id).unwrap_or_else(|| panic!("course {id} not loaded"))
+    }
+
+    /// `account_chain.map(&:id)`.
+    fn chain(&self, id: i64) -> Vec<i64> {
+        let mut chain = vec![id];
+        while let Some(parent) = self.account(*chain.last().unwrap()).row.parent_account_id {
+            chain.push(parent);
+        }
+        chain
+    }
+
+    fn url(&self, path: &str) -> Value {
+        Value::String(format!("{}{path}", self.origin))
+    }
+}
+
+/// A time as API JSON writes it: UTC, whole seconds.
+pub fn time(t: Option<NaiveDateTime>) -> Value {
+    t.map_or(Value::Null, |t| Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+}
+
+fn opt<T: Into<Value>>(v: Option<T>) -> Value {
+    v.map_or(Value::Null, Into::into)
+}
+
+/// `Account#service_enabled?` for a service that is off by default
+/// (`AccountServices.default_allowable_services` drops it).
+fn service_enabled(allowed_services: Option<&str>, service: &str) -> bool {
+    let mut on = false;
+    for (i, switch) in allowed_services.unwrap_or("").split(',').filter(|s| !s.is_empty()).enumerate() {
+        let (flag, name) = match switch.as_bytes()[0] {
+            b'+' | b'-' => (&switch[..1], &switch[1..]),
+            _ => ("", switch),
+        };
+        if i == 0 && flag.is_empty() {
+            on = false;
+        }
+        if name == service {
+            on = flag != "-";
+        }
+    }
+    on
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reads_allowed_services() {
+        use super::service_enabled as on;
+        assert!(on(Some("+avatars"), "avatars"));
+        assert!(on(Some("avatars,foo"), "avatars"));
+        assert!(!on(Some("avatars,-avatars"), "avatars"));
+        assert!(!on(None, "avatars"));
+        assert!(!on(Some("-avatars"), "avatars"));
+    }
+}

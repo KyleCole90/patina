@@ -1,0 +1,17 @@
+[package]
+name = "canvas-serializers"
+version = "0.1.0"
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+canvas-db = { path = "../db" }
+canvas-policy = { path = "../policy" }
+chrono = { version = "0.4", default-features = false, features = ["std"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[dev-dependencies]
+canvas-flags = { path = "../flags" }
+canvas-web = { path = "../web" }
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "chrono"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
