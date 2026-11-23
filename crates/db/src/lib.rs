@@ -26,6 +26,7 @@ pub mod polls_ai;
 pub mod pseudonyms;
 pub mod serializer_rows;
 pub mod serializer_course_rows;
+pub mod serializer_assignment_rows;
 pub mod settings;
 pub mod sis_jobs_rows;
 mod shards;
