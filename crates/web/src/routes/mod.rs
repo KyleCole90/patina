@@ -45,6 +45,7 @@ pub fn table() -> Router<AppState> {
         .merge(accessibility::routes())
         .merge(ff::routes())
         .merge(jobs::routes())
+        .merge(polls_ai::routes())
 }
 
 pub(crate) fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
