@@ -262,10 +262,11 @@ impl DiscussionRows {
             .await?
             .into_iter()
             .collect();
-        r.topic_ids_with_student_entries = ddb::topic_ids_with_student_entries(pool, &topic_ids)
-            .await?
-            .into_iter()
-            .collect();
+        r.topic_ids_with_student_entries =
+            ddb::topic_ids_with_student_entries(pool, &topic_ids, !need.batch_mode)
+                .await?
+                .into_iter()
+                .collect();
         for sa in ddb::sub_assignments_for_assignments(pool, &asg_ids).await? {
             r.sub_assignments
                 .entry(sa.parent_assignment_id)

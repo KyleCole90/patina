@@ -31,12 +31,12 @@ use canvas_serializers::discussion::ContextKind;
 use canvas_serializers::{Rows, View};
 use chrono::{NaiveDate, NaiveDateTime, NaiveTime};
 
-use super::courses::{accept_language, english, english_context, require_user, unauthorized};
+use super::courses::{accept_language, english, english_context, require_user};
 use super::ported;
 use crate::api::paginate::MAX_PER_PAGE;
 use crate::api::{self, ApiError, Call, Fallback, Page, Params};
 use crate::policy_flags::PolicyFlags;
-use crate::{AppState, Source};
+use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -1402,13 +1402,6 @@ pub(crate) fn encryption_key(call: &Call) -> Result<&str, Fallback> {
         .ok_or(Fallback("encryption_key missing"))
 }
 
-pub(crate) fn is_token_request(call: &Call) -> bool {
-    call.ctx
-        .login
-        .as_ref()
-        .is_some_and(|l| matches!(l.source, Source::Token(_)))
-}
-
 pub(crate) fn no_content() -> Response {
     let mut res = Response::new(axum::body::Body::empty());
     *res.status_mut() = StatusCode::NO_CONTENT;
@@ -1462,9 +1455,16 @@ pub(crate) async fn check_prereqs(call: &Call, lang: Option<&str>) -> Result<Opt
     require_user(call)
 }
 
-pub(crate) fn forbidden_require_initial_post(call: &Call) -> Response {
-    call.enc
-        .render(StatusCode::FORBIDDEN, serde_json::Value::String("require_initial_post".into()))
+pub(crate) fn forbidden_require_initial_post(_call: &Call) -> Response {
+    // Rails `render json: "require_initial_post", status: :forbidden` emits raw string bytes
+    // with application/json content-type (ActionController does not re-quote String values).
+    let mut res = Response::new(axum::body::Body::from("require_initial_post"));
+    *res.status_mut() = StatusCode::FORBIDDEN;
+    res.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("application/json; charset=utf-8"),
+    );
+    res
 }
 
 pub(crate) fn not_found_anonymous(call: &Call) -> Response {

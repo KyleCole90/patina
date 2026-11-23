@@ -489,25 +489,31 @@ pub async fn assignment_ids_with_submissions(
     .await
 }
 
-/// Topic IDs (including root topics via their child topics) that have active
-/// entries by any real student enrolled in the topic's course (or group's course / group members).
+/// Topic IDs that have active entries by any real student enrolled in the topic's course
+/// (or group members). When `include_children` is true (single-topic `can_unpublish?`),
+/// entries on child topics count for their root topic; when false (`preload_can_unpublish`),
+/// only entries directly on `topic_ids` count, matching `DiscussionTopic.preload_can_unpublish`.
 pub async fn topic_ids_with_student_entries(
     pool: &PgPool,
     topic_ids: &[i64],
+    include_children: bool,
 ) -> Result<Vec<i64>, sqlx::Error> {
     if topic_ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar(
+    let join_cond = if include_children {
+        "de.discussion_topic_id = dt.id \
+         OR de.discussion_topic_id IN ( \
+             SELECT ct.id FROM discussion_topics ct \
+             WHERE ct.root_topic_id = dt.id AND ct.workflow_state <> 'deleted' \
+         )"
+    } else {
+        "de.discussion_topic_id = dt.id"
+    };
+    let sql = format!(
         "SELECT DISTINCT dt.id \
          FROM discussion_topics dt \
-         JOIN discussion_entries de ON ( \
-             de.discussion_topic_id = dt.id \
-             OR de.discussion_topic_id IN ( \
-                 SELECT ct.id FROM discussion_topics ct \
-                 WHERE ct.root_topic_id = dt.id AND ct.workflow_state <> 'deleted' \
-             ) \
-         ) \
+         JOIN discussion_entries de ON ({join_cond}) \
          WHERE dt.id = ANY($1) \
            AND de.workflow_state <> 'deleted' \
            AND ( \
@@ -524,11 +530,12 @@ pub async fn topic_ids_with_student_entries(
                      AND gm.user_id = de.user_id \
                      AND gm.workflow_state <> 'deleted' \
                )) \
-           )",
-    )
-    .bind(topic_ids)
-    .fetch_all(pool)
-    .await
+           )"
+    );
+    sqlx::query_scalar(&sql)
+        .bind(topic_ids)
+        .fetch_all(pool)
+        .await
 }
 
 pub async fn topic_poster_ids(
