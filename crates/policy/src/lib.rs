@@ -22,6 +22,7 @@ mod account;
 mod course;
 mod pseudonym;
 mod user;
+pub mod coursework_facts;
 mod enrollment;
 mod course_section;
 mod group;
