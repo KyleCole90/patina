@@ -3,7 +3,6 @@
 //! and page-level accessibility scan writes).
 
 use chrono::NaiveDateTime;
-use serde_json::Value;
 use sqlx::{FromRow, PgConnection, PgPool, Postgres, QueryBuilder};
 
 #[derive(Clone, Debug, FromRow)]
@@ -113,7 +112,7 @@ pub struct BlockEditorRow {
     pub context_type: String,
     pub context_id: i64,
     pub time: Option<i64>,
-    pub blocks: Value,
+    pub blocks: String,
     pub editor_version: Option<String>,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
@@ -482,7 +481,8 @@ pub async fn find_block_editors(
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT id, root_account_id, context_type, context_id, time, blocks, editor_version, created_at, updated_at
+        "SELECT id, root_account_id, context_type, context_id, time, blocks::text AS blocks,
+                editor_version, created_at, updated_at
          FROM public.block_editors
          WHERE context_type = 'WikiPage' AND context_id = ANY($1)",
     )
@@ -974,7 +974,7 @@ pub async fn upsert_block_editor(
     root_account_id: i64,
     time: Option<i64>,
     editor_version: Option<&str>,
-    blocks: &Value,
+    blocks_json: &str,
     now: NaiveDateTime,
 ) -> Result<BlockEditorRow, sqlx::Error> {
     let existing: Option<i64> = sqlx::query_scalar(
@@ -986,13 +986,14 @@ pub async fn upsert_block_editor(
     if let Some(id) = existing {
         sqlx::query_as(
             "UPDATE public.block_editors
-             SET time = $2, blocks = $3, editor_version = $4, updated_at = $5
+             SET time = $2, blocks = $3::jsonb, editor_version = $4, updated_at = $5
              WHERE id = $1
-             RETURNING id, root_account_id, context_type, context_id, time, blocks, editor_version, created_at, updated_at",
+             RETURNING id, root_account_id, context_type, context_id, time, blocks::text AS blocks,
+                       editor_version, created_at, updated_at",
         )
         .bind(id)
         .bind(time)
-        .bind(blocks)
+        .bind(blocks_json)
         .bind(editor_version)
         .bind(now)
         .fetch_one(conn)
@@ -1001,13 +1002,14 @@ pub async fn upsert_block_editor(
         sqlx::query_as(
             "INSERT INTO public.block_editors
                 (root_account_id, context_type, context_id, time, blocks, editor_version, created_at, updated_at)
-             VALUES ($1, 'WikiPage', $2, $3, $4, $5, $6, $6)
-             RETURNING id, root_account_id, context_type, context_id, time, blocks, editor_version, created_at, updated_at",
+             VALUES ($1, 'WikiPage', $2, $3, $4::jsonb, $5, $6, $6)
+             RETURNING id, root_account_id, context_type, context_id, time, blocks::text AS blocks,
+                       editor_version, created_at, updated_at",
         )
         .bind(root_account_id)
         .bind(page_id)
         .bind(time)
-        .bind(blocks)
+        .bind(blocks_json)
         .bind(editor_version)
         .bind(now)
         .fetch_one(conn)
@@ -1130,7 +1132,7 @@ pub struct A11yIssueRow {
     pub rule_type: String,
     pub node_path: Option<String>,
     pub workflow_state: String,
-    pub metadata: Value,
+    pub metadata: String,
 }
 
 pub async fn upsert_page_a11y_scan(
@@ -1228,15 +1230,15 @@ pub async fn insert_page_a11y_issue(
     page_id: i64,
     rule_type: &str,
     node_path: &str,
-    metadata: &Value,
+    metadata_json: &str,
     now: NaiveDateTime,
 ) -> Result<A11yIssueRow, sqlx::Error> {
     sqlx::query_as(
         "INSERT INTO public.accessibility_issues
             (accessibility_resource_scan_id, course_id, root_account_id, wiki_page_id,
              rule_type, node_path, metadata, workflow_state, is_syllabus, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, 'active', false, $8, $8)
-         RETURNING id, rule_type, node_path, workflow_state, metadata",
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active', false, $8, $8)
+         RETURNING id, rule_type, node_path, workflow_state, metadata::text AS metadata",
     )
     .bind(scan_id)
     .bind(course_id)
@@ -1244,7 +1246,7 @@ pub async fn insert_page_a11y_issue(
     .bind(page_id)
     .bind(rule_type)
     .bind(node_path)
-    .bind(metadata)
+    .bind(metadata_json)
     .bind(now)
     .fetch_one(conn)
     .await
@@ -1280,7 +1282,7 @@ pub async fn list_active_scan_issues(
     scan_id: i64,
 ) -> Result<Vec<A11yIssueRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, rule_type, node_path, workflow_state, metadata
+        "SELECT id, rule_type, node_path, workflow_state, metadata::text AS metadata
          FROM public.accessibility_issues
          WHERE accessibility_resource_scan_id = $1 AND workflow_state = 'active'
          ORDER BY id",
