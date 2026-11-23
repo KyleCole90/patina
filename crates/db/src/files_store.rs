@@ -1,0 +1,1986 @@
+//! Database rows and queries for `attachments`, `folders`, `usage_rights`,
+//! `attachment_upload_statuses`, `attachment_associations`, `canvadocs`,
+//! `master_courses_*`, and the cross-table reads needed by the `files` group
+//! and shared piece 8 (file storage & uploads).
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgPool};
+
+pub const MINIMUM_SIZE_FOR_QUOTA: i64 = 512;
+pub const DEFAULT_COURSE_QUOTA: i64 = 500_000_000;
+pub const DEFAULT_USER_QUOTA: i64 = 50_000_000;
+pub const DEFAULT_GROUP_QUOTA: i64 = 50_000_000;
+
+/// Full `attachments` row for serialization, download, upload, and updates.
+#[derive(Clone, Debug, FromRow)]
+pub struct AttachmentRow {
+    pub id: i64,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub size: Option<i64>,
+    pub folder_id: Option<i64>,
+    pub content_type: Option<String>,
+    pub filename: Option<String>,
+    pub uuid: Option<String>,
+    pub display_name: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub workflow_state: Option<String>,
+    pub user_id: Option<i64>,
+    pub locked: Option<bool>,
+    pub file_state: Option<String>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub position: Option<i32>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub could_be_locked: Option<bool>,
+    pub root_attachment_id: Option<i64>,
+    pub cloned_item_id: Option<i64>,
+    pub migration_id: Option<String>,
+    pub namespace: Option<String>,
+    pub media_entry_id: Option<String>,
+    pub md5: Option<String>,
+    pub encoding: Option<String>,
+    pub replacement_attachment_id: Option<i64>,
+    pub usage_rights_id: Option<i64>,
+    pub modified_at: Option<NaiveDateTime>,
+    pub instfs_uuid: Option<String>,
+    pub root_account_id: Option<i64>,
+    pub category: String,
+    pub visibility_level: String,
+    pub only_visible_to_overrides: bool,
+}
+
+/// Full `folders` row.
+#[derive(Clone, Debug, FromRow)]
+pub struct FolderRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub full_name: Option<String>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub parent_folder_id: Option<i64>,
+    pub workflow_state: String,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub locked: Option<bool>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub position: Option<i32>,
+    pub submission_context_code: Option<String>,
+    pub unique_type: Option<String>,
+    pub root_account_id: Option<i64>,
+    pub cloned_item_id: Option<i64>,
+    pub category: Option<String>,
+}
+
+/// `usage_rights` row.
+#[derive(Clone, Debug, FromRow)]
+pub struct UsageRightsRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub use_justification: String,
+    pub license: String,
+    pub legal_copyright: Option<String>,
+}
+
+/// Minimal `courses` row for `files` / `folders` / `usage_rights` routes.
+#[derive(Clone, Debug, FromRow)]
+pub struct FileCourseRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    pub storage_quota: Option<i64>,
+    pub settings: Option<String>,
+    pub locale: Option<String>,
+}
+
+/// Minimal `groups` row for `files` / `folders` / `usage_rights` routes.
+#[derive(Clone, Debug, FromRow)]
+pub struct FileGroupRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    pub storage_quota: Option<i64>,
+}
+
+/// Minimal `users` row for `files` / `folders` / `usage_rights` routes.
+#[derive(Clone, Debug, FromRow)]
+pub struct FileUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub workflow_state: String,
+    pub storage_quota: Option<i64>,
+    pub locale: Option<String>,
+    pub browser_locale: Option<String>,
+}
+
+/// Minimal `accounts` row for quota / namespace / settings resolution.
+#[derive(Clone, Debug, FromRow)]
+pub struct FileAccountRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub parent_account_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+    pub workflow_state: String,
+    pub storage_quota: Option<i64>,
+    pub default_storage_quota: Option<i64>,
+    pub default_user_storage_quota: Option<i64>,
+    pub default_group_storage_quota: Option<i64>,
+    pub settings: Option<String>,
+    pub default_locale: Option<String>,
+}
+
+const ATTACHMENT_COLS: &str = "id, context_id, context_type, size, folder_id, content_type,
+    filename, uuid, display_name, created_at, updated_at, workflow_state, user_id, locked,
+    file_state, deleted_at, position, lock_at, unlock_at, could_be_locked, root_attachment_id,
+    cloned_item_id, migration_id, namespace, media_entry_id, md5, encoding,
+    replacement_attachment_id, usage_rights_id, modified_at, instfs_uuid, root_account_id,
+    category, visibility_level, only_visible_to_overrides";
+
+const FOLDER_COLS: &str = "id, name, full_name, context_id, context_type, parent_folder_id,
+    workflow_state, created_at, updated_at, deleted_at, locked, lock_at, unlock_at, position,
+    submission_context_code, unique_type, root_account_id, cloned_item_id, category";
+
+// ---------------------------------------------------------------------------
+// Attachment queries
+// ---------------------------------------------------------------------------
+
+pub async fn attachment_by_id(pool: &PgPool, id: i64) -> Result<Option<AttachmentRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {ATTACHMENT_COLS} FROM public.attachments WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn attachments_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<AttachmentRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(&format!(
+        "SELECT {ATTACHMENT_COLS} FROM public.attachments WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn attachment_by_id_and_uuid(
+    pool: &PgPool,
+    id: i64,
+    uuid: &str,
+) -> Result<Option<AttachmentRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {ATTACHMENT_COLS} FROM public.attachments WHERE id = $1 AND uuid = $2"
+    ))
+    .bind(id)
+    .bind(uuid)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn attachment_by_migration_id(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    migration_id: &str,
+) -> Result<Option<AttachmentRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {ATTACHMENT_COLS} FROM public.attachments
+         WHERE context_type = $1 AND context_id = $2
+           AND file_state <> 'deleted' AND migration_id = $3
+         LIMIT 1"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .bind(migration_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Follows `replacement_attachment_id` (matching `Attachment::FindInContextAssociation`).
+pub async fn attachment_or_replacement(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    id: i64,
+) -> Result<Option<AttachmentRow>, sqlx::Error> {
+    let Some(att) = sqlx::query_as::<_, AttachmentRow>(&format!(
+        "SELECT {ATTACHMENT_COLS} FROM public.attachments
+         WHERE id = $1 AND context_type = $2 AND context_id = $3"
+    ))
+    .bind(id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    if att.file_state.as_deref() != Some("deleted") {
+        return Ok(Some(att));
+    }
+    if let Some(rep_id) = att.replacement_attachment_id {
+        if let Some(rep) = sqlx::query_as::<_, AttachmentRow>(&format!(
+            "SELECT {ATTACHMENT_COLS} FROM public.attachments
+             WHERE id = $1 AND context_type = $2 AND context_id = $3
+               AND file_state IN ('available', 'hidden')"
+        ))
+        .bind(rep_id)
+        .bind(context_type)
+        .bind(context_id)
+        .fetch_optional(pool)
+        .await?
+        {
+            return Ok(Some(rep));
+        }
+    }
+    Ok(Some(att))
+}
+
+/// Checks if a related attachment (sharing `root_attachment_id` or `cloned_item_id`) has `uuid`.
+pub async fn related_attachment_has_uuid(
+    pool: &PgPool,
+    att: &AttachmentRow,
+    uuid: &str,
+) -> Result<bool, sqlx::Error> {
+    let root_id = att.root_attachment_id.unwrap_or(att.id);
+    if let Some(cid) = att.cloned_item_id {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                SELECT 1 FROM public.attachments
+                WHERE uuid = $1 AND (id = $2 OR root_attachment_id = $2 OR cloned_item_id = $3)
+             )",
+        )
+        .bind(uuid)
+        .bind(root_id)
+        .bind(cid)
+        .fetch_one(pool)
+        .await
+    } else {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(
+                SELECT 1 FROM public.attachments
+                WHERE uuid = $1 AND (id = $2 OR root_attachment_id = $2)
+             )",
+        )
+        .bind(uuid)
+        .bind(root_id)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+/// Attachments that have at least one row in `attachment_upload_statuses` (upload_status == "failed").
+pub async fn failed_upload_attachment_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT attachment_id FROM public.attachment_upload_statuses
+         WHERE attachment_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// `canvadocs.document_id` by `attachment_id`.
+pub async fn canvadoc_document_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT attachment_id, document_id FROM public.canvadocs
+         WHERE attachment_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(aid, doc)| doc.map(|d| (aid, d)))
+        .collect())
+}
+
+/// Whether an attachment has an `estimated_durations` row.
+pub async fn attachments_with_estimated_duration(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT attachment_id FROM public.estimated_durations
+         WHERE attachment_id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// `usage_rights` rows by ids.
+pub async fn usage_rights_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<HashMap<i64, UsageRightsRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<UsageRightsRow> = sqlx::query_as(
+        "SELECT id, context_id, context_type, use_justification, license, legal_copyright
+         FROM public.usage_rights
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+/// Submission IDs associated with an attachment via `attachment_associations`.
+pub async fn submission_ids_for_attachment(
+    pool: &PgPool,
+    attachment_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT context_id FROM public.attachment_associations
+         WHERE attachment_id = $1 AND context_type = 'Submission' AND context_id IS NOT NULL",
+    )
+    .bind(attachment_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Checks if a submission includes an attachment (by `attachment_ids` CSV or `attachment_associations`).
+pub async fn submission_includes_attachment(
+    pool: &PgPool,
+    submission_id: i64,
+    attachment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.attachment_associations
+            WHERE context_type = 'Submission' AND context_id = $1 AND attachment_id = $2
+         ) OR EXISTS(
+            SELECT 1 FROM public.submissions
+            WHERE id = $1 AND workflow_state <> 'deleted'
+              AND ($2 = ANY(regexp_split_to_array(NULLIF(attachment_ids, ''), ',')::bigint[]))
+         )",
+    )
+    .bind(submission_id)
+    .bind(attachment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Checks if a course is a master course or child blueprint course.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlueprintStatus {
+    None,
+    Master,
+    Child,
+}
+
+pub async fn course_blueprint_status(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<BlueprintStatus, sqlx::Error> {
+    let is_master: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.master_courses_master_templates
+            WHERE course_id = $1 AND workflow_state <> 'deleted' AND full_course IS TRUE
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if is_master {
+        return Ok(BlueprintStatus::Master);
+    }
+    let is_child: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.master_courses_child_subscriptions
+            WHERE child_course_id = $1 AND workflow_state <> 'deleted'
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if is_child {
+        return Ok(BlueprintStatus::Child);
+    }
+    Ok(BlueprintStatus::None)
+}
+
+/// Checks if an attachment is restricted by a master course (`editing_restricted?(:any)`).
+pub async fn attachment_master_restrictions(
+    pool: &PgPool,
+    migration_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT restrictions FROM public.master_courses_master_content_tags
+         WHERE migration_id = $1 LIMIT 1",
+    )
+    .bind(migration_id)
+    .fetch_optional(pool)
+    .await
+    .map(|o| o.flatten())
+}
+
+// ---------------------------------------------------------------------------
+// Folder queries
+// ---------------------------------------------------------------------------
+
+pub async fn folder_by_id(pool: &PgPool, id: i64) -> Result<Option<FolderRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders WHERE id = $1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn folders_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<FolderRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn active_folder_in_context(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    folder_id: i64,
+) -> Result<Option<FolderRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders
+         WHERE id = $1 AND context_type = $2 AND context_id = $3
+           AND workflow_state <> 'deleted'"
+    ))
+    .bind(folder_id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `Folder.root_folder_name_for_context(context)`
+pub fn root_folder_name(context_type: &str) -> &'static str {
+    match context_type {
+        "Course" => "course files",
+        "User" => "my files",
+        _ => "files",
+    }
+}
+
+/// `Folder.get_or_create_root_folder_for(context, name)`
+pub async fn get_or_create_root_folder(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<FolderRow, sqlx::Error> {
+    let name = root_folder_name(context_type);
+    if let Some(existing) = sqlx::query_as::<_, FolderRow>(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders
+         WHERE context_type = $1 AND context_id = $2
+           AND parent_folder_id IS NULL AND name = $3
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .bind(name)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(existing);
+    }
+
+    let inserted = sqlx::query_as::<_, FolderRow>(&format!(
+        "INSERT INTO public.folders
+            (name, full_name, context_type, context_id, parent_folder_id,
+             workflow_state, locked, position, root_account_id, created_at, updated_at)
+         VALUES ($1, $1, $2, $3, NULL, 'visible', false, 1, $4, $5, $5)
+         ON CONFLICT DO NOTHING
+         RETURNING {FOLDER_COLS}"
+    ))
+    .bind(name)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(f) = inserted {
+        return Ok(f);
+    }
+
+    sqlx::query_as::<_, FolderRow>(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders
+         WHERE context_type = $1 AND context_id = $2
+           AND parent_folder_id IS NULL AND name = $3
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .bind(name)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Folder.unfiled_folder(context)`
+pub async fn get_or_create_unfiled_folder(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<FolderRow, sqlx::Error> {
+    let root =
+        get_or_create_root_folder(pool, context_type, context_id, root_account_id, now).await?;
+    if let Some(existing) = sqlx::query_as::<_, FolderRow>(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders
+         WHERE context_type = $1 AND context_id = $2
+           AND parent_folder_id = $3 AND workflow_state = 'visible'
+           AND name SIMILAR TO 'unfiled(\\s\\d+)?'
+         ORDER BY id ASC LIMIT 1"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .bind(root.id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(existing);
+    }
+    let pos = next_folder_position(pool, root.id).await?;
+    let full_name = format!("{}/unfiled", root.name.as_deref().unwrap_or(""));
+    sqlx::query_as::<_, FolderRow>(&format!(
+        "INSERT INTO public.folders
+            (name, full_name, context_type, context_id, parent_folder_id,
+             workflow_state, locked, position, root_account_id, created_at, updated_at)
+         VALUES ('unfiled', $1, $2, $3, $4, 'visible', false, $5, $6, $7, $7)
+         RETURNING {FOLDER_COLS}"
+    ))
+    .bind(full_name)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(root.id)
+    .bind(pos)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Folder.unique_folder(context, unique_type, default_name)`
+pub async fn get_or_create_unique_folder(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    unique_type: &str,
+    default_name: &str,
+    now: NaiveDateTime,
+) -> Result<FolderRow, sqlx::Error> {
+    if let Some(existing) = sqlx::query_as::<_, FolderRow>(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders
+         WHERE context_type = $1 AND context_id = $2
+           AND workflow_state <> 'deleted' AND unique_type = $3
+         LIMIT 1"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .bind(unique_type)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(existing);
+    }
+    let root =
+        get_or_create_root_folder(pool, context_type, context_id, root_account_id, now).await?;
+    let name = deduplicate_folder_name(pool, root.id, default_name, None).await?;
+    let full_name = format!("{}/{name}", root.full_name.as_deref().unwrap_or(""));
+    let pos = next_folder_position(pool, root.id).await?;
+    let inserted = sqlx::query_as::<_, FolderRow>(&format!(
+        "INSERT INTO public.folders
+            (name, full_name, context_type, context_id, parent_folder_id,
+             workflow_state, locked, position, unique_type, root_account_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, 'hidden', false, $6, $7, $8, $9, $9)
+         ON CONFLICT DO NOTHING
+         RETURNING {FOLDER_COLS}"
+    ))
+    .bind(&name)
+    .bind(&full_name)
+    .bind(context_type)
+    .bind(context_id)
+    .bind(root.id)
+    .bind(pos)
+    .bind(unique_type)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(f) = inserted {
+        return Ok(f);
+    }
+    sqlx::query_as::<_, FolderRow>(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders
+         WHERE context_type = $1 AND context_id = $2
+           AND workflow_state <> 'deleted' AND unique_type = $3
+         LIMIT 1"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .bind(unique_type)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Folder.assert_path(path, context)`
+pub async fn assert_folder_path(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    path: &str,
+    now: NaiveDateTime,
+) -> Result<FolderRow, sqlx::Error> {
+    let mut current =
+        get_or_create_root_folder(pool, context_type, context_id, root_account_id, now).await?;
+    let mut parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if parts.first().copied() == current.name.as_deref() {
+        parts.remove(0);
+    }
+    for seg in parts {
+        let existing = sqlx::query_as::<_, FolderRow>(&format!(
+            "SELECT {FOLDER_COLS} FROM public.folders
+             WHERE parent_folder_id = $1 AND name = $2 AND workflow_state <> 'deleted'
+             ORDER BY id ASC LIMIT 1"
+        ))
+        .bind(current.id)
+        .bind(seg)
+        .fetch_optional(pool)
+        .await?;
+        if let Some(f) = existing {
+            current = f;
+        } else {
+            let clean = seg.trim().replace('/', "_");
+            let clean = if clean.is_empty() {
+                "New Folder".to_string()
+            } else {
+                clean
+            };
+            let name = deduplicate_folder_name(pool, current.id, &clean, None).await?;
+            let full_name = format!(
+                "{}/{name}",
+                current.full_name.as_deref().unwrap_or("")
+            );
+            let pos = next_folder_position(pool, current.id).await?;
+            let ws = if current.workflow_state == "hidden" {
+                "hidden"
+            } else {
+                "visible"
+            };
+            current = sqlx::query_as::<_, FolderRow>(&format!(
+                "INSERT INTO public.folders
+                    (name, full_name, context_type, context_id, parent_folder_id,
+                     workflow_state, locked, position, root_account_id, created_at, updated_at)
+                 VALUES ($1, $2, $3, $4, $5, $6, false, $7, $8, $9, $9)
+                 RETURNING {FOLDER_COLS}"
+            ))
+            .bind(&name)
+            .bind(&full_name)
+            .bind(context_type)
+            .bind(context_id)
+            .bind(current.id)
+            .bind(ws)
+            .bind(pos)
+            .bind(root_account_id)
+            .bind(now)
+            .fetch_one(pool)
+            .await?;
+        }
+    }
+    Ok(current)
+}
+
+/// `Folder.resolve_path(context, path, include_hidden_and_locked:)`
+pub async fn resolve_folder_path(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    components: &[String],
+    include_hidden_and_locked: bool,
+    now: NaiveDateTime,
+) -> Result<Option<Vec<FolderRow>>, sqlx::Error> {
+    let root =
+        get_or_create_root_folder(pool, context_type, context_id, root_account_id, now).await?;
+    resolve_components(pool, root, components, include_hidden_and_locked, now).await
+}
+
+fn resolve_components<'a>(
+    pool: &'a PgPool,
+    folder: FolderRow,
+    components: &'a [String],
+    include_hidden_and_locked: bool,
+    now: NaiveDateTime,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<Vec<FolderRow>>, sqlx::Error>> + Send + 'a>> {
+    Box::pin(async move {
+        if components.is_empty() {
+            return Ok(Some(vec![folder]));
+        }
+        let name = &components[0];
+        let rest = &components[1..];
+        let children: Vec<FolderRow> = if include_hidden_and_locked {
+            sqlx::query_as(&format!(
+                "SELECT {FOLDER_COLS} FROM public.folders
+                 WHERE parent_folder_id = $1 AND workflow_state <> 'deleted' AND name = $2
+                 ORDER BY id ASC"
+            ))
+            .bind(folder.id)
+            .bind(name)
+            .fetch_all(pool)
+            .await?
+        } else {
+            sqlx::query_as(&format!(
+                "SELECT {FOLDER_COLS} FROM public.folders
+                 WHERE parent_folder_id = $1 AND workflow_state <> 'deleted'
+                   AND workflow_state <> 'hidden'
+                   AND (locked IS NULL OR locked = false)
+                   AND (lock_at IS NULL OR lock_at > $3 OR (unlock_at IS NOT NULL AND unlock_at < $3))
+                   AND name = $2
+                 ORDER BY id ASC"
+            ))
+            .bind(folder.id)
+            .bind(name)
+            .bind(now)
+            .fetch_all(pool)
+            .await?
+        };
+        for child in children {
+            if let Some(mut sub) =
+                resolve_components(pool, child, rest, include_hidden_and_locked, now).await?
+            {
+                let mut out = Vec::with_capacity(1 + sub.len());
+                out.push(folder);
+                out.append(&mut sub);
+                return Ok(Some(out));
+            }
+        }
+        Ok(None)
+    })
+}
+
+/// `Folder.all_visible_folder_ids(context)`
+pub async fn all_visible_folder_ids(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let root =
+        get_or_create_root_folder(pool, context_type, context_id, root_account_id, now).await?;
+    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, parent_folder_id FROM public.folders
+         WHERE context_type = $1 AND context_id = $2
+           AND workflow_state <> 'deleted' AND workflow_state <> 'hidden'
+           AND (locked IS NULL OR locked = false)
+           AND (lock_at IS NULL OR lock_at > $3 OR (unlock_at IS NOT NULL AND unlock_at < $3))",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+
+    let mut tree: HashMap<Option<i64>, Vec<i64>> = HashMap::new();
+    for (id, pid) in rows {
+        tree.entry(pid).or_default().push(id);
+    }
+    let mut visible = Vec::new();
+    let mut stack = vec![root.id];
+    while let Some(fid) = stack.pop() {
+        visible.push(fid);
+        if let Some(kids) = tree.get(&Some(fid)) {
+            stack.extend(kids.iter().copied());
+        }
+    }
+    Ok(visible)
+}
+
+/// Batch `(files_count, folders_count)` for `folder_json`.
+pub async fn folder_counts(
+    pool: &PgPool,
+    folder_ids: &[i64],
+    can_view_hidden: bool,
+    now: NaiveDateTime,
+) -> Result<HashMap<i64, (i64, i64)>, sqlx::Error> {
+    if folder_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let file_rows: Vec<(i64, i64)> = if can_view_hidden {
+        sqlx::query_as(
+            "SELECT folder_id, COUNT(*) FROM public.attachments
+             WHERE folder_id = ANY($1) AND file_state <> 'deleted'
+             GROUP BY folder_id",
+        )
+        .bind(folder_ids)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT folder_id, COUNT(*) FROM public.attachments
+             WHERE folder_id = ANY($1)
+               AND file_state <> 'deleted' AND file_state <> 'hidden'
+               AND locked IS NOT TRUE
+               AND (lock_at IS NULL OR lock_at > $2)
+               AND (unlock_at IS NULL OR unlock_at < $2)
+             GROUP BY folder_id",
+        )
+        .bind(folder_ids)
+        .bind(now)
+        .fetch_all(pool)
+        .await?
+    };
+
+    let sub_rows: Vec<(i64, i64)> = if can_view_hidden {
+        sqlx::query_as(
+            "SELECT parent_folder_id, COUNT(*) FROM public.folders
+             WHERE parent_folder_id = ANY($1) AND workflow_state <> 'deleted'
+             GROUP BY parent_folder_id",
+        )
+        .bind(folder_ids)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT parent_folder_id, COUNT(*) FROM public.folders
+             WHERE parent_folder_id = ANY($1)
+               AND workflow_state <> 'deleted' AND workflow_state <> 'hidden'
+               AND (locked IS NULL OR locked = false)
+               AND (lock_at IS NULL OR lock_at > $2 OR (unlock_at IS NOT NULL AND unlock_at < $2))
+             GROUP BY parent_folder_id",
+        )
+        .bind(folder_ids)
+        .bind(now)
+        .fetch_all(pool)
+        .await?
+    };
+
+    let mut out: HashMap<i64, (i64, i64)> = folder_ids.iter().map(|&id| (id, (0, 0))).collect();
+    for (fid, c) in file_rows {
+        out.entry(fid).or_default().0 = c;
+    }
+    for (fid, c) in sub_rows {
+        out.entry(fid).or_default().1 = c;
+    }
+    Ok(out)
+}
+
+/// `Folder#has_contents?`
+pub async fn folder_has_contents(pool: &PgPool, folder_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM public.attachments WHERE folder_id = $1 AND file_state <> 'deleted')
+             OR EXISTS(SELECT 1 FROM public.folders WHERE parent_folder_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(folder_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `FoldersController#find_duplicate_folders`
+pub async fn duplicate_folders(
+    pool: &PgPool,
+    folder: &FolderRow,
+) -> Result<Vec<FolderRow>, sqlx::Error> {
+    let Some(pid) = folder.parent_folder_id else {
+        return Ok(vec![]);
+    };
+    sqlx::query_as(&format!(
+        "SELECT {FOLDER_COLS} FROM public.folders
+         WHERE parent_folder_id = $1 AND workflow_state <> 'deleted'
+           AND name = $2 AND id <> $3
+         ORDER BY id ASC"
+    ))
+    .bind(pid)
+    .bind(folder.name.as_deref().unwrap_or(""))
+    .bind(folder.id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Folder#prevent_duplicate_name`
+pub async fn deduplicate_folder_name(
+    pool: &PgPool,
+    parent_folder_id: i64,
+    name: &str,
+    exclude_id: Option<i64>,
+) -> Result<String, sqlx::Error> {
+    let existing: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM public.folders
+         WHERE parent_folder_id = $1 AND workflow_state <> 'deleted'
+           AND id <> $2 AND name IS NOT NULL",
+    )
+    .bind(parent_folder_id)
+    .bind(exclude_id.unwrap_or(0))
+    .fetch_all(pool)
+    .await?;
+
+    let prefix_lower = name.to_lowercase();
+    let matching: Vec<&String> = existing
+        .iter()
+        .filter(|n| {
+            let nl = n.to_lowercase();
+            if nl == prefix_lower {
+                return true;
+            }
+            if let Some(rest) = nl.strip_prefix(&prefix_lower) {
+                if let Some(num) = rest.strip_prefix(' ') {
+                    return !num.is_empty() && num.chars().all(|c| c.is_ascii_digit());
+                }
+            }
+            false
+        })
+        .collect();
+
+    if !matching.iter().any(|n| n.as_str() == name) {
+        return Ok(name.to_string());
+    }
+
+    let mut iterations: Vec<usize> = matching
+        .iter()
+        .filter_map(|n| n.split_whitespace().last()?.parse::<usize>().ok())
+        .filter(|&i| i > 1)
+        .collect();
+    iterations.sort_unstable();
+
+    let mut candidate = 2usize;
+    let mut usable = None;
+    for i in iterations {
+        if candidate < i {
+            usable = Some(candidate);
+            break;
+        } else {
+            candidate = i + 1;
+        }
+    }
+    let n = usable.unwrap_or(matching.len() + 1);
+    Ok(format!("{name} {n}"))
+}
+
+pub async fn next_folder_position(pool: &PgPool, parent_folder_id: i64) -> Result<i32, sqlx::Error> {
+    let max: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.folders WHERE parent_folder_id = $1",
+    )
+    .bind(parent_folder_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(max.unwrap_or(0) + 1)
+}
+
+pub async fn next_attachment_position(pool: &PgPool, folder_id: i64) -> Result<i32, sqlx::Error> {
+    let max: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.attachments WHERE folder_id = $1",
+    )
+    .bind(folder_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(max.unwrap_or(0) + 1)
+}
+
+/// Checks whether moving `folder_id` under `new_parent_id` creates a cycle.
+pub async fn would_recurse_folder(
+    pool: &PgPool,
+    folder_id: i64,
+    new_parent_id: i64,
+) -> Result<bool, sqlx::Error> {
+    if folder_id == new_parent_id {
+        return Ok(true);
+    }
+    sqlx::query_scalar::<_, bool>(
+        "WITH RECURSIVE anc AS (
+            SELECT id, parent_folder_id FROM public.folders WHERE id = $1
+            UNION
+            SELECT f.id, f.parent_folder_id FROM public.folders f
+            JOIN anc ON anc.parent_folder_id = f.id
+         )
+         SELECT EXISTS(SELECT 1 FROM anc WHERE id = $2)",
+    )
+    .bind(new_parent_id)
+    .bind(folder_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Recursively updates `full_name` on descendants of `folder_id`.
+pub async fn update_subfolder_full_names(
+    pool: &PgPool,
+    folder_id: i64,
+    parent_full_name: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let children: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT id, name FROM public.folders WHERE parent_folder_id = $1",
+    )
+    .bind(folder_id)
+    .fetch_all(pool)
+    .await?;
+    let mut stack: Vec<(i64, String)> = children
+        .into_iter()
+        .map(|(id, name)| (id, format!("{parent_full_name}/{}", name.unwrap_or_default())))
+        .collect();
+    while let Some((cid, full_name)) = stack.pop() {
+        sqlx::query("UPDATE public.folders SET full_name = $1, updated_at = $2 WHERE id = $3")
+            .bind(&full_name)
+            .bind(now)
+            .bind(cid)
+            .execute(pool)
+            .await?;
+        let grand: Vec<(i64, Option<String>)> = sqlx::query_as(
+            "SELECT id, name FROM public.folders WHERE parent_folder_id = $1",
+        )
+        .bind(cid)
+        .fetch_all(pool)
+        .await?;
+        for (gid, gname) in grand {
+            stack.push((gid, format!("{full_name}/{}", gname.unwrap_or_default())));
+        }
+    }
+    Ok(())
+}
+
+/// Soft-deletes a folder tree and all active attachments inside it (`Folder#destroy`).
+pub async fn soft_delete_folder_tree(
+    pool: &PgPool,
+    folder_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let tree_ids: Vec<i64> = sqlx::query_scalar(
+        "WITH RECURSIVE sub AS (
+            SELECT id FROM public.folders WHERE id = $1
+            UNION
+            SELECT f.id FROM public.folders f JOIN sub ON f.parent_folder_id = sub.id
+         )
+         SELECT id FROM sub",
+    )
+    .bind(folder_id)
+    .fetch_all(pool)
+    .await?;
+
+    sqlx::query(
+        "UPDATE public.attachments
+         SET file_state = 'deleted', deleted_at = $1, updated_at = $1
+         WHERE folder_id = ANY($2) AND file_state <> 'deleted'",
+    )
+    .bind(now)
+    .bind(&tree_ids)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "UPDATE public.folders
+         SET workflow_state = 'deleted', deleted_at = $1, updated_at = $1
+         WHERE id = ANY($2) AND workflow_state <> 'deleted'",
+    )
+    .bind(now)
+    .bind(&tree_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Soft-deletes a single attachment (`Attachment#destroy`).
+pub async fn soft_delete_attachment(
+    pool: &PgPool,
+    attachment_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.attachments
+         SET file_state = 'deleted', deleted_at = $1, updated_at = $1
+         WHERE id = $2",
+    )
+    .bind(now)
+    .bind(attachment_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Lists active folders in a parent folder (or whole context if `parent_folder_id` is None).
+pub async fn list_folders(
+    pool: &PgPool,
+    parent_folder_id: Option<i64>,
+    context: Option<(&str, i64)>,
+    can_view_hidden: bool,
+    search_term: Option<&str>,
+    sort: &str,
+    desc: bool,
+    now: NaiveDateTime,
+) -> Result<Vec<FolderRow>, sqlx::Error> {
+    let mut sql = format!("SELECT {FOLDER_COLS} FROM public.folders WHERE workflow_state <> 'deleted'");
+    let mut bind_idx = 1usize;
+
+    if parent_folder_id.is_some() {
+        sql.push_str(&format!(" AND parent_folder_id = ${bind_idx}"));
+        bind_idx += 1;
+    } else if context.is_some() {
+        sql.push_str(&format!(" AND context_type = ${bind_idx} AND context_id = ${}", bind_idx + 1));
+        bind_idx += 2;
+    }
+
+    if !can_view_hidden {
+        sql.push_str(&format!(
+            " AND workflow_state <> 'hidden'
+              AND (locked IS NULL OR locked = false)
+              AND (lock_at IS NULL OR lock_at > ${bind_idx} OR (unlock_at IS NOT NULL AND unlock_at < ${bind_idx}))"
+        ));
+        bind_idx += 1;
+    }
+
+    let pattern = search_term.filter(|s| !s.is_empty()).map(|s| {
+        let escaped = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        format!("%{escaped}%")
+    });
+    if pattern.is_some() {
+        sql.push_str(&format!(" AND LOWER(name) LIKE LOWER(${bind_idx})"));
+    }
+
+    let dir = if desc { "DESC" } else { "ASC" };
+    match sort {
+        "position" => sql.push_str(&format!(" ORDER BY position {dir}, id {dir}")),
+        "updated_at" => sql.push_str(&format!(" ORDER BY updated_at {dir}, id {dir}")),
+        "created_at" => sql.push_str(&format!(" ORDER BY created_at {dir}, id {dir}")),
+        _ => sql.push_str(&format!(" ORDER BY LOWER(name) {dir}, name {dir}, id {dir}")),
+    }
+
+    let mut q = sqlx::query_as::<_, FolderRow>(&sql);
+    if let Some(pid) = parent_folder_id {
+        q = q.bind(pid);
+    } else if let Some((ct, cid)) = context {
+        q = q.bind(ct).bind(cid);
+    }
+    if !can_view_hidden {
+        q = q.bind(now);
+    }
+    if let Some(pat) = pattern {
+        q = q.bind(pat);
+    }
+    q.fetch_all(pool).await
+}
+
+/// Lists active files in a folder or context (`Attachments::ScopedToUser` + `file_index_scope`).
+pub async fn list_files(
+    pool: &PgPool,
+    folder_id: Option<i64>,
+    context: Option<(&str, i64)>,
+    visible_folder_ids: Option<&[i64]>,
+    can_view_hidden: bool,
+    search_term: Option<&str>,
+    content_types: &[String],
+    exclude_content_types: &[String],
+    category: Option<&str>,
+    sort: &str,
+    desc: bool,
+    now: NaiveDateTime,
+) -> Result<Vec<AttachmentRow>, sqlx::Error> {
+    let join = match sort {
+        "user" | "modified_by" => " LEFT OUTER JOIN public.users u ON attachments.user_id = u.id",
+        "rights" => " LEFT OUTER JOIN public.usage_rights ur ON attachments.usage_rights_id = ur.id",
+        _ => "",
+    };
+    let cols = ATTACHMENT_COLS
+        .split(',')
+        .map(|c| format!("attachments.{}", c.trim()))
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let mut sql = format!("SELECT {cols} FROM public.attachments{join} WHERE ");
+    let mut bind_idx = 1usize;
+
+    if can_view_hidden {
+        sql.push_str("attachments.file_state <> 'deleted'");
+    } else {
+        sql.push_str(&format!(
+            "attachments.file_state IN ('available', 'public')
+             AND attachments.locked IS NOT TRUE
+             AND (attachments.lock_at IS NULL OR attachments.lock_at > ${bind_idx})
+             AND (attachments.unlock_at IS NULL OR attachments.unlock_at < ${bind_idx})"
+        ));
+        bind_idx += 1;
+    }
+
+    if folder_id.is_some() {
+        sql.push_str(&format!(" AND attachments.folder_id = ${bind_idx}"));
+        bind_idx += 1;
+    } else if context.is_some() {
+        sql.push_str(&format!(
+            " AND attachments.context_type = ${bind_idx} AND attachments.context_id = ${}",
+            bind_idx + 1
+        ));
+        bind_idx += 2;
+        if visible_folder_ids.is_some() {
+            sql.push_str(&format!(" AND attachments.folder_id = ANY(${bind_idx})"));
+            bind_idx += 1;
+        }
+    }
+
+    let pattern = search_term.filter(|s| !s.is_empty()).map(|s| {
+        let escaped = s.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+        format!("%{escaped}%")
+    });
+    if pattern.is_some() {
+        sql.push_str(&format!(" AND LOWER(attachments.display_name) LIKE LOWER(${bind_idx})"));
+        bind_idx += 1;
+    }
+
+    if category.is_some() {
+        sql.push_str(&format!(" AND attachments.category = ${bind_idx}"));
+        bind_idx += 1;
+    }
+
+    // Content type filters: exact match if contains '/', prefix match `type/%` otherwise.
+    let mut ct_binds: Vec<String> = Vec::new();
+    if !content_types.is_empty() {
+        let mut clauses = Vec::new();
+        for ct in content_types {
+            if ct.contains('/') {
+                clauses.push(format!("attachments.content_type = ${bind_idx}"));
+                ct_binds.push(ct.clone());
+            } else {
+                clauses.push(format!("attachments.content_type LIKE ${bind_idx}"));
+                ct_binds.push(format!("{ct}/%"));
+            }
+            bind_idx += 1;
+        }
+        sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
+    }
+    if !exclude_content_types.is_empty() {
+        let mut clauses = Vec::new();
+        for ct in exclude_content_types {
+            if ct.contains('/') {
+                clauses.push(format!("attachments.content_type = ${bind_idx}"));
+                ct_binds.push(ct.clone());
+            } else {
+                clauses.push(format!("attachments.content_type LIKE ${bind_idx}"));
+                ct_binds.push(format!("{ct}/%"));
+            }
+            bind_idx += 1;
+        }
+        sql.push_str(&format!(" AND NOT ({})", clauses.join(" OR ")));
+    }
+
+    let dir = if desc { "DESC" } else { "ASC" };
+    match sort {
+        "position" => sql.push_str(&format!(
+            " ORDER BY attachments.position {dir}, LOWER(attachments.display_name) {dir}, attachments.id {dir}"
+        )),
+        "size" => sql.push_str(&format!(" ORDER BY attachments.size {dir}, attachments.id {dir}")),
+        "created_at" => sql.push_str(&format!(" ORDER BY attachments.created_at {dir}, attachments.id {dir}")),
+        "updated_at" => sql.push_str(&format!(" ORDER BY attachments.updated_at {dir}, attachments.id {dir}")),
+        "content_type" => sql.push_str(&format!(" ORDER BY attachments.content_type {dir}, attachments.id {dir}")),
+        "user" | "modified_by" => sql.push_str(&format!(
+            " ORDER BY u.sortable_name IS NULL {dir}, LOWER(u.sortable_name) {dir}, attachments.id {dir}"
+        )),
+        "rights" => sql.push_str(&format!(
+            " ORDER BY ur.use_justification {dir}, attachments.id {dir}"
+        )),
+        _ => sql.push_str(&format!(
+            " ORDER BY LOWER(attachments.display_name) {dir}, attachments.display_name {dir}, attachments.id {dir}"
+        )),
+    }
+
+    let mut q = sqlx::query_as::<_, AttachmentRow>(&sql);
+    if !can_view_hidden {
+        q = q.bind(now);
+    }
+    if let Some(fid) = folder_id {
+        q = q.bind(fid);
+    } else if let Some((ct, cid)) = context {
+        q = q.bind(ct).bind(cid);
+        if let Some(vfids) = visible_folder_ids {
+            q = q.bind(vfids);
+        }
+    }
+    if let Some(pat) = pattern {
+        q = q.bind(pat);
+    }
+    if let Some(cat) = category {
+        q = q.bind(cat);
+    }
+    for ct in ct_binds {
+        q = q.bind(ct);
+    }
+    q.fetch_all(pool).await
+}
+
+// ---------------------------------------------------------------------------
+// Context lookups (Course, Group, User, Account) & Quota
+// ---------------------------------------------------------------------------
+
+pub async fn find_course(pool: &PgPool, id: i64) -> Result<Option<FileCourseRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, account_id, root_account_id, workflow_state, storage_quota, settings, locale
+         FROM public.courses WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_group(pool: &PgPool, id: i64) -> Result<Option<FileGroupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, context_id, context_type, account_id, root_account_id, workflow_state, storage_quota
+         FROM public.groups WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_user(pool: &PgPool, id: i64) -> Result<Option<FileUserRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, workflow_state, storage_quota, locale, browser_locale
+         FROM public.users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_account(pool: &PgPool, id: i64) -> Result<Option<FileAccountRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, parent_account_id, root_account_id, workflow_state,
+                storage_quota, default_storage_quota, default_user_storage_quota,
+                default_group_storage_quota, settings, default_locale
+         FROM public.accounts WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn account_chain(pool: &PgPool, start_id: i64) -> Result<Vec<FileAccountRow>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH RECURSIVE chain AS (
+            SELECT id, name, parent_account_id, root_account_id, workflow_state,
+                   storage_quota, default_storage_quota, default_user_storage_quota,
+                   default_group_storage_quota, settings, default_locale, 0 AS depth
+            FROM public.accounts WHERE id = $1
+            UNION ALL
+            SELECT a.id, a.name, a.parent_account_id, a.root_account_id, a.workflow_state,
+                   a.storage_quota, a.default_storage_quota, a.default_user_storage_quota,
+                   a.default_group_storage_quota, a.settings, a.default_locale, c.depth + 1
+            FROM public.accounts a JOIN chain c ON c.parent_account_id = a.id
+            WHERE c.depth < 20
+         )
+         SELECT id, name, parent_account_id, root_account_id, workflow_state,
+                storage_quota, default_storage_quota, default_user_storage_quota,
+                default_group_storage_quota, settings, default_locale
+         FROM chain ORDER BY depth ASC",
+    )
+    .bind(start_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Computes `Attachment.get_quota(context)` -> `(quota, quota_used)`.
+pub async fn get_quota(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    site_admin_id: Option<i64>,
+) -> Result<(i64, i64), sqlx::Error> {
+    let quota = match context_type {
+        "Course" => {
+            if let Some(c) = find_course(pool, context_id).await? {
+                if let Some(q) = c.storage_quota {
+                    q
+                } else {
+                    let chain = account_chain(pool, c.account_id).await?;
+                    chain
+                        .iter()
+                        .find_map(|a| a.default_storage_quota)
+                        .unwrap_or(DEFAULT_COURSE_QUOTA)
+                }
+            } else {
+                DEFAULT_USER_QUOTA
+            }
+        }
+        "Group" => {
+            if let Some(g) = find_group(pool, context_id).await? {
+                if let Some(q) = g.storage_quota {
+                    q
+                } else {
+                    let chain = account_chain(pool, g.account_id).await?;
+                    chain
+                        .iter()
+                        .find_map(|a| a.default_group_storage_quota)
+                        .unwrap_or(DEFAULT_GROUP_QUOTA)
+                }
+            } else {
+                DEFAULT_GROUP_QUOTA
+            }
+        }
+        "User" => {
+            if let Some(u) = find_user(pool, context_id).await? {
+                if let Some(q) = u.storage_quota {
+                    q
+                } else {
+                    let root_ids: Vec<i64> = sqlx::query_scalar(
+                        "SELECT DISTINCT COALESCE(a.root_account_id, a.id)
+                         FROM public.user_account_associations uaa
+                         JOIN public.accounts a ON a.id = uaa.account_id
+                         WHERE uaa.user_id = $1 AND a.workflow_state <> 'deleted'",
+                    )
+                    .bind(context_id)
+                    .fetch_all(pool)
+                    .await?;
+                    let filtered: Vec<i64> = root_ids
+                        .into_iter()
+                        .filter(|id| Some(*id) != site_admin_id)
+                        .collect();
+                    if filtered.is_empty() {
+                        let setting = crate::settings::get(pool, "user_default_quota").await?;
+                        setting
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(DEFAULT_USER_QUOTA)
+                    } else {
+                        let setting = crate::settings::get(pool, "user_default_quota").await?;
+                        let fallback = setting
+                            .and_then(|s| s.parse::<i64>().ok())
+                            .unwrap_or(DEFAULT_USER_QUOTA);
+                        let mut sum = 0i64;
+                        for aid in filtered {
+                            if let Some(a) = find_account(pool, aid).await? {
+                                sum += a.default_user_storage_quota.unwrap_or(fallback);
+                            }
+                        }
+                        sum
+                    }
+                }
+            } else {
+                DEFAULT_USER_QUOTA
+            }
+        }
+        "Account" => {
+            let chain = account_chain(pool, context_id).await?;
+            if let Some(first) = chain.first() {
+                if let Some(q) = first.storage_quota {
+                    q
+                } else if first.root_account_id.is_none() {
+                    DEFAULT_COURSE_QUOTA
+                } else {
+                    chain
+                        .iter()
+                        .skip(1)
+                        .find_map(|a| a.default_storage_quota)
+                        .unwrap_or(DEFAULT_COURSE_QUOTA)
+                }
+            } else {
+                DEFAULT_COURSE_QUOTA
+            }
+        }
+        _ => DEFAULT_USER_QUOTA,
+    };
+
+    // Excluded attachment IDs matching `Attachment.excluded_ids_for_context(context)`.
+    let excluded: Vec<i64> = match context_type {
+        "User" => {
+            sqlx::query_scalar(
+                "SELECT a.id FROM public.attachments a
+                 WHERE a.context_type = 'User' AND a.context_id = $1
+                   AND (
+                     EXISTS(SELECT 1 FROM public.attachment_associations aa
+                            WHERE aa.attachment_id = a.id AND aa.context_type = 'Submission')
+                     OR EXISTS(SELECT 1 FROM public.folders f
+                               WHERE f.id = a.folder_id AND f.submission_context_code IS NOT NULL)
+                   )",
+            )
+            .bind(context_id)
+            .fetch_all(pool)
+            .await?
+        }
+        "Group" => {
+            sqlx::query_scalar(
+                "SELECT a.id FROM public.attachments a
+                 JOIN public.folders f ON f.id = a.folder_id
+                 WHERE a.context_type = 'Group' AND a.context_id = $1
+                   AND f.submission_context_code IS NOT NULL",
+            )
+            .bind(context_id)
+            .fetch_all(pool)
+            .await?
+        }
+        "Account" => {
+            let is_root: bool = sqlx::query_scalar(
+                "SELECT root_account_id IS NULL FROM public.accounts WHERE id = $1",
+            )
+            .bind(context_id)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(false);
+            if is_root {
+                sqlx::query_scalar(
+                    "SELECT a.id FROM public.attachments a
+                     WHERE a.folder_id IN (
+                       SELECT id FROM public.folders
+                       WHERE context_type = 'Account' AND context_id = $1 AND workflow_state <> 'deleted'
+                         AND (parent_folder_id IS NULL
+                              OR parent_folder_id IN (
+                                SELECT id FROM public.folders
+                                WHERE context_type = 'Account' AND context_id = $1
+                                  AND parent_folder_id IS NULL AND workflow_state <> 'deleted'
+                              ))
+                     )",
+                )
+                .bind(context_id)
+                .fetch_all(pool)
+                .await?
+            } else {
+                vec![]
+            }
+        }
+        _ => vec![],
+    };
+
+    let used: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(COALESCE(CASE WHEN size < $3 THEN $3 ELSE size END, 0)), 0)::bigint
+         FROM public.attachments
+         WHERE context_type = $1 AND context_id = $2
+           AND file_state <> 'deleted'
+           AND root_attachment_id IS NULL
+           AND NOT (id = ANY($4))",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(MINIMUM_SIZE_FOR_QUOTA)
+    .bind(&excluded)
+    .fetch_one(pool)
+    .await?;
+
+    Ok((quota, used))
+}
+
+// ---------------------------------------------------------------------------
+// Attachment writes (creation, upload, duplicates, update, copy, usage rights)
+// ---------------------------------------------------------------------------
+
+pub struct NewAttachment<'a> {
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub folder_id: Option<i64>,
+    pub user_id: Option<i64>,
+    pub filename: &'a str,
+    pub display_name: &'a str,
+    pub content_type: &'a str,
+    pub uuid: &'a str,
+    pub locked: bool,
+    pub file_state: &'a str,
+    pub workflow_state: &'a str,
+    pub category: &'a str,
+    pub namespace: Option<&'a str>,
+    pub size: Option<i64>,
+    pub md5: Option<&'a str>,
+    pub now: NaiveDateTime,
+}
+
+pub async fn insert_attachment(
+    pool: &PgPool,
+    a: &NewAttachment<'_>,
+) -> Result<AttachmentRow, sqlx::Error> {
+    let pos = match a.folder_id {
+        Some(fid) => next_attachment_position(pool, fid).await?,
+        None => 1,
+    };
+    sqlx::query_as(&format!(
+        "INSERT INTO public.attachments
+            (context_type, context_id, root_account_id, folder_id, user_id,
+             filename, display_name, content_type, uuid, locked, file_state,
+             workflow_state, position, category, namespace, size, md5,
+             visibility_level, only_visible_to_overrides, modified_at, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5,
+                 $6, $7, $8, $9, $10, $11,
+                 $12, $13, $14, $15, $16, $17,
+                 'inherit', false, $18, $18, $18)
+         RETURNING {ATTACHMENT_COLS}"
+    ))
+    .bind(a.context_type)
+    .bind(a.context_id)
+    .bind(a.root_account_id)
+    .bind(a.folder_id)
+    .bind(a.user_id)
+    .bind(a.filename)
+    .bind(a.display_name)
+    .bind(a.content_type)
+    .bind(a.uuid)
+    .bind(a.locked)
+    .bind(a.file_state)
+    .bind(a.workflow_state)
+    .bind(pos)
+    .bind(a.category)
+    .bind(a.namespace)
+    .bind(a.size)
+    .bind(a.md5)
+    .bind(a.now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn active_display_name_exists(
+    pool: &PgPool,
+    folder_id: i64,
+    display_name: &str,
+    exclude_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.attachments
+            WHERE folder_id = $1 AND display_name = $2
+              AND file_state <> 'deleted' AND id <> $3
+         )",
+    )
+    .bind(folder_id)
+    .bind(display_name)
+    .bind(exclude_id.unwrap_or(0))
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn active_display_names_in_folder(
+    pool: &PgPool,
+    folder_id: i64,
+    exclude_id: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT display_name FROM public.attachments
+         WHERE folder_id = $1 AND file_state <> 'deleted' AND id <> $2
+           AND display_name IS NOT NULL",
+    )
+    .bind(folder_id)
+    .bind(exclude_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Completes a local upload on `POST /files_api`.
+pub async fn update_uploaded_attachment(
+    pool: &PgPool,
+    id: i64,
+    filename: &str,
+    display_name: &str,
+    content_type: &str,
+    size: i64,
+    md5: &str,
+    now: NaiveDateTime,
+) -> Result<AttachmentRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.attachments
+         SET filename = $1, display_name = $2, content_type = $3,
+             size = $4, md5 = $5, workflow_state = 'processed',
+             updated_at = $6, modified_at = $6
+         WHERE id = $7
+         RETURNING {ATTACHMENT_COLS}"
+    ))
+    .bind(filename)
+    .bind(display_name)
+    .bind(content_type)
+    .bind(size)
+    .bind(md5)
+    .bind(now)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Marks an attachment `file_state = 'available'` (`api_create_success`).
+pub async fn mark_attachment_available(
+    pool: &PgPool,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<AttachmentRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.attachments
+         SET file_state = 'available', updated_at = $1
+         WHERE id = $2
+         RETURNING {ATTACHMENT_COLS}"
+    ))
+    .bind(now)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Handles `on_duplicate = overwrite`: copies access attributes, repoints associations/tags/replacements,
+/// and soft-deletes the overwritten attachments.
+pub async fn overwrite_duplicates(
+    pool: &PgPool,
+    att: &AttachmentRow,
+    now: NaiveDateTime,
+) -> Result<AttachmentRow, sqlx::Error> {
+    let Some(folder_id) = att.folder_id else {
+        return Ok(att.clone());
+    };
+    let dups: Vec<AttachmentRow> = sqlx::query_as(&format!(
+        "SELECT {ATTACHMENT_COLS} FROM public.attachments
+         WHERE folder_id = $1 AND display_name = $2
+           AND file_state <> 'deleted' AND id <> $3
+         ORDER BY id ASC"
+    ))
+    .bind(folder_id)
+    .bind(att.display_name.as_deref().unwrap_or(""))
+    .bind(att.id)
+    .fetch_all(pool)
+    .await?;
+
+    if dups.is_empty() {
+        return Ok(att.clone());
+    }
+    let dup_ids: Vec<i64> = dups.iter().map(|d| d.id).collect();
+    let first = &dups[0];
+    let could_be_locked = att.could_be_locked.unwrap_or(false)
+        || dups.iter().any(|d| d.could_be_locked.unwrap_or(false));
+    let new_file_state = if first.file_state.as_deref() == Some("hidden") {
+        "hidden"
+    } else {
+        att.file_state.as_deref().unwrap_or("available")
+    };
+
+    sqlx::query(
+        "UPDATE public.attachments SET replacement_attachment_id = $1 WHERE id = ANY($2)",
+    )
+    .bind(att.id)
+    .bind(&dup_ids)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "UPDATE public.attachment_associations SET attachment_id = $1 WHERE attachment_id = ANY($2)",
+    )
+    .bind(att.id)
+    .bind(&dup_ids)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "UPDATE public.content_tags SET content_id = $1, updated_at = $2
+         WHERE content_type = 'Attachment' AND content_id = ANY($3)",
+    )
+    .bind(att.id)
+    .bind(now)
+    .bind(&dup_ids)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "UPDATE public.attachments
+         SET file_state = 'deleted', deleted_at = $1, updated_at = $1
+         WHERE id = ANY($2)",
+    )
+    .bind(now)
+    .bind(&dup_ids)
+    .execute(pool)
+    .await?;
+
+    sqlx::query_as(&format!(
+        "UPDATE public.attachments
+         SET could_be_locked = $1, file_state = $2, locked = $3,
+             unlock_at = $4, lock_at = $5, usage_rights_id = $6, updated_at = $7
+         WHERE id = $8
+         RETURNING {ATTACHMENT_COLS}"
+    ))
+    .bind(could_be_locked)
+    .bind(new_file_state)
+    .bind(first.locked)
+    .bind(first.unlock_at)
+    .bind(first.lock_at)
+    .bind(first.usage_rights_id)
+    .bind(now)
+    .bind(att.id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Updates an attachment's `display_name` (used by `on_duplicate = rename`).
+pub async fn update_attachment_display_name(
+    pool: &PgPool,
+    id: i64,
+    display_name: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.attachments SET display_name = $1 WHERE id = $2")
+        .bind(display_name)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Updates an attachment's `uuid` (`reset_verifier`).
+pub async fn update_attachment_uuid(
+    pool: &PgPool,
+    id: i64,
+    uuid: &str,
+    now: NaiveDateTime,
+) -> Result<AttachmentRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.attachments SET uuid = $1, updated_at = $2 WHERE id = $3
+         RETURNING {ATTACHMENT_COLS}"
+    ))
+    .bind(uuid)
+    .bind(now)
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Finds or creates a `usage_rights` row for a context (`UsageRightsController#set_usage_rights`).
+pub async fn find_or_create_usage_rights(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    use_justification: &str,
+    license: &str,
+    legal_copyright: Option<&str>,
+) -> Result<UsageRightsRow, sqlx::Error> {
+    let existing: Option<UsageRightsRow> = sqlx::query_as(
+        "SELECT id, context_id, context_type, use_justification, license, legal_copyright
+         FROM public.usage_rights
+         WHERE context_type = $1 AND context_id = $2
+           AND use_justification = $3 AND license = $4
+           AND (legal_copyright IS NOT DISTINCT FROM $5)
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(use_justification)
+    .bind(license)
+    .bind(legal_copyright)
+    .fetch_optional(pool)
+    .await?;
+    if let Some(ur) = existing {
+        return Ok(ur);
+    }
+    sqlx::query_as(
+        "INSERT INTO public.usage_rights
+            (context_type, context_id, use_justification, license, legal_copyright)
+         VALUES ($1, $2, $3, $4, $5)
+         RETURNING id, context_id, context_type, use_justification, license, legal_copyright",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(use_justification)
+    .bind(license)
+    .bind(legal_copyright)
+    .fetch_one(pool)
+    .await
+}
+
+/// Enumerates all active attachment IDs recursively under `folder_ids` in `context`.
+pub async fn enumerate_folder_file_ids(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    folder_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if folder_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "WITH RECURSIVE tree AS (
+            SELECT id FROM public.folders
+            WHERE id = ANY($1) AND context_type = $2 AND context_id = $3
+              AND workflow_state <> 'deleted'
+            UNION
+            SELECT f.id FROM public.folders f
+            JOIN tree t ON f.parent_folder_id = t.id
+            WHERE f.workflow_state <> 'deleted'
+         )
+         SELECT a.id FROM public.attachments a
+         WHERE a.folder_id IN (SELECT id FROM tree)
+           AND a.file_state <> 'deleted'
+         ORDER BY a.id ASC",
+    )
+    .bind(folder_ids)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Bulk-assigns (or clears) `usage_rights_id` on attachments in a context.
+pub async fn assign_usage_rights_to_files(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    file_ids: &[i64],
+    usage_rights_id: Option<i64>,
+    publish: bool,
+) -> Result<u64, sqlx::Error> {
+    if file_ids.is_empty() {
+        return Ok(0);
+    }
+    let res = if usage_rights_id.is_some() && publish {
+        sqlx::query(
+            "UPDATE public.attachments
+             SET usage_rights_id = $1, locked = false
+             WHERE context_type = $2 AND context_id = $3
+               AND file_state <> 'deleted' AND id = ANY($4)",
+        )
+        .bind(usage_rights_id)
+        .bind(context_type)
+        .bind(context_id)
+        .bind(file_ids)
+        .execute(pool)
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE public.attachments
+             SET usage_rights_id = $1
+             WHERE context_type = $2 AND context_id = $3
+               AND file_state <> 'deleted' AND id = ANY($4)",
+        )
+        .bind(usage_rights_id)
+        .bind(context_type)
+        .bind(context_id)
+        .bind(file_ids)
+        .execute(pool)
+        .await?
+    };
+    Ok(res.rows_affected())
+}
