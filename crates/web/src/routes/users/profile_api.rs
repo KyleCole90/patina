@@ -18,8 +18,8 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::{IntoResponse, Response};
+use axum::http::StatusCode;
+use axum::response::Response;
 use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::users_rows as db;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -1395,10 +1395,10 @@ async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
     let default_fallback = avatar_fallback_url(None, &call.origin);
 
     if !service_enabled(root.row.allowed_services.as_deref(), "avatars") {
-        return Ok(redirect_302(&default_fallback));
+        return Ok(crate::redirect::found(&default_fallback));
     }
     let Some((uid_str, sig)) = key_raw.split_once('-') else {
-        return Ok(redirect_302(&default_fallback));
+        return Ok(crate::redirect::found(&default_fallback));
     };
     let Some(enc_key) = call.ctx.app.encryption_keys.first() else {
         return Err(Fallback("no encryption key"));
@@ -1408,12 +1408,12 @@ async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
     // check whether we can fall back or compute SHA-1 directly (25 lines). Let's compute exact HMAC-SHA1 right here!
     let expected = hmac_sha1_hex_10(enc_key.as_bytes(), uid_str.as_bytes());
     if sig != expected {
-        return Ok(redirect_302(&default_fallback));
+        return Ok(crate::redirect::found(&default_fallback));
     }
     let uid = parse_local_id(uid_str)?;
     let setting = root.settings.str("avatars").unwrap_or("enabled");
     let Some(user) = db::find_user(pool, uid).await? else {
-        return Ok(redirect_302(&default_fallback));
+        return Ok(crate::redirect::found(&default_fallback));
     };
     let url = if setting == "disabled" {
         default_fallback
@@ -1434,20 +1434,7 @@ async fn avatar_image_action(call: Call, key_raw: String) -> Outcome {
             default_fallback
         }
     };
-    Ok(redirect_302(&url))
-}
-
-fn redirect_302(location: &str) -> Response {
-    let body = format!("<html><body>You are being <a href=\"{location}\">redirected</a>.</body></html>");
-    let mut res = (StatusCode::FOUND, body).into_response();
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    if let Ok(v) = HeaderValue::from_str(location) {
-        res.headers_mut().insert(header::LOCATION, v);
-    }
-    res
+    Ok(crate::redirect::found(&url))
 }
 
 fn hmac_sha1_hex_10(key: &[u8], data: &[u8]) -> String {
