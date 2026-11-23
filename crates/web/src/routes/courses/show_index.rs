@@ -1,0 +1,617 @@
+//! `CoursesController#show` (API), `#index` (API), and `#user_index` (API).
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use canvas_core::id::GlobalId;
+use canvas_db::courses_rows::{self as cdb, UserCourseEnrollment};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::course::CourseArgs;
+use canvas_serializers::{Need, Rows, Unported};
+use serde_json::{Value, json};
+
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::routes::courses::settings::{english_context_full, param_to_bool, resolve_inherited_bool};
+use crate::routes::courses::{
+    Outcome, Perm, accept_language, english, find_course_full, require_user, ruby_array,
+    strip_json, unauthorized, view,
+};
+
+pub async fn api_show(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| api_show_action(call, None, id, lang)).await
+}
+
+pub async fn api_account_show(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        api_show_action(call, Some(account_id), id, lang)
+    })
+    .await
+}
+
+pub async fn api_index(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| api_index_action(call, lang)).await
+}
+
+pub async fn api_user_index(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| api_user_index_action(call, user_id, lang)).await
+}
+
+// ============================================================================
+// `GET /api/v1/courses/:id` and `GET /api/v1/accounts/:account_id/courses/:id`
+// ============================================================================
+
+async fn api_show_action(
+    call: Call,
+    raw_account: Option<String>,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let pool = call.ctx.app.db.default_pool();
+    let params = &call.params;
+
+    if params.has("teacher_limit") {
+        return Err(Fallback("course show teacher_limit"));
+    }
+
+    let mut includes = ruby_array(params, "include").unwrap_or_default();
+    let include_all = includes.iter().any(|i| i == "all_courses");
+    let include_observed = includes.iter().any(|i| i == "observed_users");
+    includes.retain(|i| i != "all_courses");
+
+    // If account_id is given, validate Account.active first
+    let account_id = if let Some(raw_acct) = raw_account {
+        let Some(gid) = GlobalId::parse(&raw_acct) else {
+            return Err(Fallback("api_find account with non-numeric id"));
+        };
+        if gid.shard() != 0 {
+            return Err(Fallback("cross-shard account id"));
+        }
+        let chain = cdb::account_chain(pool, gid.0).await?;
+        let Some(acct) = chain.first() else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        if acct.workflow_state == "deleted" {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        Some(gid.0)
+    } else {
+        None
+    };
+
+    let clean_id = strip_json(&raw_id);
+    let course = match find_course_full(&call, clean_id, include_all).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    if let Some(acct_id) = account_id {
+        if !cdb::course_in_account(pool, acct_id, course.id).await? {
+            return Ok(call.error(ApiError::NotFound));
+        }
+    }
+    english_context_full(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], me.map(UserId), "read"))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let mut enrollment_ids = Vec::new();
+    if let Some(uid) = me {
+        // `log_asset_access` on courses#show
+        let membership_type = cdb::first_course_enrollment_type(pool, course.id, uid).await?;
+        let _ = cdb::log_course_asset_access(
+            pool,
+            uid,
+            course.id,
+            course.root_account_id,
+            &format!("home:course_{}", course.id),
+            "home",
+            "other",
+            membership_type.as_deref(),
+            course.name.as_deref(),
+            call.ctx.clock.now_naive(),
+        )
+        .await;
+
+        let cur = cdb::course_current_enrollments_for_user(pool, course.id, uid).await?;
+        let mut observed_uids = Vec::new();
+        for (eid, kind, assoc) in cur {
+            enrollment_ids.push(eid);
+            if kind == "ObserverEnrollment" {
+                if let Some(a) = assoc {
+                    observed_uids.push(a);
+                }
+            }
+        }
+        if include_observed && !observed_uids.is_empty() {
+            let obs = cdb::observed_enrollments_in_course(pool, course.id, &observed_uids).await?;
+            enrollment_ids.extend(obs);
+        }
+    }
+
+    includes.push("hide_final_grades".into());
+    // `permissions` include is handled here if requested
+    let include_permissions = includes.iter().any(|i| i == "permissions");
+    if include_permissions {
+        return Err(Fallback("course_json permissions"));
+    }
+
+    let need = Need {
+        course: Some(course.id),
+        enrollments: enrollment_ids.clone(),
+        course_json: vec![course.id],
+        viewer: me,
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut perm = Perm::load(
+        &call,
+        &rows.policy_scope(me, call.ctx.domain_root_account.id),
+    )
+    .await?;
+
+    let body = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows);
+            v.course_json(&CourseArgs {
+                course: course.id,
+                includes: &includes,
+                enrollments: Some(&enrollment_ids),
+                prefer_friendly_name: true,
+            })
+        })
+        .await??;
+
+    Ok(call.json(Value::Object(body)))
+}
+
+// ============================================================================
+// `GET /api/v1/courses` and `GET /api/v1/users/:user_id/courses`
+// ============================================================================
+
+async fn api_index_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    courses_for_user_response(&call, me, "/api/v1/courses").await
+}
+
+async fn api_user_index_action(call: Call, raw_user: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+
+    let target_uid = if raw_user == "self" {
+        me
+    } else {
+        let Some(gid) = GlobalId::parse(&raw_user) else {
+            return Err(Fallback("api_find user with non-numeric id"));
+        };
+        if gid.shard() != 0 {
+            return Err(Fallback("cross-shard user id"));
+        }
+        if !cdb::user_exists(pool, gid.0).await? {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        gid.0
+    };
+
+    if target_uid != me {
+        let target_accounts = cdb::user_associated_account_ids(pool, target_uid).await?;
+        let mut scope = GroupScope {
+            users: vec![UserId(me), UserId(target_uid)],
+            accounts: target_accounts.iter().copied().map(AccountId).collect(),
+            ..Default::default()
+        };
+        scope.accounts.push(AccountId(call.ctx.domain_root_account.id));
+        let mut perm = Perm::load(&call, &scope).await?;
+        let allowed = perm
+            .ask(|p| {
+                let u = &p.facts.users[&UserId(target_uid)];
+                if p.grants(u, Some(UserId(me)), "read") {
+                    return true;
+                }
+                const ACCEPTABLE: &[&str] = &[
+                    "read_roster",
+                    "manage_students",
+                    "allow_course_admin_actions",
+                    "temporary_enrollments_add",
+                    "temporary_enrollments_edit",
+                    "temporary_enrollments_delete",
+                ];
+                target_accounts.iter().any(|aid| {
+                    p.facts.accounts.get(&AccountId(*aid)).is_some_and(|a| {
+                        ACCEPTABLE.iter().any(|r| p.grants(a, Some(UserId(me)), r))
+                    })
+                })
+            })
+            .await?;
+        if !allowed {
+            return Ok(unauthorized(&call));
+        }
+    }
+
+    let path = format!("/api/v1/users/{target_uid}/courses");
+    courses_for_user_response(&call, target_uid, &path).await
+}
+
+async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_path: &str) -> Outcome {
+    let params = &call.params;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+
+    // Check unported params / includes up front
+    if params.has("teacher_limit") {
+        return Err(Fallback("courses_for_user teacher_limit"));
+    }
+    let mut includes = ruby_array(params, "include").unwrap_or_default();
+    includes.retain(|i| i != "permissions");
+    let include_observed = includes.iter().any(|i| i == "observed_users");
+    if include_observed {
+        return Err(Fallback("courses_for_user observed_users"));
+    }
+    for unported_inc in [
+        "course_progress",
+        "passback_status",
+        "favorites",
+        "tabs",
+        "post_manually",
+        "syllabus_versions",
+        "accessibility_course_statistic",
+        "needs_grading_count",
+        "html_url",
+        "storage_quota_used_mb",
+        "global_id",
+    ] {
+        if includes.iter().any(|i| i == unported_inc) {
+            return Err(Fallback("courses_for_user unported include"));
+        }
+    }
+
+    if cdb::user_has_temporary_invitations(pool, subject_user_id).await? {
+        return Err(Fallback("courses_for_user temporary_invitations"));
+    }
+
+    let all_enrollments = cdb::user_all_course_enrollments(pool, subject_user_id).await?;
+    let state_param = ruby_array(params, "state");
+    let enrollment_state_param = params.get("enrollment_state");
+
+    let mut filtered: Vec<UserCourseEnrollment> = if let Some(raw_states) = &state_param {
+        let mut expanded = Vec::new();
+        for s in raw_states {
+            match s.as_str() {
+                "unpublished" => {
+                    expanded.push("created");
+                    expanded.push("claimed");
+                }
+                "current_and_concluded" => {
+                    expanded.push("available");
+                    expanded.push("completed");
+                }
+                other => expanded.push(other),
+            }
+        }
+        all_enrollments
+            .into_iter()
+            .filter(|e| {
+                // Enrollment::QueryBuilder matching for `params[:state]`
+                let state_ok = expanded.iter().any(|&st| {
+                    if e.course_workflow_state != st {
+                        return false;
+                    }
+                    let strict = !matches!(st, "created" | "claimed" | "completed");
+                    match st {
+                        "available" => {
+                            e.workflow_state == "active" || e.workflow_state == "invited"
+                        }
+                        "created" | "claimed" => {
+                            if strict {
+                                is_admin_or_sv(&e.kind)
+                                    && matches!(e.workflow_state.as_str(), "active" | "invited")
+                            } else {
+                                matches!(
+                                    e.workflow_state.as_str(),
+                                    "active" | "invited" | "creation_pending"
+                                )
+                            }
+                        }
+                        "completed" => {
+                            matches!(e.workflow_state.as_str(), "active" | "completed")
+                        }
+                        "deleted" => e.workflow_state == "deleted",
+                        _ => false,
+                    }
+                });
+                if !state_ok {
+                    return false;
+                }
+                match enrollment_state_param {
+                    Some("active") => {
+                        e.state_based_on_date.as_deref() == Some("active")
+                            && e.restricted_access != Some(true)
+                    }
+                    Some("invited_or_pending") => matches!(
+                        e.state_based_on_date.as_deref(),
+                        Some("invited" | "creation_pending")
+                    ),
+                    Some("completed") => e.state_based_on_date.as_deref() == Some("completed"),
+                    _ => true,
+                }
+            })
+            .collect()
+    } else if enrollment_state_param == Some("active") {
+        // `participating_enrollments` = `current.active_by_date`
+        all_enrollments
+            .into_iter()
+            .filter(|e| {
+                is_current_enrollment(e)
+                    && e.state_based_on_date.as_deref() == Some("active")
+                    && e.restricted_access != Some(true)
+            })
+            .collect()
+    } else {
+        // `cached_currentish_enrollments` = `current_and_invited`
+        let mut list: Vec<UserCourseEnrollment> = all_enrollments
+            .into_iter()
+            .filter(|e| is_current_or_invited_enrollment(e))
+            .collect();
+        if let Some(es) = enrollment_state_param {
+            match es {
+                "invited_or_pending" => {
+                    list.retain(|e| {
+                        matches!(e.workflow_state.as_str(), "invited" | "active")
+                            && matches!(
+                                e.state_based_on_date.as_deref(),
+                                Some("invited" | "creation_pending")
+                            )
+                    });
+                }
+                "completed" => {
+                    list.retain(|e| e.state_based_on_date.as_deref() == Some("completed"));
+                }
+                _ => {}
+            }
+        }
+        list
+    };
+
+    // Role / type filters
+    if let Some(role_name) = params.get("enrollment_role") {
+        filtered.retain(|e| e.role_name == role_name);
+    } else if let Some(role_id_str) = params.get("enrollment_role_id") {
+        let rid: i64 = role_id_str.parse().unwrap_or(-1);
+        filtered.retain(|e| e.role_id == rid);
+    } else if let Some(etype) = params.get("enrollment_type") {
+        let mut chars = etype.chars();
+        let cap = chars.next().map_or(String::new(), |c| {
+            c.to_uppercase().collect::<String>() + &chars.as_str().to_lowercase()
+        });
+        let target = format!("{cap}Enrollment");
+        filtered.retain(|e| e.kind == target);
+    }
+
+    // Domain / root account filter
+    if param_to_bool(params.value("current_domain_only"))? {
+        filtered.retain(|e| e.root_account_id == call.ctx.domain_root_account.id);
+    } else if let Some(raw_ra) = params.get("root_account_id") {
+        let Some(gid) = GlobalId::parse(raw_ra) else {
+            return Err(Fallback("courses_for_user non-numeric root_account_id"));
+        };
+        filtered.retain(|e| e.root_account_id == gid.0);
+    }
+
+    // Honor `restrict_future_listing?` when `params[:state]` is set and `enrollment_state` is not active/completed
+    if state_param.is_some()
+        && !matches!(enrollment_state_param, Some("active" | "completed"))
+    {
+        let acct_ids: HashSet<i64> = filtered.iter().map(|e| e.course_account_id).collect();
+        let mut restricted_accounts = HashSet::new();
+        for aid in acct_ids {
+            let chain = cdb::account_chain(pool, aid).await?;
+            if resolve_inherited_bool(&chain, "restrict_student_future_listing", false)?.0 {
+                restricted_accounts.insert(aid);
+            }
+        }
+        if !restricted_accounts.is_empty() {
+            filtered.retain(|e| {
+                !(e.kind == "StudentEnrollment"
+                    && e.state_based_on_date.as_deref() == Some("creation_pending")
+                    && restricted_accounts.contains(&e.course_account_id))
+            });
+        }
+    }
+
+    // `exclude_blueprint_courses`
+    if !filtered.is_empty() && param_to_bool(params.value("exclude_blueprint_courses"))? {
+        let cids: Vec<i64> = filtered.iter().map(|e| e.course_id).collect();
+        let mcs: HashSet<i64> = cdb::master_course_ids(pool, &cids).await?.into_iter().collect();
+        filtered.retain(|e| !mcs.contains(&e.course_id));
+    }
+
+    // `homeroom`
+    if param_to_bool(params.value("homeroom"))? {
+        filtered.retain(|e| e.course_homeroom);
+    }
+
+    // `account_id`
+    if let Some(raw_aid) = params.get("account_id") {
+        let Some(gid) = GlobalId::parse(raw_aid) else {
+            return Err(Fallback("courses_for_user non-numeric account_id"));
+        };
+        let chain = cdb::account_chain(pool, gid.0).await?;
+        if chain.first().is_none_or(|a| a.workflow_state == "deleted") {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        filtered.retain(|e| e.course_account_id == gid.0);
+    }
+
+    // Group by course_id
+    let mut by_course: HashMap<i64, Vec<UserCourseEnrollment>> = HashMap::new();
+    for e in filtered {
+        by_course.entry(e.course_id).or_default().push(e);
+    }
+
+    // Sort by `Canvas::ICU.collation_key(course.nickname_for(@current_user))`
+    let nicknames: HashMap<i64, String> = if let Some(uid) = me {
+        cdb::user_course_nicknames(pool, uid)
+            .await?
+            .into_iter()
+            .filter_map(|(k, v)| k.parse::<i64>().ok().map(|id| (id, v)))
+            .collect()
+    } else {
+        HashMap::new()
+    };
+
+    let mut groups: Vec<(i64, String, Vec<UserCourseEnrollment>)> = by_course
+        .into_iter()
+        .map(|(cid, list)| {
+            let first = &list[0];
+            let sort_name = nicknames
+                .get(&cid)
+                .cloned()
+                .or_else(|| first.course_name.clone())
+                .unwrap_or_default();
+            (cid, sort_name, list)
+        })
+        .collect();
+    groups.sort_by_key(|(cid, _, _)| *cid);
+    let keys: Vec<String> = groups.iter().map(|(_, k, _)| k.clone()).collect();
+    let order = cdb::icu_sort_order(pool, &keys).await?;
+    let mut ordered_groups = Vec::with_capacity(groups.len());
+    let mut slots: Vec<Option<(i64, String, Vec<UserCourseEnrollment>)>> =
+        groups.into_iter().map(Some).collect();
+    for idx in order {
+        if let Some(item) = slots[idx].take() {
+            ordered_groups.push(item);
+        }
+    }
+    let groups = ordered_groups;
+
+    // Paginate
+    let total = groups.len();
+    let page = Page::from_params(params, total).ok_or(Fallback("courses_for_user invalid page"))?;
+    let link = page.link_header(&format!("{}{paginate_path}", call.origin), params);
+    let start = ((page.current - 1) * i128::from(page.per_page)) as usize;
+    let end = (start + page.per_page as usize).min(groups.len());
+    let page_slice = if start < groups.len() {
+        &groups[start..end]
+    } else {
+        &[]
+    };
+
+    if page_slice.is_empty() {
+        return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
+    }
+
+    let page_course_ids: Vec<i64> = page_slice.iter().map(|(cid, _, _)| *cid).collect();
+    let page_enrollment_ids: Vec<i64> = page_slice
+        .iter()
+        .flat_map(|(_, _, list)| list.iter().map(|e| e.id))
+        .collect();
+
+    let need = Need {
+        course_json: page_course_ids.clone(),
+        enrollments: page_enrollment_ids,
+        viewer: me,
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut perm = Perm::load(
+        &call,
+        &rows.policy_scope(me, call.ctx.domain_root_account.id),
+    )
+    .await?;
+
+    let body = perm
+        .ask(|p| {
+            let v = view(call, p, &rows);
+            page_slice
+                .iter()
+                .map(|(cid, _, list)| {
+                    // Check `access_restricted_by_date`:
+                    // `enrollments.all?(&:inactive?) && !course.grants_right?(user, :read_as_admin)`
+                    let all_inactive = !list.is_empty()
+                        && list.iter().all(|e| {
+                            e.workflow_state == "inactive"
+                                || e.state_based_on_date.as_deref() == Some("inactive")
+                                || e.restricted_access == Some(true)
+                        });
+                    let read_as_admin = p.grants(
+                        &p.facts.courses[&CourseId(*cid)],
+                        me.map(UserId),
+                        "read_as_admin",
+                    );
+                    if all_inactive && !read_as_admin {
+                        return Ok(json!({ "id": cid, "access_restricted_by_date": true }));
+                    }
+                    let eids: Vec<i64> = list.iter().map(|e| e.id).collect();
+                    let obj = v.course_json(&CourseArgs {
+                        course: *cid,
+                        includes: &includes,
+                        enrollments: Some(&eids),
+                        prefer_friendly_name: true,
+                    })?;
+                    Ok(Value::Object(obj))
+                })
+                .collect::<Result<Vec<Value>, Unported>>()
+        })
+        .await??;
+
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+fn is_admin_or_sv(kind: &str) -> bool {
+    matches!(
+        kind,
+        "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment" | "StudentViewEnrollment"
+    )
+}
+
+fn is_current_enrollment(e: &UserCourseEnrollment) -> bool {
+    e.workflow_state == "active"
+        && (e.course_workflow_state == "available"
+            || (matches!(e.course_workflow_state.as_str(), "created" | "claimed")
+                && is_admin_or_sv(&e.kind)))
+}
+
+fn is_current_or_invited_enrollment(e: &UserCourseEnrollment) -> bool {
+    is_current_enrollment(e)
+        || (e.workflow_state == "invited"
+            && (e.course_workflow_state == "available"
+                || (e.course_workflow_state != "deleted" && is_admin_or_sv(&e.kind))))
+}

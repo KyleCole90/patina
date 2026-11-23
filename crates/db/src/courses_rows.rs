@@ -1810,3 +1810,20 @@ pub async fn course_has_upcoming_events(pool: &PgPool, course_id: i64) -> Result
     .fetch_one(pool)
     .await
 }
+
+/// Root ICU collation sort order (`Canvas::ICU.collation_key`), returning input indices in sorted order.
+pub async fn icu_sort_order(pool: &PgPool, keys: &[String]) -> Result<Vec<usize>, sqlx::Error> {
+    if keys.len() <= 1 {
+        return Ok((0..keys.len()).collect());
+    }
+    let idxs: Vec<i32> = (0..keys.len() as i32).collect();
+    let ordered: Vec<i32> = sqlx::query_scalar(
+        "SELECT i FROM unnest($1::int4[], $2::text[]) AS t(i, k)
+         ORDER BY k COLLATE \"und-x-icu\", i",
+    )
+    .bind(&idxs)
+    .bind(keys)
+    .fetch_all(pool)
+    .await?;
+    Ok(ordered.into_iter().map(|i| i as usize).collect())
+}

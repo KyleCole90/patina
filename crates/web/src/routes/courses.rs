@@ -1,12 +1,21 @@
-//! `CoursesController#users` (`GET /api/v1/courses/:course_id/users`) in its
-//! list form, on the shared serializers, plus what the course routes share:
+//! Routes owned by the `courses` route group (`CoursesController`,
+//! `TabsController`, `ContextController`, `SyllabusApiController`,
+//! `CourseTagConversionController`), plus what the course routes share:
 //! `get_context` on a course and one request's permissions ([`Perm`]).
+
+mod a11y_rules;
+mod misc;
+mod settings;
+mod show_index;
+mod tabs;
+mod writes;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use axum::routing::get;
+use axum::routing::{get, post, put};
 use axum::Router;
 use canvas_core::id::GlobalId;
+use canvas_db::courses_rows::{self as cdb, CourseFull};
 use canvas_db::serializer_rows::{self as db, EnrollmentFilter, Roster, RosterQuery, Visibility};
 use canvas_flags::Env;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
@@ -24,7 +33,218 @@ use crate::policy_flags::PolicyFlags;
 use crate::{AppState, Source};
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route("/api/v1/courses/{course_id}/users", ported(get(users)))
+    Router::new()
+        // Settings & New Quizzes selection
+        .route(
+            "/api/v1/courses/{course_id}/settings",
+            ported(get(settings::api_settings).put(settings::update_settings)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/settings.json",
+            ported(get(settings::api_settings).put(settings::update_settings)),
+        )
+        .route(
+            "/api/v1/courses/{id}/quizzes",
+            ported(put(settings::new_quizzes_selection_update)),
+        )
+        // Courses list, user courses, show, update, destroy, create, batch_update
+        .route("/api/v1/courses", ported(get(show_index::api_index)))
+        .route("/api/v1/courses.json", ported(get(show_index::api_index)))
+        .route(
+            "/api/v1/users/{user_id}/courses",
+            ported(get(show_index::api_user_index)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/courses.json",
+            ported(get(show_index::api_user_index)),
+        )
+        .route(
+            "/api/v1/courses/{id}",
+            ported(
+                get(show_index::api_show)
+                    .put(writes::api_update)
+                    .delete(writes::api_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/courses/{id}",
+            ported(get(show_index::api_account_show)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/courses",
+            ported(post(writes::api_create).put(writes::api_batch_update)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/courses.json",
+            ported(post(writes::api_create).put(writes::api_batch_update)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/reset_content",
+            ported(post(writes::api_reset_content)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/reset_content.json",
+            ported(post(writes::api_reset_content)),
+        )
+        // Users / Students / Roster API
+        .route("/api/v1/courses/{course_id}/users", ported(get(users)))
+        .route("/api/v1/courses/{course_id}/users.json", ported(get(users)))
+        .route("/api/v1/courses/{course_id}/search_users", ported(get(users)))
+        .route("/api/v1/courses/{course_id}/search_users.json", ported(get(users)))
+        .route(
+            "/api/v1/courses/{course_id}/users/{id}",
+            ported(get(misc::single_user)),
+        )
+        .route("/api/v1/courses/{course_id}/students", ported(get(misc::students)))
+        .route("/api/v1/courses/{course_id}/students.json", ported(get(misc::students)))
+        .route(
+            "/api/v1/courses/{course_id}/recent_students",
+            ported(get(misc::recent_students)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/recent_students.json",
+            ported(get(misc::recent_students)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/student_view_student",
+            ported(get(misc::student_view_student)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/student_view_student.json",
+            ported(get(misc::student_view_student)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_share_users",
+            ported(get(misc::content_share_users)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_share_users.json",
+            ported(get(misc::content_share_users)),
+        )
+        // Tabs API
+        .route("/api/v1/users/{user_id}/tabs", ported(get(tabs::user_tabs)))
+        .route("/api/v1/users/{user_id}/tabs.json", ported(get(tabs::user_tabs)))
+        .route("/api/v1/courses/{course_id}/tabs", ported(get(tabs::course_tabs)))
+        .route("/api/v1/courses/{course_id}/tabs.json", ported(get(tabs::course_tabs)))
+        .route(
+            "/api/v1/courses/{course_id}/tabs/{tab_id}",
+            ported(put(tabs::update_course_tab)),
+        )
+        .route("/api/v1/accounts/{account_id}/tabs", ported(get(tabs::account_tabs)))
+        .route("/api/v1/accounts/{account_id}/tabs.json", ported(get(tabs::account_tabs)))
+        .route("/api/v1/groups/{group_id}/tabs", ported(get(tabs::group_tabs)))
+        .route("/api/v1/groups/{group_id}/tabs.json", ported(get(tabs::group_tabs)))
+        // Misc Course APIs
+        .route("/api/v1/courses/{course_id}/ping", ported(post(misc::ping)))
+        .route("/api/v1/courses/{course_id}/permissions", ported(get(misc::permissions)))
+        .route("/api/v1/courses/{course_id}/permissions.json", ported(get(misc::permissions)))
+        .route(
+            "/api/v1/courses/{course_id}/link_validation",
+            ported(get(misc::link_validation).post(misc::start_link_validation)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/link_validation.json",
+            ported(get(misc::link_validation).post(misc::start_link_validation)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/activity_stream",
+            ported(get(misc::activity_stream)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/activity_stream.json",
+            ported(get(misc::activity_stream)),
+        )
+        .route("/api/v1/courses/{course_id}/todo", ported(get(misc::todo_items)))
+        .route("/api/v1/courses/{course_id}/todo.json", ported(get(misc::todo_items)))
+        .route(
+            "/api/v1/courses/{course_id}/effective_due_dates",
+            ported(get(misc::effective_due_dates)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/effective_due_dates.json",
+            ported(get(misc::effective_due_dates)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/users/{user_id}/progress",
+            ported(get(misc::user_progress)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/users/{user_id}/progress.json",
+            ported(get(misc::user_progress)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/bulk_user_progress",
+            ported(get(misc::bulk_user_progress)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/bulk_user_progress.json",
+            ported(get(misc::bulk_user_progress)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/preview_html",
+            ported(post(misc::preview_html)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/preview_html.json",
+            ported(post(misc::preview_html)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/restore/{version_id}",
+            ported(post(misc::restore_version)),
+        )
+        // Tag conversion API
+        .route(
+            "/api/v1/courses/{course_id}/convert_tag_overrides/status",
+            ported(get(misc::conversion_job_status)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/convert_tag_overrides",
+            ported(put(misc::convert_tag_overrides)),
+        )
+        // Syllabus accessibility scan API
+        .route(
+            "/api/v1/courses/{course_id}/syllabus/accessibility/scan",
+            ported(post(misc::syllabus_accessibility_scan)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/syllabus/accessibility/queue_scan",
+            ported(post(misc::syllabus_accessibility_queue_scan)),
+        )
+}
+
+pub(crate) fn strip_json(s: &str) -> &str {
+    s.strip_suffix(".json").unwrap_or(s)
+}
+
+/// Full course lookup matching `api_find(Course, ...)` / `api_find(Course.active, ...)`.
+pub(crate) async fn find_course_full(
+    call: &Call,
+    raw: &str,
+    include_deleted: bool,
+) -> Result<Result<CourseFull, Response>, Fallback> {
+    let Some(id) = GlobalId::parse(raw) else {
+        return Err(Fallback("api_find with a non-numeric id"));
+    };
+    if id.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let Some(course) = cdb::course_by_id(pool, id.0).await? else {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    };
+    if course.workflow_state == "deleted" && !include_deleted {
+        let token = call
+            .ctx
+            .login
+            .as_ref()
+            .is_some_and(|l| matches!(l.source, Source::Token(_)));
+        return if token {
+            Err(Fallback("deleted course with a token"))
+        } else {
+            Ok(Err(call.error(ApiError::NotFound)))
+        };
+    }
+    Ok(Ok(course))
 }
 
 async fn users(State(app): State<AppState>, Path(course): Path<String>, req: Request) -> Response {

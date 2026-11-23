@@ -1,0 +1,819 @@
+//! Course write API actions:
+//! - `PUT /api/v1/courses/:id` (`courses#update`)
+//! - `POST /api/v1/accounts/:account_id/courses` (`courses#create`)
+//! - `DELETE /api/v1/courses/:id` (`courses#destroy`)
+//! - `PUT /api/v1/accounts/:account_id/courses` (`courses#batch_update`)
+//! - `POST /api/v1/courses/:course_id/reset_content` (`courses#reset_content`)
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_core::id::GlobalId;
+use canvas_core::yaml::{self, Value as YamlVal};
+use canvas_db::courses_rows::{self as cdb, CourseAuditRecord, CourseUpdateFields};
+use canvas_db::feature_flags::ContextRef;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::course::CourseArgs;
+use canvas_serializers::{Need, Rows};
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::routes::courses::settings::{
+    bad_request_msg, english_context_full, flag_enabled, get_yaml_val, param_to_bool, random_uuid,
+    yaml_to_json,
+};
+use crate::routes::courses::{
+    Outcome, Perm, accept_language, english, find_course_full, require_user,
+    strip_json, unauthorized, view,
+};
+
+pub async fn api_update(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| api_update_action(call, id, lang)).await
+}
+
+pub async fn api_create(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| api_create_action(call, account_id, lang)).await
+}
+
+pub async fn api_destroy(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| api_destroy_action(call, id, lang)).await
+}
+
+pub async fn api_batch_update(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| api_batch_update_action(call, account_id, lang)).await
+}
+
+pub async fn api_reset_content(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| api_reset_content_action(call, course_id, lang)).await
+}
+
+// ============================================================================
+// `PUT /api/v1/courses/:id` (`courses#update`)
+// ============================================================================
+
+const VALID_LICENSES: &[&str] = &[
+    "private",
+    "cc_by_nc_nd",
+    "cc_by_nc_sa",
+    "cc_by_nc",
+    "cc_by_nd",
+    "cc_by_sa",
+    "cc_by",
+    "public_domain",
+];
+
+const VALID_DEFAULT_VIEWS: &[&str] = &["feed", "wiki", "modules", "syllabus", "assignments"];
+
+async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course_full(&call, strip_json(&raw_id), true).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context_full(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let params = &call.params;
+
+    // `params[:offer]` sets `params[:course][:event] = :offer`
+    if params.has("offer") && param_to_bool(params.value("offer"))? {
+        return Err(Fallback("course update event/offer"));
+    }
+    if params.has("override_sis_stickiness") || params.has("update_default_pages") || params.has("for_reload") {
+        return Err(Fallback("course update special top-level param"));
+    }
+
+    let course_map = match params.value("course") {
+        None => None,
+        Some(Param::Hash(m)) => Some(m),
+        Some(_) => return Err(Fallback("course param not a map")),
+    };
+
+    // Event-only check runs BEFORE `update_course_details`
+    if let Some(cm) = course_map {
+        if cm.contains_key("event") {
+            return Err(Fallback("course update state event"));
+        }
+    }
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let (
+        can_update_details,
+        can_update,
+        can_manage_visibility,
+        can_manage_grades,
+        can_manage_storage,
+        can_manage_courses_admin,
+        can_manage_sis,
+    ) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let a = &p.facts.accounts[&AccountId(course.account_id)];
+            let r = &p.facts.accounts[&AccountId(course.root_account_id)];
+            (
+                p.grants(c, Some(UserId(me)), "update_course_details"),
+                p.grants(c, Some(UserId(me)), "update"),
+                p.grants(c, Some(UserId(me)), "manage_course_visibility"),
+                p.grants(c, Some(UserId(me)), "manage_grades"),
+                p.grants(a, Some(UserId(me)), "manage_storage_quotas"),
+                p.grants(a, Some(UserId(me)), "manage_courses_admin"),
+                p.grants(r, Some(UserId(me)), "manage_sis"),
+            )
+        })
+        .await?;
+    if !can_update_details {
+        return Ok(unauthorized(&call));
+    }
+
+    // Content-only editors can only edit `syllabus_body`
+    if !can_update {
+        return Err(Fallback("course update content-only editor"));
+    }
+
+    let Some(cm) = course_map else {
+        // No `course[...]` params: return course_json immediately (like Rails no-op update)
+        return render_updated_course_json(&call, course.id, me).await;
+    };
+
+    // Check for any complex/callback-heavy field that should go to Rails
+    for complex_key in [
+        "syllabus_body",
+        "account_id",
+        "root_account_id",
+        "term_id",
+        "enrollment_term_id",
+        "apply_assignment_group_weights",
+        "group_weighting_scheme",
+        "lock_all_announcements",
+        "course_color",
+        "default_due_time",
+        "image_id",
+        "image_url",
+        "remove_image",
+        "banner_image_id",
+        "banner_image_url",
+        "remove_banner_image",
+        "start_at",
+        "end_at",
+        "conclude_at",
+        "restrict_enrollments_to_course_dates",
+        "disable_csp",
+        "blueprint",
+        "blueprint_restrictions",
+        "use_blueprint_restrictions_by_object_type",
+        "blueprint_restrictions_by_object_type",
+        "course_visibility",
+        "custom_course_visibility",
+        "homeroom_course",
+        "homeroom_course_id",
+        "sync_enrollments_from_homeroom",
+        "enable_course_paces",
+        "horizon_course",
+        "conditional_release",
+        "template",
+        "self_enrollment",
+        "time_zone",
+        "locale",
+        "sis_course_id",
+        "sis_source_id",
+        "grading_standard_id",
+        "grading_standard_enabled",
+        "course_grading_standard_enabled",
+        "career_learning_library_only",
+        "friendly_name",
+    ] {
+        if cm.contains_key(complex_key) {
+            return Err(Fallback("course update complex field"));
+        }
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let chain = cdb::account_chain(pool, course.account_id).await?;
+    let root_settings = Settings::parse(chain.last().and_then(|a| a.settings.as_deref()));
+
+    // Check root account restrictions
+    let prevent_rename = !can_manage_courses_admin
+        && root_settings.truthy("prevent_course_renaming_by_teachers");
+
+    // Parse existing YAML settings
+    let mut yaml_entries: Vec<(YamlVal, YamlVal)> = match course.settings.as_deref() {
+        None | Some("") => vec![],
+        Some(raw_yaml) => match yaml::decode(raw_yaml) {
+            Ok(YamlVal::Hash(entries)) | Ok(YamlVal::HashWithIndifferentAccess(entries)) => entries,
+            Ok(YamlVal::Nil) => vec![],
+            _ => return Err(Fallback("course settings non-hash YAML")),
+        },
+    };
+    let old_entries = yaml_entries.clone();
+
+    let mut set_yaml = |key: &str, val: Option<YamlVal>| {
+        if let Some(pos) = yaml_entries.iter().position(|(k, _)| match k {
+            YamlVal::Symbol(s) | YamlVal::Str(s) => s == key,
+            _ => false,
+        }) {
+            match val {
+                Some(v) => yaml_entries[pos].1 = v,
+                None => {
+                    yaml_entries.remove(pos);
+                }
+            }
+        } else if let Some(v) = val {
+            yaml_entries.push((YamlVal::Symbol(key.to_string()), v));
+        }
+    };
+
+    let get_str = |k: &str| -> Option<String> {
+        cm.get(k).and_then(|p| match p {
+            Param::Str(s) => Some(s.clone()),
+            Param::Num(s) => Some(s.clone()),
+            Param::Bool(b) => Some(b.to_string()),
+            Param::Null => Some(String::new()),
+            _ => None,
+        })
+    };
+
+    let mut audit_changes: Map<String, Value> = Map::new();
+    let mut fields = CourseUpdateFields {
+        name: course.name.clone(),
+        course_code: course.course_code.clone(),
+        account_id: course.account_id,
+        root_account_id: course.root_account_id,
+        enrollment_term_id: course.enrollment_term_id,
+        workflow_state: course.workflow_state.clone(),
+        grading_standard_id: course.grading_standard_id,
+        grade_passback_setting: course.grade_passback_setting.clone(),
+        allow_student_forum_attachments: course.allow_student_forum_attachments,
+        allow_student_organized_groups: course.allow_student_organized_groups,
+        allow_student_wiki_edits: course.allow_student_wiki_edits,
+        allow_wiki_comments: course.allow_wiki_comments,
+        show_announcements_on_home_page: course.show_announcements_on_home_page,
+        home_page_announcement_limit: course.home_page_announcement_limit,
+        homeroom_course: course.homeroom_course,
+        sync_enrollments_from_homeroom: course.sync_enrollments_from_homeroom,
+        homeroom_course_id: course.homeroom_course_id,
+        horizon_course: course.horizon_course,
+        template: course.template,
+        is_public: course.is_public,
+        open_enrollment: course.open_enrollment,
+        self_enrollment: course.self_enrollment,
+        restrict_enrollments_to_course_dates: course.restrict_enrollments_to_course_dates,
+        start_at: course.start_at,
+        conclude_at: course.conclude_at,
+        default_view: course.default_view.clone(),
+        syllabus_body: course.syllabus_body.clone(),
+        public_description: course.public_description.clone(),
+        license: course.license.clone(),
+        locale: course.locale.clone(),
+        time_zone: course.time_zone.clone(),
+        storage_quota: course.storage_quota,
+        group_weighting_scheme: course.group_weighting_scheme.clone(),
+        sis_source_id: course.sis_source_id.clone(),
+        integration_id: course.integration_id.clone(),
+        indexed: course.indexed,
+        default_wiki_editing_roles: course.default_wiki_editing_roles.clone(),
+        show_public_context_messages: course.show_public_context_messages,
+        settings_yaml: String::new(),
+        updated_at: call.ctx.clock.now_naive(),
+    };
+
+    if !prevent_rename {
+        if let Some(name) = get_str("name") {
+            if name.len() > 255 {
+                return Err(Fallback("course name length validation"));
+            }
+            if fields.name.as_deref() != Some(name.as_str()) {
+                audit_changes.insert("name".into(), json!([fields.name, name]));
+                fields.name = Some(name);
+            }
+        }
+        if let Some(code) = get_str("course_code") {
+            if code.len() > 255 {
+                return Err(Fallback("course_code length validation"));
+            }
+            if fields.course_code.as_deref() != Some(code.as_str()) {
+                audit_changes.insert("course_code".into(), json!([fields.course_code, code]));
+                fields.course_code = Some(code);
+            }
+        }
+    }
+
+    if let Some(dv) = get_str("default_view") {
+        if !dv.is_empty() && !VALID_DEFAULT_VIEWS.contains(&dv.as_str()) {
+            return Err(Fallback("course default_view validation"));
+        }
+        let next = if dv.is_empty() { None } else { Some(dv) };
+        if fields.default_view != next {
+            audit_changes.insert("default_view".into(), json!([fields.default_view, next]));
+            fields.default_view = next;
+        }
+    }
+
+    if let Some(lic) = get_str("license") {
+        let next = if lic.is_empty() { None } else { Some(lic) };
+        if let Some(ref l) = next {
+            if !VALID_LICENSES.contains(&l.as_str()) {
+                return Err(Fallback("course license validation"));
+            }
+        }
+        if fields.license != next {
+            audit_changes.insert("license".into(), json!([fields.license, next]));
+            fields.license = next;
+        }
+    }
+
+    if cm.contains_key("grade_passback_setting") {
+        if !can_manage_grades {
+            return Ok(unauthorized(&call));
+        }
+        let gps = get_str("grade_passback_setting").unwrap_or_default();
+        if !gps.is_empty() && gps != "nightly_sync" && gps != "disabled" {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "grade_passback_setting": ["Invalid grade_passback_setting"] }),
+            )));
+        }
+        let next = if gps.is_empty() { None } else { Some(gps) };
+        if fields.grade_passback_setting != next {
+            audit_changes.insert(
+                "grade_passback_setting".into(),
+                json!([fields.grade_passback_setting, next]),
+            );
+            fields.grade_passback_setting = next;
+        }
+    }
+
+    if cm.contains_key("is_public") {
+        let b = param_to_bool(cm.get("is_public"))?;
+        if fields.is_public != Some(b) {
+            // Changing public visibility touches content via delay_if_production -> fallback if changed!
+            return Err(Fallback("is_public changed touch_content"));
+        }
+    }
+    if cm.contains_key("is_public_to_auth_users") {
+        let b = param_to_bool(cm.get("is_public_to_auth_users"))?;
+        let old = get_yaml_val(&old_entries, "is_public_to_auth_users").and_then(|v| v.as_bool()).unwrap_or(false);
+        if b != old {
+            return Err(Fallback("is_public_to_auth_users changed touch_content"));
+        }
+    }
+    if cm.contains_key("indexed") && can_manage_visibility {
+        let b = param_to_bool(cm.get("indexed"))?;
+        if fields.indexed != Some(b) {
+            audit_changes.insert("indexed".into(), json!([fields.indexed, b]));
+            fields.indexed = Some(b);
+        }
+    }
+    if cm.contains_key("public_description") {
+        let next = get_str("public_description");
+        if fields.public_description != next {
+            audit_changes.insert("public_description".into(), json!([fields.public_description, next]));
+            fields.public_description = next;
+        }
+    }
+    if cm.contains_key("allow_student_wiki_edits") {
+        let b = param_to_bool(cm.get("allow_student_wiki_edits"))?;
+        if fields.allow_student_wiki_edits != Some(b) {
+            audit_changes.insert("allow_student_wiki_edits".into(), json!([fields.allow_student_wiki_edits, b]));
+            fields.allow_student_wiki_edits = Some(b);
+        }
+    }
+    if cm.contains_key("allow_wiki_comments") {
+        let b = param_to_bool(cm.get("allow_wiki_comments"))?;
+        if fields.allow_wiki_comments != Some(b) {
+            audit_changes.insert("allow_wiki_comments".into(), json!([fields.allow_wiki_comments, b]));
+            fields.allow_wiki_comments = Some(b);
+        }
+    }
+    if cm.contains_key("allow_student_organized_groups") {
+        let b = param_to_bool(cm.get("allow_student_organized_groups"))?;
+        if fields.allow_student_organized_groups != Some(b) {
+            audit_changes.insert("allow_student_organized_groups".into(), json!([fields.allow_student_organized_groups, b]));
+            fields.allow_student_organized_groups = Some(b);
+        }
+    }
+    if cm.contains_key("open_enrollment") {
+        let b = param_to_bool(cm.get("open_enrollment"))?;
+        if fields.open_enrollment != Some(b) {
+            audit_changes.insert("open_enrollment".into(), json!([fields.open_enrollment, b]));
+            fields.open_enrollment = Some(b);
+        }
+    }
+    if cm.contains_key("show_announcements_on_home_page") {
+        let b = param_to_bool(cm.get("show_announcements_on_home_page"))?;
+        if fields.show_announcements_on_home_page != Some(b) {
+            audit_changes.insert("show_announcements_on_home_page".into(), json!([fields.show_announcements_on_home_page, b]));
+            fields.show_announcements_on_home_page = Some(b);
+        }
+    }
+    if cm.contains_key("home_page_announcement_limit") {
+        let raw_lim = get_str("home_page_announcement_limit").unwrap_or_default();
+        let next: Option<i32> = if raw_lim.is_empty() {
+            None
+        } else {
+            let n: i32 = raw_lim.parse().map_err(|_| Fallback("non-int announcement limit"))?;
+            if !(1..=15).contains(&n) {
+                return Err(Fallback("announcement limit range validation"));
+            }
+            Some(n)
+        };
+        if fields.home_page_announcement_limit != next {
+            audit_changes.insert("home_page_announcement_limit".into(), json!([fields.home_page_announcement_limit, next]));
+            fields.home_page_announcement_limit = next;
+        }
+    }
+    if can_manage_storage {
+        if let Some(mb_s) = get_str("storage_quota_mb") {
+            let mb: i64 = mb_s.parse().map_err(|_| Fallback("non-int storage_quota_mb"))?;
+            if mb < 0 {
+                return Err(Fallback("negative storage_quota_mb"));
+            }
+            let bytes = mb.checked_mul(1_000_000).ok_or(Fallback("storage_quota overflow"))?;
+            if fields.storage_quota != Some(bytes) {
+                audit_changes.insert("storage_quota".into(), json!([fields.storage_quota, bytes]));
+                fields.storage_quota = Some(bytes);
+            }
+        } else if let Some(q_s) = get_str("storage_quota") {
+            let q: i64 = q_s.parse().map_err(|_| Fallback("non-int storage_quota"))?;
+            if fields.storage_quota != Some(q) {
+                audit_changes.insert("storage_quota".into(), json!([fields.storage_quota, q]));
+                fields.storage_quota = Some(q);
+            }
+        }
+    }
+    if can_manage_sis && cm.contains_key("integration_id") {
+        let iid = get_str("integration_id").filter(|s| !s.is_empty());
+        if fields.integration_id != iid {
+            audit_changes.insert("integration_id".into(), json!([fields.integration_id, iid]));
+            fields.integration_id = iid;
+        }
+    }
+    if cm.contains_key("course_format") {
+        let cf = get_str("course_format").filter(|s| !s.is_empty());
+        if let Some(ref v) = cf {
+            if !matches!(v.as_str(), "on_campus" | "online" | "blended") {
+                return Err(Fallback("course_format validation"));
+            }
+        }
+        set_yaml("course_format", cf.map(YamlVal::Str));
+    }
+
+    // YAML boolean settings permitted in `course_params`
+    for &(param_name, yaml_key) in &[
+        ("hide_final_grades", "hide_final_grade"),
+        ("hide_distribution_graphs", "hide_distribution_graphs"),
+        ("hide_sections_on_course_users_page", "hide_sections_on_course_users_page"),
+        ("allow_student_forum_attachments", "allow_student_forum_attachments"),
+        ("allow_student_discussion_topics", "allow_student_discussion_topics"),
+        ("allow_student_discussion_editing", "allow_student_discussion_editing"),
+        ("show_total_grade_as_points", "show_total_grade_as_points"),
+        ("usage_rights_required", "usage_rights_required"),
+        ("restrict_student_past_view", "restrict_student_past_view"),
+        ("restrict_student_future_view", "restrict_student_future_view"),
+        ("restrict_quantitative_data", "restrict_quantitative_data"),
+        ("public_syllabus", "public_syllabus"),
+        ("public_syllabus_to_auth", "public_syllabus_to_auth"),
+        ("syllabus_course_summary", "syllabus_course_summary"),
+        ("filter_speed_grader_by_student_group", "filter_speed_grader_by_student_group"),
+        ("default_student_gradebook_view", "default_student_gradebook_view"),
+    ] {
+        if cm.contains_key(param_name) {
+            let b = param_to_bool(cm.get(param_name))?;
+            set_yaml(yaml_key, Some(YamlVal::Bool(b)));
+            let old_v = yaml_to_json(get_yaml_val(&old_entries, yaml_key));
+            let new_v = json!(b);
+            if old_v != new_v {
+                audit_changes.insert(yaml_key.into(), json!([old_v, new_v]));
+            }
+        }
+    }
+
+    let post_manually_opt = if cm.contains_key("post_manually") {
+        Some(param_to_bool(cm.get("post_manually"))?)
+    } else {
+        None
+    };
+
+    fields.settings_yaml = yaml::encode(&YamlVal::Hash(yaml_entries));
+    let now = call.ctx.clock.now_naive();
+    fields.updated_at = now;
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    if let Some(pm) = post_manually_opt {
+        cdb::upsert_course_post_policy(&mut tx, course.id, pm, now)
+            .await
+            .map_err(|_| Fallback("upsert_course_post_policy"))?;
+    }
+    cdb::update_course_full(&mut tx, course.id, &fields)
+        .await
+        .map_err(|_| Fallback("update_course_full"))?;
+
+    if !audit_changes.is_empty() {
+        let audit_data = Value::Object(audit_changes).to_string();
+        let audit_uuid = random_uuid();
+        let req_id = random_uuid();
+        let inserted = cdb::insert_course_audit_record(
+            &mut tx,
+            &CourseAuditRecord {
+                uuid: &audit_uuid,
+                account_id: fields.account_id,
+                course_id: course.id,
+                data_json: &audit_data,
+                event_source: "api",
+                event_type: "updated",
+                request_id: &req_id,
+                user_id: Some(me),
+                created_at: now,
+            },
+        )
+        .await
+        .map_err(|_| Fallback("course audit insert"))?;
+        if !inserted {
+            let _ = tx.rollback().await;
+            return Err(Fallback("auditor_course_records partition missing"));
+        }
+    }
+    cdb::touch_user(&mut tx, me, now)
+        .await
+        .map_err(|_| Fallback("touch user"))?;
+    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+
+    render_updated_course_json(&call, course.id, me).await
+}
+
+async fn render_updated_course_json(call: &Call, course_id: i64, me: i64) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let includes = vec!["hide_final_grades".to_string()];
+    let need = Need {
+        course: Some(course_id),
+        course_json: vec![course_id],
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut perm = Perm::load(
+        call,
+        &rows.policy_scope(Some(me), call.ctx.domain_root_account.id),
+    )
+    .await?;
+    let body = perm
+        .ask(|p| {
+            let v = view(call, p, &rows);
+            v.course_json(&CourseArgs {
+                course: course_id,
+                includes: &includes,
+                enrollments: None,
+                prefer_friendly_name: true,
+            })
+        })
+        .await??;
+    Ok(call.json(Value::Object(body)))
+}
+
+// ============================================================================
+// `POST /api/v1/accounts/:account_id/courses` (`courses#create`)
+// ============================================================================
+
+async fn api_create_action(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(gid) = GlobalId::parse(&raw_account) else {
+        return Err(Fallback("create course non-numeric account_id"));
+    };
+    if gid.shard() != 0 {
+        return Err(Fallback("cross-shard account_id"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let chain = cdb::account_chain(pool, gid.0).await?;
+    if chain.first().is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(gid.0), AccountId(call.ctx.domain_root_account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_create = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.accounts[&AccountId(gid.0)],
+                Some(UserId(me)),
+                "create_courses",
+            )
+        })
+        .await?;
+    if !can_create {
+        // Check `mcc_specific_error_message` feature flag before returning 403
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("no site admin"))?
+            .id;
+        if flag_enabled(&call, ContextRef::Account(site_admin), "mcc_specific_error_message").await?
+        {
+            return Err(Fallback("mcc_specific_error_message check"));
+        }
+        return Ok(unauthorized(&call));
+    }
+
+    // Course creation runs callbacks (`copy_from_course_template`, `create_default_section`,
+    // `course_account_associations`, `require_assignment_group`, `set_default_post_policy`, etc.)
+    Err(Fallback("courses#create callbacks and template copy"))
+}
+
+// ============================================================================
+// `DELETE /api/v1/courses/:id` (`courses#destroy`)
+// ============================================================================
+
+async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course_full(&call, strip_json(&raw_id), true).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context_full(&call, &course).await?;
+
+    let event = call.params.get("event").unwrap_or("");
+    if event != "delete" && event != "conclude" {
+        return Ok(bad_request_msg(
+            &call,
+            "Only \"delete\" and \"conclude\" events are allowed.",
+        ));
+    }
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let right = if event == "delete" {
+        "delete"
+    } else {
+        "manage_courses_conclude"
+    };
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), right))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    // Course delete/conclude triggers enrollment state updates, grading standard snapshotting,
+    // blueprint/sis checks, and delayed jobs; hand off authorized mutations to Rails.
+    Err(Fallback("courses#destroy state transition and callbacks"))
+}
+
+// ============================================================================
+// `PUT /api/v1/accounts/:account_id/courses` (`courses#batch_update`)
+// ============================================================================
+
+async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(gid) = GlobalId::parse(&raw_account) else {
+        return Err(Fallback("batch_update non-numeric account_id"));
+    };
+    if gid.shard() != 0 {
+        return Err(Fallback("cross-shard account_id"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let chain = cdb::account_chain(pool, gid.0).await?;
+    if chain.first().is_none() {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let event_opt = call.params.get("event");
+    let right = if event_opt == Some("undelete") {
+        "undelete_courses"
+    } else {
+        "manage_courses_admin"
+    };
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(gid.0), AccountId(call.ctx.domain_root_account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.accounts[&AccountId(gid.0)], Some(UserId(me)), right))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let course_ids = call.params.list("course_ids");
+    if course_ids.is_empty() && !matches!(call.params.value("course_ids"), Some(Param::List(_))) {
+        return Ok(bad_request_msg(&call, "must specify course_ids[]"));
+    }
+    if course_ids.len() > 500 {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "message": "course batch size limit (500) exceeded" }),
+        )));
+    }
+    let Some(ev) = event_opt else {
+        return Ok(bad_request_msg(&call, "need to specify event"));
+    };
+    if !matches!(ev, "offer" | "conclude" | "delete" | "undelete") {
+        return Ok(bad_request_msg(&call, "invalid event"));
+    }
+
+    Err(Fallback("Course.batch_update delayed job"))
+}
+
+// ============================================================================
+// `POST /api/v1/courses/:course_id/reset_content` (`courses#reset_content`)
+// ============================================================================
+
+async fn api_reset_content_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course_full(&call, &raw_course, false).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context_full(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.courses[&CourseId(course.id)],
+                Some(UserId(me)),
+                "reset_content",
+            )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let is_blueprint = !cdb::master_course_ids(pool, &[course.id]).await?.is_empty();
+    if is_blueprint || course.template {
+        return Ok(bad_request_msg(
+            &call,
+            "cannot reset_content on a blueprint or template course",
+        ));
+    }
+
+    Err(Fallback("Course#reset_content cloning and enrollment migration"))
+}
