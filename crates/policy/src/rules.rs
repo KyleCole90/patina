@@ -23,6 +23,7 @@ pub enum ObjKey {
     CourseSection(i64),
     Group(i64),
     GroupMembership(i64),
+    LearningOutcome(i64),
     Wiki(i64),
     WikiPage(i64),
 }
