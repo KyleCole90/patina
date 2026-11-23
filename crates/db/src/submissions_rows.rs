@@ -1698,6 +1698,10 @@ fn yaml_opt_datetime(v: &Yaml) -> Option<NaiveDateTime> {
     match v {
         Yaml::Nil => None,
         Yaml::Time(t) | Yaml::DateTime(t) => yaml_time_to_naive_utc(t),
+        Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => ivars
+            .iter()
+            .find(|(k, _)| yaml_key(k) == Some("utc"))
+            .and_then(|(_, val)| yaml_opt_datetime(val)),
         Yaml::Str(s) => chrono::DateTime::parse_from_rfc3339(s)
             .ok()
             .map(|dt| dt.naive_utc())
@@ -1719,7 +1723,8 @@ pub fn parse_rubric_assessment_data(
     if raw.trim().is_empty() {
         return Ok(vec![]);
     }
-    let val = yaml::decode(raw).map_err(|e| e.to_string())?;
+    let cleaned = raw.replace(": !str ", ": ");
+    let val = yaml::decode(&cleaned).map_err(|e| e.to_string())?;
     let Yaml::Array(rows) = val else {
         return Ok(vec![]);
     };

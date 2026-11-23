@@ -23,8 +23,9 @@ use crate::assignment::{AssignmentView, simple_val_to_json};
 use crate::attachment::{
     AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
 };
+use crate::avatar::hmac_sha1_hex;
 use crate::submission::SubmissionArgs;
-use crate::{Json, Unported, opt, service_enabled, time};
+use crate::{Json, Unported, opt, time};
 
 const DEFAULT_AVATAR_FALLBACK: &str = "/images/messages/avatar-50.png";
 
@@ -419,6 +420,30 @@ fn user_type_in_course(p: &Policy<'_>, course_id: i64, user_id: Option<i64>) -> 
     None
 }
 
+/// `Account#service_enabled?(:avatars)`: ON by default unless disabled via `-avatars`
+/// or an explicit allowlist that omits `avatars`.
+fn avatars_service_enabled(allowed_services: Option<&str>) -> bool {
+    let mut on = true;
+    for (i, switch) in allowed_services
+        .unwrap_or("")
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .enumerate()
+    {
+        let (flag, name) = match switch.as_bytes()[0] {
+            b'+' | b'-' => (&switch[..1], &switch[1..]),
+            _ => ("", switch),
+        };
+        if i == 0 && flag.is_empty() {
+            on = false;
+        }
+        if name == "avatars" {
+            on = flag != "-";
+        }
+    }
+    on
+}
+
 /// `Api::V1::SubmissionComment#submission_comment_json`.
 pub fn submission_comment_json(
     av: &AssignmentView<'_>,
@@ -432,19 +457,7 @@ pub fn submission_comment_json(
         return Err(Unported("submission_comment media_comment"));
     }
 
-    // ActiveRecord `as_json(include_root: false, only: %w[id author_id author_name created_at edited_at comment attempt])`
-    // emits keys in table column order: id, comment, author_id, author_name, created_at, edited_at, attempt.
-    // Then `serialization_methods` adds `avatar_path` if root_account has `avatars` service enabled.
-    let mut hash = Map::new();
-    hash.insert("id".into(), comment.id.into());
-    if use_html_comment {
-        hash.insert("comment".into(), opt(comment.comment.clone()));
-    }
-    hash.insert("author_id".into(), opt(comment.author_id));
-    hash.insert("author_name".into(), opt(comment.author_name.clone()));
-    hash.insert("created_at".into(), time(comment.created_at));
-    hash.insert("edited_at".into(), time(comment.edited_at));
-    hash.insert("attempt".into(), opt(comment.attempt));
+    let can_read = av.view.viewer.is_some() && can_read_comment_author(av, comment, sub, asg);
 
     // `SubmissionComment#serialization_methods` includes `avatar_path` when `root_account.service_enabled?(:avatars)`.
     let root_id = comment
@@ -455,24 +468,41 @@ pub fn submission_comment_json(
         .rows
         .accounts
         .get(&root_id)
-        .is_some_and(|a| service_enabled(a.row.allowed_services.as_deref(), "avatars"));
-    if avatars_on {
-        if let Some(aid) = comment.author_id {
-            if let Some(u) = av.view.rows.users.get(&aid) {
-                let key = u
-                    .avatar_image_url
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(|_| format!("/images/users/{aid}"));
-                if key.is_some() {
-                    return Err(Unported("submission_comment avatar_path"));
-                }
+        .map_or(true, |a| avatars_service_enabled(a.row.allowed_services.as_deref()));
+
+    // `as_json(include_root: false, only: %w[id author_id author_name created_at edited_at comment attempt])`
+    // emits keys in `only:` order, followed by `serialization_methods` (`avatar_path`).
+    // Then `unless use_html_comment`, `comment` is deleted and re-inserted at the end.
+    // Then if `!can_read`, `avatar_path` is deleted and re-inserted with default fallback,
+    // and `author_id`/`author_name` are overwritten with null/"Anonymous User" and `author: {}` appended.
+    let mut hash = Map::new();
+    hash.insert("id".into(), comment.id.into());
+    if can_read {
+        hash.insert("author_id".into(), opt(comment.author_id));
+        hash.insert("author_name".into(), opt(comment.author_name.clone()));
+    } else {
+        hash.insert("author_id".into(), Value::Null);
+        hash.insert("author_name".into(), Value::String("Anonymous User".into()));
+    }
+    hash.insert("created_at".into(), time(comment.created_at));
+    hash.insert("edited_at".into(), time(comment.edited_at));
+    if use_html_comment {
+        hash.insert("comment".into(), opt(comment.comment.clone()));
+    }
+    hash.insert("attempt".into(), opt(comment.attempt));
+
+    if avatars_on && can_read {
+        let avatar_key = match comment.author_id {
+            Some(aid) if aid != 0 => {
+                let s = aid.to_string();
+                let sig = &hmac_sha1_hex(av.encryption_key.as_bytes(), s.as_bytes())[..10];
+                format!("{aid}-{sig}")
             }
-        }
-        return Err(Unported("submission_comment avatar_path"));
+            _ => "0".to_string(),
+        };
+        hash.insert("avatar_path".into(), Value::String(format!("/images/users/{avatar_key}")));
     }
 
-    // `unless use_html_comment`: delete "comment" and re-insert at end after `Nokogiri::HTML(comment).text`.
     if !use_html_comment {
         let plain = html_to_text(comment.comment.as_deref().unwrap_or(""));
         hash.insert("comment".into(), Value::String(plain));
@@ -509,7 +539,7 @@ pub fn submission_comment_json(
         }
     }
 
-    if av.view.viewer.is_some() && can_read_comment_author(av, comment, sub, asg) {
+    if can_read {
         let Some(aid) = comment.author_id else {
             return Err(Unported("submission_comment nil author with read_author"));
         };
@@ -517,15 +547,13 @@ pub fn submission_comment_json(
         let author = av.view.user_display_json(aid, Some(ctx_id), &[])?;
         hash.insert("author".into(), Value::Object(author));
     } else {
-        // Note: in Ruby, `sc_hash.merge!({ author: {}, author_id: nil, author_name: "Anonymous User" })`:
-        // `as_json` returns a String-keyed Hash, and Rails' `to_json` / ActiveSupport JSON encoder
-        // handles symbol keys, WAIT: in Ruby `{"author_id" => 1}.merge!(author_id: nil)` keeps BOTH
-        // `"author_id"` and `:author_id` unless indifferent! When `JSON.generate` serializes it,
-        // the second `"author_id"` overwrites on parse, OR in `ActiveSupport` `sc_hash` is a
-        // plain Hash so let's check via differential test! Here we overwrite in-place or append.
+        if avatars_on {
+            hash.insert(
+                "avatar_path".into(),
+                Value::String(DEFAULT_AVATAR_FALLBACK.into()),
+            );
+        }
         hash.insert("author".into(), Value::Object(Map::new()));
-        hash.insert("author_id".into(), Value::Null);
-        hash.insert("author_name".into(), Value::String("Anonymous User".into()));
     }
 
     Ok(hash)
@@ -687,17 +715,17 @@ pub fn assessment_request_json(
     });
     let hide_assessor = asg.anonymous_peer_reviews && !can_grade;
 
-    // Column order of `assessment_requests` filtered by %w[id user_id assessor_id asset_id asset_type workflow_state]:
-    // id, user_id, asset_id, asset_type, workflow_state, assessor_id
+    // `api_json(..., only: %w[id user_id assessor_id asset_id asset_type workflow_state])`
+    // emits keys in `only:` array order.
     let mut hash = Map::new();
     hash.insert("id".into(), ar.id.into());
     hash.insert("user_id".into(), ar.user_id.into());
-    hash.insert("asset_id".into(), ar.asset_id.into());
-    hash.insert("asset_type".into(), ar.asset_type.clone().into());
-    hash.insert("workflow_state".into(), ar.workflow_state.clone().into());
     if !hide_assessor {
         hash.insert("assessor_id".into(), ar.assessor_id.into());
     }
+    hash.insert("asset_id".into(), ar.asset_id.into());
+    hash.insert("asset_type".into(), ar.asset_type.clone().into());
+    hash.insert("workflow_state".into(), ar.workflow_state.clone().into());
 
     if has(includes, "user") {
         let u = av.view.user_display_json(ar.user_id, Some(asg.context_id), &[])?;
@@ -865,7 +893,7 @@ fn build_submission_attachments(
 }
 
 /// Extends `AssignmentView::submission_attempt_json` with `attachments` and `quiz_submission_version`
-/// in `preview_url`.
+/// / explicit `version_override` in `preview_url`.
 pub fn full_submission_attempt_json(
     av: &AssignmentView<'_>,
     extras: &SubmissionExtrasRows,
@@ -873,6 +901,7 @@ pub fn full_submission_attempt_json(
     a: &adb::Assignment,
     args: &SubmissionArgs<'_>,
     with_versioned_attachments: bool,
+    version_override: Option<i32>,
 ) -> Json {
     let want_attachments = args
         .response_fields
@@ -886,7 +915,8 @@ pub fn full_submission_attempt_json(
 
     let want_preview_url = !has(args.exclude_response_fields, "preview_url")
         && !av.assignment_anonymize_students(a);
-    let handle_preview_here = want_preview_url && s.quiz_submission_id.is_some();
+    let handle_preview_here =
+        want_preview_url && (s.quiz_submission_id.is_some() || version_override.is_some());
 
     let mut excludes: Vec<String> = args.exclude_response_fields.to_vec();
     if handle_atts_here {
@@ -912,7 +942,9 @@ pub fn full_submission_attempt_json(
             .quiz_submission_id
             .and_then(|qsid| extras.quiz_submission_versions.get(&qsid).copied())
             .filter(|&v| v > 0);
-        let version = qs_ver.unwrap_or_else(|| av.rows.submission_versions.get(&s.id).copied().unwrap_or(0));
+        let version = qs_ver
+            .or(version_override)
+            .unwrap_or_else(|| av.rows.submission_versions.get(&s.id).copied().unwrap_or(0));
         let preview_url = format!(
             "{}/courses/{}/assignments/{}/submissions/{}?preview=1&version={version}",
             av.view.origin, a.context_id, a.id, s.user_id
@@ -1005,7 +1037,7 @@ pub fn full_submission_json(
     let course_id = a.context_id;
     let has_i = |name: &str| has(args.includes, name);
 
-    let mut hash = full_submission_attempt_json(av, extras, s, a, args, true)?;
+    let mut hash = full_submission_attempt_json(av, extras, s, a, args, true, None)?;
 
     // For quizzes, only return body if caller can read grade.
     if av.assignment_is_quiz(a) && !av.submission_user_can_read_grade(s, a) {
@@ -1055,7 +1087,7 @@ pub fn full_submission_json(
         // Mirror `Submission#submission_history`:
         // iterate `versions.sort_by(&:created_at).reverse_each`, deduplicate by `submitted_at.to_i`,
         // fallback to `versions.first` or `[self]`, then sort ascending by `submitted_at` (nil first).
-        let mut selected: Vec<adb::Submission> = Vec::new();
+        let mut selected: Vec<(adb::Submission, Option<i32>)> = Vec::new();
         let mut seen_ts: HashSet<i64> = HashSet::new();
         for v in versions.iter().rev() {
             let Some(raw) = v.yaml.as_deref() else {
@@ -1066,7 +1098,7 @@ pub fn full_submission_json(
             if let Some(sat) = model.submitted_at {
                 let secs = sat.and_utc().timestamp();
                 if seen_ts.insert(secs) {
-                    selected.push(model);
+                    selected.push((model, v.number));
                 }
             }
         }
@@ -1075,17 +1107,17 @@ pub fn full_submission_json(
                 if let Some(raw) = first.yaml.as_deref() {
                     let model = sdb::parse_submission_version_yaml(s, raw)
                         .map_err(|_| Unported("submission_history version yaml"))?;
-                    selected.push(model);
+                    selected.push((model, first.number));
                 }
             }
         }
         if selected.is_empty() {
-            selected.push(s.clone());
+            selected.push((s.clone(), None));
         }
-        selected.sort_by_key(|sub| sub.submitted_at);
+        selected.sort_by_key(|(sub, _)| sub.submitted_at);
         let mut history_json = Vec::with_capacity(selected.len());
-        for ver in &selected {
-            let hj = full_submission_attempt_json(av, extras, ver, a, args, false)?;
+        for (ver, ver_num) in &selected {
+            let hj = full_submission_attempt_json(av, extras, ver, a, args, true, *ver_num)?;
             history_json.push(Value::Object(hj));
         }
         hash.insert("submission_history".into(), Value::Array(history_json));
