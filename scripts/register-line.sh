@@ -23,6 +23,12 @@ fi
 if ! git diff --quiet -- "$file" || ! git diff --cached --quiet -- "$file"; then
   echo "refusing: $file has uncommitted changes"; git diff --stat -- "$file"; exit 1
 fi
+# A workspace member must be a committed crate, for the same reason.
+if [[ $(basename "$file") == Cargo.toml && $line =~ \"(crates/[a-z0-9_-]+)\" ]]; then
+  c=${BASH_REMATCH[1]}
+  git ls-files --error-unmatch "rust/$c/Cargo.toml" >/dev/null 2>&1 || { echo "refusing: commit rust/$c first"; exit 1; }
+  [[ -z "$after" ]] && after=$(grep -E '^    "crates/' "$file" | tail -1)
+fi
 if [[ -n "$after" ]]; then
   grep -qxF -- "$after" "$file" || { echo "anchor not found: $after"; exit 1; }
   awk -v a="$after" -v l="$line" '{print} $0==a{print l}' "$file" >"$file.tmp" && mv "$file.tmp" "$file"
