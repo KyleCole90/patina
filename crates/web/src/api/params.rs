@@ -231,57 +231,108 @@ fn rack_parse<'a>(tree: &mut Hash, raw: usize, pairs: impl Iterator<Item = (&'a 
 
 /// Rack's `normalize_params` for one form pair. False when Rack would raise.
 fn rack_insert(tree: &mut Hash, key: &str, value: &str) -> bool {
-    match segments(key) {
-        Some(segs) if segs[0].is_empty() => true,
-        // each named level is one `_normalize_params` call
-        Some(segs) if segs.iter().filter(|s| !s.is_empty()).count() > DEPTH_LIMIT => false,
-        Some(segs) => insert(tree, &segs, value),
-        None => false,
+    normalize(tree, key, value, 0).is_ok()
+}
+
+/// What `_normalize_params` returns: the hash it was given, `[v]`, or nil.
+enum Ret {
+    Same,
+    Wrapped(String),
+    Nil,
+}
+
+impl Ret {
+    /// The value Rack stores for the return, given the hash it was handed.
+    /// `nil`s are left out, as Rails' deep munge drops them from arrays.
+    fn into_param(self, h: Hash) -> Param {
+        match self {
+            Ret::Same => Param::Hash(h),
+            Ret::Wrapped(v) => Param::List(vec![Param::Str(v)]),
+            Ret::Nil => Param::Null,
+        }
     }
 }
 
-fn insert(hash: &mut Hash, segs: &[&str], value: &str) -> bool {
-    let (k, rest) = (segs[0], &segs[1..]);
-    let slot = hash.entry(k.to_string()).or_insert_with(|| match rest.first() {
-        None => Param::Null,
-        Some(&"") => Param::List(vec![]),
-        Some(_) => Param::Hash(Hash::new()),
-    });
-    match (rest.first(), slot) {
-        (None, slot) => {
-            *slot = Param::Str(value.to_string());
-            true
+/// A port of Rack 3's `QueryParser#_normalize_params`. `Err` is a raise:
+/// `ParamsTooDeepError` or `ParameterTypeError`.
+fn normalize(params: &mut Hash, name: &str, v: &str, depth: usize) -> Result<Ret, ()> {
+    if depth >= DEPTH_LIMIT {
+        return Err(());
+    }
+    let (k, after) = if depth == 0 {
+        match name.get(1..).and_then(|r| r.find('[')) {
+            Some(i) => (&name[..i + 1], &name[i + 1..]),
+            None => (name, ""),
         }
-        (Some(&""), Param::List(items)) if rest.len() == 1 => {
-            items.push(Param::Str(value.to_string()));
-            true
+    } else if let Some(rest) = name.strip_prefix("[]") {
+        ("[]", rest)
+    } else if let Some(close) = name.strip_prefix('[').and_then(|r| r.find(']')) {
+        (&name[1..close + 1], &name[close + 2..])
+    } else {
+        (name, "")
+    };
+    if k.is_empty() {
+        return Ok(Ret::Nil);
+    }
+    if after.is_empty() {
+        if k == "[]" && depth != 0 {
+            return Ok(Ret::Wrapped(v.to_string()));
         }
-        (Some(&""), Param::List(items)) => {
-            let child = &rest[1..];
-            match items.last_mut() {
-                Some(Param::Hash(last)) if !has_path(last, child) => insert(last, child, value),
-                _ => {
-                    let mut h = Hash::new();
-                    let ok = insert(&mut h, child, value);
-                    items.push(Param::Hash(h));
-                    ok
+        params.insert(k.to_string(), Param::Str(v.to_string()));
+    } else if after == "[" {
+        params.insert(name.to_string(), Param::Str(v.to_string()));
+    } else if after == "[]" {
+        match params.entry(k.to_string()).or_insert_with(|| Param::List(vec![])) {
+            Param::List(items) => items.push(Param::Str(v.to_string())),
+            _ => return Err(()),
+        }
+    } else if let Some(tail) = after.strip_prefix("[]") {
+        // `x[][y]` is a hash inside the array; anything else nests further
+        let child = tail
+            .strip_prefix('[')
+            .and_then(|t| t.strip_suffix(']'))
+            .filter(|c| !c.is_empty() && !c.contains(['[', ']']))
+            .unwrap_or(tail);
+        let Param::List(items) = params.entry(k.to_string()).or_insert_with(|| Param::List(vec![])) else {
+            return Err(());
+        };
+        match items.last_mut() {
+            Some(Param::Hash(last)) if !hash_has_key(last, child) => {
+                normalize(last, child, v, depth + 1)?;
+            }
+            _ => {
+                let mut h = Hash::new();
+                match normalize(&mut h, child, v, depth + 1)?.into_param(h) {
+                    Param::Null => {}
+                    p => items.push(p),
                 }
             }
         }
-        (Some(_), Param::Hash(sub)) => insert(sub, rest, value),
-        _ => false,
+    } else {
+        let slot = params.entry(k.to_string()).or_insert_with(|| Param::Hash(Hash::new()));
+        let Param::Hash(sub) = slot else { return Err(()) };
+        let ret = normalize(sub, after, v, depth + 1)?;
+        if !matches!(ret, Ret::Same) {
+            *slot = ret.into_param(Hash::new());
+        }
     }
+    Ok(Ret::Same)
 }
 
-/// `params_hash_has_key?`: a path with a list in it never matches.
-fn has_path(hash: &Hash, segs: &[&str]) -> bool {
-    if segs.iter().any(|s| s.is_empty()) {
+/// Rack's `params_hash_has_key?`.
+fn hash_has_key(hash: &Hash, key: &str) -> bool {
+    if key.contains("[]") {
         return false;
     }
-    let Some(mut at) = hash.get(segs[0]) else { return false };
-    for s in &segs[1..] {
-        match at.get(s) {
-            Some(v) => at = v,
+    let mut at: Option<&Param> = None;
+    for part in key.split(['[', ']']).filter(|p| !p.is_empty()) {
+        let next = match at {
+            None => hash.get(part),
+            Some(Param::Hash(h)) => h.get(part),
+            Some(_) => None,
+        };
+        match next {
+            Some(p) => at = Some(p),
             None => return false,
         }
     }
@@ -337,6 +388,18 @@ mod tests {
         assert_eq!(e.len(), 2);
         assert_eq!(e[1].get("n").and_then(Param::text), Some("b"));
         assert!(Params::from_query("a=1&a[b]=2").malformed());
+        // `a[][]` nests arrays; a bracket that never closes is a plain key
+        assert_eq!(
+            Params::from_query("a[][]=1").value("a"),
+            Some(&Param::List(vec![Param::List(vec![Param::Str("1".into())])]))
+        );
+        assert_eq!(Params::from_query("a[b=1").value("a").and_then(|a| a.get("[b")), Some(&Param::Str("1".into())));
+        assert!(Params::from_query("[a]=1").tree.contains_key("[a]"));
+        let p = Params::from_query("a[][x]=1&a[][y]=2&a[][x]=3&b[c][]=4&b[c][]=5&a[][z][w]=7");
+        let Some(Param::List(a)) = p.value("a") else { panic!("list") };
+        assert_eq!(a.len(), 2);
+        assert_eq!(a[1].get("z").and_then(|z| z.get("w")).and_then(Param::text), Some("7"));
+        assert_eq!(p.list("b[c]"), ["4", "5"]);
     }
 
     #[test]
@@ -360,8 +423,15 @@ mod tests {
         assert!(!Params::from_query(&deep(32)).malformed());
         assert!(Params::from_query(&deep(33)).malformed());
         assert!(Params::from_query("").with_form(deep(10_000).as_bytes()).malformed());
-        // `[]` levels don't count toward the depth
-        assert!(!Params::from_query(&format!("{}[][c]=1", &deep(31)[..deep(31).len() - 2])).malformed());
+        // `[]` levels count as Rack counts them (measured on Rack 3): it
+        // takes two per call, so 63 parse and 64 raise
+        let lists = |n: usize| format!("a{}=1", "[]".repeat(n));
+        assert!(!Params::from_query(&lists(63)).malformed());
+        assert!(Params::from_query(&lists(64)).malformed());
+        assert!(Params::from_query("").with_form(lists(5_000).as_bytes()).malformed());
+        let mixed = |n: usize| format!("a{}[][c]=1", "[b]".repeat(n));
+        assert!(!Params::from_query(&mixed(30)).malformed());
+        assert!(Params::from_query(&mixed(31)).malformed());
         // count: 4096 pairs parse, 4097 raise QueryLimitError
         let wide = |n: usize| (0..n).map(|i| format!("k{i}=v")).collect::<Vec<_>>().join("&");
         let p = Params::from_query(&wide(4096));
