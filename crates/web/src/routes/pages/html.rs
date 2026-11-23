@@ -1087,7 +1087,7 @@ async fn build_html_wiki_page_json(
         pg.url.clone().unwrap_or_default()
     };
     let block_editor = if editor_feature != EditorFeature::None {
-        db::find_block_editor(pool, "WikiPage", pg.id).await?
+        db::find_block_editors(pool, &[pg.id]).await?.into_iter().next()
     } else {
         None
     };
