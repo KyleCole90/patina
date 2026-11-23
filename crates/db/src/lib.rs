@@ -12,6 +12,7 @@ pub mod eportfolios;
 pub mod feature_flags;
 pub mod grants;
 pub mod grading_config_rows;
+pub mod nav_tabs;
 pub mod notifications;
 pub mod pseudonyms;
 pub mod serializer_rows;
