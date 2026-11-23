@@ -4,8 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use axum::http::{HeaderValue, StatusCode, header};
-use axum::response::Response;
+use axum::http::StatusCode;
 use canvas_db::discussions_store::{self as ddb, AnnouncementsQuery};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::serializer_rows as sdb;
@@ -368,17 +367,5 @@ pub(crate) async fn web_show(
     };
     let id = parse_local_id(&id_raw, "non-numeric announcement id")?;
     let loc = format!("{}/courses/{}/discussion_topics/{id}", call.origin, ctx.id());
-    let mut res = Response::new(axum::body::Body::from(format!(
-        "<html><body>You are being <a href=\"{loc}\">redirected</a>.</body></html>"
-    )));
-    *res.status_mut() = StatusCode::FOUND;
-    res.headers_mut().insert(
-        header::LOCATION,
-        HeaderValue::from_str(&loc).map_err(|_| Fallback("invalid redirect header"))?,
-    );
-    res.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    Ok(res)
+    Ok(crate::redirect::found(&loc))
 }
