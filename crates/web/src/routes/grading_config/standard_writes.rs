@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use super::context::{Context, Kind, Meta, On, Outcome, Perms, finish, not_found, unauthorized};
 use super::standards::{DEFAULT_SCHEME, Num, Render, Std, ruby_round};
-use crate::api::{ApiError, Call, Fallback};
+use crate::api::{ApiError, Call, Fallback, Param};
 
 /// A grading standard as a save sees it.
 struct Draft {
@@ -311,62 +311,53 @@ async fn save(call: &Call, ctx: &Context, d: &mut Draft) -> Result<Result<Standa
     Ok(Ok(row))
 }
 
-/// Rack's nested params for `name[][key]` lists of hashes.
-fn hash_list(call: &Call, name: &str) -> Result<Option<Vec<Map<String, Value>>>, Fallback> {
-    let prefix = format!("{name}[]");
-    let mut out: Option<Vec<Map<String, Value>>> = None;
-    for (k, v) in call.params.pairs() {
-        let Some(rest) = k.strip_prefix(name) else { continue };
-        if !rest.starts_with('[') {
-            continue;
-        }
-        let Some(key) = k.strip_prefix(&prefix).and_then(|r| r.strip_prefix('[')).and_then(|r| r.strip_suffix(']')) else {
-            return Err(Fallback("nested param shape"));
-        };
-        if key.contains('[') {
-            return Err(Fallback("nested param shape"));
-        }
-        let list = out.get_or_insert_with(Vec::new);
-        match list.last_mut() {
-            Some(last) if !last.contains_key(key) => {
-                last.insert(key.to_string(), json!(v));
-            }
-            _ => {
-                let mut h = Map::new();
-                h.insert(key.to_string(), json!(v));
-                list.push(h);
-            }
-        }
-    }
-    Ok(out)
+/// `standard_data=`'s rows: each `name` and `value` as `to_s`. A row that
+/// isn't a hash, or a name that isn't a string, goes to Rails.
+fn data_rows(v: &Param) -> Result<Vec<(Option<String>, Option<String>)>, Fallback> {
+    let rows: Vec<&Param> = match v {
+        Param::List(items) => items.iter().collect(),
+        Param::Hash(h) => h.iter().map(|(_, r)| r).collect(),
+        _ => return Err(Fallback("standard_data shape")),
+    };
+    rows.into_iter()
+        .map(|row| {
+            let Param::Hash(_) = row else { return Err(Fallback("standard_data shape")) };
+            let name = match row.get("name") {
+                None | Some(Param::Null) => None,
+                Some(Param::Str(n)) => Some(n.clone()),
+                Some(_) => return Err(Fallback("standard_data name type")),
+            };
+            let value = match row.get("value") {
+                None | Some(Param::Null) => None,
+                Some(Param::Str(v) | Param::Num(v)) => Some(v.clone()),
+                Some(_) => return Err(Fallback("standard_data value type")),
+            };
+            Ok((name, value))
+        })
+        .collect()
 }
 
-/// `grading_standard[standard_data][<row>][key]` rows, in first-seen order.
-fn standard_data_rows(call: &Call) -> Result<Option<Vec<(Option<String>, Option<String>)>>, Fallback> {
-    let prefix = "grading_standard[standard_data][";
-    let mut rows: Vec<(String, Option<String>, Option<String>)> = Vec::new();
-    let mut any = false;
-    for (k, v) in call.params.pairs() {
-        let Some(rest) = k.strip_prefix(prefix) else { continue };
-        any = true;
-        let Some((row, key)) = rest.split_once("][") else {
-            return Err(Fallback("standard_data shape"));
-        };
-        let key = key.strip_suffix(']').ok_or(Fallback("standard_data shape"))?;
-        let slot = match rows.iter().position(|(r, _, _)| r == row) {
-            Some(i) => &mut rows[i],
-            None => {
-                rows.push((row.to_string(), None, None));
-                rows.last_mut().expect("pushed")
-            }
-        };
-        match key {
-            "name" => slot.1 = Some(v.clone()),
-            "value" => slot.2 = Some(v.clone()),
-            _ => {}
-        }
+/// `data=` from a JSON `[[name, lower_bound], ...]`. A form string can't
+/// `round`, so Rails would raise; that goes to Rails too.
+fn data_pairs(v: &Param) -> Result<Vec<(String, Num)>, Fallback> {
+    let Param::List(rows) = v else { return Err(Fallback("data shape")) };
+    rows.iter()
+        .map(|row| match row {
+            Param::List(pair) => match pair.as_slice() {
+                [Param::Str(name), Param::Num(n)] => Ok((name.clone(), json_num(n)?)),
+                _ => Err(Fallback("data row shape")),
+            },
+            _ => Err(Fallback("data row shape")),
+        })
+        .collect()
+}
+
+/// A JSON number as Ruby parses it: an Integer, or a Float.
+fn json_num(text: &str) -> Result<Num, Fallback> {
+    match text.parse::<i64>() {
+        Ok(i) => Ok(Num { v: i as f64, int: true }),
+        Err(_) => Ok(Num { v: text.parse().map_err(|_| Fallback("data value"))?, int: false }),
     }
-    Ok(any.then(|| rows.into_iter().map(|(_, n, v)| (n, v)).collect()))
 }
 
 /// ActiveRecord's boolean cast of a form value.
@@ -399,11 +390,11 @@ fn build_grading_scheme(call: &Call, d: &mut Draft) -> Result<(), Fallback> {
     if let Some(s) = call.params.get("scaling_factor") {
         d.scaling_factor = cast_scale(s)?;
     }
-    let entries = hash_list(call, "grading_scheme_entry")?.unwrap_or_default();
-    let rows = entries
-        .iter()
-        .map(|h| (h.get("name").and_then(Value::as_str).map(str::to_string), h.get("value").and_then(Value::as_str).map(str::to_string)))
-        .collect();
+    let rows = match call.params.value("grading_scheme_entry") {
+        Some(entries @ Param::List(_)) => data_rows(entries)?,
+        None => vec![],
+        Some(_) => return Err(Fallback("nested param shape")),
+    };
     d.set_standard_data(rows)
 }
 
@@ -505,14 +496,18 @@ pub async fn api_destroy(call: &Call, ctx: &Context, raw: &str) -> Outcome {
 /// `grading_standard_params`: `params[:grading_standard].permit(:title,
 /// standard_data:, data:)`, applied to the draft.
 fn controller_params(call: &Call, d: &mut Draft) -> Result<(), Fallback> {
-    if call.params.has("grading_standard[data]") {
-        return Err(Fallback("grading_standard[data] param"));
-    }
-    if let Some(t) = call.params.get("grading_standard[title]") {
-        d.title = Some(t.to_string());
-    }
-    if let Some(rows) = standard_data_rows(call)? {
-        d.set_standard_data(rows)?;
+    let Some(g) = call.params.value("grading_standard") else { return Ok(()) };
+    let Param::Hash(attrs) = g else { return Err(Fallback("grading_standard is not a hash")) };
+    // `permit` keeps the request's key order, and assignment follows it
+    for (k, v) in attrs {
+        match (k.as_str(), v) {
+            ("title", Param::Str(t)) => d.title = Some(t.clone()),
+            ("title", Param::Null) => d.title = None,
+            ("title", _) => return Err(Fallback("grading_standard[title] type")),
+            ("data", v) => d.set_data(data_pairs(v)?),
+            ("standard_data", v) => d.set_standard_data(data_rows(v)?)?,
+            _ => {}
+        }
     }
     Ok(())
 }
@@ -634,14 +629,13 @@ async fn save_unvalidated(call: &Call, ctx: &Context, d: &mut Draft) -> Result<S
 
 /// `GradingSchemesJsonController#update`, with its JSON body.
 pub async fn scheme_update(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -> Outcome {
-    let body = call.json.as_ref().ok_or(Fallback("scheme update without a JSON body"))?;
+    let p = &call.params;
     let mut perms = Perms::load(call, ctx).await?;
     let mut r = Render::new(call, &mut perms, ctx).await?;
-    if call.params.get("assignment_id").is_some() || body.contains_key("assignment_id") {
+    if p.has("assignment_id") {
         return Err(Fallback("scheme update with assignment_id"));
     }
-    let include_archived = call.params.get("include_archived") == Some("true")
-        || body.get("include_archived").and_then(Value::as_str) == Some("true");
+    let include_archived = matches!(p.value("include_archived"), Some(Param::Str(s)) if s == "true");
     let scope = r.scope_for_context(include_archived, false).await?;
     let all = rows::standards(call.ctx.app.db.default_pool(), &scope).await?;
     let Some(s) = super::standards::find_by_param(all, raw)?.map(Std::read).transpose()? else {
@@ -653,33 +647,29 @@ pub async fn scheme_update(call: &Call, meta: &Meta, ctx: &Context, raw: &str) -
     let mut d = Draft::from(s);
     d.user_id = call.ctx.login.as_ref().map(|l| l.user.id);
     // `grading_scheme_payload`: every key assigned, missing ones as nil
-    d.title = match body.get("title") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(t)) => Some(t.clone()),
+    d.title = match p.value("title") {
+        None | Some(Param::Null) => None,
+        Some(Param::Str(t)) => Some(t.clone()),
         Some(_) => return Err(Fallback("non-string title")),
     };
-    d.points_based = match body.get("points_based") {
-        Some(Value::Bool(b)) => *b,
+    d.points_based = match p.value("points_based") {
+        Some(Param::Bool(b)) => *b,
         _ => return Err(Fallback("points_based not a boolean")),
     };
-    d.scaling_factor = match body.get("scaling_factor") {
-        Some(Value::Number(n)) => cast_scale(&n.to_string())?,
+    d.scaling_factor = match p.value("scaling_factor") {
+        Some(Param::Num(n)) => cast_scale(n)?,
         _ => return Err(Fallback("scaling_factor not a number")),
     };
     // `to_grading_standard_data`: a hash, so a repeated name keeps its first place
-    let Some(Value::Array(rows_in)) = body.get("data") else {
+    let Some(Param::List(rows_in)) = p.value("data") else {
         return Err(Fallback("data not an array"));
     };
     let mut data: Vec<(String, Num)> = Vec::new();
     for row in rows_in {
-        let (Some(Value::String(name)), Some(Value::Number(n))) = (row.get("name"), row.get("value")) else {
+        let (Some(Param::Str(name)), Some(Param::Num(n))) = (row.get("name"), row.get("value")) else {
             return Err(Fallback("data row shape"));
         };
-        let v = if let Some(i) = n.as_i64() {
-            Num { v: i as f64, int: true }
-        } else {
-            Num { v: n.as_f64().ok_or(Fallback("data value"))?, int: false }
-        };
+        let v = json_num(n)?;
         match data.iter_mut().find(|(k, _)| k == name) {
             Some(slot) => slot.1 = v,
             None => data.push((name.clone(), v)),

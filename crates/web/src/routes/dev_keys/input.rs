@@ -5,10 +5,8 @@
 //! validation error or a database error is a [`Fallback`].
 
 use canvas_db::dev_keys_store::{Fields, Key};
-use serde_json::Value;
-
 use super::scopes;
-use crate::api::{Call, Fallback};
+use crate::api::{Call, Fallback, Param};
 
 /// A permitted value as Rails holds it in `params`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -38,74 +36,39 @@ fn permitted(attr: &str) -> bool {
 }
 
 pub fn read(call: &Call) -> Result<Submitted, Fallback> {
-    if let Some(body) = &call.json {
-        return match body.get("developer_key") {
-            None => Ok(Submitted::Missing),
-            Some(Value::Object(map)) => {
-                let mut event = None;
-                let mut attrs = Vec::new();
-                for (k, v) in map {
-                    let input = match v {
-                        Value::Null => Input::Null,
-                        Value::Bool(b) => Input::Bool(*b),
-                        Value::String(s) => Input::Str(s.clone()),
-                        Value::Array(items) => Input::List(
-                            items
-                                .iter()
-                                .map(|i| i.as_str().map(str::to_string))
-                                .collect::<Option<_>>()
-                                .ok_or(Fallback("developer_key list of non-strings"))?,
-                        ),
-                        // numbers cast, hashes nest; neither is sent by the UI
-                        _ if !permitted(k) && k != "event" => continue,
-                        _ => return Err(Fallback("developer_key value type")),
-                    };
-                    if k == "event" {
-                        event = Some(input);
-                    } else if permitted(k) {
-                        attrs.push((k.clone(), input));
-                    }
-                }
-                Ok(Submitted::Hash { event, empty: map.is_empty(), attrs })
-            }
-            Some(_) => Err(Fallback("developer_key is not a hash")),
-        };
-    }
-    let mut present = false;
+    let map = match call.params.value("developer_key") {
+        None => return Ok(Submitted::Missing),
+        Some(Param::Hash(map)) => map,
+        Some(_) => return Err(Fallback("developer_key is not a hash")),
+    };
     let mut event = None;
-    let mut attrs: Vec<(String, Input)> = Vec::new();
-    for (k, v) in call.params.pairs() {
-        if k == "developer_key" {
-            return Err(Fallback("developer_key is not a hash"));
-        }
-        let Some(rest) = k.strip_prefix("developer_key[") else { continue };
-        present = true;
-        let (attr, list) = match rest.strip_suffix("][]") {
-            Some(a) => (a, true),
-            None => (rest.strip_suffix(']').ok_or(Fallback("developer_key param shape"))?, false),
+    let mut attrs = Vec::new();
+    for (k, v) in map {
+        let input = match v {
+            Param::Null => Input::Null,
+            Param::Bool(b) => Input::Bool(*b),
+            Param::Str(s) => Input::Str(s.clone()),
+            Param::List(items) => Input::List(
+                items
+                    .iter()
+                    .map(|i| match i {
+                        Param::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()
+                    .ok_or(Fallback("developer_key list of non-strings"))?,
+            ),
+            // numbers cast, hashes nest; neither is sent by the UI
+            _ if !permitted(k) && k != "event" => continue,
+            _ => return Err(Fallback("developer_key value type")),
         };
-        if attr.contains(['[', ']']) {
-            return Err(Fallback("developer_key param shape"));
-        }
-        if attr == "event" {
-            event = Some(Input::Str(v.clone()));
-            continue;
-        }
-        if !permitted(attr) {
-            continue;
-        }
-        match (list, attrs.iter_mut().find(|(a, _)| a == attr)) {
-            (true, Some((_, Input::List(items)))) => items.push(v.clone()),
-            (true, None) => attrs.push((attr.to_string(), Input::List(vec![v.clone()]))),
-            (false, Some((_, slot))) => *slot = Input::Str(v.clone()),
-            (false, None) => attrs.push((attr.to_string(), Input::Str(v.clone()))),
-            (true, Some(_)) => return Err(Fallback("developer_key param shape")),
+        if k == "event" {
+            event = Some(input);
+        } else if permitted(k) {
+            attrs.push((k.clone(), input));
         }
     }
-    if !present {
-        return Ok(Submitted::Missing);
-    }
-    Ok(Submitted::Hash { event, empty: false, attrs })
+    Ok(Submitted::Hash { event, empty: map.is_empty(), attrs })
 }
 
 /// `ActiveModel::Type::Boolean#cast` into a NOT NULL column.

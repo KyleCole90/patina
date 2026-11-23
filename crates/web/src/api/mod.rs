@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 pub use error::ApiError;
 pub use json::Encoding;
 pub use paginate::Page;
-pub use params::Params;
+pub use params::{Param, Params};
 
 use crate::ctx::{Ctx, CtxError};
 use crate::{AppState, proxy};
@@ -30,8 +30,6 @@ pub struct Call {
     pub enc: Encoding,
     /// `request.protocol + request.host_with_port`, for absolute URLs.
     pub origin: String,
-    /// The JSON object body, for a handler run through [`serve_json`].
-    pub json: Option<serde_json::Map<String, serde_json::Value>>,
 }
 
 impl Call {
@@ -70,8 +68,10 @@ where
     run(app, req, false, handler).await
 }
 
-/// [`serve`] for a handler that also reads an `application/json` body, which
-/// it finds in [`Call::json`] (Rails merges it into `params`).
+/// [`serve`] for a handler that also takes an `application/json` body. Rails
+/// merges it into `params` with its types, so the handler reads typed
+/// values through [`Params::value`] where Ruby code would tell `true` from
+/// `"true"`.
 pub async fn serve_json<F, Fut>(app: AppState, req: Request, handler: F) -> Response
 where
     F: FnOnce(Call) -> Fut,
@@ -113,23 +113,24 @@ fn call(ctx: Ctx, parts: &Parts, body: &[u8], json: bool) -> Result<Call, Fallba
         return Err(Fallback("initiate_session_from_token"));
     }
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
-    let mut object = None;
     if !body.is_empty() {
         let content_type = h("content-type").unwrap_or("");
         if content_type.starts_with("application/x-www-form-urlencoded") {
             params = params.with_form(body);
         } else if json && content_type.starts_with("application/json") {
             match serde_json::from_slice(body) {
-                Ok(serde_json::Value::Object(map)) => object = Some(map),
+                Ok(serde_json::Value::Object(map)) => params = params.with_json(map),
                 _ => return Err(Fallback("JSON body that isn't an object")),
             }
         } else {
             return Err(Fallback("non-form request body"));
         }
     }
+    if params.malformed() {
+        return Err(Fallback("param shape Rack refuses"));
+    }
     // `verify_authenticity_token`: either token may match; Rails answers a bad one
-    let in_json = object.as_ref().and_then(|o| o.get("authenticity_token")?.as_str());
-    let submitted = [params.get("authenticity_token").or(in_json), h("x-csrf-token")];
+    let submitted = [params.get("authenticity_token"), h("x-csrf-token")];
     if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
         return Err(Fallback("CSRF token"));
     }
@@ -140,7 +141,6 @@ fn call(ctx: Ctx, parts: &Parts, body: &[u8], json: bool) -> Result<Call, Fallba
         origin: format!("{scheme}://{host}"),
         ctx,
         params,
-        json: object,
     })
 }
 

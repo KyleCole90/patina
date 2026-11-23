@@ -554,14 +554,7 @@ async fn bind_action(e: &Env<'_>, params: Vec<(String, String)>) -> Outcome {
         return e.render(ApiError::NotFound);
     }
     json::plain(&key)?;
-    let state = match &e.call.json {
-        Some(body) => body
-            .get("developer_key_account_binding")
-            .and_then(|b| b.get("workflow_state"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        None => e.call.params.get("developer_key_account_binding[workflow_state]").map(str::to_string),
-    };
+    let state = e.call.params.get("developer_key_account_binding[workflow_state]").map(str::to_string);
     let Some(state) = state.filter(|s| matches!(s.as_str(), "on" | "off" | "allow")) else {
         return Err(Fallback("binding workflow_state"));
     };

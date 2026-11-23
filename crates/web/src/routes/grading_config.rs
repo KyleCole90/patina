@@ -1,6 +1,6 @@
 //! Route group `grading-config` (rust/docs/route-groups.md): grading
 //! standards and schemes, grading periods and their sets. The JSON reads
-//! and the grading standard writes are ported; the HTML pages and the
+//! and the grading standard writes (form or JSON bodies) are ported; the HTML pages and the
 //! grading period and set writes (which recompute scores) stay on Rails.
 
 mod context;
@@ -112,12 +112,12 @@ route!(api_course_update, Which::Course, Action::ApiUpdate);
 route!(api_account_update, Which::Account, Action::ApiUpdate);
 route!(api_course_destroy, Which::Course, Action::ApiDestroy);
 route!(api_account_destroy, Which::Account, Action::ApiDestroy);
-route!(course_create, Which::Course, Action::ControllerWrite(ControllerWrite::Create));
-route!(account_create, Which::Account, Action::ControllerWrite(ControllerWrite::Create));
-route!(course_update, Which::Course, Action::ControllerWrite(ControllerWrite::Update));
-route!(account_update, Which::Account, Action::ControllerWrite(ControllerWrite::Update));
-route!(course_destroy, Which::Course, Action::ControllerWrite(ControllerWrite::Destroy));
-route!(account_destroy, Which::Account, Action::ControllerWrite(ControllerWrite::Destroy));
+route!(course_create, Which::Course, Action::ControllerWrite(ControllerWrite::Create), serve_json);
+route!(account_create, Which::Account, Action::ControllerWrite(ControllerWrite::Create), serve_json);
+route!(course_update, Which::Course, Action::ControllerWrite(ControllerWrite::Update), serve_json);
+route!(account_update, Which::Account, Action::ControllerWrite(ControllerWrite::Update), serve_json);
+route!(course_destroy, Which::Course, Action::ControllerWrite(ControllerWrite::Destroy), serve_json);
+route!(account_destroy, Which::Account, Action::ControllerWrite(ControllerWrite::Destroy), serve_json);
 route!(course_archive, Which::Course, Action::Archive);
 route!(account_archive, Which::Account, Action::Archive);
 route!(course_scheme_update, Which::Course, Action::SchemeUpdate, serve_json);
