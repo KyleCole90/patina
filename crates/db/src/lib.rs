@@ -2,6 +2,7 @@
 //! module per table with its row struct and queries.
 
 pub mod access_tokens;
+pub mod accessibility_scans;
 pub mod accounts;
 pub mod chrome_counts;
 pub mod config;
