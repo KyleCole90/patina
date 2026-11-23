@@ -3,15 +3,11 @@
 //! the response details `ApplicationController` adds (`cache_buster`, the
 //! unauthorized renders).
 
-use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
-
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_db::grading_config_rows::{self as rows, Account, Course};
 use canvas_flags::{Env, Target};
-use canvas_policy::Features;
 use canvas_policy::facts::Facts;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::load::{Scope, load};
@@ -19,6 +15,7 @@ use serde_json::json;
 
 use crate::Source;
 use crate::api::{ApiError, Call, Fallback};
+use crate::policy_flags::PolicyFlags;
 
 pub type Outcome = Result<Response, Fallback>;
 
@@ -178,7 +175,7 @@ pub enum On {
 pub struct Perms<'a> {
     pub user: Option<i64>,
     facts: Facts,
-    flags: FlagCache<'a>,
+    flags: PolicyFlags<'a>,
     env: Env<'a>,
     now: chrono::NaiveDateTime,
 }
@@ -203,7 +200,7 @@ impl<'a> Perms<'a> {
         Ok(Perms {
             user,
             facts,
-            flags: FlagCache { registry: &app.flags, known: HashMap::new(), missed: Mutex::default() },
+            flags: PolicyFlags::new(&app.flags),
             env: Env {
                 pool,
                 registry: &app.flags,
@@ -224,19 +221,19 @@ impl<'a> Perms<'a> {
         if !loaded {
             return Err(Fallback("grant on an object outside the loaded facts"));
         }
-        loop {
-            let answer = {
-                let p = canvas_policy::Policy::new(&self.facts, &self.flags, self.now);
-                let u = self.user.map(UserId);
+        let (facts, user) = (&self.facts, self.user.map(UserId));
+        let now = self.now;
+        let answer = self
+            .flags
+            .settle(&self.env, |flags| {
+                let p = canvas_policy::Policy::new(facts, flags, now);
                 match on {
-                    On::Course(id) => p.grants(&self.facts.courses[&CourseId(id)], u, right),
-                    On::Account(id) => p.grants(&self.facts.accounts[&AccountId(id)], u, right),
+                    On::Course(id) => p.grants(&facts.courses[&CourseId(id)], user, right),
+                    On::Account(id) => p.grants(&facts.accounts[&AccountId(id)], user, right),
                 }
-            };
-            if !self.flags.fill(&self.env).await? {
-                return Ok(answer);
-            }
-        }
+            })
+            .await?;
+        Ok(answer)
     }
 
     /// `account.associated_user?(user)`: a `user_account_associations` row.
@@ -248,69 +245,8 @@ impl<'a> Perms<'a> {
 
     /// `Account.site_admin.feature_enabled?(flag)`
     pub async fn site_admin_flag(&self, flag: &str) -> Result<bool, Fallback> {
-        let target = Target::account(&self.env, self.facts.site_admin.0).await.map_err(Fallback::from_eval)?;
-        self.env.feature_enabled(&target, flag).await.map_err(Fallback::from_eval)
-    }
-}
-
-trait FromEval {
-    fn from_eval(e: canvas_flags::EvalError) -> Fallback;
-}
-
-impl FromEval for Fallback {
-    fn from_eval(e: canvas_flags::EvalError) -> Fallback {
-        match e {
-            canvas_flags::EvalError::Unported(what) => Fallback(what),
-            canvas_flags::EvalError::Db(e) => {
-                tracing::error!("grading config flags: {e}");
-                Fallback("database error")
-            }
-        }
-    }
-}
-
-/// Flag answers for `Policy`, which asks synchronously. A question not
-/// loaded yet answers false and is remembered; [`FlagCache::fill`] loads it.
-struct FlagCache<'a> {
-    registry: &'a canvas_flags::Registry,
-    known: HashMap<(AccountId, String), (bool, bool)>,
-    missed: Mutex<HashSet<(AccountId, String)>>,
-}
-
-impl FlagCache<'_> {
-    fn get(&self, account: AccountId, flag: &str) -> (bool, bool) {
-        let key = (account, flag.to_string());
-        match self.known.get(&key) {
-            Some(&v) => v,
-            None => {
-                self.missed.lock().expect("flag cache").insert(key);
-                (false, false)
-            }
-        }
-    }
-
-    /// Loads every missed answer. Whether there were any.
-    async fn fill(&mut self, env: &Env<'_>) -> Result<bool, Fallback> {
-        let missed: Vec<_> = self.missed.get_mut().expect("flag cache").drain().collect();
-        for (account, flag) in &missed {
-            let target = Target::account(env, account.0).await.map_err(Fallback::from_eval)?;
-            let enabled = env.feature_enabled(&target, flag).await.map_err(Fallback::from_eval)?;
-            let allowed = env.feature_allowed(&target, flag).await.map_err(Fallback::from_eval)?;
-            self.known.insert((*account, flag.clone()), (enabled, allowed));
-        }
-        Ok(!missed.is_empty())
-    }
-}
-
-impl Features for FlagCache<'_> {
-    fn enabled(&self, account: AccountId, flag: &str) -> bool {
-        self.get(account, flag).0
-    }
-    fn allowed(&self, account: AccountId, flag: &str) -> bool {
-        self.get(account, flag).1
-    }
-    fn exists(&self, flag: &str) -> bool {
-        self.registry.exists(flag)
+        let target = Target::account(&self.env, self.facts.site_admin.0).await?;
+        Ok(self.env.feature_enabled(&target, flag).await?)
     }
 }
 

@@ -6,7 +6,6 @@
 
 mod rules;
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use axum::Router;
@@ -18,15 +17,16 @@ use canvas_core::id::GlobalId;
 use canvas_db::accessibility_scans::{self as db, Filters, ResourceColumn, ResourceTable, Scan, Sort, SortKey};
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env, Kind, Lookup, Target};
-use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::ids::{CourseId, UserId};
 use canvas_policy::load::{Scope, load};
-use canvas_policy::{Features, Policy};
+use canvas_policy::Policy;
 use chrono::{NaiveDateTime, TimeZone, Utc};
 use serde_json::{Map, Value, json};
 
 use super::ported;
 use crate::AppState;
 use crate::api::{self, Call, Fallback, Page};
+use crate::policy_flags::PolicyFlags;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -148,60 +148,18 @@ async fn check<'a>(call: &'a Call, x: &Extra) -> Result<Checked<'a>, Fallback> {
     Ok(Checked { course: id.0, env, account, site_admin })
 }
 
-/// Feature answers for `Policy`, filled in as its rules ask for them.
-struct AskedFlags<'a> {
-    registry: &'a canvas_flags::Registry,
-    known: HashMap<(AccountId, String), (bool, bool)>,
-    missing: RefCell<Vec<(AccountId, String)>>,
-}
-
-impl AskedFlags<'_> {
-    fn get(&self, account: AccountId, flag: &str) -> (bool, bool) {
-        match self.known.get(&(account, flag.to_string())) {
-            Some(&v) => v,
-            None => {
-                self.missing.borrow_mut().push((account, flag.to_string()));
-                (false, false)
-            }
-        }
-    }
-}
-
-impl Features for AskedFlags<'_> {
-    fn enabled(&self, account: AccountId, flag: &str) -> bool {
-        self.get(account, flag).0
-    }
-    fn allowed(&self, account: AccountId, flag: &str) -> bool {
-        self.get(account, flag).1
-    }
-    fn exists(&self, flag: &str) -> bool {
-        self.registry.exists(flag)
-    }
-}
-
-/// `course.grants_any_right?(user, *rights)`. The rules run until they ask
-/// for no flag the last round didn't load, so every answer is the real one.
+/// `course.grants_any_right?(user, *rights)`.
 async fn grants_any(env: &Env<'_>, me: i64, course: i64, rights: &[&str], now: NaiveDateTime) -> Result<bool, Fallback> {
     let facts = load(env.pool, &Scope { users: vec![UserId(me)], courses: vec![CourseId(course)], ..Default::default() })
         .await?;
-    let mut flags = AskedFlags { registry: env.registry, known: HashMap::new(), missing: RefCell::default() };
-    for _ in 0..4 {
-        let granted = {
-            let p = Policy::new(&facts, &flags, now);
-            let c = &facts.courses[&CourseId(course)];
+    let c = &facts.courses[&CourseId(course)];
+    let granted = PolicyFlags::new(env.registry)
+        .settle(env, |flags| {
+            let p = Policy::new(&facts, flags, now);
             rights.iter().any(|r| p.grants(c, Some(UserId(me)), r))
-        };
-        let missing = std::mem::take(&mut *flags.missing.borrow_mut());
-        if missing.is_empty() {
-            return Ok(granted);
-        }
-        for (account, flag) in missing {
-            let target = Target::load(env, ContextRef::Account(account.0)).await?.ok_or(Fallback("policy account"))?;
-            let answer = (env.feature_enabled(&target, &flag).await?, env.feature_allowed(&target, &flag).await?);
-            flags.known.insert((account, flag), answer);
-        }
-    }
-    Err(Fallback("policy flags did not settle"))
+        })
+        .await?;
+    Ok(granted)
 }
 
 /// `time&.iso8601` in UTC.
