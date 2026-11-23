@@ -69,6 +69,7 @@ pub fn table() -> Router<AppState> {
         .merge(pacing::routes())
         .merge(sis_jobs::routes())
         .merge(polls_ai::routes())
+        .merge(users::routes())
 }
 
 pub(crate) fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {
