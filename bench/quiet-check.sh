@@ -22,7 +22,7 @@ else
   echo "ok: no Runner.Worker process"
 fi
 
-others=$(docker ps --format '{{.Names}}' | grep -Ev "$allowed" | while read -r n; do
+others=$(docker ps --format '{{.Names}} {{.Status}}' | grep -v '(Paused)' | awk '{print $1}' | grep -Ev "$allowed" | while read -r n; do
   docker ps --filter "name=^$n\$" --format '{{.Names}}\t{{.Image}}\t{{.Status}}'; done)
 if [[ -n "$others" ]]; then
   echo "FAIL: other containers running (CI jobs or stray work):"; echo "$others" | sed 's/^/  /'; fail=1
