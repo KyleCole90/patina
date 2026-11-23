@@ -118,6 +118,7 @@ const USER_FLAGS: &[&str] = &[
 const KNOWN_PREFERENCES: &[&str] = &[
     "send_scores_in_emails", "read_notification_privacy_info", "accepted_terms", "disable_inbox",
     "dashboard_view", "hide_dashcard_color_overlays", "recent_activity_dashboard",
+    "course_nicknames", "dashboard_positions", "custom_colors",
 ];
 
 /// `params` that switch layout modes the port doesn't render.
