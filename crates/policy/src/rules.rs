@@ -27,6 +27,7 @@ pub enum ObjKey {
     Rubric(i64),
     RubricAssociation(i64),
     LiveAssessment(i64),
+    LiveAssessmentResult(i64),
     Wiki(i64),
     WikiPage(i64),
 }
