@@ -110,11 +110,7 @@ impl TopicRow {
     }
 
     pub fn asset_string(&self) -> String {
-        if self.is_announcement() {
-            format!("announcement_{}", self.id)
-        } else {
-            format!("discussion_topic_{}", self.id)
-        }
+        format!("discussion_topic_{}", self.id)
     }
 
     pub fn effective_context_code(&self) -> String {
@@ -2386,4 +2382,22 @@ pub async fn max_pinned_position(
         .await?
     };
     Ok(pos.unwrap_or(0))
+}
+
+pub async fn authored_topic_ids(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM discussion_topics \
+         WHERE context_type = $1 AND context_id = $2 \
+           AND user_id = $3 AND workflow_state <> 'deleted'",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
 }

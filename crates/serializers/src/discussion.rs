@@ -741,10 +741,10 @@ impl<'a> DiscussionView<'a> {
     }
 
     pub fn subscription_hold(&self, t: &TopicRow) -> Option<&'static str> {
-        let _vid = self.view.viewer?;
         if t.is_announcement() {
             return Some("topic_is_announcement");
         }
+        let _vid = self.view.viewer?;
         if self.initial_post_required(t) {
             return Some("initial_post_required");
         }
@@ -1038,7 +1038,7 @@ impl<'a> DiscussionView<'a> {
 
         let mut json = Map::new();
 
-        // 1. ALLOWED_TOPIC_FIELDS in DB column order (ActiveRecord#serializable_hash)
+        // 1. ALLOWED_TOPIC_FIELDS in Ruby's array order (ActiveRecord#serializable_hash)
         let mut delayed_post_at = t.effective_delayed_post_at();
         let mut lock_at = t.lock_at;
         if args.include_root_topic_fields {
@@ -1052,10 +1052,6 @@ impl<'a> DiscussionView<'a> {
 
         json.insert("id".into(), t.id.into());
         json.insert("title".into(), opt(t.title.clone()));
-        json.insert("last_reply_at".into(), time(t.last_reply_at));
-        json.insert("created_at".into(), time(Some(t.created_at)));
-        json.insert("delayed_post_at".into(), time(delayed_post_at));
-        json.insert("posted_at".into(), time(t.posted_at));
         json.insert(
             "assignment_id".into(),
             if t.is_announcement() {
@@ -1064,11 +1060,15 @@ impl<'a> DiscussionView<'a> {
                 opt(t.assignment_id)
             },
         );
+        json.insert("delayed_post_at".into(), time(delayed_post_at));
+        json.insert("lock_at".into(), time(lock_at));
+        json.insert("created_at".into(), time(Some(t.created_at)));
+        json.insert("last_reply_at".into(), time(t.last_reply_at));
+        json.insert("posted_at".into(), time(t.posted_at));
         json.insert("root_topic_id".into(), opt(t.root_topic_id));
-        json.insert("position".into(), opt(t.position));
         json.insert("podcast_has_student_posts".into(), t.podcast_has_student_posts.into());
         json.insert("discussion_type".into(), t.effective_discussion_type().into());
-        json.insert("lock_at".into(), time(lock_at));
+        json.insert("position".into(), opt(t.position));
         json.insert("allow_rating".into(), t.allow_rating.into());
         json.insert("only_graders_can_rate".into(), t.only_graders_can_rate.into());
         json.insert("sort_by_rating".into(), t.sort_by_rating.into());
@@ -1172,7 +1172,18 @@ impl<'a> DiscussionView<'a> {
             .map(|(id, gid)| json!({ "id": *id, "group_id": *gid }))
             .collect();
 
-        json.insert("require_initial_post".into(), self.require_initial_post(t).into());
+        let req_init_val = if t.require_initial_post {
+            Value::Bool(true)
+        } else if let Some(rt) = t.root_topic_id {
+            self.rows
+                .topics
+                .get(&rt)
+                .map(|r| Value::Bool(r.require_initial_post))
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        json.insert("require_initial_post".into(), req_init_val);
         json.insert("user_can_see_posts".into(), self.user_can_see_posts(t, &[]).into());
         json.insert("podcast_url".into(), self.podcast_url(t, ctx)?);
         json.insert("read_state".into(), read_state.into());
@@ -1372,19 +1383,20 @@ impl<'a> DiscussionView<'a> {
         let mut json = Map::new();
         let deleted = e.deleted();
 
-        // DB column order of allowed_fields: id, user_id, parent_id, created_at, updated_at, editor_id, rating_count, rating_sum
+        // allowed_fields in Ruby's array order:
+        // id, created_at, updated_at, parent_id, rating_count, rating_sum, [editor_id], [user_id]
         json.insert("id".into(), e.id.into());
-        if !deleted {
-            json.insert("user_id".into(), opt(e.user_id));
-        }
-        json.insert("parent_id".into(), opt(e.parent_id));
         json.insert("created_at".into(), time(Some(e.created_at)));
         json.insert("updated_at".into(), time(Some(e.updated_at)));
+        json.insert("parent_id".into(), opt(e.parent_id));
+        json.insert("rating_count".into(), opt(e.rating_count));
+        json.insert("rating_sum".into(), opt(e.rating_sum));
         if deleted || e.editor_id.is_some() {
             json.insert("editor_id".into(), opt(e.editor_id));
         }
-        json.insert("rating_count".into(), opt(e.rating_count));
-        json.insert("rating_sum".into(), opt(e.rating_sum));
+        if !deleted {
+            json.insert("user_id".into(), opt(e.user_id));
+        }
 
         if !deleted && args.include_user_name {
             let uname = e
