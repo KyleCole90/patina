@@ -22,6 +22,7 @@ pub mod avatar;
 pub mod attachment;
 pub mod course;
 pub mod enrollment;
+pub mod locked_for;
 pub mod group;
 pub mod section;
 mod sis;
