@@ -510,6 +510,9 @@ async fn api_show_action(call: Call, id_raw: String) -> Outcome {
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if user.workflow_state == "deleted" {
+        return Err(Fallback("deleted user api_show"));
+    }
     let root_id = call.ctx.domain_root_account.id;
     let need = Need {
         users: vec![target_id],
@@ -637,7 +640,15 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
     };
 
     // Hand off complex side-effect fields to Rails
-    for complex in ["email", "event", "avatar", "avatar_image", "pronouns", "terms_of_use"] {
+    for complex in [
+        "email",
+        "event",
+        "avatar",
+        "avatar_image",
+        "pronouns",
+        "pronunciation",
+        "terms_of_use",
+    ] {
         if user_hash.contains_key(complex) {
             return Err(Fallback("users#update complex field"));
         }
@@ -736,7 +747,10 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
     }
 
     // If name changed and sortable_name wasn't explicitly set, Rails recalculates sortable_name if needed
-    if user_hash.contains_key("name") && !user_hash.contains_key("sortable_name") && new_sortable_name.is_none() {
+    if user_hash.contains_key("name")
+        && !user_hash.contains_key("sortable_name")
+        && (new_sortable_name.is_none() || new_name != user.name)
+    {
         return Err(Fallback("users#update name without sortable_name"));
     }
 
@@ -1199,13 +1213,25 @@ async fn user_profile_action(call: Call, user_id_raw: String) -> Outcome {
                 domain_root: root_id,
                 origin,
             };
-            let full = view.user_json(&canvas_serializers::user::UserArgs {
-                user: target_id,
-                includes: &["avatar_url".to_string()],
-                course: None,
-                enrollments: None,
-                excludes: &[],
-            })?;
+            let mut full = view.user_json_in_account(target_id, root_id, &[], &[])?;
+            let u = view.user(target_id);
+            let user_account = view
+                .rows
+                .pseudonyms
+                .get(&u.id)
+                .and_then(|l| l.iter().find(|p| p.workflow_state != "deleted"))
+                .map_or(view.p.facts.default_account.0, |p| p.account_id);
+            let user_avatars_on = service_enabled(
+                view.rows
+                    .accounts
+                    .get(&user_account)
+                    .and_then(|a| a.row.allowed_services.as_deref()),
+                "avatars",
+            );
+            if user_avatars_on {
+                let av = resolve_avatar_url(&view, u)?;
+                full.insert("avatar_url".into(), av.map_or(Value::Null, Value::String));
+            }
             // Slice to exact keys in order
             let mut sliced = Map::new();
             for k in [
