@@ -137,6 +137,13 @@ c3 = Course.create!(account: root, name: "No Front 303", course_code: "NF303", w
 c3.enroll_teacher(teacher, enrollment_state: "active")
 c3.wiki_pages.create!(title: "Regular Page", body: "Plain text", workflow_state: "active", user: teacher)
 
+# Course 4: subaccount course (tests page/shell.rs subaccount handling)
+sub = root.sub_accounts.create!(name: "Engineering Subaccount")
+sub_teacher = mk_user.call("sub_teacher", nil)
+c4 = Course.create!(account: sub, name: "Subaccount 404", course_code: "S404", workflow_state: "available")
+c4.enroll_teacher(sub_teacher, enrollment_state: "active")
+c4_page = c4.wiki_pages.create!(title: "Sub Page", body: "<p>Hello subaccount</p>", workflow_state: "active", user: sub_teacher)
+
 User.where.not(id: nil).find_each { |u| u.update!(features_used: "cc_prefs") }
 
 puts JSON.generate(
@@ -149,7 +156,10 @@ puts JSON.generate(
   c2: c2.id,
   c2_page: c2_page.url,
   c3: c3.id,
+  c4: c4.id,
+  c4_page: c4_page.url,
   teacher: teacher.pseudonym.id,
+  sub_teacher: sub_teacher.pseudonym.id,
   student: student.pseudonym.id,
   admin: admin.pseudonym.id,
   observer: observer.pseudonym.id,

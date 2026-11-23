@@ -13,6 +13,7 @@ SEED = "--seed" in sys.argv[4:]
 c1 = setup["c1"]
 c2 = setup["c2"]
 c3 = setup["c3"]
+c4 = setup["c4"]
 
 # (role_or_None, path, cdn, expect_rust)
 CASES = [
@@ -79,6 +80,11 @@ CASES = [
     ("teacher",  f"/courses/{c2}/pages/{setup['c2_page']}/edit", False, True),
     ("student",  f"/courses/{c2}/pages/{setup['c2_page']}/edit", False, True),
     ("teacher",  f"/courses/{c2}/pages/{setup['c2_page']}/revisions", False, True),
+
+    # Course 4: subaccount course (proves page/shell.rs lifts subaccount fallback)
+    ("sub_teacher", f"/courses/{c4}/pages", False, True),
+    ("sub_teacher", f"/courses/{c4}/pages/{setup['c4_page']}", False, True),
+    ("sub_teacher", f"/courses/{c4}/pages/{setup['c4_page']}/edit", False, True),
 ]
 
 HEADERS = [
@@ -233,6 +239,8 @@ for role, path, cdn, expect_rust in CASES:
     if a[0] in (301, 302):
         if a[1].get("location") != b[1].get("location"):
             problems.append(f"location: rails {a[1].get('location')!r} rust {b[1].get('location')!r}")
+        if a[2] != body_b:
+            print(f"  NOTE redirect body ({a[0]} {path}): rails={a[2]!r} rust={body_b!r}")
     else:
         for h in HEADERS:
             if a[1].get(h) != b[1].get(h):
