@@ -4,6 +4,7 @@
 pub mod access_tokens;
 pub mod accessibility_scans;
 pub mod accounts;
+pub mod assignments_store;
 pub mod auditors;
 pub mod audit_rows;
 pub mod calendar_rows;
