@@ -166,7 +166,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let right_side = page.right_side.filter(|r| !r.trim().is_empty());
     let mut body: Vec<String> = page.body_classes.into_iter().map(str::to_string).collect();
     if page.tabs.is_some() {
-        body.extend(["with-left-side".to_string(), "course-menu-expanded".into()]);
+        body.push("with-left-side".to_string());
+        if !page.collapse_course_menu {
+            body.push("course-menu-expanded".into());
+        }
     }
     if right_side.is_some() {
         body.push("with-right-side".into());
@@ -245,7 +248,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 student_view_href => page.student_view_button,
                 tabs => (!tabs.is_empty()).then_some(tabs),
                 nav_name => nav::nav_name(path),
-                hide_menu_text => nav::hide_menu_text(path),
+                hide_menu_text => if page.collapse_course_menu { nav::show_menu_text(path) } else { nav::hide_menu_text(path) },
+                left_side_display => if page.collapse_course_menu { "none" } else { "block" },
                 content => Tpl::from_safe_string(page.content),
                 right_side => Tpl::from_safe_string(right_side.unwrap_or_default()),
                 keyboard_navigation => page.keyboard_navigation.map(Tpl::from_safe_string),

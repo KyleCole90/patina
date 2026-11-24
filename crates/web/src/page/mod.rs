@@ -128,6 +128,9 @@ pub struct Page {
     /// `show_student_view_button?`: when `Some(href)` (e.g. `/courses/:id/student_view/1`),
     /// renders the mobile and desktop "View as Student" buttons.
     pub student_view_button: Option<String>,
+    /// `@collapse_course_menu`: starts with the course nav collapsed (omits
+    /// `course-menu-expanded`, hides `#left-side`, switches toggle label to "Show ...").
+    pub collapse_course_menu: bool,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't

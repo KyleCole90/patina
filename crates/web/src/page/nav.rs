@@ -542,6 +542,16 @@ pub fn hide_menu_text(fullpath: &str) -> &'static str {
     }
 }
 
+pub fn show_menu_text(fullpath: &str) -> &'static str {
+    match () {
+        _ if fullpath.starts_with("/groups") => "Show Groups Navigation Menu",
+        _ if fullpath.starts_with("/accounts") => "Show Admin Navigation Menu",
+        _ if fullpath.starts_with("/profile") => "Show Account Navigation Menu",
+        _ if fullpath.starts_with("/courses") => "Show Courses Navigation Menu",
+        _ => "Show Navigation Menu",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
