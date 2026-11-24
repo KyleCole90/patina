@@ -11,6 +11,7 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use base64::Engine as _;
 use canvas_db::users_rows as db;
+use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::user::UserArgs;
@@ -694,21 +695,120 @@ async fn observer_alert_json(
                 _ => return Err(Fallback("observer alert unsupported context_type")),
             };
             // Check `alert.context.grants_right?(observer, :read)`.
-            // For Course we can check directly via policy; for DiscussionTopic/Assignment/Submission
-            // check course read if simple, else fall back when fine-grained policy is needed.
-            let locked = if ct == "Course" {
-                let scope = GroupScope {
-                    users: vec![UserId(observer_id)],
-                    courses: vec![CourseId(course_id)],
-                    ..GroupScope::default()
-                };
-                let mut perm = Perm::load(call, &scope).await?;
-                let can_read = perm
-                    .ask(|p| p.grants(&p.facts.courses[&CourseId(course_id)], Some(UserId(observer_id)), "read"))
+            let locked = match ct {
+                "Course" => {
+                    let scope = GroupScope {
+                        users: vec![UserId(observer_id)],
+                        courses: vec![CourseId(course_id)],
+                        ..GroupScope::default()
+                    };
+                    let mut perm = Perm::load(call, &scope).await?;
+                    let can_read = perm
+                        .ask(|p| {
+                            p.grants(
+                                &p.facts.courses[&CourseId(course_id)],
+                                Some(UserId(observer_id)),
+                                "read",
+                            )
+                        })
+                        .await?;
+                    !can_read
+                }
+                "Assignment" => {
+                    let scope = GroupScope {
+                        users: vec![UserId(observer_id)],
+                        courses: vec![CourseId(course_id)],
+                        ..GroupScope::default()
+                    };
+                    let mut perm = Perm::load(call, &scope).await?;
+                    coursework_facts::load(
+                        pool,
+                        &mut perm.facts,
+                        &CourseworkScope {
+                            assignments: vec![cid],
+                            ..Default::default()
+                        },
+                    )
                     .await?;
-                !can_read
-            } else {
-                return Err(Fallback("observer alert non-course context read policy"));
+                    if !perm.facts.coursework.assignments.contains_key(&cid) {
+                        return Err(Fallback("observer alert missing Assignment policy row"));
+                    }
+                    let can_read = perm
+                        .ask(|p| {
+                            p.grants(
+                                &p.facts.coursework.assignments[&cid],
+                                Some(UserId(observer_id)),
+                                "read",
+                            )
+                        })
+                        .await?;
+                    !can_read
+                }
+                "Submission" => {
+                    let Some(aid) = assign_id else {
+                        return Err(Fallback("observer alert submission missing assignment_id"));
+                    };
+                    let scope = GroupScope {
+                        users: vec![UserId(observer_id)],
+                        courses: vec![CourseId(course_id)],
+                        ..GroupScope::default()
+                    };
+                    let mut perm = Perm::load(call, &scope).await?;
+                    coursework_facts::load(
+                        pool,
+                        &mut perm.facts,
+                        &CourseworkScope {
+                            assignments: vec![aid],
+                            submissions: vec![cid],
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    if !perm.facts.coursework.submissions.contains_key(&cid) {
+                        return Err(Fallback("observer alert missing Submission policy row"));
+                    }
+                    let can_read = perm
+                        .ask(|p| {
+                            p.grants(
+                                &p.facts.coursework.submissions[&cid],
+                                Some(UserId(observer_id)),
+                                "read",
+                            )
+                        })
+                        .await?;
+                    !can_read
+                }
+                "DiscussionTopic" => {
+                    let scope = GroupScope {
+                        users: vec![UserId(observer_id)],
+                        courses: vec![CourseId(course_id)],
+                        ..GroupScope::default()
+                    };
+                    let mut perm = Perm::load(call, &scope).await?;
+                    coursework_facts::load(
+                        pool,
+                        &mut perm.facts,
+                        &CourseworkScope {
+                            discussion_topics: vec![cid],
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    if !perm.facts.coursework.discussion_topics.contains_key(&cid) {
+                        return Err(Fallback("observer alert missing DiscussionTopic policy row"));
+                    }
+                    let can_read = perm
+                        .ask(|p| {
+                            p.grants(
+                                &p.facts.coursework.discussion_topics[&cid],
+                                Some(UserId(observer_id)),
+                                "read",
+                            )
+                        })
+                        .await?;
+                    !can_read
+                }
+                _ => return Err(Fallback("observer alert non-course context read policy")),
             };
             (Value::String(url), locked)
         }

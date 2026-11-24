@@ -16,6 +16,14 @@ CREATE TABLE users_snap.observer_alert_thresholds AS SELECT * FROM public.observ
 CREATE TABLE users_snap.observer_pairing_codes AS SELECT * FROM public.observer_pairing_codes;
 CREATE TABLE users_snap.notification_policies AS SELECT * FROM public.notification_policies;
 CREATE TABLE users_snap.access_tokens AS SELECT id, permanent_expires_at FROM public.access_tokens;
+CREATE TABLE users_snap.max_ids AS
+  SELECT COALESCE(MAX(id), 0) AS max_u FROM public.users;
+CREATE TABLE users_snap.max_pids AS
+  SELECT COALESCE(MAX(id), 0) AS max_p FROM public.pseudonyms;
+CREATE TABLE users_snap.max_ccids AS
+  SELECT COALESCE(MAX(id), 0) AS max_cc FROM public.communication_channels;
+CREATE TABLE users_snap.max_uaids AS
+  SELECT COALESCE(MAX(id), 0) AS max_ua FROM public.user_account_associations;
 CREATE TABLE users_snap.seqs AS
   SELECT 'user_preference_values_id_seq'::text AS s, last_value, is_called FROM public.user_preference_values_id_seq
   UNION ALL SELECT 'custom_data_id_seq', last_value, is_called FROM public.custom_data_id_seq
@@ -43,6 +51,10 @@ INSERT INTO public.observer_alerts SELECT * FROM users_snap.observer_alerts;
 INSERT INTO public.observer_alert_thresholds SELECT * FROM users_snap.observer_alert_thresholds;
 INSERT INTO public.observer_pairing_codes SELECT * FROM users_snap.observer_pairing_codes;
 INSERT INTO public.notification_policies SELECT * FROM users_snap.notification_policies;
+DELETE FROM public.user_account_associations WHERE id > (SELECT max_ua FROM users_snap.max_uaids);
+DELETE FROM public.communication_channels WHERE id > (SELECT max_cc FROM users_snap.max_ccids);
+DELETE FROM public.pseudonyms WHERE id > (SELECT max_p FROM users_snap.max_pids);
+DELETE FROM public.users WHERE id > (SELECT max_u FROM users_snap.max_ids);
 UPDATE public.users u
   SET name = s.name, short_name = s.short_name, sortable_name = s.sortable_name,
       time_zone = s.time_zone, locale = s.locale, preferences = s.preferences,

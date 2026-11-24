@@ -10,6 +10,7 @@
 //! `profile.rs`'s `/profile/communication`) are intentionally not re-registered here.
 
 mod custom_data;
+mod extra_actions;
 mod notifications;
 mod observers;
 mod pages;
@@ -64,7 +65,29 @@ pub fn routes() -> Router<AppState> {
             ported(put(prefs::set_new_user_tutorial_status)),
         )
         // ---- Core User & Profile APIs ----
-        .route("/api/v1/accounts/{account_id}/users", ported(get(profile_api::account_users_index)))
+        .route(
+            "/api/v1/accounts/{account_id}/users",
+            ported(
+                get(profile_api::account_users_index)
+                    .post(extra_actions::api_account_users_create),
+            ),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/self_registration",
+            ported(post(extra_actions::api_self_registration_create)),
+        )
+        .route(
+            "/api/v1/users/{id}/merge_into/{destination_user_id}",
+            ported(put(extra_actions::merge_into)),
+        )
+        .route(
+            "/api/v1/users/{id}/merge_into/accounts/{destination_account_id}/users/{destination_user_id}",
+            ported(put(extra_actions::merge_into_account)),
+        )
+        .route(
+            "/api/v1/users/{id}/split",
+            ported(post(extra_actions::split_user)),
+        )
         .route("/api/v1/users/mobile_sessions", ported(delete(profile_api::expire_mobile_sessions)))
         .route(
             "/api/v1/users/self/pandata_events_token",
@@ -198,9 +221,58 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/users/self/communication_channels/{communication_channel_id}/notification_preference_categories/{category}",
             ported(put(notifications::update_by_category_id)),
         )
-        // ---- HTML Pages ----
+        // ---- HTML Pages & Web Actions ----
         .route("/profile/content_shares", ported(get(pages::content_shares)))
         .route("/users/{user_id}/admin_merge", ported(get(pages::admin_merge)))
+        .route("/grades", ported(get(pages::grades)))
+        .route("/users/{user_id}/messages", ported(get(pages::user_messages)))
+        .route("/register", ported(get(pages::register_from_website)))
+        .route("/register_from_website", ported(get(pages::register_from_website)))
+        .route(
+            "/profile",
+            ported(get(extra_actions::profile_show_self).put(profile_api::profile_update)),
+        )
+        .route("/about/{id}", ported(get(extra_actions::profile_show_about)))
+        .route("/users", ported(post(extra_actions::web_users_create)))
+        .route(
+            "/accounts/{account_id}/users",
+            ported(post(extra_actions::web_account_users_create)),
+        )
+        .route("/users/{id}", ported(axum::routing::patch(profile_api::api_update)))
+        .route(
+            "/users/{user_id}/masquerade",
+            ported(
+                get(extra_actions::masquerade_get).post(extra_actions::masquerade_post),
+            ),
+        )
+        .route(
+            "/users/{user_id}/teacher_activity/course/{course_id}",
+            ported(get(extra_actions::teacher_activity_course)),
+        )
+        .route(
+            "/users/{user_id}/media_download",
+            ported(get(extra_actions::media_download)),
+        )
+        .route(
+            "/courses/{course_id}/invite_users",
+            ported(post(extra_actions::invite_users)),
+        )
+        .route(
+            "/courses/{course_id}/user_lists",
+            ported(post(profile_api::course_user_lists_create)),
+        )
+        .route(
+            "/courses/{course_id}/user_lists.json",
+            ported(post(profile_api::course_user_lists_create)),
+        )
+        .route(
+            "/accounts/{account_id}/user_lists",
+            ported(post(profile_api::account_user_lists_create)),
+        )
+        .route(
+            "/accounts/{account_id}/user_lists.json",
+            ported(post(profile_api::account_user_lists_create)),
+        )
 }
 
 pub(crate) type Outcome = Result<Response, Fallback>;

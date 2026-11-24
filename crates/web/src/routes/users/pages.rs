@@ -7,15 +7,16 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_db::users_rows as db;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
-use canvas_policy::facts::EnrollmentType;
-use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::facts::{EnrollmentType, Settings};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::Policy;
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::parse_local_id;
 use crate::AppState;
 use crate::api::Fallback;
-use crate::page::{self, AccountShell, Crumb, Page, Req, Shell, nav};
+use crate::page::{self, AccountShell, Crumb, Page, Req, Shell, assets, nav};
 use crate::policy_flags::PolicyFlags;
 
 pub async fn content_shares(State(app): State<AppState>, req: Request) -> Response {
@@ -28,6 +29,22 @@ pub async fn admin_merge(
     req: Request,
 ) -> Response {
     page::serve(app, req, move |r| admin_merge_page(r, user_id)).await
+}
+
+pub async fn grades(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, grades_page).await
+}
+
+pub async fn user_messages(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |r| user_messages_page(r, user_id)).await
+}
+
+pub async fn register_from_website(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, register_from_website_page).await
 }
 
 async fn content_shares_page(req: Req) -> Result<Response, Fallback> {
@@ -173,4 +190,337 @@ async fn admin_merge_page(req: Req, user_id_raw: String) -> Result<Response, Fal
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn enrollment_active_by_date(e: &db::GlobalGradeEnrollmentRow, now: NaiveDateTime) -> bool {
+    if e.workflow_state != "active" {
+        return false;
+    }
+    let is_student_or_obs = matches!(
+        e.r#type.as_str(),
+        "StudentEnrollment" | "StudentViewEnrollment" | "ObserverEnrollment"
+    );
+    if is_student_or_obs && e.course_workflow_state != "available" {
+        return false;
+    }
+    if let Some(s) = e.start_at && now < s {
+        return false;
+    }
+    if let Some(end) = e.end_at && now > end {
+        return false;
+    }
+    if e.restrict_enrollments_to_course_dates.unwrap_or(false) {
+        if let Some(s) = e.course_start_at && now < s {
+            return false;
+        }
+        if let Some(end) = e.course_conclude_at && now > end {
+            return false;
+        }
+    } else {
+        if let Some(s) = e.term_start_at && now < s {
+            return false;
+        }
+        if let Some(end) = e.term_end_at && now > end {
+            return false;
+        }
+    }
+    true
+}
+
+fn format_grade_percent(score: f64) -> String {
+    let rounded = (score * 100.0).round() / 100.0;
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        format!("{}%", rounded as i64)
+    } else {
+        let s = format!("{rounded:.2}");
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        format!("{trimmed}%")
+    }
+}
+
+/// `GET /grades` (`users#grades`, 38 check-suite reqs).
+async fn grades_page(req: Req) -> Result<Response, Fallback> {
+    if req.params.get("user_id").is_some_and(|s| !s.is_empty())
+        || req.params.get("course_id").is_some_and(|s| !s.is_empty())
+        || req.params.get("grading_period_id").is_some_and(|s| !s.is_empty())
+    {
+        return Err(Fallback("grades query params"));
+    }
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+
+    let all_enrolls = db::user_current_enrollments_for_grades(pool, me).await?;
+    let active_enrolls: Vec<&db::GlobalGradeEnrollmentRow> = all_enrolls
+        .iter()
+        .filter(|e| enrollment_active_by_date(e, now))
+        .collect();
+
+    // Check grading periods on any active course
+    let course_ids: Vec<i64> = active_enrolls.iter().map(|e| e.course_id).collect();
+    let term_ids: Vec<i64> = active_enrolls.iter().map(|e| e.term_id).collect();
+    if db::courses_with_active_grading_periods(pool, &course_ids, &term_ids).await? {
+        return Err(Fallback("grades with grading periods"));
+    }
+
+    // Group student, observer, and teacher enrollments matching GradesPresenter
+    let mut student_by_course: Vec<&db::GlobalGradeEnrollmentRow> = Vec::new();
+    let mut seen_student_courses: Vec<i64> = Vec::new();
+    let mut teacher_by_course: Vec<&db::GlobalGradeEnrollmentRow> = Vec::new();
+    let mut seen_teacher_courses: Vec<i64> = Vec::new();
+    let mut has_observer = false;
+
+    for e in &active_enrolls {
+        match e.r#type.as_str() {
+            "StudentEnrollment" | "StudentViewEnrollment" => {
+                if let Some(pos) = seen_student_courses.iter().position(|&c| c == e.course_id) {
+                    student_by_course[pos] = e;
+                } else {
+                    seen_student_courses.push(e.course_id);
+                    student_by_course.push(e);
+                }
+            }
+            "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment" => {
+                if let Some(pos) = seen_teacher_courses.iter().position(|&c| c == e.course_id) {
+                    teacher_by_course[pos] = e;
+                } else {
+                    seen_teacher_courses.push(e.course_id);
+                    teacher_by_course.push(e);
+                }
+            }
+            "ObserverEnrollment" if e.associated_user_id.is_some() => {
+                has_observer = true;
+            }
+            _ => {}
+        }
+    }
+    if has_observer {
+        return Err(Fallback("grades observer enrollments"));
+    }
+
+    let total_entries = student_by_course.len() + teacher_by_course.len();
+    if total_entries == 1 {
+        let single_cid = student_by_course
+            .first()
+            .or_else(|| teacher_by_course.first())
+            .unwrap()
+            .course_id;
+        return Ok(crate::redirect::found(&format!(
+            "{}/courses/{single_cid}/grades",
+            req.base_url()
+        )));
+    }
+
+    // Check restrict_quantitative_data on courses with scores
+    let rqd_flag = shell.flag(crate::page::Owner::Root, "restrict_quantitative_data");
+    for e in student_by_course.iter().chain(teacher_by_course.iter()) {
+        let cset = Settings::parse(e.course_settings.as_deref());
+        if rqd_flag && cset.truthy("restrict_quantitative_data") {
+            return Err(Fallback("grades restrict_quantitative_data"));
+        }
+    }
+
+    let email_img = assets::get()
+        .map_err(Fallback)?
+        .url_for("images/email.png")
+        .ok_or(Fallback("email.png asset"))?;
+
+    let mut content = String::from("<h1 class='screenreader-only'>Grades</h1>\n");
+    if !student_by_course.is_empty() {
+        content.push_str("<h2>Courses I&#39;m Taking</h2>\n<table class=\"course_details student_grades\">\n");
+        for e in &student_by_course {
+            let cset = Settings::parse(e.course_settings.as_deref());
+            let hide_final = cset.truthy("hide_final_grade");
+            let score = e.override_score.or(e.current_score);
+            let grade_str = if hide_final {
+                "--".to_string()
+            } else if let Some(s) = score {
+                format_grade_percent(s)
+            } else {
+                "no grade".to_string()
+            };
+            let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
+            content.push_str(&format!(
+                "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{cname}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"Send a Message to the Teacher\" class=\"no-hover\"><img alt=\"Send a Message to the Teacher\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">\n    </td>\n  </tr>\n",
+                e.course_id, e.user_id
+            ));
+        }
+        content.push_str("</table>\n");
+    }
+
+    if !teacher_by_course.is_empty() {
+        let tcids: Vec<i64> = teacher_by_course.iter().map(|e| e.course_id).collect();
+        let stats_rows = db::course_score_statistics_for_courses(pool, &tcids).await?;
+        let stats: std::collections::HashMap<i64, (Option<f64>, i32)> = stats_rows
+            .into_iter()
+            .map(|r| (r.course_id, (r.average, r.count.unwrap_or(0))))
+            .collect();
+        content.push_str("<h2 style=\"margin-top: 20px;\">Courses I&#39;m Teaching</h2>\n<table class=\"course_details teacher_grades\">\n");
+        for e in &teacher_by_course {
+            let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
+            let (avg, cnt) = stats.get(&e.course_id).copied().unwrap_or((None, 0));
+            let percent_html = if let Some(a) = avg {
+                let label = if cnt == 1 {
+                    "average for 1 student".to_string()
+                } else {
+                    format!("average for {cnt} students")
+                };
+                format!(
+                    "{:.2}%\n        <div style=\"font-size: 0.6em; font-weight: normal;\">{label}</div>",
+                    a
+                )
+            } else {
+                "<span style=\"font-weight: normal; font-size: 0.9em;\">no grades</span>".to_string()
+            };
+            let report_html = if cnt > 0 {
+                format!(
+                    "<a href=\"{}/users/{me}/teacher_activity/course/{}\">Student Interactions Report</a>",
+                    req.base_url(),
+                    e.course_id
+                )
+            } else {
+                String::new()
+            };
+            content.push_str(&format!(
+                "  <tr>\n    <td class=\"course\" style=\"vertical-align: middle;\"><a href=\"/courses/{}/grades\">{cname}</a></td>\n    <td class=\"percent\">\n      {percent_html}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"Send a Message to the Teacher\" class=\"no-hover\"><img alt=\"Send a Message to the Teacher\" src=\"{email_img}\" /></a></td>\n    <td class=\"report\">\n      {report_html}\n    </td>\n  </tr>\n",
+                e.course_id
+            ));
+        }
+        content.push_str("</table>\n");
+    }
+
+    // Check view_statistics right for user crumb link
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
+        courses: vec![],
+        ..GroupScope::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let can_view_stats = flags
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            p.grants(&p.facts.users[&UserId(me)], Some(UserId(me)), "view_statistics")
+        })
+        .await?;
+
+    let short_name = shell.user.short_name().to_string();
+    let user_crumb = if can_view_stats {
+        Crumb::link(short_name, format!("{}/users/{me}", req.base_url()))
+    } else {
+        Crumb::text(short_name)
+    };
+    let mut env = Map::new();
+    env.insert(
+        "grades_for_student_url".into(),
+        json!(format!("{}/grades_for_student", req.base_url())),
+    );
+    let page = Page {
+        title: Some("Grades".into()),
+        js_bundles: vec!["user_grades"],
+        css_bundles: vec!["user_grades"],
+        env,
+        crumbs: vec![user_crumb, Crumb::link("Grades", "/grades")],
+        content,
+        right_side: Some(String::new()),
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+/// `GET /users/:user_id/messages` (`messages#index`, 11 check-suite reqs).
+async fn user_messages_page(req: Req, user_id_raw: String) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let target_id = parse_local_id(&user_id_raw)?;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id)],
+        ..GroupScope::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let can_read_messages = flags
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            p.grants(p.account(AccountId(shell.site_admin)), Some(UserId(me)), "read_messages")
+        })
+        .await?;
+    if !can_read_messages {
+        return Err(Fallback("messages#index unauthorized"));
+    }
+
+    let Some(target) = db::find_user(pool, target_id).await? else {
+        return Err(Fallback("messages#index user not found"));
+    };
+    if db::user_messages_count(pool, target_id).await? > 0 {
+        return Err(Fallback("messages#index non-empty message list"));
+    }
+
+    let user_name = html_escape(target.name.as_deref().unwrap_or(""));
+    let content = format!(
+        "<div id=\"messages_mount_point\" data-user-name=\"{user_name}\"></div>\n"
+    );
+    let page = Page {
+        title: Some("Messages".into()),
+        css_bundles: vec!["messages"],
+        crumbs: vec![Crumb::text("Messages")],
+        instui_topnav: true,
+        context_asset: Some(format!("user_{target_id}")),
+        content,
+        ..Page::default()
+    };
+    let _ = CourseId(0);
+    page::render(&req, &shell, page).await
+}
+
+/// `GET /register` & `GET /register_from_website` (`users#new`, 8 check-suite reqs).
+async fn register_from_website_page(req: Req) -> Result<Response, Fallback> {
+    if req.ctx.login.is_some() {
+        let mut resp = crate::redirect::found(&format!("{}/", req.base_url()));
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+        return Ok(resp);
+    }
+    Err(Fallback("users#new anonymous registration form"))
 }

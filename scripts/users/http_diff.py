@@ -75,7 +75,11 @@ read_cases = [
     ("admin_token", f"/api/v1/accounts/self/users?sort=email&include[]=email&include[]=uuid"),
     ("admin_token", f"/api/v1/accounts/self/users?enrollment_type=student"),
     ("admin_token", f"/api/v1/accounts/self/users?uuids[]={s['student_uuid']}"),
+    ("admin_token", f"/api/v1/accounts/self/users?search_term=Bob"),
+    ("admin_token", f"/api/v1/accounts/self/users?search_term=student@example.com"),
     ("student_token", f"/api/v1/accounts/self/users"),
+    ("student_pseudonym_id", "/register"),
+    ("student_pseudonym_id", "/register_from_website"),
     # User show & profile & avatars
     ("student_token", "/api/v1/users/self"),
     ("admin_token", f"/api/v1/users/{s['student_id']}?include[]=uuid&include[]=last_login"),
@@ -164,6 +168,18 @@ write_cases = [
      "student_token", {"notification_preferences": {"new_announcement": {"frequency": "never"}}}, "application/json", None),
     ("POST", "/api/v1/users/self/pandata_events_token", "student_token", {"app_key": "x"}, None, None),
     ("DELETE", f"/api/v1/users/{s['student_id']}/sessions", "admin_token", None, None, None),
+    ("DELETE", "/api/v1/users/mobile_sessions", "student_token", None, None, None),
+    ("PUT", f"/api/v1/users/{s['student_id']}", "admin_token", {"user": {"pronouns": "They/Them"}}, "application/json", None),
+    ("POST", "/api/v1/accounts/self/users", "admin_token",
+     {"user": {"name": "New Admin User", "skip_registration": True}, "pseudonym": {"unique_id": "newadmin@example.com"}, "communication_channel": {"skip_confirmation": True}},
+     "application/json", {"id", "uuid", "created_at"}),
+    ("POST", f"/courses/{s['course_id']}/user_lists.json", "teacher_pseudonym_id",
+     {"user_list": "student@example.com, nonexistent@example.com", "search_type": "email"}, None, None),
+    ("POST", f"/accounts/{s['account_id']}/user_lists.json", "admin_pseudonym_id",
+     {"user_list": "student@example.com", "search_type": "email"}, None, None),
+    ("POST", "/api/v1/users/self/split", "admin_token", None, None, None),
+    ("PUT", f"/api/v1/users/{s['student_id']}/merge_into/{s['student2_id']}", "student_token", None, None, None),
+    ("PUT", "/profile", "student_pseudonym_id", {"privacy_notice": "1"}, None, None),
 ]
 
 read_same = read_diff = 0
