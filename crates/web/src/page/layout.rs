@@ -133,7 +133,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
 
     // bundles: the action's, then the layout's
     let mut bundles: Vec<&str> = vec![];
-    for b in page.js_bundles.iter().copied().chain(["navigation_header"]).chain(top_nav.then_some("top_navigation_tools")) {
+    for b in page
+        .js_bundles
+        .iter()
+        .copied()
+        .chain((!page.no_headers).then_some("navigation_header"))
+        .chain(top_nav.then_some("top_navigation_tools"))
+    {
         if !bundles.contains(&b) {
             bundles.push(b);
         }
@@ -179,6 +185,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     }
     if js_env.get("WIKI_PAGE").is_some_and(|v| !v.is_null()) {
         body.push("pages".into());
+    }
+    if page.no_headers {
+        body.push("no-headers".into());
     }
     body.push(page.active_tab.unwrap_or_default().to_string());
     if shell.flag(Owner::User, "underline_all_links") {
@@ -234,6 +243,10 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 }))),
                 env => Tpl::from_safe_string(json_for_html(&js_env)),
                 handlebars_index => Tpl::from_safe_string(a.handlebars_index.clone()),
+                remotes => Tpl::from_safe_string(
+                    page.remotes.as_ref().map(json_for_html).unwrap_or_else(|| "{}".into())
+                ),
+                no_headers => page.no_headers,
                 head_scripts,
                 entries,
                 preloads,

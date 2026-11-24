@@ -25,6 +25,7 @@ use axum::response::{IntoResponse, Response};
 use serde_json::{Map, Value};
 
 pub use context::{AccountShell, CourseShell};
+pub use env::stringify_ids;
 pub use nav::{Crumb, Tab};
 pub use shell::{Owner, Shell};
 pub(crate) use shell::english_only;
@@ -131,6 +132,11 @@ pub struct Page {
     /// `@collapse_course_menu`: starts with the course nav collapsed (omits
     /// `course-menu-expanded`, hides `#left-side`, switches toggle label to "Show ...").
     pub collapse_course_menu: bool,
+    /// `@headers = false`: omits global nav (`nav_header.html`), `navigation_header`
+    /// JS bundle, and `.ic-Layout-watermark`, and adds `no-headers` to `<body>`.
+    pub no_headers: bool,
+    /// `remote_env(...)`: printed as `REMOTES = ...;` in `<head>` (defaults to `{}`).
+    pub remotes: Option<Value>,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't
