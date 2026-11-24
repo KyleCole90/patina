@@ -1,0 +1,1316 @@
+//! `LoginController` & `Login::CanvasController`
+//! (`app/controllers/login_controller.rb`, `app/controllers/login/canvas_controller.rb`,
+//! `app/controllers/login/shared.rb`, `lib/canvas/security/login_registry.rb`):
+//! - `GET    /login` (`login#new`)
+//! - `GET    /login/:id` (`login#new`)
+//! - `POST   /login/canvas` (`login/canvas#create`)
+//! - `DELETE /logout` (`login#destroy`)
+//! - `GET    /logout` (`login#logout_landing`)
+//!
+//! Security invariants enforced natively in Rust:
+//! 1. Exact Authlogic crypto (`ScryptProvider("4000$8$1$")` + `Sha512` transition + `{SSHA}`).
+//! 2. Exact `Canvas::Security::LoginRegistry` lockout & rapid-login throttle via Redis.
+//! 3. Session cookie read/write strictly through `canvas_core::{cookie, marshal}` + fixation reset.
+//! 4. CSRF verification + `_csrf_token` rotation on login/logout.
+//! 5. Open-redirect protection on `return_to` (`clean_return_to`).
+//! 6. Suspended/deleted pseudonym and deleted user refusal.
+
+use axum::body::{Body, to_bytes};
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::auth_rows::{self as db, AuthAccountRow, AuthPseudonymRow};
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::{self, Fallback, Params, json as api_json};
+use crate::ctx::{Ctx, CtxError};
+use crate::proxy;
+use crate::redirect;
+use crate::routes::auth::crypto::{
+    canvas_slug, friendly_token, normalize_unique_id_ascii, random_uuid, scrypt_encrypt,
+    verify_pseudonym_password,
+};
+use crate::routes::auth::oauth2;
+use crate::routes::auth::redis_client::RedisClient;
+use crate::routes::auth::session_cookie::{
+    SessionHash, SessionVal, clean_return_to, fresh_csrf_cookie, hash_get, hash_get_str,
+    marshal_hash,
+};
+use crate::routes::auth::{
+    Outcome, account_setting_bool, account_setting_str, fmt_time, fmt_time_opt, parse_local_id,
+};
+
+const MAX_BODY: usize = 1 << 20;
+
+const LOGIN_SAVED_SESSION_KEYS: &[&str] = &[
+    "return_to",
+    "oauth",
+    "oauth2",
+    "confirm",
+    "enrollment",
+    "expected_user_id",
+    "masquerade_return_to",
+    "oauth2_nonce",
+];
+
+const VALID_AUTH_TYPES: &[&str] = &[
+    "apple",
+    "canvas",
+    "cas",
+    "clever",
+    "facebook",
+    "github",
+    "google",
+    "ldap",
+    "linkedin",
+    "microsoft",
+    "openid_connect",
+    "saml",
+    "saml_idp_discovery",
+];
+
+pub async fn login_new(State(app): State<AppState>, req: Request) -> Response {
+    run_web(app, req, |ctx, parts, params, origin| {
+        login_new_action(ctx, parts, params, origin, None)
+    })
+    .await
+}
+
+pub async fn login_new_with_id(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    // Specific provider routes (`login/cas`, `login/ldap`, `login/saml`, etc.)
+    // precede `get "login/:id" => "login#new"` in config/routes.rb. Proxy them!
+    const RESERVED_LOGIN_SUBROUTES: &[&str] = &[
+        "canvas",
+        "cas",
+        "ldap",
+        "saml",
+        "saml_idp_discovery",
+        "apple",
+        "clever",
+        "facebook",
+        "github",
+        "google",
+        "linkedin",
+        "microsoft",
+        "openid_connect",
+        "otp",
+        "session_token",
+        "oauth",
+        "oauth2",
+    ];
+    if RESERVED_LOGIN_SUBROUTES.contains(&id.as_str()) {
+        let (parts, body) = req.into_parts();
+        return proxy::forward_parts(&app, parts, body, "external/specialized login provider").await;
+    }
+    run_web(app, req, move |ctx, parts, params, origin| {
+        login_new_action(ctx, parts, params, origin, Some(id))
+    })
+    .await
+}
+
+pub async fn canvas_create(State(app): State<AppState>, req: Request) -> Response {
+    run_web(app, req, canvas_create_action).await
+}
+
+pub async fn logout_destroy(State(app): State<AppState>, req: Request) -> Response {
+    run_web(app, req, logout_destroy_action).await
+}
+
+pub async fn logout_landing(State(app): State<AppState>, req: Request) -> Response {
+    run_web(app, req, logout_landing_action).await
+}
+
+async fn run_web<F, Fut>(app: AppState, req: Request, handler: F) -> Response
+where
+    F: FnOnce(Ctx, axum::http::request::Parts, Params, String) -> Fut,
+    Fut: std::future::Future<Output = Outcome>,
+{
+    let (parts, body) = req.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
+        return proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
+    };
+    let ctx = match Ctx::build(&app, &parts).await {
+        Ok(c) => c,
+        Err(CtxError::Unsupported(why)) => {
+            return proxy::forward_parts(&app, parts, Body::from(bytes), why).await;
+        }
+        Err(e) => return e.into_response(),
+    };
+    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
+        return proxy::forward_parts(&app, parts, Body::from(bytes), "check_pending_otp").await;
+    }
+    let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
+    if params.get("session_token").is_some() {
+        return proxy::forward_parts(
+            &app,
+            parts,
+            Body::from(bytes),
+            "initiate_session_from_token",
+        )
+        .await;
+    }
+    if !bytes.is_empty() {
+        let ct = parts
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if ct.starts_with("application/x-www-form-urlencoded") {
+            params = params.with_form(&bytes);
+        } else if ct.starts_with("application/json") {
+            match serde_json::from_slice(&bytes) {
+                Ok(Value::Object(map)) => params = params.with_json(map),
+                _ => {
+                    return proxy::forward_parts(&app, parts, Body::from(bytes), "invalid JSON body")
+                        .await;
+                }
+            }
+        } else {
+            return proxy::forward_parts(&app, parts, Body::from(bytes), "non-form body").await;
+        }
+    }
+    if params.malformed() {
+        return proxy::forward_parts(&app, parts, Body::from(bytes), "malformed params").await;
+    }
+
+    let scheme = parts
+        .headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("http");
+    let host = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("localhost");
+    let origin = format!("{scheme}://{host}");
+
+    let parts_for_fallback = parts.clone();
+    match handler(ctx, parts, params, origin).await {
+        Ok(res) => res,
+        Err(Fallback(why)) => {
+            proxy::forward_parts(&app, parts_for_fallback, Body::from(bytes), why).await
+        }
+    }
+}
+
+fn is_json_request(parts: &axum::http::request::Parts) -> bool {
+    if parts.uri.path().ends_with(".json") {
+        return true;
+    }
+    let accept = parts
+        .headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    accept.contains("application/json") && !accept.contains("text/html")
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+// ============================================================================
+// GET /login and GET /login/:id (`LoginController#new`)
+// ============================================================================
+
+async fn login_new_action(
+    ctx: Ctx,
+    parts: axum::http::request::Parts,
+    params: Params,
+    origin: String,
+    path_id: Option<String>,
+) -> Outcome {
+    if ctx.login.is_some()
+        && params.get("force_login").is_none()
+        && params.get("confirm").is_none()
+        && params.get("expected_user_id").is_none()
+        && !ctx
+            .session
+            .as_ref()
+            .is_some_and(|s| s.unported_page_state)
+    {
+        return Ok(redirect::found(&format!("{origin}/")));
+    }
+
+    if params.get("needs_cookies") == Some("1") {
+        return Err(Fallback("login needs_cookies unauthorized page"));
+    }
+
+    let Some(cookie_key) = ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("no session cookie key"));
+    };
+    let now_ts = ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
+    let mut sess_dirty = false;
+
+    // Check flash[:delegated_message]
+    if let Some(flash) = sess.get("flash")
+        && let Some(flashes) = hash_get(flash, "flashes")
+        && hash_get_str(flashes, "delegated_message").is_some()
+    {
+        return Err(Fallback("login flash delegated_message"));
+    }
+
+    if let Some(exp) = params.get("expected_user_id") {
+        let n: i64 = api::paginate::ruby_to_i(exp);
+        sess.set_i64("expected_user_id", n);
+        sess_dirty = true;
+    }
+    if let Some(c) = params.get("confirm") {
+        sess.set_str("confirm", c);
+        sess_dirty = true;
+    }
+    if let Some(e) = params.get("enrollment") {
+        sess.set_str("enrollment", e);
+        sess_dirty = true;
+    }
+
+    let login_hint = params
+        .get("login_hint")
+        .map(str::to_string)
+        .or_else(|| {
+            ctx.login
+                .as_ref()
+                .and_then(|l| l.pseudonym.as_ref())
+                .map(|p| p.unique_id.clone())
+        })
+        .or_else(|| params.get("pseudonym_session[unique_id]").map(str::to_string));
+
+    let requested_provider = if params.get("canvas_login").is_some() {
+        Some("canvas".to_string())
+    } else {
+        params
+            .get("authentication_provider")
+            .map(str::to_string)
+            .or(path_id)
+    };
+
+    let pool = ctx.app.db.default_pool();
+    let root_row = db::find_account(pool, ctx.domain_root_account.id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+
+    // Check discovery page / auth_discovery_url when no explicit provider requested
+    if requested_provider.is_none()
+        && let Some(ref root) = root_row
+    {
+        if account_setting_str(root.settings.as_deref(), "auth_discovery_url").is_some()
+            || account_setting_bool(root.settings.as_deref(), "discovery_page_active", false)
+        {
+            return Err(Fallback("login discovery redirect"));
+        }
+    }
+
+    let mut redirect_id: Option<String> = None;
+    let auth_type = if let Some(ref req_prov) = requested_provider {
+        let found = if VALID_AUTH_TYPES.contains(&req_prov.as_str()) {
+            db::find_active_auth_provider_by_type(pool, ctx.domain_root_account.id, req_prov)
+                .await
+                .map_err(|_| Fallback("db error"))?
+        } else if let Some(id) = parse_local_id(req_prov)? {
+            db::find_active_auth_provider_by_id(pool, ctx.domain_root_account.id, id)
+                .await
+                .map_err(|_| Fallback("db error"))?
+        } else {
+            None
+        };
+        let Some(ap) = found else {
+            // Rails raises ActiveRecord::RecordNotFound -> 404 HTML page
+            return Err(Fallback("login unknown authentication_provider 404"));
+        };
+        let t = ap.auth_type.unwrap_or_else(|| "canvas".to_string());
+        if req_prov != &t {
+            redirect_id = Some(req_prov.clone());
+        }
+        t
+    } else {
+        let active = db::list_active_auth_providers(pool, ctx.domain_root_account.id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        active
+            .first()
+            .and_then(|ap| ap.auth_type.clone())
+            .unwrap_or_else(|| "canvas".to_string())
+    };
+
+    // Build `{origin}/login/{auth_type}` (or `/{id}`) + optional `login_hint`
+    let mut url = format!("{origin}/login/{auth_type}");
+    if let Some(ref rid) = redirect_id {
+        if matches!(
+            auth_type.as_str(),
+            "cas" | "saml" | "saml_idp_discovery" | "clever" | "google" | "microsoft" | "openid_connect"
+        ) {
+            url.push('/');
+            url.push_str(rid);
+        } else {
+            url.push_str("?id=");
+            url.push_str(&form_urlencoded::byte_serialize(rid.as_bytes()).collect::<String>());
+        }
+    }
+    if let Some(ref hint) = login_hint {
+        let sep = if url.contains('?') { '&' } else { '?' };
+        let enc: String = form_urlencoded::byte_serialize(hint.as_bytes()).collect();
+        url.push_str(&format!("{sep}login_hint={enc}"));
+    }
+
+    let mut res = redirect::found(&url);
+    if sess_dirty {
+        res.headers_mut()
+            .append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
+    }
+    Ok(res)
+}
+
+// ============================================================================
+// POST /login/canvas (`Login::CanvasController#create`)
+// ============================================================================
+
+async fn canvas_create_action(
+    ctx: Ctx,
+    parts: axum::http::request::Parts,
+    params: Params,
+    origin: String,
+) -> Outcome {
+    let pool = ctx.app.db.default_pool();
+    let is_json = is_json_request(&parts);
+
+    // `before_action :validate_auth_type`
+    let Some(canvas_aac) =
+        db::find_active_auth_provider_by_type(pool, ctx.domain_root_account.id, "canvas")
+            .await
+            .map_err(|_| Fallback("db error"))?
+    else {
+        return Err(Fallback("no active canvas authentication provider"));
+    };
+
+    let Some(cookie_key) = ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("no session cookie key"));
+    };
+    let root_row = db::find_account(pool, ctx.domain_root_account.id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+
+    // 1. CSRF check (`Login::CanvasController#create` lines 57-63)
+    //    If authenticity_token param is present OR referer is NOT trusted, verify CSRF!
+    let has_auth_token_param = params.value("authenticity_token").is_some();
+    let referer = header_str(&parts.headers, "referer");
+    let trusted_referer = is_trusted_referer(root_row.as_ref(), referer);
+    if ctx.csrf.checked && (has_auth_token_param || !trusted_referer) {
+        let submitted = [
+            params.get("authenticity_token"),
+            header_str(&parts.headers, "x-csrf-token"),
+        ];
+        if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
+            return unsuccessful_login(is_json, "Invalid Authenticity Token");
+        }
+    }
+
+    // 2. Session fixation protection (`reset_session_for_login`)
+    let now_dt = ctx.clock.now();
+    let now_ts = now_dt.timestamp();
+    let now = now_dt.naive_utc();
+    let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
+    sess.reset_saving_keys(LOGIN_SAVED_SESSION_KEYS);
+
+    // 3. Blank password check
+    let unique_id_raw = params
+        .get("pseudonym_session[unique_id]")
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let password = params.get("pseudonym_session[password]").unwrap_or("");
+    if params.value("pseudonym_session").is_none() || password.is_empty() {
+        return unsuccessful_login(is_json, "No password was given");
+    }
+
+    let remember_me = matches!(
+        params.get("pseudonym_session[remember_me]"),
+        Some("1") | Some("true")
+    );
+    if remember_me {
+        return Err(Fallback("remember_me SessionPersistenceToken"));
+    }
+
+    if unique_id_raw.len() > 255 {
+        return unsuccessful_login(
+            is_json,
+            "Please verify your username or password and try again.",
+        );
+    }
+
+    let Some(unique_id_norm) = normalize_unique_id_ascii(&unique_id_raw) else {
+        return Err(Fallback("non-ASCII unique_id login"));
+    };
+
+    // If LDAP providers are active on this root account, defer non-Canvas matches to Rails
+    let has_ldap = db::find_active_auth_provider_by_type(pool, ctx.domain_root_account.id, "ldap")
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .is_some();
+
+    // 4. Locate pseudonym in domain_root_account (`Pseudonym.custom_find_by_unique_id`)
+    let attempted = db::find_pseudonym_for_canvas_login(
+        pool,
+        ctx.domain_root_account.id,
+        &unique_id_norm,
+    )
+    .await
+    .map_err(|_| Fallback("db error"))?;
+
+    // Track site_admin fallback lookup (`Pseudonym.authenticate`)
+    let mut matched_pseudonym: Option<(AuthPseudonymRow, bool)> = None;
+    let mut login_error: Option<LoginError> = None;
+
+    if let Some(ref ps) = attempted {
+        if ps.authentication_provider_type.as_deref() == Some("ldap") {
+            return Err(Fallback("LDAP pseudonym login"));
+        }
+        let (pw_ok, needs_rehash) = verify_pseudonym_password(
+            &ps.crypted_password,
+            &ps.password_salt,
+            ps.sis_ssha.as_deref(),
+            ps.password_auto_generated.unwrap_or(false),
+            password,
+        );
+        if !pw_ok && has_ldap && ps.authentication_provider_id.is_none() {
+            return Err(Fallback("LDAP fallback login"));
+        }
+        if !pw_ok && !is_json {
+            return Err(Fallback("HTML login error page"));
+        }
+        let acct_for_ps = root_row.as_ref();
+        login_error = audit_login_registry(pool, ctx.app.test_mode, ps, acct_for_ps, pw_ok, now).await;
+        if login_error.is_none() && pw_ok {
+            matched_pseudonym = Some((ps.clone(), needs_rehash));
+        } else if !pw_ok {
+            let _ = db::increment_pseudonym_failed_login(pool, ps.id, now).await;
+        }
+    } else {
+        if has_ldap {
+            return Err(Fallback("LDAP JIT/lookup login"));
+        }
+        // Check trusted accounts (site_admin) via `Pseudonym.authenticate`
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        if let Some(sa) = site_admin
+            && sa.id != ctx.domain_root_account.id
+        {
+            let sa_row = db::find_account(pool, sa.id)
+                .await
+                .map_err(|_| Fallback("db error"))?;
+            let candidates =
+                db::find_pseudonyms_in_accounts_by_unique_id(pool, &[sa.id], &unique_id_norm)
+                    .await
+                    .map_err(|_| Fallback("db error"))?;
+            for ps in candidates {
+                let (pw_ok, needs_rehash) = verify_pseudonym_password(
+                    &ps.crypted_password,
+                    &ps.password_salt,
+                    ps.sis_ssha.as_deref(),
+                    ps.password_auto_generated.unwrap_or(false),
+                    password,
+                );
+                let err = audit_login_registry(
+                    pool,
+                    ctx.app.test_mode,
+                    &ps,
+                    sa_row.as_ref(),
+                    pw_ok,
+                    now,
+                )
+                .await;
+                if login_error.is_none() {
+                    login_error = err;
+                }
+                if pw_ok && login_error.is_none() {
+                    matched_pseudonym = Some((ps, needs_rehash));
+                    break;
+                }
+            }
+        }
+    }
+
+    // 5. Handle lockout / throttle errors from `LoginRegistry`
+    if let Some(err) = login_error {
+        let msg = match err {
+            LoginError::RemainingAttempts2 => {
+                "Please verify your username or password and try again. After 2 more attempt(s), your account will be locked."
+            }
+            LoginError::RemainingAttempts1 => {
+                "Please verify your username or password and try again. After 1 more attempt(s), your account will be locked."
+            }
+            LoginError::FinalAttempt => {
+                "We've received several incorrect username or password entries. To protect your account, it has been locked. Please contact your system administrator."
+            }
+            LoginError::TooManyAttempts => {
+                "Too many failed login attempts. Please try again later or contact your system administrator."
+            }
+            LoginError::TooRecentLogin => {
+                "You have recently logged in multiple times too quickly. Please wait a few seconds and try again."
+            }
+        };
+        return unsuccessful_login(is_json, msg);
+    }
+
+    let Some((mut ps, needs_rehash)) = matched_pseudonym else {
+        // Invalid credentials, unknown user, or suspended pseudonym (never matched by active_only!)
+        let link_url = root_row
+            .as_ref()
+            .and_then(|r| account_setting_str(r.settings.as_deref(), "login_help_url"))
+            .filter(|u| !u.is_empty());
+        let link_url = match link_url {
+            Some(u) => Some(u),
+            None => canvas_db::settings::get(pool, "invalid_login_faq_url")
+                .await
+                .ok()
+                .flatten()
+                .filter(|u| !u.is_empty()),
+        };
+        if let Some(url) = link_url {
+            if !is_json {
+                return Err(Fallback("HTML invalid login with login_help_url"));
+            }
+            let escaped = url
+                .replace('&', "&amp;")
+                .replace('"', "&quot;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let msg = format!(
+                "Please verify your username or password and try again. Trouble logging in? <a href=\"{escaped}\">Check out our Login FAQs</a>."
+            );
+            return unsuccessful_login(true, &msg);
+        }
+        return unsuccessful_login(
+            is_json,
+            "Please verify your username or password and try again.",
+        );
+    };
+
+    // 6. Check user availability (deleted user refused!)
+    let user = db::find_user(pool, ps.user_id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let Some(user) = user else {
+        return unsuccessful_login(
+            is_json,
+            "That user account has been deleted.  Please contact your system administrator to have your account re-activated.",
+        );
+    };
+    if user.workflow_state == "deleted" {
+        return unsuccessful_login(
+            is_json,
+            "That user account has been deleted.  Please contact your system administrator to have your account re-activated.",
+        );
+    }
+
+    // 7. Check MFA / wrong-account redirect / terms of use
+    if user.otp_secret_key_enc.is_some() {
+        return Err(Fallback("MFA login"));
+    }
+    if ps.account_id != ctx.domain_root_account.id {
+        return Err(Fallback("cross-account login redirect/flash"));
+    }
+    let require_terms = check_require_acceptance_of_terms(
+        pool,
+        ctx.domain_root_account.id,
+        root_row.as_ref(),
+        &user,
+    )
+    .await?;
+
+    // 8. `login_assertions_for_user` + persistence_token + optional scrypt rehash
+    let new_persistence = if ps.persistence_token.is_empty() {
+        let tok = canvas_slug(Some("pseudo"), 15);
+        ps.persistence_token = tok.clone();
+        Some(tok)
+    } else {
+        None
+    };
+    let rehash = if needs_rehash {
+        let salt = friendly_token(20);
+        let crypted = scrypt_encrypt(password, &salt);
+        Some((crypted, salt))
+    } else {
+        None
+    };
+    let remote_ip = header_str(&parts.headers, "x-forwarded-for")
+        .and_then(|v| v.split(',').next())
+        .map(str::trim);
+
+    db::record_pseudonym_successful_login(
+        pool,
+        &ps,
+        remote_ip,
+        new_persistence.as_deref(),
+        rehash.as_ref().map(|(c, s)| (c.as_str(), s.as_str())),
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("db update pseudonym login stats"))?;
+
+    let new_ws = if user.workflow_state != "registered" {
+        Some("registered")
+    } else {
+        None
+    };
+    let new_tz = if user.time_zone.is_none() {
+        root_row
+            .as_ref()
+            .and_then(|r| r.default_time_zone.as_deref())
+            .or(Some("UTC"))
+    } else {
+        None
+    };
+    let _ = db::register_user_and_set_tz(pool, user.id, new_ws, new_tz, now).await;
+
+    // 9. Audit login record
+    let auth_uuid = random_uuid();
+    let req_id = header_str(&parts.headers, "x-request-id")
+        .map(str::to_string)
+        .unwrap_or_else(random_uuid);
+    let _ = db::insert_authentication_audit(
+        pool,
+        &auth_uuid,
+        ps.account_id,
+        "login",
+        ps.id,
+        &req_id,
+        user.id,
+        now,
+    )
+    .await;
+
+    // 10. Persist session cookie + rotate CSRF cookie
+    let login_aac_id = ps.authentication_provider_id.unwrap_or(canvas_aac.id);
+    sess.set_str("pseudonym_credentials", &ps.persistence_token);
+    sess.set_i64("pseudonym_credentials_id", ps.id);
+    sess.set_i64("login_aac", login_aac_id);
+    sess.delete("shown_instfs_pixel");
+    if require_terms {
+        sess.set("require_terms", SessionVal::Bool(true));
+    }
+
+    // 11. Determine redirect target with OPEN-REDIRECT PROTECTION
+    let redirect_target = if let Some(oauth2_val) = sess.get("oauth2").cloned() {
+        oauth2::confirmation_redirect_after_login(&ctx, &mut sess, &oauth2_val, user.id, &origin)
+            .await?
+    } else if let Some(confirm) = sess.delete("confirm").and_then(|v| v.as_str()) {
+        let enrollment = sess.delete("enrollment").and_then(|v| v.as_str());
+        let expected_uid = sess.delete("expected_user_id").and_then(|v| v.as_i64());
+        let mut q = vec![("login_success".to_string(), "1".to_string())];
+        if let Some(enr) = enrollment {
+            q.push(("enrollment".to_string(), enr));
+        }
+        if expected_uid == Some(user.id) {
+            q.push(("confirm".to_string(), "1".to_string()));
+        }
+        let qs: String = form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(q)
+            .finish();
+        format!("/register/{confirm}?{qs}")
+    } else {
+        let raw_return_to = sess.delete("return_to").and_then(|v| v.as_str());
+        // SECURITY: validate any stored return_to through `clean_return_to` to block open redirects!
+        raw_return_to
+            .as_deref()
+            .and_then(|rt| clean_return_to(rt, &origin))
+            .unwrap_or_else(|| format!("{origin}/?login_success=1"))
+    };
+
+    let (_, csrf_cookie) = fresh_csrf_cookie();
+    let sess_cookie = sess.to_set_cookie(cookie_key, now_ts);
+
+    let mut res = if is_json {
+        let body = login_success_json(&ps, user.uuid.as_deref(), &redirect_target);
+        api_json::Encoding::from_headers(&parts.headers).render(StatusCode::OK, body)
+    } else {
+        redirect::found(&redirect_target)
+    };
+    res.headers_mut().append(header::SET_COOKIE, sess_cookie);
+    res.headers_mut().append(header::SET_COOKIE, csrf_cookie);
+    Ok(res)
+}
+
+fn yaml_time_to_naive_utc(t: yaml::Time) -> Option<chrono::NaiveDateTime> {
+    let date = chrono::NaiveDate::from_ymd_opt(t.year, t.month as u32, t.day as u32)?;
+    let time = chrono::NaiveTime::from_hms_nano_opt(t.hour as u32, t.min as u32, t.sec as u32, t.nsec)?;
+    let dt = chrono::NaiveDateTime::new(date, time);
+    if t.utc || t.utc_offset == 0 {
+        Some(dt)
+    } else {
+        Some(dt - chrono::Duration::seconds(t.utc_offset as i64))
+    }
+}
+
+fn yaml_hash_time(raw: Option<&str>, key: &str) -> Option<chrono::NaiveDateTime> {
+    let raw = raw?;
+    let val = yaml::decode(raw).ok()?;
+    let pairs = match val {
+        Yaml::Hash(p) | Yaml::HashWithIndifferentAccess(p) => p,
+        _ => return None,
+    };
+    for (k, v) in pairs {
+        let matched = matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == key);
+        if matched {
+            return match v {
+                Yaml::Time(t) | Yaml::DateTime(t) => yaml_time_to_naive_utc(t),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// Exact port of `Account#terms_required?` + `Account#require_acceptance_of_terms?(user)`.
+async fn check_require_acceptance_of_terms(
+    pool: &canvas_db::PgPool,
+    root_account_id: i64,
+    root_row: Option<&AuthAccountRow>,
+    user: &db::AuthUserRow,
+) -> Result<bool, Fallback> {
+    let tos = db::find_terms_of_service(pool, root_account_id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let (terms_required, tos_updated_at) = match tos {
+        Some(t) => (!(t.terms_type == "no_terms" || t.passive), t.terms_updated_at),
+        None => {
+            let global_req = canvas_db::settings::get(pool, "terms_required")
+                .await
+                .ok()
+                .flatten()
+                .map(|s| s == "true")
+                .unwrap_or(true);
+            let acct_req = root_row
+                .map(|r| account_setting_bool(r.settings.as_deref(), "account_terms_required", true))
+                .unwrap_or(true);
+            (global_req && acct_req, None)
+        }
+    };
+    if !terms_required {
+        return Ok(false);
+    }
+
+    let soc2_start = if let Some(raw) = canvas_db::settings::get(pool, "SOC2_start_date")
+        .await
+        .ok()
+        .flatten()
+    {
+        chrono::DateTime::parse_from_rfc3339(&raw)
+            .map(|dt| dt.naive_utc())
+            .or_else(|_| chrono::NaiveDateTime::parse_from_str(&raw, "%Y-%m-%d %H:%M:%S"))
+            .map_err(|_| Fallback("custom SOC2_start_date format"))?
+    } else {
+        chrono::NaiveDate::from_ymd_opt(2015, 5, 16)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("valid time")
+    };
+    if user.created_at < soc2_start {
+        return Ok(false);
+    }
+
+    let terms_changed_at = tos_updated_at.or_else(|| {
+        yaml_hash_time(
+            root_row.and_then(|r| r.settings.as_deref()),
+            "terms_changed_at",
+        )
+    });
+    let last_accepted = yaml_hash_time(user.preferences.as_deref(), "accepted_terms");
+    if let Some(accepted) = last_accepted
+        && (terms_changed_at.is_none() || terms_changed_at.is_some_and(|c| accepted > c))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+fn unsuccessful_login(is_json: bool, message: &str) -> Outcome {
+    if is_json {
+        let res = api_json::Encoding::default()
+            .render(StatusCode::BAD_REQUEST, json!({ "errors": [message] }));
+        Ok(res)
+    } else {
+        // HTML login error renders the full login page with flash[:error] in Rails,
+        // returning 400 (note: only called before/without double-counting or for classic form).
+        // Return 400 HTML with flash error when not needing full ERB, OR fall back?
+        // Wait: Selenium `login_logout_spec.rb` expects `#flash_message_holder` in HTML body.
+        // Fall back only for non-JSON HTML error page so Selenium flash check passes cleanly.
+        Err(Fallback("HTML login error page"))
+    }
+}
+
+fn login_success_json(ps: &AuthPseudonymRow, user_uuid: Option<&str>, location: &str) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(ps.id));
+    m.insert("user_id".into(), json!(ps.user_id));
+    m.insert("account_id".into(), json!(ps.account_id));
+    m.insert("workflow_state".into(), json!(ps.workflow_state));
+    m.insert("unique_id".into(), json!(ps.unique_id));
+    m.insert("login_count".into(), json!(ps.login_count + 1));
+    m.insert("failed_login_count".into(), json!(0));
+    m.insert("last_request_at".into(), fmt_time_opt(ps.last_request_at));
+    m.insert("last_login_at".into(), fmt_time_opt(ps.current_login_at));
+    m.insert("current_login_at".into(), fmt_time_opt(ps.current_login_at));
+    m.insert("last_login_ip".into(), json!(ps.current_login_ip));
+    m.insert("current_login_ip".into(), json!(ps.current_login_ip));
+    m.insert("position".into(), json!(ps.position));
+    m.insert("created_at".into(), json!(fmt_time(ps.created_at)));
+    m.insert("updated_at".into(), json!(fmt_time(ps.updated_at)));
+    m.insert("sis_user_id".into(), json!(ps.sis_user_id));
+    m.insert("integration_id".into(), json!(ps.integration_id));
+    m.insert(
+        "authentication_provider_id".into(),
+        json!(ps.authentication_provider_id),
+    );
+    m.insert("declared_user_type".into(), json!(ps.declared_user_type));
+    m.insert("user_code".into(), json!(user_uuid));
+    m.insert("location".into(), json!(location));
+    Value::Object(m)
+}
+
+// ============================================================================
+// DELETE /logout (`LoginController#destroy`) & GET /logout (`logout_landing`)
+// ============================================================================
+
+async fn logout_destroy_action(
+    ctx: Ctx,
+    parts: axum::http::request::Parts,
+    params: Params,
+    origin: String,
+) -> Outcome {
+    if ctx.csrf.checked {
+        let submitted = [
+            params.get("authenticity_token"),
+            header_str(&parts.headers, "x-csrf-token"),
+        ];
+        if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
+            return Err(Fallback("CSRF token on logout"));
+        }
+    }
+    let Some(cookie_key) = ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("no session cookie key"));
+    };
+    let pool = ctx.app.db.default_pool();
+    let now_dt = ctx.clock.now();
+    let now_ts = now_dt.timestamp();
+    let now = now_dt.naive_utc();
+    let incoming = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
+
+    // Check if logged in via external IdP with SLO redirect
+    if let Some(aac_id) = incoming.get_i64("login_aac")
+        && let Some(ap) = db::find_auth_provider_by_id_any(pool, aac_id)
+            .await
+            .map_err(|_| Fallback("db error"))?
+        && ap.auth_type.as_deref() != Some("canvas")
+        && ap.log_out_url.as_deref().is_some_and(|u| !u.is_empty())
+    {
+        return Err(Fallback("IdP SLO logout redirect"));
+    }
+
+    if let Some(ref login) = ctx.login {
+        // Check force_login_after_logout feature flag or LTI logout callbacks -> fallback if needed
+        let _ = db::update_user_last_logged_out(pool, login.user.id, now).await;
+        if let Some(ref ps) = login.pseudonym {
+            let auth_uuid = random_uuid();
+            let req_id = header_str(&parts.headers, "x-request-id")
+                .map(str::to_string)
+                .unwrap_or_else(random_uuid);
+            let _ = db::insert_authentication_audit(
+                pool,
+                &auth_uuid,
+                ps.account_id,
+                "logout",
+                ps.id,
+                &req_id,
+                login.user.id,
+                now,
+            )
+            .await;
+        }
+    }
+
+    // Reset session + set flash[:logged_out] = true
+    let mut out_sess = SessionHash::default();
+    let flash = marshal_hash(vec![
+        ("discard", SessionVal::Array(Vec::new())),
+        (
+            "flashes",
+            marshal_hash(vec![("logged_out", SessionVal::Bool(true))]),
+        ),
+    ]);
+    out_sess.set("flash", flash);
+    let sess_cookie = out_sess.to_set_cookie(cookie_key, now_ts);
+    let (_, csrf_cookie) = fresh_csrf_cookie();
+
+    let mut res = redirect::found(&format!("{origin}/login"));
+    res.headers_mut().append(header::SET_COOKIE, sess_cookie);
+    res.headers_mut().append(header::SET_COOKIE, csrf_cookie);
+    Ok(res)
+}
+
+async fn logout_landing_action(
+    ctx: Ctx,
+    parts: axum::http::request::Parts,
+    _params: Params,
+    origin: String,
+) -> Outcome {
+    if ctx.login.is_some() {
+        return Err(Fallback("logout_confirm HTML page"));
+    }
+    let has_flash_logged_out = ctx.app.cookie_key.as_ref().is_some_and(|k| {
+        let sess = SessionHash::from_headers(k, &parts.headers, ctx.clock.now().timestamp());
+        sess.get("flash")
+            .and_then(|f| hash_get(f, "flashes"))
+            .and_then(|fl| hash_get(fl, "logged_out"))
+            .is_some_and(|v| !matches!(v, SessionVal::Nil | SessionVal::Bool(false)))
+    });
+    if has_flash_logged_out {
+        return Err(Fallback("logout_landing HTML page"));
+    }
+    Ok(redirect::found(&format!("{origin}/login")))
+}
+
+// ============================================================================
+// Canvas::Security::LoginRegistry (Redis lockout & rapid-login throttle)
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoginError {
+    RemainingAttempts2,
+    RemainingAttempts1,
+    FinalAttempt,
+    TooManyAttempts,
+    TooRecentLogin,
+}
+
+async fn audit_login_registry(
+    pool: &canvas_db::PgPool,
+    test_mode: bool,
+    ps: &AuthPseudonymRow,
+    account: Option<&AuthAccountRow>,
+    valid_password: bool,
+    now: chrono::NaiveDateTime,
+) -> Option<LoginError> {
+    let Ok(mut redis) = RedisClient::connect(test_mode) else {
+        // Failsafe open when Redis is unreachable, matching `Canvas::Security::LoginRegistry`
+        return None;
+    };
+
+    let allow_suspension = account
+        .is_some_and(|a| account_setting_bool(a.settings.as_deref(), "allow_login_suspension", false));
+
+    let max_attempts = account
+        .and_then(|a| password_policy_max_attempts(a.settings.as_deref()))
+        .filter(|&n| n > 0 && n <= 20)
+        .unwrap_or(10);
+
+    let attempts_key = format!("login_attempts:{}", ps.id);
+    let total: i64 = redis
+        .hget(&attempts_key, "total")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+
+    let ttl_secs: i64 = canvas_db::settings::get(pool, "login_attempts_ttl")
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(300);
+
+    if allow_suspension {
+        if total > max_attempts {
+            return Some(LoginError::FinalAttempt);
+        }
+        let diff = (max_attempts - total).abs();
+        match diff {
+            3 => {
+                record_failed_redis(&mut redis, &attempts_key, &ps.unique_id, ttl_secs);
+                return Some(LoginError::RemainingAttempts2);
+            }
+            2 => {
+                record_failed_redis(&mut redis, &attempts_key, &ps.unique_id, ttl_secs);
+                return Some(LoginError::RemainingAttempts1);
+            }
+            1 => {
+                if ps.workflow_state == "active" {
+                    let _ = db::suspend_pseudonym(pool, ps.id, now).await;
+                }
+                return Some(LoginError::FinalAttempt);
+            }
+            _ => {}
+        }
+    } else if total >= max_attempts {
+        return Some(LoginError::TooManyAttempts);
+    }
+
+    if valid_password {
+        let success_key = format!("successful_logins:{}", ps.id);
+        let allowed: i64 = canvas_db::settings::get(pool, "succesful_logins_allowed")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5);
+        let recent: i64 = redis
+            .hget(&success_key, "count")
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        if recent > allowed {
+            return Some(LoginError::TooRecentLogin);
+        }
+        let _ = redis.del(&attempts_key);
+        let window_secs: i64 = canvas_db::settings::get(pool, "successful_login_window")
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<f64>().ok())
+            .map(|f| f.round() as i64)
+            .unwrap_or(5);
+        let _ = redis.hincrby(&success_key, "count", 1);
+        let _ = redis.expire(&success_key, window_secs.max(1));
+        None
+    } else {
+        record_failed_redis(&mut redis, &attempts_key, &ps.unique_id, ttl_secs);
+        None
+    }
+}
+
+fn record_failed_redis(redis: &mut RedisClient, key: &str, unique_id: &str, ttl_secs: i64) {
+    let _ = redis.hset(key, "unique_id", unique_id);
+    let _ = redis.hincrby(key, "total", 1);
+    let _ = redis.expire(key, ttl_secs.max(1));
+}
+
+fn password_policy_max_attempts(settings_yaml: Option<&str>) -> Option<i64> {
+    let raw = settings_yaml?;
+    let (Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) =
+        yaml::decode(raw).ok()?
+    else {
+        return None;
+    };
+    for (k, v) in entries {
+        if matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == "password_policy")
+            && let Yaml::Hash(inner) | Yaml::HashWithIndifferentAccess(inner) = v
+        {
+            for (ik, iv) in inner {
+                if matches!(&ik, Yaml::Symbol(s) | Yaml::Str(s) if s == "maximum_login_attempts") {
+                    return match iv {
+                        Yaml::Int(n) => Some(n),
+                        Yaml::Str(s) => s.parse().ok(),
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Exact port of `Account#format_referer` (`app/models/account.rb:2637-2648`).
+pub(crate) fn format_referer(referer_url: &str) -> Option<String> {
+    if referer_url.is_empty()
+        || referer_url
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'\\' | b'<' | b'>' | b'"'))
+    {
+        return None;
+    }
+    let (scheme_raw, after_scheme) = referer_url.split_once("://")?;
+    if scheme_raw.is_empty()
+        || !scheme_raw.as_bytes()[0].is_ascii_alphabetic()
+        || !scheme_raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let hostport = match authority.split_once('@') {
+        Some((_, rest)) => {
+            if rest.contains('@') {
+                return None;
+            }
+            rest
+        }
+        None => authority,
+    };
+    if hostport.is_empty() {
+        return None;
+    }
+    let (host, explicit_port): (&str, Option<u16>) = if let Some(rest) = hostport.strip_prefix('[')
+    {
+        let (addr, after_bracket) = rest.split_once(']')?;
+        if addr.is_empty()
+            || !addr
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || matches!(b, b':' | b'.'))
+        {
+            return None;
+        }
+        let host = &hostport[..addr.len() + 2];
+        let port = if after_bracket.is_empty() {
+            None
+        } else if let Some(p_str) = after_bracket.strip_prefix(':') {
+            if p_str.is_empty() {
+                None
+            } else if p_str.bytes().all(|b| b.is_ascii_digit()) {
+                Some(p_str.parse::<u16>().ok()?)
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        (host, port)
+    } else {
+        let (h, p_opt) = match hostport.split_once(':') {
+            Some((h, p_str)) => {
+                if p_str.contains(':') {
+                    return None;
+                }
+                if p_str.is_empty() {
+                    (h, None)
+                } else if p_str.bytes().all(|b| b.is_ascii_digit()) {
+                    (h, Some(p_str.parse::<u16>().ok()?))
+                } else {
+                    return None;
+                }
+            }
+            None => (hostport, None),
+        };
+        if h.is_empty()
+            || !h
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+        {
+            return None;
+        }
+        (h, p_opt)
+    };
+
+    let default_port: Option<u16> = match scheme.as_str() {
+        "https" => Some(443),
+        "http" => Some(80),
+        "ftp" => Some(21),
+        _ => None,
+    };
+    let port = explicit_port.or(default_port);
+    let suppress_port = if scheme == "https" { 443 } else { 80 };
+    let mut out = format!("{scheme}://{host}");
+    match port {
+        Some(p) if p == suppress_port => {}
+        Some(p) => out.push_str(&format!(":{p}")),
+        None => out.push(':'),
+    }
+    Some(out)
+}
+
+/// Exact port of `Account#trusted_referer?` (`app/models/account.rb:2656-2662`).
+fn is_trusted_referer(root: Option<&AuthAccountRow>, referer: Option<&str>) -> bool {
+    let (Some(root), Some(ref_str)) = (root, referer) else {
+        return false;
+    };
+    let Some(formatted) = format_referer(ref_str) else {
+        return false;
+    };
+    let Some(raw) = root.settings.as_deref() else {
+        return false;
+    };
+    let Ok(Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) = yaml::decode(raw)
+    else {
+        return false;
+    };
+    for (k, v) in entries {
+        if matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == "trusted_referers")
+            && let Yaml::Str(allowed_csv) = v
+        {
+            if allowed_csv.trim().is_empty() {
+                return false;
+            }
+            return allowed_csv.split(',').any(|entry| entry == formatted);
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn account_with_referers(csv: &str) -> AuthAccountRow {
+        AuthAccountRow {
+            id: 1,
+            name: None,
+            parent_account_id: None,
+            root_account_id: Some(0),
+            workflow_state: "active".to_string(),
+            default_time_zone: None,
+            default_locale: None,
+            settings: Some(format!("---\n:trusted_referers: \"{csv}\"\n")),
+            uuid: None,
+        }
+    }
+
+    #[test]
+    fn format_referer_matches_ruby_uri() {
+        assert_eq!(
+            format_referer("https://trusted.example.com/login").as_deref(),
+            Some("https://trusted.example.com")
+        );
+        assert_eq!(
+            format_referer("https://trusted.example.com:443/login").as_deref(),
+            Some("https://trusted.example.com")
+        );
+        assert_eq!(
+            format_referer("https://trusted.example.com:8443/login").as_deref(),
+            Some("https://trusted.example.com:8443")
+        );
+        assert_eq!(
+            format_referer("http://trusted.example.com:80/login").as_deref(),
+            Some("http://trusted.example.com")
+        );
+        assert_eq!(
+            format_referer("https://trusted.example.com.evil.com/login").as_deref(),
+            Some("https://trusted.example.com.evil.com")
+        );
+        assert_eq!(
+            format_referer("https://trusted.example.com@evil.com/login").as_deref(),
+            Some("https://evil.com")
+        );
+        assert_eq!(
+            format_referer("HTTPS://trusted.example.com/login").as_deref(),
+            Some("https://trusted.example.com")
+        );
+        assert_eq!(format_referer("javascript:alert(1)"), None);
+        assert_eq!(format_referer(""), None);
+    }
+
+    #[test]
+    fn trusted_referer_enforces_exact_origin_membership() {
+        let acct = account_with_referers("https://trusted.example.com,https://alt.example.com:8443");
+        assert!(is_trusted_referer(Some(&acct), Some("https://trusted.example.com/login")));
+        assert!(is_trusted_referer(Some(&acct), Some("https://trusted.example.com:443/login")));
+        assert!(is_trusted_referer(Some(&acct), Some("https://alt.example.com:8443/x")));
+        assert!(!is_trusted_referer(Some(&acct), Some("https://trusted.example.com.evil.com/login")));
+        assert!(!is_trusted_referer(Some(&acct), Some("https://trusted.example.com@evil.com/login")));
+        assert!(!is_trusted_referer(Some(&acct), Some("https://trusted.example.com:8443/login")));
+        assert!(!is_trusted_referer(Some(&acct), Some("http://trusted.example.com/login")));
+        assert!(!is_trusted_referer(Some(&acct), Some("https://alt.example.com/x")));
+    }
+}

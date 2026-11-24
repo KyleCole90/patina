@@ -1,0 +1,652 @@
+//! `CommunicationChannelsController` (`app/controllers/communication_channels_controller.rb`,
+//! `lib/api/v1/communication_channel.rb`):
+//! - `GET    /api/v1/users/:user_id/communication_channels` (`index`)
+//! - `POST   /api/v1/users/:user_id/communication_channels` (`create`, API)
+//! - `POST   /communication_channels` (`create`, web JSON)
+//! - `DELETE /api/v1/users/:user_id/communication_channels/:id` (`destroy`)
+//! - `DELETE /api/v1/users/:user_id/communication_channels/:type/:address` (`destroy`)
+//! - `GET    /confirmations/:user_id/limit_reached(/:id)` (`confirmation_limit_reached`)
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::auth_rows::{self as db, AuthCommChannelRow};
+use canvas_policy::ids::{AccountId, UserId};
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::routes::auth::crypto::random_hex;
+use crate::routes::auth::{
+    Outcome, account_setting_bool, eval_policy, fmt_time, fmt_time_opt, parse_local_id,
+    resolve_user_id, strip_json_ext,
+};
+
+const MAX_CCS_PER_USER: i64 = 100;
+
+pub async fn index(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| index_action(call, user_id)).await
+}
+
+pub async fn create_api(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| create_action(call, Some(user_id))).await
+}
+
+pub async fn create_web(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| create_action(call, None)).await
+}
+
+pub async fn destroy_by_id(
+    State(app): State<AppState>,
+    Path((user_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| destroy_id_action(call, user_id, id)).await
+}
+
+pub async fn destroy_by_type_address(
+    State(app): State<AppState>,
+    Path((user_id, path_type, address)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        destroy_type_address_action(call, user_id, path_type, address)
+    })
+    .await
+}
+
+pub async fn limit_reached_no_id(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        confirmation_limit_reached_action(call, user_id, None)
+    })
+    .await
+}
+
+pub async fn limit_reached_with_id(
+    State(app): State<AppState>,
+    Path((user_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        confirmation_limit_reached_action(call, user_id, Some(id))
+    })
+    .await
+}
+
+async fn reject_fake_student(call: &Call) -> Result<i64, Result<Response, Fallback>> {
+    let Some(login) = &call.ctx.login else {
+        return Err(Ok(call.error(ApiError::Unauthenticated)));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let is_fake = db::user_is_fake_student(pool, login.user.id)
+        .await
+        .map_err(|_| Err(Fallback("db error")))?;
+    if is_fake {
+        return Err(Err(Fallback("reject_student_view_student")));
+    }
+    Ok(login.user.id)
+}
+
+async fn can_read_bounce_details(ctx: &crate::Ctx, actor_id: i64) -> Result<bool, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let Some(site_admin) = canvas_db::accounts::special(pool, "site_admin")
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(false);
+    };
+    eval_policy(ctx, &[actor_id], &[site_admin.id], |p| {
+        p.grants(
+            p.account(AccountId(site_admin.id)),
+            Some(UserId(actor_id)),
+            "read_messages",
+        )
+    })
+    .await
+}
+
+async fn can_manage_user_details(
+    ctx: &crate::Ctx,
+    target_user_id: i64,
+    actor_id: i64,
+) -> Result<bool, Fallback> {
+    eval_policy(ctx, &[actor_id, target_user_id], &[], |p| {
+        p.facts
+            .users
+            .get(&UserId(target_user_id))
+            .is_some_and(|u| p.grants(u, Some(UserId(actor_id)), "manage_user_details"))
+    })
+    .await
+}
+
+async fn can_edit_own_comm_channels(
+    ctx: &crate::Ctx,
+    target_user_id: i64,
+    actor_id: i64,
+) -> Result<bool, Fallback> {
+    if target_user_id != actor_id {
+        return Ok(false);
+    }
+    let pool = ctx.app.db.default_pool();
+    let pseudonyms = db::list_pseudonyms_for_user(pool, actor_id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let active_account_ids: Vec<i64> = pseudonyms
+        .into_iter()
+        .filter(|p| p.workflow_state == "active")
+        .map(|p| p.account_id)
+        .collect();
+    if active_account_ids.is_empty() {
+        return Ok(true);
+    }
+    for acct_id in active_account_ids {
+        if let Some(acct) = db::find_account(pool, acct_id)
+            .await
+            .map_err(|_| Fallback("db error"))?
+            && account_setting_bool(acct.settings.as_deref(), "users_can_edit_comm_channels", true)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn index_action(call: Call, raw_user_id: String) -> Outcome {
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let can_read = eval_policy(&call.ctx, &[actor_id, target_user_id], &[], |p| {
+        p.facts
+            .users
+            .get(&UserId(target_user_id))
+            .is_some_and(|u| p.grants(u, Some(UserId(actor_id)), "read"))
+    })
+    .await?;
+    if !can_read {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    let channels = db::list_unretired_comm_channels(pool, target_user_id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let Some(page) = Page::from_params(&call.params, channels.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let show_bounce = can_read_bounce_details(&call.ctx, actor_id).await?;
+    let items: Vec<Value> = page
+        .slice(&channels)
+        .iter()
+        .map(|cc| communication_channel_json(cc, show_bounce))
+        .collect();
+    let base = format!(
+        "{}/api/v1/users/{target_user_id}/communication_channels",
+        call.origin
+    );
+    let link = page.link_header(&base, &call.params);
+    Ok(api::with_link(call.json(Value::Array(items)), &link))
+}
+
+async fn create_action(call: Call, raw_user_id: Option<String>) -> Outcome {
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let is_api = raw_user_id.is_some();
+    let target_user_id = match &raw_user_id {
+        Some(raw) => match resolve_user_id(pool, raw, actor_id).await? {
+            Some(id) => id,
+            None => return Ok(call.error(ApiError::NotFound)),
+        },
+        None => actor_id,
+    };
+
+    let Some(Param::Hash(cc_param)) = call.params.value("communication_channel") else {
+        return Err(Fallback("missing communication_channel param"));
+    };
+    let path_type = cc_param
+        .get("type")
+        .and_then(Param::text)
+        .unwrap_or("")
+        .to_string();
+    let address = cc_param
+        .get("address")
+        .and_then(Param::text)
+        .unwrap_or("")
+        .to_string();
+
+    let edit_own = can_edit_own_comm_channels(&call.ctx, target_user_id, actor_id).await?;
+    let manage_details = can_manage_user_details(&call.ctx, target_user_id, actor_id).await?;
+    if !edit_own && !manage_details && path_type != "push" {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    // Check `user_can_have_more_channels?`
+    let root_row = db::find_account(pool, call.ctx.domain_root_account.id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    if let Some(max_allowed) = root_row
+        .as_ref()
+        .and_then(|a| account_setting_i64(a.settings.as_deref(), "max_communication_channels"))
+    {
+        let current_count = db::count_unretired_comm_channels_for_user(pool, actor_id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        if current_count >= max_allowed {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "type": "Maximum number of communication channels reached" } }),
+            )));
+        }
+    }
+
+    // Handle push channels
+    if path_type == "push" {
+        let Some(crate::Source::Token(tok)) = call.ctx.login.as_ref().map(|l| &l.source) else {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "type": "Push is only supported when using an access token" } }),
+            )));
+        };
+        let dk = db::find_developer_key(pool, tok.developer_key_id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        if dk.and_then(|k| k.sns_arn).filter(|s| !s.is_empty()).is_none() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "type": "SNS is not configured for this developer key" } }),
+            )));
+        }
+        return Err(Fallback("SNS push notification endpoint creation"));
+    }
+
+    let build_pseudonym = !is_api && call.params.boolean("build_pseudonym");
+    if build_pseudonym {
+        return Err(Fallback("communication_channel build_pseudonym"));
+    }
+
+    let mut skip_confirmation = call.params.boolean("skip_confirmation");
+    if skip_confirmation {
+        let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+            .await
+            .map_err(|_| Fallback("db error"))?
+            .map(|a| a.id);
+        let mut accts = vec![call.ctx.domain_root_account.id];
+        if let Some(sa) = site_admin_id {
+            accts.push(sa);
+        }
+        let can_skip = eval_policy(&call.ctx, &[actor_id], &accts, |p| {
+            let root_ok = p.grants(
+                p.account(AccountId(call.ctx.domain_root_account.id)),
+                Some(UserId(actor_id)),
+                "manage_students",
+            );
+            let sa_ok = site_admin_id.is_some_and(|sa| {
+                p.grants(p.account(AccountId(sa)), Some(UserId(actor_id)), "manage_students")
+            });
+            root_ok || sa_ok
+        })
+        .await?;
+        skip_confirmation = can_skip;
+    }
+
+    // Validate path & type
+    if address.trim().is_empty() || path_type.trim().is_empty() {
+        return Err(Fallback("communication_channel validation error"));
+    }
+    if !matches!(
+        path_type.as_str(),
+        "email" | "sms" | "twitter" | "push" | "slack" | "personal_email"
+    ) {
+        return Err(Fallback("communication_channel unknown path_type"));
+    }
+
+    // Check existing channel for (user, path, type)
+    let existing = db::find_comm_channel_by_path_type(pool, target_user_id, &address, &path_type, false)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+
+    if let Some(ref cc) = existing
+        && cc.workflow_state != "retired"
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "path": ["unique!"] }),
+        )));
+    }
+
+    // Validate email for new record
+    if existing.is_none() && (path_type == "email" || path_type == "personal_email") {
+        if !is_valid_simple_email(&address) {
+            return Err(Fallback("email validation error"));
+        }
+        // Check MAX_CCS_PER_USER
+        let total = db::count_comm_channels_for_user(pool, target_user_id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        if total > MAX_CCS_PER_USER {
+            return Err(Fallback("user communication_channels limit exceeded"));
+        }
+    }
+
+    let workflow_state = if skip_confirmation {
+        "active"
+    } else {
+        "unconfirmed"
+    };
+    let now = call.ctx.clock.now_naive();
+    let root_account_ids = db::user_associated_root_account_ids(pool, target_user_id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let conf_code = random_hex(20);
+
+    let saved = match existing {
+        Some(cc) => db::update_comm_channel_reactivate(
+            pool,
+            cc.id,
+            &address,
+            workflow_state,
+            if cc.confirmation_code.is_none() {
+                Some(conf_code.as_str())
+            } else {
+                None
+            },
+            false,
+            &root_account_ids,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("db update communication_channel error"))?,
+        None => db::insert_comm_channel(
+            pool,
+            target_user_id,
+            &address,
+            &path_type,
+            workflow_state,
+            &conf_code,
+            false,
+            &root_account_ids,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("db insert communication_channel error"))?,
+    };
+
+    if skip_confirmation {
+        // `@user.register if skip_confirmation`
+        if let Some(u) = db::find_user(pool, target_user_id)
+            .await
+            .map_err(|_| Fallback("db error"))?
+            && u.workflow_state != "registered"
+        {
+            let _ = db::register_user_and_set_tz(pool, target_user_id, Some("registered"), None, now).await;
+        }
+    } else if saved.confirmation_sent_count <= 2 && saved.bounce_count.unwrap_or(0) == 0 {
+        let _ = db::increment_cc_confirmation_sent_count(pool, saved.id, now).await;
+    }
+
+    let show_bounce = can_read_bounce_details(&call.ctx, actor_id).await?;
+    Ok(call.json(communication_channel_json(&saved, show_bounce)))
+}
+
+async fn destroy_id_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome {
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cc_id) = parse_local_id(&raw_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cc) = db::find_comm_channel_by_id_for_user(pool, target_user_id, cc_id, true)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    finish_destroy(&call, actor_id, target_user_id, cc).await
+}
+
+async fn destroy_type_address_action(
+    call: Call,
+    raw_user_id: String,
+    path_type: String,
+    address: String,
+) -> Outcome {
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let clean_address = strip_json_ext(&address);
+    let Some(cc) = db::find_comm_channel_by_path_type(pool, target_user_id, clean_address, &path_type, true)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    finish_destroy(&call, actor_id, target_user_id, cc).await
+}
+
+async fn finish_destroy(
+    call: &Call,
+    actor_id: i64,
+    target_user_id: i64,
+    cc: AuthCommChannelRow,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let manage_details = can_manage_user_details(&call.ctx, target_user_id, actor_id).await?;
+    let allowed = if manage_details {
+        true
+    } else if can_edit_own_comm_channels(&call.ctx, target_user_id, actor_id).await? {
+        let imported = db::comm_channel_is_imported(pool, cc.id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        if !imported {
+            true
+        } else {
+            let root = db::find_account(pool, call.ctx.domain_root_account.id)
+                .await
+                .map_err(|_| Fallback("db error"))?;
+            account_setting_bool(
+                root.as_ref().and_then(|a| a.settings.as_deref()),
+                "edit_institution_email",
+                true,
+            )
+        }
+    } else {
+        false
+    };
+    if !allowed {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    // `validate :not_otp_communication_channel`
+    if cc.path_type == "sms"
+        && let Some(u) = db::find_user(pool, target_user_id)
+            .await
+            .map_err(|_| Fallback("db error"))?
+        && u.otp_communication_channel_id == Some(cc.id)
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "workflow_state": ["Can't remove a user's SMS that is used for one time passwords"] }),
+        )));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let retired = db::retire_comm_channel(pool, cc.id, now)
+        .await
+        .map_err(|_| Fallback("db retire communication_channel error"))?;
+    let _ = db::touch_user(pool, target_user_id, now).await;
+
+    let show_bounce = can_read_bounce_details(&call.ctx, actor_id).await?;
+    Ok(call.json(communication_channel_json(&retired, show_bounce)))
+}
+
+async fn confirmation_limit_reached_action(
+    call: Call,
+    raw_user_id: String,
+    raw_id: Option<String>,
+) -> Outcome {
+    let actor_id = match reject_fake_student(&call).await {
+        Ok(id) => id,
+        Err(res) => return res,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(target_user_id) = parse_local_id(&raw_user_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(_) = db::find_user(pool, target_user_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let allowed = eval_policy(&call.ctx, &[actor_id, target_user_id], &[], |p| {
+        p.facts.users.get(&UserId(target_user_id)).is_some_and(|u| {
+            p.grants(u, Some(UserId(actor_id)), "manage")
+                || p.grants(u, Some(UserId(actor_id)), "manage_user_details")
+        })
+    })
+    .await?;
+    if !allowed {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+    let Some(raw_id) = raw_id.filter(|s| !s.is_empty()) else {
+        return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
+    };
+    let Some(cc_id) = parse_local_id(&raw_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cc) = db::find_comm_channel_by_id_for_user(pool, target_user_id, cc_id, false)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    Ok(call.json(json!({
+        "confirmation_limit_reached": cc.confirmation_sent_count > 2
+    })))
+}
+
+/// `Api::V1::CommunicationChannel#communication_channel_json`.
+pub fn communication_channel_json(cc: &AuthCommChannelRow, read_bounce_details: bool) -> Value {
+    let eff_type = if cc.path_type == "personal_email" {
+        "email"
+    } else {
+        cc.path_type.as_str()
+    };
+    let address = if eff_type == "push" {
+        "For All Devices"
+    } else {
+        cc.path.as_str()
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), json!(cc.id));
+    m.insert("position".into(), json!(cc.position));
+    m.insert("workflow_state".into(), json!(cc.workflow_state));
+    m.insert("user_id".into(), json!(cc.user_id));
+    m.insert("created_at".into(), json!(fmt_time(cc.created_at)));
+    if read_bounce_details {
+        m.insert("bounce_count".into(), json!(cc.bounce_count));
+        m.insert("last_bounce_at".into(), fmt_time_opt(cc.last_bounce_at));
+        m.insert(
+            "last_transient_bounce_at".into(),
+            fmt_time_opt(cc.last_transient_bounce_at),
+        );
+        m.insert(
+            "last_suppression_bounce_at".into(),
+            fmt_time_opt(cc.last_suppression_bounce_at),
+        );
+        m.insert(
+            "last_bounce_summary".into(),
+            extract_bounce_summary(cc.last_bounce_details.as_deref()),
+        );
+        m.insert(
+            "last_transient_bounce_summary".into(),
+            extract_bounce_summary(cc.last_transient_bounce_details.as_deref()),
+        );
+    }
+    m.insert("address".into(), json!(address));
+    m.insert("type".into(), json!(eff_type));
+    Value::Object(m)
+}
+
+fn extract_bounce_summary(raw_yaml: Option<&str>) -> Value {
+    let Some(raw) = raw_yaml else {
+        return Value::Null;
+    };
+    let entries = match yaml::decode(raw) {
+        Ok(Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e)) => e,
+        _ => return Value::Null,
+    };
+    for (k, v) in entries {
+        if matches!(&k, Yaml::Str(s) | Yaml::Symbol(s) if s == "bouncedRecipients")
+            && let Yaml::Array(items) = v
+            && let Some(Yaml::Hash(first) | Yaml::HashWithIndifferentAccess(first)) = items.first()
+        {
+            for (fk, fv) in first {
+                if matches!(&fk, Yaml::Str(s) | Yaml::Symbol(s) if s == "diagnosticCode")
+                    && let Yaml::Str(code) = fv
+                {
+                    return Value::String(code.clone());
+                }
+            }
+        }
+    }
+    Value::Null
+}
+
+fn account_setting_i64(settings_yaml: Option<&str>, key: &str) -> Option<i64> {
+    let raw = settings_yaml?;
+    let entries = match yaml::decode(raw) {
+        Ok(Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e)) => e,
+        _ => return None,
+    };
+    for (k, v) in entries {
+        if matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == key) {
+            return match v {
+                Yaml::Int(n) => Some(n),
+                Yaml::Str(s) => s.parse().ok(),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn is_valid_simple_email(s: &str) -> bool {
+    if !s.is_ascii() || s.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some((local, domain)) = s.split_once('@') else {
+        return false;
+    };
+    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+}

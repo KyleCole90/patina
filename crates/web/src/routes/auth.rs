@@ -1,0 +1,475 @@
+//! Route group `auth` (`rust/docs/route-groups.md`):
+//! - `tokens` (`TokensController`)
+//! - `communication_channels` (`CommunicationChannelsController`)
+//! - `pseudonyms` (`PseudonymsController`)
+//! - `authentication_providers` (`AuthenticationProvidersController`)
+//! - `login`, `login/canvas` (`LoginController`, `Login::CanvasController`)
+//! - `oauth2_provider` (`OAuth2ProviderController`)
+//!
+//! External SSO login callbacks (SAML/CAS/LDAP) remain proxied to Rails.
+
+mod communication_channels;
+pub mod crypto;
+mod login;
+mod oauth2;
+mod providers;
+mod pseudonyms;
+pub mod redis_client;
+pub mod session_cookie;
+mod tokens;
+
+use axum::Router;
+use axum::response::Response;
+use axum::routing::{delete, get, post, put};
+use canvas_core::id::GlobalId;
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::PgPool;
+use canvas_db::auth_rows::{self as db, AuthAccountRow};
+use canvas_flags::Env as FlagEnv;
+use canvas_policy::Policy;
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::load::{Scope, load};
+use chrono::{DateTime, NaiveDate, NaiveDateTime, Utc};
+use serde_json::Value;
+
+use super::ported;
+use crate::AppState;
+use crate::api::{Fallback, json as api_json};
+use crate::ctx::Ctx;
+use crate::policy_flags::PolicyFlags;
+
+pub type Outcome = Result<Response, Fallback>;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // ---- TokensController ----
+        .route(
+            "/api/v1/users/{user_id}/user_generated_tokens",
+            ported(get(tokens::user_generated_tokens)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/user_generated_tokens.json",
+            ported(get(tokens::user_generated_tokens)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/tokens",
+            ported(post(tokens::create)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/tokens.json",
+            ported(post(tokens::create)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/tokens/{id}",
+            ported(get(tokens::show).put(tokens::update).delete(tokens::destroy)),
+        )
+        // ---- CommunicationChannelsController ----
+        .route(
+            "/api/v1/users/{user_id}/communication_channels",
+            ported(
+                get(communication_channels::index).post(communication_channels::create_api),
+            ),
+        )
+        .route(
+            "/api/v1/users/{user_id}/communication_channels.json",
+            ported(
+                get(communication_channels::index).post(communication_channels::create_api),
+            ),
+        )
+        .route(
+            "/api/v1/users/{user_id}/communication_channels/{id}",
+            ported(delete(communication_channels::destroy_by_id)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/communication_channels/{type}/{address}",
+            ported(delete(communication_channels::destroy_by_type_address)),
+        )
+        .route(
+            "/communication_channels",
+            ported(post(communication_channels::create_web)),
+        )
+        .route(
+            "/confirmations/{user_id}/limit_reached",
+            ported(get(communication_channels::limit_reached_no_id)),
+        )
+        .route(
+            "/confirmations/{user_id}/limit_reached/{id}",
+            ported(get(communication_channels::limit_reached_with_id)),
+        )
+        // ---- PseudonymsController ----
+        .route(
+            "/api/v1/accounts/{account_id}/logins",
+            ported(get(pseudonyms::index_account).post(pseudonyms::create_api)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/logins.json",
+            ported(get(pseudonyms::index_account).post(pseudonyms::create_api)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/logins/{id}",
+            ported(put(pseudonyms::update_api)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/logins",
+            ported(get(pseudonyms::index_user)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/logins.json",
+            ported(get(pseudonyms::index_user)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/logins/{id}",
+            ported(delete(pseudonyms::destroy_api)),
+        )
+        .route(
+            "/api/v1/users/reset_password",
+            ported(post(pseudonyms::forgot_password_api)),
+        )
+        .route(
+            "/api/v1/users/reset_password.json",
+            ported(post(pseudonyms::forgot_password_api)),
+        )
+        .route(
+            "/forgot_password",
+            ported(post(pseudonyms::forgot_password_web)),
+        )
+        // ---- LoginController & Login::CanvasController ----
+        .route("/login", ported(get(login::login_new)))
+        .route("/login/canvas", ported(post(login::canvas_create)))
+        .route("/login/canvas.json", ported(post(login::canvas_create)))
+        .route("/login/{id}", ported(get(login::login_new_with_id)))
+        .route(
+            "/logout",
+            ported(get(login::logout_landing).delete(login::logout_destroy)),
+        )
+        // ---- OAuth2ProviderController ----
+        .route("/login/oauth2/auth", ported(get(oauth2::auth)))
+        .route("/login/oauth2/accept", ported(post(oauth2::accept)))
+        .route("/login/oauth2/deny", ported(get(oauth2::deny).post(oauth2::deny)))
+        .route(
+            "/login/oauth2/token",
+            ported(post(oauth2::token).delete(oauth2::destroy)),
+        )
+        // ---- AuthenticationProvidersController ----
+        .route(
+            "/api/v1/accounts/{account_id}/authentication_providers",
+            ported(get(providers::api_index).post(providers::api_create)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/authentication_providers.json",
+            ported(get(providers::api_index).post(providers::api_create)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/authentication_providers/{id}",
+            ported(
+                get(providers::api_show)
+                    .put(providers::api_update)
+                    .delete(providers::api_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/sso_settings",
+            ported(
+                get(providers::api_show_sso_settings).put(providers::api_update_sso_settings),
+            ),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/sso_settings.json",
+            ported(
+                get(providers::api_show_sso_settings).put(providers::api_update_sso_settings),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/authentication_providers",
+            ported(post(providers::web_create).delete(providers::web_destroy_all)),
+        )
+        .route(
+            "/accounts/{account_id}/authentication_providers/{id}",
+            ported(
+                post(providers::web_post_member)
+                    .put(providers::web_update)
+                    .patch(providers::web_update)
+                    .delete(providers::web_destroy),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/sso_settings",
+            ported(
+                post(providers::web_post_sso_settings)
+                    .put(providers::web_update_sso_settings),
+            ),
+        )
+}
+
+/// Strip optional `.json` suffix on an ID segment if axum captures it.
+pub fn strip_json_ext(s: &str) -> &str {
+    s.strip_suffix(".json").unwrap_or(s)
+}
+
+/// Parse a numeric or `shard~local` GlobalId on the default shard.
+pub fn parse_local_id(raw: &str) -> Result<Option<i64>, Fallback> {
+    let clean = strip_json_ext(raw);
+    let Some(gid) = GlobalId::parse(clean) else {
+        return Ok(None);
+    };
+    if gid.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    Ok(Some(gid.local()))
+}
+
+/// `api_find(User, raw)`: `"self"` -> current_user, numeric -> active user row.
+pub async fn resolve_user_id(
+    pool: &PgPool,
+    raw: &str,
+    current_user_id: i64,
+) -> Result<Option<i64>, Fallback> {
+    let clean = strip_json_ext(raw);
+    if clean == "self" {
+        return Ok(Some(current_user_id));
+    }
+    let Some(id) = parse_local_id(clean)? else {
+        if clean.contains(':') {
+            return Err(Fallback("SIS/non-numeric user_id"));
+        }
+        return Ok(None);
+    };
+    let user = db::find_active_user(pool, id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    Ok(user.map(|u| u.id))
+}
+
+/// `api_find(Account, raw)`: `"self"`, `"site_admin"`, `"default"`, or numeric id.
+pub async fn resolve_account(
+    ctx: &Ctx,
+    raw: &str,
+) -> Result<Option<AuthAccountRow>, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let clean = strip_json_ext(raw);
+    let id = match clean {
+        "self" => ctx.domain_root_account.id,
+        "site_admin" => {
+            let Some(a) = canvas_db::accounts::special(pool, "site_admin")
+                .await
+                .map_err(|_| Fallback("db error"))?
+            else {
+                return Err(Fallback("Account.site_admin creation"));
+            };
+            a.id
+        }
+        "default" => {
+            let Some(a) = canvas_db::accounts::special(pool, "default")
+                .await
+                .map_err(|_| Fallback("db error"))?
+            else {
+                return Err(Fallback("Account.default creation"));
+            };
+            a.id
+        }
+        other => {
+            if other.contains(':') {
+                return Err(Fallback("SIS/non-numeric account_id"));
+            }
+            let Some(id) = parse_local_id(other)? else {
+                return Ok(None);
+            };
+            id
+        }
+    };
+    let acct = db::find_account(pool, id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    Ok(acct.filter(|a| a.workflow_state != "deleted"))
+}
+
+/// Evaluate a `canvas_policy::Policy` predicate using `PolicyFlags`.
+pub async fn eval_policy<T>(
+    ctx: &Ctx,
+    users: &[i64],
+    accounts: &[i64],
+    mut ask: impl FnMut(&Policy<'_>) -> T,
+) -> Result<T, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let scope = Scope {
+        users: users.iter().copied().map(UserId).collect(),
+        accounts: accounts.iter().copied().map(AccountId).collect(),
+        ..Default::default()
+    };
+    let facts = load(pool, &scope)
+        .await
+        .map_err(|_| Fallback("policy load error"))?;
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .map(|a| a.id);
+    let flag_env = FlagEnv {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id,
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let mut flags = PolicyFlags::new(&ctx.app.flags);
+    let now = ctx.clock.now_naive();
+    flags
+        .settle(&flag_env, |f| {
+            let p = Policy::new(&facts, f, now);
+            ask(&p)
+        })
+        .await
+        .map_err(|_| Fallback("policy flags error"))
+}
+
+/// Format NaiveDateTime (UTC) in Rails API ISO-8601 format (`%Y-%m-%dT%H:%M:%SZ`).
+pub fn fmt_time(t: NaiveDateTime) -> String {
+    api_json::time(t.and_utc())
+}
+
+pub fn fmt_time_opt(t: Option<NaiveDateTime>) -> Value {
+    match t {
+        Some(ts) => Value::String(fmt_time(ts)),
+        None => Value::Null,
+    }
+}
+
+/// Parse ISO-8601 / RFC3339 / `YYYY-MM-DD` / `YYYY-MM-DD HH:MM:SS` datetimes (UTC default).
+pub fn parse_ruby_datetime(s: &str) -> Option<DateTime<Utc>> {
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc));
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S%.f%z",
+        "%Y-%m-%d %H:%M:%S %Z",
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S%.f %z",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(s, fmt) {
+            return Some(dt.with_timezone(&Utc));
+        }
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(ndt.and_utc());
+        }
+    }
+    if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return d.and_hms_opt(0, 0, 0).map(|ndt| ndt.and_utc());
+    }
+    None
+}
+
+/// Read a boolean setting from serialized `accounts.settings` Psych YAML.
+pub fn account_setting_bool(settings_yaml: Option<&str>, key: &str, default: bool) -> bool {
+    let Some(raw) = settings_yaml else {
+        return default;
+    };
+    let entries = match yaml::decode(raw) {
+        Ok(Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e)) => e,
+        _ => return default,
+    };
+    for (k, v) in entries {
+        let name = match &k {
+            Yaml::Symbol(s) | Yaml::Str(s) => s.as_str(),
+            _ => continue,
+        };
+        if name == key {
+            return match v {
+                Yaml::Bool(b) => b,
+                Yaml::Str(s) => matches!(s.as_str(), "true" | "1" | "t" | "yes"),
+                Yaml::Int(n) => n != 0,
+                Yaml::Hash(inner) | Yaml::HashWithIndifferentAccess(inner) => inner
+                    .into_iter()
+                    .find_map(|(ik, iv)| match (&ik, iv) {
+                        (Yaml::Symbol(s) | Yaml::Str(s), Yaml::Bool(b)) if s == "value" => Some(b),
+                        _ => None,
+                    })
+                    .unwrap_or(default),
+                _ => default,
+            };
+        }
+    }
+    default
+}
+
+/// Read a string setting from serialized `accounts.settings` Psych YAML.
+pub fn account_setting_str(settings_yaml: Option<&str>, key: &str) -> Option<String> {
+    let raw = settings_yaml?;
+    let entries = match yaml::decode(raw) {
+        Ok(Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e)) => e,
+        _ => return None,
+    };
+    for (k, v) in entries {
+        let name = match &k {
+            Yaml::Symbol(s) | Yaml::Str(s) => s.as_str(),
+            _ => continue,
+        };
+        if name == key {
+            return match v {
+                Yaml::Str(s) if !s.is_empty() => Some(s),
+                Yaml::Symbol(s) if !s.is_empty() => Some(s),
+                Yaml::Int(n) => Some(n.to_string()),
+                Yaml::Hash(inner) | Yaml::HashWithIndifferentAccess(inner) => {
+                    inner.into_iter().find_map(|(ik, iv)| match (&ik, iv) {
+                        (Yaml::Symbol(s) | Yaml::Str(s), Yaml::Str(val))
+                            if s == "value" && !val.is_empty() =>
+                        {
+                            Some(val)
+                        }
+                        _ => None,
+                    })
+                }
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+/// `User#check_accounts_right?(actor, right)` over `canvas_policy::Policy` facts.
+pub fn user_check_accounts_right(
+    p: &Policy<'_>,
+    target_user_id: i64,
+    actor_id: i64,
+    right: &str,
+) -> bool {
+    let target_uid = UserId(target_user_id);
+    let Some(target) = p.facts.users.get(&target_uid) else {
+        return false;
+    };
+    if p.fake_student(target_uid) {
+        let home = p
+            .pseudonyms_of(target_uid)
+            .find(|ps| ps.active)
+            .map_or(p.facts.default_account, |ps| ps.account);
+        return p.grants(p.account(home), Some(UserId(actor_id)), right);
+    }
+    let mut search: Vec<AccountId> = p
+        .facts
+        .user_accounts
+        .iter()
+        .filter(|(u, _, _)| *u == target_uid)
+        .map(|&(_, a, _)| a)
+        .collect();
+    if search.is_empty() {
+        search = p.pseudonyms_of(target_uid).map(|ps| ps.account).collect();
+    }
+    if search.is_empty() {
+        if target.deleted {
+            return false;
+        }
+        return p.grants(
+            p.account(p.facts.default_account),
+            Some(UserId(actor_id)),
+            right,
+        );
+    }
+    search
+        .into_iter()
+        .any(|a| p.grants(p.account(a), Some(UserId(actor_id)), right))
+}

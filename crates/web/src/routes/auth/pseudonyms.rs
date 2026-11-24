@@ -1,0 +1,1422 @@
+//! `PseudonymsController` (`app/controllers/pseudonyms_controller.rb`, `lib/api/v1/pseudonym.rb`):
+//! - `GET    /api/v1/accounts/:account_id/logins` (`index`)
+//! - `GET    /api/v1/users/:user_id/logins` (`index`)
+//! - `POST   /api/v1/accounts/:account_id/logins` (`create`)
+//! - `PUT    /api/v1/accounts/:account_id/logins/:id` (`update`)
+//! - `DELETE /api/v1/users/:user_id/logins/:id` (`destroy`)
+//! - `POST   /api/v1/users/reset_password` (`forgot_password`, API)
+//! - `POST   /forgot_password` (`forgot_password`, web JSON/JS/HTML)
+
+use std::collections::HashSet;
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::auth_rows::{self as db, AuthAccountRow, AuthPseudonymRow, NewPseudonym};
+use canvas_policy::ids::{AccountId, UserId};
+use chrono::Duration;
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::redirect;
+use crate::routes::auth::crypto::{
+    authlogic_hex_token, friendly_token, normalize_unique_id_ascii, random_hex, random_uuid,
+    scrypt_encrypt, verify_pseudonym_password,
+};
+use crate::routes::auth::redis_client::RedisClient;
+use crate::routes::auth::{
+    Outcome, account_setting_bool, eval_policy, fmt_time, parse_local_id, resolve_account,
+    resolve_user_id,
+};
+
+const VALID_DECLARED_USER_TYPES: &[&str] = &[
+    "administrative",
+    "observer",
+    "staff",
+    "student",
+    "student_other",
+    "teacher",
+];
+
+const RECOGNIZED_LOGIN_KEYS: &[&str] = &[
+    "unique_id",
+    "password",
+    "sis_user_id",
+    "authentication_provider_id",
+    "integration_id",
+    "workflow_state",
+    "declared_user_type",
+];
+
+const LEGACY_AUTH_TYPES: &[&str] = &["canvas", "cas", "ldap", "saml"];
+
+const DEFAULT_COMMON_PASSWORDS: &[&str] = &[
+    "123456", "password", "12345678", "qwerty", "123456789", "12345", "1234", "111111", "1234567",
+    "dragon", "123123", "baseball", "abc123", "football", "monkey", "letmein", "696969", "shadow",
+    "master", "666666", "qwertyuiop", "123321", "mustang", "1234567890", "michael", "654321",
+    "superman", "1qaz2wsx", "7777777", "121212", "000000", "qazwsx", "123qwe", "killer",
+    "trustno1", "jordan", "jennifer", "zxcvbnm", "asdfgh", "hunter", "buster", "soccer", "harley",
+    "batman", "andrew", "tigger", "sunshine", "iloveyou", "2000", "charlie", "robert", "thomas",
+    "hockey", "ranger", "daniel", "starwars", "klaster", "112233", "george", "computer",
+    "michelle", "jessica", "pepper", "1111", "zxcvbn", "555555", "11111111", "131313", "freedom",
+    "777777", "pass", "maggie", "159753", "aaaaaa", "ginger", "princess", "joshua", "cheese",
+    "amanda", "summer", "love", "ashley", "nicole", "chelsea", "biteme", "matthew", "access",
+    "yankees", "987654321", "dallas", "austin", "thunder", "taylor", "matrix", "mobilemail",
+    "mom", "monitor", "monitoring", "montana", "moon", "moscow",
+];
+
+pub async fn index_account(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| {
+        index_action(call, Some(account_id), None)
+    })
+    .await
+}
+
+pub async fn index_user(
+    State(app): State<AppState>,
+    Path(user_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| index_action(call, None, Some(user_id))).await
+}
+
+pub async fn create_api(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| create_api_action(call, account_id)).await
+}
+
+pub async fn update_api(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| update_api_action(call, account_id, id)).await
+}
+
+pub async fn destroy_api(
+    State(app): State<AppState>,
+    Path((user_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| destroy_api_action(call, user_id, id)).await
+}
+
+pub async fn forgot_password_api(State(app): State<AppState>, req: Request) -> Response {
+    api::serve_json(app, req, |call| forgot_password_action(call, true, true)).await
+}
+
+pub async fn forgot_password_web(State(app): State<AppState>, req: Request) -> Response {
+    let accept = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let wants_json = accept.contains("application/json")
+        || accept.contains("text/javascript")
+        || accept.contains("application/javascript")
+        || (xhr && !accept.contains("text/html"));
+    api::serve_json(app, req, move |call| {
+        forgot_password_action(call, false, wants_json)
+    })
+    .await
+}
+
+async fn get_target_user(
+    call: &Call,
+    path_user_id: Option<&str>,
+    actor_id: i64,
+) -> Result<Option<i64>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let param_uid = path_user_id
+        .map(str::to_string)
+        .or_else(|| call.params.get("user[id]").map(str::to_string));
+    match param_uid {
+        Some(raw) => resolve_user_id(pool, &raw, actor_id).await,
+        None => Ok(Some(actor_id)),
+    }
+}
+
+async fn index_action(
+    call: Call,
+    raw_account_id: Option<String>,
+    raw_user_id: Option<String>,
+) -> Outcome {
+    let Some(login) = &call.ctx.login else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    let actor_id = login.user.id;
+    let pool = call.ctx.app.db.default_pool();
+
+    let account = if let Some(ref raw_acct) = raw_account_id {
+        match resolve_account(&call.ctx, raw_acct).await? {
+            Some(a) => Some(a),
+            None => return Ok(call.error(ApiError::NotFound)),
+        }
+    } else {
+        None
+    };
+
+    let Some(target_user_id) = get_target_user(&call, raw_user_id.as_deref(), actor_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let can_read = eval_policy(&call.ctx, &[actor_id, target_user_id], &[], |p| {
+        p.facts
+            .users
+            .get(&UserId(target_user_id))
+            .is_some_and(|u| p.grants(u, Some(UserId(actor_id)), "read"))
+    })
+    .await?;
+    if !can_read {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    if let Some(acct) = account {
+        if !acct.is_root_account() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "Action must be called on a root account." }),
+            )));
+        }
+        let rows = db::list_pseudonyms_for_account(pool, acct.id, target_user_id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        let Some(page) = Page::from_params(&call.params, rows.len()) else {
+            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        let slice = page.slice(&rows);
+        let sis_allowed = can_read_or_manage_sis(&call.ctx, acct.id, actor_id).await?;
+        let items: Vec<Value> = slice.iter().map(|p| pseudonym_json(p, sis_allowed)).collect();
+        let base = format!("{}/api/v1/accounts/{}/logins", call.origin, acct.id);
+        let link = page.link_header(&base, &call.params);
+        Ok(api::with_link(call.json(Value::Array(items)), &link))
+    } else {
+        // User-scoped list uses `ShardedBookmarkedCollection` ordered by `:id`
+        if let Some(page) = call.params.get("page")
+            && !page.is_empty()
+            && page != "first"
+            && page != "1"
+        {
+            return Err(Fallback("pseudonyms user index bookmark pagination"));
+        }
+        let per_page = call
+            .params
+            .get("per_page")
+            .map_or(10i64, api::paginate::ruby_to_i)
+            .clamp(1, 100) as usize;
+        let rows = db::list_pseudonyms_for_user(pool, target_user_id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        if rows.len() > per_page {
+            return Err(Fallback("pseudonyms user index multi-page bookmark"));
+        }
+        let mut items = Vec::with_capacity(rows.len());
+        for p in &rows {
+            let sis_allowed = can_read_or_manage_sis(&call.ctx, p.account_id, actor_id).await?;
+            items.push(pseudonym_json(p, sis_allowed));
+        }
+        let base = format!("{}/api/v1/users/{target_user_id}/logins", call.origin);
+        let extra_q = call
+            .params
+            .to_query(&["page", "per_page", "access_token", "api_key"]);
+        let prefix = if extra_q.is_empty() {
+            format!("{base}?")
+        } else {
+            format!("{base}?{extra_q}&")
+        };
+        let first_url = format!("{prefix}page=first&per_page={per_page}");
+        let link = format!("<{first_url}>; rel=\"current\",<{first_url}>; rel=\"first\"");
+        Ok(api::with_link(call.json(Value::Array(items)), &link))
+    }
+}
+
+async fn create_api_action(call: Call, raw_account_id: String) -> Outcome {
+    let Some(login) = &call.ctx.login else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    let actor_id = login.user.id;
+    let pool = call.ctx.app.db.default_pool();
+    if db::user_is_fake_student(pool, actor_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    {
+        return Err(Fallback("reject_student_view_student"));
+    }
+
+    let Some(account) = resolve_account(&call.ctx, &raw_account_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(target_user_id) = get_target_user(&call, None, actor_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if !account.is_root_account() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Action must be called on a root account." }),
+        )));
+    }
+
+    let login_map = match call.params.value("login") {
+        Some(Param::Hash(h)) => h,
+        _ => {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "missing required parameter" }),
+            )));
+        }
+    };
+    if !RECOGNIZED_LOGIN_KEYS.iter().any(|k| {
+        login_map
+            .get(*k)
+            .and_then(Param::text)
+            .is_some_and(|s| !s.is_empty())
+    }) {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "missing required parameter" }),
+        )));
+    }
+
+    // Resolve optional `authentication_provider_id` against `@domain_root_account`
+    let auth_provider = if let Some(raw_ap) = login_map
+        .get("authentication_provider_id")
+        .and_then(Param::text)
+        .filter(|s| !s.is_empty())
+    {
+        let found = find_auth_provider_by_id_or_type(pool, call.ctx.domain_root_account.id, raw_ap)
+            .await?;
+        let Some(ap) = found else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        Some(ap)
+    } else {
+        None
+    };
+
+    let perms = pseudonym_perms(
+        &call.ctx,
+        account.id,
+        target_user_id,
+        actor_id,
+        &account,
+        auth_provider.as_ref().and_then(|ap| ap.auth_type.as_deref()),
+        None, // new record: no existing sis_user_id yet
+        true, // new_record
+    )
+    .await?;
+
+    // Apply `update_pseudonym_from_params` field-by-field authorization
+    let unique_id = if let Some(v) = login_map.get("unique_id") {
+        if !perms.update {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        v.text().unwrap_or("").to_string()
+    } else {
+        String::new()
+    };
+
+    if auth_provider.is_some() && !perms.update {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    let declared_user_type = if let Some(v) = login_map.get("declared_user_type") {
+        if !perms.update {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        v.text().filter(|s| !s.is_empty()).map(str::to_string)
+    } else {
+        None
+    };
+
+    let sis_user_id = if let Some(v) = login_map.get("sis_user_id") {
+        if !perms.manage_sis {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        v.text().filter(|s| !s.trim().is_empty()).map(str::to_string)
+    } else {
+        None
+    };
+
+    let integration_id = if let Some(v) = login_map.get("integration_id") {
+        if !perms.manage_sis {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        v.text().filter(|s| !s.trim().is_empty()).map(str::to_string)
+    } else {
+        None
+    };
+
+    let requested_password = login_map
+        .get("password")
+        .and_then(Param::text)
+        .map(str::to_string);
+    if login_map.contains_key("password") {
+        if !perms.passwordable {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "password": ["password can only be set for Canvas authentication"] }),
+            )));
+        }
+        if !perms.change_password {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+    }
+
+    let workflow_state = if let Some(v) = login_map.get("workflow_state") {
+        let ws = v.text().unwrap_or("");
+        if ws != "active" && ws != "suspended" {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "workflow_state": ["invalid workflow_state"] }),
+            )));
+        }
+        let can_del = if sis_user_id.is_some() {
+            perms.manage_sis
+        } else {
+            perms.update
+        };
+        if !can_del {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        ws.to_string()
+    } else {
+        "active".to_string()
+    };
+
+    // Final `authorized_action(@pseudonym, @current_user, :create)`
+    if !perms.create {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    // Validations
+    if unique_id.is_empty() || unique_id.len() > 100 || !unique_id.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        if !unique_id.is_ascii() {
+            return Err(Fallback("non-ASCII unique_id normalization"));
+        }
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "unique_id": ["is invalid"] }),
+        )));
+    }
+    let Some(unique_id_normalized) = normalize_unique_id_ascii(&unique_id) else {
+        return Err(Fallback("non-ASCII unique_id normalization"));
+    };
+    if account_setting_bool(account.settings.as_deref(), "email_pseudonyms", false)
+        && !unique_id.contains('@')
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "unique_id": ["not_email"] }),
+        )));
+    }
+    if let Some(ref dut) = declared_user_type
+        && !VALID_DECLARED_USER_TYPES.contains(&dut.as_str())
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "declared_user_type": ["is not included in the list"] }),
+        )));
+    }
+
+    let legacy_filter = auth_provider
+        .as_ref()
+        .is_some_and(|ap| ap.auth_type.as_deref().is_some_and(|t| LEGACY_AUTH_TYPES.contains(&t)));
+    if db::exists_pseudonym_unique_id(
+        pool,
+        account.id,
+        &unique_id_normalized,
+        auth_provider.as_ref().map(|ap| ap.id),
+        legacy_filter,
+        None,
+    )
+    .await
+    .map_err(|_| Fallback("db error"))?
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "unique_id": ["ID already in use for this account and authentication provider"] }),
+        )));
+    }
+    if let Some(ref sis) = sis_user_id
+        && db::exists_pseudonym_sis_user_id(pool, account.id, sis, None)
+            .await
+            .map_err(|_| Fallback("db error"))?
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "sis_user_id": [format!("SIS ID \"{sis}\" is already in use")] }),
+        )));
+    }
+    if let Some(ref iid) = integration_id
+        && db::exists_pseudonym_integration_id(pool, account.id, iid, None)
+            .await
+            .map_err(|_| Fallback("db error"))?
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "integration_id": [format!("Integration ID \"{iid}\" is already in use")] }),
+        )));
+    }
+
+    // Validate password if explicitly given; else generate temporary password
+    let (plain_pw, auto_generated) = match requested_password {
+        Some(pw) => {
+            if let Some(pw_errs) = validate_password_policy(&call.ctx, &account, &pw).await? {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "password": pw_errs }),
+                )));
+            }
+            (pw, false)
+        }
+        None => (friendly_token(20), true),
+    };
+
+    let salt = friendly_token(20);
+    let crypted = scrypt_encrypt(&plain_pw, &salt);
+    let persistence = authlogic_hex_token();
+    let single_access = friendly_token(20);
+    let perishable = friendly_token(20);
+    let now = call.ctx.clock.now_naive();
+
+    let created = db::insert_pseudonym(
+        pool,
+        &NewPseudonym {
+            user_id: target_user_id,
+            account_id: account.id,
+            workflow_state: &workflow_state,
+            unique_id: &unique_id,
+            unique_id_normalized: &unique_id_normalized,
+            crypted_password: &crypted,
+            password_salt: &salt,
+            persistence_token: &persistence,
+            single_access_token: &single_access,
+            perishable_token: &perishable,
+            password_auto_generated: auto_generated,
+            sis_user_id: sis_user_id.as_deref(),
+            integration_id: integration_id.as_deref(),
+            authentication_provider_id: auth_provider.as_ref().map(|ap| ap.id),
+            declared_user_type: declared_user_type.as_deref(),
+            now,
+        },
+    )
+    .await
+    .map_err(|_| Fallback("db insert pseudonym error"))?;
+
+    // `after_save :update_account_associations_if_account_changed`
+    if let Some(u) = db::find_user(pool, target_user_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+        && u.workflow_state != "creation_pending"
+        && u.workflow_state != "deleted"
+    {
+        let _ = db::ensure_user_account_association(pool, account.id, target_user_id, now).await;
+    }
+
+    let sis_allowed = can_read_or_manage_sis(&call.ctx, created.account_id, actor_id).await?;
+    Ok(call.json(pseudonym_json(&created, sis_allowed)))
+}
+
+async fn update_api_action(call: Call, _raw_account_id: String, raw_id: String) -> Outcome {
+    let Some(login) = &call.ctx.login else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    let actor_id = login.user.id;
+    let pool = call.ctx.app.db.default_pool();
+    if db::user_is_fake_student(pool, actor_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    {
+        return Err(Fallback("reject_student_view_student"));
+    }
+
+    let Some(ps_id) = parse_local_id(&raw_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(ps) = db::find_pseudonym_active(pool, ps_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(_) = db::find_user(pool, ps.user_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(account) = db::find_account(pool, ps.account_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let login_map = match call.params.value("login") {
+        Some(Param::Hash(h)) => h,
+        _ => {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "missing required parameter" }),
+            )));
+        }
+    };
+
+    // Self-password change requires valid `login[old_password]`
+    if login_map.get("password").and_then(Param::text).is_some() && ps.user_id == actor_id {
+        match login_map.get("old_password").and_then(Param::text) {
+            None => {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "old_password": ["parameter is required to change your password"] }),
+                )));
+            }
+            Some(old_pw) => {
+                let (ok, _) = verify_pseudonym_password(
+                    &ps.crypted_password,
+                    &ps.password_salt,
+                    ps.sis_ssha.as_deref(),
+                    ps.password_auto_generated.unwrap_or(false),
+                    old_pw,
+                );
+                if !ok {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "old_password": ["parameter is incorrect"] }),
+                    )));
+                }
+            }
+        }
+    }
+
+    if !RECOGNIZED_LOGIN_KEYS.iter().any(|k| {
+        login_map.get(*k).is_some_and(|p| match p {
+            Param::Null => false,
+            _ => p.text().is_some_and(|s| !s.is_empty()),
+        })
+    }) && !login_map.contains_key("authentication_provider_id")
+        && !login_map.contains_key("sis_user_id")
+        && !login_map.contains_key("integration_id")
+        && !login_map.contains_key("declared_user_type")
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "missing required parameter" }),
+        )));
+    }
+
+    // Resolve `authentication_provider_id` if non-empty
+    let mut resolved_ap: Option<db::AuthProviderRow> = None;
+    let mut clear_ap = false;
+    if let Some(raw_ap_param) = login_map.get("authentication_provider_id") {
+        match raw_ap_param.text().filter(|s| !s.is_empty()) {
+            Some(raw_ap) => {
+                let Some(ap) =
+                    find_auth_provider_by_id_or_type(pool, call.ctx.domain_root_account.id, raw_ap)
+                        .await?
+                else {
+                    return Ok(call.error(ApiError::NotFound));
+                };
+                resolved_ap = Some(ap);
+            }
+            None => {
+                clear_ap = true;
+            }
+        }
+    }
+
+    let mut cur_ap_id = ps.authentication_provider_id;
+    let mut cur_ap_type = ps.authentication_provider_type.clone();
+    let mut cur_sis = ps.sis_user_id.clone();
+
+    let override_sis = call
+        .params
+        .get("override_sis_stickiness")
+        .map_or(true, |v| {
+            matches!(v.to_ascii_lowercase().as_str(), "true" | "1" | "t" | "yes" | "y" | "on")
+        });
+    let stuck = parse_stuck_sis_fields(ps.stuck_sis_fields.as_deref());
+    let can_mod = |field: &str| override_sis || !stuck.contains(field);
+
+    let mut perms = pseudonym_perms(
+        &call.ctx,
+        account.id,
+        ps.user_id,
+        actor_id,
+        &account,
+        cur_ap_type.as_deref(),
+        cur_sis.as_deref(),
+        false,
+    )
+    .await?;
+
+    let mut new_unique_id = ps.unique_id.clone();
+    if let Some(v) = login_map.get("unique_id") {
+        if !perms.update {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        if can_mod("unique_id") {
+            new_unique_id = v.text().unwrap_or("").to_string();
+        }
+    }
+
+    if let Some(ref ap) = resolved_ap {
+        if !perms.update {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        if can_mod("authentication_provider") {
+            cur_ap_id = Some(ap.id);
+            cur_ap_type = ap.auth_type.clone();
+        }
+    }
+
+    let mut new_declared = ps.declared_user_type.clone();
+    if let Some(v) = login_map.get("declared_user_type") {
+        if !perms.update {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        if can_mod("declared_user_type") {
+            new_declared = v.text().filter(|s| !s.is_empty()).map(str::to_string);
+        }
+    }
+
+    if let Some(v) = login_map.get("sis_user_id") {
+        if !perms.manage_sis {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        cur_sis = v.text().filter(|s| !s.trim().is_empty()).map(str::to_string);
+    }
+
+    let mut new_integration = ps.integration_id.clone();
+    if let Some(v) = login_map.get("integration_id") {
+        if !perms.manage_sis {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        new_integration = v.text().filter(|s| !s.trim().is_empty()).map(str::to_string);
+    }
+
+    // Recompute passwordable/delete if auth_provider or sis_user_id changed
+    if resolved_ap.is_some() || login_map.contains_key("sis_user_id") {
+        perms = pseudonym_perms(
+            &call.ctx,
+            account.id,
+            ps.user_id,
+            actor_id,
+            &account,
+            cur_ap_type.as_deref(),
+            cur_sis.as_deref(),
+            false,
+        )
+        .await?;
+    }
+
+    let mut new_pw_plain: Option<String> = None;
+    if login_map.contains_key("password") {
+        if !perms.passwordable {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "password": ["password can only be set for Canvas authentication"] }),
+            )));
+        }
+        if !perms.change_password {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        if can_mod("password") {
+            new_pw_plain = Some(
+                login_map
+                    .get("password")
+                    .and_then(Param::text)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+        }
+    }
+
+    let mut new_workflow_state = ps.workflow_state.clone();
+    if let Some(v) = login_map.get("workflow_state") {
+        let ws = v.text().unwrap_or("");
+        if ws != "active" && ws != "suspended" {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "workflow_state": ["invalid workflow_state"] }),
+            )));
+        }
+        if !perms.delete {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        if can_mod("workflow_state") {
+            new_workflow_state = ws.to_string();
+        }
+    }
+
+    if clear_ap {
+        if !perms.update {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+        if cur_ap_id.is_some() {
+            cur_ap_id = None;
+            cur_ap_type = None;
+        }
+    }
+
+    // `authorized_action(@pseudonym, @current_user, [:update, :change_password])`
+    if !perms.update && !perms.change_password {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    // Validations
+    if new_unique_id.is_empty()
+        || new_unique_id.len() > 100
+        || !new_unique_id.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        if !new_unique_id.is_ascii() {
+            return Err(Fallback("non-ASCII unique_id normalization"));
+        }
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "unique_id": ["is invalid"] }),
+        )));
+    }
+    let Some(new_norm) = normalize_unique_id_ascii(&new_unique_id) else {
+        return Err(Fallback("non-ASCII unique_id normalization"));
+    };
+    if let Some(ref dut) = new_declared
+        && !VALID_DECLARED_USER_TYPES.contains(&dut.as_str())
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "declared_user_type": ["is not included in the list"] }),
+        )));
+    }
+    let legacy_filter = cur_ap_type
+        .as_deref()
+        .is_some_and(|t| LEGACY_AUTH_TYPES.contains(&t));
+    if db::exists_pseudonym_unique_id(
+        pool,
+        account.id,
+        &new_norm,
+        cur_ap_id,
+        legacy_filter,
+        Some(ps.id),
+    )
+    .await
+    .map_err(|_| Fallback("db error"))?
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "unique_id": ["ID already in use for this account and authentication provider"] }),
+        )));
+    }
+    if let Some(ref sis) = cur_sis
+        && db::exists_pseudonym_sis_user_id(pool, account.id, sis, Some(ps.id))
+            .await
+            .map_err(|_| Fallback("db error"))?
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "sis_user_id": [format!("SIS ID \"{sis}\" is already in use")] }),
+        )));
+    }
+    if let Some(ref iid) = new_integration
+        && db::exists_pseudonym_integration_id(pool, account.id, iid, Some(ps.id))
+            .await
+            .map_err(|_| Fallback("db error"))?
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "integration_id": [format!("Integration ID \"{iid}\" is already in use")] }),
+        )));
+    }
+
+    let new_pw_tuple = if let Some(ref pw) = new_pw_plain {
+        if let Some(pw_errs) = validate_password_policy(&call.ctx, &account, pw).await? {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "password": pw_errs }),
+            )));
+        }
+        let salt = friendly_token(20);
+        let crypted = scrypt_encrypt(pw, &salt);
+        let persistence = authlogic_hex_token();
+        Some((crypted, salt, persistence, false))
+    } else {
+        None
+    };
+
+    let now = call.ctx.clock.now_naive();
+
+    // `before_update :audit_log_update`
+    if new_workflow_state != ps.workflow_state {
+        let audit_action = if new_workflow_state == "suspended" || new_workflow_state == "deleted" {
+            Some(new_workflow_state.as_str())
+        } else if ps.workflow_state == "suspended" {
+            Some("unsuspended")
+        } else {
+            None
+        };
+        if let Some(act) = audit_action {
+            let killswitch = canvas_db::settings::get(pool, "pseudonym_auditor_killswitch")
+                .await
+                .ok()
+                .flatten();
+            if killswitch.as_deref() != Some("true") {
+                let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
+                let pid = std::process::id().to_string();
+                let uuid = random_uuid();
+                let _ = db::insert_pseudonym_audit(
+                    pool,
+                    ps.id,
+                    ps.account_id,
+                    actor_id,
+                    act,
+                    &hostname,
+                    &pid,
+                    &uuid,
+                    None,
+                    now,
+                )
+                .await;
+            }
+        }
+    }
+
+    let updated = db::update_pseudonym(
+        pool,
+        ps.id,
+        &new_unique_id,
+        &new_norm,
+        &new_workflow_state,
+        cur_sis.as_deref(),
+        new_integration.as_deref(),
+        cur_ap_id,
+        new_declared.as_deref(),
+        new_pw_tuple
+            .as_ref()
+            .map(|(c, s, p, ag)| (c.as_str(), s.as_str(), p.as_str(), *ag)),
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("db update pseudonym error"))?;
+
+    let sis_allowed = can_read_or_manage_sis(&call.ctx, updated.account_id, actor_id).await?;
+    Ok(call.json(pseudonym_json(&updated, sis_allowed)))
+}
+
+async fn destroy_api_action(call: Call, raw_user_id: String, raw_id: String) -> Outcome {
+    let Some(login) = &call.ctx.login else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    let actor_id = login.user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(target_user_id) = resolve_user_id(pool, &raw_user_id, actor_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(ps_id) = parse_local_id(&raw_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(ps) = db::find_pseudonym_active(pool, ps_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if ps.user_id != target_user_id {
+        return Ok(call.error(ApiError::NotFound));
+    }
+    let Some(account) = db::find_account(pool, ps.account_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let perms = pseudonym_perms(
+        &call.ctx,
+        account.id,
+        ps.user_id,
+        actor_id,
+        &account,
+        ps.authentication_provider_type.as_deref(),
+        ps.sis_user_id.as_deref(),
+        false,
+    )
+    .await?;
+    if !perms.delete {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    let active_count = db::count_active_pseudonyms_for_user(pool, target_user_id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    if active_count < 2 {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({
+                "errors": {
+                    "base": [{
+                        "type": "Users must have at least one login",
+                        "attribute": null,
+                        "message": "Users must have at least one login"
+                    }]
+                }
+            }),
+        )));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let killswitch = canvas_db::settings::get(pool, "pseudonym_auditor_killswitch")
+        .await
+        .ok()
+        .flatten();
+    if killswitch.as_deref() != Some("true") {
+        let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "rust".to_string());
+        let pid = std::process::id().to_string();
+        let uuid = random_uuid();
+        let _ = db::insert_pseudonym_audit(
+            pool,
+            ps.id,
+            ps.account_id,
+            actor_id,
+            "deleted",
+            &hostname,
+            &pid,
+            &uuid,
+            None,
+            now,
+        )
+        .await;
+    }
+
+    let deleted = db::soft_delete_pseudonym(pool, ps.id, now)
+        .await
+        .map_err(|_| Fallback("db delete pseudonym error"))?;
+
+    let sis_allowed = can_read_or_manage_sis(&call.ctx, deleted.account_id, actor_id).await?;
+    Ok(call.json(pseudonym_json(&deleted, sis_allowed)))
+}
+
+async fn forgot_password_action(call: Call, is_api: bool, wants_json: bool) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    if is_api {
+        let Some(login) = &call.ctx.login else {
+            return Ok(call.error(ApiError::Unauthenticated));
+        };
+        let actor_id = login.user.id;
+        let actor_ps_acct = match &login.pseudonym {
+            Some(p) => p.account_id,
+            None => match canvas_db::users::first_login_account(pool, actor_id)
+                .await
+                .map_err(|_| Fallback("db error"))?
+            {
+                Some(a) => a,
+                None => return Ok(call.error(ApiError::Unauthorized)),
+            },
+        };
+        let allowed = eval_policy(&call.ctx, &[actor_id], &[actor_ps_acct], |p| {
+            p.grants(
+                p.account(AccountId(actor_ps_acct)),
+                Some(UserId(actor_id)),
+                "manage_user_logins",
+            )
+        })
+        .await?;
+        if !allowed {
+            return Ok(call.error(ApiError::Unauthorized));
+        }
+    }
+
+    let email = if is_api {
+        call.params.get("email").map(str::to_string)
+    } else {
+        call.params
+            .get("pseudonym_session[unique_id_forgot]")
+            .map(str::to_string)
+    };
+
+    let root_id = call.ctx.domain_root_account.id;
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .map(|a| a.id);
+    let mut trusted_accounts = vec![root_id];
+    if let Some(sa) = site_admin_id
+        && sa != root_id
+    {
+        trusted_accounts.push(sa);
+    }
+
+    let mut ccs = Vec::new();
+    let mut seen_ids = HashSet::new();
+    if let Some(ref em) = email
+        && !em.trim().is_empty()
+    {
+        for cc in db::find_active_email_channels_by_path(pool, em)
+            .await
+            .map_err(|_| Fallback("db error"))?
+        {
+            if seen_ids.insert(cc.id) {
+                ccs.push(cc);
+            }
+        }
+        if let Some(norm) = normalize_unique_id_ascii(em) {
+            for ps in db::find_pseudonyms_in_accounts_by_unique_id(pool, &[root_id], &norm)
+                .await
+                .map_err(|_| Fallback("db error"))?
+            {
+                let cc = match db::find_comm_channel_by_path_type(pool, ps.user_id, &ps.unique_id, "email", true)
+                    .await
+                    .map_err(|_| Fallback("db error"))?
+                {
+                    Some(c) => Some(c),
+                    None => db::find_default_comm_channel_for_user(pool, ps.user_id)
+                        .await
+                        .map_err(|_| Fallback("db error"))?,
+                };
+                if let Some(c) = cc
+                    && seen_ids.insert(c.id)
+                {
+                    ccs.push(c);
+                }
+            }
+        }
+    }
+
+    // Keep only CCs whose user has an active pseudonym in root_id or trusted_accounts
+    let mut matched = Vec::new();
+    for cc in ccs {
+        let user_pseudonyms = db::list_pseudonyms_for_user(pool, cc.user_id)
+            .await
+            .map_err(|_| Fallback("db error"))?;
+        if let Some(ps) = user_pseudonyms
+            .iter()
+            .find(|p| trusted_accounts.contains(&p.account_id))
+        {
+            matched.push((cc, ps.account_id));
+        }
+    }
+
+    if is_api {
+        let actor_id = call.ctx.login.as_ref().expect("checked").user.id;
+        for &(_, ps_acct) in &matched {
+            let ok = eval_policy(&call.ctx, &[actor_id], &[ps_acct], |p| {
+                p.grants(
+                    p.account(AccountId(ps_acct)),
+                    Some(UserId(actor_id)),
+                    "manage_user_logins",
+                )
+            })
+            .await?;
+            if !ok {
+                return Ok(call.error(ApiError::Unauthorized));
+            }
+        }
+        if matched.is_empty() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::NOT_FOUND,
+                json!({ "requested": false }),
+            )));
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let expires_at = now + Duration::hours(2);
+    let mut redis = RedisClient::connect(call.ctx.app.test_mode).ok();
+    for (cc, _) in &matched {
+        let cache_key = format!("recent_password_reset/{}", cc.id);
+        let skip = redis
+            .as_mut()
+            .and_then(|r| r.get(&cache_key).ok().flatten())
+            .is_some();
+        if !skip {
+            let code = random_hex(20);
+            let _ = db::update_cc_forgot_password_code(pool, cc.id, &code, expires_at, now).await;
+            if let Some(r) = redis.as_mut() {
+                let _ = r.setex(&cache_key, 1800, "1");
+            }
+        }
+    }
+
+    if is_api {
+        Ok(call.json(json!({ "requested": true })))
+    } else {
+        // Web `/forgot_password` responds JSON for Accept JSON/JS or XHR, else redirects to `/login/canvas`
+        let is_json = wants_json
+            || call.params.get("format") == Some("json")
+            || call.params.get("format") == Some("js");
+        if is_json {
+            Ok(call.json(json!({ "requested": true })))
+        } else {
+            Ok(redirect::found(&format!("{}/login/canvas", call.origin)))
+        }
+    }
+}
+
+/// `Api::V1::Pseudonym#pseudonym_json` (`lib/api/v1/pseudonym.rb`).
+pub fn pseudonym_json(p: &AuthPseudonymRow, include_sis: bool) -> Value {
+    let mut m = Map::new();
+    m.insert("account_id".into(), json!(p.account_id));
+    m.insert("id".into(), json!(p.id));
+    if include_sis {
+        m.insert("sis_user_id".into(), json!(p.sis_user_id));
+        m.insert("integration_id".into(), json!(p.integration_id));
+    }
+    m.insert("unique_id".into(), json!(p.unique_id));
+    m.insert("user_id".into(), json!(p.user_id));
+    m.insert(
+        "authentication_provider_id".into(),
+        json!(p.authentication_provider_id),
+    );
+    m.insert("created_at".into(), json!(fmt_time(p.created_at)));
+    m.insert("workflow_state".into(), json!(p.workflow_state));
+    m.insert("declared_user_type".into(), json!(p.declared_user_type));
+    if let Some(ref ap_type) = p.authentication_provider_type {
+        m.insert("authentication_provider_type".into(), json!(ap_type));
+    }
+    Value::Object(m)
+}
+
+async fn can_read_or_manage_sis(
+    ctx: &crate::Ctx,
+    account_id: i64,
+    actor_id: i64,
+) -> Result<bool, Fallback> {
+    eval_policy(ctx, &[actor_id], &[account_id], |p| {
+        let acct = p.account(AccountId(account_id));
+        p.grants(acct, Some(UserId(actor_id)), "read_sis")
+            || p.grants(acct, Some(UserId(actor_id)), "manage_sis")
+    })
+    .await
+}
+
+struct PseudonymPerms {
+    create: bool,
+    update: bool,
+    manage_sis: bool,
+    passwordable: bool,
+    change_password: bool,
+    delete: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn pseudonym_perms(
+    ctx: &crate::Ctx,
+    account_id: i64,
+    owner_id: i64,
+    actor_id: i64,
+    account_row: &AuthAccountRow,
+    auth_provider_type: Option<&str>,
+    sis_user_id: Option<&str>,
+    is_new_record: bool,
+) -> Result<PseudonymPerms, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let passwordable = match auth_provider_type {
+        Some(t) => t == "canvas",
+        None => db::account_has_canvas_auth(pool, account_id)
+            .await
+            .map_err(|_| Fallback("db error"))?,
+    };
+
+    let (base_update, has_manage_sis) =
+        eval_policy(ctx, &[actor_id, owner_id], &[account_id], |p| {
+            let acct = p.account(AccountId(account_id));
+            let manage_logins = p.grants(acct, Some(UserId(actor_id)), "manage_user_logins");
+            let subset = p.has_subset_of_account_permissions(
+                UserId(owner_id),
+                Some(UserId(actor_id)),
+                AccountId(account_id),
+            );
+            let can_read_user = p
+                .facts
+                .users
+                .get(&UserId(owner_id))
+                .is_some_and(|u| p.grants(u, Some(UserId(actor_id)), "read"));
+            let upd = manage_logins && subset && can_read_user;
+            let sis = upd && p.grants(acct, Some(UserId(actor_id)), "manage_sis");
+            (upd, sis)
+        })
+        .await?;
+
+    let admins_can_change_pw =
+        account_setting_bool(account_row.settings.as_deref(), "admins_can_change_passwords", false);
+    let change_password = passwordable
+        && (owner_id == actor_id
+            || (is_new_record && base_update)
+            || (admins_can_change_pw && base_update));
+    let delete = if sis_user_id.is_some() {
+        has_manage_sis
+    } else {
+        base_update
+    };
+
+    Ok(PseudonymPerms {
+        create: base_update,
+        update: base_update,
+        manage_sis: has_manage_sis,
+        passwordable,
+        change_password,
+        delete,
+    })
+}
+
+async fn find_auth_provider_by_id_or_type(
+    pool: &canvas_db::PgPool,
+    account_id: i64,
+    raw: &str,
+) -> Result<Option<db::AuthProviderRow>, Fallback> {
+    const VALID_TYPES: &[&str] = &[
+        "apple",
+        "canvas",
+        "cas",
+        "clever",
+        "facebook",
+        "github",
+        "google",
+        "ldap",
+        "linkedin",
+        "microsoft",
+        "openid_connect",
+        "saml",
+        "saml_idp_discovery",
+    ];
+    if VALID_TYPES.contains(&raw) {
+        return db::find_active_auth_provider_by_type(pool, account_id, raw)
+            .await
+            .map_err(|_| Fallback("db error"));
+    }
+    let Some(id) = parse_local_id(raw)? else {
+        return Ok(None);
+    };
+    db::find_active_auth_provider_by_id(pool, account_id, id)
+        .await
+        .map_err(|_| Fallback("db error"))
+}
+
+fn parse_stuck_sis_fields(raw: Option<&str>) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Some(raw) = raw else {
+        return set;
+    };
+    if let Ok(Yaml::Array(items)) = yaml::decode(raw) {
+        for item in items {
+            match item {
+                Yaml::Str(s) | Yaml::Symbol(s) => {
+                    set.insert(s);
+                }
+                _ => {}
+            }
+        }
+    }
+    set
+}
+
+/// `Canvas::Security::PasswordPolicy.validate` (`lib/canvas/security/password_policy.rb`).
+async fn validate_password_policy(
+    ctx: &crate::Ctx,
+    account: &AuthAccountRow,
+    password: &str,
+) -> Result<Option<Vec<&'static str>>, Fallback> {
+    let mut errs = Vec::new();
+    if password.chars().count() > 255 {
+        errs.push("too_long");
+    }
+    let complexity_enabled = eval_policy(ctx, &[], &[account.id], |p| {
+        p.feature_enabled(AccountId(account.id), "password_complexity")
+    })
+    .await?;
+
+    // Check if account has custom `password_policy` hash in settings
+    let policy_entries = account.settings.as_deref().and_then(|raw| {
+        let (Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) =
+            yaml::decode(raw).ok()?
+        else {
+            return None;
+        };
+        entries.into_iter().find_map(|(k, v)| {
+            if matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == "password_policy") {
+                match v {
+                    Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => Some(e),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        })
+    });
+
+    let get_pol = |key: &str| -> Option<Yaml> {
+        policy_entries.as_ref()?.iter().find_map(|(k, v)| {
+            matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == key).then(|| v.clone())
+        })
+    };
+
+    if get_pol("common_passwords_attachment_id")
+        .is_some_and(|v| !matches!(v, Yaml::Nil) && !matches!(&v, Yaml::Str(s) if s.is_empty()))
+    {
+        return Err(Fallback("custom password dictionary attachment"));
+    }
+    if get_pol("max_repeats").is_some() || get_pol("max_sequence").is_some() {
+        return Err(Fallback("custom password_policy repeats/sequence"));
+    }
+    let disallow_common = match get_pol("disallow_common_passwords") {
+        Some(Yaml::Bool(b)) => b,
+        Some(Yaml::Str(s)) => matches!(s.as_str(), "true" | "1"),
+        _ => false,
+    };
+    if disallow_common && DEFAULT_COMMON_PASSWORDS.contains(&password.to_ascii_lowercase().as_str()) {
+        errs.push("common");
+    }
+
+    if complexity_enabled {
+        let min_len = match get_pol("minimum_character_length") {
+            Some(Yaml::Int(n)) => n.max(0) as usize,
+            Some(Yaml::Str(s)) => s.parse().unwrap_or(8),
+            _ => 8,
+        };
+        if password.chars().count() < min_len {
+            errs.push("too_short");
+        }
+        let req_num = match get_pol("require_number_characters") {
+            Some(Yaml::Bool(b)) => b,
+            Some(Yaml::Str(s)) => matches!(s.as_str(), "true" | "1"),
+            _ => false,
+        };
+        if req_num && !password.chars().any(|c| c.is_ascii_digit()) {
+            errs.push("no_digits");
+        }
+        let req_sym = match get_pol("require_symbol_characters") {
+            Some(Yaml::Bool(b)) => b,
+            Some(Yaml::Str(s)) => matches!(s.as_str(), "true" | "1"),
+            _ => false,
+        };
+        if req_sym
+            && !password
+                .chars()
+                .any(|c| "!@#$%^&*()_+-=[]{}|;:'\"<>,.?/".contains(c))
+        {
+            errs.push("no_symbols");
+        }
+    } else if password.chars().count() < 8 {
+        errs.push("too_short");
+    }
+
+    if errs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(errs))
+    }
+}
