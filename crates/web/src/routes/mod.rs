@@ -78,6 +78,7 @@ pub fn table() -> Router<AppState> {
         .merge(pages::routes())
         .merge(pacing::routes())
         .merge(sis_jobs::routes())
+        .merge(speedgrader::routes())
         .merge(submissions::routes())
         .merge(polls_ai::routes())
         .merge(users::routes())
