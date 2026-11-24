@@ -136,6 +136,82 @@ mod_quiz.context_module_tags.create!(context_module: mod_cm, context: mod_course
 mod_ov = mod_cm.assignment_overrides.create!
 mod_ov.assignment_override_students.create!(user: mod_student)
 
+# Dedicated isolated course for Wave 5 `include[]=peer_review` (course-level flag + PeerReviewSubAssignment)
+# and `include[]=checkpoints` (discussion checkpoints sub-assignments + overrides) parity.
+pr_course = account.courses.create!(name: "Wave5 PR & Checkpoints Parity", workflow_state: "available")
+pr_course.enable_feature!(:peer_review_allocation_and_grading)
+pr_teacher = User.create!(name: "W5 PR Teacher")
+pr_t_pseudo = ensure_pseudonym(pr_teacher, account)
+pr_course.enroll_teacher(pr_teacher, enrollment_state: "active")
+pr_student = User.create!(name: "W5 PR Student")
+pr_s_pseudo = ensure_pseudonym(pr_student, account)
+pr_course.enroll_student(pr_student, enrollment_state: "active")
+pr_sec1 = pr_course.course_sections.create!(name: "PR Sec 1")
+pr_ag = pr_course.assignment_groups.create!(name: "PR Group", position: 1)
+pr_plain = pr_course.assignments.create!(
+  title: "PR Plain Asg",
+  assignment_group: pr_ag,
+  points_possible: 10,
+  submission_types: "online_text_entry",
+  workflow_state: "published"
+)
+pr_asg = pr_course.assignments.create!(
+  title: "PR Parent Asg",
+  assignment_group: pr_ag,
+  peer_reviews: true,
+  peer_review_count: 1,
+  points_possible: 20,
+  due_at: Time.utc(2027, 5, 10, 12, 0, 0),
+  unlock_at: Time.utc(2027, 5, 1, 12, 0, 0),
+  lock_at: Time.utc(2027, 5, 20, 12, 0, 0),
+  submission_types: "online_text_entry",
+  workflow_state: "published"
+)
+pr_sub = PeerReview::PeerReviewCreatorService.call(
+  parent_assignment: pr_asg,
+  points_possible: 10,
+  due_at: Time.utc(2027, 5, 15, 12, 0, 0),
+  unlock_at: Time.utc(2027, 5, 11, 12, 0, 0),
+  lock_at: Time.utc(2027, 5, 19, 12, 0, 0)
+)
+pr_parent_ov = AssignmentOverride.create!(
+  assignment: pr_asg,
+  set: pr_sec1,
+  due_at: Time.utc(2027, 5, 12, 12, 0, 0)
+)
+PeerReview::DateOverriderService.call(
+  peer_review_sub_assignment: pr_sub,
+  overrides: [{ course_section_id: pr_sec1.id, due_at: Time.utc(2027, 5, 16, 12, 0, 0) }]
+)
+
+account.enable_feature!(:discussion_checkpoints)
+cp_disc = DiscussionTopic.create_graded_topic!(course: pr_course, title: "CP Graded Disc")
+cp_asg = cp_disc.assignment
+cp_asg.update!(assignment_group: pr_ag, workflow_state: "published", has_sub_assignments: true)
+cp_sub1 = cp_asg.sub_assignments.create!(
+  context: pr_course,
+  title: cp_asg.title,
+  sub_assignment_tag: CheckpointLabels::REPLY_TO_TOPIC,
+  points_possible: 5,
+  due_at: Time.utc(2027, 6, 5, 12, 0, 0),
+  workflow_state: "published"
+)
+cp_sub2 = cp_asg.sub_assignments.create!(
+  context: pr_course,
+  title: cp_asg.title,
+  sub_assignment_tag: CheckpointLabels::REPLY_TO_ENTRY,
+  points_possible: 5,
+  due_at: Time.utc(2027, 6, 8, 12, 0, 0),
+  workflow_state: "published"
+)
+cp_parent_ov = AssignmentOverride.create!(assignment: cp_asg, set: pr_sec1, due_at: Time.utc(2027, 6, 10, 12, 0, 0))
+AssignmentOverride.create!(
+  assignment: cp_sub1,
+  parent_override: cp_parent_ov,
+  set: pr_sec1,
+  due_at: Time.utc(2027, 6, 6, 12, 0, 0)
+)
+
 out = {
   "rails" => build_twin(account, "Rails"),
   "rust" => build_twin(account, "Rust"),
@@ -151,6 +227,17 @@ out = {
     "asg_id" => mod_asg.id,
     "page_id" => mod_page.id,
     "quiz_id" => mod_quiz.id,
+  },
+  "pr_cp_read" => {
+    "course_id" => pr_course.id,
+    "ag_id" => pr_ag.id,
+    "teacher_id" => pr_teacher.id,
+    "teacher_pseudonym" => pr_t_pseudo.id,
+    "student_id" => pr_student.id,
+    "student_pseudonym" => pr_s_pseudo.id,
+    "pr_asg_id" => pr_asg.id,
+    "pr_plain_id" => pr_plain.id,
+    "cp_asg_id" => cp_asg.id,
   },
 }
 puts "WRITE_FIXTURES=" + JSON.generate(out)

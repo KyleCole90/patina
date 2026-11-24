@@ -78,6 +78,8 @@ pub struct AssignmentRows {
     pub course_students: HashMap<i64, Vec<i64>>,
     pub profile_pics: HashMap<i64, Vec<adb::ProfilePicAttachment>>,
     pub peer_review_subs: HashMap<i64, i64>,
+    pub sub_assignments: HashMap<i64, Vec<i64>>,
+    pub course_peer_review_enabled: HashSet<i64>,
     pub assignments_with_peer_review_subs: HashSet<i64>,
     pub viewer_has_assigned_assessments: bool,
 }
@@ -106,10 +108,17 @@ impl AssignmentRows {
                 .chain(subs.iter().map(|s| s.assignment_id)),
         );
 
-        // 2. Peer review sub-assignments if requested.
+        // 2. Peer review & checkpoint sub-assignments.
         if need.include_peer_review && !asg_ids.is_empty() {
             for (parent, sub) in adb::peer_review_sub_assignments(pool, &asg_ids).await? {
                 r.peer_review_subs.insert(parent, sub);
+                asg_ids.push(sub);
+            }
+            asg_ids = uniq(asg_ids);
+        }
+        if !asg_ids.is_empty() {
+            for (parent, sub) in adb::sub_assignments_for_parents(pool, &asg_ids).await? {
+                r.sub_assignments.entry(parent).or_default().push(sub);
                 asg_ids.push(sub);
             }
             asg_ids = uniq(asg_ids);
@@ -358,6 +367,68 @@ impl AssignmentRows {
         let acct_ids: Vec<i64> = r.base.accounts.keys().copied().collect();
         r.has_brand_overrides = adb::accounts_have_brand_overrides(pool, &acct_ids).await?;
 
+        // Resolve course-level `peer_review_allocation_and_grading` flag (state: hidden, applies_to: Course).
+        if !course_ids.is_empty() {
+            let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+            let flag_accts = uniq(acct_ids.iter().copied().chain(site_admin));
+            let flag_rows = adb::feature_flag_states(
+                pool,
+                "peer_review_allocation_and_grading",
+                &course_ids,
+                &flag_accts,
+            )
+            .await?;
+            let mut acct_flags: HashMap<i64, String> = HashMap::new();
+            let mut course_flags: HashMap<i64, String> = HashMap::new();
+            for (ct, cid, st) in flag_rows {
+                if ct == "Account" {
+                    acct_flags.insert(cid, st);
+                } else if ct == "Course" {
+                    course_flags.insert(cid, st);
+                }
+            }
+            for &cid in &course_ids {
+                let Some(course_row) = r.base.courses.get(&cid) else {
+                    continue;
+                };
+                // Walk from highest ancestor (site_admin -> root -> ... -> course account) down to course.
+                let mut chain: Vec<i64> = Vec::new();
+                let mut cur = Some(course_row.row.account_id);
+                while let Some(aid) = cur {
+                    if chain.contains(&aid) {
+                        break;
+                    }
+                    chain.push(aid);
+                    cur = r.base.accounts.get(&aid).and_then(|a| a.row.parent_account_id);
+                }
+                if let Some(sa) = site_admin {
+                    if !chain.contains(&sa) {
+                        chain.push(sa);
+                    }
+                }
+                chain.reverse();
+                let mut found: Option<&str> = None;
+                let mut locked = false;
+                for aid in chain {
+                    if let Some(st) = acct_flags.get(&aid) {
+                        found = Some(st.as_str());
+                        if st != "allowed" && st != "allowed_on" {
+                            locked = true;
+                            break;
+                        }
+                    }
+                }
+                if !locked {
+                    if let Some(st) = course_flags.get(&cid) {
+                        found = Some(st.as_str());
+                    }
+                }
+                if matches!(found, Some("on" | "allowed_on")) {
+                    r.course_peer_review_enabled.insert(cid);
+                }
+            }
+        }
+
         for a in asgs {
             r.assignments.insert(a.id, a);
         }
@@ -537,6 +608,10 @@ impl AssignmentView<'_> {
         self.view
             .p
             .feature_enabled(AccountId(self.course_account_id(course_id)), "discussion_checkpoints")
+    }
+
+    pub(crate) fn course_peer_review_allocation_enabled(&self, course_id: i64) -> bool {
+        self.rows.course_peer_review_enabled.contains(&course_id)
     }
 
     pub(crate) fn course_enable_paces(&self, course_id: i64) -> bool {
@@ -748,11 +823,47 @@ impl AssignmentView<'_> {
         hash.insert("graded_submissions_exist".into(), graded_subs_exist.into());
 
         if args.include_checkpoints && self.course_discussion_checkpoints_enabled(course_id) {
-            if a.has_sub_assignments {
-                return Err(Unported("assignment_json checkpoints"));
+            hash.insert("has_sub_assignments".into(), a.has_sub_assignments.into());
+            let sub_ids = self
+                .rows
+                .sub_assignments
+                .get(&a.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let mut checkpoints = Vec::with_capacity(sub_ids.len());
+            for &sid in sub_ids {
+                let sub = self.assignment_row(sid);
+                let can_update = self
+                    .view
+                    .p
+                    .facts
+                    .coursework
+                    .assignments
+                    .get(&sid)
+                    .is_some_and(|sa| self.view.p.grants(sa, self.view.viewer.map(UserId), "update"));
+                let ovs = if can_update {
+                    let active_ovs: Vec<&adb::AssignmentOverride> = self
+                        .rows
+                        .overrides
+                        .iter()
+                        .filter(|o| o.assignment_id == Some(sid) && o.workflow_state == "active")
+                        .collect();
+                    self.assignment_overrides_json(&active_ovs)?
+                } else {
+                    vec![]
+                };
+                let mut cp = Map::new();
+                cp.insert("name".into(), opt(sub.title.clone()));
+                cp.insert("tag".into(), opt(sub.sub_assignment_tag.clone()));
+                cp.insert("points_possible".into(), opt(sub.points_possible));
+                cp.insert("due_at".into(), time(sub.due_at));
+                cp.insert("only_visible_to_overrides".into(), sub.only_visible_to_overrides.into());
+                cp.insert("overrides".into(), Value::Array(ovs));
+                cp.insert("unlock_at".into(), time(sub.unlock_at));
+                cp.insert("lock_at".into(), time(sub.lock_at));
+                checkpoints.push(Value::Object(cp));
             }
-            hash.insert("has_sub_assignments".into(), false.into());
-            hash.insert("checkpoints".into(), json!([]));
+            hash.insert("checkpoints".into(), Value::Array(checkpoints));
         }
         if a.kind == "SubAssignment" {
             hash.insert("sub_assignment_tag".into(), opt(a.sub_assignment_tag.clone()));
@@ -878,10 +989,7 @@ impl AssignmentView<'_> {
 
         // `extract_peer_review_params`
         if a.peer_reviews {
-            let pr_alloc = self.view.p.feature_enabled(
-                AccountId(self.course_account_id(course_id)),
-                "peer_review_allocation_and_grading",
-            );
+            let pr_alloc = self.course_peer_review_allocation_enabled(course_id);
             if a.automatic_peer_reviews || pr_alloc {
                 hash.insert("peer_review_count".into(), opt(a.peer_review_count));
                 if a.automatic_peer_reviews {
@@ -892,7 +1000,7 @@ impl AssignmentView<'_> {
                     hash.insert("peer_review_across_sections".into(), a.peer_review_across_sections.into());
                 }
                 if pr_alloc {
-                    let has_prs = self.rows.assignments_with_peer_review_subs.contains(&a.id);
+                    let has_prs = a.kind == "Assignment" && self.rows.assignments_with_peer_review_subs.contains(&a.id);
                     hash.insert("has_peer_review_submissions".into(), has_prs.into());
                 }
             }
@@ -1201,7 +1309,7 @@ impl AssignmentView<'_> {
                 sub_args.include_peer_review = false;
                 let pr_json = self.assignment_json(&sub_args)?;
                 hash.insert("peer_review_sub_assignment".into(), Value::Object(pr_json));
-            } else if self.view.p.feature_enabled(acct, "peer_review_allocation_and_grading") {
+            } else if self.course_peer_review_allocation_enabled(course_id) {
                 hash.insert("peer_review_sub_assignment".into(), Value::Null);
             }
         }
@@ -1556,7 +1664,12 @@ impl AssignmentView<'_> {
         let now = self.view.p.now();
         let (unlock_at, lock_at, _) = self.overridden_dates_for(a, self.view.viewer);
         let paces = self.course_enable_paces(course_id);
-        let asset_string = format!("assignment_{}", a.id);
+        let asset_prefix = match a.kind.as_str() {
+            "PeerReviewSubAssignment" => "peer_review_sub_assignment",
+            "SubAssignment" => "sub_assignment",
+            _ => "assignment",
+        };
+        let asset_string = format!("{asset_prefix}_{}", a.id);
 
         if !paces && unlock_at.is_some_and(|u| u > now) {
             return Ok(Some(LockInfo {

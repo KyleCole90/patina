@@ -1137,6 +1137,49 @@ pub async fn peer_review_sub_assignments(
     .await
 }
 
+/// Active discussion checkpoint sub-assignments (`type = 'SubAssignment'`) for `parent_ids`.
+pub async fn sub_assignments_for_parents(
+    pool: &PgPool,
+    parent_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT parent_assignment_id, id FROM public.assignments
+         WHERE parent_assignment_id = ANY($1)
+           AND type = 'SubAssignment'
+           AND workflow_state <> 'deleted'
+         ORDER BY id",
+    )
+    .bind(parent_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Feature flag rows for `feature` on any of `course_ids` or `account_ids`.
+pub async fn feature_flag_states(
+    pool: &PgPool,
+    feature: &str,
+    course_ids: &[i64],
+    account_ids: &[i64],
+) -> Result<Vec<(String, i64, String)>, sqlx::Error> {
+    if course_ids.is_empty() && account_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT context_type, context_id, state FROM public.feature_flags
+         WHERE feature = $1
+           AND ((context_type = 'Course' AND context_id = ANY($2))
+             OR (context_type = 'Account' AND context_id = ANY($3)))",
+    )
+    .bind(feature)
+    .bind(course_ids)
+    .bind(account_ids)
+    .fetch_all(pool)
+    .await
+}
+
 /// Check if any assignment has a peer review completed submission (`peer_review_submissions?`).
 pub async fn assignments_with_peer_review_submissions(
     pool: &PgPool,

@@ -181,6 +181,21 @@ if fx.get("mod_ov_read"):
         reads.append((who, f"/api/v1/courses/{c}/pages/{mo['page_id']}/date_details"))
         reads.append((who, f"/api/v1/courses/{c}/quizzes/{mo['quiz_id']}/date_details"))
 
+# Wave 5: course-level peer_review include + checkpoints JSON parity
+if fx.get("pr_cp_read"):
+    pc = fx["pr_cp_read"]
+    c = str(pc["course_id"])
+    logins[str(pc["teacher_id"])] = str(pc["teacher_pseudonym"])
+    logins[str(pc["student_id"])] = str(pc["student_pseudonym"])
+    for who in (str(pc["teacher_id"]), str(pc["student_id"]), None):
+        reads.append((who, f"/api/v1/courses/{c}/assignment_groups?include[]=assignments&include[]=peer_review&include[]=checkpoints&include[]=all_dates&exclude_response_fields[]=needs_grading_count&override_assignment_dates=false&per_page=50"))
+        reads.append((who, f"/api/v1/courses/{c}/assignment_groups?include[]=assignments&include[]=peer_review&include[]=checkpoints&exclude_response_fields[]=needs_grading_count&per_page=50"))
+        reads.append((who, f"/api/v1/courses/{c}/assignment_groups/{pc['ag_id']}?include[]=assignments&include[]=peer_review&include[]=checkpoints&exclude_response_fields[]=needs_grading_count"))
+        reads.append((who, f"/api/v1/courses/{c}/assignments?include[]=peer_review&include[]=checkpoints&exclude_response_fields[]=needs_grading_count&per_page=50"))
+        reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['pr_asg_id']}?include[]=peer_review&include[]=all_dates&override_assignment_dates=false"))
+        reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['pr_plain_id']}?include[]=peer_review"))
+        reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['cp_asg_id']}?include[]=checkpoints"))
+
 read_same = read_diffs = 0
 for who, path in reads:
     string_ids = R.random() < 0.30

@@ -760,9 +760,6 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     let filter_asg_ids = parse_assignment_ids(params)?;
 
     let include_assignments = has_str(&includes, "assignments");
-    if include_assignments && has_str(&includes, "peer_review") {
-        return Err(Fallback("assignment_groups include peer_review"));
-    }
     let include_submission = include_assignments && has_str(&includes, "submission");
     let observed_users = include_submission && has_str(&includes, "observed_users");
     if observed_users && me.is_none() {
@@ -1194,9 +1191,7 @@ async fn assignments_action(
     }
 
     let includes = ruby_array(params, "include").unwrap_or_default();
-    if has_str(&includes, "peer_review") {
-        return Err(Fallback("assignments_api include peer_review"));
-    }
+    let include_peer_review = has_str(&includes, "peer_review");
     let include_submission = has_str(&includes, "submission");
     let observed_users = include_submission && has_str(&includes, "observed_users");
     let override_dates = if params.has("override_assignment_dates") {
@@ -1236,6 +1231,7 @@ async fn assignments_action(
         include_needs_grading_by_section: can_manage_grades && needs_grading_by_section,
         include_visibility,
         include_score_statistics: has_str(&includes, "score_statistics"),
+        include_peer_review,
         ..AssignmentNeed::default()
     };
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
@@ -1289,6 +1285,7 @@ async fn assignments_action(
                     include_overrides,
                     include_ab_guid: has_str(&includes, "ab_guid"),
                     include_checkpoints: has_str(&includes, "checkpoints"),
+                    include_peer_review,
                     submission: sub,
                     submission_includes: &includes,
                     ..AssignmentArgs::default()

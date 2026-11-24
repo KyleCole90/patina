@@ -136,9 +136,6 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
         includes.retain(|x| x != "assignment_visibility");
     }
     let include_assignments = has_str(&includes, "assignments");
-    if include_assignments && has_str(&includes, "peer_review") {
-        return Err(Fallback("assignment_groups_api show include peer_review"));
-    }
     let include_submission = include_assignments && has_str(&includes, "submission");
     let include_visibility = include_assignments && has_str(&includes, "assignment_visibility");
 

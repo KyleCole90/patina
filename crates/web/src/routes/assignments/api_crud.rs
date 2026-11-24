@@ -106,9 +106,6 @@ async fn show_action(
     let now = call.ctx.clock.now_naive();
 
     let mut includes = ruby_array(params, "include").unwrap_or_default();
-    if has_str(&includes, "peer_review") {
-        return Err(Fallback("assignments_api show include peer_review"));
-    }
     let include_can_submit = has_str(&includes, "can_submit");
     if include_can_submit && !has_str(&includes, "submission") {
         includes.push("submission".into());
