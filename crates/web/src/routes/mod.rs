@@ -28,6 +28,7 @@ mod pacing;
 mod polls_ai;
 mod profile;
 mod sis_jobs;
+mod speedgrader;
 mod submissions;
 mod users;
 
