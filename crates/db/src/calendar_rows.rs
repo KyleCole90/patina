@@ -1432,16 +1432,26 @@ pub async fn groups_in_categories(
     if cat_ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_as(
-        "SELECT id, name, context_id, context_type, group_category_id, workflow_state,
-                root_account_id, non_collaborative
-         FROM public.groups
-         WHERE group_category_id = ANY($1) AND workflow_state <> 'deleted'
-         ORDER BY id ASC",
-    )
-    .bind(cat_ids)
-    .fetch_all(pool)
-    .await
+    // Match Rails' `sub_contexts.map(&:groups).flatten.uniq` (no ORDER BY on GroupCategory#groups).
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for &cat_id in cat_ids {
+        let rows: Vec<GroupCalRow> = sqlx::query_as(
+            "SELECT id, name, context_id, context_type, group_category_id, workflow_state,
+                    root_account_id, non_collaborative
+             FROM public.groups
+             WHERE group_category_id = $1 AND workflow_state <> 'deleted'",
+        )
+        .bind(cat_id)
+        .fetch_all(pool)
+        .await?;
+        for r in rows {
+            if seen.insert(r.id) {
+                out.push(r);
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub async fn users_by_ids(
