@@ -118,8 +118,7 @@ pub async fn conversation_participants_by_conversation_ids(
     sqlx::query_as(
         "SELECT id, conversation_id, user_id, label, subscribed, workflow_state, updated_at \
          FROM public.conversation_participants \
-         WHERE conversation_id = ANY($1) \
-         ORDER BY id ASC",
+         WHERE conversation_id = ANY($1)",
     )
     .bind(conversation_ids)
     .fetch_all(pool)
