@@ -40,6 +40,7 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         // ---- Colors, settings, preferences ----
         .route("/api/v1/users/{id}/colors", ported(get(prefs::get_custom_colors)))
+        .route("/api/v1/users/{id}/colors/", ported(get(prefs::get_custom_colors)))
         .route(
             "/api/v1/users/{id}/colors/{asset_string}",
             ported(get(prefs::get_custom_color).put(prefs::set_custom_color)),
