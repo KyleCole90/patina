@@ -3485,10 +3485,18 @@ async fn set_course_timetable_events_action(
     };
 
     let parse_dt = |s: &str| -> Option<NaiveDateTime> {
+        let s = s.trim();
         chrono::DateTime::parse_from_rfc3339(s)
             .ok()
             .map(|dt| dt.naive_utc())
-            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok())
+            .or_else(|| {
+                chrono::DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z")
+                    .ok()
+                    .map(|dt| dt.naive_utc())
+            })
+            .or_else(|| {
+                NaiveDateTime::parse_from_str(s.strip_suffix(" UTC").unwrap_or(s), "%Y-%m-%d %H:%M:%S").ok()
+            })
             .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok())
     };
 
