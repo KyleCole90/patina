@@ -1,0 +1,1339 @@
+//! HTML pages for route group `discussions`:
+//! - `AnnouncementsController#index` (`GET /courses/:course_id/announcements`, `/groups/:group_id/announcements`)
+//! - `DiscussionTopicsController#index` (`GET /courses/:course_id/discussion_topics`, `/groups/:group_id/discussion_topics`)
+//! - `DiscussionTopicsController#show` (`GET /courses/:course_id/discussion_topics/:id`, `/groups/:group_id/discussion_topics/:id`)
+//! - `DiscussionTopicsController#new` & `#edit` (`GET .../discussion_topics/{new,:id/edit}`)
+//! - `DiscussionTopicsController#insights` (`GET /courses/:course_id/discussion_topics/:id/insights`)
+
+use axum::extract::{Path, Request, State};
+use axum::http::header;
+use axum::response::Response;
+use base64::Engine as _;
+use canvas_db::discussions_store::{self as ddb, TopicParticipantUpsert};
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::page_env_store as penv;
+use canvas_flags::{Env as FlagEnv, Target};
+use canvas_policy::Policy;
+use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use serde_json::{Map, Value, json};
+
+use super::parse_local_id;
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::env_helpers::{
+    ConditionalReleaseOpts, account_inherited_bool, course_date_range_json,
+    insert_conditional_release_js_env, insert_student_context_cards_js_env, insert_tutorial_js_env,
+    section_list_json,
+};
+use crate::page::rce::{RceContext, RceInputs, ToolContext, external_tools_display_hashes, insert_rce_js_env};
+use crate::page::{self, CourseShell, Crumb, Owner, Page, Req, Shell};
+use crate::policy_flags::PolicyFlags;
+
+const EXTRA_RIGHTS: &[&'static str] = &[
+    "read",
+    "manage",
+    "read_as_admin",
+    "moderate_forum",
+    "post_to_forum",
+    "create_forum",
+    "create_announcement",
+    "manage_course_content_add",
+    "manage_course_content_edit",
+    "manage_course_content_delete",
+    "manage_assignments_add",
+    "manage_assignments_edit",
+    "manage_assignments_delete",
+    "manage_tags_add",
+    "manage_tags_edit",
+    "manage_tags_delete",
+    "manage_grades",
+    "view_all_grades",
+    "manage_rubrics",
+    "manage_files_add",
+    "manage_files_edit",
+    "manage_files_delete",
+    "manage_groups_add",
+    "change_course_state",
+    "participate_as_student",
+    "edit_discussion_anonymity",
+    "edit_discussion_options",
+    "edit_discussion_views",
+    "apply_default_discussion_options",
+];
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn wants_non_html(req: &Request) -> bool {
+    let path = req.uri().path();
+    if path.ends_with(".json") || path.ends_with(".atom") || path.ends_with(".rss") {
+        return true;
+    }
+    if let Some(acc) = req.headers().get(header::ACCEPT).and_then(|v| v.to_str().ok()) {
+        if acc.contains("application/json") && !acc.contains("text/html") {
+            return true;
+        }
+    }
+    false
+}
+
+fn build_prefetch_script(id: &str, url: &str) -> String {
+    let id_json = serde_json::to_string(id).expect("string");
+    let url_json = serde_json::to_string(url)
+        .expect("string")
+        .replace('&', "\\u0026")
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e");
+    format!(
+        "<script>\n//<![CDATA[\nINST = INST || {{}};\nINST.prefetches = INST.prefetches || {{}};\nINST.prefetches[{id_json}] = {{\n  url: {url_json},\n  xhr: (function() {{\n    var xhr = new XMLHttpRequest();\n    xhr.open('GET', {url_json}, true);\n    xhr.setRequestHeader('Accept', 'application/json');\n    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');\n    xhr.send();\n    return xhr;\n  }})()\n}};\n//]]>\n</script>\n"
+    )
+}
+
+fn flag_env<'a>(req: &'a Req, shell: &Shell) -> FlagEnv<'a> {
+    FlagEnv {
+        pool: req.ctx.app.db.default_pool(),
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    }
+}
+
+async fn load_course_disc_policy(
+    req: &Req,
+    shell: &Shell,
+    course_id: i64,
+    topic_ids: &[i64],
+    assignment_ids: &[i64],
+) -> Result<canvas_policy::facts::Facts, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let gscope = GroupScope {
+        users: vec![UserId(shell.user.id)],
+        accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id)],
+        courses: vec![CourseId(course_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &gscope).await?;
+    load_coursework(
+        pool,
+        &mut facts,
+        &CourseworkScope {
+            discussion_topics: topic_ids.to_vec(),
+            assignments: assignment_ids.to_vec(),
+            ..Default::default()
+        },
+    )
+    .await?;
+    Ok(facts)
+}
+
+fn auto_discovery_link(kind: &str, href: &str, title: &str) -> String {
+    let mime = if kind == "atom" {
+        "application/atom+xml"
+    } else {
+        "application/rss+xml"
+    };
+    format!(
+        r#"<link rel="alternate" type="{mime}" title="{}" href="{}" />"#,
+        html_escape(title),
+        html_escape(href),
+    )
+}
+
+// ============================================================================
+// AnnouncementsController#index
+// ============================================================================
+
+pub(crate) async fn course_announcements_index(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("announcements#index non-html"))
+        })
+        .await;
+    }
+    page::serve(app, req, move |req| {
+        course_announcements_index_inner(req, course)
+    })
+    .await
+}
+
+pub(crate) async fn group_announcements_index(
+    State(app): State<AppState>,
+    Path(_group): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, |_| async {
+        Err(Fallback("announcements#index group HTML"))
+    })
+    .await
+}
+
+async fn course_announcements_index_inner(
+    req: Req,
+    raw_course: String,
+) -> Result<Response, Fallback> {
+    if raw_course.contains('.') {
+        return Err(Fallback("announcements#index format suffix"));
+    }
+    let course_id = parse_local_id(&raw_course, "course_id")?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    if !ctx.can("read") {
+        return Err(Fallback("announcements#index unauthorized HTML"));
+    }
+    if !ctx.tab_enabled(page::nav::TAB_ANNOUNCEMENTS) {
+        return Err(Fallback("announcements#index tab disabled"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("announcements#index course row"))?;
+    let course_settings = Settings::parse(course_env.settings.as_deref());
+    let announcements_locked = course_settings.truthy("lock_all_announcements");
+
+    let enr_feed = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
+    let course_uuid = ddb::course_feed_uuid(pool, course_id).await?;
+    let mtype = enr_feed.as_ref().map(|(_, t)| t.as_str());
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Course",
+        course_id,
+        course_env.root_account_id,
+        &format!("announcements:course_{course_id}"),
+        "announcements",
+        "other",
+        Some("announcements"),
+        mtype,
+        now,
+    )
+    .await?;
+
+    let enr_feed_code = enr_feed
+        .as_ref()
+        .and_then(|(u, _)| u.as_deref())
+        .map(|u| format!("enrollment_{u}"));
+    let course_feed_code = course_uuid.as_deref().map(|u| format!("course_{u}"));
+    let atom_feed_code = enr_feed_code
+        .as_deref()
+        .or(course_feed_code.as_deref())
+        .ok_or(Fallback("announcements#index missing feed_code"))?;
+
+    // `can_create = @context.announcements.temp_record.grants_right?(@current_user, session, :create)`
+    let can_create = ctx.can("manage_course_content_add") || ctx.can("create_announcement");
+    let can_edit = ctx.can("manage_course_content_edit");
+    let can_delete = ctx.can("manage_course_content_delete");
+
+    let mut env = Map::new();
+    env.insert(
+        "permissions".into(),
+        json!({
+            "create": can_create,
+            "moderate": can_create,
+            "manage_course_content_edit": can_edit,
+            "manage_course_content_delete": can_delete,
+        }),
+    );
+    env.insert("is_showing_announcements".into(), json!(true));
+    env.insert(
+        "atom_feed_url".into(),
+        json!(format!("/feeds/announcements/{atom_feed_code}.atom")),
+    );
+    env.insert("ANNOUNCEMENTS_LOCKED".into(), json!(announcements_locked));
+    env.insert("COURSE_ID".into(), json!(course_id.to_string()));
+
+    let fenv = flag_env(&req, &shell);
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+
+    let mut head_extra = String::new();
+    let feed_key: Option<String> = if let Some(ref ec) = enr_feed_code {
+        Some(ec.clone())
+    } else if ctx.can("manage") {
+        course_feed_code.clone()
+    } else if course_env.workflow_state == "available" && course_env.is_public.unwrap_or(false) {
+        Some(format!("course_{course_id}"))
+    } else {
+        None
+    };
+    if let Some(fk) = feed_key {
+        head_extra.push_str(&auto_discovery_link(
+            "atom",
+            &format!("/feeds/announcements/{fk}.atom"),
+            "Course Announcements Atom Feed",
+        ));
+        head_extra.push('\n');
+        head_extra.push_str(&auto_discovery_link(
+            "rss",
+            &format!("/feeds/announcements/{fk}.rss"),
+            "Course Announcements Podcast Feed",
+        ));
+    }
+
+    let course_name = ctx.course.name.clone().unwrap_or_default();
+    let page = ctx.page(Page {
+        title: Some(format!("Announcements: {course_name}")),
+        js_bundles: vec!["announcements"],
+        css_bundles: vec!["announcements_index"],
+        env,
+        crumbs: vec![Crumb::text("Announcements")],
+        active_tab: Some("announcements"),
+        context_in_env: true,
+        instui_topnav: true,
+        head_extra,
+        content: String::new(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+// ============================================================================
+// DiscussionTopicsController#index
+// ============================================================================
+
+pub(crate) async fn course_topics_index(
+    State(app): State<AppState>,
+    Path(course): Path<String>,
+    req: Request,
+) -> Response {
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#index non-html"))
+        })
+        .await;
+    }
+    page::serve(app, req, move |req| course_topics_index_inner(req, course)).await
+}
+
+pub(crate) async fn group_topics_index(
+    State(app): State<AppState>,
+    Path(_group): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, |_| async {
+        Err(Fallback("discussion_topics#index group HTML"))
+    })
+    .await
+}
+
+async fn course_topics_index_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    if raw_course.contains('.') {
+        return Err(Fallback("discussion_topics#index format suffix"));
+    }
+    if req.params.has("only_announcements")
+        || req.params.has("root_discussion_topic_id")
+        || req.params.has("search_term")
+        || req.params.has("filter_by")
+        || req.params.has("scope")
+    {
+        return Err(Fallback("discussion_topics#index filtered HTML params"));
+    }
+    let course_id = parse_local_id(&raw_course, "course_id")?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    if !ctx.can("read") {
+        return Err(Fallback("discussion_topics#index unauthorized HTML"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("discussion_topics#index course row"))?;
+    let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let course_settings = Settings::parse(course_env.settings.as_deref());
+
+    let fenv = flag_env(&req, &shell);
+    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
+        .await?
+        .ok_or(Fallback("discussion_topics#index course flag target"))?;
+    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
+        .await?
+        .ok_or(Fallback("discussion_topics#index account flag target"))?;
+    let root_target = Target::load(&fenv, ContextRef::Account(shell.root.id))
+        .await?
+        .ok_or(Fallback("discussion_topics#index root flag target"))?;
+    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
+        .await?
+        .ok_or(Fallback("discussion_topics#index site_admin flag target"))?;
+
+    let default_disc_opts = fenv
+        .feature_enabled(&root_target, "default_discussion_options")
+        .await?;
+    if default_disc_opts {
+        return Err(Fallback("discussion_topics#index default_discussion_options"));
+    }
+    let post_grades_flag = fenv.feature_enabled(&course_target, "post_grades").await?;
+    let post_to_sis = post_grades_flag
+        || ddb::course_has_post_grades_lti_tool(pool, course_id, &account_ids).await?;
+    if post_to_sis {
+        return Err(Fallback("discussion_topics#index append_sis_data"));
+    }
+
+    let enr_feed = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
+    let mtype = enr_feed.as_ref().map(|(_, t)| t.as_str());
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Course",
+        course_id,
+        course_env.root_account_id,
+        &format!("topics:course_{course_id}"),
+        "topics",
+        "other",
+        Some("topics"),
+        mtype,
+        now,
+    )
+    .await?;
+
+    // Compute visible discussion count for `totalDiscussions` & `prefetch_xhr`
+    let can_see_all = ctx.can("read_as_admin") || ctx.can("manage") || ctx.can("moderate_forum");
+    let full_obs = !ddb::user_is_observing_full_course(pool, me, &[course_id])
+        .await?
+        .is_empty();
+    let restrict_to_ids: Option<Vec<i64>> = if !can_see_all && !full_obs {
+        let obs = ddb::user_observer_associated_ids(pool, me, &[course_id]).await?;
+        let mut uids = vec![me];
+        for (_, sid) in obs {
+            if !uids.contains(&sid) {
+                uids.push(sid);
+            }
+        }
+        let ungraded = ddb::ungraded_discussion_topics_visible(pool, &uids, &[course_id]).await?;
+        let graded = ddb::graded_discussion_topics_visible(pool, &uids, course_id).await?;
+        let mut combined: std::collections::BTreeSet<i64> = ungraded.into_iter().collect();
+        combined.extend(graded);
+        combined.extend(ddb::authored_topic_ids(pool, "Course", course_id, me).await?);
+        Some(combined.into_iter().collect())
+    } else {
+        None
+    };
+    let (_, total_count) = ddb::list_context_topics(
+        pool,
+        &ddb::TopicsIndexQuery {
+            context_type: "Course",
+            context_id: course_id,
+            only_announcements: false,
+            order_by: ddb::TopicOrderBy::Position,
+            pinned: ddb::PinnedFilter::Any,
+            filter_unread_for: None,
+            restrict_announcement_dates_now: None,
+            restrict_to_ids: restrict_to_ids.as_deref(),
+            restrict_sections_for_user: (!can_see_all && !full_obs).then_some(me),
+            group_course_visible_root_ids: None,
+            limit: 1,
+            offset: 0,
+        },
+    )
+    .await?;
+    let total_discussions = total_count.max(0) as usize;
+    let per_page: usize = req
+        .params
+        .get("per_page")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(100);
+    let pages_count = if total_discussions == 0 {
+        0
+    } else {
+        total_discussions.div_ceil(per_page.max(1))
+    };
+    let mut prefetches = String::new();
+    for i in 0..pages_count {
+        let url = format!(
+            "/api/v1/courses/{course_id}/discussion_topics?exclude_assignment_descriptions=true&exclude_context_module_locked_topics=true&include%5B%5D=sections_user_count&include%5B%5D=sections&include_assignment=true&page={}&per_page={per_page}&plain_messages=true",
+            i + 1
+        );
+        prefetches.push_str(&build_prefetch_script(
+            &format!("prefetched_discussion_topic_page_{i}"),
+            &url,
+        ));
+    }
+
+    let assign_to_tags =
+        account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
+    let can_manage_tags = ctx.can("manage_tags_add")
+        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_delete");
+    let disc_checkpoints = fenv
+        .feature_enabled(&account_target, "discussion_checkpoints")
+        .await?;
+    let disallow_manage = fenv
+        .feature_enabled(&site_admin_target, "disallow_threaded_replies_manage")
+        .await?;
+    let side_comment_count = if disallow_manage {
+        ddb::course_side_comment_count(pool, course_id).await?
+    } else {
+        0
+    };
+    let has_side_comments = fenv
+        .feature_enabled(&site_admin_target, "disallow_threaded_replies_fix_alert")
+        .await?
+        && side_comment_count > 0;
+
+    let allow_student_topics = course_settings.not_false("allow_student_discussion_topics");
+    let can_create_topic = ctx.can("manage_course_content_add")
+        || ctx.can("moderate_forum")
+        || (allow_student_topics && ctx.can("create_forum"));
+    let user_can_moderate = ctx.can("moderate_forum");
+    let can_change_settings = ctx.can("manage") || ctx.can("change_course_state");
+
+    let tool_ctx = ToolContext::Course(course_id);
+    let can_right = |r: &str| ctx.try_can(r);
+    let topic_menu_tools = external_tools_display_hashes(
+        pool,
+        &shell.base_url,
+        "discussion_topic_menu",
+        tool_ctx,
+        &account_ids,
+        &[],
+        can_right,
+    )
+    .await?;
+    let index_menu_tools = external_tools_display_hashes(
+        pool,
+        &shell.base_url,
+        "discussion_topic_index_menu",
+        tool_ctx,
+        &account_ids,
+        &[],
+        can_right,
+    )
+    .await?;
+
+    let student_reporting = shell.flag(Owner::Root, "discussions_reporting");
+    let disc_anonymity = fenv
+        .feature_enabled(&course_target, "react_discussions_post")
+        .await?;
+    let show_sg_links = fenv
+        .feature_enabled(&site_admin_target, "additional_speedgrader_links")
+        .await?;
+
+    let term_id = ddb::course_enrollment_term_id(pool, course_id).await?;
+    let has_grading_periods = ddb::course_has_grading_periods(pool, course_id, term_id).await?;
+    let vis_sec_ids = ddb::course_visible_section_ids(pool, course_id, me).await?;
+    let all_sections = penv::active_course_sections(pool, course_id).await?;
+    let filtered_sections: Vec<_> = match vis_sec_ids {
+        None => all_sections,
+        Some(allowed) => all_sections
+            .into_iter()
+            .filter(|s| allowed.contains(&s.id))
+            .collect(),
+    };
+
+    let mut env = Map::new();
+    let domain = shell
+        .base_url
+        .split("://")
+        .nth(1)
+        .unwrap_or(&shell.base_url);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course_env.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+            },
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    env.insert(
+        "USER_SETTINGS_URL".into(),
+        json!(format!("{}/api/v1/users/{me}/settings", shell.base_url)),
+    );
+    env.insert(
+        "FEATURE_FLAGS_URL".into(),
+        json!(format!("/courses/{course_id}/settings#tab-features")),
+    );
+    env.insert("ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(), json!(assign_to_tags));
+    env.insert("CAN_MANAGE_DIFFERENTIATION_TAGS".into(), json!(can_manage_tags));
+    env.insert("DISCUSSION_CHECKPOINTS_ENABLED".into(), json!(disc_checkpoints));
+    env.insert("HAS_SIDE_COMMENT_DISCUSSIONS".into(), json!(has_side_comments));
+    env.insert("AMOUNT_OF_SIDE_COMMENT_DISCUSSIONS".into(), json!(side_comment_count));
+    env.insert("totalDiscussions".into(), json!(total_discussions));
+    env.insert(
+        "permissions".into(),
+        json!({
+            "create": can_create_topic,
+            "moderate": user_can_moderate,
+            "change_settings": can_change_settings,
+            "manage_content": ctx.can("manage_course_content_edit"),
+            "publish": user_can_moderate,
+            "read_as_admin": ctx.can("read_as_admin"),
+            "edit_discussion_anonymity": true,
+            "edit_discussion_options": true,
+            "edit_discussion_views": true,
+            "apply_default_discussion_options": false,
+        }),
+    );
+    env.insert("discussion_topic_menu_tools".into(), Value::Array(topic_menu_tools));
+    env.insert("student_reporting_enabled".into(), json!(student_reporting));
+    env.insert("discussion_anonymity_enabled".into(), json!(disc_anonymity));
+    env.insert(
+        "discussion_topic_index_menu_tools".into(),
+        Value::Array(index_menu_tools),
+    );
+    env.insert("show_additional_speed_grader_links".into(), json!(show_sg_links));
+    env.insert("PER_PAGE".into(), json!(per_page));
+    env.insert("COURSE_ID".into(), json!(course_id.to_string()));
+    env.insert("SECTION_LIST".into(), section_list_json(&filtered_sections, true));
+    env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(has_grading_periods));
+
+    let can_read_or_manage_asg = ctx.can("read")
+        || ctx.can("manage_assignments_add")
+        || ctx.can("manage_assignments_edit")
+        || ctx.can("manage_assignments_delete");
+    insert_conditional_release_js_env(
+        &mut env,
+        pool,
+        &course_env,
+        &account_chain,
+        true,
+        &ConditionalReleaseOpts {
+            include_active_rules: true,
+            can_read_or_manage_assignments: can_read_or_manage_asg,
+        },
+    )
+    .await?;
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+    if can_change_settings {
+        env.insert(
+            "SETTINGS_URL".into(),
+            json!(format!("/api/v1/courses/{course_id}/settings")),
+        );
+    }
+
+    let course_uuid = ddb::course_feed_uuid(pool, course_id)
+        .await?
+        .ok_or(Fallback("discussion_topics#index missing course uuid"))?;
+    let head_extra = auto_discovery_link(
+        "atom",
+        &format!("/feeds/forums/course_{course_uuid}.atom"),
+        "Course Discussions Atom Feed",
+    );
+
+    let course_name = ctx.course.name.clone().unwrap_or_default();
+    let page = ctx.page(Page {
+        title: Some(format!("Discussions: {course_name}")),
+        js_bundles: vec!["discussion_topics_index"],
+        css_bundles: vec!["discussions_index"],
+        env,
+        crumbs: vec![Crumb::link(
+            "Discussions",
+            format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
+        )],
+        active_tab: Some("discussions"),
+        context_in_env: true,
+        instui_topnav: true,
+        head_extra,
+        prefetches,
+        content: String::new(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+// ============================================================================
+// DiscussionTopicsController#show
+// ============================================================================
+
+pub(crate) async fn course_topic_show(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#show non-html"))
+        })
+        .await;
+    }
+    page::serve(app, req, move |req| course_topic_show_inner(req, course, id)).await
+}
+
+pub(crate) async fn group_topic_show(
+    State(app): State<AppState>,
+    Path((_group, _id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, |_| async {
+        Err(Fallback("discussion_topics#show group HTML"))
+    })
+    .await
+}
+
+async fn course_topic_show_inner(
+    req: Req,
+    raw_course: String,
+    raw_id: String,
+) -> Result<Response, Fallback> {
+    if raw_course.contains('.') || raw_id.contains('.') {
+        return Err(Fallback("discussion_topics#show format suffix"));
+    }
+    if req.params.has("entry_id") || req.params.get("embed").is_some() {
+        return Err(Fallback("discussion_topics#show deep_link or embed"));
+    }
+    let course_id = parse_local_id(&raw_course, "course_id")?;
+    let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+    let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, false).await? else {
+        return Err(Fallback("discussion_topics#show topic not found"));
+    };
+    if topic.workflow_state == "deleted" {
+        return Err(Fallback("discussion_topics#show deleted topic redirect"));
+    }
+    if topic.group_category_id.is_some() && topic.root_topic_id.is_none() {
+        return Err(Fallback("discussion_topics#show group discussion redirect check"));
+    }
+    if topic.is_section_specific || topic.only_visible_to_overrides {
+        return Err(Fallback("discussion_topics#show section/override visibility"));
+    }
+    if topic.lock_at.is_some() || topic.delayed_post_at.is_some() || topic.unlock_at.is_some() {
+        return Err(Fallback("discussion_topics#show date lock check"));
+    }
+    if ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
+        // Module lock / `context_module_action(:read)` progression update
+        return Err(Fallback("discussion_topics#show module item lock/progression"));
+    }
+
+    let fenv = flag_env(&req, &shell);
+    let facts = load_course_disc_policy(
+        &req,
+        &shell,
+        course_id,
+        &[topic.id],
+        &topic.assignment_id.into_iter().collect::<Vec<_>>(),
+    )
+    .await?;
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+    let (can_read, can_attach_topic, can_update_asg, can_manage_rubrics, can_reply) = pflags
+        .settle(&fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            let u = Some(UserId(me));
+            let dt = &facts.coursework.discussion_topics[&topic.id];
+            let asg = topic
+                .assignment_id
+                .and_then(|aid| facts.coursework.assignments.get(&aid));
+            (
+                p.grants(dt, u, "read"),
+                p.grants(dt, u, "attach"),
+                asg.is_some_and(|a| p.grants(a, u, "update")),
+                asg.is_some_and(|a| p.grants(a, u, "update")),
+                p.grants(dt, u, "reply"),
+            )
+        })
+        .await?;
+    if !can_read {
+        return Err(Fallback("discussion_topics#show unauthorized redirect"));
+    }
+
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("discussion_topics#show course row"))?;
+    let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let course_settings = Settings::parse(course_env.settings.as_deref());
+
+    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
+        .await?
+        .ok_or(Fallback("discussion_topics#show course target"))?;
+    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
+        .await?
+        .ok_or(Fallback("discussion_topics#show account target"))?;
+    let root_target = Target::load(&fenv, ContextRef::Account(shell.root.id))
+        .await?
+        .ok_or(Fallback("discussion_topics#show root target"))?;
+    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
+        .await?
+        .ok_or(Fallback("discussion_topics#show site_admin target"))?;
+
+    let enhanced_rubrics = fenv.feature_enabled(&course_target, "enhanced_rubrics").await?;
+    if enhanced_rubrics && topic.assignment_id.is_some() {
+        return Err(Fallback("discussion_topics#show enhanced_rubrics_assignments_js_env"));
+    }
+    let lti_ap_disc = fenv
+        .feature_enabled(&root_target, "lti_asset_processor_discussions")
+        .await?;
+    if lti_ap_disc && topic.assignment_id.is_some() && can_reply && ctx.can("participate_as_student") {
+        return Err(Fallback("discussion_topics#show lti_asset_processor_discussions"));
+    }
+
+    let Some(unfiled_folder_id) = ddb::user_unfiled_folder_id(pool, me).await? else {
+        return Err(Fallback("discussion_topics#show create user unfiled folder"));
+    };
+
+    // Side effects matching Rails `#show`:
+    // 1. `@topic.change_read_state("read", @current_user)`
+    let existing_part = ddb::topic_participants_for_user(pool, &[topic.id], me)
+        .await?
+        .into_iter()
+        .next();
+    let cur_state = existing_part
+        .as_ref()
+        .map(|p| p.workflow_state.as_str())
+        .unwrap_or("unread");
+    if cur_state != "read" {
+        let asset_type = if topic.is_announcement() {
+            "Announcement"
+        } else {
+            "DiscussionTopic"
+        };
+        ddb::update_stream_item_read_state(pool, asset_type, topic.id, me, "read").await?;
+        let default_unread = ddb::subentry_counts_by_topic(pool, &[topic.id])
+            .await?
+            .into_iter()
+            .next()
+            .map(|(_, c)| c as i32)
+            .unwrap_or(0);
+        ddb::upsert_topic_participant(
+            pool,
+            &TopicParticipantUpsert {
+                topic_id: topic.id,
+                user_id: me,
+                root_account_id: topic.root_account_id,
+                default_unread_count: default_unread,
+                default_subscribed: topic.user_id == Some(me) && !topic.is_announcement(),
+                summary_enabled: topic.summary_enabled,
+                new_state: Some("read"),
+                offset: 0,
+                new_count: topic.is_announcement().then_some(0),
+                subscribed: None,
+                now,
+            },
+        )
+        .await?;
+    }
+
+    // 2. `log_asset_access(@topic, "topics", "topics")`
+    let enr_feed = ddb::user_course_enrollment_feed(pool, course_id, me).await?;
+    let mtype = enr_feed.as_ref().map(|(_, t)| t.as_str());
+    let topic_asset_str = if topic.is_announcement() {
+        format!("announcement_{}", topic.id)
+    } else {
+        format!("discussion_topic_{}", topic.id)
+    };
+    ddb::log_asset_access(
+        pool,
+        me,
+        "Course",
+        course_id,
+        course_env.root_account_id,
+        &topic_asset_str,
+        "topics",
+        "topics",
+        topic.title.as_deref(),
+        mtype,
+        now,
+    )
+    .await?;
+
+    let mut env = Map::new();
+    let domain = shell
+        .base_url
+        .split("://")
+        .nth(1)
+        .unwrap_or(&shell.base_url);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course_env.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+            },
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    if ctx.can("manage") {
+        insert_student_context_cards_js_env(
+            &mut env,
+            pool,
+            &shell.base_url,
+            ToolContext::Course(course_id),
+            &account_ids,
+            |r| ctx.try_can(r),
+        )
+        .await?;
+    }
+
+    let term_id = ddb::course_enrollment_term_id(pool, course_id).await?;
+    let has_grading_periods = ddb::course_has_grading_periods(pool, course_id, term_id).await?;
+    let vis_sec_ids = ddb::course_visible_section_ids(pool, course_id, me).await?;
+    let all_sections = penv::active_course_sections(pool, course_id).await?;
+    let filtered_sections: Vec<_> = match vis_sec_ids {
+        None => all_sections,
+        Some(allowed) => all_sections
+            .into_iter()
+            .filter(|s| allowed.contains(&s.id))
+            .collect(),
+    };
+
+    env.insert("per_page".into(), json!(20));
+    env.insert("split_screen_view_initial_page_size".into(), json!(5));
+    env.insert("current_page".into(), json!(0));
+    env.insert(
+        "context_rubric_associations_url".into(),
+        json!(format!("/courses/{course_id}/rubric_associations")),
+    );
+    env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(has_grading_periods));
+    env.insert("SECTION_LIST".into(), section_list_json(&filtered_sections, true));
+
+    // SpeedGrader URL template if graded discussion
+    let asg_meta = match topic.assignment_id {
+        Some(aid) => ddb::topic_assignment_meta(pool, aid).await?,
+        None => None,
+    };
+    if let (Some(aid), Some((asg_ctx_id, _, _, _))) = (topic.assignment_id, &asg_meta) {
+        if ddb::course_allows_speed_grader(pool, course_id).await?
+            && (ctx.can("manage_grades") || ctx.can("view_all_grades"))
+        {
+            env.insert(
+                "SPEEDGRADER_URL_TEMPLATE".into(),
+                json!(format!(
+                    "/courses/{asg_ctx_id}/gradebook/speed_grader?assignment_id={aid}&student_id=%3Astudent_id"
+                )),
+            );
+        }
+    }
+
+    let allow_student_att = course_settings.not_false("allow_student_forum_attachments");
+    let can_attach_entries =
+        can_attach_topic || (allow_student_att && ctx.can("post_to_forum"));
+    let assign_to_tags =
+        account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
+    let can_manage_tags = ctx.can("manage_tags_add")
+        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_delete");
+    let topic_menu_tools = external_tools_display_hashes(
+        pool,
+        &shell.base_url,
+        "discussion_topic_menu",
+        ToolContext::Course(course_id),
+        &account_ids,
+        &[],
+        |r| ctx.try_can(r),
+    )
+    .await?;
+
+    let disc_grading_view = fenv
+        .feature_enabled(&site_admin_target, "discussion_grading_view")
+        .await?;
+    let disc_ver_hist = fenv
+        .feature_enabled(&site_admin_target, "discussion_entry_version_history")
+        .await?;
+    let disc_pin_post = fenv.feature_enabled(&course_target, "discussion_pin_post").await?;
+    let restore_entry = fenv
+        .feature_enabled(&course_target, "restore_discussion_entry")
+        .await?;
+    let apollo_caching = fenv
+        .feature_enabled(&site_admin_target, "apollo_caching")
+        .await?;
+    let disc_checkpoints = fenv
+        .feature_enabled(&account_target, "discussion_checkpoints")
+        .await?;
+    let is_instructor = ctx.can("read_as_admin")
+        || ddb::user_is_course_instructor(pool, course_id, me).await?;
+    let user_can_summarize = !topic.is_announcement()
+        && is_instructor
+        && fenv.feature_enabled(&course_target, "discussion_summary").await?;
+    let user_can_insights = !topic.is_announcement()
+        && is_instructor
+        && fenv.feature_enabled(&course_target, "discussion_insights").await?;
+
+    let user_uuid = shell.user.uuid.as_deref().unwrap_or("");
+    let raw_key = format!("{user_uuid}vyfW=;[p-0?:{{P_=HUpgraqe;njalkhpvoiulkimmaqewg");
+    // Ruby `Base64.encode64` wraps at 60 chars and appends trailing `\n`
+    let b64 = base64::engine::general_purpose::STANDARD.encode(raw_key.as_bytes());
+    let mut cache_key = String::with_capacity(b64.len() + 4);
+    for chunk in b64.as_bytes().chunks(60) {
+        cache_key.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        cache_key.push('\n');
+    }
+
+    let summary_enabled = existing_part
+        .as_ref()
+        .map(|p| p.summary_enabled)
+        .unwrap_or(topic.summary_enabled);
+    let has_sub_asgs = asg_meta.as_ref().is_some_and(|m| m.1);
+
+    let mut edit_url = format!("/courses/{course_id}/discussion_topics/{}/edit", topic.id);
+    if req.params.get("embed") == Some("true") {
+        edit_url.push_str("?embed=true");
+    }
+    env.insert("course_id".into(), json!(raw_course));
+    env.insert("context_type".into(), json!(topic.context_type));
+    env.insert("context_id".into(), json!(course_id));
+    env.insert("EDIT_URL".into(), json!(edit_url));
+    env.insert(
+        "INSIGHTS_URL".into(),
+        json!(format!("/courses/{course_id}/discussion_topics/{}/insights", topic.id)),
+    );
+    env.insert(
+        "PEER_REVIEWS_URL".into(),
+        match (topic.assignment_id, &asg_meta) {
+            (Some(aid), Some((asg_ctx_id, _, _, _))) => {
+                json!(format!("/courses/{asg_ctx_id}/assignments/{aid}/peer_reviews"))
+            }
+            _ => Value::Null,
+        },
+    );
+    env.insert("ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(), json!(assign_to_tags));
+    env.insert("CAN_MANAGE_DIFFERENTIATION_TAGS".into(), json!(can_manage_tags));
+    env.insert("discussion_topic_id".into(), json!(topic.id));
+    env.insert(
+        "manual_mark_as_read".into(),
+        json!(shell.prefs.truthy("manual_mark_as_read")),
+    );
+    env.insert("discussion_topic_menu_tools".into(), Value::Array(topic_menu_tools));
+    env.insert("rce_mentions_in_discussions".into(), json!(!topic.anonymous()));
+    env.insert("discussion_grading_view".into(), json!(disc_grading_view));
+    env.insert("discussion_entry_version_history".into(), json!(disc_ver_hist));
+    env.insert("discussion_translation_available".into(), json!(false));
+    env.insert("discussion_translation_feedback".into(), json!(false));
+    env.insert("ai_translation_improvements".into(), json!(true));
+    env.insert("cedar_translation".into(), json!(true));
+    env.insert("discussion_translation_languages".into(), json!([]));
+    env.insert("discussion_anonymity_enabled".into(), json!(true));
+    env.insert("user_can_summarize".into(), json!(user_can_summarize));
+    env.insert("user_can_access_insights".into(), json!(user_can_insights));
+    env.insert("discussion_pin_post".into(), json!(disc_pin_post));
+    env.insert("discussion_summary_enabled".into(), json!(summary_enabled));
+    env.insert("should_show_deeply_nested_alert".into(), json!(true));
+    env.insert("can_attach_entries".into(), json!(can_attach_entries));
+    env.insert(
+        "DISCUSSION".into(),
+        json!({
+            "GRADED_RUBRICS_URL": match (topic.assignment_id, &asg_meta) {
+                (Some(aid), Some((asg_ctx_id, _, _, _))) => {
+                    json!(format!("/courses/{asg_ctx_id}/assignments/{aid}/rubric"))
+                }
+                _ => Value::Null,
+            },
+            "CONTEXT_RUBRICS_URL": if can_update_asg {
+                format!("/courses/{course_id}/rubrics")
+            } else {
+                String::new()
+            },
+            "ATTACHMENTS_FOLDER_ID": unfiled_folder_id,
+            "ASSIGNMENT": topic.assignment_id.map(|aid| format!("assignment_{aid}")),
+            "preferences": {
+                "discussions_splitscreen_view": shell.prefs.truthy("discussions_splitscreen_view"),
+            },
+        }),
+    );
+    env.insert("apollo_caching".into(), json!(apollo_caching));
+    env.insert("discussion_cache_key".into(), json!(cache_key));
+    env.insert(
+        "checkpointed_discussion_without_feature_flag".into(),
+        if topic.assignment_id.is_some() {
+            json!(has_sub_asgs && !disc_checkpoints)
+        } else {
+            Value::Null
+        },
+    );
+    env.insert("DISCUSSION_CHECKPOINTS_ENABLED".into(), json!(disc_checkpoints));
+    env.insert("DISCUSSION_DEFAULT_EXPAND_ENABLED".into(), json!(true));
+    env.insert("DISCUSSION_DEFAULT_SORT_ENABLED".into(), json!(true));
+    env.insert("restore_discussion_entry".into(), json!(restore_entry));
+    env.insert("enhanced_rubrics_enabled".into(), json!(enhanced_rubrics));
+    env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": can_manage_rubrics }));
+
+    insert_conditional_release_js_env(
+        &mut env,
+        pool,
+        &course_env,
+        &account_chain,
+        true,
+        &ConditionalReleaseOpts {
+            include_active_rules: false,
+            can_read_or_manage_assignments: false,
+        },
+    )
+    .await?;
+
+    let mut head_extra = String::new();
+    let enr_feed_code = enr_feed
+        .as_ref()
+        .and_then(|(u, _)| u.as_deref())
+        .map(|u| format!("enrollment_{u}"));
+    let rss_feed_code = match enr_feed_code {
+        Some(c) => Some(c),
+        None if course_env.workflow_state == "available" => ddb::course_feed_uuid(pool, course_id)
+            .await?
+            .map(|u| format!("course_{u}")),
+        None => None,
+    };
+    if let Some(fc) = rss_feed_code {
+        head_extra.push_str(&auto_discovery_link(
+            "atom",
+            &format!("/feeds/topics/{}/{fc}.atom", topic.id),
+            "Discussion Atom Feed",
+        ));
+        if topic.podcast_enabled {
+            head_extra.push('\n');
+            head_extra.push_str(&auto_discovery_link(
+                "rss",
+                &format!("/feeds/topics/{}/{fc}.rss", topic.id),
+                "Discussion Podcast Feed",
+            ));
+        }
+    }
+
+    let topic_title = topic.title.clone().unwrap_or_default();
+    let (active_tab, section_crumb) = if topic.is_announcement() {
+        (
+            "announcements",
+            Crumb::link(
+                "Announcements",
+                format!("{}/courses/{course_id}/announcements", shell.base_url),
+            ),
+        )
+    } else {
+        (
+            "discussions",
+            Crumb::link(
+                "Discussions",
+                format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
+            ),
+        )
+    };
+    let topic_crumb = Crumb::link(
+        topic_title.clone(),
+        format!("{}/courses/{course_id}/discussion_topics/{}", shell.base_url, topic.id),
+    );
+
+    let page = ctx.page(Page {
+        title: Some(format!("Topic: {topic_title}")),
+        js_bundles: vec!["discussion_topics_post"],
+        css_bundles: vec!["discussions_index", "learning_outcomes", "enhanced_rubrics"],
+        env,
+        crumbs: vec![section_crumb, topic_crumb],
+        active_tab: Some(active_tab),
+        context_in_env: true,
+        instui_topnav: true,
+        head_extra,
+        content: String::new(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+// ============================================================================
+// DiscussionTopicsController#insights, #new, #edit
+// ============================================================================
+
+pub(crate) async fn course_topic_insights(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| {
+        course_topic_insights_inner(req, course, id)
+    })
+    .await
+}
+
+async fn course_topic_insights_inner(
+    req: Req,
+    raw_course: String,
+    raw_id: String,
+) -> Result<Response, Fallback> {
+    let course_id = parse_local_id(&raw_course, "course_id")?;
+    let topic_id = parse_local_id(&raw_id, "topic_id")?;
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, true).await? else {
+        return Err(Fallback("discussion_topics#insights topic not found"));
+    };
+    let fenv = flag_env(&req, &shell);
+    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
+        .await?
+        .ok_or(Fallback("insights course target"))?;
+    let is_instructor =
+        ctx.can("read_as_admin") || ddb::user_is_course_instructor(pool, course_id, me).await?;
+    let allowed = !topic.is_announcement()
+        && is_instructor
+        && fenv.feature_enabled(&course_target, "discussion_insights").await?;
+    if !allowed {
+        return Err(Fallback("discussion_topics#insights unauthorized"));
+    }
+
+    let survey_link = canvas_db::settings::get(pool, "discussion_ai_survey_link")
+        .await?
+        .unwrap_or_else(|| {
+            "https://docs.google.com/forms/d/e/1FAIpQLSf6YbHitSwTemk5v1qf8lCFdgVdQvIHXQ16zhzo05qbrqctfA/viewform"
+                .into()
+        });
+    let asg_meta = match topic.assignment_id {
+        Some(aid) => ddb::topic_assignment_meta(pool, aid).await?,
+        None => None,
+    };
+    let speedgrader_url = match (topic.assignment_id, &asg_meta) {
+        (Some(aid), Some((asg_ctx_id, _, _, _)))
+            if ddb::course_allows_speed_grader(pool, course_id).await?
+                && (ctx.can("manage_grades") || ctx.can("view_all_grades")) =>
+        {
+            json!(format!(
+                "{}/courses/{asg_ctx_id}/gradebook/speed_grader?assignment_id={aid}&student_id=%3Astudent_id",
+                shell.base_url
+            ))
+        }
+        _ => Value::Null,
+    };
+
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("discussion_topics#insights course row"))?;
+    let mut env = Map::new();
+    let domain = shell
+        .base_url
+        .split("://")
+        .nth(1)
+        .unwrap_or(&shell.base_url);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course_env.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+            },
+            account_chain: None,
+        },
+    )
+    .await?;
+    env.insert("course_id".into(), json!(raw_course));
+    env.insert("context_type".into(), json!(topic.context_type));
+    env.insert("context_id".into(), json!(course_id));
+    env.insert("discussion_topic_id".into(), json!(topic.id));
+    env.insert(
+        "INSIGHTS_URL".into(),
+        json!(format!("/courses/{course_id}/discussion_topics/{}/insights", topic.id)),
+    );
+    env.insert("discussion_ai_survey_link".into(), json!(survey_link));
+    env.insert("SPEEDGRADER_URL_TEMPLATE".into(), speedgrader_url);
+
+    let topic_title = topic.title.clone().unwrap_or_default();
+    let page = ctx.page(Page {
+        title: Some(format!("Discussion Insights: {topic_title}")),
+        js_bundles: vec!["discussion_topic_insights"],
+        css_bundles: vec![],
+        env,
+        crumbs: vec![
+            Crumb::link(
+                "Discussions",
+                format!("{}/courses/{course_id}/discussion_topics", shell.base_url),
+            ),
+            Crumb::link(
+                topic_title,
+                format!(
+                    "{}/courses/{course_id}/discussion_topics/{}",
+                    shell.base_url, topic.id
+                ),
+            ),
+            Crumb::text("Discussion Insights"),
+        ],
+        active_tab: Some("discussions"),
+        context_in_env: true,
+        content: String::new(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+pub(crate) async fn course_topics_new(
+    State(app): State<AppState>,
+    Path(_course): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, |_| async {
+        Err(Fallback("discussion_topics#new RCE edit shell"))
+    })
+    .await
+}
+
+pub(crate) async fn group_topics_new(
+    State(app): State<AppState>,
+    Path(_group): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, |_| async {
+        Err(Fallback("discussion_topics#new group HTML"))
+    })
+    .await
+}
+
+pub(crate) async fn course_topic_edit(
+    State(app): State<AppState>,
+    Path((_course, _id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, |_| async {
+        Err(Fallback("discussion_topics#edit RCE edit shell"))
+    })
+    .await
+}
+
+pub(crate) async fn group_topic_edit(
+    State(app): State<AppState>,
+    Path((_group, _id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, |_| async {
+        Err(Fallback("discussion_topics#edit group HTML"))
+    })
+    .await
+}

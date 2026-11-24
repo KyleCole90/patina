@@ -904,6 +904,35 @@ impl<'a> DiscussionView<'a> {
                 .iter()
                 .any(|o| o.assignment_id == Some(aid));
             if has_ov {
+                if check_policies {
+                    if let Some(asg) = self.rows.assignments.assignments.get(&aid) {
+                        let asg_view = AssignmentView {
+                            view: self.view,
+                            rows: &self.rows.assignments,
+                            encryption_key: self.encryption_key,
+                            jwt_key: self.jwt_key,
+                        };
+                        if let Some(mut li) = asg_view.assignment_lock_info(asg)? {
+                            li.asset_string = t.asset_string();
+                            return Ok(Some(li));
+                        }
+                        if t.locked {
+                            return Ok(Some(LockInfo {
+                                asset_string: t.asset_string(),
+                                unlock_at: None,
+                                lock_at: None,
+                                can_view: Some(true),
+                                context_module: None,
+                                manually_locked: None,
+                                missing_permission: None,
+                            }));
+                        }
+                        if let Some(rt) = t.root_topic_id {
+                            return self.topic_lock_info(rt, check_policies);
+                        }
+                        return Ok(None);
+                    }
+                }
                 // Delegate date resolution to policy's exact override logic when overrides exist
                 return Err(Unported("discussion_topic lock_info with assignment overrides"));
             }

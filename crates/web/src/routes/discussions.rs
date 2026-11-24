@@ -8,6 +8,7 @@ mod a11y_rules;
 mod announcements;
 mod entries;
 mod external_feeds;
+mod pages;
 mod state;
 mod topics;
 
@@ -61,8 +62,52 @@ pub fn routes() -> Router<AppState> {
             ported(post(ann_a11y_queue_scan)),
         )
         .route(
+            "/courses/{course_id}/announcements",
+            ported(get(pages::course_announcements_index)),
+        )
+        .route(
+            "/groups/{group_id}/announcements",
+            ported(get(pages::group_announcements_index)),
+        )
+        .route(
             "/courses/{course_id}/announcements/{id}",
             ported(get(ann_web_show)),
+        )
+        .route(
+            "/courses/{course_id}/discussion_topics",
+            ported(get(pages::course_topics_index)),
+        )
+        .route(
+            "/groups/{group_id}/discussion_topics",
+            ported(get(pages::group_topics_index)),
+        )
+        .route(
+            "/courses/{course_id}/discussion_topics/new",
+            ported(get(pages::course_topics_new)),
+        )
+        .route(
+            "/groups/{group_id}/discussion_topics/new",
+            ported(get(pages::group_topics_new)),
+        )
+        .route(
+            "/courses/{course_id}/discussion_topics/{id}",
+            ported(get(pages::course_topic_show)),
+        )
+        .route(
+            "/groups/{group_id}/discussion_topics/{id}",
+            ported(get(pages::group_topic_show)),
+        )
+        .route(
+            "/courses/{course_id}/discussion_topics/{id}/edit",
+            ported(get(pages::course_topic_edit)),
+        )
+        .route(
+            "/groups/{group_id}/discussion_topics/{id}/edit",
+            ported(get(pages::group_topic_edit)),
+        )
+        .route(
+            "/courses/{course_id}/discussion_topics/{id}/insights",
+            ported(get(pages::course_topic_insights)),
         )
         // --- Discussion topics collection & static sub-routes (Course) ---
         .route(

@@ -2790,3 +2790,272 @@ pub async fn user_is_course_instructor(
     .fetch_one(pool)
     .await
 }
+
+pub async fn course_feed_uuid(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT uuid FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}
+
+/// Returns `(enrollment_uuid, enrollment_type)` for the user's primary active/completed enrollment in the course.
+pub async fn user_course_enrollment_feed(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<(Option<String>, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT uuid, type FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND workflow_state IN ('active', 'completed', 'invited', 'creation_pending') \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn course_side_comment_count(pool: &PgPool, course_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.discussion_topics \
+         WHERE context_type = 'Course' AND context_id = $1 \
+           AND workflow_state <> 'deleted' AND type IS NULL \
+           AND discussion_type = 'side_comment'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_has_grading_periods(
+    pool: &PgPool,
+    course_id: i64,
+    enrollment_term_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    let course_gp: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM public.grading_period_groups gpg \
+            JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id \
+            WHERE gpg.course_id = $1 AND gpg.workflow_state = 'active' \
+              AND gp.workflow_state = 'active' \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if course_gp {
+        return Ok(true);
+    }
+    let Some(term_id) = enrollment_term_id else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM public.enrollment_terms et \
+            JOIN public.grading_period_groups gpg ON gpg.id = et.grading_period_group_id \
+            JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id \
+            WHERE et.id = $1 AND gpg.workflow_state = 'active' \
+              AND gp.workflow_state = 'active' \
+         )",
+    )
+    .bind(term_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_unfiled_folder_id(pool: &PgPool, user_id: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.folders \
+         WHERE context_type = 'User' AND context_id = $1 \
+           AND full_name = 'my files/unfiled' AND workflow_state <> 'deleted' \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn log_asset_access(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    display_name: Option<&str>,
+    membership_type: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
+        "SELECT id, view_score FROM public.asset_user_accesses \
+         WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(asset_code)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some((id, view_score)) = existing {
+        sqlx::query(
+            "UPDATE public.asset_user_accesses \
+             SET view_score = $2, last_access = $3, updated_at = $3, \
+                 membership_type = COALESCE(membership_type, $4) \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(view_score.unwrap_or(0.0) + 1.0)
+        .bind(now)
+        .bind(membership_type)
+        .execute(pool)
+        .await
+        .map(drop)
+    } else {
+        sqlx::query(
+            "INSERT INTO public.asset_user_accesses \
+             (asset_code, asset_group_code, user_id, context_id, context_type, \
+              last_access, created_at, updated_at, asset_category, view_score, \
+              action_level, display_name, membership_type, root_account_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10)",
+        )
+        .bind(asset_code)
+        .bind(asset_group_code)
+        .bind(user_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(now)
+        .bind(asset_category)
+        .bind(display_name)
+        .bind(membership_type)
+        .bind(root_account_id)
+        .execute(pool)
+        .await
+        .map(drop)
+    }
+}
+
+pub async fn topic_module_sequence_tag(
+    pool: &PgPool,
+    course_id: i64,
+    topic_id: i64,
+    root_topic_id: Option<i64>,
+    assignment_id: Option<i64>,
+    preferred_tag_id: Option<i64>,
+) -> Result<Option<(String, i64, i64)>, sqlx::Error> {
+    let mut topic_ids = vec![topic_id];
+    if let Some(rt) = root_topic_id {
+        topic_ids.push(rt);
+    }
+    let rows: Vec<(i64, String, i64, i64)> = sqlx::query_as(
+        "SELECT ct.id, ct.content_type, ct.content_id, ct.context_id \
+         FROM public.content_tags ct \
+         JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+         WHERE ct.context_type = 'Course' AND ct.context_id = $1 \
+           AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted' \
+           AND cm.workflow_state <> 'deleted' \
+           AND ( \
+             (ct.content_type = 'DiscussionTopic' AND ct.content_id = ANY($2)) \
+             OR ($3::bigint IS NOT NULL AND ct.content_type = 'Assignment' AND ct.content_id = $3) \
+           ) \
+         ORDER BY cm.position ASC, ct.position ASC, ct.id ASC",
+    )
+    .bind(course_id)
+    .bind(&topic_ids)
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if let Some(pref) = preferred_tag_id {
+        if let Some((_, ctype, cid, ctx_id)) = rows.iter().find(|r| r.0 == pref) {
+            return Ok(Some((ctype.clone(), *cid, *ctx_id)));
+        }
+    }
+    let (_, ctype, cid, ctx_id) = &rows[0];
+    Ok(Some((ctype.clone(), *cid, *ctx_id)))
+}
+
+pub async fn course_enrollment_term_id(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT enrollment_term_id FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}
+
+pub async fn course_has_post_grades_lti_tool(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM public.context_external_tools \
+            WHERE workflow_state <> 'deleted' \
+              AND settings LIKE '%post_grades%' \
+              AND ((context_type = 'Course' AND context_id = $1) \
+                   OR (context_type = 'Account' AND context_id = ANY($2))) \
+         )",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_allows_speed_grader(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    let ws: Option<String> = sqlx::query_scalar("SELECT workflow_state FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(ws.as_deref() != Some("deleted"))
+}
+
+pub async fn topic_assignment_meta(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<(i64, bool, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT context_id, has_sub_assignments, grading_type, submission_types \
+         FROM public.assignments WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn course_visible_section_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<Vec<i64>>, sqlx::Error> {
+    let rows: Vec<(Option<bool>, Option<i64>)> = sqlx::query_as(
+        "SELECT limit_privileges_to_course_section, course_section_id \
+         FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND workflow_state IN ('active', 'completed', 'invited', 'creation_pending')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    if rows.iter().any(|(lim, _)| !lim.unwrap_or(false)) {
+        return Ok(None); // :all
+    }
+    Ok(Some(rows.into_iter().filter_map(|(_, sid)| sid).collect()))
+}

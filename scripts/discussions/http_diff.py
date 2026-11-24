@@ -120,6 +120,16 @@ read_cases = [
     # 6. announcements#show redirect
     ("teacher", f"/courses/{c}/announcements/{ag}"),
     ("student1", f"/courses/{c}/announcements/{ag}"),
+    # 7. summaries & insights (enabled & disabled + refused users)
+    ("teacher", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/summaries"),
+    ("student1", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/summaries"),
+    ("outsider", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/summaries"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{tp}/summaries"),
+    ("teacher", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/insights"),
+    ("student1", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/insights"),
+    ("outsider", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/insights"),
+    ("teacher", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/insights/entries"),
+    ("student1", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/insights/entries"),
 ]
 
 diffs = same = 0
@@ -189,6 +199,12 @@ write_cases = [
     ("POST", "teacher", f"/api/v1/courses/{c}/external_feeds", "url="),
     ("POST", "student1", f"/api/v1/courses/{c}/external_feeds", "url=https://example.org/x.xml"),
     ("DELETE", "student1", f"/api/v1/courses/{c}/external_feeds/{efc}", None),
+    # Refused-user checks on a11y scans, summaries, mark_all_topic_read
+    ("POST", "student1", f"/api/v1/courses/{s['feat_course_id']}/announcements/{s['a_scan_rails']}/accessibility/scan", None),
+    ("POST", "outsider", f"/api/v1/courses/{s['feat_course_id']}/announcements/{s['a_scan_rails']}/accessibility/queue_scan", None),
+    ("POST", "student1", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/summaries", None),
+    ("PUT", "outsider", f"/api/v1/courses/{c}/discussion_topics/read_all", None),
+    ("PUT", "student2", f"/api/v1/courses/{c}/discussion_topics/read_all", None),
 ]
 
 for method, who, path, body in write_cases:
@@ -272,6 +288,38 @@ if d_problems:
         print(f"  {p}")
 else:
     same += 1
+
+# Paired write parity: a11y scan, a11y queue_scan, entry#update, entry#destroy
+def norm_dyn(obj):
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if k in ("id", "resource_id", "scan_id", "created_at", "updated_at", "started_at", "finished_at", "resource_name", "resource_url"):
+                out[k] = "<NORM>"
+            else:
+                out[k] = norm_dyn(v)
+        return out
+    if isinstance(obj, list):
+        return [norm_dyn(x) for x in obj]
+    return obj
+
+fc = s["feat_course_id"]
+for label, method, p_r, p_u, body in [
+    ("a11y_scan", "POST", f"/api/v1/courses/{fc}/announcements/{s['a_scan_rails']}/accessibility/scan", f"/api/v1/courses/{fc}/announcements/{s['a_scan_rust']}/accessibility/scan", None),
+    ("a11y_queue_scan", "POST", f"/api/v1/courses/{fc}/announcements/{s['a_qscan_rails']}/accessibility/queue_scan", f"/api/v1/courses/{fc}/announcements/{s['a_qscan_rust']}/accessibility/queue_scan", None),
+    ("entry_update", "PUT", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{s['e_upd_rails']}", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{s['e_upd_rust']}", "message=Updated text"),
+    ("entry_destroy", "DELETE", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{s['e_del_rails']}", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{s['e_del_rust']}", None),
+]:
+    ct = "application/x-www-form-urlencoded" if body else None
+    a = req(rails, method, p_r, "teacher", body=body, content_type=ct)
+    b = req(rust, method, p_u, "teacher", body=body, content_type=ct)
+    ja = norm_dyn(json.loads(a[2])) if a[2] else None
+    jb = norm_dyn(json.loads(b[2])) if b[2] else None
+    if a[0] == b[0] and ja == jb:
+        same += 1
+    else:
+        diffs += 1
+        print(f"PAIRED WRITE DIFF {label}: rails=({a[0]}, {str(ja)[:300]}) rust=({b[0]}, {str(jb)[:300]})")
 
 print(f"\nHTTP parity: {same} identical, {diffs} differ")
 sys.exit(1 if diffs else 0)

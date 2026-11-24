@@ -203,6 +203,26 @@ ef_group = group.external_feeds.create!(
   verbosity: "truncate"
 )
 
+# Extra entries for update/destroy parity on t_plain
+e_upd_rails = t_plain.reply_from(user: teacher, text: "Original message")
+e_upd_rust = t_plain.reply_from(user: teacher, text: "Original message")
+e_del_rails = t_plain.reply_from(user: teacher, text: "Delete me")
+e_del_rust = t_plain.reply_from(user: teacher, text: "Delete me")
+
+# Sub-account with a11y_checker_ga1, discussion_summary, discussion_insights enabled
+feat_acc = root.sub_accounts.create!(name: "Disc Feature Sub")
+feat_acc.enable_feature!(:a11y_checker_ga1)
+feat_acc.enable_feature!(:discussion_summary)
+feat_acc.enable_feature!(:discussion_insights)
+feat_course = Course.create!(name: "Disc Features 101", account: feat_acc, root_account: root, workflow_state: "available")
+feat_course.enroll_teacher(teacher, enrollment_state: "active")
+feat_course.enroll_student(student1, enrollment_state: "active")
+feat_topic = feat_course.discussion_topics.create!(title: "Feature Topic", message: "<p>Topic body</p>", user: teacher)
+a_scan_rails = feat_course.announcements.create!(title: "Scan Ann R", message: '<img src="x.png">', user: teacher, posted_at: now - 600)
+a_scan_rust = feat_course.announcements.create!(title: "Scan Ann U", message: '<img src="x.png">', user: teacher, posted_at: now - 600)
+a_qscan_rails = feat_course.announcements.create!(title: "QScan Ann R", message: "<p>Hello</p>", user: teacher, posted_at: now - 600)
+a_qscan_rust = feat_course.announcements.create!(title: "QScan Ann U", message: "<p>Hello</p>", user: teacher, posted_at: now - 600)
+
 # Backdate course.updated_at so touch_context on destroy is observable
 Course.where(id: course.id).update_all(updated_at: now - 86_400)
 
@@ -210,6 +230,12 @@ puts JSON.generate(
   now: now.iso8601,
   root_id: root.id,
   course_id: course.id,
+  feat_course_id: feat_course.id,
+  feat_topic_id: feat_topic.id,
+  a_scan_rails: a_scan_rails.id,
+  a_scan_rust: a_scan_rust.id,
+  a_qscan_rails: a_qscan_rails.id,
+  a_qscan_rust: a_qscan_rust.id,
   group_id: group.id,
   sec1_id: sec1.id,
   sec2_id: sec2.id,
@@ -238,6 +264,10 @@ puts JSON.generate(
   e1_r1: e1_r1.id,
   e2: e2.id,
   e_del: e_del.id,
+  e_upd_rails: e_upd_rails.id,
+  e_upd_rust: e_upd_rust.id,
+  e_del_rails: e_del_rails.id,
+  e_del_rust: e_del_rust.id,
   a_gen: a_gen.id,
   a_sec: a_sec.id,
   a_future: a_future.id,

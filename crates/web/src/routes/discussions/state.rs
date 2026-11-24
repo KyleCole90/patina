@@ -122,7 +122,76 @@ pub(crate) async fn mark_all_topics_read(
     {
         return Ok(unauthorized(&call));
     }
-    Err(Fallback("mark_all_topic_read batch"))
+    let only_announcements = call.params.get("only_announcements") == Some("true");
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let (topics, _) = ddb::list_context_topics(
+        pool,
+        &ddb::TopicsIndexQuery {
+            context_type: ctx.context_type(),
+            context_id: ctx.id(),
+            only_announcements,
+            order_by: ddb::TopicOrderBy::Position,
+            pinned: ddb::PinnedFilter::Any,
+            filter_unread_for: Some(me),
+            restrict_announcement_dates_now: None,
+            restrict_to_ids: None,
+            restrict_sections_for_user: None,
+            group_course_visible_root_ids: None,
+            limit: 10_000,
+            offset: 0,
+        },
+    )
+    .await?;
+
+    let eligible: Vec<_> = topics
+        .into_iter()
+        .filter(|t| {
+            let published_ok = only_announcements || t.workflow_state == "active";
+            let unlocked_ok = t.unlock_at.is_none_or(|u| u <= now);
+            published_ok && unlocked_ok
+        })
+        .collect();
+
+    for t in &eligible {
+        if ddb::has_context_module_tag(pool, t.id, t.assignment_id).await? {
+            return Err(Fallback("mark_all_topic_read context_module_action"));
+        }
+    }
+
+    let ids: Vec<i64> = eligible.iter().map(|t| t.id).collect();
+    let subcounts: std::collections::HashMap<i64, i64> =
+        ddb::subentry_counts_by_topic(pool, &ids).await?.into_iter().collect();
+
+    for t in &eligible {
+        let asset_type = if t.is_announcement() {
+            "Announcement"
+        } else {
+            "DiscussionTopic"
+        };
+        ddb::update_stream_item_read_state(pool, asset_type, t.id, me, "read").await?;
+        let default_unread = subcounts.get(&t.id).copied().unwrap_or(0) as i32;
+        let new_count = t.is_announcement().then_some(0);
+        ddb::upsert_topic_participant(
+            pool,
+            &TopicParticipantUpsert {
+                topic_id: t.id,
+                user_id: me,
+                root_account_id: t.root_account_id,
+                default_unread_count: default_unread,
+                default_subscribed: t.user_id == Some(me) && !t.is_announcement(),
+                summary_enabled: t.summary_enabled,
+                new_state: Some("read"),
+                offset: 0,
+                new_count,
+                subscribed: None,
+                now,
+            },
+        )
+        .await?;
+    }
+
+    Ok(no_content())
 }
 
 /// `DiscussionTopicsApiController#mark_all_read` & `#mark_all_unread`.
@@ -455,6 +524,49 @@ pub(crate) async fn set_subscribed(
     Ok(no_content())
 }
 
+async fn user_can_access_insights(
+    call: &Call,
+    ctx: &super::ResolvedContext,
+    topic: &ddb::TopicRow,
+    me: i64,
+) -> Result<bool, Fallback> {
+    if topic.is_announcement() {
+        return Ok(false);
+    }
+    let super::ResolvedContext::Course(course) = ctx else {
+        return Ok(false);
+    };
+    let gscope = context_base_scope(ctx, Some(me));
+    let mut perm = DiscPerm::load(
+        call,
+        &gscope,
+        &CourseworkScope::default(),
+        &FilesScope::default(),
+    )
+    .await?;
+    let course_target = canvas_flags::Target::load(
+        &perm.env,
+        canvas_db::feature_flags::ContextRef::Course(course.id),
+    )
+    .await?
+    .ok_or(Fallback("insights course target missing"))?;
+    if !perm
+        .env
+        .feature_enabled(&course_target, "discussion_insights")
+        .await?
+    {
+        return Ok(false);
+    }
+    let read_as_admin = perm
+        .ask(|p| context_can(p, ctx, Some(UserId(me)), "read_as_admin"))
+        .await?;
+    if read_as_admin {
+        return Ok(true);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    Ok(ddb::user_is_course_instructor(pool, course.id, me).await?)
+}
+
 /// `DiscussionTopicsApiController#insight` (`GET .../insights`).
 pub(crate) async fn insight(
     call: Call,
@@ -474,16 +586,19 @@ pub(crate) async fn insight(
     if check_initial_post(&call, &ctx, &topic, me).await? {
         return Ok(forbidden_require_initial_post(&call));
     }
+    if !user_can_access_insights(&call, &ctx, &topic, me).await? {
+        return Ok(unauthorized(&call));
+    }
 
-    // Check `user_can_access_insights?` — relies on feature flag & permissions; if an insight
-    // row exists in terminal state, `needs_processing?` computes `PromptPresenter` SHA-256 hashes.
     let pool = call.ctx.app.db.default_pool();
     let Some(ins) = ddb::latest_insight(pool, topic.id).await? else {
-        // Need exact `user_can_access_insights?` check; fallback to Rails for 2 reqs.
-        return Err(Fallback("discussion_topic#insight user_can_access_insights"));
+        return Ok(call.json(json!({ "workflow_state": Value::Null })));
     };
-    let _ = ins;
-    Err(Fallback("discussion_topic#insight PromptPresenter"))
+    if matches!(ins.workflow_state.as_str(), "completed" | "failed") {
+        // Terminal state requires `needs_processing?` (`PromptPresenter` SHA-256 hashes).
+        return Err(Fallback("discussion_topic#insight PromptPresenter"));
+    }
+    Ok(call.json(json!({ "workflow_state": ins.workflow_state })))
 }
 
 /// `DiscussionTopicsApiController#insight_entries` (`GET .../insights/entries`).
@@ -505,7 +620,68 @@ pub(crate) async fn insight_entries(
     if check_initial_post(&call, &ctx, &topic, me).await? {
         return Ok(forbidden_require_initial_post(&call));
     }
-    Err(Fallback("discussion_topic#insight_entries"))
+    if !user_can_access_insights(&call, &ctx, &topic, me).await? {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let Some(ins) = ddb::latest_insight(pool, topic.id).await? else {
+        return Ok(call.json(Value::Array(vec![])));
+    };
+    let rows = ddb::processed_insight_entries(pool, topic.id, ins.id, "en").await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        let eval: Value = serde_json::from_str(&r.ai_evaluation_text)
+            .unwrap_or(Value::Object(Default::default()));
+        let mut m = serde_json::Map::new();
+        m.insert("id".into(), r.id.into());
+        m.insert("entry_id".into(), r.discussion_entry_id.into());
+        m.insert(
+            "entry_content".into(),
+            r.version_message.map_or(Value::Null, Value::String),
+        );
+        m.insert(
+            "entry_updated_at".into(),
+            canvas_serializers::time(Some(r.version_updated_at)),
+        );
+        m.insert(
+            "student_id".into(),
+            r.entry_user_id.map_or(Value::Null, Into::into),
+        );
+        m.insert(
+            "student_name".into(),
+            r.user_short_name
+                .or(r.user_name)
+                .map_or(Value::Null, Value::String),
+        );
+        m.insert(
+            "relevance_ai_classification".into(),
+            eval.get("final_label").cloned().unwrap_or(Value::Null),
+        );
+        m.insert(
+            "relevance_ai_evaluation_notes".into(),
+            eval.get("feedback").cloned().unwrap_or(Value::Null),
+        );
+        m.insert(
+            "relevance_human_reviewer".into(),
+            r.ai_evaluation_human_reviewer_id
+                .map_or(Value::Null, Into::into),
+        );
+        m.insert(
+            "relevance_human_feedback_liked".into(),
+            r.ai_evaluation_human_feedback_liked.into(),
+        );
+        m.insert(
+            "relevance_human_feedback_disliked".into(),
+            r.ai_evaluation_human_feedback_disliked.into(),
+        );
+        m.insert(
+            "relevance_human_feedback_notes".into(),
+            Value::String(r.ai_evaluation_human_feedback_notes),
+        );
+        out.push(Value::Object(m));
+    }
+    Ok(call.json(Value::Array(out)))
 }
 
 /// `DiscussionTopicUsersController#search` (`GET .../messageable_users`).

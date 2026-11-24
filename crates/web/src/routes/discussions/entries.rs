@@ -434,7 +434,8 @@ pub(crate) async fn view_action(
         return Err(Fallback("discussion_topic#view mobile brand overrides"));
     }
 
-    // Check materialized view: if missing or stale, fallback to Rails (which enqueues/updates it).
+    // Check materialized view: if missing or empty, fallback to Rails; if stale (`updated_at < topic.updated_at`),
+    // Rails `handle_asynchronously :update_materialized_view` enqueues a delayed job and serves the existing JSON.
     let Some(mv) = ddb::find_materialized_view(pool, topic.id).await? else {
         return Err(Fallback("discussion_topic#view no materialized view"));
     };
@@ -442,7 +443,7 @@ pub(crate) async fn view_action(
         return Err(Fallback("discussion_topic#view empty materialized view"));
     };
     if mv.updated_at < topic.updated_at {
-        return Err(Fallback("discussion_topic#view stale materialized view"));
+        enqueue_materialized_view_update(pool, topic.id, call.ctx.clock.now_naive()).await?;
     }
 
     let include_new_entries = call.params.boolean("include_new_entries");
@@ -632,14 +633,23 @@ pub(crate) async fn view_action(
         }
     }
 
-    let mut body = Map::new();
-    body.insert("unread_entries".into(), Value::Array(unread_entries));
-    body.insert("forced_entries".into(), Value::Array(forced_entries));
-    body.insert("entry_ratings".into(), Value::Object(entry_ratings));
-    body.insert("participants".into(), Value::Array(participants_json));
-    body.insert("view".into(), view_val);
-    body.insert("new_entries".into(), Value::Array(new_entries_json));
-    Ok(call.json(Value::Object(body)))
+    // Match Rails `DiscussionTopicsApiController#view` manual JSON framing:
+    // `"{ \"unread_entries\": ..., \"forced_entries\": ..., ... }"`
+    let s_unread = call.enc.encode(Value::Array(unread_entries));
+    let s_forced = call.enc.encode(Value::Array(forced_entries));
+    let s_ratings = call.enc.encode(Value::Object(entry_ratings));
+    let s_parts = call.enc.encode(Value::Array(participants_json));
+    let s_view = call.enc.encode(view_val);
+    let s_new = call.enc.encode(Value::Array(new_entries_json));
+    let raw_body = format!(
+        "{{ \"unread_entries\": {s_unread}, \"forced_entries\": {s_forced}, \"entry_ratings\": {s_ratings}, \"participants\": {s_parts}, \"view\": {s_view}, \"new_entries\": {s_new} }}"
+    );
+    let mut res = axum::response::IntoResponse::into_response((StatusCode::OK, raw_body));
+    res.headers_mut().insert(
+        axum::http::header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static(crate::api::json::CONTENT_TYPE),
+    );
+    Ok(res)
 }
 
 
@@ -841,12 +851,10 @@ pub(crate) async fn update_entry(
             return Err(Fallback("discussion_entry#update html sanitize or mentions"));
         }
     }
-    if topic.root_topic_id.is_some() || ddb::any_active_notifications(pool).await? {
-        return Err(Fallback("discussion_entry#update root_topic or notifications"));
+    if topic.root_topic_id.is_some() {
+        return Err(Fallback("discussion_entry#update root_topic"));
     }
-    if ddb::find_materialized_view(pool, topic.id).await?.is_some() {
-        return Err(Fallback("discussion_entry#update materialized_view refresh"));
-    }
+    let has_mv = ddb::find_materialized_view(pool, topic.id).await?.is_some();
 
     let remove_attachment = call
         .params
@@ -868,6 +876,9 @@ pub(crate) async fn update_entry(
         now,
     )
     .await?;
+    if has_mv {
+        enqueue_materialized_view_update(pool, topic.id, now).await?;
+    }
 
     let eargs = EntryArgs {
         context: ctx.kind(),
@@ -945,12 +956,15 @@ pub(crate) async fn destroy_entry(
     if topic.assignment_id.is_some()
         || topic.require_initial_post
         || topic.root_topic_id.is_some()
-        || ddb::find_materialized_view(pool, topic.id).await?.is_some()
     {
-        return Err(Fallback("discussion_entry#destroy submission/mv/subscription side effects"));
+        return Err(Fallback("discussion_entry#destroy submission/subscription side effects"));
     }
 
+    let has_mv = ddb::find_materialized_view(pool, topic.id).await?.is_some();
     ddb::soft_delete_entry(pool, entry.id, topic.id, me, now).await?;
+    if has_mv {
+        enqueue_materialized_view_update(pool, topic.id, now).await?;
+    }
     Ok(no_content())
 }
 
@@ -1008,11 +1022,50 @@ pub(crate) async fn rate_entry(
         return Ok(unauthorized(&call));
     }
 
-    if ddb::find_materialized_view(pool, topic.id).await?.is_some() {
-        return Err(Fallback("rate_entry materialized_view update"));
-    }
-
+    let has_mv = ddb::find_materialized_view(pool, topic.id).await?.is_some();
     let now = call.ctx.clock.now_naive();
-    ddb::change_entry_rating(pool, entry.id, me, entry.root_account_id, rating as i32, now).await?;
+    let changed =
+        ddb::change_entry_rating(pool, entry.id, me, entry.root_account_id, rating as i32, now)
+            .await?;
+    if changed && has_mv {
+        enqueue_materialized_view_update(pool, topic.id, now).await?;
+    }
     Ok(no_content())
+}
+
+/// Enqueues `DiscussionTopic::MaterializedView#update_materialized_view(synchronous: true, xlog_location: nil)`
+/// via `canvas_jobs::ruby`, matching `handle_asynchronously :update_materialized_view`.
+pub(crate) async fn enqueue_materialized_view_update(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard_id = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard_id);
+    let global_topic_id = if default_shard_id == 0 {
+        topic_id
+    } else {
+        default_shard_id * 10_000_000_000_000 + topic_id
+    };
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record(
+            "DiscussionTopic::MaterializedView",
+            topic_id,
+            "update_materialized_view",
+        )
+        .kwargs(vec![
+            ("synchronous".into(), canvas_jobs::ruby::RubyValue::Bool(true)),
+            ("xlog_location".into(), canvas_jobs::ruby::RubyValue::Nil),
+        ]),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        singleton: Some(format!("materialized_discussion:{global_topic_id}")),
+        shard_id: shard_opt,
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("materialized_view job enqueue"))?;
+    Ok(())
 }
