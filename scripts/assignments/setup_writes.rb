@@ -107,10 +107,7 @@ Course.active.limit(3).each_with_index do |c, idx|
     ag = c.assignment_groups.active.first || c.assignment_groups.create!(name: "Parity Group")
     mod_disc = DiscussionTopic.create_graded_topic!(
       course: c,
-      title: "Module Override Graded Disc #{c.id}",
-      message: "hi",
-      assignment_group: ag,
-      points_possible: 10
+      title: "Module Override Graded Disc #{c.id}"
     )
     mod_asg = mod_disc.assignment
     mod_standalone_asg = c.assignments.create!(
