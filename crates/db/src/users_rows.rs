@@ -2300,15 +2300,113 @@ pub async fn account_trusted_ids(
     .await
 }
 
-pub async fn has_mobile_developer_keys(pool: &PgPool) -> Result<bool, sqlx::Error> {
+pub async fn invalidate_mobile_tokens(
+    pool: &PgPool,
+    root_account_id: i64,
+    target_user_id: Option<i64>,
+    skip_admins: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.access_tokens
+         SET updated_at = $1, permanent_expires_at = $1
+         WHERE workflow_state <> 'deleted'
+           AND (permanent_expires_at IS NULL OR permanent_expires_at > $1)
+           AND developer_key_id IN (
+               SELECT id FROM public.developer_keys
+               WHERE sns_arn IS NOT NULL AND workflow_state <> 'deleted'
+           )
+           AND user_id IN (
+               SELECT u.id FROM public.users u
+               INNER JOIN public.pseudonyms p ON p.user_id = u.id
+               WHERE u.workflow_state <> 'deleted'
+                 AND p.account_id = $2
+                 AND ($3::bigint IS NULL OR u.id = $3)
+                 AND (
+                     NOT $4
+                     OR NOT EXISTS (
+                         SELECT 1 FROM public.account_users au
+                         WHERE au.user_id = u.id
+                           AND au.account_id = $2
+                           AND au.workflow_state = 'active'
+                     )
+                 )
+           )",
+    )
+    .bind(now)
+    .bind(root_account_id)
+    .bind(target_user_id)
+    .bind(skip_admins)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+pub async fn canvas_auth_provider_self_registration(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<(bool, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT jit_provisioning, auth_filter
+         FROM public.authentication_providers
+         WHERE account_id = $1 AND auth_type = 'canvas' AND workflow_state = 'active'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn user_has_active_account_user(
+    pool: &PgPool,
+    user_id: i64,
+    account_id: i64,
+) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.developer_keys
-            WHERE workflow_state = 'active'
-              AND (name ILIKE '%mobile%' OR name ILIKE '%iOS%' OR name ILIKE '%Android%' OR is_lti_key = false AND internal_service = true)
+            SELECT 1 FROM public.account_users
+            WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active'
          )",
     )
+    .bind(user_id)
+    .bind(account_id)
     .fetch_one(pool)
+    .await
+}
+
+pub async fn user_active_pronunciation_enrollment_types(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT e.type
+         FROM public.enrollments e
+         INNER JOIN public.courses c ON c.id = e.course_id
+         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         WHERE e.user_id = $1
+           AND e.root_account_id = $2
+           AND e.workflow_state = 'active'
+           AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment', 'StudentEnrollment')
+           AND c.workflow_state <> 'deleted'
+           AND (e.start_at IS NULL OR e.start_at <= $3)
+           AND (e.end_at IS NULL OR e.end_at >= $3)
+           AND (
+               CASE WHEN COALESCE(c.restrict_enrollments_to_course_dates, false) THEN
+                   (c.start_at IS NULL OR c.start_at <= $3)
+                   AND (c.conclude_at IS NULL OR c.conclude_at >= $3)
+               ELSE
+                   (et.start_at IS NULL OR et.start_at <= $3)
+                   AND (et.end_at IS NULL OR et.end_at >= $3)
+               END
+           )",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_all(pool)
     .await
 }
 

@@ -242,32 +242,12 @@ async fn users_create_action(
         call.ctx.domain_root_account.id
     };
 
-    let (_, settings_raw) = db::account_root_and_settings(pool, root_id)
-        .await?
-        .ok_or(Fallback("root account missing"))?;
-    let settings = settings_raw
-        .as_deref()
-        .and_then(|s| yaml::decode(s).ok())
-        .and_then(|v| match v {
-            YamlVal::Hash(m) | YamlVal::HashWithIndifferentAccess(m) => Some(m),
-            _ => None,
-        })
-        .unwrap_or_default();
-
-    let key_is = |k: &YamlVal, name: &str| {
-        k.as_str() == Some(name) || matches!(k, YamlVal::Symbol(s) if s == name)
-    };
-    let self_reg_val = settings
-        .iter()
-        .find(|(k, _)| key_is(k, "self_registration"))
-        .and_then(|(_, v)| v.as_str());
     let init_type = param_map(call.params.value("user"))
         .and_then(|m| m.get("initial_enrollment_type"))
         .and_then(Param::text);
 
-    let self_reg_allowed = match self_reg_val {
-        Some("all") => true,
-        Some("observer") => init_type == Some("observer"),
+    let self_reg_allowed = match db::canvas_auth_provider_self_registration(pool, root_id).await? {
+        Some((true, filter)) => filter.as_deref() == Some("all") || filter.as_deref() == init_type,
         _ => false,
     };
 
@@ -419,12 +399,10 @@ async fn users_create_action(
         }
     }
 
-    let name = u_map
-        .and_then(|m| m.get("name"))
-        .and_then(Param::text)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(unique_id_raw)
-        .to_string();
+    let name = match u_map.and_then(|m| m.get("name")) {
+        Some(Param::Null) | None => unique_id_raw.to_string(),
+        Some(p) => p.text().unwrap_or("").to_string(),
+    };
     let short_name = u_map
         .and_then(|m| m.get("short_name"))
         .and_then(Param::text)

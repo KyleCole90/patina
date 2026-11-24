@@ -328,7 +328,17 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
     }
 
     // Check restrict_quantitative_data on courses with scores
-    let rqd_flag = shell.flag(crate::page::Owner::Root, "restrict_quantitative_data");
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let root_target = canvas_flags::Target::account(&fenv, shell.root.id).await?;
+    let rqd_flag = fenv
+        .feature_enabled(&root_target, "restrict_quantitative_data")
+        .await?;
     for e in student_by_course.iter().chain(teacher_by_course.iter()) {
         let cset = Settings::parse(e.course_settings.as_deref());
         if rqd_flag && cset.truthy("restrict_quantitative_data") {

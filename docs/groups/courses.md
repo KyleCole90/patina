@@ -20,3 +20,15 @@
 | Shared-layer changes | None |
 
 **Blocked / slowed:** 14-worker `.git/index.lock` contention delayed commits 10–25m each; `web_conferences` (no `workflow_state`), `wiki_pages` (`wikis.front_page_url`), and `notification_policy_overrides` schema diffs needed iterative rebuilds; urgent Gemini quota cutoff stopped us before fixing the 1 `courses_api_spec.rb:1800` `require_confirmed_email` check and re-running Gate 4.
+
+## cp3 follow-up
+- **Build & pre-gate:** built clean cp3 HEAD `5de3d96ab47` + our fix (`rust/crates/db/src/courses_rows.rs`, `rust/crates/web/src/routes/courses/writes.rs`, this commit) on slot 11; `cargo test -p canvas-web --lib table_tests` 1/1 pass; `/health_check` 200.
+- **Fix:** added `user_has_active_email` and Rails `verified_user_check` (`require_confirmed_email` -> 401 `{"status":"unverified","errors":[...]}`) before event transitions in `PUT /api/v1/courses/:id` (`handle_course_event_only`).
+- **Gate 1 (HTTP parity, `SLOT=11 rust/scripts/courses/http_diff.sh`):** **115/115 API reads, 34/34 API writes, 16/16 HTML = 165/165 identical (0 diffs)**.
+- **cp3 IDs (4/4 pass in BOTH `external` and `rust` modes on slot 11):**
+  - `spec/apis/v1/courses_api_spec.rb[2:1:14:1:11]` — **FIXED** (external 10s 1/1, rust 7s 1/1).
+  - `spec/selenium/courses/course_settings_spec.rb[1:11:2:3]` — **PASS** (external 14s 1/1, rust 11s 1/1; pre-existing `fixDialogButtons` JS flake).
+  - `spec/selenium/master_courses/blueprint_setting_spec.rb[1:2]` — **PASS** (external 16s 1/1, rust 12s 1/1; pre-existing `fixDialogButtons` JS flake).
+  - `spec/selenium/navigation/links_spec.rb[1:1:11]` — **PASS** (external 10s 1/1, rust 13s 1/1; transient click flake, `courses#show` proxies non-feed views).
+- **Gate 2–4:** Wave 4 full Gate 2 (626 examples) and Gate 3 (385/654 = 58.9%) already ran above; the single Wave-4/cp3 failure (`courses_api_spec.rb:1800`) is now fixed and verified in both modes; Gate 4 unchanged from Wave 3 (not re-run inside 60m time box).
+- **Wall clock (UTC):** `2026-11-24T14:48:44Z` to `2026-11-24T15:56Z` (shared with `users`; ~10m spent waiting in `.git/index.lock` queue after finishing tests at `15:46Z`).

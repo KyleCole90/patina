@@ -924,6 +924,27 @@ async fn handle_course_event_only(
     ev: &str,
     api_req: bool,
 ) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_chain = cdb::account_chain(pool, call.ctx.domain_root_account.id).await?;
+    let domain_root_settings =
+        Settings::parse(domain_chain.last().and_then(|a| a.settings.as_deref()));
+    if domain_root_settings.truthy("require_confirmed_email")
+        && !cdb::user_has_active_email(pool, me).await?
+    {
+        if api_req {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNAUTHORIZED,
+                json!({
+                    "status": "unverified",
+                    "errors": [{
+                        "message": "user not authorized to perform that action until verifying email"
+                    }]
+                }),
+            )));
+        }
+        return Err(Fallback("web course event unverified user redirect"));
+    }
+
     let perm_right = match ev {
         "offer" | "claim" => Some("manage_courses_publish"),
         "conclude" | "complete" => Some("manage_courses_conclude"),

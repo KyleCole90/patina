@@ -2835,3 +2835,18 @@ pub async fn user_has_pending_course_enrollment(
     .fetch_one(pool)
     .await
 }
+
+pub async fn user_has_active_email(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.communication_channels
+            WHERE user_id = $1 AND path_type = 'email' AND workflow_state = 'active'
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}

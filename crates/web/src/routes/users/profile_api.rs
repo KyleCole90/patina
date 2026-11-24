@@ -699,8 +699,43 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
     if root_settings.truthy("enable_profiles") {
         if can_manage_details {
             managed.insert("bio");
-            if root_settings.truthy("enable_name_pronunciation") {
-                managed.insert("pronunciation");
+            if root_settings.truthy("enable_name_pronunciation") && user_hash.contains_key("pronunciation") {
+                let allow_students = root_settings.truthy("allow_name_pronunciation_edit_for_students");
+                let allow_teachers = root_settings.truthy("allow_name_pronunciation_edit_for_teachers");
+                let allow_admins = root_settings.truthy("allow_name_pronunciation_edit_for_admins");
+                let mut can_edit_pron = false;
+                if allow_students || allow_teachers {
+                    let types = db::user_active_pronunciation_enrollment_types(
+                        pool,
+                        target_id,
+                        root_id,
+                        call.ctx.clock.now_naive(),
+                    )
+                    .await?;
+                    if allow_students && types.iter().any(|t| t == "StudentEnrollment") {
+                        can_edit_pron = true;
+                    }
+                    if !can_edit_pron
+                        && allow_teachers
+                        && types.iter().any(|t| {
+                            matches!(
+                                t.as_str(),
+                                "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+                            )
+                        })
+                    {
+                        can_edit_pron = true;
+                    }
+                }
+                if !can_edit_pron
+                    && allow_admins
+                    && db::user_has_active_account_user(pool, target_id, root_id).await?
+                {
+                    can_edit_pron = true;
+                }
+                if can_edit_pron {
+                    managed.insert("pronunciation");
+                }
             }
         }
         if can_rename {
@@ -741,13 +776,24 @@ async fn api_update_action(call: Call, id_raw: String) -> Outcome {
         let s = p.text().unwrap_or("");
         if s.is_empty() {
             new_pronouns = None;
-        } else {
+        } else if can_add_pronouns {
             let allowed_pronouns: Vec<String> = match root_settings.get("pronouns") {
                 Some(yaml_rust2::Yaml::Array(arr)) => arr
                     .iter()
-                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .filter_map(|v| {
+                        v.as_str().map(|s| match s {
+                            "she_her" => "She/Her".to_string(),
+                            "he_him" => "He/Him".to_string(),
+                            "they_them" => "They/Them".to_string(),
+                            other => other.to_string(),
+                        })
+                    })
                     .collect(),
-                _ => vec![],
+                _ => vec![
+                    "She/Her".to_string(),
+                    "He/Him".to_string(),
+                    "They/Them".to_string(),
+                ],
             };
             let trimmed = s.trim();
             if let Some(matched) = allowed_pronouns.iter().find(|a| a.eq_ignore_ascii_case(trimmed)) {
@@ -1234,7 +1280,7 @@ async fn account_users_index_action(call: Call, account_id_raw: String) -> Outco
     let link = if with_total {
         page.link_header(&base, &call.params)
     } else {
-        let has_next = (page.current as usize) * (page.per_page as usize) < list.len();
+        let has_next = slice.len() == page.per_page as usize;
         let mut prefix = format!("{base}?");
         let q = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
         if !q.is_empty() {
@@ -2138,9 +2184,14 @@ async fn expire_mobile_sessions_action(call: Call) -> Outcome {
     };
     let skip_admins = call.params.boolean("skip_admins");
     if call.ctx.app.test_mode {
-        if db::has_mobile_developer_keys(pool).await? {
-            return Err(Fallback("expire_mobile_sessions sync mobile keys"));
-        }
+        db::invalidate_mobile_tokens(
+            pool,
+            root_id,
+            target_user_id,
+            skip_admins,
+            call.ctx.clock.now_naive(),
+        )
+        .await?;
     } else {
         let now = call.ctx.clock.now_naive();
         let default_shard = canvas_db::default_shard_id(pool).await?;
