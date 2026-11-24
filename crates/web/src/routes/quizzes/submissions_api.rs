@@ -112,7 +112,8 @@ async fn resolve_quiz_submission(
     me: Option<i64>,
     exclude_settings_only: bool,
 ) -> Result<Option<QuizSubmissionRow>, Fallback> {
-    if raw_id == "self" {
+    let trimmed = raw_id.strip_suffix(".json").unwrap_or(raw_id);
+    if trimmed == "self" {
         let (Some(qid), Some(uid)) = (quiz_id, me) else {
             return Ok(None);
         };
@@ -1401,21 +1402,116 @@ async fn formatted_answer_action(
 }
 
 fn format_number_with_precision(raw: &str, significant_16: bool) -> Option<String> {
-    let f = raw.trim().parse::<f64>().ok()?;
-    if !f.is_finite() {
+    let s = raw.trim();
+    if s.is_empty() {
         return None;
     }
-    if significant_16 {
-        // Fallback for very large/small scientific notation edge cases
-        if f.abs() >= 1e15 || (f != 0.0 && f.abs() < 1e-4) {
-            return None;
-        }
-        let s = format!("{f:.15}");
-        let trimmed = strip_trailing_zeros(&s);
-        Some(trimmed)
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
     } else {
-        let s = format!("{f:.4}");
-        Some(strip_trailing_zeros(&s))
+        (false, s)
+    };
+    let (int_raw, frac_raw) = match rest.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (rest, ""),
+    };
+    if (int_raw.is_empty() && frac_raw.is_empty())
+        || !int_raw.bytes().all(|b| b.is_ascii_digit())
+        || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let int_part = int_raw.trim_start_matches('0');
+    if int_part.is_empty() && frac_raw.bytes().all(|b| b == b'0') {
+        return Some("0".to_string());
+    }
+
+    let round_half_up = |digits: &mut Vec<u8>, keep: usize| -> bool {
+        if digits.len() <= keep {
+            return false;
+        }
+        let up = digits[keep] >= 5;
+        digits.truncate(keep);
+        if !up {
+            return false;
+        }
+        for d in digits.iter_mut().rev() {
+            if *d < 9 {
+                *d += 1;
+                return false;
+            }
+            *d = 0;
+        }
+        true
+    };
+
+    let out = if significant_16 {
+        let (mut sig, mut dec_pos): (Vec<u8>, isize) = if !int_part.is_empty() {
+            let mut v: Vec<u8> = int_part
+                .bytes()
+                .chain(frac_raw.bytes())
+                .map(|b| b - b'0')
+                .collect();
+            let dp = int_part.len() as isize;
+            if v.len() > 16 && round_half_up(&mut v, 16) {
+                v.insert(0, 1);
+                v.truncate(16);
+                (v, dp + 1)
+            } else {
+                (v, dp)
+            }
+        } else {
+            let lz = frac_raw.bytes().take_while(|&b| b == b'0').count();
+            let mut v: Vec<u8> = frac_raw.bytes().skip(lz).map(|b| b - b'0').collect();
+            let dp = -(lz as isize);
+            if v.len() > 16 && round_half_up(&mut v, 16) {
+                v.insert(0, 1);
+                v.truncate(16);
+                (v, dp + 1)
+            } else {
+                (v, dp)
+            }
+        };
+        let sig_str: String = sig.drain(..).map(|d| (b'0' + d) as char).collect();
+        if dec_pos <= 0 {
+            let zeros = "0".repeat((-dec_pos) as usize);
+            strip_trailing_zeros(&format!("0.{zeros}{sig_str}"))
+        } else if (dec_pos as usize) >= sig_str.len() {
+            let zeros = "0".repeat((dec_pos as usize) - sig_str.len());
+            format!("{sig_str}{zeros}")
+        } else {
+            let split = dec_pos as usize;
+            strip_trailing_zeros(&format!("{}.{}", &sig_str[..split], &sig_str[split..]))
+        }
+    } else {
+        let int_use = if int_part.is_empty() { "0" } else { int_part };
+        let mut int_len = int_use.len();
+        let mut digits: Vec<u8> = int_use
+            .bytes()
+            .chain(frac_raw.bytes())
+            .map(|b| b - b'0')
+            .collect();
+        let keep = int_len + 4;
+        if digits.len() > keep && round_half_up(&mut digits, keep) {
+            digits.insert(0, 1);
+            int_len += 1;
+        }
+        let all: String = digits.into_iter().map(|d| (b'0' + d) as char).collect();
+        let int_s = &all[..int_len];
+        let frac_s = &all[int_len..];
+        if frac_s.is_empty() {
+            int_s.to_string()
+        } else {
+            strip_trailing_zeros(&format!("{int_s}.{frac_s}"))
+        }
+    };
+
+    if neg && out != "0" {
+        Some(format!("-{out}"))
+    } else {
+        Some(out)
     }
 }
 

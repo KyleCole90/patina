@@ -931,7 +931,7 @@ pub async fn version_number(
     versionable_id: i64,
 ) -> Result<i64, sqlx::Error> {
     let n: Option<i64> = sqlx::query_scalar(
-        "SELECT MAX(number) FROM public.versions \
+        "SELECT MAX(number)::BIGINT FROM public.versions \
          WHERE versionable_type = $1 AND versionable_id = $2",
     )
     .bind(versionable_type)
@@ -950,7 +950,7 @@ pub async fn version_numbers_batch(
         return Ok(HashMap::new());
     }
     let rows: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT versionable_id, COALESCE(MAX(number), 0) \
+        "SELECT versionable_id, COALESCE(MAX(number), 0)::BIGINT \
          FROM public.versions \
          WHERE versionable_type = $1 AND versionable_id = ANY($2) \
          GROUP BY versionable_id",
@@ -1305,20 +1305,11 @@ pub struct NewQuizAssignmentRow {
     pub id: i64,
     pub context_id: i64,
     pub title: Option<String>,
-    pub description: Option<String>,
     pub due_at: Option<NaiveDateTime>,
     pub lock_at: Option<NaiveDateTime>,
     pub unlock_at: Option<NaiveDateTime>,
     pub workflow_state: String,
-    pub points_possible: Option<f64>,
-    pub assignment_group_id: Option<i64>,
-    pub migration_id: Option<String>,
     pub only_visible_to_overrides: bool,
-    pub post_to_sis: Option<bool>,
-    pub allowed_attempts: Option<i32>,
-    pub duplicate_of_id: Option<i64>,
-    pub migrate_from_id: Option<i64>,
-    pub settings: Option<String>,
 }
 
 pub async fn list_course_new_quiz_assignments(
@@ -1329,27 +1320,32 @@ pub async fn list_course_new_quiz_assignments(
     ids: Option<&[i64]>,
 ) -> Result<Vec<NewQuizAssignmentRow>, sqlx::Error> {
     let mut sql = String::from(
-        "SELECT id, context_id, title, description, due_at, lock_at, unlock_at, \
-                workflow_state, points_possible, assignment_group_id, migration_id, \
-                only_visible_to_overrides, post_to_sis, allowed_attempts, \
-                duplicate_of_id, migrate_from_id, settings \
-         FROM public.assignments \
-         WHERE context_id = $1 AND context_type = 'Course' \
-           AND workflow_state <> 'deleted' \
-           AND submission_types = 'external_tool' \
-           AND quiz_lti = true",
+        "SELECT a.id, a.context_id, a.title, a.due_at, a.lock_at, a.unlock_at, \
+                a.workflow_state, a.only_visible_to_overrides \
+         FROM public.assignments a \
+         WHERE a.context_id = $1 AND a.context_type = 'Course' \
+           AND a.workflow_state <> 'deleted' \
+           AND a.submission_types = 'external_tool' \
+           AND EXISTS ( \
+             SELECT 1 FROM public.content_tags ct \
+             JOIN public.context_external_tools cet ON cet.id = ct.content_id \
+             WHERE ct.context_type = 'Assignment' \
+               AND ct.context_id = a.id \
+               AND ct.content_type = 'ContextExternalTool' \
+               AND cet.tool_id = 'Quizzes 2' \
+           )",
     );
     if only_published {
-        sql.push_str(" AND workflow_state = 'published'");
+        sql.push_str(" AND a.workflow_state = 'published'");
     }
     if search_term.is_some() {
-        sql.push_str(" AND LOWER(COALESCE(title, '')) LIKE $2");
+        sql.push_str(" AND LOWER(COALESCE(a.title, '')) LIKE $2");
     }
     if ids.is_some() {
         let param_idx = if search_term.is_some() { 3 } else { 2 };
-        sql.push_str(&format!(" AND id = ANY(${param_idx})"));
+        sql.push_str(&format!(" AND a.id = ANY(${param_idx})"));
     }
-    sql.push_str(" ORDER BY id ASC");
+    sql.push_str(" ORDER BY a.id ASC");
 
     let mut q = sqlx::query_as::<_, NewQuizAssignmentRow>(&sql).bind(course_id);
     if let Some(term) = search_term {
