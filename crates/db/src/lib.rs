@@ -27,6 +27,7 @@ pub mod files_store;
 pub mod grants;
 pub mod grading_config_rows;
 pub mod graphql_rows;
+pub mod graphql_discussions;
 pub mod graphql_grading;
 pub mod groups_collab_store;
 pub mod inbox_store;
