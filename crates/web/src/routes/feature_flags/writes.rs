@@ -7,18 +7,19 @@ use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use axum::routing::{post, put};
+use axum::routing::{get, post, put};
+use canvas_core::yaml::{self, Value as YamlVal};
 use canvas_db::auditors::{self, FeatureFlagRecord};
 use canvas_db::feature_flag_writes as rows;
 use canvas_db::feature_flags::{ContextRef, FlagRow};
 use canvas_flags::{Definition, Kind, Lookup, Resolved};
 use canvas_policy::Policy;
-use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::ids::{AccountId, UserId};
 use canvas_policy::load::{Scope as FactScope, load};
 use chrono::{NaiveDateTime, Timelike};
 use serde_json::json;
 
-use super::{Authorized, Loaded, Outcome, Scope, flag_json, load_context};
+use super::{Authorized, Outcome, Scope, authorize_right, flag_json, load_context};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::policy_flags::PolicyFlags;
@@ -27,6 +28,7 @@ use crate::routes::ported;
 pub fn routes() -> Router<AppState> {
     // no fallback on the flag paths: the route table's GET routes carry it
     Router::new()
+        .route("/api/v1/features/environment", ported(get(super::environment)))
         .route("/api/v1/accounts/{account_id}/features/flags/{feature}", put(account_update).delete(account_delete))
         .route("/api/v1/courses/{course_id}/features/flags/{feature}", put(course_update).delete(course_delete))
         .route("/api/v1/users/{user_id}/features/flags/{feature}", put(user_update).delete(user_delete))
@@ -55,40 +57,54 @@ fn message(status: StatusCode, text: &str) -> ApiError {
 
 /// `get_context` plus `authorized_action(@context, @current_user, :manage_feature_flags)`.
 async fn authorize<'a>(call: &'a Call, scope: Scope, params: &[(String, String)]) -> Result<Result<Authorized<'a>, ApiError>, Fallback> {
-    let Loaded { env, target, user } = match load_context(call, scope, params).await? {
-        Ok(l) => l,
-        Err(e) => return Ok(Err(e)),
+    authorize_right(call, scope, params, "manage_feature_flags").await
+}
+
+/// Whether `root_account.early_access_program[:value]` is true.
+fn eap_accepted(settings_yaml: Option<&str>) -> bool {
+    let Some(raw) = settings_yaml else {
+        return false;
     };
-    let mut accounts: Vec<AccountId> = target.chain.iter().map(|a| AccountId(a.id)).collect();
-    accounts.extend(env.site_admin_id.map(AccountId));
-    accounts.push(AccountId(call.ctx.domain_root_account.id));
-    let mut users = vec![UserId(user)];
-    let mut courses = vec![];
-    match target.context {
-        ContextRef::User(id) => users.push(UserId(id)),
-        ContextRef::Course(id) => courses.push(CourseId(id)),
-        ContextRef::Account(_) => {}
+    let Ok(YamlVal::Hash(pairs)) = yaml::decode(raw) else {
+        return false;
+    };
+    let Some((_, val)) = pairs.into_iter().find(|(k, _)| {
+        matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "early_access_program")
+    }) else {
+        return false;
+    };
+    match val {
+        YamlVal::Hash(inner) => inner
+            .into_iter()
+            .find(|(k, _)| matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "value"))
+            .and_then(|(_, v)| v.as_bool())
+            .unwrap_or(false),
+        _ => false,
     }
-    let facts = load(env.pool, &FactScope { users, accounts, courses }).await?;
+}
+
+async fn can_bypass_eap(call: &Call, a: &Authorized<'_>, root_id: i64) -> Result<bool, Fallback> {
+    let mut accounts = vec![AccountId(root_id)];
+    accounts.extend(a.env.site_admin_id.map(AccountId));
+    let facts = load(
+        a.env.pool,
+        &FactScope {
+            users: vec![UserId(a.user)],
+            accounts,
+            courses: vec![],
+        },
+    )
+    .await?;
     let now = call.ctx.clock.now_naive();
-    let me = Some(UserId(user));
-    let granted = PolicyFlags::new(env.registry)
-        .settle(&env, |flags| {
+    let me = Some(UserId(a.user));
+    let granted = PolicyFlags::new(a.env.registry)
+        .settle(&a.env, |flags| {
             let p = Policy::new(&facts, flags, now);
-            const RIGHT: &str = "manage_feature_flags";
-            match target.context {
-                ContextRef::Account(id) => facts.accounts.get(&AccountId(id)).map(|a| p.grants(a, me, RIGHT)),
-                ContextRef::Course(id) => facts.courses.get(&CourseId(id)).map(|c| p.grants(c, me, RIGHT)),
-                ContextRef::User(id) => facts.users.get(&UserId(id)).map(|u| p.grants(u, me, RIGHT)),
-            }
+            facts.accounts.get(&AccountId(root_id)).map(|acc| p.grants(acc, me, "manage_site_settings"))
         })
         .await?
-        .ok_or(Fallback("context outside the loaded facts"))?;
-    if !granted {
-        return Ok(Err(ApiError::Unauthorized));
-    }
-    let site_admin_reader = env.site_admin_reader(Some(user)).await?;
-    Ok(Ok(Authorized { env, target, user, site_admin_reader }))
+        .unwrap_or(false);
+    Ok(granted)
 }
 
 /// `feature_def&.applies_to_object(@context)`.
@@ -183,8 +199,24 @@ async fn update(call: Call, scope: Scope, params: Vec<(String, String)>) -> Outc
     }
     let state = call.params.get("state").filter(|s| !s.is_empty());
     if def.early_access_program() && state != Some("off") && !matches!(a.target.kind, Kind::User(_)) {
-        // root_account.early_access_program and the message's account_settings_url
-        return Err(Fallback("early access program check"));
+        let root_id = a
+            .target
+            .root_account
+            .as_ref()
+            .ok_or(Fallback("flag context without a root account"))?
+            .id;
+        let settings = rows::account_settings(a.env.pool, root_id).await?;
+        if !eap_accepted(settings.as_deref()) && !can_bypass_eap(&call, &a, root_id).await? {
+            if matches!(scope, Scope::Account) {
+                let acct_param = params.first().map(|(_, v)| v.as_str()).unwrap_or_default();
+                let msg = format!(
+                    "This feature requires acceptance of the terms of the Early Access Program. See {}/accounts/{acct_param}/settings#tab-features",
+                    call.origin
+                );
+                return Ok(call.error(message(StatusCode::FORBIDDEN, &msg)));
+            }
+            return Err(Fallback("early access program check"));
+        }
     }
     if current.is_none() && def.hidden() {
         if !a.site_admin_reader {
@@ -302,11 +334,32 @@ async fn accept_early_access_terms(call: Call, scope: Scope, params: Vec<(String
         Err(e) => return Ok(call.error(e)),
     };
     let id = a.target.context.id();
-    match rows::account_settings(a.env.pool, id).await?.as_deref() {
-        None => rows::set_account_settings(a.env.pool, id, EARLY_ACCESS_SETTINGS, call.ctx.clock.now_naive()).await?,
-        // already accepted: `save` changes nothing
-        Some(EARLY_ACCESS_SETTINGS) => {}
-        Some(_) => return Err(Fallback("account settings YAML")),
+    let existing = rows::account_settings(a.env.pool, id).await?;
+    let updated_yaml = match existing.as_deref() {
+        None => Some(EARLY_ACCESS_SETTINGS.to_string()),
+        Some(EARLY_ACCESS_SETTINGS) => None,
+        Some(raw) => {
+            let Ok(YamlVal::Hash(mut pairs)) = yaml::decode(raw) else {
+                return Err(Fallback("account settings YAML"));
+            };
+            let target_val = YamlVal::Hash(vec![(YamlVal::Symbol("value".into()), YamlVal::Bool(true))]);
+            if let Some((_, v)) = pairs.iter_mut().find(|(k, _)| {
+                matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "early_access_program")
+            }) {
+                if *v == target_val {
+                    None
+                } else {
+                    *v = target_val;
+                    Some(yaml::encode(&YamlVal::Hash(pairs)))
+                }
+            } else {
+                pairs.push((YamlVal::Symbol("early_access_program".into()), target_val));
+                Some(yaml::encode(&YamlVal::Hash(pairs)))
+            }
+        }
+    };
+    if let Some(yaml_str) = updated_yaml {
+        rows::set_account_settings(a.env.pool, id, &yaml_str, call.ctx.clock.now_naive()).await?;
     }
     Ok(call.json(json!({ "early_access_program": true })))
 }

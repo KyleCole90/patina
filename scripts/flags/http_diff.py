@@ -41,6 +41,12 @@ cases += [(None, "/api/v1/accounts/self/features"), ("teacher", "/api/v1/account
           ("admin", "/api/v1/accounts/self/features?type=setting&per_page=5&include[]=x&page=0")]
 cases += [("admin", f"/api/v1/accounts/self/features?per_page=50&page={p}")
           for p in ["-1", "abc", str(2**63 - 1), str(2**63), "99999999999999999999999"]]
+cases += [
+    ("admin", "/api/v1/features/environment"),
+    ("teacher", "/api/v1/features/environment"),
+    (None, "/api/v1/features/environment"),
+    (None, "/api/v1/features/environment?mobile=1"),
+]
 
 diffs = same = 0
 for who, path in cases:

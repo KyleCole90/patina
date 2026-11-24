@@ -5,16 +5,20 @@
 mod writes;
 
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{StatusCode, header};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_db::accounts;
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Definition, Env, EvalError, Kind, Lookup, Resolved, Target};
+use canvas_policy::Policy;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::load::{Scope as FactScope, load};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::policy_flags::PolicyFlags;
 
 pub use writes::routes;
 
@@ -168,15 +172,45 @@ async fn authorize<'a>(
     scope: Scope,
     params: &[(String, String)],
 ) -> Result<Result<Authorized<'a>, ApiError>, Fallback> {
+    authorize_right(call, scope, params, "read").await
+}
+
+async fn authorize_right<'a>(
+    call: &'a Call,
+    scope: Scope,
+    params: &[(String, String)],
+    right: &str,
+) -> Result<Result<Authorized<'a>, ApiError>, Fallback> {
     let Loaded { env, target, user } = match load_context(call, scope, params).await? {
         Ok(l) => l,
         Err(e) => return Ok(Err(e)),
     };
-    match grants_read(&env, &target, user).await? {
-        Grant::Yes => {}
-        Grant::No => return Ok(Err(ApiError::Unauthorized)),
-        // other `given` blocks that grant :read live in Rails for now
-        Grant::Unknown => return Err(Fallback("read grant not ported")),
+    let mut accounts: Vec<AccountId> = target.chain.iter().map(|a| AccountId(a.id)).collect();
+    accounts.extend(env.site_admin_id.map(AccountId));
+    accounts.push(AccountId(call.ctx.domain_root_account.id));
+    let mut users = vec![UserId(user)];
+    let mut courses = vec![];
+    match target.context {
+        ContextRef::User(id) => users.push(UserId(id)),
+        ContextRef::Course(id) => courses.push(CourseId(id)),
+        ContextRef::Account(_) => {}
+    }
+    let facts = load(env.pool, &FactScope { users, accounts, courses }).await?;
+    let now = call.ctx.clock.now_naive();
+    let me = Some(UserId(user));
+    let granted = PolicyFlags::new(env.registry)
+        .settle(&env, |flags| {
+            let p = Policy::new(&facts, flags, now);
+            match target.context {
+                ContextRef::Account(id) => facts.accounts.get(&AccountId(id)).map(|a| p.grants(a, me, right)),
+                ContextRef::Course(id) => facts.courses.get(&CourseId(id)).map(|c| p.grants(c, me, right)),
+                ContextRef::User(id) => facts.users.get(&UserId(id)).map(|u| p.grants(u, me, right)),
+            }
+        })
+        .await?
+        .ok_or(Fallback("context outside the loaded facts"))?;
+    if !granted {
+        return Ok(Err(ApiError::Unauthorized));
     }
     let site_admin_reader = env.site_admin_reader(Some(user)).await?;
     Ok(Ok(Authorized {
@@ -187,50 +221,208 @@ async fn authorize<'a>(
     }))
 }
 
-enum Grant {
-    Yes,
-    No,
-    /// Not granted by the blocks ported so far; Rails has more.
-    Unknown,
+/// `ApplicationController::JS_ENV_SITE_ADMIN_FEATURES`, in order.
+const JS_ENV_SITE_ADMIN_FEATURES: &[&str] = &[
+    "account_level_blackout_dates",
+    "assignment_edit_placement_not_on_announcements",
+    "a11y_checker_ga2_features",
+    "block_content_editor_toolbar_reorder",
+    "commons_new_quizzes",
+    "courses_popout_sisid",
+    "create_external_apps_side_tray_overrides",
+    "dashboard_graphql_integration",
+    "developer_key_user_agent_alert",
+    "disallow_threaded_replies_fix_alert",
+    "disallow_threaded_replies_manage",
+    "discussion_ai_survey_link",
+    "discussion_checkpoints",
+    "discussion_permalink",
+    "enhanced_course_creation_account_fetching",
+    "explicit_latex_typesetting",
+    "feature_flag_ui_sorting",
+    "files_a11y_rewrite",
+    "files_a11y_rewrite_toggle",
+    "files_a11y_folder_duplicates",
+    "horizon_course_setting",
+    "instui_for_import_page",
+    "instui_header",
+    "media_links_use_attachment_id",
+    "multiselect_gradebook_filters",
+    "new_quizzes_media_type",
+    "new_quizzes_navigation_updates",
+    "permanent_page_links",
+    "rce_a11y_resize",
+    "rce_find_replace",
+    "render_both_to_do_lists",
+    "scheduled_feedback_releases",
+    "speedgrader_studio_media_capture",
+    "validate_call_to_action",
+    "block_content_editor_ai_alt_text",
+    "ux_list_concluded_courses_in_bp",
+];
+
+/// `ApplicationController::JS_ENV_ROOT_ACCOUNT_FEATURES`, in order.
+const JS_ENV_ROOT_ACCOUNT_FEATURES: &[&str] = &[
+    "accessibility_automatic_scanning",
+    "account_level_mastery_scales",
+    "ams_root_account_integration",
+    "ams_advanced_content_organization",
+    "buttons_and_icons_root_account",
+    "canvas_apps_sub_account_access",
+    "cookie_consent_necessary",
+    "course_pace_allow_bulk_pace_assign",
+    "course_pace_download_document",
+    "course_pace_draft_state",
+    "course_pace_pacing_status_labels",
+    "course_pace_pacing_with_mastery_paths",
+    "course_pace_time_selection",
+    "course_pace_weighted_assignments",
+    "course_paces_skip_selected_days",
+    "create_course_subaccount_picker",
+    "disable_iframe_sandbox_file_show",
+    "extended_submission_state",
+    "file_verifiers_for_quiz_links",
+    "grading_rubrics_pagination",
+    "institutional_tags",
+    "instui_nav",
+    "login_registration_ui_identity",
+    "lock_lti_registrations",
+    "lti_apps_page_instructors",
+    "lti_asset_processor",
+    "lti_asset_processor_discussions",
+    "lti_deactivate_registrations",
+    "lti_link_to_apps_from_developer_keys",
+    "lti_registrations_next",
+    "lti_registrations_templates",
+    "lti_registrations_usage_data",
+    "lti_registrations_usage_data_dev",
+    "lti_registrations_usage_data_low_usage",
+    "lti_registrations_usage_tab",
+    "lti_toggle_placements",
+    "substitution_variable_display",
+    "mobile_offline_mode",
+    "modules_requirements_allow_percentage",
+    "nav_menu_links",
+    "non_scoring_rubrics",
+    "pendo_extended",
+    "product_tours",
+    "rce_asr_captioning_improvements",
+    "rce_lite_enabled_speedgrader_comments",
+    "rce_transform_loaded_content",
+    "react_discussions_post",
+    "restrict_student_access",
+    "rubric_criterion_range",
+    "scheduled_page_publication",
+    "send_usage_metrics",
+    "send_usage_metrics_after_consent",
+    "top_navigation_placement",
+    "youtube_migration",
+    "educator_dashboard",
+    "widget_dashboard",
+    "default_discussion_options",
+    "course_navigation_and_feature_options_permissions",
+];
+
+/// `ApplicationController::JS_ENV_BRAND_ACCOUNT_FEATURES`, in order.
+const JS_ENV_BRAND_ACCOUNT_FEATURES: &[&str] = &[
+    "discussion_checkpoints",
+    "embedded_release_notes",
+];
+
+fn is_mobile_ua(ua: &str) -> bool {
+    let lower = ua.to_ascii_lowercase();
+    lower.contains("ipod") || lower.contains("iphone") || lower.contains("ipad") || lower.contains("android")
 }
 
-/// `context.grants_right?(user, :read)`, from the `given` blocks ported so
-/// far. Account has all of its :read blocks; Course and User only one each.
-/// TODO(policy): call policy's grant.
-async fn grants_read(env: &Env<'_>, target: &Target, user: i64) -> Result<Grant, Fallback> {
-    let grant = |yes: bool, complete: bool| match (yes, complete) {
-        (true, _) => Grant::Yes,
-        (false, true) => Grant::No,
-        (false, false) => Grant::Unknown,
+/// `Account#service_enabled?(:account_survey_notifications)` (not in defaults).
+fn survey_notifications_enabled(allowed_services: Option<&str>) -> bool {
+    let Some(raw) = allowed_services else {
+        return false;
     };
-    Ok(match &target.kind {
-        // an account_users row on an active account in the chain
-        // (`permitted_for_account?` always succeeds), or an admin enrollment
-        // in one of its courses (not on site admin)
-        Kind::Account { account, site_admin } => {
-            let mut ids: Vec<i64> = target
-                .chain
-                .iter()
-                .filter(|a| a.workflow_state == "active")
-                .map(|a| a.id)
-                .collect();
-            ids.extend(env.site_admin_id);
-            let yes = canvas_db::grants::has_account_user(env.pool, user, &ids).await?
-                || (!site_admin
-                    && canvas_db::grants::has_admin_enrollment_in_account(env.pool, account.id, user)
-                        .await?);
-            grant(yes, true)
+    let parts: Vec<&str> = raw.split(',').collect();
+    if parts.is_empty() {
+        return false;
+    }
+    let mut enabled = false;
+    for part in parts {
+        if let Some(rest) = part.strip_prefix('-') {
+            if rest == "account_survey_notifications" {
+                enabled = false;
+            }
+        } else {
+            let name = part.strip_prefix('+').unwrap_or(part);
+            if name == "account_survey_notifications" {
+                enabled = true;
+            }
         }
-        // `(available? || completed?) && has_not_inactive_enrollment`
-        Kind::Course { course } => grant(
-            matches!(course.workflow_state.as_str(), "available" | "completed")
-                && canvas_db::grants::has_not_inactive_enrollment(env.pool, course.id, user)
-                    .await?,
-            false,
-        ),
-        // `given { |user| user == self }`
-        Kind::User(id) => grant(*id == user, false),
-    })
+    }
+    enabled
+}
+
+pub async fn environment(State(app): State<AppState>, req: Request) -> Response {
+    let mobile_ua = req
+        .headers()
+        .get(header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_mobile_ua);
+    api::serve(app, req, move |call| environment_inner(call, mobile_ua)).await
+}
+
+async fn environment_inner(call: Call, mobile_ua: bool) -> Outcome {
+    let mobile = mobile_ua || call.params.get("mobile").is_some();
+    if !mobile && call.ctx.login.is_none() {
+        return Ok(call.error(ApiError::Unauthenticated));
+    }
+    let app = &call.ctx.app;
+    let pool = app.db.default_pool();
+    let Some(site_admin) = accounts::special(pool, "site_admin").await? else {
+        return Err(Fallback("Account.site_admin creation"));
+    };
+    let root_id = call.ctx.domain_root_account.id;
+    let env = Env {
+        pool,
+        registry: &app.flags,
+        site_admin_id: Some(site_admin.id),
+        domain_root_account_id: Some(root_id),
+        local: app.test_mode,
+    };
+    let site_admin_target = Target::load(&env, ContextRef::Account(site_admin.id))
+        .await?
+        .ok_or(Fallback("Account.site_admin creation"))?;
+    let root_target = Target::load(&env, ContextRef::Account(root_id))
+        .await?
+        .ok_or(Fallback("root account missing"))?;
+    let root_layout = accounts::layout(pool, root_id).await?;
+    let survey_enabled = survey_notifications_enabled(
+        root_layout.as_ref().and_then(|l| l.allowed_services.as_deref()),
+    );
+
+    // If a user is logged in, `brand_config_account` may resolve to a sub-account of
+    // `domain_root_account`. Only fall back if any sub-account of `root_id` overrides
+    // one of `JS_ENV_BRAND_ACCOUNT_FEATURES`.
+    if call.ctx.login.is_some()
+        && canvas_db::feature_flag_writes::any_subaccount_flag(
+            pool,
+            root_id,
+            JS_ENV_BRAND_ACCOUNT_FEATURES,
+        )
+        .await?
+    {
+        return Err(Fallback("brand account below the root"));
+    }
+
+    let mut out = Map::new();
+    for &f in JS_ENV_SITE_ADMIN_FEATURES {
+        out.insert(f.to_string(), json!(env.feature_enabled(&site_admin_target, f).await?));
+    }
+    for &f in JS_ENV_ROOT_ACCOUNT_FEATURES {
+        out.insert(f.to_string(), json!(env.feature_enabled(&root_target, f).await?));
+    }
+    out.insert("account_survey_notifications".into(), json!(survey_enabled));
+    for &f in JS_ENV_BRAND_ACCOUNT_FEATURES {
+        out.insert(f.to_string(), json!(env.feature_enabled(&root_target, f).await?));
+    }
+    Ok(call.json(Value::Object(out)))
 }
 
 /// `Feature.applicable_features(context, type:)`.

@@ -86,3 +86,25 @@ pub async fn set_account_settings(pool: &PgPool, account: i64, yaml: &str, now: 
         .await
         .map(drop)
 }
+
+/// Whether any sub-account of `root_account_id` has a `feature_flags` row for
+/// any feature in `features`.
+pub async fn any_subaccount_flag(
+    pool: &PgPool,
+    root_account_id: i64,
+    features: &[&str],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.feature_flags ff
+            JOIN public.accounts a ON a.id = ff.context_id
+            WHERE ff.context_type = 'Account'
+              AND a.root_account_id = $1
+              AND ff.feature = ANY($2)
+        )",
+    )
+    .bind(root_account_id)
+    .bind(features)
+    .fetch_one(pool)
+    .await
+}
