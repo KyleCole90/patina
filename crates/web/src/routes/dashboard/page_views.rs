@@ -916,10 +916,28 @@ async fn dashboard_view_action(call: Call) -> Outcome {
 // ============================================================================
 
 pub async fn show_k5_dashboard(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, show_k5_dashboard_action).await
+    let cookie_hdr = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    api::serve(app, req, move |call| show_k5_dashboard_action(call, cookie_hdr)).await
 }
 
-async fn show_k5_dashboard_action(call: Call) -> Outcome {
+fn cookie_value<'a>(cookie_hdr: Option<&'a str>, name: &str) -> Option<&'a str> {
+    let hdr = cookie_hdr?;
+    for part in hdr.split(';') {
+        let trimmed = part.trim();
+        if let Some(rest) = trimmed.strip_prefix(name) {
+            if let Some(val) = rest.strip_prefix('=') {
+                return Some(val);
+            }
+        }
+    }
+    None
+}
+
+async fn show_k5_dashboard_action(call: Call, cookie_hdr: Option<String>) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
@@ -939,9 +957,43 @@ async fn show_k5_dashboard_action(call: Call) -> Outcome {
     let (types, is_admin, _) =
         canvas_db::chrome_counts::user_roles_facts(pool, me, domain_root, site_admin).await?;
     let is_observer = types.iter().any(|t| t == "ObserverEnrollment");
-    if is_observer && db::has_linked_observer_enrollments(pool, me).await? {
-        return Err(Fallback("K5 observer selected_observed_user"));
+    let mut selected_observed_user: Option<i64> = None;
+    let mut delete_obs_cookie: Option<String> = None;
+    if is_observer {
+        let (has_own, mut observed) = db::observer_k5_users(pool, me).await?;
+        if observed.len() > 1
+            && observed
+                .iter()
+                .any(|(_, sn)| !sn.as_deref().unwrap_or("").is_ascii())
+        {
+            return Err(Fallback("K5 observer non-ASCII sort"));
+        }
+        observed.sort_by(|a, b| {
+            let sa = a.1.as_deref().unwrap_or("");
+            let sb = b.1.as_deref().unwrap_or("");
+            sa.to_ascii_lowercase()
+                .cmp(&sb.to_ascii_lowercase())
+                .then_with(|| sa.cmp(sb))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut user_ids: Vec<i64> = Vec::with_capacity(observed.len() + usize::from(has_own));
+        if has_own {
+            user_ids.push(me);
+        }
+        user_ids.extend(observed.into_iter().map(|(id, _)| id));
+        let cookie_name = format!("k5_observed_user_for_{me}");
+        let cookie_val = cookie_value(cookie_hdr.as_deref(), &cookie_name);
+        selected_observed_user = cookie_val
+            .and_then(|v| v.parse::<i64>().ok())
+            .filter(|id| user_ids.contains(id))
+            .or_else(|| user_ids.first().copied());
+        if selected_observed_user == user_ids.first().copied() {
+            delete_obs_cookie = Some(cookie_name);
+        }
     }
+
+    let currently_observing = is_observer
+        && selected_observed_user.is_some_and(|obs_id| obs_id != me);
     let is_teacher = types.iter().any(|t| {
         matches!(
             t.as_str(),
@@ -949,14 +1001,29 @@ async fn show_k5_dashboard_action(call: Call) -> Outcome {
         )
     });
 
-    if is_admin || is_teacher {
+    let finish = |show_k5: bool, use_classic: bool| -> Outcome {
+        let mut res = call.json(json!({
+            "show_k5_dashboard": show_k5,
+            "use_classic_font": use_classic,
+        }));
+        if let Some(cname) = &delete_obs_cookie {
+            if let Ok(hv) = HeaderValue::from_str(&format!(
+                "{cname}=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT"
+            )) {
+                res.headers_mut().append(header::SET_COOKIE, hv);
+            }
+        }
+        Ok(res)
+    };
+
+    if (is_admin || is_teacher) && !currently_observing {
         let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
         let prefs = decode_prefs_hash(user.preferences.as_deref())?;
         let disabled = pref_hash_get(&prefs, "elementary_dashboard_disabled").is_some_and(|v| {
             !matches!(v, Yaml::Nil | Yaml::Bool(false))
         });
         if disabled {
-            return Ok(call.json(json!({ "show_k5_dashboard": false, "use_classic_font": false })));
+            return finish(false, false);
         }
     }
 
@@ -983,12 +1050,20 @@ async fn show_k5_dashboard_action(call: Call) -> Outcome {
     classic_ids.retain(|id| k5_ids.contains(id));
 
     if k5_ids.is_empty() {
-        return Ok(call.json(json!({ "show_k5_dashboard": false, "use_classic_font": false })));
+        return finish(false, false);
     }
-    let assoc_ids = db::user_k5_associated_account_ids(pool, me).await?;
+    let assoc_ids = if currently_observing {
+        let obs_id = selected_observed_user.unwrap();
+        match db::observer_k5_course_account_ids(pool, me, obs_id).await? {
+            Some(ids) => ids,
+            None => db::user_k5_associated_account_ids(pool, obs_id).await?,
+        }
+    } else {
+        db::user_k5_associated_account_ids(pool, me).await?
+    };
     let show_k5 = assoc_ids.iter().any(|id| k5_ids.contains(id));
     let use_classic = show_k5 && assoc_ids.iter().any(|id| classic_ids.contains(id));
-    Ok(call.json(json!({ "show_k5_dashboard": show_k5, "use_classic_font": use_classic })))
+    finish(show_k5, use_classic)
 }
 
 async fn find_or_create_mcc_account(

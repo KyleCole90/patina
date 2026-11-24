@@ -2358,6 +2358,98 @@ pub async fn has_linked_observer_enrollments(
     .await
 }
 
+/// Active or pending (non-restricted) enrollments for `ObserverEnrollmentsHelper#observed_users`:
+/// returns `(has_own_enrollments, observed_users)` where `observed_users` are `(user_id, sortable_name)`.
+pub async fn observer_k5_users(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<(bool, Vec<(i64, Option<String>)>), sqlx::Error> {
+    let has_own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1
+           FROM public.enrollments e
+           JOIN public.enrollment_states es ON es.enrollment_id = e.id
+           WHERE e.user_id = $1
+             AND es.restricted_access = false
+             AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
+             AND (e.type <> 'ObserverEnrollment' OR e.associated_user_id IS NULL)
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+
+    let observed: Vec<(i64, Option<String>)> = sqlx::query_as(
+        "SELECT u.id, u.sortable_name
+         FROM public.users u
+         WHERE u.id IN (
+           SELECT DISTINCT e.associated_user_id
+           FROM public.enrollments e
+           JOIN public.enrollment_states es ON es.enrollment_id = e.id
+           WHERE e.user_id = $1
+             AND e.type = 'ObserverEnrollment'
+             AND e.associated_user_id IS NOT NULL
+             AND es.restricted_access = false
+             AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
+           LIMIT 1000
+         )
+         ORDER BY u.id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok((has_own, observed))
+}
+
+/// Account IDs (including full ancestor chain) for the courses where `observer_id`
+/// has an active-or-pending observer enrollment for `observed_user_id` (`K5::UserService`).
+/// Returns `None` if there are no matching courses (so caller falls back to `observed_user`'s
+/// own associations, matching `if @course_ids.present?`).
+pub async fn observer_k5_course_account_ids(
+    pool: &PgPool,
+    observer_id: i64,
+    observed_user_id: i64,
+) -> Result<Option<Vec<i64>>, sqlx::Error> {
+    let course_acct_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT c.account_id
+         FROM public.enrollments e
+         JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         JOIN public.courses c ON c.id = e.course_id
+         WHERE e.user_id = $1
+           AND e.type = 'ObserverEnrollment'
+           AND e.associated_user_id = $2
+           AND es.restricted_access = false
+           AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')",
+    )
+    .bind(observer_id)
+    .bind(observed_user_id)
+    .fetch_all(pool)
+    .await?;
+
+    if course_acct_ids.is_empty() {
+        return Ok(None);
+    }
+
+    let chain_ids: Vec<i64> = sqlx::query_scalar(
+        "WITH RECURSIVE chain AS (
+           SELECT a.id, a.parent_account_id
+           FROM public.accounts a
+           WHERE a.id = ANY($1)
+           UNION
+           SELECT p.id, p.parent_account_id
+           FROM public.accounts p
+           JOIN chain c ON c.parent_account_id = p.id
+         )
+         SELECT DISTINCT id FROM chain",
+    )
+    .bind(&course_acct_ids)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(Some(chain_ids))
+}
+
 /// Account IDs (including full ancestor chain) associated with `user` for `K5::UserService`.
 pub async fn user_k5_associated_account_ids(
     pool: &PgPool,
