@@ -32,7 +32,7 @@ use super::common::{
     resolved_outcome_calculation_method, resolved_outcome_proficiency, scope_for_context,
     unauthorized,
 };
-use super::lmgb::read_lmgb_settings_from_prefs;
+use super::lmgb::load_lmgb_settings;
 use crate::api::{self, ApiError, Call, Encoding, Fallback, Page, Params};
 use crate::ctx::{Ctx, CtxError};
 use crate::{AppState, proxy};
@@ -471,8 +471,7 @@ async fn setup_outcome_results(
             o_rows.into_iter().map(|o| (o.id, o)).collect();
 
         let arrangement = if let Some(u) = me {
-            let prefs = db::user_preferences(pool, u.0).await?;
-            let lmgb = read_lmgb_settings_from_prefs(prefs.as_deref(), course.id)?;
+            let lmgb = load_lmgb_settings(pool, u.0, course.id).await?;
             lmgb.get("outcome_arrangement")
                 .and_then(Value::as_str)
                 .map(str::to_string)

@@ -101,15 +101,41 @@ fn json_to_yaml(v: &Value) -> Yaml {
     }
 }
 
-/// Reads `user.get_preference(:learning_mastery_gradebook_settings, course_id)` from `users.preferences`.
-pub fn read_lmgb_settings_from_prefs(prefs: Option<&str>, course_id: i64) -> Result<Map<String, Value>, Fallback> {
-    let Some(raw) = prefs.filter(|s| !s.trim().is_empty()) else {
+/// Reads `user.get_preference(:learning_mastery_gradebook_settings, course_id)`,
+/// checking `user_preference_values` when `users.preferences[:learning_mastery_gradebook_settings] == :external`.
+pub async fn load_lmgb_settings(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    course_id: i64,
+) -> Result<Map<String, Value>, Fallback> {
+    let prefs = db::user_preferences(pool, user_id).await?;
+    let Some(raw) = prefs.as_deref().filter(|s| !s.trim().is_empty()) else {
         return Ok(Map::new());
     };
     let doc = yaml::decode(raw).map_err(|_| Fallback("users.preferences YAML decode"))?;
     let Some(outer) = doc.get("learning_mastery_gradebook_settings") else {
         return Ok(Map::new());
     };
+    if matches!(outer, Yaml::Symbol(s) if s == "external") {
+        let cid_str = course_id.to_string();
+        let val_raw = db::user_preference_value(
+            pool,
+            user_id,
+            "learning_mastery_gradebook_settings",
+            &cid_str,
+        )
+        .await?;
+        let Some(val_str) = val_raw.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Ok(Map::new());
+        };
+        let vdoc = yaml::decode(val_str)
+            .map_err(|_| Fallback("user_preference_values YAML decode"))?;
+        return match yaml_to_json(&vdoc) {
+            Some(Value::Object(m)) => Ok(m),
+            Some(Value::Null) => Ok(Map::new()),
+            _ => Err(Fallback("non-object lmgb settings preference")),
+        };
+    }
     let Some(entries) = outer.as_hash() else {
         return Ok(Map::new());
     };
@@ -128,11 +154,7 @@ pub fn read_lmgb_settings_from_prefs(prefs: Option<&str>, course_id: i64) -> Res
     }
 }
 
-fn write_lmgb_settings_to_prefs(
-    prefs: Option<&str>,
-    course_id: i64,
-    settings: &Map<String, Value>,
-) -> Result<String, Fallback> {
+fn mark_lmgb_settings_external(prefs: Option<&str>) -> Result<Option<String>, Fallback> {
     let mut root_entries = match prefs.filter(|s| !s.trim().is_empty()) {
         Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("users.preferences YAML decode"))? {
             Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => entries,
@@ -141,36 +163,20 @@ fn write_lmgb_settings_to_prefs(
         },
         None => vec![],
     };
-    let new_val = json_to_yaml(&Value::Object(settings.clone()));
-    let cid_str = course_id.to_string();
-
     if let Some((_, outer)) = root_entries.iter_mut().find(|(k, _)| {
         matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == "learning_mastery_gradebook_settings")
     }) {
-        match outer {
-            Yaml::Hash(inner) | Yaml::HashWithIndifferentAccess(inner) => {
-                if let Some((_, slot)) = inner.iter_mut().find(|(k, _)| match k {
-                    Yaml::Int(n) => *n == course_id,
-                    Yaml::Str(s) => s == &cid_str,
-                    _ => false,
-                }) {
-                    *slot = new_val;
-                } else {
-                    inner.push((Yaml::Int(course_id), new_val));
-                }
-            }
-            _ => {
-                *outer = Yaml::Hash(vec![(Yaml::Int(course_id), new_val)]);
-            }
+        if matches!(outer, Yaml::Symbol(s) if s == "external") {
+            return Ok(None);
         }
+        *outer = Yaml::Symbol("external".into());
     } else {
         root_entries.push((
             Yaml::Symbol("learning_mastery_gradebook_settings".into()),
-            Yaml::Hash(vec![(Yaml::Int(course_id), new_val)]),
+            Yaml::Symbol("external".into()),
         ));
     }
-
-    Ok(yaml::encode(&Yaml::Hash(root_entries)))
+    Ok(Some(yaml::encode(&Yaml::Hash(root_entries))))
 }
 
 async fn show_settings(call: Call, raw_course_id: String) -> Outcome {
@@ -195,8 +201,7 @@ async fn show_settings(call: Call, raw_course_id: String) -> Outcome {
     }
     let user_id = me.ok_or(Fallback("no user for lmgb settings"))?.0;
     let pool = call.ctx.app.db.default_pool();
-    let prefs = db::user_preferences(pool, user_id).await?;
-    let settings = read_lmgb_settings_from_prefs(prefs.as_deref(), course.id)?;
+    let settings = load_lmgb_settings(pool, user_id, course.id).await?;
     Ok(call.json(json!({ "learning_mastery_gradebook_settings": Value::Object(settings) })))
 }
 
@@ -345,13 +350,23 @@ async fn update_settings(call: Call, raw_course_id: String) -> Outcome {
 
     let user_id = me.ok_or(Fallback("no user for lmgb settings update"))?.0;
     let pool = call.ctx.app.db.default_pool();
-    let prefs = db::user_preferences(pool, user_id).await?;
-    let mut current = read_lmgb_settings_from_prefs(prefs.as_deref(), course.id)?;
+    let mut current = load_lmgb_settings(pool, user_id, course.id).await?;
     for (k, v) in permitted {
         current.insert(k, v);
     }
-    let encoded = write_lmgb_settings_to_prefs(prefs.as_deref(), course.id, &current)?;
-    writes::update_user_preferences(pool, user_id, &encoded, call.ctx.clock.now_naive()).await?;
+    let val_yaml = yaml::encode(&json_to_yaml(&Value::Object(current.clone())));
+    writes::upsert_user_preference_value(
+        pool,
+        user_id,
+        "learning_mastery_gradebook_settings",
+        &course.id.to_string(),
+        &val_yaml,
+    )
+    .await?;
+    let prefs = db::user_preferences(pool, user_id).await?;
+    if let Some(encoded) = mark_lmgb_settings_external(prefs.as_deref())? {
+        writes::update_user_preferences(pool, user_id, &encoded, call.ctx.clock.now_naive()).await?;
+    }
     Ok(call.json(json!({ "learning_mastery_gradebook_settings": Value::Object(current) })))
 }
 

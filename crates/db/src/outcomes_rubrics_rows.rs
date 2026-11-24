@@ -1965,6 +1965,24 @@ pub async fn user_preferences(pool: &PgPool, user_id: i64) -> Result<Option<Stri
     Ok(row.and_then(|(p,)| p))
 }
 
+pub async fn user_preference_value(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+    sub_key: &str,
+) -> Result<Option<String>, Error> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT value FROM public.user_preference_values \
+         WHERE user_id = $1 AND key = $2 AND sub_key = $3",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(sub_key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(v,)| v))
+}
+
 pub async fn user_course_enrollment_types(
     pool: &PgPool,
     course_id: i64,

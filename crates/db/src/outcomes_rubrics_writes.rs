@@ -477,6 +477,27 @@ pub async fn update_user_preferences(
     Ok(())
 }
 
+pub async fn upsert_user_preference_value(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+    sub_key: &str,
+    value_yaml: &str,
+) -> Result<(), Error> {
+    sqlx::query(
+        "INSERT INTO public.user_preference_values (user_id, key, sub_key, value) \
+         VALUES ($1, $2, $3, $4) \
+         ON CONFLICT (user_id, key, sub_key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(sub_key)
+    .bind(value_yaml)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 // ---- Live Assessments ----
 
 pub async fn upsert_live_assessment(
