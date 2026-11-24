@@ -15,6 +15,7 @@ Every action in your group that the check suite hits (`route-actions.tsv`). Beha
 - Anything listed in a shared file (a `lib.rs` or `mod.rs` module list): add the line ONLY with `rust/scripts/register-line.sh <file> '<line>' [--after '<anchor>']`. It commits that one line under a lock. Never edit a shared file by hand.
 - If you must change an existing shared function (in `api/`, `ctx.rs`, `page/`, a db file another group added), keep it backwards-compatible, make it a separate small commit containing only that change, and say so in your report.
 - Never commit `Cargo.lock`; the parent does. Don't add crate dependencies unless you can't avoid it, and report any you add.
+- Never use `--no-verify` (except inside `register-line.sh`). The pre-commit hook (`rust/scripts/commit-guard.sh`) builds HEAD plus your commit on a clean worktree and refuses it if it doesn't compile or the route table collides; commit the files your change depends on together.
 - Commit only your own paths: `git add <paths>` then `git commit -- <paths>`. Messages under 60 chars per line, ending with `refs none` and `flag=none` lines.
 
 ## Never end your turn to wait

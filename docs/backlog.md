@@ -17,5 +17,3 @@ layer, not to one group. Each needs one owner in a wave.
   owners can now lift them with `canvas_jobs::ruby`.
 - **`lib/api_scope_mapper.rb`**: regenerated 2026-11-23 11:09 differs from
   what the check suite was captured with; 3 scopes_api examples fail on Rails.
-- **Pre-commit clean-build guard**: three HEAD breaks in wave 3 came from
-  commits that compiled only with uncommitted files.

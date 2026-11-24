@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Pre-commit guard for the Rust port: refuse a commit whose Rust changes don't
+# build on their own. It checks HEAD plus exactly what is being committed, in
+# a throwaway worktree, so code that only compiles with someone's uncommitted
+# files can't land and break every other worker's build (wave 3 had three).
+# Called from .git/hooks/pre-commit; a no-op when no Rust file is staged.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+git diff --cached --name-only | grep -qE '^rust/(crates/|Cargo\.toml)' || exit 0
+wt=$(mktemp -d /scratch/wt/guard.XXXXXX)
+trap 'git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
+git worktree add -q --detach "$wt" HEAD
+git diff --cached --binary | git -C "$wt" apply --index
+cd "$wt/rust"
+# one shared target dir: cargo's lock queues concurrent guards instead of
+# rebuilding the workspace once per worker
+if ! out=$(CARGO_TARGET_DIR=/scratch/cargo/guard nice mise exec rust@stable -- \
+  cargo test -q -p canvas-web --lib table_tests 2>&1); then
+  echo "commit-guard: HEAD plus this commit does not build or its route table collides:" >&2
+  echo "$out" | grep -E '^(error|warning: unused)|-->|panicked' | head -20 >&2
+  echo "commit-guard: commit the files it depends on too, or fix it." >&2
+  exit 1
+fi
