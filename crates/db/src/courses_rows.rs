@@ -2016,3 +2016,153 @@ pub async fn course_user_active_enrollment_types(
     .fetch_all(pool)
     .await
 }
+
+// ============================================================================
+// Ruby-job-backed course actions (batch_update, link_validation, tag conversion,
+// syllabus a11y queue_scan, conditional_release)
+// ============================================================================
+
+pub async fn find_queued_or_in_progress_syllabus_a11y_scan(
+    conn: &mut PgConnection,
+    course_id: i64,
+) -> Result<Option<SyllabusA11yScanRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, workflow_state, resource_name,
+                resource_workflow_state, resource_updated_at, issue_count, error_message
+         FROM public.accessibility_resource_scans
+         WHERE course_id = $1 AND is_syllabus = true
+           AND workflow_state IN ('queued', 'in_progress')
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(conn)
+    .await
+}
+
+pub async fn upsert_queued_syllabus_a11y_scan(
+    conn: &mut PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    published: bool,
+    resource_updated_at: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<SyllabusA11yScanRow, sqlx::Error> {
+    let wf_state = if published { "published" } else { "unpublished" };
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.accessibility_resource_scans
+         WHERE course_id = $1 AND is_syllabus = true
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    if let Some(id) = existing {
+        sqlx::query_as(
+            "UPDATE public.accessibility_resource_scans
+             SET workflow_state = 'queued',
+                 resource_name = 'Course Syllabus',
+                 resource_workflow_state = $2,
+                 resource_updated_at = $3,
+                 issue_count = 0,
+                 error_message = NULL,
+                 updated_at = $4
+             WHERE id = $1
+             RETURNING id, course_id, workflow_state, resource_name,
+                       resource_workflow_state, resource_updated_at, issue_count, error_message",
+        )
+        .bind(id)
+        .bind(wf_state)
+        .bind(resource_updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    } else {
+        sqlx::query_as(
+            "INSERT INTO public.accessibility_resource_scans
+                (root_account_id, course_id, is_syllabus, workflow_state, resource_name,
+                 resource_workflow_state, resource_updated_at, issue_count, created_at, updated_at)
+             VALUES ($1, $2, true, 'queued', 'Course Syllabus', $3, $4, 0, $5, $5)
+             RETURNING id, course_id, workflow_state, resource_name,
+                       resource_workflow_state, resource_updated_at, issue_count, error_message",
+        )
+        .bind(root_account_id)
+        .bind(course_id)
+        .bind(wf_state)
+        .bind(resource_updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    }
+}
+
+pub async fn reset_progress_queued(
+    conn: &mut PgConnection,
+    progress_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.progresses
+         SET results = NULL, workflow_state = 'queued', completion = 0.0, updated_at = $2
+         WHERE id = $1",
+    )
+    .bind(progress_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn set_progress_completion(
+    conn: &mut PgConnection,
+    progress_id: i64,
+    completion: f64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.progresses SET completion = $2 WHERE id = $1")
+        .bind(progress_id)
+        .bind(completion)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+pub async fn set_progress_user_and_job(
+    conn: &mut PgConnection,
+    progress_id: i64,
+    user_id: i64,
+    delayed_job_id: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.progresses
+         SET user_id = $2, delayed_job_id = $3, updated_at = $4
+         WHERE id = $1",
+    )
+    .bind(progress_id)
+    .bind(user_id)
+    .bind(delayed_job_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn course_has_mastery_paths_only_visible_items(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.assignments a
+            WHERE a.context_id = $1 AND a.context_type = 'Course'
+              AND a.workflow_state <> 'deleted' AND a.only_visible_to_overrides = true
+         ) OR EXISTS(
+            SELECT 1 FROM public.quizzes q
+            WHERE q.context_id = $1 AND q.context_type = 'Course'
+              AND q.workflow_state <> 'deleted' AND q.only_visible_to_overrides = true
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}

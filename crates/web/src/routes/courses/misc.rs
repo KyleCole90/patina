@@ -9,13 +9,19 @@
 
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use super::a11y_rules;
 use canvas_core::id::GlobalId;
-use canvas_core::yaml::{self, Value as YamlVal};
+use canvas_core::yaml::{self, RubyValue, Value as YamlVal};
 use canvas_db::courses_rows::{self as cdb, ProgressRow, SyllabusA11yIssueRow, SyllabusA11yScanRow};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::serializer_rows::{self as sdb, Roster, RosterQuery, Visibility};
+use canvas_jobs::progress;
+use canvas_jobs::queue::{Strand, priority};
+use canvas_jobs::ruby::{
+    self as ruby_jobs, PerformableMethod, RubyJob, RubyOptions, Target, progress_job_options,
+    progress_process_job, shard_id_from_default,
+};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::user::UserArgs;
@@ -388,10 +394,52 @@ async fn start_link_validation_action(call: Call, raw: String, lang: Option<Stri
         return Ok(unauthorized(&call));
     }
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_active_course_progress(pool, course.id, "link_validation").await? {
-        return Ok(call.json(json!({ "success": true })));
-    }
-    Err(Fallback("CourseLinkValidator.queue_course delayed job"))
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    let mut prog = match progress::last(&mut conn, "link_validation", "Course", course.id)
+        .await
+        .map_err(|_| Fallback("progress last"))?
+    {
+        Some(p) if p.pending() => return Ok(call.json(json!({ "success": true }))),
+        Some(mut p) => {
+            cdb::reset_progress_queued(&mut conn, p.id, now)
+                .await
+                .map_err(|_| Fallback("progress reset"))?;
+            p.results = None;
+            p.workflow_state = "queued".into();
+            p.completion = Some(0.0);
+            p
+        }
+        None => {
+            let mut p = progress::create(&mut conn, "link_validation", "Course", course.id, None, now)
+                .await
+                .map_err(|_| Fallback("progress create"))?;
+            cdb::set_progress_completion(&mut conn, p.id, 0.0)
+                .await
+                .map_err(|_| Fallback("progress completion"))?;
+            p.completion = Some(0.0);
+            p
+        }
+    };
+
+    progress_process_job(
+        &mut conn,
+        &prog,
+        Target::Class("CourseLinkValidator".into()),
+        "process",
+        vec![],
+        vec![],
+        progress_job_options(shard_id),
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("link_validation job enqueue"))?;
+    let _ = &mut prog;
+    Ok(call.json(json!({ "success": true })))
 }
 
 async fn single_user_action(
@@ -1407,7 +1455,39 @@ async fn convert_tag_overrides_action(
         )));
     }
 
-    Err(Fallback("TagOverrideConverterWorker delayed job"))
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    let prog = progress::create(
+        &mut conn,
+        "convert_tag_overrides_to_adhoc_overrides",
+        "Course",
+        course.id,
+        None,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("progress create"))?;
+
+    let mut opts = progress_job_options(shard_id);
+    opts.max_attempts = 3;
+    progress_process_job(
+        &mut conn,
+        &prog,
+        Target::Class("DifferentiationTag::Jobs::Workers::TagOverrideConverterWorker".into()),
+        "perform",
+        vec![RubyValue::ActiveRecord { class: "Course".into(), id: course.id }],
+        vec![],
+        opts,
+        true,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("tag override converter job enqueue"))?;
+
+    Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 async fn syllabus_a11y_scan_action(
@@ -1454,7 +1534,66 @@ async fn syllabus_a11y_scan_action(
     }
 
     if queue_only {
-        return Err(Fallback("syllabus accessibility queue_scan delayed job"));
+        let pool = call.ctx.app.db.default_pool();
+        let now = call.ctx.clock.now_naive();
+        let published = matches!(course.workflow_state.as_str(), "available" | "completed");
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let shard_id = shard_id_from_default(default_shard);
+
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        if let Some(existing) = cdb::find_queued_or_in_progress_syllabus_a11y_scan(&mut tx, course.id).await? {
+            tx.commit().await.map_err(|_| Fallback("db commit"))?;
+            return Ok(call.json(syllabus_a11y_scan_json(&existing, &[])?));
+        }
+
+        let scan = cdb::upsert_queued_syllabus_a11y_scan(
+            &mut tx,
+            course.id,
+            course.root_account_id,
+            published,
+            course.updated_at,
+            now,
+        )
+        .await?;
+
+        let global = |local: i64| {
+            if default_shard == 0 { local } else { default_shard * 10_000_000_000_000 + local }
+        };
+        let account_gid = global(course.account_id);
+        let course_gid = global(course.id);
+
+        let job = RubyJob::PerformableMethod(
+            PerformableMethod::on_object(
+                "Accessibility::ResourceScannerService",
+                vec![(
+                    RubyValue::Str("resource".into()),
+                    RubyValue::ActiveRecord { class: "Course".into(), id: course.id },
+                )],
+                "scan_resource",
+            )
+            .kwarg(
+                "scan",
+                RubyValue::ActiveRecord {
+                    class: "AccessibilityResourceScan".into(),
+                    id: scan.id,
+                },
+            ),
+        );
+        let opts = RubyOptions {
+            priority: priority::LOW,
+            strand: Strand::N("resource_accessibility_scan".into(), Some(account_gid.to_string())),
+            singleton: Some(format!(
+                "resource_accessibility_scan_{course_gid}_accessibility/syllabus_resource"
+            )),
+            shard_id,
+            ..RubyOptions::default()
+        };
+        ruby_jobs::enqueue(&mut tx, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("syllabus a11y queue_scan job enqueue"))?;
+
+        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        return Ok(call.json(syllabus_a11y_scan_json(&scan, &[])?));
     }
 
     let pool = call.ctx.app.db.default_pool();

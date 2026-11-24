@@ -4,10 +4,12 @@
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_core::yaml::{self, Value as YamlVal};
+use canvas_core::yaml::{self, RubyValue, Value as YamlVal};
 use canvas_db::courses_rows::{self as cdb, AccountChainRow, CourseAuditRecord, CourseFull, CourseSettingsUpdate};
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env, Target};
+use canvas_jobs::queue::{Strand, priority};
+use canvas_jobs::ruby::{self as ruby_jobs, PerformableMethod, RubyJob, RubyOptions, shard_id_from_default};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
@@ -168,14 +170,20 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
 
-    // 2. conditional_release (locked check + disabling triggers a background job!)
+    // 2. conditional_release (locked check + disabling triggers release_mastery_paths_content_in_course)
+    let mut disable_conditional_release = false;
     if params.has("conditional_release") {
         let (_, locked) = resolve_inherited_bool(&chain, "conditional_release", false)?;
         if !locked {
             let b = param_to_bool(params.value("conditional_release"))?;
             let old_val = get_yaml_val(&old_entries, "conditional_release");
             if !b && old_val == Some(&YamlVal::Bool(true)) {
-                return Err(Fallback("disable_conditional_release background job"));
+                if call.ctx.app.test_mode
+                    && cdb::course_has_mastery_paths_only_visible_items(pool, course.id).await?
+                {
+                    return Err(Fallback("disable_conditional_release sync mastery paths items"));
+                }
+                disable_conditional_release = true;
             }
             set_yaml("conditional_release", Some(YamlVal::Bool(b)));
         }
@@ -328,6 +336,36 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
     tx.commit().await.map_err(|_| Fallback("db commit"))?;
+
+    if disable_conditional_release && !call.ctx.app.test_mode {
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let shard_id = shard_id_from_default(default_shard);
+        let root_gid = if default_shard == 0 {
+            course.root_account_id
+        } else {
+            default_shard * 10_000_000_000_000 + course.root_account_id
+        };
+        let job = RubyJob::PerformableMethod(
+            PerformableMethod::on_class(
+                "ConditionalRelease::Service",
+                "release_mastery_paths_content_in_course",
+            )
+            .arg(RubyValue::ActiveRecord { class: "Course".into(), id: course.id }),
+        );
+        let opts = RubyOptions {
+            priority: priority::LOW,
+            strand: Strand::N(
+                "conditional_release_unassignment".into(),
+                Some(root_gid.to_string()),
+            ),
+            shard_id,
+            ..RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+        ruby_jobs::enqueue(&mut conn, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("disable_conditional_release job enqueue"))?;
+    }
 
     let mut updated_course = course;
     updated_course.allow_student_organized_groups = allow_student_organized_groups;

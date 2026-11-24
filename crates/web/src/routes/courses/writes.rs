@@ -9,9 +9,11 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_core::id::GlobalId;
-use canvas_core::yaml::{self, Value as YamlVal};
+use canvas_core::yaml::{self, RubyValue, Value as YamlVal};
 use canvas_db::courses_rows::{self as cdb, CourseAuditRecord, CourseUpdateFields};
 use canvas_db::feature_flags::ContextRef;
+use canvas_jobs::progress;
+use canvas_jobs::ruby::{self as ruby_jobs, PerformableMethod, RubyJob, RubyOptions, shard_id_from_default};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
@@ -768,7 +770,60 @@ async fn api_batch_update_action(call: Call, raw_account: String, lang: Option<S
         return Ok(bad_request_msg(&call, "invalid event"));
     }
 
-    Err(Fallback("Course.batch_update delayed job"))
+    // Map numeric course_ids[] matching Api.map_ids (dedup preserving order);
+    // fall back on SIS/UUID/cross-shard identifiers.
+    let mut mapped_ids: Vec<i64> = Vec::with_capacity(course_ids.len());
+    for raw_cid in &course_ids {
+        let trimmed = raw_cid.trim();
+        if trimmed.contains(':') || trimmed.contains('~') {
+            return Err(Fallback("batch_update sis or cross-shard course_id"));
+        }
+        if let Ok(n) = trimmed.parse::<i64>() {
+            if n >= 0 && !mapped_ids.contains(&n) {
+                mapped_ids.push(n);
+            }
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    let mut prog = progress::create(&mut conn, "course_batch_update", "Account", gid.0, None, now)
+        .await
+        .map_err(|_| Fallback("progress create"))?;
+    cdb::set_progress_completion(&mut conn, prog.id, 0.0)
+        .await
+        .map_err(|_| Fallback("progress completion"))?;
+    prog.completion = Some(0.0);
+
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_class("Course", "do_batch_update")
+            .arg(RubyValue::ActiveRecord { class: "Progress".into(), id: prog.id })
+            .arg(RubyValue::ActiveRecord { class: "User".into(), id: me })
+            .arg(RubyValue::Array(mapped_ids.into_iter().map(RubyValue::Int).collect()))
+            .arg(RubyValue::HashWithIndifferentAccess(vec![(
+                RubyValue::Str("event".into()),
+                RubyValue::Str(ev.to_string()),
+            )]))
+            .arg(RubyValue::Symbol("api".into())),
+    );
+    let opts = RubyOptions {
+        shard_id,
+        ..RubyOptions::default()
+    };
+    let enqueued = ruby_jobs::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("batch_update job enqueue"))?;
+    let job_id_str = enqueued.id().map(|id| id.to_string());
+    cdb::set_progress_user_and_job(&mut conn, prog.id, me, job_id_str.as_deref(), now)
+        .await
+        .map_err(|_| Fallback("progress update"))?;
+    prog.user_id = Some(me);
+    prog.delayed_job_id = job_id_str;
+
+    Ok(call.json(prog.json(None, &call.origin)))
 }
 
 // ============================================================================
