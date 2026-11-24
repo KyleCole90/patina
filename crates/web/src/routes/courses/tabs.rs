@@ -20,7 +20,7 @@ use crate::page::nav::{
     self, AccountFacts, CourseFacts, TAB_HOME, TAB_SETTINGS, Tab, TabId, ToolTab,
 };
 use crate::routes::courses::settings::{
-    bool_setting, english_context_full, flag_enabled, param_to_bool,
+    bool_setting, english_context_full, flag_enabled, param_to_bool, resolve_inherited_bool,
 };
 use crate::routes::courses::{
     Outcome, Perm, accept_language, english, find_course_full, require_user, ruby_array,
@@ -611,6 +611,9 @@ async fn compute_course_tabs(
     let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
     if chain.iter().any(|a| Settings::parse(a.settings.as_deref()).truthy("horizon_account")) {
         return Err(Fallback("horizon account"));
+    }
+    if resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0 {
+        return Err(Fallback("canvas for elementary tabs"));
     }
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);

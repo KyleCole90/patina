@@ -368,7 +368,7 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
                     }
                     Some("invited_or_pending") => matches!(
                         e.state_based_on_date.as_deref(),
-                        Some("invited" | "creation_pending")
+                        Some("invited" | "pending_invited" | "pending_active")
                     ),
                     Some("completed") => e.state_based_on_date.as_deref() == Some("completed"),
                     _ => true,
@@ -398,7 +398,7 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
                         matches!(e.workflow_state.as_str(), "invited" | "active")
                             && matches!(
                                 e.state_based_on_date.as_deref(),
-                                Some("invited" | "creation_pending")
+                                Some("invited" | "pending_invited" | "pending_active")
                             )
                     });
                 }
@@ -450,8 +450,17 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
         }
         if !restricted_accounts.is_empty() {
             filtered.retain(|e| {
-                !(e.kind == "StudentEnrollment"
-                    && e.state_based_on_date.as_deref() == Some("creation_pending")
+                let pending = matches!(
+                    e.state_based_on_date.as_deref(),
+                    Some("pending_active" | "pending_invited")
+                );
+                let is_admin = matches!(
+                    e.kind.as_str(),
+                    "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+                );
+                let unpublished = matches!(e.course_workflow_state.as_str(), "created" | "claimed");
+                !(pending
+                    && (e.restricted_access == Some(true) || (!is_admin && unpublished))
                     && restricted_accounts.contains(&e.course_account_id))
             });
         }

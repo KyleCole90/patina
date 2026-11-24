@@ -571,17 +571,26 @@ pub async fn has_nav_menu_links_for_context(
     context_type: &str,
     context_id: i64,
 ) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.nav_menu_links
-            WHERE context_type = $1 AND context_id = $2 AND workflow_state = 'active'
-        )",
-    )
-    .bind(context_type)
-    .bind(context_id)
-    .fetch_one(pool)
-    .await
-    .or(Ok(false))
+    let sql = match context_type {
+        "Course" => {
+            "SELECT EXISTS(
+                SELECT 1 FROM public.nav_menu_links
+                WHERE (course_id = $1 OR (course_nav AND account_id IS NOT NULL))
+                  AND workflow_state = 'active'
+            )"
+        }
+        "Account" => {
+            "SELECT EXISTS(
+                SELECT 1 FROM public.nav_menu_links
+                WHERE account_id = $1 AND workflow_state = 'active'
+            )"
+        }
+        _ => return Ok(false),
+    };
+    sqlx::query_scalar(sql)
+        .bind(context_id)
+        .fetch_one(pool)
+        .await
 }
 
 pub async fn update_course_tab_configuration(

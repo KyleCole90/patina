@@ -335,6 +335,9 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
     }
 
     if let Some(dv) = get_str("default_view") {
+        if dv == "wiki" {
+            return Err(Fallback("default_view=wiki front page check"));
+        }
         if !dv.is_empty() && !VALID_DEFAULT_VIEWS.contains(&dv.as_str()) {
             return Err(Fallback("course default_view validation"));
         }
@@ -364,10 +367,7 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
         let gps = get_str("grade_passback_setting").unwrap_or_default();
         if !gps.is_empty() && gps != "nightly_sync" && gps != "disabled" {
-            return Ok(call.error(ApiError::Json(
-                StatusCode::BAD_REQUEST,
-                json!({ "grade_passback_setting": ["Invalid grade_passback_setting"] }),
-            )));
+            return Err(Fallback("invalid grade_passback_setting validation"));
         }
         let next = if gps.is_empty() { None } else { Some(gps) };
         if fields.grade_passback_setting != next {

@@ -24,7 +24,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
 use crate::routes::courses::settings::{
     english_context_full, flag_enabled, resolve_inherited_bool, yaml_to_json,
 };
@@ -275,6 +275,9 @@ async fn ping_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
+    if call.ctx.login.is_some() {
+        return Err(Fallback("update_course_activity on ping"));
+    }
     Ok(call.json(json!({ "success": true })))
 }
 
@@ -1018,27 +1021,31 @@ async fn effective_due_dates_action(
         return Ok(unauthorized(&call));
     }
 
-    // Validate `assignment_ids[]`
-    let raw_ids = call.params.list("assignment_ids");
-    let assignment_ids: Option<Vec<i64>> = if !raw_ids.is_empty() {
-        let mut parsed = Vec::with_capacity(raw_ids.len());
-        for s in raw_ids {
-            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    json!({ "errors": "assignment_ids param is invalid" }),
-                )));
+    // Validate `assignment_ids[]`: Rails `params.permit(assignment_ids: [])`
+    // silently drops non-array scalar `assignment_ids` (returning all assignments).
+    let assignment_ids: Option<Vec<i64>> = match call.params.value("assignment_ids") {
+        Some(Param::List(items)) => {
+            let mut parsed = Vec::with_capacity(items.len());
+            for item in items {
+                let s = match item {
+                    Param::Str(s) => s.as_str(),
+                    _ => "",
+                };
+                if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        json!({ "errors": "assignment_ids param is invalid" }),
+                    )));
+                }
+                parsed.push(s.parse().map_err(|_| Fallback("assignment_id overflow"))?);
             }
-            parsed.push(s.parse().map_err(|_| Fallback("assignment_id overflow"))?);
+            if parsed.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
         }
-        Some(parsed)
-    } else if call.params.has("assignment_ids") {
-        return Ok(call.error(ApiError::Json(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({ "errors": "assignment_ids param is invalid" }),
-        )));
-    } else {
-        None
+        _ => None,
     };
 
     let pool = call.ctx.app.db.default_pool();

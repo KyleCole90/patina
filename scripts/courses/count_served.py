@@ -5,6 +5,7 @@ import re
 import sys
 from collections import Counter, defaultdict
 
+ANSI_RE = re.compile(r'\x1b\[[0-9;]*m')
 SERVED_RE = re.compile(r'served="(rust|proxy)"\s+method=(\w+)\s+path="([^"]+)"\s+status=(\d+)')
 FALLBACK_RE = re.compile(r'fallback="([^"]+)"\s+method=(\w+)\s+path="([^"]+)"')
 ERROR_RE = re.compile(r'\bERROR\b')
@@ -62,7 +63,8 @@ by_route = defaultdict(lambda: [0, 0])  # [rust, proxy]
 reasons = Counter()
 total_rust = total_proxy = errors = 0
 
-for line in lines:
+for raw_line in lines:
+    line = ANSI_RE.sub('', raw_line)
     if ERROR_RE.search(line):
         errors += 1
     m = FALLBACK_RE.search(line)

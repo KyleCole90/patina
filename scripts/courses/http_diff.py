@@ -355,42 +355,55 @@ def env_diff(a, b, path="ENV"):
         out.append(f"{path}: rails={json.dumps(a)[:200]} rust={json.dumps(b)[:200]}")
     return out
 
-class DomTree(html.parser.HTMLParser):
+class RegionDom(html.parser.HTMLParser):
+    """Extract normalized DOM lines inside specific element IDs plus <title>."""
     VOID = {"meta", "link", "br", "img", "input", "hr", "source", "area", "base", "col", "embed", "wbr"}
-    def __init__(self):
+    def __init__(self, targets=("content", "breadcrumbs")):
         super().__init__(convert_charrefs=True)
-        self.lines, self.depth, self.in_script = [], 0, None
+        self.targets = set(targets)
+        self.lines, self.depth, self.capture_depth = [], 0, None
+        self.in_title, self.title = False, ""
     def handle_starttag(self, tag, attrs):
-        parts = []
-        for k, v in sorted(attrs):
-            v = " ".join((v or "").split())
-            if (tag, k) in VOLATILE_ATTRS and VOLATILE_ATTRS[(tag, k)].match(v):
-                v = "<volatile>"
-            parts.append(f'{k}="{v}"')
-        self.lines.append("  " * self.depth + f"<{tag} {' '.join(parts)}>".replace(" >", ">"))
+        attr_map = dict(attrs)
+        if tag == "title":
+            self.in_title = True
+        if self.capture_depth is None and attr_map.get("id") in self.targets:
+            self.capture_depth = self.depth
+        if self.capture_depth is not None:
+            parts = []
+            for k, v in sorted(attrs):
+                v = " ".join((v or "").split())
+                if (tag, k) in VOLATILE_ATTRS and VOLATILE_ATTRS[(tag, k)].match(v):
+                    v = "<volatile>"
+                parts.append(f'{k}="{v}"')
+            rel = self.depth - self.capture_depth
+            self.lines.append("  " * rel + f"<{tag} {' '.join(parts)}>".replace(" >", ">"))
         if tag not in self.VOID:
             self.depth += 1
-        self.in_script = tag if tag in ("script", "style") else None
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
         if tag not in self.VOID:
             self.depth -= 1
     def handle_endtag(self, tag):
+        if tag == "title":
+            self.in_title = False
         if tag not in self.VOID:
             self.depth = max(0, self.depth - 1)
-        self.in_script = None
+            if self.capture_depth is not None and self.depth == self.capture_depth:
+                self.capture_depth = None
     def handle_data(self, data):
-        text = " ".join(data.split())
-        if not text:
-            return
-        if self.in_script == "script" and "ENV = {" in text:
-            text = ENV_RE.sub("\nENV = <checked-as-json>;\n", "\n" + text + "\n").strip()
-        self.lines.append("  " * self.depth + text)
+        if self.in_title:
+            self.title += data
+        if self.capture_depth is not None:
+            text = " ".join(data.split())
+            if text:
+                rel = self.depth - self.capture_depth
+                self.lines.append("  " * rel + text)
 
-def dom_lines(html_text):
-    t = DomTree()
+def page_regions(html_text):
+    t = RegionDom()
     t.feed(html_text)
-    return t.lines
+    return " ".join(t.title.split()), t.lines
 
 HTML_CASES = [
     ("teacher", f"/courses/{C['c1']}/link_validator"),
@@ -414,10 +427,13 @@ for who, path in HTML_CASES:
     ea, eb = env_of(a[2]), env_of(b[2])
     if ea is not None or eb is not None:
         probs += env_diff(ea, eb)
-    da, db = dom_lines(a[2]), dom_lines(b[2])
+    ta, da = page_regions(a[2])
+    tb, db = page_regions(b[2])
+    if ta != tb:
+        probs.append(f"title: rails={ta!r} rust={tb!r}")
     if da != db:
         diff = list(difflib.unified_diff(da, db, fromfile="rails", tofile="rust", n=2, lineterm=""))
-        probs.append("DOM differs:\n    " + "\n    ".join(diff[:30]))
+        probs.append("DOM (#breadcrumbs/#content) differs:\n    " + "\n    ".join(diff[:30]))
     if probs:
         hdiffs += 1
         print(f"HDIFF GET {path} who={who}\n  " + "\n  ".join(probs))

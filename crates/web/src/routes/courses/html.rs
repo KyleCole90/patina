@@ -61,6 +61,7 @@ const ROSTER_RIGHTS: &[&str] = &[
     "remove_student_from_course",
     "add_observer_to_course",
     "remove_observer_from_course",
+    "use_student_view",
 ];
 
 const BUILTIN_ROLES: &[(&str, &str, &str, &str, &str)] = &[
@@ -147,6 +148,9 @@ async fn root_flag_enabled(req: &Req, shell: &Shell, name: &str) -> Result<bool,
 async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("student view masquerade bar"));
+    }
     let ctx = CourseShell::load(&req, &shell, cid, LINK_VALIDATOR_RIGHTS).await?;
     let allowed = LINK_VALIDATOR_RIGHTS.iter().any(|r| ctx.can(r));
     if !allowed {
@@ -202,6 +206,9 @@ async fn link_validator_page(req: Req, raw_course: String) -> Result<Response, F
 async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
     let cid = parse_course_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("student view masquerade bar"));
+    }
     let ctx = CourseShell::load(&req, &shell, cid, ROSTER_RIGHTS).await?;
     if !ctx.can("read_roster") {
         return Err(Fallback("not authorized"));
@@ -399,7 +406,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     env.insert("ALL_ROLES".into(), Value::Array(all_roles));
     env.insert("SECTIONS".into(), Value::Array(sections_env));
     env.insert("CONCLUDED_SECTIONS".into(), json!([]));
-    env.insert("SEARCH_URL".into(), json!(format!("{base_url}/api/v1/search/recipients")));
+    env.insert("SEARCH_URL".into(), json!(format!("{base_url}/search/recipients")));
     env.insert("COURSE_ROOT_URL".into(), json!(format!("/courses/{cid}")));
     env.insert("CONTEXTS".into(), contexts_val);
     env.insert(
@@ -417,10 +424,10 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
             "available": available,
             "pendingInvitationsCount": pending_invitations,
             "hideSectionsOnCourseUsersPage": hide_sections_on_roster,
-            "groups_url": format!("{base_url}/courses/{cid}/groups"),
+            "groups_url": format!("/courses/{cid}/groups"),
             "prior_enrollments_url": format!("/courses/{cid}/users/prior"),
             "interactions_report_url": format!("{base_url}/users/{me}/teacher_activity/course/{cid}"),
-            "user_services_url": format!("{base_url}/courses/{cid}/user_services"),
+            "user_services_url": format!("/courses/{cid}/user_services"),
             "observer_pairing_codes_url": format!("{base_url}/courses/{cid}/observer_pairing_codes.csv"),
             "course_student_count": student_count,
             "max_differentiation_tag_per_course": if allow_assign_to_diff_tags { json!(40) } else { Value::Null },
@@ -550,15 +557,18 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         menu = menu,
     );
 
+    let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(TAB_PEOPLE))
+        .then(|| format!("/courses/{cid}/student_view/1"));
     let page = ctx.page(Page {
         title: Some(format!("Course Roster: {course_name}")),
         js_bundles: vec!["roster"],
         css_bundles: vec!["roster", "addpeople"],
         env,
-        crumbs: vec![Crumb::link("People", format!("{base_url}/courses/{cid}/users"))],
+        crumbs: vec![Crumb::link("People", format!("/courses/{cid}/users"))],
         active_tab: Some("people"),
         content,
         instui_topnav: true,
+        student_view_button,
         ..Page::default()
     });
     page::render(&req, &shell, page).await
