@@ -243,6 +243,18 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
 
     // Batch-load course data
     let course_ids: Vec<i64> = courses.iter().map(|c| c.id).collect();
+    // Match Rails `get_all_pertinent_contexts` -> `Course.require_assignment_groups(@contexts)`:
+    // ensure every pertinent course has at least one assignment group (creating default
+    // "Assignments" if none exist yet), so the calendar assignment form has a group ID.
+    let has_any_ag: HashSet<i64> = cdb::course_ids_with_any_assignment_group(pool, &course_ids)
+        .await?
+        .into_iter()
+        .collect();
+    for c in &courses {
+        if !has_any_ag.contains(&c.id) {
+            cdb::create_default_assignment_group(pool, c.id, c.root_account_id, now).await?;
+        }
+    }
     let term_ids: Vec<i64> = courses
         .iter()
         .map(|c| c.enrollment_term_id)

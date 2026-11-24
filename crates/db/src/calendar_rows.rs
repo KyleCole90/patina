@@ -1814,6 +1814,60 @@ pub async fn active_assignment_groups_for_courses(
     .await
 }
 
+/// Course IDs among `course_ids` that already have at least one `assignment_groups` row
+/// (any workflow_state), matching `Course.require_assignment_groups`.
+pub async fn course_ids_with_any_assignment_group(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT context_id
+         FROM public.assignment_groups
+         WHERE context_type = 'Course' AND context_id = ANY($1)",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Creates the default `"Assignments"` group for a course that has no assignment groups yet,
+/// matching `Course#require_assignment_group` in English locale.
+pub async fn create_default_assignment_group(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let context_code = format!("course_{course_id}");
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.assignment_groups (
+           name, default_assignment_name, position, group_weight,
+           context_id, context_type, context_code, root_account_id,
+           workflow_state, created_at, updated_at
+         ) VALUES ('Assignments', 'Assignment', 1, 0.0, $1, 'Course', $2, $3, 'available', $4, $4)
+         RETURNING id",
+    )
+    .bind(course_id)
+    .bind(&context_code)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(course_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(id)
+}
+
 /// Active group categories `(course_id, id, name)` for `calendars#show`.
 pub async fn active_group_categories_for_courses(
     pool: &PgPool,

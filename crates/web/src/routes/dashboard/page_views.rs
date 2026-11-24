@@ -77,6 +77,13 @@ async fn user_dashboard_action(req: Req) -> Outcome {
         return Err(Fallback("widget or educator dashboard"));
     }
     let pool = req.ctx.app.db.default_pool();
+    if canvas_db::settings::get(pool, "allow_microfrontend_release_tag_override")
+        .await?
+        .as_deref()
+        == Some("true")
+    {
+        return Err(Fallback("microfrontend release tag override"));
+    }
     let me = shell.user.id;
     let root_id = shell.root.id;
 
