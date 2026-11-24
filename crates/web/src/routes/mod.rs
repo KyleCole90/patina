@@ -6,6 +6,7 @@ mod accounts;
 mod assignments;
 mod calendar;
 mod audit;
+mod auth;
 mod chrome;
 mod courses;
 mod dashboard;
