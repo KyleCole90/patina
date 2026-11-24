@@ -52,6 +52,7 @@ pub mod unported;
 pub mod users;
 pub mod users_rows;
 pub mod gradebook_rows;
+pub mod grade_calculator;
 pub mod lti_rows;
 pub mod migrations_rows;
 pub mod quizzes_store;
