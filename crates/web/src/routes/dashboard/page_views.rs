@@ -918,12 +918,70 @@ async fn show_k5_dashboard_action(call: Call) -> Outcome {
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
-    // If any K5 account exists in the DB, fall back to K5::UserService.
-    if canvas_db::accounts::any_k5(pool).await? {
-        return Err(Fallback("K5 accounts present"));
+    if !canvas_db::accounts::any_k5(pool).await? {
+        return Ok(call.json(json!({ "show_k5_dashboard": false, "use_classic_font": false })));
     }
-    let _ = me;
-    Ok(call.json(json!({ "show_k5_dashboard": false, "use_classic_font": false })))
+    if canvas_db::calendar_rows::multiple_shards(pool).await? {
+        return Err(Fallback("K5 multi-shard"));
+    }
+
+    let domain_root = call.ctx.domain_root_account.id;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+    let (types, is_admin, _) =
+        canvas_db::chrome_counts::user_roles_facts(pool, me, domain_root, site_admin).await?;
+    let is_observer = types.iter().any(|t| t == "ObserverEnrollment");
+    if is_observer && db::has_linked_observer_enrollments(pool, me).await? {
+        return Err(Fallback("K5 observer selected_observed_user"));
+    }
+    let is_teacher = types.iter().any(|t| {
+        matches!(
+            t.as_str(),
+            "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+        )
+    });
+
+    if is_admin || is_teacher {
+        let user = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+        let prefs = decode_prefs_hash(user.preferences.as_deref())?;
+        let disabled = pref_hash_get(&prefs, "elementary_dashboard_disabled").is_some_and(|v| {
+            !matches!(v, Yaml::Nil | Yaml::Bool(false))
+        });
+        if disabled {
+            return Ok(call.json(json!({ "show_k5_dashboard": false, "use_classic_font": false })));
+        }
+    }
+
+    let raw_settings_list = db::k5_root_account_settings(pool).await?;
+    let mut k5_ids: HashSet<i64> = HashSet::new();
+    let mut classic_ids: HashSet<i64> = HashSet::new();
+    for raw in &raw_settings_list {
+        let parsed = decode_prefs_hash(Some(raw))?;
+        if let Some(Yaml::Array(arr)) = pref_hash_get(&parsed, "k5_accounts") {
+            for v in arr {
+                if let Yaml::Int(id) = v {
+                    k5_ids.insert(*id);
+                }
+            }
+        }
+        if let Some(Yaml::Array(arr)) = pref_hash_get(&parsed, "k5_classic_font_accounts") {
+            for v in arr {
+                if let Yaml::Int(id) = v {
+                    classic_ids.insert(*id);
+                }
+            }
+        }
+    }
+    classic_ids.retain(|id| k5_ids.contains(id));
+
+    if k5_ids.is_empty() {
+        return Ok(call.json(json!({ "show_k5_dashboard": false, "use_classic_font": false })));
+    }
+    let assoc_ids = db::user_k5_associated_account_ids(pool, me).await?;
+    let show_k5 = assoc_ids.iter().any(|id| k5_ids.contains(id));
+    let use_classic = show_k5 && assoc_ids.iter().any(|id| classic_ids.contains(id));
+    Ok(call.json(json!({ "show_k5_dashboard": show_k5, "use_classic_font": use_classic })))
 }
 
 async fn find_or_create_mcc_account(

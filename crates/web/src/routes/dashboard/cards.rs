@@ -122,18 +122,83 @@ pub(crate) async fn load_menu_courses(
         ..GroupScope::default()
     };
     let mut perm = Perm::load(call, &scope).await?;
-    let any_k5 = perm
+    let (k5_map, root_map): (HashMap<i64, bool>, HashMap<i64, i64>) = perm
         .ask(|p| {
-            courses.iter().chain(favorites.iter()).any(|c| {
-                p.inherited_setting(AccountId(c.account_id), "enable_as_k5_account", false).0
-            })
+            let mut km = HashMap::new();
+            let mut rm = HashMap::new();
+            for c in courses.iter().chain(favorites.iter()) {
+                let is_k5 = p
+                    .inherited_setting(AccountId(c.account_id), "enable_as_k5_account", false)
+                    .0;
+                km.insert(c.id, is_k5);
+                let root_id = p
+                    .facts
+                    .accounts
+                    .get(&AccountId(c.account_id))
+                    .and_then(|a| a.root)
+                    .map(|r| r.0)
+                    .unwrap_or(c.account_id);
+                rm.insert(c.id, root_id);
+            }
+            (km, rm)
         })
         .await?;
-    if any_k5 {
-        return Err(Fallback("K5 menu courses"));
-    }
+    let any_k5 = k5_map.values().any(|&v| v);
 
-    let mut menu = if favorites.is_empty() { courses } else { favorites };
+    let mut menu = if !any_k5 {
+        if favorites.is_empty() { courses } else { favorites }
+    } else {
+        // User#menu_courses: can_favorite = !(elementary_subject || elementary_homeroom) || user_is_admin || roles(root).include?("teacher")
+        let admin_cids: HashSet<i64> = db::user_admin_course_ids(pool, user_id, &all_course_ids)
+            .await?
+            .into_iter()
+            .collect();
+        let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .map(|a| a.id);
+        let mut teacher_roots: HashSet<i64> = HashSet::new();
+        let unique_roots: HashSet<i64> = root_map.values().copied().collect();
+        for rid in unique_roots {
+            let (types, _, _) = canvas_db::chrome_counts::user_roles_facts(
+                pool,
+                user_id,
+                rid,
+                site_admin_id,
+            )
+            .await?;
+            if types.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+                )
+            }) {
+                teacher_roots.insert(rid);
+            }
+        }
+        let can_fav = |c: &MenuCourseRow| -> bool {
+            let is_k5 = k5_map.get(&c.id).copied().unwrap_or(false);
+            if !is_k5 {
+                return true;
+            }
+            if admin_cids.contains(&c.id) {
+                return true;
+            }
+            let rid = root_map.get(&c.id).copied().unwrap_or(c.account_id);
+            teacher_roots.contains(&rid)
+        };
+        favorites.retain(|c| can_fav(c));
+        if favorites.is_empty() {
+            courses
+        } else {
+            let mut m = favorites;
+            for c in courses {
+                if !can_fav(&c) {
+                    m.push(c);
+                }
+            }
+            m
+        }
+    };
 
     // Reject horizon courses unless user has :read_as_admin.
     if menu.iter().any(|c| c.horizon_course) {

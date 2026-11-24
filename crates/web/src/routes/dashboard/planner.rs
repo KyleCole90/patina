@@ -228,6 +228,7 @@ async fn planner_items_action(
     let includes = ruby_array(&call.params, "include");
     let include_concluded = includes.iter().any(|s| s == "concluded");
     let include_all_courses = includes.iter().any(|s| s == "all_courses");
+    let include_account_calendars = includes.iter().any(|s| s == "account_calendars");
     let mut raw_context_codes = ruby_array(&call.params, "context_codes");
     let has_context_codes = !raw_context_codes.is_empty();
     let has_observed_user = call.params.get("observed_user_id").is_some();
@@ -285,8 +286,11 @@ async fn planner_items_action(
     let raw_start = call.params.get("start_date").filter(|s| !s.trim().is_empty());
     let raw_end = call.params.get("end_date").filter(|s| !s.trim().is_empty());
     let (start_date, end_date) = if raw_start.is_none() && raw_end.is_none() {
-        let s_def = tz.beginning_of_day_utc(today - Duration::days(14));
-        let e_def = tz.beginning_of_day_utc(today + Duration::days(14));
+        // `PlannerController#set_date_range` passes `2.weeks.ago.beginning_of_day` (a Time, not
+        // String) to `formatted_planner_date`, which requires `val.is_a?(String)` and therefore
+        // falls back to `10.years.ago/from_now.beginning_of_day`.
+        let s_def = tz.beginning_of_day_utc(today - Duration::days(3652));
+        let e_def = tz.beginning_of_day_utc(today + Duration::days(3652));
         (s_def, e_def)
     } else {
         let s_far = tz.beginning_of_day_utc(today - Duration::days(3652));
@@ -370,8 +374,12 @@ async fn planner_items_action(
     let me = me_opt.unwrap();
     let target_user = target_user_opt.unwrap();
 
-    // Account calendars check: if any visible account calendar exists, fallback.
-    if db::any_visible_account_calendars(pool).await? {
+    // Account calendars check: when explicit context_codes are provided without
+    // `include[]=account_calendars` (and no `account_` code, guarded below),
+    // Rails sets `@account_ids = []` so visible account calendars have no effect.
+    if (!has_context_codes || include_account_calendars)
+        && db::any_visible_account_calendars(pool).await?
+    {
         return Err(Fallback("visible account calendars"));
     }
 
@@ -512,16 +520,15 @@ async fn planner_items_action(
     let mut asg_rows: Vec<PlannerAssignmentRow> = if ungraded_only || !presence.has_assignments {
         vec![]
     } else {
-        if completion_filter.is_some() {
+        let submittable_filter = if completion_filter.is_some() {
             let sa_t = Target::account(&flag_env, site_admin).await?;
-            if flag_env
+            flag_env
                 .feature_enabled(&sa_t, "planner_submittable_completion_filter")
                 .await?
-            {
-                return Err(Fallback("planner_submittable_completion_filter"));
-            }
-        }
-        db::planner_assignments_for_user(
+        } else {
+            false
+        };
+        db::planner_assignments_for_user_ex(
             pool,
             target_user,
             &course_ids,
@@ -529,6 +536,7 @@ async fn planner_items_action(
             start_date,
             end_date,
             completion_filter,
+            submittable_filter,
         )
         .await?
     };

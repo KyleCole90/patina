@@ -296,16 +296,19 @@ async fn missing_submissions_action(call: Call, raw_uid: String) -> Outcome {
     let filters = ruby_array(&call.params, "filter");
     let only_submittable = filters.iter().any(|s| s == "submittable");
     let only_current_gp = filters.iter().any(|s| s == "current_grading_period");
-    if only_current_gp {
-        return Err(Fallback("missing_submissions current_grading_period"));
-    }
 
     let now = call.ctx.clock.now_naive();
-    let asg_ids = db::missing_submissions_assignment_ids(
+    let current_gp_map = if only_current_gp {
+        Some(db::current_grading_period_ids_for_courses(pool, &course_ids, now).await?)
+    } else {
+        None
+    };
+    let asg_ids = db::missing_submissions_assignment_ids_with_gp(
         pool,
         target_user,
         &course_ids,
         only_submittable,
+        current_gp_map.as_ref(),
         now,
     )
     .await?;
@@ -408,7 +411,7 @@ async fn missing_submissions_action(call: Call, raw_uid: String) -> Outcome {
                 if include_po {
                     let po_val = overrides_map
                         .get(&aid)
-                        .map(|ov| super::planner::planner_override_json(ov, None, None))
+                        .map(|ov| super::planner::planner_override_json(ov, None, Some(aid)))
                         .unwrap_or(Value::Null);
                     aj = insert_before_key(aj, "post_manually", "planner_override", po_val);
                 }

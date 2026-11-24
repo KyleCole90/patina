@@ -2,7 +2,9 @@
 //! dashboard cards, favorites, course nicknames, dashboard positions, activity stream,
 //! missing submissions, ignores, history, and dashboard HTML views.
 
-use chrono::NaiveDateTime;
+use std::collections::HashMap;
+
+use chrono::{NaiveDateTime, Timelike};
 use sqlx::{FromRow, PgPool};
 
 // ============================================================================
@@ -2117,12 +2119,106 @@ pub async fn has_any_upcoming_or_todo_for_sidebar(
 // upcoming_events, planner items, and course image attachments.
 // ============================================================================
 
+/// Resolve `GradingPeriod.for(course).find(&:current?)&.id` for each course.
+pub async fn current_grading_period_ids_for_courses(
+    pool: &PgPool,
+    course_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<HashMap<i64, Option<i64>>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let trunc_min = |dt: NaiveDateTime| {
+        dt.with_second(0)
+            .and_then(|d| d.with_nanosecond(0))
+            .unwrap_or(dt)
+    };
+    let now_min = trunc_min(now);
+
+    let course_gps: Vec<(i64, i64, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
+        "SELECT gpg.course_id, gp.id, gp.start_date, gp.end_date
+         FROM public.grading_periods gp
+         JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+         WHERE gpg.course_id = ANY($1)
+           AND gpg.workflow_state <> 'deleted'
+           AND gp.workflow_state <> 'deleted'
+         ORDER BY gp.id ASC",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await?;
+
+    let mut out: HashMap<i64, Option<i64>> = HashMap::with_capacity(course_ids.len());
+    let mut has_course_gp: HashMap<i64, bool> = HashMap::new();
+    for (cid, gp_id, start_date, end_date) in course_gps {
+        has_course_gp.insert(cid, true);
+        let entry = out.entry(cid).or_insert(None);
+        if entry.is_none() && trunc_min(start_date) < now_min && now_min <= trunc_min(end_date) {
+            *entry = Some(gp_id);
+        }
+    }
+
+    let inherit_cids: Vec<i64> = course_ids
+        .iter()
+        .copied()
+        .filter(|cid| !has_course_gp.contains_key(cid))
+        .collect();
+    if !inherit_cids.is_empty() {
+        let term_gps: Vec<(i64, i64, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
+            "SELECT c.id, gp.id, gp.start_date, gp.end_date
+             FROM public.courses c
+             JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+             JOIN public.grading_period_groups gpg ON gpg.id = et.grading_period_group_id
+             JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id
+             WHERE c.id = ANY($1)
+               AND gpg.workflow_state <> 'deleted'
+               AND gp.workflow_state <> 'deleted'
+             ORDER BY gp.id ASC",
+        )
+        .bind(&inherit_cids)
+        .fetch_all(pool)
+        .await?;
+        for (cid, gp_id, start_date, end_date) in term_gps {
+            let entry = out.entry(cid).or_insert(None);
+            if entry.is_none() && trunc_min(start_date) < now_min && now_min <= trunc_min(end_date)
+            {
+                *entry = Some(gp_id);
+            }
+        }
+    }
+    for &cid in course_ids {
+        out.entry(cid).or_insert(None);
+    }
+    Ok(out)
+}
+
 /// Returns assignment IDs for `users#missing_submissions` in `ORDER BY cached_due_date, id`.
 pub async fn missing_submissions_assignment_ids(
     pool: &PgPool,
     user_id: i64,
     course_ids: &[i64],
     only_submittable: bool,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    missing_submissions_assignment_ids_with_gp(
+        pool,
+        user_id,
+        course_ids,
+        only_submittable,
+        None,
+        now,
+    )
+    .await
+}
+
+/// Returns assignment IDs for `users#missing_submissions`, optionally filtered by
+/// `Submission.in_current_grading_period_for_courses`.
+pub async fn missing_submissions_assignment_ids_with_gp(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    only_submittable: bool,
+    current_gp: Option<&HashMap<i64, Option<i64>>>,
     now: NaiveDateTime,
 ) -> Result<Vec<i64>, sqlx::Error> {
     if course_ids.is_empty() {
@@ -2133,6 +2229,35 @@ pub async fn missing_submissions_assignment_ids(
     } else {
         ""
     };
+    let (gp_clause, unrestricted_cids, restricted_cids, restricted_gpids) =
+        if let Some(gp_map) = current_gp {
+            let mut unres = Vec::new();
+            let mut rcids = Vec::new();
+            let mut rgpids = Vec::new();
+            for &cid in course_ids {
+                match gp_map.get(&cid).copied().flatten() {
+                    Some(gpid) => {
+                        rcids.push(cid);
+                        rgpids.push(gpid);
+                    }
+                    None => unres.push(cid),
+                }
+            }
+            (
+                "AND (
+                   s.course_id = ANY($4)
+                   OR EXISTS (
+                     SELECT 1 FROM unnest($5::bigint[], $6::bigint[]) AS gp(cid, gpid)
+                     WHERE s.course_id = gp.cid AND s.grading_period_id = gp.gpid
+                   )
+                 )",
+                unres,
+                rcids,
+                rgpids,
+            )
+        } else {
+            ("", Vec::new(), Vec::new(), Vec::new())
+        };
     let sql = format!(
         "SELECT s.assignment_id
          FROM public.submissions s
@@ -2159,14 +2284,114 @@ pub async fn missing_submissions_assignment_ids(
              )
            )
            {lock_clause}
+           {gp_clause}
          ORDER BY s.cached_due_date ASC NULLS LAST, s.id ASC"
     );
-    sqlx::query_scalar(&sql)
+    let mut q = sqlx::query_scalar(&sql)
         .bind(user_id)
         .bind(course_ids)
-        .bind(now)
-        .fetch_all(pool)
-        .await
+        .bind(now);
+    if current_gp.is_some() {
+        q = q
+            .bind(&unrestricted_cids)
+            .bind(&restricted_cids)
+            .bind(&restricted_gpids);
+    }
+    q.fetch_all(pool).await
+}
+
+/// Courses where `user` has an active admin-type enrollment (`Course#user_is_admin?`).
+pub async fn user_admin_course_ids(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT course_id
+         FROM public.enrollments
+         WHERE user_id = $1
+           AND course_id = ANY($2)
+           AND workflow_state = 'active'
+           AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active root accounts' YAML `settings` that list `:k5_accounts:`.
+pub async fn k5_root_account_settings(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT settings
+         FROM public.accounts
+         WHERE root_account_id = 0
+           AND id != 0
+           AND workflow_state <> 'deleted'
+           AND settings LIKE '%k5_accounts:\n- %'",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `user` has any active/pending observer enrollment linked to a student.
+pub async fn has_linked_observer_enrollments(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1
+           FROM public.enrollments e
+           JOIN public.enrollment_states es ON es.enrollment_id = e.id
+           WHERE e.user_id = $1
+             AND e.type = 'ObserverEnrollment'
+             AND e.associated_user_id IS NOT NULL
+             AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active')
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Account IDs (including full ancestor chain) associated with `user` for `K5::UserService`.
+pub async fn user_k5_associated_account_ids(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE seed AS (
+           SELECT DISTINCT c.account_id AS id
+           FROM public.enrollments e
+           JOIN public.enrollment_states es ON es.enrollment_id = e.id
+           JOIN public.courses c ON c.id = e.course_id
+           WHERE e.user_id = $1
+             AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active', 'creation_pending')
+             AND (e.type <> 'ObserverEnrollment' OR e.associated_user_id IS NULL)
+           UNION
+           SELECT DISTINCT au.account_id AS id
+           FROM public.account_users au
+           WHERE au.user_id = $1
+             AND au.workflow_state = 'active'
+         ),
+         chain AS (
+           SELECT a.id, a.parent_account_id
+           FROM public.accounts a
+           JOIN seed s ON s.id = a.id
+           UNION
+           SELECT p.id, p.parent_account_id
+           FROM public.accounts p
+           JOIN chain c ON c.parent_account_id = p.id
+         )
+         SELECT DISTINCT id FROM chain",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
 }
 
 /// Active course image attachments `(id, context_id, uuid)` for `Course#image`.
@@ -2629,6 +2854,32 @@ pub async fn planner_assignments_for_user(
     end: NaiveDateTime,
     completion_filter: Option<&str>,
 ) -> Result<Vec<PlannerAssignmentRow>, sqlx::Error> {
+    planner_assignments_for_user_ex(
+        pool,
+        user_id,
+        course_ids,
+        checkpoint_enabled_courses,
+        start,
+        end,
+        completion_filter,
+        false,
+    )
+    .await
+}
+
+/// Student assignments for `PlannerController#assignment_collection`, with optional
+/// `planner_submittable_completion_filter` support (`lib/plannable.rb`).
+#[allow(clippy::too_many_arguments)]
+pub async fn planner_assignments_for_user_ex(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    checkpoint_enabled_courses: &[i64],
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    completion_filter: Option<&str>,
+    submittable_completion_filter: bool,
+) -> Result<Vec<PlannerAssignmentRow>, sqlx::Error> {
     if course_ids.is_empty() {
         return Ok(vec![]);
     }
@@ -2637,46 +2888,100 @@ pub async fn planner_assignments_for_user(
     } else {
         "AND NOT (a.context_id = ANY($5) AND a.has_sub_assignments = TRUE)"
     };
+    let submittable_override_exists = |col: &str, marked: &str| {
+        format!(
+            "(EXISTS (
+                SELECT 1 FROM public.quizzes sq
+                JOIN public.planner_overrides spo
+                  ON spo.plannable_id = sq.id AND spo.plannable_type = 'Quizzes::Quiz'
+                 AND spo.user_id = $1 AND spo.marked_complete = {marked}
+                WHERE sq.assignment_id = {col}
+              ) OR EXISTS (
+                SELECT 1 FROM public.discussion_topics sdt
+                JOIN public.planner_overrides spo
+                  ON spo.plannable_id = sdt.id AND spo.plannable_type = 'DiscussionTopic'
+                 AND spo.user_id = $1 AND spo.marked_complete = {marked}
+                WHERE sdt.assignment_id = {col}
+              ) OR EXISTS (
+                SELECT 1 FROM public.wiki_pages swp
+                JOIN public.planner_overrides spo
+                  ON spo.plannable_id = swp.id AND spo.plannable_type = 'WikiPage'
+                 AND spo.user_id = $1 AND spo.marked_complete = {marked}
+                WHERE swp.assignment_id = {col}
+              ))"
+        )
+    };
     let comp_clause = match completion_filter {
         Some("incomplete_items") => {
-            "AND NOT EXISTS (
-                SELECT 1 FROM public.planner_overrides po
-                WHERE po.plannable_type = 'Assignment' AND po.plannable_id = a.id
-                  AND po.user_id = $1 AND po.marked_complete = TRUE
-             )
-             AND NOT EXISTS (
-                SELECT 1 FROM public.submissions s2
-                LEFT JOIN public.planner_overrides po2
-                  ON po2.plannable_id = s2.assignment_id
-                 AND po2.plannable_type = 'Assignment'
-                 AND po2.user_id = $1
-                WHERE s2.user_id = $1 AND s2.assignment_id = a.id
-                  AND s2.submitted_at IS NOT NULL
-                  AND COALESCE(s2.redo_request, FALSE) = FALSE
-                  AND po2.marked_complete IS NOT FALSE
-             )"
+            let extra_outer = if submittable_completion_filter {
+                format!("AND NOT {}", submittable_override_exists("a.id", "TRUE"))
+            } else {
+                String::new()
+            };
+            let extra_sub = if submittable_completion_filter {
+                format!(
+                    "AND NOT {}",
+                    submittable_override_exists("s2.assignment_id", "FALSE")
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "AND NOT EXISTS (
+                    SELECT 1 FROM public.planner_overrides po
+                    WHERE po.plannable_type = 'Assignment' AND po.plannable_id = a.id
+                      AND po.user_id = $1 AND po.marked_complete = TRUE
+                 )
+                 {extra_outer}
+                 AND NOT EXISTS (
+                    SELECT 1 FROM public.submissions s2
+                    LEFT JOIN public.planner_overrides po2
+                      ON po2.plannable_id = s2.assignment_id
+                     AND po2.plannable_type = 'Assignment'
+                     AND po2.user_id = $1
+                    WHERE s2.user_id = $1 AND s2.assignment_id = a.id
+                      AND s2.submitted_at IS NOT NULL
+                      AND COALESCE(s2.redo_request, FALSE) = FALSE
+                      AND po2.marked_complete IS NOT FALSE
+                      {extra_sub}
+                 )"
+            )
         }
         Some("complete_items") => {
-            "AND (
-                EXISTS (
-                  SELECT 1 FROM public.planner_overrides po
-                  WHERE po.plannable_type = 'Assignment' AND po.plannable_id = a.id
-                    AND po.user_id = $1 AND po.marked_complete = TRUE
-                )
-                OR EXISTS (
-                  SELECT 1 FROM public.submissions s2
-                  LEFT JOIN public.planner_overrides po2
-                    ON po2.plannable_id = s2.assignment_id
-                   AND po2.plannable_type = 'Assignment'
-                   AND po2.user_id = $1
-                  WHERE s2.user_id = $1 AND s2.assignment_id = a.id
-                    AND s2.submitted_at IS NOT NULL
-                    AND COALESCE(s2.redo_request, FALSE) = FALSE
-                    AND po2.marked_complete IS NOT FALSE
-                )
-             )"
+            let extra_sub = if submittable_completion_filter {
+                format!("AND NOT {}", submittable_override_exists("a.id", "FALSE"))
+            } else {
+                String::new()
+            };
+            let extra_or = if submittable_completion_filter {
+                format!("OR {}", submittable_override_exists("a.id", "TRUE"))
+            } else {
+                String::new()
+            };
+            format!(
+                "AND (
+                    EXISTS (
+                      SELECT 1 FROM public.planner_overrides po
+                      WHERE po.plannable_type = 'Assignment' AND po.plannable_id = a.id
+                        AND po.user_id = $1 AND po.marked_complete = TRUE
+                    )
+                    OR EXISTS (
+                      SELECT 1 FROM public.submissions s2
+                      LEFT JOIN public.planner_overrides po2
+                        ON po2.plannable_id = s2.assignment_id
+                       AND po2.plannable_type = 'Assignment'
+                       AND po2.user_id = $1
+                      WHERE s2.user_id = $1 AND s2.assignment_id = a.id
+                        AND s2.submitted_at IS NOT NULL
+                        AND COALESCE(s2.redo_request, FALSE) = FALSE
+                        AND po2.marked_complete IS NOT FALSE
+                        {extra_sub}
+                    )
+                    {extra_or}
+                 )"
+            )
         }
-        _ => "",
+        _ => String::new(),
     };
     let sql = format!(
         "SELECT a.id, a.context_id, a.title, a.points_possible, a.due_at,
