@@ -2524,3 +2524,236 @@ fn is_known_group_right(r: &str) -> bool {
 
 #[allow(dead_code)]
 fn _unused(_: BTreeMap<i64, EnrollmentTermBrief>, _: StatusCode, _: HeaderValue, _: header::HeaderName, _: Response) {}
+
+// ---------------------------------------------------------------------------
+// GraphQL bridge helpers (used by `routes/graphql/ops_inbox_outcomes.rs`)
+// ---------------------------------------------------------------------------
+
+pub(crate) struct GraphqlRecipientsResult {
+    pub send_messages_all: bool,
+    pub contexts: Vec<Value>,
+    pub users: Vec<MessageableUserEntry>,
+    pub can_add_pronouns: bool,
+    pub root: AccountBrief,
+}
+
+/// `UserType#recipients(search:, context:)` matching `app/graphql/types/user_type.rb`.
+/// Returns `Ok(None)` when `context` refers to a missing record (`RecordNotFound`).
+pub(crate) async fn search_for_graphql(
+    call: &Call,
+    me: i64,
+    raw_context: Option<&str>,
+    search: Option<&str>,
+) -> Result<Option<GraphqlRecipientsResult>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let root = inbox_store::find_account(pool, call.ctx.domain_root_account.id)
+        .await?
+        .ok_or(Fallback("graphql: root account row"))?;
+    let can_add_pronouns = Settings::parse(root.settings.as_deref()).truthy("can_add_pronouns");
+
+    let raw_ctx = raw_context.filter(|s| !s.is_empty());
+    let mut valid_context_str: Option<String> = None;
+    let mut loaded_context: Option<(String, i64)> = None;
+    if let Some(ctx_str) = raw_ctx {
+        if let Some(parsed) = parse_context_recipient(ctx_str) {
+            let exists = match parsed.kind.as_str() {
+                "course" => inbox_store::find_course(pool, parsed.id).await?.is_some(),
+                "section" => inbox_store::find_section(pool, parsed.id).await?.is_some(),
+                "group" | "differentiation_tag" => {
+                    inbox_store::find_group(pool, parsed.id).await?.is_some()
+                }
+                "discussion_topic" => {
+                    return Err(Fallback("graphql: discussion_topic recipient search"));
+                }
+                _ => false,
+            };
+            if exists {
+                valid_context_str = Some(ctx_str.to_string());
+                loaded_context = Some((parsed.kind, parsed.id));
+            } else {
+                return Ok(None);
+            }
+        }
+    }
+
+    let mut extra_courses = Vec::new();
+    let mut extra_groups = Vec::new();
+    if let Some((ref k, id)) = loaded_context {
+        match k.as_str() {
+            "course" => extra_courses.push(id),
+            "section" => {
+                if let Some(sec) = inbox_store::find_section(pool, id).await? {
+                    extra_courses.push(sec.course_id);
+                }
+            }
+            "group" | "differentiation_tag" => {
+                extra_groups.push(id);
+                if let Some(g) = inbox_store::find_group(pool, id).await? {
+                    if g.context_type == "Course" {
+                        extra_courses.push(g.context_id);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut ab = AddressBook::load(call, me, &extra_courses, &extra_groups).await?;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("graphql: no site admin"))?
+        .id;
+    let fenv = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(root.id),
+        local: call.ctx.app.test_mode,
+    };
+    let root_target = Target::load(&fenv, ContextRef::Account(root.id))
+        .await?
+        .ok_or(Fallback("graphql: root flag target"))?;
+    let restrict_student_access = fenv
+        .feature_enabled(&root_target, "restrict_student_access")
+        .await?;
+    let has_student_enrollment = ab.my_enrollments.iter().any(|e| {
+        matches!(e.kind.as_str(), "StudentEnrollment" | "StudentViewEnrollment")
+            && !matches!(e.workflow_state.as_str(), "rejected" | "inactive" | "deleted")
+    });
+    let restrict_to_teachers = restrict_student_access && has_student_enrollment;
+
+    let requested_perms = vec!["send_messages".to_string(), "send_messages_all".to_string()];
+    let loaded_contexts =
+        load_all_contexts(call, pool, &ab, &loaded_context, &requested_perms, site_admin).await?;
+
+    let mut skip_users = false;
+    let empty_excl: HashSet<String> = HashSet::new();
+    let contexts = build_matching_contexts(
+        pool,
+        &mut ab,
+        &loaded_contexts,
+        valid_context_str.as_deref(),
+        search,
+        &["course", "section", "group"],
+        &empty_excl,
+        true,
+        false,
+        true,
+        false,
+        restrict_to_teachers,
+        &call.origin,
+        &mut skip_users,
+    )
+    .await?;
+
+    let users = if !skip_users {
+        if let Some(ref ctx_str) = valid_context_str {
+            let admin_ctx = is_admin_in_context(call, pool, me, &loaded_context, site_admin).await?;
+            let all_in_ctx = ab
+                .users_in_context(pool, ctx_str, admin_ctx, false, true, restrict_to_teachers)
+                .await?;
+            all_in_ctx
+                .into_iter()
+                .filter(|e| user_matches_search(&e.user, search))
+                .collect()
+        } else {
+            ab.search_all_users(
+                pool,
+                search,
+                &HashSet::new(),
+                true,
+                false,
+                restrict_to_teachers,
+            )
+            .await?
+        }
+    } else {
+        vec![]
+    };
+
+    let send_messages_all = match &loaded_context {
+        None => false,
+        Some((k, id)) if k == "course" => loaded_contexts
+            .courses
+            .get(id)
+            .is_some_and(|c| c.permissions.contains_key("send_messages_all")),
+        Some((k, id)) if k == "section" => loaded_contexts
+            .sections
+            .get(id)
+            .and_then(|s| s.parent_course)
+            .and_then(|cid| loaded_contexts.courses.get(&cid))
+            .is_some_and(|c| c.permissions.contains_key("send_messages_all")),
+        Some((k, id)) if k == "group" || k == "differentiation_tag" => loaded_contexts
+            .groups
+            .get(id)
+            .or_else(|| loaded_contexts.diff_tags.get(id))
+            .and_then(|g| g.parent_course)
+            .and_then(|cid| loaded_contexts.courses.get(&cid))
+            .is_some_and(|c| c.permissions.contains_key("send_messages_all")),
+        _ => false,
+    };
+
+    Ok(Some(GraphqlRecipientsResult {
+        send_messages_all,
+        contexts,
+        users,
+        can_add_pronouns,
+        root,
+    }))
+}
+
+/// `UserType#total_recipients(context:)` matching `normalize_recipients(recipients: context, context_code: context)&.count || 0`.
+pub(crate) async fn total_recipients_for_graphql(
+    call: &Call,
+    me: i64,
+    context: Option<&str>,
+) -> Result<i64, Fallback> {
+    let Some(ctx_str) = context.filter(|s| !s.is_empty()) else {
+        return Ok(0);
+    };
+    if ctx_str.contains(',') || ctx_str.starts_with("uuid:") {
+        return Err(Fallback("graphql: GetTotalRecipients multi/uuid context"));
+    }
+    let Some(parsed) = parse_context_recipient(ctx_str) else {
+        return Err(Fallback("graphql: GetTotalRecipients non-context recipient"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let mut extra_courses = Vec::new();
+    let mut extra_groups = Vec::new();
+    match parsed.kind.as_str() {
+        "course" => {
+            if inbox_store::find_course(pool, parsed.id).await?.is_none() {
+                return Err(Fallback("graphql: GetTotalRecipients missing course"));
+            }
+            extra_courses.push(parsed.id);
+        }
+        "section" => {
+            let Some(sec) = inbox_store::find_section(pool, parsed.id).await? else {
+                return Err(Fallback("graphql: GetTotalRecipients missing section"));
+            };
+            extra_courses.push(sec.course_id);
+        }
+        "group" | "differentiation_tag" => {
+            let Some(g) = inbox_store::find_group(pool, parsed.id).await? else {
+                return Err(Fallback("graphql: GetTotalRecipients missing group"));
+            };
+            if g.non_collaborative {
+                return Err(Fallback("graphql: GetTotalRecipients differentiation tag"));
+            }
+            extra_groups.push(parsed.id);
+            if g.context_type == "Course" {
+                extra_courses.push(g.context_id);
+            }
+        }
+        _ => return Err(Fallback("graphql: GetTotalRecipients unsupported context")),
+    }
+    let mut ab = AddressBook::load(call, me, &extra_courses, &extra_groups).await?;
+    let users = ab
+        .users_in_context(pool, ctx_str, false, false, true, false)
+        .await?;
+    let mut ids: HashSet<i64> = users.into_iter().map(|u| u.user.id).collect();
+    if !(ids.len() == 1 && ids.contains(&me)) {
+        ids.remove(&me);
+    }
+    Ok(ids.len() as i64)
+}

@@ -2,7 +2,7 @@
 //! `ConversationsController` (all actions except `unread_count`, which `chrome` owns)
 //! and `SearchController` (`recipients` and `all_courses`).
 
-mod address_book;
+pub(crate) mod address_book;
 mod conversations;
 mod page;
 mod serialize;
