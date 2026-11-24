@@ -105,6 +105,8 @@ pub struct Rows {
     /// Courses with an active course-level grading period group.
     pub grading_period_courses: HashSet<i64>,
     pub viewer_nicknames: bool,
+    /// Grading standards referenced by loaded courses or accounts.
+    pub grading_standards: HashMap<i64, canvas_db::grading_config_rows::Standard>,
 }
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
@@ -224,6 +226,23 @@ impl Rows {
             let settings = Settings::parse(c.settings.as_deref());
             rows.courses.insert(c.id, Course { row: c, settings });
         }
+        let std_ids = uniq(
+            rows.courses
+                .values()
+                .filter_map(|c| c.row.grading_standard_id)
+                .chain(rows.accounts.values().filter_map(|a| a.row.grading_standard_id))
+                .filter(|&id| id > 0),
+        );
+        if !std_ids.is_empty() {
+            for s in canvas_db::grading_config_rows::standards(
+                pool,
+                &canvas_db::grading_config_rows::Scope::Ids(std_ids),
+            )
+            .await?
+            {
+                rows.grading_standards.insert(s.id, s);
+            }
+        }
         if need.section_counts {
             let counts = db::section_counts(pool, &section_ids).await?;
             rows.section_counts = counts.into_iter().map(|(id, t, u)| (id, (t, u))).collect();
@@ -291,6 +310,103 @@ impl View<'_> {
 
     fn url(&self, path: &str) -> Value {
         Value::String(format!("{}{path}", self.origin))
+    }
+
+    /// `Course#concluded?` via policy facts (works without `Need::course_json`).
+    pub(crate) fn course_is_concluded(&self, id: i64) -> bool {
+        let c = &self.p.facts.courses[&CourseId(id)];
+        if c.state == canvas_policy::facts::CourseState::Completed {
+            return true;
+        }
+        let end = match c.conclude_at {
+            Some(at) if c.restrict_to_dates => Some(at),
+            _ => c
+                .term
+                .and_then(|t| self.p.facts.terms.get(&t).and_then(|term| term.end_at)),
+        };
+        end.is_some_and(|end| end < self.p.now())
+    }
+
+    /// `Account#default_grading_standard`: first account in chain with a
+    /// `grading_standard_id`, resolved to its `Standard` row if present.
+    fn account_default_grading_standard(
+        &self,
+        account_id: i64,
+    ) -> Option<&canvas_db::grading_config_rows::Standard> {
+        let gid = self
+            .chain(account_id)
+            .into_iter()
+            .find_map(|a| self.account(a).row.grading_standard_id)?;
+        if gid <= 0 {
+            return None;
+        }
+        self.rows.grading_standards.get(&gid)
+    }
+
+    /// `Course#default_grading_standard`.
+    pub(crate) fn course_default_grading_standard(
+        &self,
+        course_id: i64,
+    ) -> Option<&canvas_db::grading_config_rows::Standard> {
+        let course = self.course(course_id);
+        match course.row.grading_standard_id {
+            Some(gid) if gid > 0 => self.rows.grading_standards.get(&gid),
+            Some(_) => None,
+            None => {
+                if self.course_is_concluded(course_id) {
+                    None
+                } else {
+                    self.account_default_grading_standard(course.row.account_id)
+                }
+            }
+        }
+    }
+
+    /// `Course#grading_standard_enabled?`.
+    pub(crate) fn course_grading_standard_enabled(&self, course_id: i64) -> bool {
+        let course = self.course(course_id);
+        course.row.grading_standard_id.is_some()
+            || self.account_default_grading_standard(course.row.account_id).is_some()
+    }
+
+    /// `Course#score_to_grade(score)` (assuming `restrict_quantitative_data?` is false).
+    pub(crate) fn course_score_to_grade(
+        &self,
+        course_id: i64,
+        score: Option<f64>,
+    ) -> Result<Value, Unported> {
+        let Some(score) = score else {
+            return Ok(Value::Null);
+        };
+        if !self.course_grading_standard_enabled(course_id) {
+            return Ok(Value::Null);
+        }
+        let grade = match self.course_default_grading_standard(course_id) {
+            Some(std) => {
+                let data = canvas_db::grading_config_rows::parse_standard_data(
+                    std.data.as_deref(),
+                    std.version,
+                )
+                .ok_or(Unported("score_to_grade with unparseable grading standard"))?;
+                canvas_db::grading_config_rows::score_to_grade(
+                    &data,
+                    std.points_based,
+                    std.scaling_factor,
+                    score,
+                )
+            }
+            None => {
+                let def: Vec<(String, f64)> = canvas_db::grading_config_rows::DEFAULT_GRADING_SCHEME
+                    .iter()
+                    .map(|(n, v)| ((*n).to_string(), *v))
+                    .collect();
+                canvas_db::grading_config_rows::score_to_grade(&def, false, 1.0, score)
+            }
+        };
+        match grade {
+            Some(g) => Ok(Value::String(g)),
+            None => Err(Unported("score_to_grade empty grading standard")),
+        }
     }
 }
 

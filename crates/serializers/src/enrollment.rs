@@ -182,10 +182,15 @@ impl View<'_> {
             return Ok(grades);
         }
         let course = self.course(e.course_id);
+        let fgo_setting = course
+            .settings
+            .get("allow_final_grade_override")
+            .and_then(|v| v.as_str())
+            == Some("true");
         let allow_override = match final_grade_override_enabled {
-            Some(flag_on) => flag_on && course.settings.truthy("allow_final_grade_override"),
+            Some(flag_on) => flag_on && fgo_setting,
             None => {
-                if course.settings.truthy("allow_final_grade_override") {
+                if fgo_setting {
                     return Err(Unported("final grade override"));
                 }
                 false
@@ -193,15 +198,7 @@ impl View<'_> {
         };
         let score = self.rows.scores.get(&e.id);
         let ov_score = if allow_override { score.and_then(|s| s.override_score) } else { None };
-        let standard = course.row.grading_standard_id.is_some()
-            || self.chain(course.row.account_id).iter().any(|a| self.account(*a).row.grading_standard_id.is_some());
-        // `score_to_grade`: nil with no grading standard
-        let grade = |s: Option<f64>| -> Result<Value, Unported> {
-            match s {
-                Some(_) if standard => Err(Unported("score_to_grade with a grading standard")),
-                _ => Ok(Value::Null),
-            }
-        };
+        let grade = |s: Option<f64>| self.course_score_to_grade(e.course_id, s);
         let num = |f: fn(&canvas_db::serializer_rows::Score) -> Option<f64>| opt(score.and_then(f));
         let current_points = has(includes, "current_points");
         if current_points {
@@ -210,10 +207,12 @@ impl View<'_> {
         let (current, fin) = (score.and_then(|s| s.current_score), score.and_then(|s| s.final_score));
         if self.course_can(e.course_id, "manage_grades") || self.course_can(e.course_id, "view_all_grades") {
             let (ucur, ufin) = (score.and_then(|s| s.unposted_current_score), score.and_then(|s| s.unposted_final_score));
-            let ov_grade = if ov_score.is_some() && standard {
-                return Err(Unported("score_to_grade with a grading standard"));
-            } else {
-                None::<String>
+            let ov_grade = match ov_score {
+                Some(s) => match self.course_score_to_grade(e.course_id, Some(s))? {
+                    Value::String(g) if !g.is_empty() => Some(g),
+                    _ => None,
+                },
+                None => None,
             };
             grades.insert("current_grade".into(), grade(current)?);
             grades.insert("current_score".into(), opt(current));

@@ -369,20 +369,25 @@ impl View<'_> {
             );
         }
         if has_i("grading_scheme") {
-            let own = course.row.grading_standard_id.is_some_and(|g| g != 0);
-            let inherited = course.row.grading_standard_id.is_none()
-                && !self.course_concluded(id)
-                && self
-                    .chain(account)
-                    .iter()
-                    .any(|a| self.account(*a).row.grading_standard_id.is_some());
-            if own || inherited {
-                return Err(Unported("grading_scheme with a grading standard"));
+            match self.course_default_grading_standard(id) {
+                Some(std) => {
+                    let parsed = canvas_db::grading_config_rows::parse_standard_data(
+                        std.data.as_deref(),
+                        std.version,
+                    )
+                    .ok_or(Unported("grading_scheme with a grading standard"))?;
+                    let data: Vec<Value> = parsed.iter().map(|(n, v)| json!([n, v])).collect();
+                    json.insert("grading_scheme".into(), data.into());
+                    json.insert("points_based_grading_scheme".into(), std.points_based.into());
+                    json.insert("scaling_factor".into(), std.scaling_factor.into());
+                }
+                None => {
+                    let data: Vec<Value> = DEFAULT_GRADING_SCHEME.iter().map(|(n, v)| json!([n, v])).collect();
+                    json.insert("grading_scheme".into(), data.into());
+                    json.insert("points_based_grading_scheme".into(), false.into());
+                    json.insert("scaling_factor".into(), 1.0.into());
+                }
             }
-            let data: Vec<Value> = DEFAULT_GRADING_SCHEME.iter().map(|(n, v)| json!([n, v])).collect();
-            json.insert("grading_scheme".into(), data.into());
-            json.insert("points_based_grading_scheme".into(), false.into());
-            json.insert("scaling_factor".into(), 1.0.into());
         }
         if has_i("restrict_quantitative_data") {
             if bool_setting(s, "restrict_quantitative_data", false)? {
@@ -557,22 +562,19 @@ impl View<'_> {
     /// `CourseJson#total_scores`, with no grading periods.
     fn total_scores(&self, e: &Enrollment, period_scores: bool, m: &mut Map<String, Value>) -> Result<(), Unported> {
         let course = self.course(e.course_id);
-        if course.settings.truthy("allow_final_grade_override") {
+        if course
+            .settings
+            .get("allow_final_grade_override")
+            .and_then(|v| v.as_str())
+            == Some("true")
+        {
             return Err(Unported("final grade override"));
         }
         if bool_setting(&course.settings, "restrict_quantitative_data", false)? {
             return Err(Unported("restrict_quantitative_data on"));
         }
-        let standard = course.row.grading_standard_id.is_some()
-            || self
-                .chain(course.row.account_id)
-                .iter()
-                .any(|a| self.account(*a).row.grading_standard_id.is_some());
         let score = self.rows.scores.get(&e.id);
-        let grade = |s: Option<f64>| match s {
-            Some(_) if standard => Err(Unported("score_to_grade with a grading standard")),
-            _ => Ok(Value::Null),
-        };
+        let grade = |s: Option<f64>| self.course_score_to_grade(e.course_id, s);
         let field = |f: fn(&canvas_db::serializer_rows::Score) -> Option<f64>| score.and_then(f);
         let (cur, fin) = (field(|s| s.current_score), field(|s| s.final_score));
         let admin = self.course_can(e.course_id, "manage_grades") || self.course_can(e.course_id, "view_all_grades");

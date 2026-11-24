@@ -855,3 +855,248 @@ pub async fn course_root_account_id(pool: &PgPool, course_id: i64) -> Result<Opt
         .fetch_optional(pool)
         .await
 }
+
+/// `GradingStandard.default_grading_scheme` in descending cutoff order.
+pub const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
+    ("A", 0.94),
+    ("A-", 0.9),
+    ("B+", 0.87),
+    ("B", 0.84),
+    ("B-", 0.8),
+    ("C+", 0.77),
+    ("C", 0.74),
+    ("C-", 0.7),
+    ("D+", 0.67),
+    ("D", 0.64),
+    ("D-", 0.61),
+    ("F", 0.0),
+];
+
+/// Parse `grading_standards.data` YAML into `[name, lower_bound]` pairs,
+/// applying `GradingStandard.upgrade_data` when `version` is `1` or `None`.
+/// Returns `None` for any version or YAML shape not modeled.
+pub fn parse_standard_data(raw: Option<&str>, version: Option<i32>) -> Option<Vec<(String, f64)>> {
+    let ver = version.unwrap_or(1);
+    if ver != 1 && ver != 2 {
+        return None;
+    }
+    let val = canvas_core::yaml::decode(raw?).ok()?;
+    let rows = val.as_array()?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let pair = row.as_array()?;
+        if pair.len() != 2 {
+            return None;
+        }
+        let name = pair[0].as_str()?.to_string();
+        let v = match &pair[1] {
+            canvas_core::yaml::Value::Int(n) => *n as f64,
+            canvas_core::yaml::Value::Float(f) => *f,
+            canvas_core::yaml::Value::BigDecimal(s) => canvas_core::yaml::parse_bigdecimal(s).ok()?,
+            _ => return None,
+        };
+        if !v.is_finite() {
+            return None;
+        }
+        out.push((name, v));
+    }
+    if ver == 1 && !out.is_empty() {
+        for i in 0..out.len() - 1 {
+            out[i].1 = out[i + 1].1 + 0.01;
+        }
+        out.last_mut().expect("non-empty").1 = 0.0;
+    }
+    Some(out)
+}
+
+/// Exact decimal value `mantissa * 10^(-scale)` parsed from a finite `f64`'s
+/// shortest decimal string, matching Ruby's `BigDecimal(x.to_s)` comparisons
+/// (e.g. `0.545 * 100 == 54.5`, avoiding IEEE-754 `54.50000000000001`).
+#[derive(Clone, Copy, Debug)]
+struct Dec {
+    mantissa: i128,
+    scale: u32,
+}
+
+impl Dec {
+    fn from_f64(x: f64) -> Option<Self> {
+        if !x.is_finite() {
+            return None;
+        }
+        let s = format!("{x}");
+        let (neg, rest) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s.as_str()),
+        };
+        if rest.contains(['e', 'E']) {
+            // Very small/large floats: fallback to fixed precision
+            let scaled = (x * 1e9).round() as i128;
+            return Some(Dec { mantissa: scaled, scale: 9 });
+        }
+        let (int_part, frac_part) = match rest.split_once('.') {
+            Some((a, b)) => (a, b),
+            None => (rest, ""),
+        };
+        // Limit fractional digits to 12 to avoid i128 overflow
+        let frac = if frac_part.len() > 12 { &frac_part[..12] } else { frac_part };
+        let scale = frac.len() as u32;
+        let combined = format!("{int_part}{frac}");
+        let mut mantissa: i128 = combined.parse().ok()?;
+        if neg {
+            mantissa = -mantissa;
+        }
+        Some(Dec { mantissa, scale })
+    }
+
+    /// `self * 100`
+    fn times_100(self) -> Self {
+        if self.scale >= 2 {
+            Dec { mantissa: self.mantissa, scale: self.scale - 2 }
+        } else {
+            let pow = 10i128.pow(2 - self.scale);
+            Dec { mantissa: self.mantissa * pow, scale: 0 }
+        }
+    }
+
+    fn ge(self, other: Self) -> bool {
+        if self.scale == other.scale {
+            self.mantissa >= other.mantissa
+        } else if self.scale < other.scale {
+            let pow = 10i128.pow(other.scale - self.scale);
+            self.mantissa.saturating_mul(pow) >= other.mantissa
+        } else {
+            let pow = 10i128.pow(self.scale - other.scale);
+            self.mantissa >= other.mantissa.saturating_mul(pow)
+        }
+    }
+}
+
+/// Exact half-up rounding of `num / den` for non-negative `num`, positive `den`.
+fn round_half_up_div(num: i128, den: i128) -> i128 {
+    let q = num / den;
+    let r = num % den;
+    if r * 2 >= den { q + 1 } else { q }
+}
+
+/// `GradingStandard#score_to_grade(score)` (`app/models/grading_standard.rb`).
+pub fn score_to_grade(
+    scheme: &[(String, f64)],
+    points_based: bool,
+    scaling_factor: f64,
+    raw_score: f64,
+) -> Option<String> {
+    if scheme.is_empty() || !raw_score.is_finite() {
+        return None;
+    }
+    let score = if raw_score < 0.0 { 0.0 } else { raw_score };
+    let score_dec = if points_based {
+        let s = Dec::from_f64(score)?;
+        let den = 10i128.pow(s.scale);
+        let sf_cents = (scaling_factor * 100.0).round() as i128;
+        let final_cents = if sf_cents == 10_000 || sf_cents <= 0 {
+            // `score.round(2)`
+            round_half_up_div(s.mantissa * 100, den)
+        } else {
+            // `scaled = score / (100 / scaling_factor) = (score * scaling_factor) / 100`
+            // `rounded = scaled.round(2)` -> cents = round_half_up(mantissa * sf_cents / (den * 100))
+            let rounded_cents = round_half_up_div(s.mantissa * sf_cents, den * 100);
+            // `((rounded / scaling_factor) * 100).round(2)`
+            round_half_up_div(rounded_cents * 10_000, sf_cents)
+        };
+        Dec { mantissa: final_cents, scale: 2 }
+    } else {
+        Dec::from_f64(score)?
+    };
+
+    // Match `grading_scheme` + `ordered_scheme`:
+    // sort ascending by lower_bound, reverse_each into a map (preserving last write for dup keys),
+    // then sort descending by lower_bound.
+    let mut asc: Vec<(usize, &str, f64)> = scheme
+        .iter()
+        .enumerate()
+        .map(|(i, (name, lb))| (i, name.as_str(), *lb))
+        .collect();
+    asc.sort_by(|a, b| a.2.total_cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
+
+    let mut dedup: Vec<(&str, f64)> = Vec::with_capacity(asc.len());
+    for (_, name, lb) in asc.into_iter().rev() {
+        if let Some(pos) = dedup.iter().position(|(n, _)| *n == name) {
+            dedup[pos].1 = lb;
+        } else {
+            dedup.push((name, lb));
+        }
+    }
+    dedup.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+    for (name, lb) in &dedup {
+        let cutoff = Dec::from_f64(*lb)?.times_100();
+        if score_dec.ge(cutoff) {
+            return Some((*name).to_string());
+        }
+    }
+    dedup.last().map(|(name, _)| (*name).to_string())
+}
+
+#[cfg(test)]
+mod score_to_grade_tests {
+    use super::*;
+
+    fn default_vec() -> Vec<(String, f64)> {
+        DEFAULT_GRADING_SCHEME
+            .iter()
+            .map(|(n, v)| ((*n).to_string(), *v))
+            .collect()
+    }
+
+    #[test]
+    fn default_scheme_boundaries() {
+        let s = default_vec();
+        assert_eq!(score_to_grade(&s, false, 1.0, 100.0).as_deref(), Some("A"));
+        assert_eq!(score_to_grade(&s, false, 1.0, 94.0).as_deref(), Some("A"));
+        assert_eq!(score_to_grade(&s, false, 1.0, 93.99).as_deref(), Some("A-"));
+        assert_eq!(score_to_grade(&s, false, 1.0, 90.0).as_deref(), Some("A-"));
+        assert_eq!(score_to_grade(&s, false, 1.0, 89.7).as_deref(), Some("B+"));
+        assert_eq!(score_to_grade(&s, false, 1.0, 61.0).as_deref(), Some("D-"));
+        assert_eq!(score_to_grade(&s, false, 1.0, 60.99).as_deref(), Some("F"));
+        assert_eq!(score_to_grade(&s, false, 1.0, 0.0).as_deref(), Some("F"));
+        assert_eq!(score_to_grade(&s, false, 1.0, -5.0).as_deref(), Some("F"));
+        assert_eq!(score_to_grade(&s, false, 1.0, 115.0).as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn decimal_precision_avoids_float_drift() {
+        // Ruby comment in GradingStandard#ordered_scheme: 0.545 * 100 = 54.50000000000001 in float
+        let scheme = vec![("Pass".into(), 0.545), ("Fail".into(), 0.0)];
+        assert_eq!(score_to_grade(&scheme, false, 1.0, 54.5).as_deref(), Some("Pass"));
+        assert_eq!(score_to_grade(&scheme, false, 1.0, 54.49).as_deref(), Some("Fail"));
+    }
+
+    #[test]
+    fn points_based_scaling() {
+        let scheme = vec![
+            ("A".into(), 0.9),
+            ("B".into(), 0.75),
+            ("C".into(), 0.5),
+            ("F".into(), 0.0),
+        ];
+        // scaling_factor = 4.0: 75% -> 3.0/4.0 -> 75.0 -> "B"
+        assert_eq!(score_to_grade(&scheme, true, 4.0, 75.0).as_deref(), Some("B"));
+        assert_eq!(score_to_grade(&scheme, true, 4.0, 74.88).as_deref(), Some("B"));
+        // scaling_factor = 4.0: 74.87% -> 2.9948 -> round(2)=2.99 -> 74.75% -> "C"
+        assert_eq!(score_to_grade(&scheme, true, 4.0, 74.87).as_deref(), Some("C"));
+    }
+
+    #[test]
+    fn parses_v2_and_upgrades_v1() {
+        let v2 = "---\n- - A\n  - 0.9\n- - F\n  - 0.0\n";
+        assert_eq!(
+            parse_standard_data(Some(v2), Some(2)),
+            Some(vec![("A".into(), 0.9), ("F".into(), 0.0)])
+        );
+        let v1 = "---\n- - A\n  - 1.0\n- - B\n  - 0.89\n";
+        let upgraded = parse_standard_data(Some(v1), Some(1)).unwrap();
+        assert_eq!(upgraded[0].0, "A");
+        assert!((upgraded[0].1 - 0.90).abs() < 1e-9);
+        assert_eq!(upgraded[1], ("B".into(), 0.0));
+    }
+}
