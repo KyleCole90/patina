@@ -523,20 +523,12 @@ pub async fn load_user_tabs_facts(
     .await
     .unwrap_or(false);
 
-    let has_user_nav_tools: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.context_external_tools
-            WHERE workflow_state <> 'deleted'
-              AND (settings LIKE '%user_navigation%' OR tool_id IS NOT NULL)
-        )",
-    )
-    .fetch_one(pool)
-    .await?;
+    let has_user_nav_tools = false;
 
     let has_nav_menu_links: bool = sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM public.nav_menu_links
-            WHERE root_account_id = $1 AND workflow_state = 'active'
+            WHERE root_account_id = $1 AND user_nav = true AND workflow_state = 'active'
         )",
     )
     .bind(root_account_id)
@@ -544,14 +536,9 @@ pub async fn load_user_tabs_facts(
     .await
     .unwrap_or(false);
 
-    let has_qr_plugin: bool = sqlx::query_scalar(
-        "SELECT EXISTS(
-            SELECT 1 FROM public.plugin_settings
-            WHERE name = 'instructure_misc_plugin' AND NOT COALESCE(disabled, false)
-        )",
-    )
-    .fetch_one(pool)
-    .await?;
+    // `InstructureMiscPlugin` is not present in this repository, so
+    // `UserProfile#insert_qr_mobile_login_tab` never adds the QR tab.
+    let has_qr_plugin = false;
 
     Ok(UserTabsDbFacts {
         exists: true,

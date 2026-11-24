@@ -134,12 +134,20 @@ async fn user_tabs_action(
         }
     }
 
-    if facts.has_user_nav_tools || facts.has_nav_menu_links || facts.has_qr_plugin {
-        return Err(Fallback("user tabs LTI/nav_menu_links/QR plugin"));
+    let root_id = call.ctx.domain_root_account.id;
+    if facts.has_nav_menu_links
+        && flag_enabled(&call, ContextRef::Account(root_id), "nav_menu_links").await?
+    {
+        return Err(Fallback("user tabs nav_menu_links"));
     }
 
-    let root_id = call.ctx.domain_root_account.id;
     let root_chain = cdb::account_chain(pool, root_id).await?;
+    let chain_ids: Vec<i64> = root_chain.iter().map(|a| a.id).collect();
+    let user_tools = load_tool_tabs(pool, "user_navigation", "Account", &chain_ids).await?;
+    if user_tools.iter().any(|t| t.visibility.as_deref() == Some("admins")) {
+        return Err(Fallback("user tabs admin LTI tool"));
+    }
+
     let root_settings = Settings::parse(root_chain.first().and_then(|a| a.settings.as_deref()));
 
     let enable_profiles = bool_setting(&root_settings, "enable_profiles", false)?;
@@ -173,6 +181,24 @@ async fn user_tabs_action(
     }
     if facts.has_non_student_enrollment || facts.has_account_membership {
         tabs.push(Tab::link(8, "Shared Content", "content_shares", "/profile/content_shares"));
+    }
+    for t in user_tools {
+        let href = if t.blank {
+            format!("/users/{target_uid}/external_tools/{}?display=borderless", t.tool_id)
+        } else {
+            format!("/users/{target_uid}/external_tools/{}", t.tool_id)
+        };
+        tabs.push(Tab {
+            id: TabId::Tool(t.tool_id),
+            label: t.label,
+            css_class: format!("context_external_tool_{}", t.tool_id),
+            href,
+            target: t.blank.then(|| "_blank".to_string()),
+            visibility: t.visibility,
+            external: true,
+            hidden: t.hidden,
+            unused: false,
+        });
     }
     if facts.fake_student {
         tabs.truncate(2);
@@ -698,7 +724,9 @@ async fn load_tool_tabs(
         let Some(pl) = doc.get(placement) else {
             continue;
         };
-        if pl.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        if pl.get("enabled").and_then(|v| v.as_bool()) == Some(false)
+            || pl.get("enabled").and_then(|v| v.as_str()) == Some("false")
+        {
             continue;
         }
         if pl.get("labels").is_some()
@@ -800,17 +828,21 @@ fn tab_to_json(
     m.insert("type".into(), json!(if tab.external { "external" } else { "internal" }));
     if tab.external {
         if let TabId::Tool(tool_id) = tab.id {
-            let launch_type = if ctx_plural == "accounts" {
-                "account_navigation"
+            if ctx_plural == "users" {
+                m.insert("url".into(), Value::Null);
             } else {
-                "course_navigation"
-            };
-            m.insert(
-                "url".into(),
-                json!(format!(
-                    "{req_origin}/api/v1/{ctx_plural}/{ctx_id}/external_tools/sessionless_launch?id={tool_id}&launch_type={launch_type}"
-                )),
-            );
+                let launch_type = if ctx_plural == "accounts" {
+                    "account_navigation"
+                } else {
+                    "course_navigation"
+                };
+                m.insert(
+                    "url".into(),
+                    json!(format!(
+                        "{req_origin}/api/v1/{ctx_plural}/{ctx_id}/external_tools/sessionless_launch?id={tool_id}&launch_type={launch_type}"
+                    )),
+                );
+            }
         }
     }
     Value::Object(m)
