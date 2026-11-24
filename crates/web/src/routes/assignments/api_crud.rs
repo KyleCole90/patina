@@ -96,9 +96,6 @@ async fn show_action(
         .login
         .as_ref()
         .is_some_and(|l| matches!(l.source, Source::Token(_)));
-    if token {
-        return Err(Fallback("log_api_asset_access on a token request"));
-    }
 
     let pool = call.ctx.app.db.default_pool();
     if store::find_active_assignment_id(pool, course.id, asg_id).await?.is_none() {
@@ -258,7 +255,32 @@ async fn show_action(
         .await??;
 
     match outcome {
-        Ok(body) => Ok(call.json(body)),
+        Ok(body) => {
+            if token {
+                if let Some(uid) = me {
+                    let a_row = rows.assignments.get(&asg_id);
+                    let ag_code = a_row
+                        .and_then(|a| a.assignment_group_id)
+                        .map(|gid| format!("assignment_group_{gid}"))
+                        .unwrap_or_else(|| "unknown".into());
+                    let title = a_row.and_then(|a| a.title.as_deref());
+                    let _ = canvas_db::courses_rows::log_course_asset_access(
+                        pool,
+                        uid,
+                        course.id,
+                        course.root_account_id,
+                        &format!("assignment_{asg_id}"),
+                        "assignments",
+                        &ag_code,
+                        None,
+                        title,
+                        now,
+                    )
+                    .await;
+                }
+            }
+            Ok(call.json(body))
+        }
         Err(()) => Ok(unauthorized(&call)),
     }
 }
@@ -475,9 +497,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("assignment create grading periods"));
     }
-    if store::course_has_student_enrollments(pool, course.id).await? {
-        return Err(Fallback("assignment create SubmissionLifecycleManager"));
-    }
+    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
     if store::any_notifications_exist(pool).await? {
         return Err(Fallback("assignment create broadcast notifications"));
     }
@@ -723,6 +743,19 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         },
     )
     .await?;
+
+    if has_students {
+        super::enqueue_slm_recompute(
+            pool,
+            course.id,
+            vec![new_id],
+            false,
+            me,
+            "rust:assignments_api#create",
+            now,
+        )
+        .await?;
+    }
 
     let body = serialize_assignment(&call, course.id, new_id, true, peer_review_flag).await?;
     Ok(call.enc.render(StatusCode::CREATED, body))
@@ -972,8 +1005,9 @@ async fn update_action(
         existing.assignment_group_id
     };
 
-    // Lifecycle check: if students or submissions exist and a lifecycle-relevant field changed,
-    // delegate to Rails so `SubmissionLifecycleManager` and `recompute_student_scores` run.
+    // Lifecycle check: if graded submissions exist in the course and a lifecycle-relevant
+    // field changed, fall back for synchronous score/grade recalculation; otherwise update
+    // and enqueue SubmissionLifecycleManager + Course#recompute_student_scores Ruby jobs.
     let lifecycle_changed = new_due != existing.due_at
         || new_unlock != existing.unlock_at
         || new_lock != existing.lock_at
@@ -985,8 +1019,9 @@ async fn update_action(
         || new_group_id != existing.assignment_group_id
         || ap.contains_key("omit_from_final_grade")
         || ap.contains_key("hide_in_gradebook");
-    if lifecycle_changed && (has_students || has_subs) {
-        return Err(Fallback("assignment update SubmissionLifecycleManager"));
+    let needs_slm = lifecycle_changed && (has_students || has_subs);
+    if needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
+        return Err(Fallback("assignment update graded submissions score recomputation"));
     }
 
     let new_peer_reviews = ap.get("peer_reviews").map(param_to_bool).unwrap_or(existing.peer_reviews);
@@ -1106,9 +1141,39 @@ async fn update_action(
     )
     .await?;
 
+    if needs_slm {
+        let grade_affecting = new_points != existing.points_possible
+            || new_grading_type != existing.grading_type.as_deref().unwrap_or("points")
+            || new_group_id != existing.assignment_group_id
+            || new_workflow_state != existing.workflow_state
+            || new_omit != existing.omit_from_final_grade;
+        super::enqueue_slm_recompute(
+            pool,
+            course.id,
+            vec![asg_id],
+            grade_affecting,
+            me,
+            "rust:assignments_api#update",
+            now,
+        )
+        .await?;
+        if grade_affecting && has_students {
+            super::enqueue_course_score_recompute(pool, course.id, now).await?;
+        }
+    }
+
     let override_dates = ap.get("override_dates").map(param_to_bool).unwrap_or(true);
     let body = serialize_assignment(&call, course.id, asg_id, override_dates, peer_review_flag).await?;
     Ok(call.json(body))
+}
+
+pub(super) async fn destroy_action_inner(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    destroy_action(call, raw_course, raw_asg, lang).await
 }
 
 async fn destroy_action(
@@ -1157,12 +1222,15 @@ async fn destroy_action(
     }
     if store::assignment_has_any_submissions(pool, asg_id).await?
         || store::assignment_has_submittables_or_tags(pool, asg_id).await?
-        || store::course_has_student_enrollments(pool, course.id).await?
     {
-        return Err(Fallback("assignment destroy cascade or SubmissionLifecycleManager"));
+        return Err(Fallback("assignment destroy cascading submissions or linked items"));
     }
+    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 
     store::soft_delete_assignment(pool, asg_id, existing.assignment_group_id, now).await?;
+    if has_students {
+        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+    }
     let body = serialize_assignment(&call, course.id, asg_id, true, false).await?;
     Ok(call.json(body))
 }

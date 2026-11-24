@@ -7,6 +7,12 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::submissions_rows as sdb;
+use canvas_jobs::progress;
+use canvas_jobs::queue::Strand;
+use canvas_jobs::ruby::{
+    self as ruby_jobs, PerformableMethod, RubyJob, RubyOptions, RubyValue, Target,
+    progress_job_options, progress_process_job, shard_id_from_default,
+};
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
@@ -22,7 +28,7 @@ use super::{
     visible_student_enrollments,
 };
 use crate::AppState;
-use crate::api::{self, ApiError, Call, Fallback, Params};
+use crate::api::{self, ApiError, Call, Fallback, Param, Params};
 use crate::file_store::{self, LocalStore, PreflightOpts};
 use crate::routes::courses::{
     Outcome, accept_language, english, english_context, require_user, unauthorized, view,
@@ -110,73 +116,791 @@ pub(super) async fn web_comment_destroy(
     api::serve_json(app, req, move |call| web_comment_destroy_action(call, id, lang)).await
 }
 
+pub(super) async fn course_bulk_update(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        bulk_update_action(call, Some(course_id), None, None, lang)
+    })
+    .await
+}
+
+pub(super) async fn section_bulk_update(
+    State(app): State<AppState>,
+    Path(section_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        bulk_update_action(call, None, Some(section_id), None, lang)
+    })
+    .await
+}
+
+pub(super) async fn course_asg_bulk_update(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        bulk_update_action(call, Some(course_id), None, Some(assignment_id), lang)
+    })
+    .await
+}
+
+pub(super) async fn section_asg_bulk_update(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        bulk_update_action(call, None, Some(section_id), Some(assignment_id), lang)
+    })
+    .await
+}
+
+pub(super) async fn annotation_notification(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, user_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        annotation_notification_action(call, course_id, assignment_id, user_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn web_submissions_index(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        web_submissions_index_action(call, course_id, assignment_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn web_redo_submission(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        web_redo_submission_action(call, course_id, assignment_id, submission_id, lang)
+    })
+    .await
+}
+
+pub(super) async fn web_resubmit_to_turnitin(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        web_resubmit_to_turnitin_action(call, course_id, assignment_id, submission_id, lang)
+    })
+    .await
+}
+
 // ---------------------------------------------------------------------------
-// Named-reason fallbacks for grading/submission writes that trigger Ruby
-// score recomputation, notifications, or delayed jobs.
+// 0. `submissions_api#bulk_update` (`POST .../submissions/update_grades`)
 // ---------------------------------------------------------------------------
 
-pub(super) async fn update_fallback(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err::<Response, Fallback>(Fallback(
-            "submissions_api#update grading/comment write triggers score recomputation and notifications",
-        ))
-    })
-    .await
+fn param_to_ruby_indifferent(p: &Param) -> RubyValue {
+    match p {
+        Param::Null => RubyValue::Nil,
+        Param::Bool(b) => RubyValue::Bool(*b),
+        Param::Str(s) => RubyValue::Str(s.clone()),
+        Param::Num(s) => {
+            if let Ok(i) = s.parse::<i64>() {
+                RubyValue::Int(i)
+            } else if let Ok(f) = s.parse::<f64>() {
+                RubyValue::Float(f)
+            } else {
+                RubyValue::Str(s.clone())
+            }
+        }
+        Param::List(items) => {
+            RubyValue::Array(items.iter().map(param_to_ruby_indifferent).collect())
+        }
+        Param::Hash(map) => RubyValue::HashWithIndifferentAccess(
+            map.iter()
+                .map(|(k, v)| (RubyValue::Str(k.clone()), param_to_ruby_indifferent(v)))
+                .collect(),
+        ),
+    }
 }
 
-pub(super) async fn update_anonymous_fallback(
-    State(app): State<AppState>,
-    req: Request,
-) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err::<Response, Fallback>(Fallback(
-            "submissions_api#update_anonymous grading write triggers score recomputation and notifications",
-        ))
-    })
+async fn bulk_update_action(
+    call: Call,
+    raw_course: Option<String>,
+    raw_section: Option<String>,
+    raw_asg: Option<String>,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, raw_course.as_deref(), raw_section.as_deref())
+        .await?
+    {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let grade_data_param = match call.params.value("grade_data") {
+        Some(Param::Hash(h)) if !h.is_empty() => h,
+        _ => {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "'grade_data' parameter required" }),
+            )));
+        }
+    };
+
+    // Build outer map: `{ assignment_id => user_grades }`
+    let (raw_asg_keys, ruby_grade_data): (Vec<String>, RubyValue) =
+        if let Some(ref aid_raw) = raw_asg {
+            let aid_clean = super::strip_json_suffix(aid_raw).to_string();
+            let inner = param_to_ruby_indifferent(&Param::Hash(grade_data_param.clone()));
+            let wrapped = RubyValue::HashWithIndifferentAccess(vec![(
+                RubyValue::Str(aid_clean.clone()),
+                inner,
+            )]);
+            (vec![aid_clean], wrapped)
+        } else {
+            let keys: Vec<String> = grade_data_param.keys().cloned().collect();
+            let val = param_to_ruby_indifferent(&Param::Hash(grade_data_param.clone()));
+            (keys, val)
+        };
+
+    // Parse all assignment IDs (bailing on SIS IDs so Rails handles api_find_all SIS lookup).
+    let mut parsed_ids: Vec<(String, i64)> = Vec::with_capacity(raw_asg_keys.len());
+    for raw_key in &raw_asg_keys {
+        let Some(id) = parse_local_id(raw_key)? else {
+            return Err(Fallback("bulk_update non-numeric assignment id"));
+        };
+        parsed_ids.push((raw_key.clone(), id));
+    }
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &CourseworkScope::default(), None).await?;
+    let (can_manage_grades, checkpoints_enabled) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let mg = p.grants(c, Some(UserId(viewer)), "manage_grades");
+            let cp = p.feature_enabled(AccountId(ctx.course.account_id), "discussion_checkpoints");
+            (mg, cp)
+        })
+        .await?;
+
+    let numeric_ids: Vec<i64> = parsed_ids.iter().map(|(_, id)| *id).collect();
+    let found = sdb::find_assignments_for_bulk_update(
+        pool,
+        ctx.course.id,
+        &numeric_ids,
+        checkpoints_enabled,
+    )
+    .await?;
+
+    // Authorization check runs BEFORE leaking which assignment IDs exist/don't exist.
+    let all_published = found.iter().all(|(_, ws)| ws == "published");
+    if !all_published || !can_manage_grades {
+        return Ok(unauthorized(&call));
+    }
+
+    if raw_asg_keys.len() > found.len() {
+        let found_set: std::collections::HashSet<i64> = found.iter().map(|(id, _)| *id).collect();
+        let inactive: Vec<&str> = parsed_ids
+            .iter()
+            .filter(|(_, id)| !found_set.contains(id))
+            .map(|(k, _)| k.as_str())
+            .collect();
+        let msg = format!("Some assignments could not be found: ( {} )", inactive.join(", "));
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": msg }),
+        )));
+    }
+
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+
+    let mut tx = pool.begin().await?;
+    let mut prog = progress::create(
+        &mut tx,
+        "submissions_update",
+        "Course",
+        ctx.course.id,
+        None,
+        now,
+    )
+    .await?;
+    if prog.completion.is_none() {
+        sdb::set_progress_completion_zero(&mut tx, prog.id).await?;
+        prog.completion = Some(0.0);
+    }
+
+    let section_arg = match ctx.section_id {
+        Some(sid) => RubyValue::ActiveRecord {
+            class: "CourseSection".into(),
+            id: sid,
+        },
+        None => RubyValue::Nil,
+    };
+    let mut opts = progress_job_options(shard_id);
+    opts.strand = Strand::N(
+        "submissions_bulk_update".into(),
+        Some(ctx.course.id.to_string()),
+    );
+
+    progress_process_job(
+        &mut tx,
+        &prog,
+        Target::Class("Submission".into()),
+        "process_bulk_update",
+        vec![
+            RubyValue::ActiveRecord {
+                class: "Course".into(),
+                id: ctx.course.id,
+            },
+            section_arg,
+            RubyValue::ActiveRecord {
+                class: "User".into(),
+                id: viewer,
+            },
+            ruby_grade_data,
+        ],
+        vec![],
+        opts,
+        false,
+        now,
+    )
     .await
+    .map_err(|_| Fallback("bulk_update enqueue error"))?;
+    tx.commit().await?;
+
+    Ok(call.json(prog.json(None, &call.origin)))
 }
 
-pub(super) async fn bulk_update_fallback(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err::<Response, Fallback>(Fallback("submissions_api#bulk_update enqueues Ruby delayed job"))
-    })
-    .await
+// ---------------------------------------------------------------------------
+// 0b. `submission_comments_api#annotation_notification`
+// ---------------------------------------------------------------------------
+
+async fn enqueue_delayed_notification(
+    pool: &canvas_db::PgPool,
+    submission_id: i64,
+    notification_id: i64,
+    recipient_keys: Vec<String>,
+    course_meta: &sdb::CourseBroadcastMeta,
+    author_id: i64,
+    author_name: &str,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    if recipient_keys.is_empty() {
+        return Ok(());
+    }
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+    let data = RubyValue::Hash(vec![
+        (
+            RubyValue::Symbol("course_id".into()),
+            RubyValue::Int(course_meta.id),
+        ),
+        (
+            RubyValue::Symbol("course_name".into()),
+            RubyValue::Str(course_meta.name.clone().unwrap_or_default()),
+        ),
+        (
+            RubyValue::Symbol("author_name".into()),
+            RubyValue::Str(author_name.to_string()),
+        ),
+        (
+            RubyValue::Symbol("author_id".into()),
+            RubyValue::Int(author_id),
+        ),
+    ]);
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_class("DelayedNotification", "process")
+            .arg(RubyValue::ActiveRecord {
+                class: "Submission".into(),
+                id: submission_id,
+            })
+            .arg(RubyValue::ActiveRecord {
+                class: "Notification".into(),
+                id: notification_id,
+            })
+            .arg(RubyValue::Array(
+                recipient_keys.into_iter().map(RubyValue::Str).collect(),
+            ))
+            .arg(data),
+    );
+    let opts = RubyOptions {
+        priority: 30,
+        shard_id,
+        ..RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    ruby_jobs::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue annotation DelayedNotification"))?;
+    Ok(())
 }
 
-pub(super) async fn course_create_submission(
-    State(app): State<AppState>,
-    req: Request,
-) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err::<Response, Fallback>(Fallback(
-            "submissions#create submit_homework triggers notifications and score recomputation",
-        ))
-    })
-    .await
+async fn annotation_notification_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    raw_user: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        accounts: vec![AccountId(site_admin)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &CourseworkScope::default(), None).await?;
+    let can_send = perm
+        .ask(|p| p.grants(p.account(AccountId(site_admin)), Some(UserId(viewer)), "send_messages"))
+        .await?;
+    if !can_send {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let Some(raw_author) = call.params.get("author_id") else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(author_id) = parse_local_id(raw_author)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some((_, author_name)) = sdb::find_active_user_name(pool, author_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let target_uid = super::parse_user_id_param(&call, &raw_user)?;
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let target_is_current = all_enrolls.iter().any(|e| {
+        e.user_id == target_uid
+            && !matches!(
+                e.workflow_state.as_str(),
+                "rejected" | "completed" | "deleted" | "inactive"
+            )
+    });
+    if !target_is_current {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let Some(sub) = sdb::find_submission_basic(pool, asg.id, target_uid).await? else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": format!("Couldn't find Submission for user with API id {raw_user}") }),
+        )));
+    };
+
+    if target_uid != author_id {
+        sdb::set_user_preference_bool(pool, target_uid, "unread_submission_annotations", sub.id)
+            .await?;
+    }
+
+    // Compute instructors in charge of `target_uid` (section-aware active teachers/TAs).
+    let mut user_sections: std::collections::HashSet<i64> = all_enrolls
+        .iter()
+        .filter(|e| {
+            e.user_id == target_uid
+                && !matches!(
+                    e.workflow_state.as_str(),
+                    "rejected" | "completed" | "deleted" | "inactive"
+                )
+        })
+        .map(|e| e.course_section_id)
+        .collect();
+    if user_sections.is_empty() {
+        user_sections = all_enrolls
+            .iter()
+            .filter(|e| e.user_id == target_uid && e.workflow_state == "completed")
+            .map(|e| e.course_section_id)
+            .collect();
+    }
+    let instructor_ids: Vec<i64> = all_enrolls
+        .iter()
+        .filter(|e| {
+            matches!(e.kind.as_str(), "TeacherEnrollment" | "TaEnrollment")
+                && matches!(
+                    e.effective_state
+                        .as_deref()
+                        .unwrap_or(e.workflow_state.as_str()),
+                    "active" | "invited" | "creation_pending"
+                )
+                && (!e.limit_privileges_to_course_section
+                    || user_sections.is_empty()
+                    || user_sections.contains(&e.course_section_id))
+        })
+        .map(|e| e.user_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+
+    let author_is_instructor = instructor_ids.contains(&author_id);
+
+    let need = AssignmentNeed {
+        course: Some(ctx.course.id),
+        assignments: vec![asg.id],
+        viewer: Some(viewer),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let asg_row = &rows.assignments[&asg.id];
+    let ek = sub_encryption_key(&call)?.to_string();
+    let jk = sub_jwt_key()?;
+    let (gs2, cw2) = rows.policy_scopes(Some(viewer), domain_root);
+    let mut perm2 = SubPerm::load(&call, &gs2, &cw2, None).await?;
+    let post_manually = perm2
+        .ask(|p| {
+            let v = view(&call, p, &rows.base);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            assignment_post_manually(&av, asg_row)
+        })
+        .await?;
+
+    let course_meta = sdb::course_broadcast_meta(pool, ctx.course.id)
+        .await?
+        .ok_or(Fallback("annotation_notification missing course meta"))?;
+
+    if author_is_instructor {
+        if post_manually && sub.posted_at.is_none() {
+            return Ok(call.json(json!({})));
+        }
+    } else if !instructor_ids.is_empty() {
+        if let Some(notif_id) =
+            sdb::notification_id_by_name(pool, "Annotation Teacher Notification").await?
+        {
+            let keys: Vec<String> = instructor_ids.iter().map(|id| format!("user_{id}")).collect();
+            enqueue_delayed_notification(
+                pool,
+                sub.id,
+                notif_id,
+                keys,
+                &course_meta,
+                author_id,
+                &author_name,
+                now,
+            )
+            .await?;
+        }
+    }
+
+    let target_subs: Vec<(i64, i64)> = if let Some(gid) = sub.group_id {
+        let member_ids = sdb::group_member_user_ids(pool, gid).await?;
+        sdb::submissions_for_assignment_users(pool, asg.id, &member_ids).await?
+    } else {
+        if author_id == target_uid {
+            return Ok(call.json(json!({})));
+        }
+        vec![(sub.id, target_uid)]
+    };
+
+    if let Some(notif_id) = sdb::notification_id_by_name(pool, "Annotation Notification").await? {
+        let author_key = format!("user_{author_id}");
+        for (sid, uid) in target_subs {
+            let mut keys: Vec<String> = all_enrolls
+                .iter()
+                .filter(|e| {
+                    e.kind == "ObserverEnrollment"
+                        && e.workflow_state == "active"
+                        && e.associated_user_id == Some(uid)
+                        && uid != author_id
+                })
+                .map(|e| format!("user_{}", e.user_id))
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let user_key = format!("user_{uid}");
+            if user_key != author_key && !keys.contains(&user_key) {
+                keys.push(user_key);
+            }
+            keys.retain(|k| k != &author_key);
+            enqueue_delayed_notification(
+                pool,
+                sid,
+                notif_id,
+                keys,
+                &course_meta,
+                author_id,
+                &author_name,
+                now,
+            )
+            .await?;
+        }
+    }
+
+    Ok(call.json(json!({})))
 }
 
-pub(super) async fn section_create_submission(
-    State(app): State<AppState>,
-    req: Request,
-) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err::<Response, Fallback>(Fallback(
-            "submissions#create submit_homework triggers notifications and score recomputation",
-        ))
-    })
-    .await
+// ---------------------------------------------------------------------------
+// 0c. `submissions#index` HTML, `submissions#redo_submission`, `submissions#resubmit_to_turnitin`
+// ---------------------------------------------------------------------------
+
+async fn web_submissions_index_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_assignment_action_meta(pool, ctx.course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &CourseworkScope::default(), None).await?;
+    let can_read_grades = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            p.grants(c, me, "view_all_grades")
+                || (asg.workflow_state == "published" && p.grants(c, me, "manage_grades"))
+        })
+        .await?;
+    if !can_read_grades {
+        return Ok(unauthorized(&call));
+    }
+
+    if call.params.get("zip").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("submissions#index zip download"));
+    }
+
+    let loc = format!("{}/courses/{}/assignments/{}", call.origin, ctx.course.id, asg.id);
+    Ok(crate::redirect::found(&loc))
 }
 
-pub(super) async fn annotation_notification_fallback(
-    State(app): State<AppState>,
-    req: Request,
-) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err::<Response, Fallback>(Fallback(
-            "submission_comments_api#annotation_notification sends broadcast notifications",
-        ))
-    })
-    .await
+async fn web_redo_submission_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    raw_sub_user: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
+
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_assignment_action_meta(pool, ctx.course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let target_uid = match get_user_considering_section(&call, &ctx, &raw_sub_user).await? {
+        Ok(u) => u,
+        Err(r) => return Ok(r),
+    };
+    let Some(sub) = sdb::find_submission_basic(pool, asg.id, target_uid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let need = AssignmentNeed {
+        course: Some(ctx.course.id),
+        assignments: vec![asg.id],
+        users: vec![target_uid],
+        viewer: Some(target_uid),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let (mut gscope, cw_scope) = rows.policy_scopes(Some(target_uid), domain_root);
+    gscope.users.push(UserId(viewer));
+    let mut perm = SubPerm::load(&call, &gscope, &cw_scope, None).await?;
+    let ek = sub_encryption_key(&call)?.to_string();
+    let jk = sub_jwt_key()?;
+
+    let (can_reassign, is_locked) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let can_manage = p.grants(c, Some(UserId(viewer)), "manage_grades");
+            let can_r = (asg.final_grader_id.is_none() || asg.final_grader_id == Some(viewer))
+                && can_manage
+                && sub.cached_due_date.is_some();
+            if !can_r {
+                return Ok::<_, canvas_serializers::Unported>((false, false));
+            }
+            let mut v = view(&call, p, &rows.base);
+            v.viewer = Some(target_uid);
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            let locked = av.assignment_lock_info(&rows.assignments[&asg.id])?.is_some();
+            Ok((true, locked))
+        })
+        .await??;
+
+    if !can_reassign {
+        return Ok(unauthorized(&call));
+    }
+    if is_locked {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({
+                "errors": {
+                    "message": "Assignment is locked for student.",
+                    "error_code": "ASSIGNMENT_LOCKED"
+                }
+            }),
+        )));
+    }
+
+    sdb::set_submission_redo_request(pool, sub.id, now).await?;
+    let mut res = Response::new(axum::body::Body::empty());
+    *res.status_mut() = StatusCode::NO_CONTENT;
+    Ok(res)
+}
+
+async fn web_resubmit_to_turnitin_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    raw_sub_user: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    let ctx = match resolve_course_or_section(&call, Some(&raw_course), None).await? {
+        Ok(c) => c,
+        Err(r) => return Ok(r),
+    };
+    if let Some(unauth) = require_user(&call)? {
+        return Ok(unauth);
+    }
+    english_context(&call, &ctx.course).await?;
+
+    let viewer = call.ctx.login.as_ref().unwrap().user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(asg) = sdb::find_assignment_action_meta(pool, ctx.course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let target_uid = match get_user_considering_section(&call, &ctx, &raw_sub_user).await? {
+        Ok(u) => u,
+        Err(r) => return Ok(r),
+    };
+    let Some(sub) = sdb::find_submission_basic(pool, asg.id, target_uid).await? else {
+        let mut res = Response::new(axum::body::Body::empty());
+        *res.status_mut() = StatusCode::BAD_REQUEST;
+        return Ok(res);
+    };
+
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(&call, &gscope, &CourseworkScope::default(), None).await?;
+    let allowed = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let me = Some(UserId(viewer));
+            p.grants(c, me, "manage_grades") || p.grants(c, me, "view_all_grades")
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    if asg.turnitin_enabled.unwrap_or(false)
+        || sub
+            .turnitin_data
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty() && s.trim() != "--- {}")
+    {
+        return Err(Fallback("submissions#resubmit_to_turnitin external turnitin job"));
+    }
+
+    let mut res = Response::new(axum::body::Body::empty());
+    *res.status_mut() = StatusCode::NO_CONTENT;
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------

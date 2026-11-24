@@ -2304,3 +2304,463 @@ pub async fn course_is_blueprint_child(pool: &PgPool, course_id: i64) -> Result<
     .await?;
     Ok(exists)
 }
+
+/// Whether `course_id` has any graded or excused submission whose enrollment score
+/// might be asserted synchronously in test mode after an override or assignment write.
+pub async fn course_has_graded_submissions(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.submissions s \
+           JOIN public.assignments a ON a.id = s.assignment_id \
+           WHERE a.context_id = $1 AND a.context_type = 'Course' \
+             AND a.workflow_state <> 'deleted' \
+             AND s.workflow_state <> 'deleted' \
+             AND (s.score IS NOT NULL OR s.grade IS NOT NULL OR COALESCE(s.excused, false)) \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+// ---------------------------------------------------------------------------
+// HTML pages, web actions, date_details updates & convert_tag_overrides
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AssignmentPageRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub workflow_state: String,
+    pub submission_types: Option<String>,
+    pub quiz_id: Option<i64>,
+    pub discussion_topic_id: Option<i64>,
+    pub moderated_grading: bool,
+    pub anonymous_grading: bool,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub final_grader_id: Option<i64>,
+    pub grader_names_visible_to_final_grader: bool,
+    pub grader_comments_visible_to_graders: bool,
+    pub graders_anonymous_to_graders: bool,
+    pub muted: bool,
+    pub peer_reviews: bool,
+    pub root_account_id: Option<i64>,
+}
+
+pub async fn find_assignment_for_page(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+) -> Result<Option<AssignmentPageRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.title, a.workflow_state, a.submission_types, \
+                (SELECT q.id FROM public.quizzes q WHERE q.assignment_id = a.id AND q.workflow_state <> 'deleted' LIMIT 1) AS quiz_id, \
+                (SELECT dt.id FROM public.discussion_topics dt WHERE dt.assignment_id = a.id AND dt.workflow_state <> 'deleted' LIMIT 1) AS discussion_topic_id, \
+                COALESCE(a.moderated_grading, false) AS moderated_grading, \
+                COALESCE(a.anonymous_grading, false) AS anonymous_grading, \
+                a.grades_published_at, a.final_grader_id, \
+                COALESCE(a.grader_names_visible_to_final_grader, false) AS grader_names_visible_to_final_grader, \
+                COALESCE(a.grader_comments_visible_to_graders, false) AS grader_comments_visible_to_graders, \
+                COALESCE(a.graders_anonymous_to_graders, false) AS graders_anonymous_to_graders, \
+                COALESCE(a.muted, false) AS muted, \
+                COALESCE(a.peer_reviews, false) AS peer_reviews, \
+                a.root_account_id \
+         FROM public.assignments a \
+         WHERE a.id = $1 AND a.context_id = $2 AND a.context_type = 'Course' \
+           AND a.type = 'Assignment'",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct ModerationGraderRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub anonymous_id: String,
+    pub slot_taken: bool,
+    pub user_short_name: Option<String>,
+}
+
+pub async fn moderation_graders_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<ModerationGraderRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT mg.id, mg.user_id, mg.anonymous_id, mg.slot_taken, \
+                COALESCE(u.short_name, u.name) AS user_short_name \
+         FROM public.moderation_graders mg \
+         JOIN public.users u ON u.id = mg.user_id \
+         WHERE mg.assignment_id = $1 \
+         ORDER BY mg.id ASC",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn active_instructor_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 \
+           AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
+           AND workflow_state NOT IN ('inactive', 'completed', 'deleted', 'invited')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_has_active_student_enrollment(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.enrollments \
+           WHERE course_id = $1 AND user_id = $2 \
+             AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+             AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+pub async fn user_is_active_observer(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.enrollments \
+           WHERE course_id = $1 AND user_id = $2 \
+             AND type = 'ObserverEnrollment' \
+             AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+pub async fn course_restrict_quantitative_data(
+    pool: &PgPool,
+    course_id: i64,
+    _account_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let settings: Option<Option<String>> =
+        sqlx::query_scalar("SELECT settings FROM public.courses WHERE id = $1")
+            .bind(course_id)
+            .fetch_optional(pool)
+            .await?;
+    let raw = settings.flatten().unwrap_or_default();
+    Ok(raw.contains("restrict_quantitative_data: true"))
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AssessmentRequestBasic {
+    pub id: i64,
+    pub workflow_state: String,
+    pub peer_review_sub_assignment_id: Option<i64>,
+}
+
+pub async fn find_assessment_request_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+    request_id: i64,
+) -> Result<Option<AssessmentRequestBasic>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ar.id, ar.workflow_state, ar.peer_review_sub_assignment_id \
+         FROM public.assessment_requests ar \
+         JOIN public.submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission' \
+         WHERE ar.id = $1 AND s.assignment_id = $2",
+    )
+    .bind(request_id)
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn delete_assessment_request_by_id(
+    pool: &PgPool,
+    request_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.assessment_requests WHERE id = $1")
+        .bind(request_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_assignment_dates_only(
+    pool: &PgPool,
+    assignment_id: i64,
+    due_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+    all_day: bool,
+    all_day_date: Option<NaiveDate>,
+    only_visible_to_overrides: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET \
+           due_at = $1, unlock_at = $2, lock_at = $3, \
+           all_day = $4, all_day_date = $5, only_visible_to_overrides = $6, \
+           updated_at = $7 \
+         WHERE id = $8",
+    )
+    .bind(due_at)
+    .bind(unlock_at)
+    .bind(lock_at)
+    .bind(all_day)
+    .bind(all_day_date)
+    .bind(only_visible_to_overrides)
+    .bind(now)
+    .bind(assignment_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_quiz_dates_only(
+    pool: &PgPool,
+    quiz_id: i64,
+    assignment_id: Option<i64>,
+    due_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+    only_visible_to_overrides: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.quizzes SET \
+           due_at = $1, unlock_at = $2, lock_at = $3, \
+           only_visible_to_overrides = $4, updated_at = $5 \
+         WHERE id = $6",
+    )
+    .bind(due_at)
+    .bind(unlock_at)
+    .bind(lock_at)
+    .bind(only_visible_to_overrides)
+    .bind(now)
+    .bind(quiz_id)
+    .execute(&mut *tx)
+    .await?;
+
+    if let Some(aid) = assignment_id {
+        sqlx::query(
+            "UPDATE public.assignments SET \
+               due_at = $1, unlock_at = $2, lock_at = $3, \
+               only_visible_to_overrides = $4, updated_at = $5 \
+             WHERE id = $6",
+        )
+        .bind(due_at)
+        .bind(unlock_at)
+        .bind(lock_at)
+        .bind(only_visible_to_overrides)
+        .bind(now)
+        .bind(aid)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct TagOverrideRow {
+    pub id: i64,
+    pub set_id: Option<i64>,
+    pub assignment_id: Option<i64>,
+    pub quiz_id: Option<i64>,
+    pub wiki_page_id: Option<i64>,
+    pub discussion_topic_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub context_module_id: Option<i64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub parent_override_id: Option<i64>,
+    pub unassign_item: bool,
+}
+
+fn valid_override_col(col_name: &str) -> &'static str {
+    match col_name {
+        "assignment_id" => "assignment_id",
+        "quiz_id" => "quiz_id",
+        "wiki_page_id" => "wiki_page_id",
+        "discussion_topic_id" => "discussion_topic_id",
+        _ => "assignment_id",
+    }
+}
+
+pub async fn find_tag_overrides_for_object(
+    pool: &PgPool,
+    col_name: &str,
+    object_id: i64,
+) -> Result<Vec<TagOverrideRow>, sqlx::Error> {
+    let col = valid_override_col(col_name);
+    let sql = format!(
+        "SELECT ao.id, ao.set_id, ao.assignment_id, ao.quiz_id, ao.wiki_page_id, \
+                ao.discussion_topic_id, ao.attachment_id, ao.context_module_id, \
+                ao.due_at, ao.unlock_at, ao.lock_at, ao.parent_override_id, \
+                COALESCE(ao.unassign_item, false) AS unassign_item \
+         FROM public.assignment_overrides ao \
+         JOIN public.groups g ON g.id = ao.set_id \
+         WHERE ao.{col} = $1 AND ao.workflow_state = 'active' \
+           AND ao.set_type = 'Group' AND g.non_collaborative = true \
+         ORDER BY ao.id ASC"
+    );
+    sqlx::query_as(&sql).bind(object_id).fetch_all(pool).await
+}
+
+pub async fn adhoc_overridden_student_ids(
+    pool: &PgPool,
+    col_name: &str,
+    object_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let col = valid_override_col(col_name);
+    let sql = format!(
+        "SELECT DISTINCT aos.user_id \
+         FROM public.assignment_override_students aos \
+         JOIN public.assignment_overrides ao ON ao.id = aos.assignment_override_id \
+         WHERE ao.{col} = $1 AND ao.workflow_state = 'active' \
+           AND ao.set_type = 'ADHOC' AND aos.workflow_state = 'active'"
+    );
+    sqlx::query_scalar(&sql).bind(object_id).fetch_all(pool).await
+}
+
+pub async fn accepted_group_member_ids(
+    pool: &PgPool,
+    group_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM public.group_memberships \
+         WHERE group_id = $1 AND workflow_state = 'accepted' \
+         ORDER BY id ASC",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn convert_tag_overrides_tx(
+    pool: &PgPool,
+    col_name: &str,
+    object_id: i64,
+    root_account_id: i64,
+    to_create: &[(TagOverrideRow, Vec<i64>)],
+    to_delete_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    for (src, student_ids) in to_create {
+        let count = student_ids.len();
+        let title = if count == 1 {
+            "1 student".to_string()
+        } else {
+            format!("{count} students")
+        };
+        let (ov_id,): (i64,) = sqlx::query_as(
+            "INSERT INTO public.assignment_overrides ( \
+               assignment_id, quiz_id, wiki_page_id, discussion_topic_id, \
+               attachment_id, context_module_id, set_type, title, \
+               due_at, due_at_overridden, unlock_at, unlock_at_overridden, \
+               lock_at, lock_at_overridden, parent_override_id, unassign_item, \
+               workflow_state, root_account_id, created_at, updated_at \
+             ) VALUES ( \
+               $1, $2, $3, $4, $5, $6, 'ADHOC', $7, \
+               $8, $9, $10, $11, $12, $13, $14, $15, \
+               'active', $16, $17, $17 \
+             ) RETURNING id",
+        )
+        .bind(src.assignment_id)
+        .bind(src.quiz_id)
+        .bind(src.wiki_page_id)
+        .bind(src.discussion_topic_id)
+        .bind(src.attachment_id)
+        .bind(src.context_module_id)
+        .bind(&title)
+        .bind(src.due_at)
+        .bind(src.due_at.is_some())
+        .bind(src.unlock_at)
+        .bind(src.unlock_at.is_some())
+        .bind(src.lock_at)
+        .bind(src.lock_at.is_some())
+        .bind(src.parent_override_id)
+        .bind(src.unassign_item)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        for &uid in student_ids {
+            sqlx::query(
+                "INSERT INTO public.assignment_override_students ( \
+                   assignment_override_id, user_id, workflow_state, \
+                   assignment_id, quiz_id, wiki_page_id, discussion_topic_id, \
+                   attachment_id, context_module_id, root_account_id, created_at, updated_at \
+                 ) VALUES ($1, $2, 'active', $3, $4, $5, $6, $7, $8, $9, $10, $10)",
+            )
+            .bind(ov_id)
+            .bind(uid)
+            .bind(src.assignment_id)
+            .bind(src.quiz_id)
+            .bind(src.wiki_page_id)
+            .bind(src.discussion_topic_id)
+            .bind(src.attachment_id)
+            .bind(src.context_module_id)
+            .bind(root_account_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    if !to_delete_ids.is_empty() {
+        sqlx::query(
+            "UPDATE public.assignment_overrides SET workflow_state = 'deleted', updated_at = $2 \
+             WHERE id = ANY($1)",
+        )
+        .bind(to_delete_ids)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let touch_table = match col_name {
+        "assignment_id" => Some("public.assignments"),
+        "quiz_id" => Some("public.quizzes"),
+        "wiki_page_id" => Some("public.wiki_pages"),
+        "discussion_topic_id" => Some("public.discussion_topics"),
+        _ => None,
+    };
+    if let Some(tbl) = touch_table {
+        let sql = format!("UPDATE {tbl} SET updated_at = $2 WHERE id = $1");
+        sqlx::query(&sql)
+            .bind(object_id)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}

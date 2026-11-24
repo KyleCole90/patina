@@ -11,6 +11,8 @@ mod date_details;
 mod groups_api;
 mod index_page;
 mod overrides;
+mod pages;
+mod web_actions;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -67,7 +69,59 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/assignments",
-            ported(get(index_page::assignments_index)),
+            ported(get(index_page::assignments_index).post(web_actions::web_create_assignment)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/new",
+            ported(get(pages::new_assignment)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/syllabus",
+            ported(get(pages::syllabus)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}",
+            ported(get(pages::show_assignment).delete(web_actions::web_destroy_assignment)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/edit",
+            ported(get(pages::edit_assignment)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/moderate",
+            ported(get(pages::show_moderate)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/peer_reviews",
+            ported(get(pages::peer_reviews)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/peer_reviews/{id}",
+            ported(axum::routing::delete(web_actions::delete_peer_review)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/assign_peer_reviews",
+            ported(post(web_actions::assign_peer_reviews)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/rubric",
+            ported(get(pages::rubric)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/mute",
+            ported(axum::routing::put(web_actions::toggle_mute)),
+        )
+        .route(
+            "/courses/{course_id}/assignment_groups",
+            ported(post(web_actions::web_create_assignment_group)),
+        )
+        .route(
+            "/courses/{course_id}/external_content/success/{service}",
+            ported(get(web_actions::external_content_success)),
+        )
+        .route(
+            "/selection_test",
+            ported(post(web_actions::selection_test)),
         )
         .route(
             "/courses/{course_id}/assignment_groups/reorder",
@@ -179,6 +233,38 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/date_details.json",
             ported(get(date_details::show_quiz).put(date_details::update_quiz)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/date_details/convert_tag_overrides",
+            ported(axum::routing::put(date_details::convert_tag_overrides_assignment)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/date_details/convert_tag_overrides.json",
+            ported(axum::routing::put(date_details::convert_tag_overrides_assignment)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/date_details/convert_tag_overrides",
+            ported(axum::routing::put(date_details::convert_tag_overrides_discussion)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/date_details/convert_tag_overrides.json",
+            ported(axum::routing::put(date_details::convert_tag_overrides_discussion)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/pages/{url_or_id}/date_details/convert_tag_overrides",
+            ported(axum::routing::put(date_details::convert_tag_overrides_page)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/pages/{url_or_id}/date_details/convert_tag_overrides.json",
+            ported(axum::routing::put(date_details::convert_tag_overrides_page)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/date_details/convert_tag_overrides",
+            ported(axum::routing::put(date_details::convert_tag_overrides_quiz)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/date_details/convert_tag_overrides.json",
+            ported(axum::routing::put(date_details::convert_tag_overrides_quiz)),
         )
 }
 
@@ -548,6 +634,62 @@ pub(super) fn has_str(list: &[String], name: &str) -> bool {
     list.iter().any(|s| s == name)
 }
 
+/// Enqueue `Course#recompute_student_scores` onto `delayed_jobs` (`canvas_queue`).
+pub(super) async fn enqueue_course_score_recompute(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let (job, opts) = canvas_jobs::ruby::course_recompute_student_scores(
+        course_id,
+        course_id,
+        None,
+        None,
+        true,
+        shard_id,
+    );
+    let mut conn = pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue course score recompute job"))?;
+    Ok(())
+}
+
+/// Enqueue `SubmissionLifecycleManager.recompute_course` onto `delayed_jobs` (`canvas_queue`).
+pub(super) async fn enqueue_slm_recompute(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    assignment_ids: Vec<i64>,
+    update_grades: bool,
+    executing_user_id: Option<i64>,
+    caller: &str,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    if assignment_ids.is_empty() {
+        return Ok(());
+    }
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let (job, opts) = canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
+        course_id,
+        course_id,
+        assignment_ids,
+        Vec::new(),
+        update_grades,
+        executing_user_id,
+        caller,
+        true,
+        shard_id,
+    );
+    let mut conn = pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue submission lifecycle manager job"))?;
+    Ok(())
+}
+
 async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
     let params = &call.params;
     if params.get("grading_period_id").is_some_and(|g| !g.is_empty() && g != "0") {
@@ -845,9 +987,6 @@ async fn assignments_action(
         .login
         .as_ref()
         .is_some_and(|l| matches!(l.source, Source::Token(_)));
-    if token {
-        return Err(Fallback("log_api_asset_access on a token request"));
-    }
 
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -877,6 +1016,27 @@ async fn assignments_action(
         .await?;
     if !allowed {
         return Ok(unauthorized(&call));
+    }
+    let page_num: i64 = params
+        .get("page")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    if token && page_num <= 1 {
+        if let Some(uid) = me {
+            let _ = canvas_db::courses_rows::log_course_asset_access(
+                pool,
+                uid,
+                course.id,
+                course.root_account_id,
+                &format!("assignments:course_{}", course.id),
+                "assignments",
+                "other",
+                None,
+                None,
+                now,
+            )
+            .await;
+        }
     }
 
     let group_id_filter: Option<i64> = match raw_group.as_deref().or_else(|| params.get("assignment_group_id")) {

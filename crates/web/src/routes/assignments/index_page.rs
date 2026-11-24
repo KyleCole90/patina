@@ -88,9 +88,15 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
         .await?
         .ok_or(Fallback("assignments#index course meta"))?;
 
-    // `@context.require_assignment_group`: fall back so Rails creates the default group if absent.
+    // `@context.require_assignment_group`: create default assignment group if absent.
     if store::active_assignment_group_count(pool, course_id).await? == 0 {
-        return Err(Fallback("assignments#index requires default assignment_group"));
+        store::ensure_default_assignment_group(
+            pool,
+            course_id,
+            Some(course_env.root_account_id),
+            req.ctx.clock.now_naive(),
+        )
+        .await?;
     }
     if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
         return Err(Fallback("assignments#index course has grading periods"));

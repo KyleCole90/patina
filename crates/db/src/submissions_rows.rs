@@ -496,6 +496,26 @@ pub async fn section_by_id(pool: &PgPool, id: i64) -> Result<Option<SectionRef>,
     .await
 }
 
+pub async fn section_by_sis_source_id(
+    pool: &PgPool,
+    root_account_id: i64,
+    sis_source_id: &str,
+) -> Result<Option<SectionRef>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, workflow_state
+         FROM public.course_sections
+         WHERE sis_source_id = $1
+           AND root_account_id = $2
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(sis_source_id)
+    .bind(root_account_id)
+    .fetch_optional(pool)
+    .await
+}
+
 #[derive(Clone, Debug, FromRow)]
 pub struct AssignmentLookup {
     pub id: i64,
@@ -519,6 +539,8 @@ pub struct AssignmentLookup {
     pub has_sub_assignments: bool,
     pub post_to_sis: bool,
     pub root_account_id: i64,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub quiz_id: Option<i64>,
 }
 
 /// `AbstractAssignment.assignment_or_peer_review.where(context: @context).active`
@@ -534,7 +556,10 @@ pub async fn find_active_assignment(
                 anonymous_peer_reviews, peer_review_count, peer_review_submission_required,
                 peer_review_across_sections, intra_group_peer_reviews, moderated_grading,
                 anonymous_grading, parent_assignment_id, has_sub_assignments, post_to_sis,
-                root_account_id
+                root_account_id, grades_published_at,
+                (SELECT q.id FROM public.quizzes q
+                 WHERE q.assignment_id = assignments.id AND q.workflow_state <> 'deleted'
+                 ORDER BY q.id ASC LIMIT 1) AS quiz_id
          FROM public.assignments
          WHERE id = $1 AND context_id = $2 AND context_type = 'Course'
            AND type IN ('Assignment', 'PeerReviewSubAssignment')
@@ -545,7 +570,10 @@ pub async fn find_active_assignment(
                 anonymous_peer_reviews, peer_review_count, peer_review_submission_required,
                 peer_review_across_sections, intra_group_peer_reviews, moderated_grading,
                 anonymous_grading, parent_assignment_id, has_sub_assignments, post_to_sis,
-                root_account_id
+                root_account_id, grades_published_at,
+                (SELECT q.id FROM public.quizzes q
+                 WHERE q.assignment_id = assignments.id AND q.workflow_state <> 'deleted'
+                 ORDER BY q.id ASC LIMIT 1) AS quiz_id
          FROM public.assignments
          WHERE id = $1 AND context_id = $2 AND context_type = 'Course'
            AND type = 'Assignment'
@@ -1873,4 +1901,433 @@ pub async fn course_name(pool: &PgPool, course_id: i64) -> Result<Option<String>
         .fetch_optional(pool)
         .await
         .map(|opt| opt.flatten())
+}
+
+/// Look up active assignments (and optionally checkpoint sub-assignments) in `course_id`
+/// matching `ids`, returning `(id, workflow_state)` pairs.
+pub async fn find_assignments_for_bulk_update(
+    pool: &PgPool,
+    course_id: i64,
+    ids: &[i64],
+    include_checkpoints: bool,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    if include_checkpoints {
+        sqlx::query_as(
+            "SELECT id, workflow_state FROM public.assignments \
+             WHERE id = ANY($1) AND workflow_state <> 'deleted' \
+               AND ( \
+                 (context_id = $2 AND context_type = 'Course' AND type = 'Assignment') \
+                 OR (type = 'SubAssignment' AND parent_assignment_id IN ( \
+                   SELECT id FROM public.assignments \
+                   WHERE context_id = $2 AND context_type = 'Course' \
+                     AND type = 'Assignment' AND workflow_state <> 'deleted' \
+                 )) \
+               )",
+        )
+        .bind(ids)
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT id, workflow_state FROM public.assignments \
+             WHERE id = ANY($1) AND context_id = $2 AND context_type = 'Course' \
+               AND type = 'Assignment' AND workflow_state <> 'deleted'",
+        )
+        .bind(ids)
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+/// Set a boolean `user_preference_values` row (matching `User#set_preference(key, sub_key, true)`).
+pub async fn set_user_preference_bool(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+    sub_key: i64,
+) -> Result<(), sqlx::Error> {
+    let sub_key_str = sub_key.to_string();
+    sqlx::query(
+        "INSERT INTO public.user_preference_values (user_id, key, sub_key, value) \
+         VALUES ($1, $2, $3, '--- true\n') \
+         ON CONFLICT (user_id, key, sub_key) DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(&sub_key_str)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Find an active (non-deleted) user's `(id, name)`.
+pub async fn find_active_user_name(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Option<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') FROM public.users \
+         WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Find a notification row ID by exact `name`.
+pub async fn notification_id_by_name(
+    pool: &PgPool,
+    name: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT id FROM public.notifications WHERE name = $1 LIMIT 1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Accepted member user IDs for a group.
+pub async fn group_member_user_ids(
+    pool: &PgPool,
+    group_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_id FROM public.group_memberships \
+         WHERE group_id = $1 AND workflow_state = 'accepted'",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Look up `(id, user_id)` of active submissions for `(assignment_id, user_ids)`.
+pub async fn submissions_for_assignment_users(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, user_id FROM public.submissions \
+         WHERE assignment_id = $1 AND user_id = ANY($2) AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Submission lookup for `redo_submission`: returns `(id, cached_due_date, group_id, posted_at)`.
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionBasicRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub cached_due_date: Option<NaiveDateTime>,
+    pub group_id: Option<i64>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub turnitin_data: Option<String>,
+}
+
+pub async fn find_submission_basic(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<SubmissionBasicRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, cached_due_date, group_id, posted_at, turnitin_data \
+         FROM public.submissions \
+         WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Set `submissions.redo_request = true` (`SubmissionsBaseController#redo_submission`).
+pub async fn set_submission_redo_request(
+    pool: &PgPool,
+    submission_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.submissions SET redo_request = true, updated_at = $2 WHERE id = $1")
+        .bind(submission_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Active assignment's `final_grader_id`, `workflow_state`, `turnitin_enabled`.
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentActionMeta {
+    pub id: i64,
+    pub workflow_state: String,
+    pub final_grader_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+    pub turnitin_enabled: Option<bool>,
+}
+
+pub async fn find_assignment_action_meta(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+) -> Result<Option<AssignmentActionMeta>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, workflow_state, final_grader_id, root_account_id, turnitin_enabled \
+         FROM public.assignments \
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course' \
+           AND type = 'Assignment' AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Course broadcast metadata (`name`, `account_id`, `root_account_id`).
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseBroadcastMeta {
+    pub id: i64,
+    pub name: Option<String>,
+    pub account_id: i64,
+    pub root_account_id: i64,
+}
+
+pub async fn course_broadcast_meta(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<CourseBroadcastMeta>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, account_id, root_account_id FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Find an active submission by `(assignment_id, anonymous_id)`.
+pub async fn find_submission_by_anonymous_id(
+    pool: &PgPool,
+    assignment_id: i64,
+    anonymous_id: &str,
+) -> Result<Option<SubmissionBasicRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, cached_due_date, group_id, posted_at, turnitin_data \
+         FROM public.submissions \
+         WHERE assignment_id = $1 AND anonymous_id = $2 AND workflow_state <> 'deleted' \
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(anonymous_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Whether any rows exist in `public.notifications` (for broadcast guards).
+pub async fn any_notifications_exist(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) =
+        sqlx::query_as("SELECT EXISTS(SELECT 1 FROM public.notifications LIMIT 1)")
+            .fetch_one(pool)
+            .await?;
+    Ok(exists)
+}
+
+/// Insert a new plain-text `submission_comments` row and touch `submissions.updated_at`.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_submission_comment(
+    pool: &PgPool,
+    submission_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    author_id: i64,
+    author_name: Option<&str>,
+    comment: &str,
+    hidden: bool,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let (id,): (i64,) = sqlx::query_as(
+        "INSERT INTO public.submission_comments ( \
+           submission_id, context_id, context_type, root_account_id, \
+           author_id, author_name, comment, hidden, draft, \
+           created_at, updated_at \
+         ) VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, false, $8, $8) \
+         RETURNING id",
+    )
+    .bind(submission_id)
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(author_id)
+    .bind(author_name)
+    .bind(comment)
+    .bind(hidden)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE public.submissions SET updated_at = $2 WHERE id = $1")
+        .bind(submission_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Update `submissions.sticker` and `updated_at`.
+pub async fn update_submission_sticker(
+    pool: &PgPool,
+    submission_id: i64,
+    sticker: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.submissions SET sticker = $2, updated_at = $3 WHERE id = $1")
+        .bind(submission_id)
+        .bind(sticker)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Set `progresses.completion = 0` inside an open transaction.
+pub async fn set_progress_completion_zero(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    progress_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.progresses SET completion = 0 WHERE id = $1")
+        .bind(progress_id)
+        .execute(&mut **tx)
+        .await?;
+    Ok(())
+}
+
+/// Active rubric association id for an assignment (`assignment.active_rubric_association?`).
+pub async fn active_rubric_association_id_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.rubric_associations
+         WHERE association_id = $1
+           AND association_type = 'Assignment'
+           AND workflow_state = 'active'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Active `PeerReviewSubAssignment` id linked to a parent assignment.
+pub async fn peer_review_sub_assignment_id(
+    pool: &PgPool,
+    parent_assignment_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.assignments
+         WHERE parent_assignment_id = $1
+           AND type = 'PeerReviewSubAssignment'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(parent_assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Mirrors `Submission#assign_assessor` DB mutations: finds or creates an
+/// `assessment_requests` row, updates `updated_at`, and touches reviewer submission on create.
+/// Returns `(row, was_newly_created)`.
+#[allow(clippy::too_many_arguments)]
+pub async fn assign_peer_review_request(
+    pool: &PgPool,
+    reviewee_submission_id: i64,
+    reviewee_user_id: i64,
+    reviewer_submission_id: i64,
+    reviewer_user_id: i64,
+    rubric_association_id: Option<i64>,
+    peer_review_sub_assignment_id: Option<i64>,
+    uuid: &str,
+    now: NaiveDateTime,
+) -> Result<(AssessmentRequestRow, bool), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    let existing: Option<AssessmentRequestRow> = sqlx::query_as(
+        "SELECT id, rubric_assessment_id, user_id, asset_id, asset_type,
+                assessor_asset_id, assessor_asset_type, workflow_state,
+                created_at, updated_at, uuid, rubric_association_id,
+                assessor_id, peer_review_sub_assignment_id
+         FROM public.assessment_requests
+         WHERE asset_id = $1 AND asset_type = 'Submission'
+           AND assessor_asset_id = $2 AND assessor_asset_type = 'Submission'
+           AND assessor_id = $3
+           AND rubric_association_id IS NOT DISTINCT FROM $4
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(reviewee_submission_id)
+    .bind(reviewer_submission_id)
+    .bind(reviewer_user_id)
+    .bind(rubric_association_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+
+    if let Some(mut ar) = existing {
+        sqlx::query(
+            "UPDATE public.assessment_requests
+             SET user_id = $2, updated_at = $3
+             WHERE id = $1",
+        )
+        .bind(ar.id)
+        .bind(reviewee_user_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        ar.user_id = reviewee_user_id;
+        ar.updated_at = Some(now);
+        tx.commit().await?;
+        return Ok((ar, false));
+    }
+
+    let ar: AssessmentRequestRow = sqlx::query_as(
+        "INSERT INTO public.assessment_requests
+            (user_id, asset_id, asset_type, assessor_id, assessor_asset_id, assessor_asset_type,
+             rubric_association_id, peer_review_sub_assignment_id, workflow_state, uuid,
+             created_at, updated_at)
+         VALUES ($1, $2, 'Submission', $3, $4, 'Submission', $5, $6, 'assigned', $7, $8, $8)
+         RETURNING id, rubric_assessment_id, user_id, asset_id, asset_type,
+                   assessor_asset_id, assessor_asset_type, workflow_state,
+                   created_at, updated_at, uuid, rubric_association_id,
+                   assessor_id, peer_review_sub_assignment_id",
+    )
+    .bind(reviewee_user_id)
+    .bind(reviewee_submission_id)
+    .bind(reviewer_user_id)
+    .bind(reviewer_submission_id)
+    .bind(rubric_association_id)
+    .bind(peer_review_sub_assignment_id)
+    .bind(uuid)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query("UPDATE public.submissions SET updated_at = $2 WHERE id = $1")
+        .bind(reviewer_submission_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok((ar, true))
 }

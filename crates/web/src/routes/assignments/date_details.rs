@@ -21,8 +21,8 @@ use super::super::courses::{
     Outcome, accept_language, english, english_context, find_course, require_user, ruby_array, unauthorized, view,
 };
 use super::{
-    CwPerm, encryption_key, has_str, jwt_encryption_key, param_to_bool, parse_id, parse_iso8601_utc,
-    strip_json,
+    CwPerm, all_day_interpretation, encryption_key, fancy_midnight, has_str, jwt_encryption_key,
+    param_to_bool, parse_id, parse_iso8601_utc, strip_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -97,6 +97,54 @@ pub async fn update_quiz(
 ) -> Response {
     let lang = accept_language(&req);
     api::serve_json(app, req, move |call| update_quiz_action(call, course, quiz, lang)).await
+}
+
+pub async fn convert_tag_overrides_assignment(
+    State(app): State<AppState>,
+    Path((course, asg)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        convert_tag_overrides_assignment_action(call, course, asg, lang)
+    })
+    .await
+}
+
+pub async fn convert_tag_overrides_discussion(
+    State(app): State<AppState>,
+    Path((course, topic)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        convert_tag_overrides_discussion_action(call, course, topic, lang)
+    })
+    .await
+}
+
+pub async fn convert_tag_overrides_page(
+    State(app): State<AppState>,
+    Path((course, url_or_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        convert_tag_overrides_page_action(call, course, url_or_id, lang)
+    })
+    .await
+}
+
+pub async fn convert_tag_overrides_quiz(
+    State(app): State<AppState>,
+    Path((course, quiz)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        convert_tag_overrides_quiz_action(call, course, quiz, lang)
+    })
+    .await
 }
 
 fn fmt_time(dt: Option<NaiveDateTime>) -> Value {
@@ -1042,9 +1090,9 @@ async fn update_assignment_action(
 
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     let pool = call.ctx.app.db.default_pool();
-    if store::find_active_assignment_id(pool, course.id, asg_id).await?.is_none() {
+    let Some(existing) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
         return Ok(call.error(ApiError::NotFound));
-    }
+    };
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let now = call.ctx.clock.now_naive();
@@ -1064,9 +1112,106 @@ async fn update_assignment_action(
         return Ok(unauthorized(&call));
     }
 
-    // `learning_object_dates#update` on assignments invokes `update_api_assignment` + batch
-    // overrides + `SubmissionLifecycleManager.recompute` + cache clearing. Delegate to Rails.
-    Err(Fallback("learning_object_dates update assignment"))
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    if existing.has_sub_assignments
+        || call.params.has("peer_review")
+        || call.params.has("reply_to_topic_due_at")
+        || call.params.has("required_replies_due_at")
+        || call.params.has("assignment_overrides")
+        || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
+        || store::course_is_blueprint_child(pool, course.id).await?
+        || store::is_master_course_child_content(pool, "Assignment", asg_id).await?
+        || store::any_notifications_exist(pool).await?
+        || cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
+    {
+        return Err(Fallback("learning_object_dates update assignment complex"));
+    }
+
+    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
+        if !call.params.has(key) {
+            return Ok(cur);
+        }
+        match call.params.value(key) {
+            None | Some(Param::Null) => Ok(None),
+            Some(p) => match p.text() {
+                None | Some("") => Ok(None),
+                Some(s) => parse_iso8601_utc(s).map(Some).ok_or(Fallback("date_details invalid date")),
+            },
+        }
+    };
+    let raw_due = parse_dt("due_at", existing.due_at)?;
+    let new_due = if raw_due != existing.due_at {
+        raw_due.map(fancy_midnight)
+    } else {
+        existing.due_at
+    };
+    let new_unlock = parse_dt("unlock_at", existing.unlock_at)?;
+    let raw_lock = parse_dt("lock_at", existing.lock_at)?;
+    let new_lock = if raw_lock != existing.lock_at {
+        raw_lock.map(fancy_midnight)
+    } else {
+        existing.lock_at
+    };
+    if let (Some(u), Some(d)) = (new_unlock, new_due) {
+        if u > d {
+            return Err(Fallback("date_details assignment date ordering validation"));
+        }
+    }
+    if let (Some(d), Some(l)) = (new_due, new_lock) {
+        if d > l {
+            return Err(Fallback("date_details assignment date ordering validation"));
+        }
+    }
+    if let (Some(u), Some(l)) = (new_unlock, new_lock) {
+        if u > l {
+            return Err(Fallback("date_details assignment date ordering validation"));
+        }
+    }
+    let new_ov = call
+        .params
+        .value("only_visible_to_overrides")
+        .map(param_to_bool)
+        .unwrap_or(existing.only_visible_to_overrides);
+    let vis_changed = new_ov != existing.only_visible_to_overrides;
+    if vis_changed && store::course_has_graded_submissions(pool, course.id).await? {
+        return Err(Fallback("date_details assignment visibility graded recomputation"));
+    }
+
+    let (all_day, all_day_date) = all_day_interpretation(
+        new_due,
+        existing.due_at,
+        existing.all_day,
+        existing.all_day_date,
+    );
+    store::update_assignment_dates_only(
+        pool,
+        asg_id,
+        new_due,
+        new_unlock,
+        new_lock,
+        all_day,
+        all_day_date,
+        new_ov,
+        now,
+    )
+    .await?;
+
+    if store::course_has_student_enrollments(pool, course.id).await?
+        || store::assignment_has_any_submissions(pool, asg_id).await?
+    {
+        super::enqueue_slm_recompute(
+            pool,
+            course.id,
+            vec![asg_id],
+            vis_changed,
+            me,
+            "rust:learning_object_dates#update_assignment",
+            now,
+        )
+        .await?;
+    }
+
+    Ok(no_content_response())
 }
 
 async fn update_page_action(
@@ -1244,11 +1389,12 @@ async fn update_quiz_action(
 
     let quiz_id = parse_id(strip_json(&raw_quiz), "quiz_id")?;
     let pool = call.ctx.app.db.default_pool();
-    if store::find_course_quiz(pool, course.id, quiz_id).await?.is_none() {
+    let Some(quiz) = store::find_course_quiz(pool, course.id, quiz_id).await? else {
         return Ok(call.error(ApiError::NotFound));
-    }
+    };
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
     let scope = GroupScope {
         users: me.map(UserId).into_iter().collect(),
         courses: vec![CourseId(course.id)],
@@ -1269,5 +1415,421 @@ async fn update_quiz_action(
         return Ok(unauthorized(&call));
     }
 
-    Err(Fallback("learning_object_dates update quiz"))
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    if call.params.has("assignment_overrides")
+        || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
+        || store::course_is_blueprint_child(pool, course.id).await?
+        || store::is_master_course_child_content(pool, "Quizzes::Quiz", quiz.id).await?
+        || cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
+    {
+        return Err(Fallback("learning_object_dates update quiz complex"));
+    }
+
+    let parse_dt = |key: &str, cur: Option<NaiveDateTime>| -> Result<Option<NaiveDateTime>, Fallback> {
+        if !call.params.has(key) {
+            return Ok(cur);
+        }
+        match call.params.value(key) {
+            None | Some(Param::Null) => Ok(None),
+            Some(p) => match p.text() {
+                None | Some("") => Ok(None),
+                Some(s) => parse_iso8601_utc(s).map(Some).ok_or(Fallback("date_details invalid date")),
+            },
+        }
+    };
+    let raw_due = parse_dt("due_at", quiz.due_at)?;
+    let new_due = if raw_due != quiz.due_at {
+        raw_due.map(fancy_midnight)
+    } else {
+        quiz.due_at
+    };
+    let new_unlock = parse_dt("unlock_at", quiz.unlock_at)?;
+    let raw_lock = parse_dt("lock_at", quiz.lock_at)?;
+    let new_lock = if raw_lock != quiz.lock_at {
+        raw_lock.map(fancy_midnight)
+    } else {
+        quiz.lock_at
+    };
+    if let (Some(u), Some(d)) = (new_unlock, new_due) {
+        if u > d {
+            return Err(Fallback("date_details quiz date ordering validation"));
+        }
+    }
+    if let (Some(d), Some(l)) = (new_due, new_lock) {
+        if d > l {
+            return Err(Fallback("date_details quiz date ordering validation"));
+        }
+    }
+    if let (Some(u), Some(l)) = (new_unlock, new_lock) {
+        if u > l {
+            return Err(Fallback("date_details quiz date ordering validation"));
+        }
+    }
+    let new_ov = call
+        .params
+        .value("only_visible_to_overrides")
+        .map(param_to_bool)
+        .unwrap_or(quiz.only_visible_to_overrides);
+    if quiz.assignment_id.is_some()
+        && new_ov != quiz.only_visible_to_overrides
+        && store::course_has_graded_submissions(pool, course.id).await?
+    {
+        return Err(Fallback("date_details quiz graded recomputation"));
+    }
+
+    store::update_quiz_dates_only(
+        pool,
+        quiz.id,
+        quiz.assignment_id,
+        new_due,
+        new_unlock,
+        new_lock,
+        new_ov,
+        now,
+    )
+    .await?;
+
+    if let Some(aid) = quiz.assignment_id {
+        if store::course_has_student_enrollments(pool, course.id).await?
+            || store::assignment_has_any_submissions(pool, aid).await?
+        {
+            super::enqueue_slm_recompute(
+                pool,
+                course.id,
+                vec![aid],
+                true,
+                me,
+                "rust:learning_object_dates#update_quiz",
+                now,
+            )
+            .await?;
+        }
+    }
+
+    Ok(no_content_response())
+}
+
+// ---------------------------------------------------------------------------
+// `convert_tag_overrides_to_adhoc_overrides` across all 4 learning objects
+// ---------------------------------------------------------------------------
+
+async fn run_convert_tag_overrides(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    col_name: &'static str,
+    object_id: i64,
+    sort_by_due_at: bool,
+    me: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<Response, Fallback> {
+    let mut tag_ovs = store::find_tag_overrides_for_object(pool, col_name, object_id).await?;
+    if tag_ovs.is_empty() {
+        return Ok(no_content_response());
+    }
+    if col_name == "assignment_id" && store::course_has_graded_submissions(pool, course_id).await? {
+        return Err(Fallback("convert_tag_overrides graded recomputation"));
+    }
+
+    // Match `TagOverrideConverter#sort_overrides`:
+    // sort non-nil ascending, append nils, then reverse -> nils first, then latest date descending.
+    let mut nil_ovs: Vec<store::TagOverrideRow> = Vec::new();
+    let mut dated_ovs: Vec<store::TagOverrideRow> = Vec::new();
+    for ov in tag_ovs.drain(..) {
+        let key = if sort_by_due_at { ov.due_at } else { ov.lock_at };
+        if key.is_none() {
+            nil_ovs.push(ov);
+        } else {
+            dated_ovs.push(ov);
+        }
+    }
+    dated_ovs.sort_by_key(|ov| if sort_by_due_at { ov.due_at } else { ov.lock_at });
+    dated_ovs.extend(nil_ovs);
+    dated_ovs.reverse();
+
+    let mut already: HashSet<i64> = store::adhoc_overridden_student_ids(pool, col_name, object_id)
+        .await?
+        .into_iter()
+        .collect();
+
+    let mut to_create: Vec<(store::TagOverrideRow, Vec<i64>)> = Vec::new();
+    let mut to_delete_ids: Vec<i64> = Vec::with_capacity(dated_ovs.len());
+    for ov in dated_ovs {
+        to_delete_ids.push(ov.id);
+        let Some(gid) = ov.set_id else { continue };
+        let members = store::accepted_group_member_ids(pool, gid).await?;
+        let mut chosen = Vec::new();
+        for uid in members {
+            if already.insert(uid) {
+                chosen.push(uid);
+            }
+        }
+        if !chosen.is_empty() {
+            to_create.push((ov, chosen));
+        }
+    }
+
+    store::convert_tag_overrides_tx(
+        pool,
+        col_name,
+        object_id,
+        root_account_id,
+        &to_create,
+        &to_delete_ids,
+        now,
+    )
+    .await?;
+
+    if col_name == "assignment_id"
+        && (store::course_has_student_enrollments(pool, course_id).await?
+            || store::assignment_has_any_submissions(pool, object_id).await?)
+    {
+        super::enqueue_slm_recompute(
+            pool,
+            course_id,
+            vec![object_id],
+            true,
+            me,
+            "rust:learning_object_dates#convert_tag_overrides",
+            now,
+        )
+        .await?;
+    }
+
+    Ok(no_content_response())
+}
+
+async fn convert_tag_overrides_assignment_action(
+    call: Call,
+    raw_course: String,
+    raw_asg: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(asg) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![asg_id],
+        viewer: me,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let allowed = perm
+        .ask(|p| p.grants(&p.facts.coursework.assignments[&asg_id], me.map(UserId), "manage_assign_to"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    if asg.has_sub_assignments {
+        return Err(Fallback("convert_tag_overrides checkpointed assignment"));
+    }
+
+    run_convert_tag_overrides(
+        pool,
+        course.id,
+        asg.root_account_id.unwrap_or(course.root_account_id),
+        "assignment_id",
+        asg_id,
+        true,
+        me,
+        now,
+    )
+    .await
+}
+
+async fn convert_tag_overrides_discussion_action(
+    call: Call,
+    raw_course: String,
+    raw_topic: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let topic_id = parse_id(strip_json(&raw_topic), "discussion_topic_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(topic) = store::find_course_discussion_topic(pool, course.id, topic_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let cw = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        assignments: topic.assignment_id.into_iter().collect(),
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &cw).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.facts
+                .coursework
+                .discussion_topics
+                .get(&topic.id)
+                .is_some_and(|dt| p.grants(dt, me.map(UserId), "manage_assign_to"))
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    if let Some(aid) = topic.assignment_id {
+        if let Some(asg) = store::find_active_assignment_meta(pool, course.id, aid).await? {
+            if asg.has_sub_assignments {
+                return Err(Fallback("convert_tag_overrides checkpointed discussion"));
+            }
+            return run_convert_tag_overrides(
+                pool,
+                course.id,
+                asg.root_account_id.unwrap_or(course.root_account_id),
+                "assignment_id",
+                aid,
+                true,
+                me,
+                now,
+            )
+            .await;
+        }
+    }
+
+    run_convert_tag_overrides(
+        pool,
+        course.id,
+        course.root_account_id,
+        "discussion_topic_id",
+        topic.id,
+        false,
+        me,
+        now,
+    )
+    .await
+}
+
+async fn convert_tag_overrides_page_action(
+    call: Call,
+    raw_course: String,
+    raw_url: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let url_or_id = strip_json(&raw_url);
+    let Some(page) = store::find_course_wiki_page(pool, course.id, url_or_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let allowed = check_wiki_page_manage_assign_to(&call, course.id, page.wiki_id, page.id, me).await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    run_convert_tag_overrides(
+        pool,
+        course.id,
+        course.root_account_id,
+        "wiki_page_id",
+        page.id,
+        false,
+        me,
+        now,
+    )
+    .await
+}
+
+async fn convert_tag_overrides_quiz_action(
+    call: Call,
+    raw_course: String,
+    raw_quiz: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context(&call, &course).await?;
+
+    let quiz_id = parse_id(strip_json(&raw_quiz), "quiz_id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(quiz) = store::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
+    let allowed = perm
+        .ask(|p| {
+            me.is_some()
+                && p.grants(
+                    &p.facts.courses[&CourseId(course.id)],
+                    me.map(UserId),
+                    "manage_assignments_edit",
+                )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    run_convert_tag_overrides(
+        pool,
+        course.id,
+        course.root_account_id,
+        "quiz_id",
+        quiz.id,
+        true,
+        me,
+        now,
+    )
+    .await
 }

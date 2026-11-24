@@ -17,6 +17,7 @@ mod files_and_comments;
 mod peer_reviews;
 mod read_state;
 mod reads;
+mod updates;
 
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
@@ -101,54 +102,70 @@ pub fn routes() -> Router<AppState> {
         // --- submissions_api: index & submissions#create ---
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions",
-            ported(get(reads::course_index).post(files_and_comments::course_create_submission)),
+            ported(get(reads::course_index).post(updates::course_api_create)),
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions.json",
-            ported(get(reads::course_index).post(files_and_comments::course_create_submission)),
+            ported(get(reads::course_index).post(updates::course_api_create)),
         )
         .route(
             "/api/v1/sections/{id}/assignments/{assignment_id}/submissions",
-            ported(get(reads::section_index).post(files_and_comments::section_create_submission)),
+            ported(get(reads::section_index).post(updates::section_api_create)),
         )
         .route(
             "/api/v1/sections/{id}/assignments/{assignment_id}/submissions.json",
-            ported(get(reads::section_index).post(files_and_comments::section_create_submission)),
+            ported(get(reads::section_index).post(updates::section_api_create)),
         )
         // --- submissions_api: bulk_update ---
         .route(
             "/api/v1/courses/{course_id}/submissions/update_grades",
-            ported(post(files_and_comments::bulk_update_fallback)),
+            ported(post(files_and_comments::course_bulk_update)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/submissions/update_grades.json",
+            ported(post(files_and_comments::course_bulk_update)),
         )
         .route(
             "/api/v1/sections/{id}/submissions/update_grades",
-            ported(post(files_and_comments::bulk_update_fallback)),
+            ported(post(files_and_comments::section_bulk_update)),
+        )
+        .route(
+            "/api/v1/sections/{id}/submissions/update_grades.json",
+            ported(post(files_and_comments::section_bulk_update)),
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/update_grades",
-            ported(post(files_and_comments::bulk_update_fallback)),
+            ported(post(files_and_comments::course_asg_bulk_update)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/update_grades.json",
+            ported(post(files_and_comments::course_asg_bulk_update)),
         )
         .route(
             "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/update_grades",
-            ported(post(files_and_comments::bulk_update_fallback)),
+            ported(post(files_and_comments::section_asg_bulk_update)),
+        )
+        .route(
+            "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/update_grades.json",
+            ported(post(files_and_comments::section_asg_bulk_update)),
         )
         // --- submissions_api: show & update ---
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}",
-            ported(get(reads::course_show).put(files_and_comments::update_fallback)),
+            ported(get(reads::course_show).put(updates::course_api_update)),
         )
         .route(
             "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}",
-            ported(get(reads::section_show).put(files_and_comments::update_fallback)),
+            ported(get(reads::section_show).put(updates::section_api_update)),
         )
         // --- submissions_api: anonymous show & update ---
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}",
-            ported(get(reads::course_show_anonymous).put(files_and_comments::update_anonymous_fallback)),
+            ported(get(reads::course_show_anonymous).put(updates::course_api_update_anonymous)),
         )
         .route(
             "/api/v1/sections/{id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}",
-            ported(get(reads::section_show_anonymous).put(files_and_comments::update_anonymous_fallback)),
+            ported(get(reads::section_show_anonymous).put(updates::section_api_update_anonymous)),
         )
         // --- submissions_api: create_file ---
         .route(
@@ -333,7 +350,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/annotation_notification",
-            ported(post(files_and_comments::annotation_notification_fallback)),
+            ported(post(files_and_comments::annotation_notification)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/annotation_notification.json",
+            ported(post(files_and_comments::annotation_notification)),
         )
         .route(
             "/submission_comments/{id}",
@@ -341,6 +362,27 @@ pub fn routes() -> Router<AppState> {
                 patch(files_and_comments::web_comment_update)
                     .delete(files_and_comments::web_comment_destroy),
             ),
+        )
+        // --- web submissions actions (index, create, preview show, update, redo, turnitin resubmit) ---
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions",
+            ported(get(files_and_comments::web_submissions_index).post(updates::web_create)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}",
+            ported(get(updates::preview_show).put(updates::web_update)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}",
+            ported(get(updates::anonymous_preview_show)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/reassign",
+            ported(put(files_and_comments::web_redo_submission)),
+        )
+        .route(
+            "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/turnitin/resubmit",
+            ported(post(files_and_comments::web_resubmit_to_turnitin)),
         )
 }
 
@@ -370,11 +412,26 @@ pub(crate) async fn resolve_course_or_section(
 ) -> Result<Result<CourseOrSection, axum::response::Response>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     if let Some(sec_raw) = raw_section {
-        let Some(sid) = parse_local_id(sec_raw)? else {
-            return Ok(Err(call.error(ApiError::NotFound)));
-        };
-        let Some(sec) = sdb::section_by_id(pool, sid).await? else {
-            return Ok(Err(call.error(ApiError::NotFound)));
+        let clean = strip_json_suffix(sec_raw).trim();
+        let sec = if let Some(sis) = clean.strip_prefix("sis_section_id:") {
+            let Some(sec) = sdb::section_by_sis_source_id(
+                pool,
+                call.ctx.domain_root_account.id,
+                sis,
+            )
+            .await?
+            else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            sec
+        } else {
+            let Some(sid) = parse_local_id(sec_raw)? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            let Some(sec) = sdb::section_by_id(pool, sid).await? else {
+                return Ok(Err(call.error(ApiError::NotFound)));
+            };
+            sec
         };
         let course_id_str = sec.course_id.to_string();
         let course = match find_course(call, &course_id_str).await? {

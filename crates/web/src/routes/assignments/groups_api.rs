@@ -379,12 +379,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         return Ok(call.enc.render(StatusCode::BAD_REQUEST, Value::String("Invalid integration data".into())));
     }
 
-    // `after_save :update_student_grades` invokes `context.recompute_student_scores`
-    // whenever `group_weight` or `rules` changes on save (on create, `group_weight`
-    // transitions from `nil` to `0.0`). If students exist, let Rails enqueue/run it.
-    if store::course_has_student_enrollments(pool, course.id).await? {
-        return Err(Fallback("assignment_group create recompute_student_scores"));
-    }
+    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 
     let rules = parse_and_validate_rules(call.params.value("rules"), 0)?;
 
@@ -430,6 +425,10 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         },
     )
     .await?;
+
+    if has_students {
+        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+    }
 
     render_group_row(&call, &created)
 }
@@ -500,9 +499,8 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
     if (weight_changed || rules_changed) && store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
         return Err(Fallback("assignment_group update closed grading period check"));
     }
-    if (weight_changed || rules_changed) && store::course_has_student_enrollments(pool, course.id).await? {
-        return Err(Fallback("assignment_group update recompute_student_scores"));
-    }
+    let needs_recompute =
+        (weight_changed || rules_changed) && store::course_has_student_enrollments(pool, course.id).await?;
 
     let name_owned: String = if call.params.has("name") {
         let raw = call.params.get("name").unwrap_or("").trim();
@@ -569,6 +567,10 @@ async fn update_action(call: Call, raw_course: String, raw_group: String, lang: 
     )
     .await?;
 
+    if needs_recompute {
+        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+    }
+
     render_group_row(&call, &updated)
 }
 
@@ -616,6 +618,7 @@ async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang:
         return Err(Fallback("assignment_group destroy closed grading period check"));
     }
 
+    let mut needs_recompute = false;
     let move_to: Option<i64> = if active_count > 0 {
         let plugins = adb::active_plugin_names(pool, &["assignment_freezer"]).await?;
         if !plugins.is_empty() {
@@ -626,9 +629,7 @@ async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang:
             if store::find_active_assignment_group(pool, course.id, tid).await?.is_none() {
                 return Ok(call.error(ApiError::NotFound));
             }
-            if store::course_has_student_enrollments(pool, course.id).await? {
-                return Err(Fallback("assignment_group destroy recompute_student_scores"));
-            }
+            needs_recompute = store::course_has_student_enrollments(pool, course.id).await?;
             Some(tid)
         } else {
             return Err(Fallback("assignment_group destroy cascading active assignments"));
@@ -638,6 +639,9 @@ async fn destroy_action(call: Call, raw_course: String, raw_group: String, lang:
     };
 
     store::move_assignments_and_destroy_group(pool, course.id, group_id, move_to, now).await?;
+    if needs_recompute {
+        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+    }
     render_group_row(&call, &existing)
 }
 
@@ -747,10 +751,11 @@ async fn reorder_assignments_action(
             return Err(Fallback("reorder_assignments blueprint child content"));
         }
     }
-    if store::course_has_student_enrollments(pool, course.id).await? {
-        return Err(Fallback("reorder_assignments recompute_student_scores"));
-    }
+    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
 
     let new_order = store::reorder_group_assignments(pool, course.id, group_id, &ids, now).await?;
+    if has_students {
+        super::enqueue_course_score_recompute(pool, course.id, now).await?;
+    }
     Ok(call.json(json!({ "reorder": true, "order": new_order })))
 }

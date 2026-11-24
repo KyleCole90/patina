@@ -259,6 +259,8 @@ async fn create_action(
 
     let viewer = call.ctx.login.as_ref().unwrap().user.id;
     let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let now = call.ctx.clock.now_naive();
 
     let Some(asg_id) = parse_local_id(&raw_asg)? else {
         return Ok(call.error(ApiError::NotFound));
@@ -330,9 +332,129 @@ async fn create_action(
         return Ok(unauthorized(&call));
     }
 
-    // `assign_peer_review` calls `send_reminder!` (BroadcastPolicy) + `on_create_send_to_streams`.
-    // Hand the actual creation to Rails so notifications and stream items stay exact.
-    Err(Fallback("peer_reviews#create sends reminder and stream item"))
+    // Create/find AssessmentRequest matching `AbstractAssignment#assign_peer_review`
+    // + `Submission#assign_assessor`, enqueueing stream & reminder jobs via `canvas_jobs::ruby`.
+    let reviewer_sub_id = sdb::find_or_create_submission_minimal(
+        pool,
+        ctx.course.id,
+        asg.id,
+        reviewer_id,
+        asg.root_account_id,
+        now,
+    )
+    .await?;
+    let rubric_assoc_id = sdb::active_rubric_association_id_for_assignment(pool, asg.id).await?;
+    let pr_sub_id = if asg.peer_reviews {
+        sdb::peer_review_sub_assignment_id(pool, asg.id).await?
+    } else {
+        None
+    };
+
+    let mut rand_bytes = [0u8; 16];
+    let _ = getrandom::fill(&mut rand_bytes);
+    rand_bytes[6] = (rand_bytes[6] & 0x0f) | 0x40;
+    rand_bytes[8] = (rand_bytes[8] & 0x3f) | 0x80;
+    let uuid = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        rand_bytes[0], rand_bytes[1], rand_bytes[2], rand_bytes[3],
+        rand_bytes[4], rand_bytes[5],
+        rand_bytes[6], rand_bytes[7],
+        rand_bytes[8], rand_bytes[9],
+        rand_bytes[10], rand_bytes[11], rand_bytes[12], rand_bytes[13], rand_bytes[14], rand_bytes[15],
+    );
+
+    let (ar, is_new) = sdb::assign_peer_review_request(
+        pool,
+        sub_id,
+        student_id,
+        reviewer_sub_id,
+        reviewer_id,
+        rubric_assoc_id,
+        pr_sub_id,
+        &uuid,
+        now,
+    )
+    .await?;
+
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+
+    if is_new {
+        let stream_job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_record(
+                "AssessmentRequest",
+                ar.id,
+                "create_stream_items",
+            ),
+        );
+        let opts = canvas_jobs::ruby::RubyOptions {
+            priority: 20,
+            shard_id,
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await?;
+        canvas_jobs::ruby::enqueue(&mut conn, &stream_job, &opts, now)
+            .await
+            .map_err(|_| Fallback("enqueue peer_review create_stream_items"))?;
+    }
+
+    if ctx.course.workflow_state == "available"
+        && asg.workflow_state == "published"
+        && ar.workflow_state == "assigned"
+    {
+        let notif_name = if rubric_assoc_id.is_some() {
+            "Rubric Assessment Submission Reminder"
+        } else {
+            "Peer Review Invitation"
+        };
+        if let Some(notif_id) = sdb::notification_id_by_name(pool, notif_name).await? {
+            if let Some(cmeta) = sdb::course_broadcast_meta(pool, ctx.course.id).await? {
+                let data = canvas_jobs::ruby::RubyValue::Hash(vec![
+                    (
+                        canvas_jobs::ruby::RubyValue::Symbol("course_id".into()),
+                        canvas_jobs::ruby::RubyValue::Int(cmeta.id),
+                    ),
+                    (
+                        canvas_jobs::ruby::RubyValue::Symbol("course_name".into()),
+                        canvas_jobs::ruby::RubyValue::Str(cmeta.name.unwrap_or_default()),
+                    ),
+                ]);
+                let notif_job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                    canvas_jobs::ruby::PerformableMethod::on_class(
+                        "DelayedNotification",
+                        "process",
+                    )
+                    .arg(canvas_jobs::ruby::RubyValue::ActiveRecord {
+                        class: "AssessmentRequest".into(),
+                        id: ar.id,
+                    })
+                    .arg(canvas_jobs::ruby::RubyValue::ActiveRecord {
+                        class: "Notification".into(),
+                        id: notif_id,
+                    })
+                    .arg(canvas_jobs::ruby::RubyValue::Array(vec![
+                        canvas_jobs::ruby::RubyValue::Str(format!("user_{reviewer_id}")),
+                    ]))
+                    .arg(data),
+                );
+                let opts = canvas_jobs::ruby::RubyOptions {
+                    priority: 30,
+                    shard_id,
+                    ..canvas_jobs::ruby::RubyOptions::default()
+                };
+                let mut conn = pool.acquire().await?;
+                canvas_jobs::ruby::enqueue(&mut conn, &notif_job, &opts, now)
+                    .await
+                    .map_err(|_| Fallback("enqueue peer_review DelayedNotification"))?;
+            }
+        }
+    }
+
+    let includes = includes_param(&call.params);
+    let rendered =
+        render_assessment_requests(&call, ctx.course.id, asg.id, &[ar], &includes, domain_root, now)
+            .await?;
+    Ok(call.json(rendered.into_iter().next().unwrap_or(Value::Null)))
 }
 
 // ---------------------------------------------------------------------------

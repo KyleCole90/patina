@@ -1138,8 +1138,10 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     if store::any_notifications_exist(pool).await? {
         return Err(Fallback("override create broadcast notifications"));
     }
-    if asg.only_visible_to_overrides && store::course_has_student_enrollments(pool, course.id).await? {
-        return Err(Fallback("override create only_visible_to_overrides SLM"));
+    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
+    let only_vis_slm = asg.only_visible_to_overrides && has_students;
+    if only_vis_slm && store::course_has_graded_submissions(pool, course.id).await? {
+        return Err(Fallback("override create only_visible_to_overrides graded score recomputation"));
     }
 
     let parsed = match interpret_override_input(
@@ -1158,8 +1160,10 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
     };
 
-    if parsed.due_at_overridden && store::assignment_has_any_submissions(pool, asg_id).await? {
-        return Err(Fallback("override create due_at with submissions SLM"));
+    let due_subs_slm =
+        parsed.due_at_overridden && store::assignment_has_any_submissions(pool, asg_id).await?;
+    if due_subs_slm && store::course_has_graded_submissions(pool, course.id).await? {
+        return Err(Fallback("override create due_at with graded submissions"));
     }
 
     // Uniqueness checks -> fallback to Rails for exact ActiveModel error hash format.
@@ -1210,6 +1214,19 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         },
     )
     .await?;
+
+    if only_vis_slm || due_subs_slm {
+        super::enqueue_slm_recompute(
+            pool,
+            course.id,
+            vec![asg_id],
+            only_vis_slm,
+            Some(me),
+            "rust:assignment_overrides#create",
+            now,
+        )
+        .await?;
+    }
 
     let body = serialize_one_override(&call, course.id, asg_id, ov.id).await?;
     Ok(call.enc.render(StatusCode::CREATED, body))
@@ -1332,10 +1349,10 @@ async fn update_action(
     let lock_at = parsed.lock_at.map(fancy_midnight);
     let due_changed = parsed.due_at_overridden != existing_ov.due_at_overridden
         || (parsed.due_at_overridden && due_at != existing_ov.due_at);
-    if (due_changed || parsed.student_ids.is_some())
-        && store::assignment_has_any_submissions(pool, asg_id).await?
-    {
-        return Err(Fallback("override update submissions SLM"));
+    let needs_slm = (due_changed || parsed.student_ids.is_some())
+        && store::assignment_has_any_submissions(pool, asg_id).await?;
+    if needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
+        return Err(Fallback("override update graded submissions score recomputation"));
     }
 
     let (all_day, all_day_date) = if parsed.due_at_overridden {
@@ -1376,6 +1393,19 @@ async fn update_action(
         },
     )
     .await?;
+
+    if needs_slm {
+        super::enqueue_slm_recompute(
+            pool,
+            course.id,
+            vec![asg_id],
+            asg.only_visible_to_overrides,
+            Some(me),
+            "rust:assignment_overrides#update",
+            now,
+        )
+        .await?;
+    }
 
     let body = serialize_one_override(&call, course.id, asg_id, ov_id).await?;
     Ok(call.json(body))
@@ -1461,13 +1491,27 @@ async fn destroy_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if store::override_has_children(pool, ov_id).await?
-        || store::assignment_has_any_submissions(pool, asg_id).await?
-    {
-        return Err(Fallback("override destroy children or submissions SLM"));
+    if store::override_has_children(pool, ov_id).await? {
+        return Err(Fallback("override destroy children"));
+    }
+    let has_subs = store::assignment_has_any_submissions(pool, asg_id).await?;
+    if has_subs && store::course_has_graded_submissions(pool, course.id).await? {
+        return Err(Fallback("override destroy graded submissions score recomputation"));
     }
 
     store::destroy_assignment_override(pool, ov_id, asg_id, now).await?;
+    if has_subs {
+        super::enqueue_slm_recompute(
+            pool,
+            course.id,
+            vec![asg_id],
+            false,
+            Some(me),
+            "rust:assignment_overrides#destroy",
+            now,
+        )
+        .await?;
+    }
     // After destroy in Rails, `assignment_override_students` are destroyed so
     // `assignment_override_json(@override)` returns `student_ids: []` for ADHOC overrides.
     if let Value::Object(ref mut m) = body {
