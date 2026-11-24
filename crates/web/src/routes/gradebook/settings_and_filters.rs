@@ -34,6 +34,21 @@ pub async fn update_settings(
     api::serve_json(app, req, move |call| handle_update_settings(call, course_id)).await
 }
 
+pub async fn update_settings_method_override(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let hdr = super::header_method_override(&req);
+    api::serve_json(app, req, move |call| async move {
+        match super::effective_post_override(&call, hdr).as_deref() {
+            Some("put") | Some("patch") => handle_update_settings(call, course_id).await,
+            _ => Err(Fallback("POST gradebook_settings without _method override")),
+        }
+    })
+    .await
+}
+
 fn num_to_json(s: &str) -> Value {
     if let Ok(i) = s.parse::<i64>() {
         json!(i)
@@ -497,6 +512,22 @@ pub async fn filters_destroy(
     .await
 }
 
+pub async fn filters_method_override(
+    State(app): State<AppState>,
+    Path((course_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let hdr = super::header_method_override(&req);
+    api::serve_json(app, req, move |call| async move {
+        match super::effective_post_override(&call, hdr).as_deref() {
+            Some("put") | Some("patch") => handle_filters_update(call, course_id, id).await,
+            Some("delete") => handle_filters_destroy(call, course_id, id).await,
+            _ => Err(Fallback("POST gradebook_filters without _method override")),
+        }
+    })
+    .await
+}
+
 async fn handle_filters_destroy(call: Call, raw_course_id: String, raw_id: String) -> Outcome {
     let course = match load_course(&call, &raw_course_id).await? {
         Ok(c) => c,
@@ -569,7 +600,15 @@ pub async fn late_policy_create(
     Path(id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| handle_late_policy_create(call, id)).await
+    let hdr = super::header_method_override(&req);
+    api::serve_json(app, req, move |call| async move {
+        match super::effective_post_override(&call, hdr).as_deref() {
+            Some("patch") | Some("put") => handle_late_policy_update(call, id).await,
+            Some(_) => Err(Fallback("POST late_policy with unexpected _method")),
+            None => handle_late_policy_create(call, id).await,
+        }
+    })
+    .await
 }
 
 fn parse_f64_param(p: &Param) -> Option<f64> {

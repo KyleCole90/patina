@@ -19,7 +19,7 @@ def next_now():
     STEP += 1
     return (BASE_DT + datetime.timedelta(seconds=STEP * 10)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
-def send(base, method, path, pseudonym=None, accept="application/json", json_body=None, form_body=None, now=None):
+def send(base, method, path, pseudonym=None, accept="application/json", json_body=None, form_body=None, multipart_file=None, now=None):
     h = {
         "Host": "www.example.com",
         "X-Canvas-Test-Reset": "1",
@@ -36,6 +36,18 @@ def send(base, method, path, pseudonym=None, accept="application/json", json_bod
     elif form_body is not None:
         data = form_body.encode("utf-8")
         h["Content-Type"] = "application/x-www-form-urlencoded"
+    elif multipart_file is not None:
+        field_name, filename, ctype, content = multipart_file
+        boundary = "----CanvasParityBoundary7e4c32"
+        body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="{field_name}"; filename="{filename}"\r\n'
+            f"Content-Type: {ctype}\r\n\r\n"
+            f"{content}\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        data = body
+        h["Content-Type"] = f"multipart/form-data; boundary={boundary}"
     req = urllib.request.Request(base + path, data=data, headers=h, method=method)
     try:
         r = OPENER.open(req)
@@ -61,7 +73,7 @@ def norm_json(obj, ignore_ids=False, sort_gp_assignments=False):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if k == "error_report_id":
+            if k in ("error_report_id", "last_activity_at"):
                 continue
             if ignore_ids and k in ("id", "course_id", "user_id", "context_id", "created_at", "updated_at", "url"):
                 out[k] = "<NORM>"
@@ -174,6 +186,8 @@ def check_write(label, method, path_a, path_b, p_a, p_b, json_body=None, form_bo
 
 rb = fx["read_basic"]
 rg = fx["read_gp_lp"]
+rgs = fx["read_gs"]
+ragp = fx["read_acc_gp"]
 wa = fx["write_rails"]
 wb = fx["write_rust"]
 wla = fx["write_lp_rails"]
@@ -217,10 +231,24 @@ check_read("history_api feed empty", "GET", f"/api/v1/courses/{rb['course_id']}/
 
 # --- HTML PAGES ---
 check_read("gradebooks#show default HTML ENV", "GET", f"/courses/{rb['course_id']}/gradebook", rb["teacher_p"], accept="text/html", html_env=True)
+check_read("gradebooks#show trailing slash HTML ENV", "GET", f"/courses/{rb['course_id']}/gradebook/", rb["teacher_p"], accept="text/html", html_env=True)
 check_read("gradebooks#show with GP+LP HTML ENV", "GET", f"/courses/{rg['course_id']}/gradebook", rg["teacher_p"], accept="text/html", html_env=True)
+check_read("gradebooks#show account GP HTML ENV", "GET", f"/courses/{ragp['course_id']}/gradebook", ragp["teacher_p"], accept="text/html", html_env=True)
+check_read("gradebooks#show learning_mastery 302", "GET", f"/courses/{rb['course_id']}/gradebook?view=learning_mastery", rb["teacher_p"], accept="text/html")
+check_read("gradebooks#show learning_mastery HTML ENV", "GET", f"/courses/{rb['course_id']}/gradebook", rb["teacher_lm_p"], accept="text/html", html_env=True)
+check_read("gradebooks#show enhanced srgb 302", "GET", f"/courses/{rb['course_id']}/gradebook?view=srgb", rb["teacher_p"], accept="text/html")
+check_read("gradebooks#show enhanced srgb HTML ENV", "GET", f"/courses/{rb['course_id']}/gradebook", rb["teacher_srgb_p"], accept="text/html", html_env=True)
 check_read("gradebooks#history HTML ENV", "GET", f"/courses/{rb['course_id']}/gradebook/history", rb["teacher_p"], accept="text/html", html_env=True)
 check_read("gradebooks#grade_summary teacher 302", "GET", f"/courses/{rb['course_id']}/grades", rb["teacher_p"], accept="text/html")
+check_read("gradebooks#grade_summary trailing slash 302", "GET", f"/courses/{rb['course_id']}/grades/", rb["teacher_p"], accept="text/html")
+check_read("gradebooks#grade_summary student HTML ENV", "GET", f"/courses/{rb['course_id']}/grades", rb["st1_p"], accept="text/html", html_env=True)
+check_read("gradebooks#grade_summary teacher->student HTML ENV", "GET", f"/courses/{rb['course_id']}/grades/{rb['st1_id']}", rb["teacher_p"], accept="text/html", html_env=True)
+check_read("gradebooks#grade_summary other student unauth", "GET", f"/courses/{rb['course_id']}/grades/{rb['st1_id']}", rb["st2_p"], accept="text/html")
 check_read("gradebook_uploads#new HTML ENV", "GET", f"/courses/{rb['course_id']}/gradebook_uploads/new", rb["teacher_p"], accept="text/html", html_env=True)
+
+# --- GRADING STANDARD SERIALIZER (Target 1) ---
+check_read("enrollments with grading_standard", "GET", f"/api/v1/courses/{rgs['course_id']}/enrollments", rgs["teacher_p"])
+check_read("course with grading_standard + total_scores", "GET", f"/api/v1/courses/{rgs['course_id']}?include[]=total_scores", rgs["st1_p"])
 
 # --- WRITES (twin fixtures) ---
 check_write("custom_cols create", "POST",
@@ -278,6 +306,21 @@ check_write("gradebook_settings student 403", "PUT",
             f"/api/v1/courses/{wb['course_id']}/gradebook_settings",
             wa["st1_p"], wb["st1_p"],
             json_body={"gradebook_settings": {"hide_total": "true"}})
+check_write("gradebook_settings POST _method=put", "POST",
+            f"/api/v1/courses/{wa['course_id']}/gradebook_settings",
+            f"/api/v1/courses/{wb['course_id']}/gradebook_settings",
+            wa["teacher_p"], wb["teacher_p"],
+            form_body="_method=put&gradebook_settings[hide_total]=true")
+check_write("gradebook_settings POST _method=put student 403", "POST",
+            f"/api/v1/courses/{wa['course_id']}/gradebook_settings",
+            f"/api/v1/courses/{wb['course_id']}/gradebook_settings",
+            wa["st1_p"], wb["st1_p"],
+            form_body="_method=put&gradebook_settings[hide_total]=true")
+check_write("custom_col_data POST _method=put", "POST",
+            f"/api/v1/courses/{wa['course_id']}/custom_gradebook_columns/{wa['col1_id']}/data/{wa['st1_id']}",
+            f"/api/v1/courses/{wb['course_id']}/custom_gradebook_columns/{wb['col1_id']}/data/{wb['st1_id']}",
+            wa["teacher_p"], wb["teacher_p"],
+            form_body="_method=put&column_data[content]=ViaPost")
 check_write("gradebook_filters create", "POST",
             f"/api/v1/courses/{wa['course_id']}/gradebook_filters",
             f"/api/v1/courses/{wb['course_id']}/gradebook_filters",
@@ -330,6 +373,58 @@ check_write("gradebook_upload data", "GET",
             f"/courses/{wa['course_id']}/gradebook_upload/data",
             f"/courses/{wb['course_id']}/gradebook_upload/data",
             wa["teacher_p"], wb["teacher_p"], ignore_ids=False)
+# Target 5b: gradebook_uploads#create (no file, CSV multipart, unauthorized student)
+def check_upload_create(label, p_a, p_b, form_body=None, multipart_file=None, check_env=False):
+    global passed, failed
+    now = next_now()
+    rs, rh, rb = send(rails_url, "POST", f"/courses/{wa['course_id']}/gradebook_uploads",
+                      pseudonym=p_a, accept="text/html", form_body=form_body, multipart_file=multipart_file, now=now)
+    us, uh, ub = send(rust_url, "POST", f"/courses/{wb['course_id']}/gradebook_uploads",
+                      pseudonym=p_b, accept="text/html", form_body=form_body, multipart_file=multipart_file, now=now)
+    ok = (rs == us)
+    diff = ""
+    if ok and check_env:
+        re_env = extract_env(rb)
+        ue_env = extract_env(ub)
+        def norm_uenv(env, cid):
+            if not env:
+                return None
+            out = {}
+            for k in ("uploaded_gradebook_data_path", "gradebook_path", "bulk_update_path",
+                      "bulk_update_custom_columns_path", "bulk_update_override_scores_path",
+                      "create_assignment_path", "new_gradebook_upload_path", "custom_grade_statuses"):
+                v = env.get(k)
+                if isinstance(v, str):
+                    v = v.replace(str(cid), "<CID>")
+                out[k] = v
+            prog = env.get("progress")
+            if isinstance(prog, dict):
+                out["progress_tag"] = prog.get("tag")
+                out["progress_state"] = prog.get("workflow_state")
+            return out
+        rn = norm_uenv(re_env, wa["course_id"])
+        un = norm_uenv(ue_env, wb["course_id"])
+        if rn != un:
+            ok = False
+            diff = f"env rails={rn!r}\n    rust ={un!r}"
+    elif not ok:
+        diff = f"status rails={rs} rust={us}"
+    if ok:
+        passed += 1
+        print(f"PASS {label} ({rs})")
+    else:
+        failed += 1
+        print(f"FAIL {label}: {diff}")
+
+check_upload_create("gradebook_uploads#create no file", wa["teacher_p"], wb["teacher_p"], form_body="")
+check_upload_create("gradebook_uploads#create student unauth", wa["st1_p"], wb["st1_p"], form_body="")
+check_upload_create(
+    "gradebook_uploads#create CSV multipart",
+    wa["teacher_p"], wb["teacher_p"],
+    multipart_file=("gradebook_upload[uploaded_data]", "grades.csv", "text/csv",
+                    f"Student Name,ID,Section,HW 1\nAlpha Student,{wa['st1_id']},,95\n"),
+    check_env=True,
+)
 # Re-test user_ids after gradebook_settings changed sort order to descending + show_inactive!
 def check_user_ids_twin(label):
     global passed, failed

@@ -190,6 +190,22 @@ pub async fn update(
     api::serve_json(app, req, move |call| handle_update(call, course_id, id)).await
 }
 
+pub async fn column_method_override(
+    State(app): State<AppState>,
+    Path((course_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let hdr = super::header_method_override(&req);
+    api::serve_json(app, req, move |call| async move {
+        match super::effective_post_override(&call, hdr).as_deref() {
+            Some("put") | Some("patch") => handle_update(call, course_id, id).await,
+            Some("delete") => handle_destroy(call, course_id, id).await,
+            _ => Err(Fallback("POST custom_gradebook_columns without _method override")),
+        }
+    })
+    .await
+}
+
 async fn handle_update(call: Call, raw_course_id: String, raw_id: String) -> Outcome {
     let course = match load_course(&call, &raw_course_id).await? {
         Ok(c) => c,
@@ -431,6 +447,21 @@ pub async fn data_update(
     .await
 }
 
+pub async fn data_update_method_override(
+    State(app): State<AppState>,
+    Path((course_id, id, user_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let hdr = super::header_method_override(&req);
+    api::serve_json(app, req, move |call| async move {
+        match super::effective_post_override(&call, hdr).as_deref() {
+            Some("put") | Some("patch") => handle_data_update(call, course_id, id, user_id).await,
+            _ => Err(Fallback("POST custom_gradebook_column_data without _method override")),
+        }
+    })
+    .await
+}
+
 async fn handle_data_update(
     call: Call,
     raw_course_id: String,
@@ -514,6 +545,21 @@ pub async fn data_bulk_update(
     req: Request,
 ) -> Response {
     api::serve_json(app, req, move |call| handle_data_bulk_update(call, course_id)).await
+}
+
+pub async fn data_bulk_update_method_override(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let hdr = super::header_method_override(&req);
+    api::serve_json(app, req, move |call| async move {
+        match super::effective_post_override(&call, hdr).as_deref() {
+            Some("put") | Some("patch") => handle_data_bulk_update(call, course_id).await,
+            _ => Err(Fallback("POST custom_gradebook_column_data bulk without _method override")),
+        }
+    })
+    .await
 }
 
 async fn handle_data_bulk_update(call: Call, raw_course_id: String) -> Outcome {

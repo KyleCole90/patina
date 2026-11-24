@@ -11,9 +11,11 @@
 
 mod custom_columns;
 mod data_endpoints;
+mod grade_summary;
 mod history_api;
 mod pages;
 mod settings_and_filters;
+mod uploads;
 
 use axum::Router;
 use axum::response::Response;
@@ -56,7 +58,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/custom_gradebook_columns/{id}",
-            ported(put(custom_columns::update).delete(custom_columns::destroy)),
+            ported(
+                put(custom_columns::update)
+                    .delete(custom_columns::destroy)
+                    .post(custom_columns::column_method_override),
+            ),
         )
         // Custom gradebook column data API (20 + 20 + 5 = 45 reqs)
         .route(
@@ -69,24 +75,39 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/custom_gradebook_columns/{id}/data/{user_id}",
-            ported(put(custom_columns::data_update)),
+            ported(
+                put(custom_columns::data_update)
+                    .post(custom_columns::data_update_method_override),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/custom_gradebook_column_data",
-            ported(put(custom_columns::data_bulk_update)),
+            ported(
+                put(custom_columns::data_bulk_update)
+                    .post(custom_columns::data_bulk_update_method_override),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/custom_gradebook_column_data.json",
-            ported(put(custom_columns::data_bulk_update)),
+            ported(
+                put(custom_columns::data_bulk_update)
+                    .post(custom_columns::data_bulk_update_method_override),
+            ),
         )
-        // Gradebook settings API (332 reqs)
+        // Gradebook settings API (332 + 188 POST _method=put reqs)
         .route(
             "/api/v1/courses/{course_id}/gradebook_settings",
-            ported(put(settings_and_filters::update_settings)),
+            ported(
+                put(settings_and_filters::update_settings)
+                    .post(settings_and_filters::update_settings_method_override),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/gradebook_settings.json",
-            ported(put(settings_and_filters::update_settings)),
+            ported(
+                put(settings_and_filters::update_settings)
+                    .post(settings_and_filters::update_settings_method_override),
+            ),
         )
         // Gradebook filters API (106 + 15 + 3 + 2 + 2 = 128 reqs)
         .route(
@@ -102,7 +123,8 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(settings_and_filters::filters_show)
                     .put(settings_and_filters::filters_update)
-                    .delete(settings_and_filters::filters_destroy),
+                    .delete(settings_and_filters::filters_destroy)
+                    .post(settings_and_filters::filters_method_override),
             ),
         )
         // Late policy API (44 + 6 = 50 reqs)
@@ -162,12 +184,24 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::gradebook_show)),
         )
         .route(
+            "/courses/{course_id}/gradebook/",
+            ported(get(pages::gradebook_show)),
+        )
+        .route(
             "/courses/{course_id}/gradebook/history",
             ported(get(pages::gradebook_history_page)),
         )
         .route(
             "/courses/{course_id}/grades",
-            ported(get(pages::grade_summary_index)),
+            ported(get(grade_summary::grade_summary_index)),
+        )
+        .route(
+            "/courses/{course_id}/grades/",
+            ported(get(grade_summary::grade_summary_index)),
+        )
+        .route(
+            "/courses/{course_id}/grades/{user_id}",
+            ported(get(grade_summary::grade_summary_show)),
         )
         .route(
             "/courses/{course_id}/gradebook_uploads/new",
@@ -175,7 +209,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/gradebook_uploads",
-            ported(get(pages::gradebook_uploads_new)),
+            ported(get(pages::gradebook_uploads_new).post(uploads::create)),
+        )
+        .route(
+            "/courses/{course_id}/gradebook_upload",
+            ported(get(uploads::show)),
         )
         // Gradebook history API (7 + 2 + 1 + 1 = 11 reqs)
         .route(
@@ -211,6 +249,20 @@ pub fn routes() -> Router<AppState> {
 // ---------------------------------------------------------------------------
 // Shared context & authorization helpers
 // ---------------------------------------------------------------------------
+
+pub(crate) fn header_method_override(req: &axum::extract::Request) -> Option<String> {
+    req.headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_ascii_lowercase())
+}
+
+pub(crate) fn effective_post_override(call: &Call, header_override: Option<String>) -> Option<String> {
+    call.params
+        .get("_method")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .or(header_override)
+}
 
 pub(crate) fn strip_json_ext(raw: &str) -> &str {
     raw.strip_suffix(".json").unwrap_or(raw)

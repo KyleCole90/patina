@@ -74,7 +74,7 @@ pub async fn gradebook_show(
     page::serve(app, req, move |req| handle_gradebook_show(req, course_id)).await
 }
 
-fn masked_csrf(token: &canvas_core::csrf::Raw) -> String {
+pub(crate) fn masked_csrf(token: &canvas_core::csrf::Raw) -> String {
     let mut pad = [0u8; 32];
     let _ = getrandom::fill(&mut pad);
     canvas_core::csrf::mask(token, pad)
@@ -175,7 +175,7 @@ fn late_policy_as_json(lp: &LatePolicyRow) -> Value {
     })
 }
 
-fn custom_grade_status_as_json(s: &CustomGradeStatusRow) -> Value {
+pub(crate) fn custom_grade_status_as_json(s: &CustomGradeStatusRow) -> Value {
     let t = |dt: chrono::NaiveDateTime| crate::api::json::time(dt.and_utc());
     json!({
         "id": s.id,
@@ -266,7 +266,7 @@ fn section_json(s: &VisibleSectionRow, include_sis: bool) -> Value {
     Value::Object(m)
 }
 
-async fn flag_on(fenv: &FlagEnv<'_>, target_ref: ContextRef, flag: &str) -> Result<bool, Fallback> {
+pub(crate) async fn flag_on(fenv: &FlagEnv<'_>, target_ref: ContextRef, flag: &str) -> Result<bool, Fallback> {
     let Some(t) = Target::load(fenv, target_ref)
         .await
         .map_err(|_| Fallback("flag target"))?
@@ -278,26 +278,45 @@ async fn flag_on(fenv: &FlagEnv<'_>, target_ref: ContextRef, flag: &str) -> Resu
         .map_err(|_| Fallback("flag eval"))
 }
 
-fn restrict_quantitative_data(
+pub(crate) async fn restrict_quantitative_data(
+    pool: &canvas_db::PgPool,
+    fenv: &FlagEnv<'_>,
+    registry: &canvas_flags::Registry,
     course_settings: &Settings,
-    account_chain: &[(i64, Option<String>)],
-    can_manage_grades: bool,
-    restrict_flag_on: bool,
-) -> bool {
-    if can_manage_grades {
-        return false;
+    root_account_id: i64,
+    account_id: i64,
+    user_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<bool, Fallback> {
+    if !course_settings.truthy("restrict_quantitative_data") {
+        return Ok(false);
     }
-    if !restrict_flag_on {
-        return false;
+    if !flag_on(fenv, ContextRef::Account(root_account_id), "restrict_quantitative_data").await? {
+        return Ok(false);
     }
-    let course_val = course_settings.truthy("restrict_quantitative_data");
-    if course_val {
-        return true;
-    }
-    account_chain.iter().any(|(_, raw)| {
-        let s = Settings::parse(raw.as_deref());
-        s.truthy("restrict_quantitative_data")
-    })
+    use canvas_policy::Policy;
+    use canvas_policy::ids::{AccountId, UserId};
+    use canvas_policy::load::{Scope, load};
+    let facts = load(
+        pool,
+        &Scope {
+            users: vec![UserId(user_id)],
+            accounts: vec![AccountId(account_id)],
+            courses: vec![],
+        },
+    )
+    .await?;
+    let mut pf = crate::policy_flags::PolicyFlags::new(registry);
+    let is_account_admin = if let Some(acc) = facts.accounts.get(&AccountId(account_id)) {
+        pf.settle(fenv, |f| {
+            Policy::new(&facts, f, now).grants(acc, Some(UserId(user_id)), "manage")
+        })
+        .await
+        .map_err(|_| Fallback("account manage policy eval"))?
+    } else {
+        false
+    };
+    Ok(!is_account_admin)
 }
 
 async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Response, Fallback> {
@@ -362,7 +381,16 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
             set_user_preference(pool, me, "gradebook_settings", &course_sub, Some(&y), now).await?;
         }
         if req_view == "learning_mastery" && outcome_gradebook_enabled {
-            return Err(Fallback("gradebooks#show learning_mastery view"));
+            return render_learning_mastery(
+                &req,
+                &shell,
+                ctx,
+                &course,
+                &fenv,
+                now,
+                course_gid,
+            )
+            .await;
         }
         return Ok(found(&format!("{}/courses/{}/gradebook", shell.base_url, course.id)));
     }
@@ -377,7 +405,17 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         gb_version.as_str(),
         "srgb" | "individual" | "individual_enhanced"
     ) {
-        return Err(Fallback("gradebooks#show enhanced individual gradebook"));
+        return render_enhanced_individual_gradebook(
+            &req,
+            &shell,
+            ctx,
+            &course,
+            &fenv,
+            now,
+            course_gid,
+            outcome_gradebook_enabled,
+        )
+        .await;
     }
 
     let course_settings_pref =
@@ -388,7 +426,16 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         == Some("learning_mastery")
         && outcome_gradebook_enabled
     {
-        return Err(Fallback("gradebooks#show learning_mastery view"));
+        return render_learning_mastery(
+            &req,
+            &shell,
+            ctx,
+            &course,
+            &fenv,
+            now,
+            course_gid,
+        )
+        .await;
     }
 
     // Check fallbacks for rare features on default gradebook
@@ -427,26 +474,9 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         None
     };
 
-    let gp_is_account_owned = gp_group.as_ref().is_some_and(|g| g.account_id.is_some());
-    if gp_is_account_owned {
-        // Account-level grading period permissions check `account.grants_right?(user, :manage)`
-        return Err(Fallback("gradebooks#show account-level grading periods"));
-    }
-    let mut active_gps_json = Vec::with_capacity(gp_rows.len());
-    let last_idx = gp_rows.len().saturating_sub(1);
-    for (idx, p) in gp_rows.iter().enumerate() {
-        active_gps_json.push(period_json(
-            p,
-            ctx.can("read"),
-            ctx.can("manage"),
-            false,
-            idx == last_idx,
-            now,
-        )?);
-    }
-    let gp_set_json = gp_group
-        .as_ref()
-        .map(|g| grading_period_group_json(g, active_gps_json.clone()));
+    let (active_gps_json, gp_set_json) =
+        build_grading_periods_json(pool, &fenv, &shell, &ctx, gp_group.as_ref(), &gp_rows, now)
+            .await?;
 
     // Grading standards
     let mut codes = vec![format!("course_{}", course.id)];
@@ -459,19 +489,8 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     for s in &std_rows {
         grading_schemes_json.push(grading_standard_as_json(s)?);
     }
-    let course_default_std = match course.grading_standard_id {
-        Some(sid) if sid > 0 => db::find_grading_standard(pool, sid).await?,
-        _ => None,
-    };
-    let (default_std_data, default_std_points, default_std_scale) = match &course_default_std {
-        Some(s) => (
-            parse_standard_data_json(s.data.as_deref(), s.version)?,
-            s.points_based,
-            s.scaling_factor,
-        ),
-        None => (default_standard_data_json(), false, 1.0_f64),
-    };
-    let grading_standard_enabled = course.grading_standard_id.is_some();
+    let (grading_standard_enabled, default_std_data, default_std_points, default_std_scale) =
+        resolve_course_grading_standard(pool, &course, &account_chain_ids, now).await?;
 
     // Colors & custom grade statuses
     let custom_statuses_enabled = flag_on(&fenv, sa_ref, "custom_gradebook_statuses").await?;
@@ -635,13 +654,17 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     let post_grades_enhanced = flag_on(&fenv, course_ref, "post_grades_enhanced_modal").await?;
     let proxy_uploads = flag_on(&fenv, sa_ref, "proxy_file_uploads").await?
         && ctx.can("proxy_assignment_submission");
-    let restrict_quant_flag = flag_on(&fenv, course_ref, "restrict_quantitative_data").await?;
     let restrict_quant = restrict_quantitative_data(
+        pool,
+        &fenv,
+        &req.ctx.app.flags,
         &course_settings_parsed,
-        &account_chain,
-        gradebook_is_editable,
-        restrict_quant_flag,
-    );
+        course.root_account_id,
+        course.account_id,
+        shell.user.id,
+        now,
+    )
+    .await?;
     let rubric_ie = flag_on(&fenv, course_ref, "enhanced_rubrics").await?
         && flag_on(&fenv, course_ref, "rubric_assessment_import_export").await?;
     let msg_observers = flag_on(&fenv, sa_ref, "message_observers_of_students_who").await?;
@@ -869,6 +892,545 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     page::render(&req, &shell, page).await
 }
 
+async fn build_grading_periods_json(
+    pool: &canvas_db::PgPool,
+    fenv: &FlagEnv<'_>,
+    shell: &Shell,
+    ctx: &CourseShell,
+    gp_group: Option<&GradingPeriodGroupRow>,
+    gp_rows: &[GradingPeriodRow],
+    now: chrono::NaiveDateTime,
+) -> Result<(Vec<Value>, Option<Value>), Fallback> {
+    let (can_read, can_manage, can_create) = match gp_group.and_then(|g| g.account_id) {
+        Some(acct_id) => {
+            use canvas_policy::Policy;
+            use canvas_policy::ids::{AccountId, UserId};
+            use canvas_policy::load::{Scope, load};
+            let facts = load(
+                pool,
+                &Scope {
+                    users: vec![UserId(shell.user.id)],
+                    accounts: vec![AccountId(acct_id), AccountId(shell.site_admin)],
+                    courses: vec![],
+                },
+            )
+            .await?;
+            let Some(acct) = facts.accounts.get(&AccountId(acct_id)) else {
+                return Err(Fallback("gradebooks#show account-level grading periods"));
+            };
+            let mut pf = crate::policy_flags::PolicyFlags::new(fenv.registry);
+            let me = Some(UserId(shell.user.id));
+            let acct_read = pf
+                .settle(fenv, |f| Policy::new(&facts, f, now).grants(acct, me, "read"))
+                .await
+                .map_err(|_| Fallback("policy flag eval"))?;
+            let associated = facts
+                .user_accounts
+                .iter()
+                .any(|(u, a, _)| *u == UserId(shell.user.id) && *a == AccountId(acct_id));
+            let acct_manage = pf
+                .settle(fenv, |f| Policy::new(&facts, f, now).grants(acct, me, "manage"))
+                .await
+                .map_err(|_| Fallback("policy flag eval"))?;
+            (acct_read || associated, acct_manage, acct_manage)
+        }
+        None => (ctx.can("read"), ctx.can("manage"), false),
+    };
+    let mut active_gps_json = Vec::with_capacity(gp_rows.len());
+    let last_idx = gp_rows.len().saturating_sub(1);
+    for (idx, p) in gp_rows.iter().enumerate() {
+        active_gps_json.push(period_json(
+            p,
+            can_read,
+            can_manage,
+            can_create,
+            idx == last_idx,
+            now,
+        )?);
+    }
+    let gp_set_json = gp_group.map(|g| grading_period_group_json(g, active_gps_json.clone()));
+    Ok((active_gps_json, gp_set_json))
+}
+
+pub(crate) async fn resolve_course_grading_standard_row(
+    pool: &canvas_db::PgPool,
+    course: &db::CourseRow,
+    account_chain_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(bool, Option<GradingStandardRow>), Fallback> {
+    let mut acct_std: Option<GradingStandardRow> = None;
+    for &aid in account_chain_ids {
+        if let Some(a) = canvas_db::grading_config_rows::account(pool, aid).await? {
+            if let Some(sid) = a.grading_standard_id {
+                if sid > 0 {
+                    acct_std = db::find_grading_standard(pool, sid).await?;
+                }
+                break;
+            }
+        }
+    }
+    let enabled = course.grading_standard_id.is_some() || acct_std.is_some();
+    let effective = match course.grading_standard_id {
+        Some(sid) if sid > 0 => db::find_grading_standard(pool, sid).await?,
+        Some(_) => None,
+        None => {
+            if course_is_completed(course, now) {
+                None
+            } else {
+                acct_std
+            }
+        }
+    };
+    Ok((enabled, effective))
+}
+
+async fn resolve_course_grading_standard(
+    pool: &canvas_db::PgPool,
+    course: &db::CourseRow,
+    account_chain_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<(bool, Value, bool, f64), Fallback> {
+    let (enabled, effective) =
+        resolve_course_grading_standard_row(pool, course, account_chain_ids, now).await?;
+    let (data, points, scale) = match &effective {
+        Some(s) => (
+            parse_standard_data_json(s.data.as_deref(), s.version)?,
+            s.points_based,
+            s.scaling_factor,
+        ),
+        None => (default_standard_data_json(), false, 1.0_f64),
+    };
+    Ok((enabled, data, points, scale))
+}
+
+pub(crate) async fn resolve_outcome_proficiency_json(
+    pool: &canvas_db::PgPool,
+    fenv: &FlagEnv<'_>,
+    course: &db::CourseRow,
+    account_chain_ids: &[i64],
+    now: chrono::NaiveDateTime,
+) -> Result<Value, Fallback> {
+    let root_ref = ContextRef::Account(course.root_account_id);
+    if !flag_on(fenv, root_ref, "non_scoring_rubrics").await? {
+        return Ok(Value::Null);
+    }
+    let acct_scales = flag_on(fenv, root_ref, "account_level_mastery_scales").await?;
+    let mut found_ratings = None;
+    if acct_scales {
+        if let Some(p) =
+            canvas_db::outcomes_rubrics_rows::find_outcome_proficiency(pool, "Course", course.id, true)
+                .await?
+        {
+            found_ratings = Some(canvas_db::outcomes_rubrics_rows::proficiency_ratings(pool, p.id).await?);
+        }
+    }
+    if found_ratings.is_none() {
+        for &aid in account_chain_ids {
+            if let Some(p) =
+                canvas_db::outcomes_rubrics_rows::find_outcome_proficiency(pool, "Account", aid, true)
+                    .await?
+            {
+                found_ratings =
+                    Some(canvas_db::outcomes_rubrics_rows::proficiency_ratings(pool, p.id).await?);
+                break;
+            }
+        }
+    }
+    if found_ratings.is_none() && acct_scales {
+        let (_, ratings) =
+            canvas_db::outcomes_rubrics_writes::find_or_create_default_outcome_proficiency(
+                pool,
+                "Account",
+                course.root_account_id,
+                course.root_account_id,
+                now,
+            )
+            .await?;
+        found_ratings = Some(ratings);
+    }
+    let Some(ratings) = found_ratings else {
+        return Ok(Value::Null);
+    };
+    let arr: Vec<Value> = ratings
+        .iter()
+        .map(|r| {
+            json!({
+                "description": r.description,
+                "points": r.points,
+                "mastery": r.mastery,
+                "color": r.color,
+            })
+        })
+        .collect();
+    Ok(json!({ "ratings": arr }))
+}
+
+async fn render_learning_mastery(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    course: &db::CourseRow,
+    fenv: &FlagEnv<'_>,
+    now: chrono::NaiveDateTime,
+    course_gid: i64,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let cid = course.id;
+    let base = &shell.base_url;
+    let course_ref = ContextRef::Course(cid);
+    let root_ref = ContextRef::Account(course.root_account_id);
+    let sa_ref = ContextRef::Account(shell.site_admin);
+
+    let account_chain = db::account_chain_settings(pool, course.account_id).await?;
+    let account_chain_ids: Vec<i64> = account_chain.iter().map(|(id, _)| *id).collect();
+    let chain_settings_rows =
+        canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+
+    let limit_vis = flag_on(fenv, root_ref, "limit_section_visibility_in_lmgb").await?;
+    let vis_sec_ids: Option<Vec<i64>> = if limit_vis {
+        let user_vis = db::user_course_visibilities(pool, cid, me).await?;
+        let active_vis: Vec<_> = user_vis
+            .iter()
+            .filter(|v| {
+                v.temporary_enrollment_pairing_id.is_none()
+                    || v.es_state.as_deref() == Some("active")
+            })
+            .collect();
+        let limited =
+            !active_vis.is_empty() && active_vis.iter().all(|v| v.limit_privileges_to_course_section);
+        if limited {
+            Some(active_vis.iter().map(|v| v.course_section_id).collect())
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let visible_sections = db::course_visible_sections(pool, cid, vis_sec_ids.as_deref()).await?;
+    let include_sis = ctx.can("read_sis") || ctx.can("manage_sis");
+    let sections_val: Vec<Value> = visible_sections
+        .iter()
+        .map(|s| section_json(s, include_sis))
+        .collect();
+
+    let conv_folder_id = db::find_or_create_conversation_attachments_folder(pool, me, now).await?;
+    let course_settings_pref =
+        get_gradebook_settings_map(pool, me, &PrefSubKey::Int(course_gid)).await?;
+
+    let acct_mastery_scales = flag_on(fenv, root_ref, "account_level_mastery_scales").await?;
+    let friendly_desc = flag_on(fenv, sa_ref, "outcomes_friendly_description").await?;
+    let student_reporting = flag_on(fenv, course_ref, "lmgb_student_reporting").await?;
+    let improved_lmgb = flag_on(fenv, course_ref, "improved_lmgb").await?;
+    let outcome_avg = flag_on(fenv, root_ref, "outcome_average_calculation").await?;
+    let os_results = flag_on(fenv, course_ref, "outcome_service_results_to_canvas").await?;
+    let new_decay = flag_on(fenv, root_ref, "outcomes_new_decaying_average_calculation").await?;
+    let allow_diff_tags = account_inherited_bool(
+        &chain_settings_rows,
+        "allow_assign_to_differentiation_tags",
+        false,
+    ) && ctx.can("manage_tags_add");
+    let outcome_prof =
+        resolve_outcome_proficiency_json(pool, fenv, course, &account_chain_ids, now).await?;
+
+    let mut gb_options = Map::new();
+    gb_options.insert("context_id".into(), json!(cid.to_string()));
+    gb_options.insert("context_url".into(), json!(format!("/courses/{cid}")));
+    gb_options.insert("ACCOUNT_LEVEL_MASTERY_SCALES".into(), json!(acct_mastery_scales));
+    gb_options.insert("OUTCOMES_FRIENDLY_DESCRIPTION".into(), json!(friendly_desc));
+    gb_options.insert("LMGB_STUDENT_REPORTING".into(), json!(student_reporting));
+    gb_options.insert("outcome_proficiency".into(), outcome_prof);
+    gb_options.insert(
+        "message_attachment_upload_folder_id".into(),
+        json!(conv_folder_id.to_string()),
+    );
+    gb_options.insert(
+        "permissions".into(),
+        json!({ "allow_assign_to_differentiation_tags": allow_diff_tags }),
+    );
+    gb_options.insert("sections".into(), json!(sections_val));
+    gb_options.insert("settings".into(), Value::Object(course_settings_pref));
+    gb_options.insert(
+        "settings_update_url".into(),
+        json!(format!("{base}/api/v1/courses/{cid}/gradebook_settings")),
+    );
+    gb_options.insert("IMPROVED_LMGB".into(), json!(improved_lmgb));
+
+    let mut env = Map::new();
+    insert_tutorial_js_env(&mut env, pool, fenv, shell, true, ctx.can("manage")).await?;
+    insert_student_context_cards_js_env(
+        &mut env,
+        pool,
+        &shell.base_url,
+        ToolContext::Course(cid),
+        &account_chain_ids,
+        |r| ctx.try_can(r),
+    )
+    .await?;
+    env.insert("GRADEBOOK_OPTIONS".into(), Value::Object(gb_options));
+    env.insert("OUTCOME_AVERAGE_CALCULATION".into(), json!(outcome_avg));
+    env.insert("outcome_service_results_to_canvas".into(), json!(os_results));
+    env.insert(
+        "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
+        json!(new_decay),
+    );
+
+    let instui_nav = shell.flag(Owner::Root, "instui_nav");
+    let (js_bundles, content) = if improved_lmgb {
+        (
+            vec!["learning_mastery_v2"],
+            "<div id=\"gradebook_wrapper\">\n    <div id=\"learning_mastery_gradebook\"></div>\n</div>".to_string(),
+        )
+    } else {
+        let pad = if instui_nav { "2.25em 0" } else { "0.4em 0" };
+        (
+            vec!["learning_mastery"],
+            format!(
+                r#"<div id="gradebook_wrapper">
+    <h1 class="screenreader-only">Learning Mastery</h1>
+    <div class="outcome-gradebook-container">
+      <nav style="display: flex; justify-content: space-between; padding: {pad};">
+        <span
+          style="display: flex; flex-direction: column; justify-content: center;"
+          data-component="GradebookMenu"></span>
+        <div class="outcome-menus">
+          <span data-component="SectionFilter" data-variant="DefaultGradebookLearningMastery"></span>
+        </div>
+      </nav>
+
+      <div class="outcome-gradebook"></div>
+      <div id="outcome-gradebook-paginator" style="height: 2.375em"></div>
+    </div>
+</div>"#
+            ),
+        )
+    };
+
+    let course_name = course.name.as_deref().unwrap_or("");
+    let page = ctx.page(Page {
+        title: Some(format!("Learning Mastery - {course_name}")),
+        js_bundles,
+        css_bundles: vec!["slickgrid", "learning_mastery"],
+        env,
+        body_classes: vec!["gradebook", "full-width"],
+        crumbs: vec![Crumb::link("Grades", format!("/courses/{cid}/grades"))],
+        active_tab: Some("grades"),
+        context_in_env: true,
+        content,
+        collapse_course_menu: true,
+        ..Default::default()
+    });
+    page::render(req, shell, page).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_enhanced_individual_gradebook(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    course: &db::CourseRow,
+    fenv: &FlagEnv<'_>,
+    now: chrono::NaiveDateTime,
+    course_gid: i64,
+    outcome_gradebook_enabled: bool,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let cid = course.id;
+    let base = &shell.base_url;
+    let course_ref = ContextRef::Course(cid);
+    let acct_ref = ContextRef::Account(course.account_id);
+    let root_ref = ContextRef::Account(course.root_account_id);
+    let sa_ref = ContextRef::Account(shell.site_admin);
+
+    let last_csv = db::last_gradebook_csv(pool, cid, me).await?;
+    if last_csv.as_ref().is_some_and(|(c, _)| c.attachment_id.is_some()) {
+        return Err(Fallback("gradebooks#show with exported CSV attachment"));
+    }
+    if db::plugin_setting_enabled(pool, "grade_export").await? {
+        return Err(Fallback("gradebooks#show grade_export plugin enabled"));
+    }
+
+    let (gp_group, gp_rows) =
+        db::course_grading_periods(pool, cid, course.enrollment_term_id).await?;
+    let (active_gps_json, gp_set_json) =
+        build_grading_periods_json(pool, fenv, shell, &ctx, gp_group.as_ref(), &gp_rows, now)
+            .await?;
+
+    let account_chain = db::account_chain_settings(pool, course.account_id).await?;
+    let account_chain_ids: Vec<i64> = account_chain.iter().map(|(id, _)| *id).collect();
+    let mut codes = vec![format!("course_{cid}")];
+    for &aid in &account_chain_ids {
+        codes.push(format!("account_{aid}"));
+    }
+    // `GradingStandard.for(@context)` with default `include_archived: false`
+    let std_rows = db::grading_standards_for_codes(pool, &codes, false).await?;
+    let mut grading_schemes_json = Vec::with_capacity(std_rows.len());
+    for s in &std_rows {
+        grading_schemes_json.push(grading_standard_as_json(s)?);
+    }
+    let (grading_standard_enabled, default_std_data, default_std_points, default_std_scale) =
+        resolve_course_grading_standard(pool, course, &account_chain_ids, now).await?;
+
+    let teacher_notes_val = db::find_teacher_notes_column(pool, cid)
+        .await?
+        .map(|c| custom_column_json(&c));
+    let conv_folder_id = db::find_or_create_conversation_attachments_folder(pool, me, now).await?;
+    let gb_csv_progress = match &last_csv {
+        Some((_, p)) => Some(progress_json(p, base)?),
+        None => None,
+    };
+    let course_settings_pref =
+        get_gradebook_settings_map(pool, me, &PrefSubKey::Int(course_gid)).await?;
+
+    let course_settings_parsed = Settings::parse(course.settings.as_deref());
+    let gradebook_is_editable = ctx.can("manage_grades");
+    let final_grade_override_enabled = flag_on(fenv, course_ref, "final_grades_override").await?;
+    let allow_final_grade_override = final_grade_override_enabled
+        && course_setting_str(&course_settings_parsed, "allow_final_grade_override") == Some("true");
+    let filter_sg_flag = flag_on(fenv, root_ref, "filter_speed_grader_by_student_group").await?;
+    let filter_sg_setting = filter_sg_flag
+        && course_setting_bool(&course_settings_parsed, "filter_speed_grader_by_student_group");
+    let show_total_as_points =
+        course_setting_bool(&course_settings_parsed, "show_total_grade_as_points")
+            && course.group_weighting_scheme.as_deref() != Some("percent")
+            && !gp_group.as_ref().is_some_and(|g| g.weighted.unwrap_or(false));
+    let grades_are_weighted = gp_group.as_ref().is_some_and(|g| g.weighted.unwrap_or(false))
+        || course.group_weighting_scheme.as_deref() == Some("percent");
+
+    let assign_enhancements = flag_on(fenv, course_ref, "assignments_2_student").await?;
+    let ignore_unposted_anon =
+        flag_on(fenv, root_ref, "grade_calc_ignore_unposted_anonymous").await?;
+    let proxy_uploads = flag_on(fenv, sa_ref, "proxy_file_uploads").await?
+        && ctx.can("proxy_assignment_submission");
+    let allow_view_ungraded = flag_on(fenv, acct_ref, "view_ungraded_as_zero").await?;
+    let stickers = flag_on(fenv, course_ref, "submission_stickers").await?;
+
+    let mut gb_options = Map::new();
+    gb_options.insert("active_grading_periods".into(), json!(active_gps_json));
+    gb_options.insert("assignment_enhancements_enabled".into(), json!(assign_enhancements));
+    gb_options.insert("attachment_url".into(), Value::Null);
+    gb_options.insert(
+        "change_grade_url".into(),
+        json!(format!(
+            "{base}/api/v1/courses/{cid}/assignments/:assignment/submissions/:submission?include%5B%5D=visibility&include%5B%5D=sub_assignment_submissions"
+        )),
+    );
+    gb_options.insert(
+        "course_settings".into(),
+        json!({
+            "allow_final_grade_override": allow_final_grade_override,
+            "filter_speed_grader_by_student_group": filter_sg_setting,
+        }),
+    );
+    gb_options.insert("context_id".into(), json!(cid.to_string()));
+    gb_options.insert("context_url".into(), json!(format!("/courses/{cid}")));
+    gb_options.insert(
+        "custom_column_data_url".into(),
+        json!(format!("{base}/api/v1/courses/{cid}/custom_gradebook_columns/:id/data?per_page=100")),
+    );
+    gb_options.insert(
+        "custom_column_datum_url".into(),
+        json!(format!("{base}/api/v1/courses/{cid}/custom_gradebook_columns/:id/data/:user_id")),
+    );
+    gb_options.insert(
+        "custom_column_url".into(),
+        json!(format!("{base}/api/v1/courses/{cid}/custom_gradebook_columns/:id")),
+    );
+    gb_options.insert(
+        "custom_columns_url".into(),
+        json!(format!("{base}/api/v1/courses/{cid}/custom_gradebook_columns")),
+    );
+    gb_options.insert(
+        "export_gradebook_csv_url".into(),
+        json!(format!("{base}/courses/{cid}/gradebook_csv")),
+    );
+    gb_options.insert("final_grade_override_enabled".into(), json!(final_grade_override_enabled));
+    gb_options.insert(
+        "grade_calc_ignore_unposted_anonymous_enabled".into(),
+        json!(ignore_unposted_anon),
+    );
+    gb_options.insert("gradebook_csv_progress".into(), json!(gb_csv_progress));
+    gb_options.insert("gradebook_is_editable".into(), json!(gradebook_is_editable));
+    gb_options.insert("grades_are_weighted".into(), json!(grades_are_weighted));
+    gb_options.insert("grading_period_set".into(), json!(gp_set_json));
+    gb_options.insert("grading_schemes".into(), json!(grading_schemes_json));
+    gb_options.insert(
+        "grading_standard".into(),
+        if grading_standard_enabled { default_std_data } else { Value::Bool(false) },
+    );
+    gb_options.insert("grading_standard_points_based".into(), json!(default_std_points));
+    gb_options.insert("grading_standard_scaling_factor".into(), json!(default_std_scale));
+    gb_options.insert("group_weighting_scheme".into(), json!(course.group_weighting_scheme));
+    gb_options.insert("outcome_gradebook_enabled".into(), json!(outcome_gradebook_enabled));
+    gb_options.insert(
+        "outcome_rollups_url".into(),
+        json!(format!("{base}/api/v1/courses/{cid}/outcome_rollups?per_page=100")),
+    );
+    gb_options.insert("proxy_submissions_allowed".into(), json!(proxy_uploads));
+    gb_options.insert("publish_to_sis_enabled".into(), json!(false));
+    gb_options.insert(
+        "publish_to_sis_url".into(),
+        json!(format!("/courses/{cid}/details#tab-grade-publishing")),
+    );
+    gb_options.insert(
+        "reorder_custom_columns_url".into(),
+        json!(format!("{base}/api/v1/courses/{cid}/custom_gradebook_columns/reorder")),
+    );
+    gb_options.insert("save_view_ungraded_as_zero_to_server".into(), json!(allow_view_ungraded));
+    gb_options.insert(
+        "setting_update_url".into(),
+        json!(format!("{base}/api/v1/courses/{cid}/settings")),
+    );
+    gb_options.insert("settings".into(), Value::Object(course_settings_pref));
+    gb_options.insert(
+        "settings_update_url".into(),
+        json!(format!("{base}/api/v1/courses/{cid}/gradebook_settings")),
+    );
+    gb_options.insert("show_total_grade_as_points".into(), json!(show_total_as_points));
+    gb_options.insert("stickers_enabled".into(), json!(stickers));
+    gb_options.insert("teacher_notes".into(), json!(teacher_notes_val));
+    gb_options.insert(
+        "message_attachment_upload_folder_id".into(),
+        json!(conv_folder_id.to_string()),
+    );
+    gb_options.insert(
+        "download_assignment_submissions_url".into(),
+        json!(format!("/courses/{cid}/assignments/:assignment/submissions?zip=1")),
+    );
+
+    let mut env = Map::new();
+    env.insert("GRADEBOOK_OPTIONS".into(), Value::Object(gb_options));
+
+    let assets = crate::page::assets::get().map_err(Fallback)?;
+    let entries = assets.entries();
+    let mut prefetches = String::new();
+    for url in assets.scripts_for("enhanced_individual_gradebook") {
+        if !entries.contains(&url) {
+            prefetches.push_str(&format!(
+                "<link rel=\"preload\" href=\"{}\" as=\"script\" type=\"text/javascript\">\n",
+                html_escape(&url)
+            ));
+        }
+    }
+    prefetches.push_str("<script>\n//<![CDATA[\n(window.deferredBundles || (window.deferredBundles = [])).push('enhanced_individual_gradebook');\n//]]>\n</script>");
+
+    let page = ctx.page(Page {
+        title: Some("Gradebook: Individual View".into()),
+        js_bundles: vec![],
+        css_bundles: vec!["enhanced_individual_gradebook"],
+        env,
+        body_classes: vec![],
+        crumbs: vec![Crumb::link("Grades", format!("/courses/{cid}/grades"))],
+        active_tab: Some("grades"),
+        context_in_env: true,
+        content: String::new(),
+        prefetches,
+        ..Default::default()
+    });
+    page::render(req, shell, page).await
+}
+
 fn render_gradebook_body(
     base: &str,
     cid: i64,
@@ -1076,32 +1638,6 @@ async fn handle_gradebook_history_page(req: Req, raw_course_id: String) -> Resul
         ..Default::default()
     });
     page::render(&req, &shell, page).await
-}
-
-// ---------------------------------------------------------------------------
-// GET /courses/{course_id}/grades (`gradebooks#grade_summary` — teacher redirect)
-// ---------------------------------------------------------------------------
-
-pub async fn grade_summary_index(
-    State(app): State<AppState>,
-    Path(course_id): Path<String>,
-    req: Request,
-) -> Response {
-    page::serve(app, req, move |req| handle_grade_summary_index(req, course_id)).await
-}
-
-async fn handle_grade_summary_index(req: Req, raw_course_id: String) -> Result<Response, Fallback> {
-    if raw_course_id.contains('.') {
-        return Err(Fallback("gradebooks#grade_summary format suffix"));
-    }
-    let course_id = parse_id(&raw_course_id).ok_or(Fallback("invalid course_id"))?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, &["manage_grades", "view_all_grades"]).await?;
-    if ctx.can("manage_grades") || ctx.can("view_all_grades") {
-        // `GradeSummaryPresenter#user_needs_redirection?`
-        return Ok(found(&format!("{}/courses/{course_id}/gradebook", shell.base_url)));
-    }
-    Err(Fallback("gradebooks#grade_summary student HTML view"))
 }
 
 // ---------------------------------------------------------------------------

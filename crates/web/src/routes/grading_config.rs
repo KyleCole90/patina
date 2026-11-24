@@ -27,7 +27,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/courses/{course_id}/grading_periods", ported(get(course_periods)))
         .route(
             "/api/v1/courses/{course_id}/grading_periods/{id}",
-            ported(get(course_period).put(course_period_update).delete(course_period_destroy)),
+            ported(
+                get(course_period)
+                    .put(course_period_update)
+                    .delete(course_period_destroy)
+                    .post(course_period_method_override),
+            ),
         )
         .route(
             "/api/v1/accounts/{account_id}/grading_periods/{id}",
@@ -89,6 +94,7 @@ enum Action {
     CoursePeriod,
     PeriodUpdate,
     PeriodDestroy,
+    PeriodMethodOverride,
     PeriodSets,
     PeriodSetsCreate,
     PeriodSetsUpdate,
@@ -126,6 +132,7 @@ route!(course_periods, Which::Course, Action::CoursePeriods);
 route!(course_period, Which::Course, Action::CoursePeriod);
 route!(course_period_update, Which::Course, Action::PeriodUpdate, serve_json);
 route!(course_period_destroy, Which::Course, Action::PeriodDestroy);
+route!(course_period_method_override, Which::Course, Action::PeriodMethodOverride, serve_json);
 route!(account_period_destroy, Which::Account, Action::PeriodDestroy);
 route!(period_sets, Which::Account, Action::PeriodSets);
 route!(period_sets_create, Which::Account, Action::PeriodSetsCreate, serve_json);
@@ -242,6 +249,18 @@ async fn run(call: Call, meta: Meta, which: Which, action: Action, params: Vec<(
         Action::CoursePeriod => periods::course_show(&call, &ctx, id.unwrap_or_default()).await,
         Action::PeriodUpdate => period_writes::period_update(&call, &ctx, id.unwrap_or_default()).await,
         Action::PeriodDestroy => period_writes::period_destroy(&call, &ctx, id.unwrap_or_default()).await,
+        Action::PeriodMethodOverride => {
+            let method = call.params.get("_method").map(str::to_ascii_lowercase);
+            match method.as_deref() {
+                Some("put") | Some("patch") => {
+                    period_writes::period_update(&call, &ctx, id.unwrap_or_default()).await
+                }
+                Some("delete") => {
+                    period_writes::period_destroy(&call, &ctx, id.unwrap_or_default()).await
+                }
+                _ => Err(Fallback("POST grading_periods without _method override")),
+            }
+        }
         Action::PeriodSets => periods::sets_index(&call, &ctx).await,
         Action::PeriodSetsCreate => period_writes::sets_create(&call, &ctx).await,
         Action::PeriodSetsUpdate => period_writes::sets_update(&call, &ctx, id.unwrap_or_default()).await,

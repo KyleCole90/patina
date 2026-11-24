@@ -739,6 +739,37 @@ pub async fn create_progress(
     .await
 }
 
+pub async fn find_progress(pool: &PgPool, id: i64) -> Result<Option<ProgressRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, user_id, tag, completion,
+                workflow_state, created_at, updated_at, message, results
+         FROM public.progresses
+         WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn set_progress_delayed_job_id(
+    conn: &mut sqlx::PgConnection,
+    id: i64,
+    delayed_job_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.progresses
+         SET delayed_job_id = $2, updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(delayed_job_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
 pub async fn last_progress_by_tag(
     pool: &PgPool,
     context_id: i64,
@@ -2048,6 +2079,27 @@ pub async fn delete_gradebook_upload(pool: &PgPool, id: i64) -> Result<(), sqlx:
         .map(drop)
 }
 
+pub async fn insert_gradebook_upload(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    user_id: i64,
+    progress_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.gradebook_uploads
+           (course_id, user_id, progress_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $4)
+         RETURNING id",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(progress_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
 // ---------------------------------------------------------------------------
 // Gradebook History (`submissions`, `versions`, `submission_versions`)
 // ---------------------------------------------------------------------------
@@ -2241,6 +2293,569 @@ pub async fn user_has_grader_enrollment(
          )",
     )
     .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Grade summary (`GET /courses/{course_id}/grades` & `/grades/{user_id}`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryStudentRow {
+    pub enrollment_id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub course_section_id: i64,
+    pub enrollment_type: String,
+    pub workflow_state: String,
+    pub user_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub short_name: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryUserJsonRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub workflow_state: String,
+    pub time_zone: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+    pub avatar_image_updated_at: Option<NaiveDateTime>,
+    pub school_name: Option<String>,
+    pub school_position: Option<String>,
+    pub short_name: Option<String>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub show_user_services: Option<bool>,
+    pub reminder_time_for_due_dates: Option<i32>,
+    pub reminder_time_for_grading: Option<i32>,
+    pub storage_quota: Option<i64>,
+    pub visible_inbox_types: Option<String>,
+    pub subscribe_to_emails: Option<bool>,
+    pub preferences: Option<String>,
+    pub avatar_state: Option<String>,
+    pub locale: Option<String>,
+    pub browser_locale: Option<String>,
+    pub unread_conversations_count: Option<i32>,
+    pub stuck_sis_fields: Option<String>,
+    pub public: Option<bool>,
+    pub initial_enrollment_type: Option<String>,
+    pub crocodoc_id: Option<i32>,
+    pub last_logged_out: Option<NaiveDateTime>,
+    pub lti_context_id: Option<String>,
+    pub turnitin_id: Option<i64>,
+    pub lti_id: Option<String>,
+    pub pronouns: Option<String>,
+    pub root_account_ids: Vec<i64>,
+    pub merged_into_user_id: Option<i64>,
+    pub instructure_identity_id: Option<String>,
+}
+
+pub async fn find_grade_summary_user_json_row(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Option<GradeSummaryUserJsonRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, sortable_name, workflow_state, time_zone, created_at, updated_at,
+                avatar_image_url, avatar_image_source, avatar_image_updated_at,
+                school_name, school_position, short_name, deleted_at, show_user_services,
+                reminder_time_for_due_dates, reminder_time_for_grading, storage_quota,
+                visible_inbox_types, subscribe_to_emails, preferences, avatar_state,
+                locale, browser_locale, unread_conversations_count, stuck_sis_fields,
+                public, initial_enrollment_type, crocodoc_id, last_logged_out,
+                lti_context_id, turnitin_id, lti_id, pronouns, root_account_ids,
+                merged_into_user_id, instructure_identity_id
+         FROM public.users
+         WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_grade_summary_student(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    include_inactive: bool,
+) -> Result<Option<GradeSummaryStudentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id AS enrollment_id, e.user_id, e.course_id, e.course_section_id,
+                e.type AS enrollment_type, e.workflow_state,
+                u.name AS user_name, u.sortable_name, u.short_name
+         FROM public.enrollments e
+         JOIN public.users u ON u.id = e.user_id
+         WHERE e.course_id = $1 AND e.user_id = $2
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state NOT IN ('deleted', 'rejected')
+           AND ($3 OR e.workflow_state <> 'inactive')
+         ORDER BY e.id ASC
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(include_inactive)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn grade_summary_observed_students(
+    pool: &PgPool,
+    course_id: i64,
+    observer_user_id: i64,
+) -> Result<Vec<GradeSummaryStudentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (se.user_id)
+                se.id AS enrollment_id, se.user_id, se.course_id, se.course_section_id,
+                se.type AS enrollment_type, se.workflow_state,
+                u.name AS user_name, u.sortable_name, u.short_name
+         FROM public.enrollments oe
+         JOIN public.enrollments se
+           ON se.course_id = oe.course_id
+          AND se.user_id = oe.associated_user_id
+          AND se.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+          AND se.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         JOIN public.users u ON u.id = se.user_id
+         WHERE oe.course_id = $1 AND oe.user_id = $2
+           AND oe.type = 'ObserverEnrollment'
+           AND oe.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+           AND oe.associated_user_id IS NOT NULL
+         ORDER BY se.user_id, se.id ASC",
+    )
+    .bind(course_id)
+    .bind(observer_user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn student_active_section_ids(
+    pool: &PgPool,
+    course_id: i64,
+    student_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT course_section_id FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND workflow_state NOT IN ('deleted', 'rejected')",
+    )
+    .bind(course_id)
+    .bind(student_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryGroupRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub position: Option<i32>,
+    pub group_weight: Option<f64>,
+    pub rules: Option<String>,
+}
+
+pub async fn grade_summary_assignment_groups(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<GradeSummaryGroupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, position, group_weight::float8 AS group_weight, rules
+         FROM public.assignment_groups
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'available'
+         ORDER BY position ASC NULLS LAST, id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryAssignmentRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub assignment_group_id: Option<i64>,
+    pub position: Option<i32>,
+    pub due_at: Option<NaiveDateTime>,
+    pub points_possible: Option<f64>,
+    pub grading_type: Option<String>,
+    pub grading_standard_id: Option<i64>,
+    pub submission_types: Option<String>,
+    pub omit_from_final_grade: Option<bool>,
+    pub muted: Option<bool>,
+    pub only_visible_to_overrides: bool,
+    pub has_sub_assignments: bool,
+    pub peer_reviews: Option<bool>,
+    pub anonymous_grading: Option<bool>,
+    pub turnitin_enabled: Option<bool>,
+    pub vericite_enabled: Option<bool>,
+    pub suppress_assignment: Option<bool>,
+    pub post_manually: Option<bool>,
+}
+
+pub async fn grade_summary_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    hide_zero_point_quizzes: bool,
+) -> Result<Vec<GradeSummaryAssignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id, a.title, a.assignment_group_id, a.position, a.due_at,
+                a.points_possible::float8 AS points_possible,
+                a.grading_type, a.grading_standard_id, a.submission_types,
+                a.omit_from_final_grade, a.muted,
+                COALESCE(a.only_visible_to_overrides, FALSE) AS only_visible_to_overrides,
+                COALESCE(a.has_sub_assignments, FALSE) AS has_sub_assignments,
+                a.peer_reviews, a.anonymous_grading,
+                a.turnitin_enabled, a.vericite_enabled, a.suppress_assignment,
+                pp.post_manually
+         FROM public.assignments a
+         LEFT JOIN public.post_policies pp ON pp.assignment_id = a.id
+         WHERE a.context_type = 'Course' AND a.context_id = $1
+           AND a.type = 'Assignment'
+           AND a.workflow_state = 'published'
+           AND COALESCE(a.submission_types, '') NOT IN ('not_graded', 'wiki_page')
+           AND (NOT $2 OR COALESCE(a.hide_in_gradebook, FALSE) = FALSE)
+         ORDER BY a.id ASC",
+    )
+    .bind(course_id)
+    .bind(hide_zero_point_quizzes)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryOverrideRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub set_type: String,
+    pub set_id: Option<i64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub due_at_overridden: bool,
+    pub student_match: bool,
+}
+
+pub async fn grade_summary_overrides(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+    student_id: i64,
+    section_ids: &[i64],
+) -> Result<Vec<GradeSummaryOverrideRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ao.id, ao.assignment_id, ao.set_type, ao.set_id, ao.due_at,
+                COALESCE(ao.due_at_overridden, FALSE) AS due_at_overridden,
+                (
+                    (ao.set_type = 'CourseSection' AND ao.set_id = ANY($3))
+                    OR (ao.set_type = 'ADHOC' AND EXISTS (
+                        SELECT 1 FROM public.assignment_override_students aos
+                        WHERE aos.assignment_override_id = ao.id
+                          AND aos.user_id = $2
+                          AND aos.workflow_state = 'active'
+                    ))
+                    OR (ao.set_type = 'Group' AND EXISTS (
+                        SELECT 1 FROM public.group_memberships gm
+                        WHERE gm.group_id = ao.set_id
+                          AND gm.user_id = $2
+                          AND gm.workflow_state = 'accepted'
+                    ))
+                ) AS student_match
+         FROM public.assignment_overrides ao
+         WHERE ao.assignment_id = ANY($1)
+           AND ao.workflow_state = 'active'",
+    )
+    .bind(assignment_ids)
+    .bind(student_id)
+    .bind(section_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummarySubmissionRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub user_id: i64,
+    pub score: Option<f64>,
+    pub grade: Option<String>,
+    pub published_score: Option<f64>,
+    pub published_grade: Option<String>,
+    pub points_deducted: Option<f64>,
+    pub workflow_state: String,
+    pub submission_type: Option<String>,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub cached_due_date: Option<NaiveDateTime>,
+    pub excused: Option<bool>,
+    pub late_policy_status: Option<String>,
+    pub seconds_late_override: Option<i64>,
+    pub grading_period_id: Option<i64>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub custom_grade_status_id: Option<i64>,
+    pub cached_quiz_lti: bool,
+    pub student_entered_score: Option<f64>,
+    pub attachment_ids: Option<String>,
+    pub grader_id: Option<i64>,
+    pub turnitin_data: Option<String>,
+}
+
+pub async fn grade_summary_submissions(
+    pool: &PgPool,
+    course_id: i64,
+    student_id: i64,
+) -> Result<Vec<GradeSummarySubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, s.user_id,
+                s.score::float8 AS score, s.grade,
+                s.published_score::float8 AS published_score, s.published_grade,
+                s.points_deducted::float8 AS points_deducted,
+                s.workflow_state, s.submission_type, s.submitted_at,
+                s.cached_due_date, s.excused, s.late_policy_status,
+                s.seconds_late_override, s.grading_period_id, s.posted_at,
+                s.custom_grade_status_id,
+                COALESCE(s.cached_quiz_lti, FALSE) AS cached_quiz_lti,
+                s.student_entered_score::float8 AS student_entered_score,
+                s.attachment_ids, s.grader_id, s.turnitin_data
+         FROM public.submissions s
+         JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE a.context_type = 'Course' AND a.context_id = $1
+           AND a.workflow_state != 'deleted'
+           AND s.user_id = $2
+         ORDER BY s.id ASC",
+    )
+    .bind(course_id)
+    .bind(student_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryCommentRow {
+    pub id: i64,
+    pub submission_id: i64,
+    pub author_id: Option<i64>,
+    pub author_name: Option<String>,
+    pub author_short_name: Option<String>,
+    pub author_full_name: Option<String>,
+    pub comment: Option<String>,
+    pub attempt: Option<i32>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub edited_at: Option<NaiveDateTime>,
+    pub attachment_ids: Option<String>,
+    pub media_comment_id: Option<String>,
+    pub media_comment_type: Option<String>,
+    pub viewed_by_me: bool,
+}
+
+pub async fn grade_summary_comments(
+    pool: &PgPool,
+    submission_ids: &[i64],
+    viewer_id: i64,
+) -> Result<Vec<GradeSummaryCommentRow>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT sc.id, sc.submission_id, sc.author_id, sc.author_name,
+                u.short_name AS author_short_name, u.name AS author_full_name,
+                sc.comment, sc.attempt, sc.created_at, sc.updated_at, sc.edited_at,
+                sc.attachment_ids, sc.media_comment_id, sc.media_comment_type,
+                EXISTS (
+                    SELECT 1 FROM public.viewed_submission_comments v
+                    WHERE v.submission_comment_id = sc.id AND v.user_id = $2
+                ) AS viewed_by_me
+         FROM public.submission_comments sc
+         LEFT JOIN public.users u ON u.id = sc.author_id
+         WHERE sc.submission_id = ANY($1)
+           AND sc.provisional_grade_id IS NULL
+           AND COALESCE(sc.draft, FALSE) = FALSE
+           AND COALESCE(sc.hidden, FALSE) = FALSE
+         ORDER BY sc.created_at ASC, sc.id ASC",
+    )
+    .bind(submission_ids)
+    .bind(viewer_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryStatRow {
+    pub assignment_id: i64,
+    pub minimum: Option<f64>,
+    pub maximum: Option<f64>,
+    pub mean: Option<f64>,
+    pub median: Option<f64>,
+    pub lower_q: Option<f64>,
+    pub upper_q: Option<f64>,
+}
+
+pub async fn grade_summary_stats(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<GradeSummaryStatRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT assignment_id,
+                minimum::float8 AS minimum, maximum::float8 AS maximum,
+                mean::float8 AS mean, median::float8 AS median,
+                lower_q::float8 AS lower_q, upper_q::float8 AS upper_q
+         FROM public.score_statistics
+         WHERE assignment_id = ANY($1)",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn grade_summary_unread_items(
+    pool: &PgPool,
+    submission_ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT content_id, content_item
+         FROM public.content_participations
+         WHERE content_type = 'Submission'
+           AND content_id = ANY($1)
+           AND user_id = $2
+           AND workflow_state = 'unread'",
+    )
+    .bind(submission_ids)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn grade_summary_has_rubrics_or_originality(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.rubric_assessments
+            WHERE artifact_type = 'Submission' AND artifact_id = ANY($1)
+         ) OR EXISTS (
+            SELECT 1 FROM public.originality_reports
+            WHERE submission_id = ANY($1) AND workflow_state <> 'deleted'
+         )",
+    )
+    .bind(submission_ids)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn grade_summary_module_positions(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+) -> Result<Vec<(i64, i32, i32)>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ct.content_id, COALESCE(cm.position, 0), COALESCE(ct.position, 0)
+         FROM public.content_tags ct
+         JOIN public.context_modules cm ON cm.id = ct.context_module_id
+         WHERE ct.context_type = 'Course' AND ct.context_id = $1
+           AND ct.content_type = 'Assignment'
+           AND ct.content_id = ANY($2)
+           AND ct.workflow_state <> 'deleted'
+           AND cm.workflow_state <> 'deleted'
+         ORDER BY cm.position ASC NULLS LAST, ct.position ASC NULLS LAST, ct.id ASC",
+    )
+    .bind(course_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryCourseRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub enrollment_term_id: i64,
+    pub grading_period_group_id: Option<i64>,
+}
+
+pub async fn grade_summary_student_courses(
+    pool: &PgPool,
+    student_id: i64,
+) -> Result<Vec<GradeSummaryCourseRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT c.id, c.name, c.enrollment_term_id,
+                COALESCE(
+                    (SELECT gpg.id FROM public.grading_period_groups gpg
+                     WHERE gpg.course_id = c.id AND gpg.workflow_state = 'active' LIMIT 1),
+                    et.grading_period_group_id
+                ) AS grading_period_group_id
+         FROM public.enrollments e
+         JOIN public.courses c ON c.id = e.course_id
+         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         WHERE e.user_id = $1
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state IN ('active', 'completed')
+           AND c.workflow_state IN ('available', 'completed')
+         ORDER BY c.id ASC",
+    )
+    .bind(student_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn grade_summary_has_any_active_assignments(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.assignments
+            WHERE context_type = 'Course' AND context_id = $1
+              AND workflow_state = 'published'
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn grade_summary_enrollment_score(
+    pool: &PgPool,
+    enrollment_id: i64,
+) -> Result<Option<(Option<f64>, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT override_score::float8, custom_grade_status_id
+         FROM public.scores
+         WHERE enrollment_id = $1 AND course_score = TRUE AND workflow_state <> 'deleted'
+         LIMIT 1",
+    )
+    .bind(enrollment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn grade_summary_user_has_nicknames(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.user_preference_values
+            WHERE user_id = $1 AND key = 'course_nicknames'
+         )",
+    )
     .bind(user_id)
     .fetch_one(pool)
     .await

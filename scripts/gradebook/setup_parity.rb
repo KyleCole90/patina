@@ -13,12 +13,25 @@ def make_user(name, email)
   [u, p]
 end
 
-def seed_course(label, with_gp: false, with_lp: false, published: true)
+def seed_course(label, with_gp: false, with_lp: false, published: true, with_gs: false, with_acc_gp: false)
   c = Course.create!(
     name: "GB #{label}",
     course_code: "GB-#{label}",
     workflow_state: published ? "available" : "created"
   )
+  if with_gs
+    gs = c.grading_standards.create!(
+      title: "Custom Scheme #{label}",
+      data: [["High", 0.85], ["Mid", 0.6], ["Low", 0.0]]
+    )
+    c.update!(grading_standard_id: gs.id, settings: c.settings.merge(allow_final_grade_override: true))
+  end
+  if with_acc_gp
+    gpg = Account.default.grading_period_groups.create!(title: "AccGP #{label}")
+    gpg.grading_periods.create!(title: "AP1", start_date: 10.days.ago, end_date: 10.days.from_now, close_date: 20.days.from_now)
+    term = Account.default.enrollment_terms.create!(name: "Term #{label}", grading_period_group: gpg)
+    c.update!(enrollment_term: term)
+  end
   s1 = c.course_sections.create!(name: "Sec 1")
   s2 = c.course_sections.create!(name: "Sec 2")
 
@@ -29,6 +42,19 @@ def seed_course(label, with_gp: false, with_lp: false, published: true)
   st_inactive, _ = make_user("Gamma Inactive #{label}", "s3_#{label}@example.com")
 
   c.enroll_user(teacher, "TeacherEnrollment", enrollment_state: "active", section: s1)
+  teacher_lm_p = nil
+  teacher_srgb_p = nil
+  if label == "read_basic"
+    t_lm, t_lm_p = make_user("Teacher LM #{label}", "t_lm_#{label}@example.com")
+    c.enroll_user(t_lm, "TeacherEnrollment", enrollment_state: "active", section: s1)
+    t_lm.set_preference(:gradebook_version, c.global_id, "learning_mastery")
+    teacher_lm_p = t_lm_p.id
+
+    t_srgb, t_srgb_p = make_user("Teacher SRGB #{label}", "t_srgb_#{label}@example.com")
+    c.enroll_user(t_srgb, "TeacherEnrollment", enrollment_state: "active", section: s1)
+    t_srgb.set_preference(:gradebook_version, c.global_id, "srgb")
+    teacher_srgb_p = t_srgb_p.id
+  end
   c.enroll_user(ta, "TaEnrollment", enrollment_state: "active", section: s2, limit_privileges_to_course_section: true)
   e1 = c.enroll_user(st1, "StudentEnrollment", enrollment_state: "active", section: s1)
   e2 = c.enroll_user(st2, "StudentEnrollment", enrollment_state: "active", section: s2)
@@ -54,7 +80,7 @@ def seed_course(label, with_gp: false, with_lp: false, published: true)
 
   # Override score on e1
   sc = Score.find_or_create_by!(enrollment: e1, course_score: true)
-  sc.update!(override_score: 95.5)
+  sc.update!(current_score: 90.0, final_score: 90.0, override_score: 95.5)
 
   gp_id = nil
   if with_gp
@@ -85,6 +111,8 @@ def seed_course(label, with_gp: false, with_lp: false, published: true)
     "course_id" => c.id,
     "teacher_id" => teacher.id,
     "teacher_p" => teacher_p.id,
+    "teacher_lm_p" => teacher_lm_p,
+    "teacher_srgb_p" => teacher_srgb_p,
     "ta_id" => ta.id,
     "ta_p" => ta_p.id,
     "st1_id" => st1.id,
@@ -107,6 +135,8 @@ end
 fx = {
   "read_basic" => seed_course("read_basic", with_gp: false, with_lp: false, published: true),
   "read_gp_lp" => seed_course("read_gp_lp", with_gp: true, with_lp: true, published: true),
+  "read_gs" => seed_course("read_gs", with_gs: true, published: true),
+  "read_acc_gp" => seed_course("read_acc_gp", with_acc_gp: true, published: true),
   "write_rails" => seed_course("write_rails", with_gp: false, with_lp: false, published: false),
   "write_rust" => seed_course("write_rust", with_gp: false, with_lp: false, published: false),
   "write_lp_rails" => seed_course("write_lp_rails", with_gp: false, with_lp: true, published: false),
