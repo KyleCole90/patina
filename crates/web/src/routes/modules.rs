@@ -9,6 +9,7 @@ mod api_items;
 mod api_modules;
 mod assignment_info;
 mod overrides_and_rules;
+pub(crate) mod progression;
 mod web_actions;
 
 use std::collections::HashSet;

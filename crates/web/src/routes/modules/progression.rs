@@ -1,0 +1,733 @@
+//! Port of `ContextModule#evaluate_for` and `ContextModuleProgression#evaluate!`.
+
+use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::pin::Pin;
+
+use canvas_db::modules_rows::{
+    self as mdb, CompletionRequirement, ContentTagRow, ContextModuleRow, CourseRow,
+    IncompleteRequirement, ProgQuizSubmissionRow, ProgSubmissionRow, ProgressionRow,
+    RequirementMet, uniq_i64,
+};
+use canvas_policy::ids::{CourseId, UserId};
+use chrono::NaiveDateTime;
+
+use super::{ModPerm, course_conditional_release_enabled, progression_is_outdated};
+use crate::api::Fallback;
+
+/// `ContextModule#find_or_create_progression(user)`.
+pub(crate) async fn find_or_create_progression(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    cm: &ContextModuleRow,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<Option<ProgressionRow>, Fallback> {
+    if let Some(existing) = mdb::find_progression(pool, cm.id, user_id).await? {
+        return Ok(Some(existing));
+    }
+
+    let has_enrollment = mdb::user_has_any_course_enrollment(pool, course.id, user_id).await?;
+    let can_create = if has_enrollment {
+        true
+    } else {
+        let uid = Some(UserId(user_id));
+        let cid = CourseId(course.id);
+        let read_as_admin = if perm.facts.users.contains_key(&UserId(user_id))
+            && perm.facts.courses.contains_key(&cid)
+        {
+            perm.ask(|p| p.grants(&p.facts.courses[&cid], uid, "read_as_admin"))
+                .await?
+        } else {
+            return Err(Fallback("progression evaluation admin check unloaded user"));
+        };
+        read_as_admin && mdb::user_exists(pool, user_id).await?
+    };
+
+    if !can_create {
+        return Ok(None);
+    }
+
+    let root_account_id = cm.root_account_id.unwrap_or(course.root_account_id);
+    let row = mdb::create_progression_if_missing(pool, cm.id, user_id, root_account_id, now)
+        .await?;
+    Ok(Some(row))
+}
+
+/// `ContextModule#evaluate_for(user)`.
+pub(crate) async fn evaluate_for(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    cm: &ContextModuleRow,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<Option<ProgressionRow>, Fallback> {
+    let Some(prog) = find_or_create_progression(pool, perm, course, cm, user_id, now).await?
+    else {
+        return Ok(None);
+    };
+
+    // For concluded enrollments, return existing progression without re-evaluating.
+    if mdb::user_all_course_enrollments_completed(pool, course.id, user_id).await? {
+        return Ok(Some(prog));
+    }
+
+    let evaluated = evaluate_progression(pool, perm, course, cm, prog, None, now).await?;
+    Ok(Some(evaluated))
+}
+
+/// `ContextModuleProgression#evaluate!` on an already-persisted progression row.
+pub(crate) async fn evaluate_existing(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    cm: &ContextModuleRow,
+    prog: ProgressionRow,
+    now: NaiveDateTime,
+) -> Result<ProgressionRow, Fallback> {
+    evaluate_progression(pool, perm, course, cm, prog, None, now).await
+}
+
+fn evaluate_progression<'a>(
+    pool: &'a canvas_db::PgPool,
+    perm: &'a mut ModPerm<'_>,
+    course: &'a CourseRow,
+    cm: &'a ContextModuleRow,
+    mut prog: ProgressionRow,
+    as_prerequisite_for: Option<i64>,
+    now: NaiveDateTime,
+) -> Pin<Box<dyn Future<Output = Result<ProgressionRow, Fallback>> + Send + 'a>> {
+    Box::pin(async move {
+        if !progression_is_outdated(&prog, cm, now) {
+            return Ok(prog);
+        }
+        if cm.unpublished() {
+            return Ok(prog);
+        }
+
+        let uid = prog
+            .user_id
+            .ok_or(Fallback("progression missing user_id"))?;
+
+        let old_state = prog.workflow_state.clone();
+        prog.evaluated_at = Some(now);
+        prog.current = Some(true);
+
+        let mut reqs_met = mdb::parse_requirements_met(prog.requirements_met.as_deref())
+            .map_err(|_| Fallback("progression requirements_met yaml"))?;
+        let mut inc_reqs = mdb::parse_incomplete_requirements(prog.incomplete_requirements.as_deref())
+            .map_err(|_| Fallback("progression incomplete_requirements yaml"))?;
+
+        // 1. check_prerequisites
+        let unlocked = check_prerequisites(pool, perm, course, cm, &mut prog, uid, now).await?;
+
+        // 2. evaluate_requirements_met
+        let comp_reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+            .map_err(|_| Fallback("completion_requirements yaml"))?;
+
+        let mut cached_tags: Option<Vec<ContentTagRow>> = None;
+        if unlocked {
+            if comp_reqs.is_empty() {
+                inc_reqs.clear();
+                let orig_keys = sorted_action_keys(&reqs_met);
+                reqs_met.retain(|r| r.kind != "min_score" && r.kind != "min_percentage");
+                let _ = orig_keys;
+                prog.workflow_state = "completed".into();
+            } else {
+                let tags = load_student_tags_for_module(pool, perm, course, cm, uid).await?;
+                let tags_by_id: HashMap<i64, &ContentTagRow> =
+                    tags.iter().map(|t| (t.id, t)).collect();
+                evaluate_requirements_met(
+                    pool,
+                    cm,
+                    uid,
+                    &comp_reqs,
+                    &tags_by_id,
+                    &mut reqs_met,
+                    &mut inc_reqs,
+                    &mut prog.workflow_state,
+                )
+                .await?;
+                cached_tags = Some(tags);
+            }
+        }
+
+        let completion_changed = old_state != prog.workflow_state
+            && (old_state == "completed" || prog.workflow_state == "completed");
+
+        // Check completion_event_callbacks before saving if newly completed
+        if completion_changed
+            && prog.workflow_state == "completed"
+            && cm
+                .completion_events
+                .as_deref()
+                .is_some_and(|s| s.split(',').any(|e| e == "publish_final_grade"))
+            && mdb::plugin_setting_enabled(pool, "grade_export").await?
+        {
+            return Err(Fallback("progression completion publish_final_grade"));
+        }
+
+        // 3. evaluate_current_position
+        if cm.require_sequential_progress == Some(true) {
+            let tags = match cached_tags {
+                Some(t) => t,
+                None => load_student_tags_for_module(pool, perm, course, cm, uid).await?,
+            };
+            let mut cur_pos: Option<i32> = None;
+            for tag in &tags {
+                if let Some(pos) = tag.position {
+                    cur_pos = Some(pos);
+                }
+                let all_met = comp_reqs
+                    .iter()
+                    .filter(|r| r.id == tag.id)
+                    .all(|req| reqs_met.iter().any(|m| m.id == req.id && m.kind == req.kind));
+                if !all_met {
+                    break;
+                }
+            }
+            prog.current_position = cur_pos;
+        } else {
+            prog.current_position = None;
+        }
+
+        // 4. set_completed_at
+        if prog.workflow_state == "completed" {
+            if prog.completed_at.is_none() {
+                prog.completed_at = Some(now);
+            }
+        } else {
+            prog.completed_at = None;
+        }
+
+        // Serialize YAML arrays
+        prog.requirements_met = Some(mdb::dump_requirements_met(&reqs_met));
+        if unlocked || prog.incomplete_requirements.is_some() {
+            prog.incomplete_requirements = Some(mdb::dump_incomplete_requirements(&inc_reqs));
+        }
+
+        // 5. Save + touch_user
+        let saved = mdb::save_evaluated_progression(pool, &prog, now).await?;
+
+        // 6. trigger_reevaluation_of_dependent_progressions
+        if completion_changed {
+            trigger_dependent_reevaluation(
+                pool,
+                perm,
+                course,
+                cm,
+                uid,
+                as_prerequisite_for,
+                now,
+            )
+            .await?;
+        }
+
+        Ok(saved)
+    })
+}
+
+async fn check_prerequisites(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    cm: &ContextModuleRow,
+    prog: &mut ProgressionRow,
+    uid: i64,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    if cm.unlock_at.is_some_and(|u| u > now) {
+        return Ok(false);
+    }
+    if prog.workflow_state == "locked" {
+        let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
+            .map_err(|_| Fallback("prerequisites yaml"))?;
+        if prereqs.is_empty() {
+            prog.workflow_state = "unlocked".into();
+        } else {
+            let active_mods = mdb::course_modules(pool, course.id, false).await?;
+            let active_by_id: HashMap<i64, &ContextModuleRow> =
+                active_mods.iter().map(|m| (m.id, m)).collect();
+            let active_prereqs: Vec<i64> = prereqs
+                .into_iter()
+                .filter(|p| p.kind == "context_module" && active_by_id.contains_key(&p.id))
+                .map(|p| p.id)
+                .collect();
+
+            if active_prereqs.is_empty() {
+                prog.workflow_state = "unlocked".into();
+            } else {
+                let mut all_satisfied = true;
+                for pre_id in active_prereqs {
+                    let pre_mod = active_by_id[&pre_id];
+                    if let Some(pre_prog) =
+                        find_or_create_progression(pool, perm, course, pre_mod, uid, now).await?
+                    {
+                        let eval_pre = evaluate_progression(
+                            pool,
+                            perm,
+                            course,
+                            pre_mod,
+                            pre_prog,
+                            Some(cm.id),
+                            now,
+                        )
+                        .await?;
+                        if eval_pre.workflow_state != "completed" {
+                            all_satisfied = false;
+                            break;
+                        }
+                    }
+                }
+                if all_satisfied {
+                    prog.workflow_state = "unlocked".into();
+                }
+            }
+        }
+    }
+    Ok(prog.workflow_state != "locked")
+}
+
+async fn trigger_dependent_reevaluation(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    cm: &ContextModuleRow,
+    uid: i64,
+    dependent_module_to_skip: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let active_mods = mdb::course_modules(pool, course.id, false).await?;
+    let mut dependents: Vec<(&ContextModuleRow, ProgressionRow)> = Vec::new();
+    for m in &active_mods {
+        if m.id == cm.id || dependent_module_to_skip == Some(m.id) {
+            continue;
+        }
+        let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref())
+            .map_err(|_| Fallback("prerequisites yaml"))?;
+        let is_prereq = prereqs
+            .iter()
+            .any(|p| p.kind == "context_module" && p.id == cm.id);
+        if !is_prereq {
+            continue;
+        }
+        if let Some(p) = find_or_create_progression(pool, perm, course, m, uid, now).await? {
+            dependents.push((m, p));
+        }
+    }
+    if dependents.is_empty() {
+        return Ok(());
+    }
+    let dep_ids: Vec<i64> = dependents.iter().map(|(_, p)| p.id).collect();
+    mdb::mark_progressions_outdated(pool, &dep_ids, &[uid], now).await?;
+
+    for (dep_mod, mut dep_prog) in dependents {
+        dep_prog.current = Some(false);
+        let _ =
+            evaluate_progression(pool, perm, course, dep_mod, dep_prog, Some(cm.id), now).await?;
+    }
+    Ok(())
+}
+
+/// `ContextModule#content_tags_for(user, is_teacher: false, ignore_observer_logic: true)`.
+async fn load_student_tags_for_module(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    cm: &ContextModuleRow,
+    uid: i64,
+) -> Result<Vec<ContentTagRow>, Fallback> {
+    if course_conditional_release_enabled(perm, course).await?
+        && perm
+            .account_feature_enabled(
+                course.root_account_id,
+                "mastery_path_unreleased_items_block_progression",
+            )
+            .await?
+    {
+        return Err(Fallback("progression evaluation mastery_path_unreleased"));
+    }
+
+    let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], false).await?;
+    if mdb::course_has_selective_release_overrides(pool, course.id).await? {
+        let da_users = vec![uid];
+        let vis_mods = mdb::visible_module_ids_for_students(pool, course.id, &da_users).await?;
+        let vis_asgs = mdb::visible_assignment_ids_for_students(pool, course.id, &da_users).await?;
+        let vis_wps = mdb::visible_wiki_page_ids_for_students(pool, course.id, &da_users).await?;
+        for t in &tags {
+            if matches!(
+                t.content_type_str(),
+                "Quizzes::Quiz" | "Quiz" | "DiscussionTopic"
+            ) {
+                return Err(Fallback("progression evaluation DA quiz/discussion"));
+            }
+        }
+        tags.retain(|t| match t.content_type_str() {
+            "Assignment" => t.content_id.is_some_and(|id| vis_asgs.contains(&id)),
+            "WikiPage" => t.content_id.is_some_and(|id| vis_wps.contains(&id)),
+            _ => t.context_module_id.is_some_and(|mid| vis_mods.contains(&mid)),
+        });
+    }
+    Ok(tags)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn evaluate_requirements_met(
+    pool: &canvas_db::PgPool,
+    cm: &ContextModuleRow,
+    uid: i64,
+    comp_reqs: &[CompletionRequirement],
+    tags_by_id: &HashMap<i64, &ContentTagRow>,
+    reqs_met: &mut Vec<RequirementMet>,
+    inc_reqs: &mut Vec<IncompleteRequirement>,
+    workflow_state: &mut String,
+) -> Result<(), Fallback> {
+    let orig_keys = sorted_action_keys(reqs_met);
+    let mut actions_done: Vec<RequirementMet> = reqs_met
+        .iter()
+        .filter(|r| r.kind != "min_score" && r.kind != "min_percentage")
+        .cloned()
+        .collect();
+    inc_reqs.clear();
+
+    // Preload quizzes, discussions, assignments, submissions for scoreable tags referenced by comp_reqs
+    let mut quiz_ids = Vec::new();
+    let mut disc_ids = Vec::new();
+    let mut asg_ids = Vec::new();
+    for req in comp_reqs {
+        let Some(&tag) = tags_by_id.get(&req.id) else {
+            continue;
+        };
+        let Some(cid) = tag.content_id else { continue };
+        match tag.content_type_str() {
+            "Assignment" => asg_ids.push(cid),
+            "Quizzes::Quiz" | "Quiz" => quiz_ids.push(cid),
+            "DiscussionTopic" => disc_ids.push(cid),
+            _ => {}
+        }
+    }
+    let quizzes = mdb::quizzes_meta(pool, &uniq_i64(quiz_ids.clone())).await?;
+    let discussions = mdb::discussions_meta(pool, &uniq_i64(disc_ids)).await?;
+    for q in quizzes.values() {
+        if let Some(aid) = q.assignment_id {
+            asg_ids.push(aid);
+        }
+    }
+    for d in discussions.values() {
+        if let Some(aid) = d.assignment_id {
+            asg_ids.push(aid);
+        }
+    }
+    let all_asg_ids = uniq_i64(asg_ids);
+    let assignments = mdb::assignments_basic_meta(pool, &all_asg_ids).await?;
+    let subs = mdb::active_submissions_for_progression(pool, uid, &all_asg_ids).await?;
+    let quiz_subs = mdb::quiz_submissions_for_progression(pool, uid, &uniq_i64(quiz_ids)).await?;
+
+    let mut subs_by_asg: HashMap<i64, Vec<&ProgSubmissionRow>> = HashMap::new();
+    for s in &subs {
+        subs_by_asg.entry(s.assignment_id).or_default().push(s);
+    }
+    let mut qsubs_by_quiz: HashMap<i64, Vec<&ProgQuizSubmissionRow>> = HashMap::new();
+    for qs in &quiz_subs {
+        qsubs_by_quiz.entry(qs.quiz_id).or_default().push(qs);
+    }
+
+    let mut met_count: i32 = 0;
+    let mut any_unmet = false;
+    let mut view_reqs: Vec<&CompletionRequirement> = Vec::new();
+
+    for req in comp_reqs {
+        let Some(&tag) = tags_by_id.get(&req.id) else {
+            continue;
+        };
+
+        if actions_done
+            .iter()
+            .any(|r| r.id == req.id && r.kind == req.kind)
+        {
+            met_count += 1;
+            continue;
+        }
+
+        let (tag_subs, tag_qsubs, linked_asg_id) = match tag.content_type_str() {
+            "Assignment" => {
+                let aid = tag.content_id;
+                let s = aid
+                    .and_then(|id| subs_by_asg.get(&id))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                (s, &[][..], aid)
+            }
+            "Quizzes::Quiz" | "Quiz" => {
+                let qid = tag.content_id;
+                let qs = qid
+                    .and_then(|id| qsubs_by_quiz.get(&id))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let aid = qid.and_then(|id| quizzes.get(&id)).and_then(|q| q.assignment_id);
+                let s = aid
+                    .and_then(|id| subs_by_asg.get(&id))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                (s, qs, aid)
+            }
+            "DiscussionTopic" => {
+                let aid = tag
+                    .content_id
+                    .and_then(|id| discussions.get(&id))
+                    .and_then(|d| d.assignment_id);
+                let s = aid
+                    .and_then(|id| subs_by_asg.get(&id))
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                (s, &[][..], aid)
+            }
+            _ => (&[][..], &[][..], None),
+        };
+
+        let is_scoreable = matches!(
+            tag.content_type_str(),
+            "Assignment" | "Quizzes::Quiz" | "Quiz"
+        ) || (tag.content_type_str() == "DiscussionTopic"
+            && linked_asg_id.is_some());
+
+        if is_scoreable && tag_subs.iter().any(|s| s.excused == Some(true)) {
+            met_count += 1;
+            actions_done.push(req_to_met(req));
+            continue;
+        }
+
+        match req.kind.as_str() {
+            "must_view" => {
+                view_reqs.push(req);
+            }
+            "must_contribute" | "must_mark_done" => {
+                any_unmet = true;
+            }
+            "must_submit" => {
+                let is_disc_checkpoint = tag.content_type_str() == "DiscussionTopic"
+                    && linked_asg_id
+                        .and_then(|id| assignments.get(&id))
+                        .is_some_and(|a| a.has_sub_assignments);
+                let mut req_met = tag_subs.iter().any(|sub| {
+                    if sub.workflow_state == "graded"
+                        && sub.attempt.is_none()
+                        && !is_disc_checkpoint
+                    {
+                        false
+                    } else {
+                        matches!(
+                            sub.workflow_state.as_str(),
+                            "submitted" | "graded" | "complete" | "pending_review"
+                        )
+                    }
+                });
+                if !req_met {
+                    req_met = tag_qsubs.iter().any(|qs| {
+                        if qs.workflow_state == "graded" && qs.attempt.is_none() {
+                            false
+                        } else {
+                            matches!(
+                                qs.workflow_state.as_str(),
+                                "submitted" | "graded" | "complete" | "pending_review"
+                            )
+                        }
+                    });
+                }
+                if req_met {
+                    met_count += 1;
+                    actions_done.push(req_to_met(req));
+                } else {
+                    any_unmet = true;
+                }
+            }
+            "min_score" | "min_percentage" => {
+                let asg_points = linked_asg_id
+                    .and_then(|id| assignments.get(&id))
+                    .and_then(|a| a.points_possible);
+                let met = evaluate_numeric_req(
+                    req,
+                    tag_subs,
+                    tag_qsubs,
+                    asg_points,
+                    inc_reqs,
+                )?;
+                if met {
+                    met_count += 1;
+                    actions_done.push(req_to_met(req));
+                } else {
+                    any_unmet = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // check_view_requirements
+    for req in view_reqs {
+        if actions_done.iter().any(|r| r.id == req.id) {
+            met_count += 1;
+            actions_done.push(req_to_met(req));
+        } else {
+            any_unmet = true;
+        }
+    }
+
+    let count_needed = cm.requirement_count.unwrap_or(0);
+    *workflow_state = if (count_needed > 0 && met_count >= count_needed) || !any_unmet {
+        "completed".into()
+    } else if met_count >= 1 || !inc_reqs.is_empty() {
+        "started".into()
+    } else {
+        "unlocked".into()
+    };
+
+    if sorted_action_keys(&actions_done) != orig_keys {
+        *reqs_met = actions_done;
+    }
+
+    Ok(())
+}
+
+fn evaluate_numeric_req(
+    req: &CompletionRequirement,
+    subs: &[&ProgSubmissionRow],
+    qsubs: &[&ProgQuizSubmissionRow],
+    asg_points_possible: Option<f64>,
+    inc_reqs: &mut Vec<IncompleteRequirement>,
+) -> Result<bool, Fallback> {
+    inc_reqs.retain(|r| r.id != req.id);
+    if subs.is_empty() && qsubs.is_empty() {
+        return Ok(false);
+    }
+
+    // Check unposted Submission first (Ruby: `subs.detect { |sub| sub.is_a?(Submission) && !sub.posted? }`)
+    if let Some(unposted) = subs.iter().find(|s| s.posted_at.is_none()) {
+        if unposted.workflow_state != "unsubmitted" {
+            update_incomplete_req(inc_reqs, req, None);
+        }
+        return Ok(false);
+    }
+
+    // Ruby iterates `qsubs + subs` in `any?` order
+    for qs in qsubs {
+        let score = qs.kept_score;
+        let met = validate_score(score, req, asg_points_possible)?;
+        if met {
+            inc_reqs.retain(|r| r.id != req.id);
+            return Ok(true);
+        } else {
+            update_incomplete_req(inc_reqs, req, score);
+        }
+    }
+
+    for sub in subs {
+        let score = sub.score;
+        let met = validate_score(score, req, asg_points_possible)?;
+        if met {
+            inc_reqs.retain(|r| r.id != req.id);
+            return Ok(true);
+        } else if sub.workflow_state != "unsubmitted" {
+            update_incomplete_req(inc_reqs, req, score);
+        }
+    }
+
+    Ok(false)
+}
+
+fn validate_score(
+    score: Option<f64>,
+    req: &CompletionRequirement,
+    points_possible: Option<f64>,
+) -> Result<bool, Fallback> {
+    let Some(s) = score else {
+        return Ok(false);
+    };
+    match req.kind.as_str() {
+        "min_score" => {
+            let rounded = s.round();
+            let new_score = if (s - rounded).abs() < 1e-6 {
+                rounded
+            } else {
+                s
+            };
+            Ok(new_score >= req.min_score.unwrap_or(0.0))
+        }
+        "min_percentage" => {
+            let Some(pp) = points_possible else {
+                return Ok(false);
+            };
+            if pp <= 0.0 {
+                return Ok(false);
+            }
+            Ok((s / pp) * 100.0 >= req.min_percentage.unwrap_or(0.0))
+        }
+        _ => Ok(false),
+    }
+}
+
+fn update_incomplete_req(
+    inc_reqs: &mut Vec<IncompleteRequirement>,
+    req: &CompletionRequirement,
+    score: Option<f64>,
+) {
+    if let Some(existing) = inc_reqs.iter_mut().find(|r| r.id == req.id) {
+        if existing.score.is_none() {
+            existing.score = score;
+        } else if let (Some(s), Some(cur)) = (score, existing.score) {
+            if s > cur {
+                existing.score = Some(s);
+            }
+        }
+    } else {
+        inc_reqs.push(IncompleteRequirement {
+            id: req.id,
+            kind: req.kind.clone(),
+            min_score: req.min_score,
+            min_percentage: req.min_percentage,
+            score,
+        });
+    }
+}
+
+fn req_to_met(req: &CompletionRequirement) -> RequirementMet {
+    RequirementMet {
+        id: req.id,
+        kind: req.kind.clone(),
+        min_score: req.min_score,
+        min_percentage: req.min_percentage,
+    }
+}
+
+fn sorted_action_keys(reqs: &[RequirementMet]) -> Vec<String> {
+    let mut keys: Vec<String> = reqs
+        .iter()
+        .map(|r| format!("{}_{}", r.id, r.kind))
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// Evaluate progressions for multiple modules for a single user (returning a map by module_id).
+pub(crate) async fn evaluate_for_modules(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    mods: &[ContextModuleRow],
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<HashMap<i64, ProgressionRow>, Fallback> {
+    let mut out = HashMap::with_capacity(mods.len());
+    let mut seen: HashSet<i64> = HashSet::new();
+    for cm in mods {
+        if !seen.insert(cm.id) {
+            continue;
+        }
+        if let Some(p) = evaluate_for(pool, perm, course, cm, user_id, now).await? {
+            out.insert(cm.id, p);
+        }
+    }
+    Ok(out)
+}

@@ -9,15 +9,17 @@ use std::collections::{HashMap, HashSet};
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_db::modules_rows::{self as mdb, uniq_i64};
+use canvas_db::modules_rows::{self as mdb, OverrideDetailRow, SubAssignmentMeta, uniq_i64};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{CourseId, UserId};
+use canvas_serializers::locked_for::datetime_string_event;
 use canvas_serializers::time;
+use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::{
     ModPerm, Outcome, accept_language, check_english, find_course, module_items_visible_to,
-    modules_visible_to, parse_id, progression_is_outdated, web_json, web_status_json,
+    modules_visible_to, parse_id, web_json, web_status_json,
     web_unauthorized,
 };
 use crate::AppState;
@@ -156,43 +158,159 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
     all_asg_ids = uniq_i64(all_asg_ids);
     let assignments = mdb::assignments_basic_meta(pool, &all_asg_ids).await?;
 
-    // Check peer_review_allocation_and_grading feature
+    // Check feature flags
     let pr_enabled = perm
         .course_feature_enabled(course.id, "peer_review_allocation_and_grading")
         .await?;
+    let checkpoints_enabled = perm
+        .course_feature_enabled(course.id, "discussion_checkpoints")
+        .await?;
+    let deprioritize_nonactive = perm
+        .ask(|p| {
+            p.feature_enabled(
+                p.site_admin(),
+                "deprioritize_section_overrides_for_nonactive_enrollments",
+            )
+        })
+        .await?;
 
-    // Check overrides counts for assignments & standalone quizzes
-    let asg_ov_counts = mdb::override_counts_for_assignments(pool, &all_asg_ids).await?;
+    // Check for peer_review_allocation_and_grading fallback
+    for a in assignments.values() {
+        if me.is_some() && pr_enabled && a.peer_reviews == Some(true) {
+            return Err(Fallback("content_tag_assignment_data peer_review"));
+        }
+    }
+
+    // Load sub_assignments for checkpointed parent assignments
+    let checkpoint_parent_ids: Vec<i64> = if checkpoints_enabled && me.is_some() {
+        assignments
+            .values()
+            .filter(|a| a.has_sub_assignments)
+            .map(|a| a.id)
+            .collect()
+    } else {
+        vec![]
+    };
+    let sub_asgs = mdb::sub_assignments_for_parents(pool, &checkpoint_parent_ids).await?;
+    let mut subs_by_parent: HashMap<i64, Vec<&SubAssignmentMeta>> = HashMap::new();
+    for s in &sub_asgs {
+        subs_by_parent.entry(s.parent_assignment_id).or_default().push(s);
+    }
+
     let plain_quiz_ids: Vec<i64> = quizzes
         .values()
         .filter(|q| q.assignment_id.is_none())
         .map(|q| q.id)
         .collect();
-    let quiz_ov_counts = mdb::override_counts_for_quizzes(pool, &plain_quiz_ids).await?;
 
-    // Check for any complex cases we hand to Rails with a named reason:
-    // - assignments with active overrides (OverrideTooltipPresenter / overridden_for)
-    // - assignments with sub_assignments (discussion checkpoints)
-    // - assignments with peer_reviews when peer_review_allocation_and_grading is on
-    // - plain quizzes with active overrides
-    for a in assignments.values() {
-        if me.is_some() {
-            if a.has_sub_assignments {
-                return Err(Fallback("content_tag_assignment_data checkpoints"));
+    // Map each assignment/quiz to its non-deleted module IDs from all_tags
+    let mut asg_module_ids: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut quiz_module_ids: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut all_mod_ids_vec: Vec<i64> = Vec::new();
+    for t in &all_tags {
+        let Some(mid) = t.context_module_id else { continue };
+        all_mod_ids_vec.push(mid);
+        let Some(cid) = t.content_id else { continue };
+        match t.content_type_str() {
+            "Assignment" => asg_module_ids.entry(cid).or_default().push(mid),
+            "DiscussionTopic" => {
+                if let Some(aid) = discussions.get(&cid).and_then(|d| d.assignment_id) {
+                    asg_module_ids.entry(aid).or_default().push(mid);
+                }
             }
-            if pr_enabled && a.peer_reviews == Some(true) {
-                return Err(Fallback("content_tag_assignment_data peer_review"));
+            "WikiPage" => {
+                if let Some(aid) = wiki_pages.get(&cid).and_then(|w| w.assignment_id) {
+                    asg_module_ids.entry(aid).or_default().push(mid);
+                }
             }
-            if asg_ov_counts.get(&a.id).copied().unwrap_or(0) > 0 {
-                return Err(Fallback("content_tag_assignment_data assignment overrides"));
+            "Quizzes::Quiz" | "Quiz" => {
+                if let Some(aid) = quizzes.get(&cid).and_then(|q| q.assignment_id) {
+                    asg_module_ids.entry(aid).or_default().push(mid);
+                } else {
+                    quiz_module_ids.entry(cid).or_default().push(mid);
+                }
             }
+            _ => {}
         }
     }
-    for &qid in &plain_quiz_ids {
-        if me.is_some() && quiz_ov_counts.get(&qid).copied().unwrap_or(0) > 0 {
-            return Err(Fallback("content_tag_assignment_data quiz overrides"));
+    let all_mod_ids_uniq = uniq_i64(all_mod_ids_vec);
+    let mut ov_asg_ids = all_asg_ids.clone();
+    ov_asg_ids.extend(sub_asgs.iter().map(|s| s.id));
+    let ov_asg_ids = uniq_i64(ov_asg_ids);
+
+    // Load active overrides (direct + module) if logged in
+    let active_ovs = if me.is_some() {
+        mdb::active_overrides_for_tag_info(pool, &ov_asg_ids, &plain_quiz_ids, &all_mod_ids_uniq)
+            .await?
+    } else {
+        vec![]
+    };
+
+    let has_any_overrides = !active_ovs.is_empty();
+    let mut ov_by_asg: HashMap<i64, Vec<&OverrideDetailRow>> = HashMap::new();
+    let mut ov_by_quiz: HashMap<i64, Vec<&OverrideDetailRow>> = HashMap::new();
+    let mut ov_by_mod: HashMap<i64, Vec<&OverrideDetailRow>> = HashMap::new();
+    for o in &active_ovs {
+        if let Some(aid) = o.assignment_id {
+            ov_by_asg.entry(aid).or_default().push(o);
+        }
+        if let Some(qid) = o.quiz_id {
+            ov_by_quiz.entry(qid).or_default().push(o);
+        }
+        if let Some(mid) = o.context_module_id {
+            ov_by_mod.entry(mid).or_default().push(o);
         }
     }
+
+    // Load override helper data only when overrides actually exist
+    let ov_ctx = if let (Some(uid), true) = (me, has_any_overrides) {
+        let ov_ids: Vec<i64> = active_ovs.iter().map(|o| o.id).collect();
+        let ov_students = mdb::active_override_students_map(pool, &ov_ids).await?;
+        let current_invited_users = mdb::current_and_invited_course_user_ids(pool, course.id).await?;
+        let user_enrs = mdb::course_enrollments_for_users(pool, course.id, &[uid]).await?;
+        if user_enrs
+            .iter()
+            .any(|e| e.limit_privileges_to_course_section == Some(true))
+        {
+            return Err(Fallback("content_tag_assignment_data section-limited admin"));
+        }
+        let observed_ids: Vec<i64> = user_enrs
+            .iter()
+            .filter(|e| {
+                e.enrollment_type == "ObserverEnrollment"
+                    && matches!(e.workflow_state.as_str(), "active" | "invited" | "creation_pending")
+            })
+            .filter_map(|e| e.associated_user_id)
+            .collect();
+        let mut all_enr_users = vec![uid];
+        all_enr_users.extend(observed_ids.iter().copied());
+        let all_enr_users = uniq_i64(all_enr_users);
+        let all_enrs = if all_enr_users.len() > 1 {
+            mdb::course_enrollments_for_users(pool, course.id, &all_enr_users).await?
+        } else {
+            user_enrs
+        };
+        let groups_by_user = mdb::user_accepted_group_ids(pool, &all_enr_users).await?;
+        let active_sections_count = mdb::active_course_sections_count(pool, course.id).await?;
+        let user_tz = mdb::user_time_zone(pool, uid).await?;
+        let root_tz = mdb::account_default_time_zone(pool, course.root_account_id).await?;
+        let is_utc = is_utc_tz(user_tz.as_deref())
+            && is_utc_tz(course.time_zone.as_deref())
+            && is_utc_tz(root_tz.as_deref());
+        Some(OverrideEvalCtx {
+            uid,
+            user_is_admin,
+            deprioritize_nonactive,
+            ov_students,
+            current_invited_users,
+            enrollments: all_enrs,
+            groups_by_user,
+            active_sections_count,
+            is_utc,
+        })
+    } else {
+        None
+    };
 
     // Batch submissions / excused / external_data
     let submitted_asgs: HashSet<i64> = if let (Some(uid), false) = (me, all_asg_ids.is_empty()) {
@@ -214,54 +332,109 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
     let ext_data = mdb::assignment_external_data(pool, &all_asg_ids).await?;
 
     let now = call.ctx.clock.now_naive();
-    let _ = user_is_admin;
     let mut info = Map::new();
 
     for tag in &all_tags {
         let ct = tag.content_type_str();
         let cid = tag.content_id.unwrap_or(0);
 
-        // Determine linked assignment & todo_date
-        let (linked_asg, plain_quiz, todo_date) = match ct {
-            "Assignment" => (assignments.get(&cid), None, None),
+        // Determine linked assignment, discussion, plain quiz & todo_date
+        let (linked_asg, linked_disc, plain_quiz, todo_date) = match ct {
+            "Assignment" => (assignments.get(&cid), None, None, None),
             "DiscussionTopic" => {
                 let d = discussions.get(&cid);
                 let a = d.and_then(|d| d.assignment_id).and_then(|aid| assignments.get(&aid));
-                (a, None, d.and_then(|d| d.todo_date))
+                (a, d, None, d.and_then(|d| d.todo_date))
             }
             "WikiPage" => {
                 let w = wiki_pages.get(&cid);
                 let a = w.and_then(|w| w.assignment_id).and_then(|aid| assignments.get(&aid));
-                (a, None, w.and_then(|w| w.todo_date))
+                (a, None, None, w.and_then(|w| w.todo_date))
             }
             "Quizzes::Quiz" | "Quiz" => {
                 let q = quizzes.get(&cid);
                 let a = q.and_then(|q| q.assignment_id).and_then(|aid| assignments.get(&aid));
                 if a.is_some() {
-                    (a, None, None)
+                    (a, None, None, None)
                 } else {
-                    (None, q, None)
+                    (None, None, q, None)
                 }
             }
-            _ => (None, None, None),
+            _ => (None, None, None, None),
         };
 
         let mut entry = Map::new();
         if let Some(a) = linked_asg {
             if me.is_some() {
-                if let Some(due_at) = a.due_at {
-                    entry.insert("due_date".into(), time(Some(due_at)));
+                let mod_ids = asg_module_ids.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
+                let direct = ov_by_asg.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
+                let (mut hash, eff_due) = eval_override_aware_due_date_hash(
+                    ov_ctx.as_ref(),
+                    LoTarget {
+                        id: a.id,
+                        selector_prefix: "assignment",
+                        due_at: a.due_at,
+                        only_visible_to_overrides: a.only_visible_to_overrides,
+                        has_sub_assignments: a.has_sub_assignments,
+                    },
+                    direct,
+                    mod_ids,
+                    &ov_by_mod,
+                    now,
+                )?;
+                if let Some(due_at) = eff_due {
+                    hash.insert("due_date".into(), time(Some(due_at)));
                 }
-                entry.insert("points_possible".into(), float_or_null(a.points_possible));
-                if let Some(due_at) = a.due_at {
+                hash.insert("points_possible".into(), float_or_null(a.points_possible));
+                if let Some(due_at) = eff_due {
                     if due_at < now
                         && expects_submission(a.submission_types.as_deref())
                         && !submitted_asgs.contains(&a.id)
                         && !excused_asgs.contains(&a.id)
                     {
-                        entry.insert("past_due".into(), Value::Bool(true));
+                        hash.insert("past_due".into(), Value::Bool(true));
                     }
                 }
+                if checkpoints_enabled && a.has_sub_assignments {
+                    let subs = subs_by_parent.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
+                    let mut sub_arr = Vec::with_capacity(subs.len());
+                    for sub in subs {
+                        let sub_direct = ov_by_asg.get(&sub.id).map(Vec::as_slice).unwrap_or(&[]);
+                        let (mut sub_map, sub_due) = eval_override_aware_due_date_hash(
+                            ov_ctx.as_ref(),
+                            LoTarget {
+                                id: sub.id,
+                                selector_prefix: "subassignment",
+                                due_at: sub.due_at,
+                                only_visible_to_overrides: sub.only_visible_to_overrides,
+                                has_sub_assignments: false,
+                            },
+                            sub_direct,
+                            mod_ids,
+                            &ov_by_mod,
+                            now,
+                        )?;
+                        if let Some(dt) = sub_due {
+                            sub_map.insert("due_date".into(), time(Some(dt)));
+                        }
+                        if let Some(ref stag) = sub.sub_assignment_tag {
+                            sub_map.insert("sub_assignment_tag".into(), Value::String(stag.clone()));
+                        }
+                        if let Some(pp) = sub.points_possible {
+                            sub_map.insert("points_possible".into(), float_or_null(Some(pp)));
+                        }
+                        if sub.sub_assignment_tag.as_deref() == Some("reply_to_entry") {
+                            let req_cnt = linked_disc
+                                .and_then(|d| d.reply_to_entry_required_count)
+                                .map(Value::from)
+                                .unwrap_or(Value::Null);
+                            sub_map.insert("replies_required".into(), req_cnt);
+                        }
+                        sub_arr.push(Value::Object(sub_map));
+                    }
+                    hash.insert("sub_assignments".into(), Value::Array(sub_arr));
+                }
+                entry = hash;
             }
             entry.insert("todo_date".into(), time(todo_date));
             if let Some(raw_ed) = ext_data.get(&a.id) {
@@ -277,17 +450,34 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
             }
         } else if let Some(q) = plain_quiz {
             if me.is_some() {
-                if let Some(due_at) = q.due_at {
-                    entry.insert("due_date".into(), time(Some(due_at)));
+                let mod_ids = quiz_module_ids.get(&q.id).map(Vec::as_slice).unwrap_or(&[]);
+                let direct = ov_by_quiz.get(&q.id).map(Vec::as_slice).unwrap_or(&[]);
+                let (mut hash, eff_due) = eval_override_aware_due_date_hash(
+                    ov_ctx.as_ref(),
+                    LoTarget {
+                        id: q.id,
+                        selector_prefix: "quiz",
+                        due_at: q.due_at,
+                        only_visible_to_overrides: q.only_visible_to_overrides,
+                        has_sub_assignments: false,
+                    },
+                    direct,
+                    mod_ids,
+                    &ov_by_mod,
+                    now,
+                )?;
+                if let Some(due_at) = eff_due {
+                    hash.insert("due_date".into(), time(Some(due_at)));
                 }
                 if q.quiz_type.as_deref() != Some("survey") {
-                    entry.insert("points_possible".into(), float_or_null(q.points_possible));
+                    hash.insert("points_possible".into(), float_or_null(q.points_possible));
                 }
-                if let Some(due_at) = q.due_at {
+                if let Some(due_at) = eff_due {
                     if due_at < now && !submitted_quizzes.contains(&q.id) {
-                        entry.insert("past_due".into(), Value::Bool(true));
+                        hash.insert("past_due".into(), Value::Bool(true));
                     }
                 }
+                entry = hash;
             }
             entry.insert("todo_date".into(), Value::Null);
         } else {
@@ -300,6 +490,617 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
     }
 
     Ok(web_json(&call, Value::Object(info)))
+}
+
+struct OverrideEvalCtx {
+    uid: i64,
+    user_is_admin: bool,
+    deprioritize_nonactive: bool,
+    ov_students: HashMap<i64, Vec<i64>>,
+    current_invited_users: HashSet<i64>,
+    enrollments: Vec<mdb::CourseEnrollmentInfo>,
+    groups_by_user: HashMap<i64, HashSet<i64>>,
+    active_sections_count: i64,
+    is_utc: bool,
+}
+
+struct LoTarget {
+    id: i64,
+    selector_prefix: &'static str,
+    due_at: Option<NaiveDateTime>,
+    only_visible_to_overrides: bool,
+    has_sub_assignments: bool,
+}
+
+#[derive(Clone)]
+struct DateEntry<'a> {
+    id: Option<i64>,
+    due_at: Option<NaiveDateTime>,
+    title: Option<String>,
+    base: bool,
+    set_type: Option<&'a str>,
+    set_id: Option<i64>,
+    context_module_id: Option<i64>,
+    unassign_item: bool,
+}
+
+fn is_utc_tz(tz: Option<&str>) -> bool {
+    matches!(tz, None | Some("") | Some("UTC") | Some("Etc/UTC") | Some("GMT"))
+}
+
+fn due_date_compare_value(dt: Option<NaiveDateTime>) -> Option<i64> {
+    dt.map(|t| t.and_utc().timestamp().div_euclid(60))
+}
+
+impl OverrideEvalCtx {
+    fn user_has_been_student(&self, uid: i64) -> bool {
+        self.enrollments.iter().any(|e| {
+            e.user_id == uid
+                && matches!(
+                    e.enrollment_type.as_str(),
+                    "StudentEnrollment" | "StudentViewEnrollment"
+                )
+        })
+    }
+
+    fn user_has_been_admin(&self, uid: i64) -> bool {
+        self.enrollments.iter().any(|e| {
+            e.user_id == uid
+                && matches!(
+                    e.enrollment_type.as_str(),
+                    "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+                )
+        })
+    }
+
+    fn user_has_been_observer(&self, uid: i64) -> bool {
+        self.enrollments
+            .iter()
+            .any(|e| e.user_id == uid && e.enrollment_type == "ObserverEnrollment")
+    }
+
+    fn user_has_no_enrollments(&self, uid: i64) -> bool {
+        !self.enrollments.iter().any(|e| e.user_id == uid)
+    }
+
+    fn observed_student_ids(&self, uid: i64) -> Vec<i64> {
+        let mut out = Vec::new();
+        for e in &self.enrollments {
+            if e.user_id == uid
+                && e.enrollment_type == "ObserverEnrollment"
+                && matches!(e.workflow_state.as_str(), "active" | "invited" | "creation_pending")
+            {
+                if let Some(sid) = e.associated_user_id {
+                    let student_ok = self.enrollments.iter().any(|se| {
+                        se.user_id == sid
+                            && matches!(
+                                se.enrollment_type.as_str(),
+                                "StudentEnrollment" | "StudentViewEnrollment"
+                            )
+                            && !matches!(
+                                se.workflow_state.as_str(),
+                                "rejected" | "completed" | "deleted" | "inactive"
+                            )
+                    });
+                    if student_ok && !out.contains(&sid) {
+                        out.push(sid);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn overrides_for_user_direct<'a>(
+        &self,
+        uid: i64,
+        all_ovs: &[&'a OverrideDetailRow],
+    ) -> Vec<&'a OverrideDetailRow> {
+        if self.user_has_been_admin(uid) || self.user_has_no_enrollments(uid) {
+            return all_ovs.to_vec();
+        }
+        let user_sections: HashSet<i64> = self
+            .enrollments
+            .iter()
+            .filter(|e| e.user_id == uid)
+            .map(|e| e.course_section_id)
+            .collect();
+        let user_groups = self.groups_by_user.get(&uid);
+        all_ovs
+            .iter()
+            .copied()
+            .filter(|o| match o.set_type.as_str() {
+                "Course" => true,
+                "CourseSection" => o.set_id.is_some_and(|sid| user_sections.contains(&sid)),
+                "Group" => o
+                    .set_id
+                    .is_some_and(|gid| user_groups.is_some_and(|gs| gs.contains(&gid))),
+                "ADHOC" => self
+                    .ov_students
+                    .get(&o.id)
+                    .is_some_and(|sids| sids.contains(&uid)),
+                _ => false,
+            })
+            .collect()
+    }
+
+    fn overrides_for_user<'a>(
+        &self,
+        uid: i64,
+        all_ovs: &[&'a OverrideDetailRow],
+    ) -> Vec<&'a OverrideDetailRow> {
+        if self.user_has_been_admin(uid) || self.user_has_no_enrollments(uid) {
+            return all_ovs.to_vec();
+        }
+        let observed = self.observed_student_ids(uid);
+        if !observed.is_empty() {
+            let mut seen = HashSet::new();
+            let mut out = Vec::new();
+            for o in all_ovs {
+                if o.set_type == "ADHOC"
+                    && self
+                        .ov_students
+                        .get(&o.id)
+                        .is_some_and(|sids| sids.contains(&uid))
+                    && seen.insert(o.id)
+                {
+                    out.push(*o);
+                }
+            }
+            for sid in observed {
+                for o in self.overrides_for_user_direct(sid, all_ovs) {
+                    if seen.insert(o.id) {
+                        out.push(o);
+                    }
+                }
+            }
+            return out;
+        }
+        self.overrides_for_user_direct(uid, all_ovs)
+    }
+
+    fn overridden_due_at(
+        &self,
+        uid: i64,
+        lo: &LoTarget,
+        all_ovs: &[&OverrideDetailRow],
+    ) -> Option<NaiveDateTime> {
+        if all_ovs.is_empty() {
+            return lo.due_at;
+        }
+        let ovs: Vec<&OverrideDetailRow> = self
+            .overrides_for_user(uid, all_ovs)
+            .into_iter()
+            .take_while(|o| !o.unassign_item)
+            .collect();
+        if ovs.is_empty() {
+            return lo.due_at;
+        }
+        // Only direct overrides carry dates (module overrides have due_at = None, wait: check!)
+        // In Rails AssignmentOverrideApplicator: module overrides are included in all_assignment_overrides
+        // only for visibility unless they have dates; actually module overrides have due_at = NULL.
+        // Filter out module overrides that don't have dates? Wait: in Rails `overrides_for` returns
+        // assignment overrides; module overrides are NOT applied in `assignment_with_overrides` because
+        // `AssignmentOverrideApplicator.overrides_for_assignment_and_user` only returns `assignment_overrides`
+        // (with due_at_overridden/etc.)! Wait: let's match `assignment_overrides` only for due_at!
+        let date_ovs: Vec<&OverrideDetailRow> = ovs
+            .into_iter()
+            .filter(|o| o.context_module_id.is_none())
+            .collect();
+        if date_ovs.is_empty() {
+            return lo.due_at;
+        }
+        let is_nonactive = |o: &OverrideDetailRow| -> bool {
+            if !self.deprioritize_nonactive || o.set_type != "CourseSection" {
+                return false;
+            }
+            let Some(sec_id) = o.set_id else { return false };
+            self.enrollments
+                .iter()
+                .filter(|e| e.user_id == uid && e.course_section_id == sec_id)
+                .last()
+                .map(|e| e.workflow_state.as_str())
+                .is_some_and(|s| s != "active")
+        };
+        let (nonactive, active): (Vec<_>, Vec<_>) =
+            date_ovs.into_iter().partition(|o| is_nonactive(o));
+        let pool = if !active.is_empty() {
+            active
+        } else if lo.only_visible_to_overrides && !nonactive.is_empty() {
+            nonactive
+        } else {
+            return lo.due_at;
+        };
+        if let Some(adhoc) = pool.iter().find(|o| o.set_type == "ADHOC") {
+            return adhoc.due_at;
+        }
+        if pool.iter().any(|o| o.due_at.is_none()) {
+            return None;
+        }
+        pool.iter().filter_map(|o| o.due_at).max()
+    }
+}
+
+fn eval_override_aware_due_date_hash(
+    ov_ctx: Option<&OverrideEvalCtx>,
+    lo: LoTarget,
+    direct_ovs: &[&OverrideDetailRow],
+    module_ids: &[i64],
+    ov_by_mod: &HashMap<i64, Vec<&OverrideDetailRow>>,
+    now: NaiveDateTime,
+) -> Result<(Map<String, Value>, Option<NaiveDateTime>), Fallback> {
+    let mut hash = Map::new();
+
+    // Fast path: no direct overrides and no module overrides on this item's modules
+    let mut mod_ovs: Vec<&OverrideDetailRow> = Vec::new();
+    for &mid in module_ids {
+        if let Some(list) = ov_by_mod.get(&mid) {
+            mod_ovs.extend(list.iter().copied());
+        }
+    }
+    if direct_ovs.is_empty() && mod_ovs.is_empty() {
+        return Ok((hash, lo.due_at));
+    }
+    let Some(ctx) = ov_ctx else {
+        return Ok((hash, lo.due_at));
+    };
+
+    // ALL_DATES_LIMIT = 25
+    if ctx.user_is_admin && direct_ovs.len() > 25 && !lo.has_sub_assignments {
+        hash.insert("has_many_overrides".into(), Value::Bool(true));
+        return Ok((hash, None));
+    }
+
+    let mut all_ovs: Vec<&OverrideDetailRow> =
+        Vec::with_capacity(direct_ovs.len() + mod_ovs.len());
+    all_ovs.extend_from_slice(direct_ovs);
+    all_ovs.extend_from_slice(&mod_ovs);
+
+    // Check group overrides for non-admin users (need group read check)
+    if !ctx.user_is_admin && all_ovs.iter().any(|o| o.set_type == "Group") {
+        return Err(Fallback("content_tag_assignment_data group override"));
+    }
+
+    let course_overrides = direct_ovs.iter().any(|o| o.set_type == "Course");
+    let mods_with_ovs: HashSet<i64> = mod_ovs
+        .iter()
+        .filter_map(|o| o.context_module_id)
+        .collect();
+    let modules_without_overrides = module_ids.iter().any(|mid| !mods_with_ovs.contains(mid));
+    let visible_to_everyone = course_overrides
+        || (!lo.only_visible_to_overrides && (module_ids.is_empty() || modules_without_overrides));
+    let da_applies = !visible_to_everyone;
+
+    fn make_entry(o: &OverrideDetailRow) -> DateEntry<'_> {
+        DateEntry {
+            id: Some(o.id),
+            due_at: o.due_at,
+            title: o.title.clone(),
+            base: false,
+            set_type: Some(o.set_type.as_str()),
+            set_id: o.set_id,
+            context_module_id: o.context_module_id,
+            unassign_item: o.unassign_item,
+        }
+    }
+    let base_entry = || -> DateEntry<'_> {
+        DateEntry {
+            id: None,
+            due_at: lo.due_at,
+            title: None,
+            base: true,
+            set_type: None,
+            set_id: None,
+            context_module_id: None,
+            unassign_item: false,
+        }
+    };
+
+    let all_due_dates = || -> Vec<DateEntry<'_>> {
+        let mut dates: Vec<DateEntry<'_>> = all_ovs.iter().map(|o| make_entry(o)).collect();
+        if !da_applies {
+            dates.push(base_entry());
+        }
+        dates
+    };
+
+    let all_dates_visible_to = |uid: i64, include_mod_ovs: bool| -> Vec<DateEntry<'_>> {
+        let observed = ctx.observed_student_ids(uid);
+        if !observed.is_empty() && !ctx.user_has_been_admin(uid) {
+            let mut combined = Vec::new();
+            for sid in observed {
+                let mut ovs = ctx.overrides_for_user(sid, &all_ovs);
+                if !include_mod_ovs {
+                    ovs.retain(|o| o.context_module_id.is_none());
+                }
+                let mut d: Vec<DateEntry<'_>> = ovs.iter().map(|o| make_entry(o)).collect();
+                if !da_applies && d.is_empty() {
+                    d.push(base_entry());
+                }
+                combined.extend(d);
+            }
+            return combined;
+        }
+        if ctx.user_has_been_student(uid)
+            || ctx.user_has_been_admin(uid)
+            || ctx.user_has_been_observer(uid)
+        {
+            let mut ovs = ctx.overrides_for_user(uid, &all_ovs);
+            if !include_mod_ovs {
+                ovs.retain(|o| o.context_module_id.is_none());
+            }
+            let mut d: Vec<DateEntry<'_>> = ovs.iter().map(|o| make_entry(o)).collect();
+            if !da_applies && (d.is_empty() || ctx.user_has_been_admin(uid)) {
+                d.push(base_entry());
+            }
+            d
+        } else {
+            all_due_dates()
+        }
+    };
+
+    // multiple_due_dates_apply_to?(user)
+    let is_student = ctx.user_has_been_student(ctx.uid);
+    let is_observer = ctx.user_has_been_observer(ctx.uid);
+    let is_admin = ctx.user_has_been_admin(ctx.uid);
+    let no_enr = ctx.user_has_no_enrollments(ctx.uid);
+
+    let multiple = if is_student {
+        false
+    } else if is_observer {
+        let observed = ctx.observed_student_ids(ctx.uid);
+        if observed.is_empty() {
+            false
+        } else {
+            let mut combined = Vec::new();
+            for sid in observed {
+                let ovs = ctx.overrides_for_user_direct(sid, &all_ovs);
+                let mut d: Vec<DateEntry<'_>> = ovs.iter().map(|o| make_entry(o)).collect();
+                if !da_applies && d.is_empty() {
+                    d.push(base_entry());
+                }
+                combined.extend(d);
+            }
+            let uniq: HashSet<(Option<i64>, Option<NaiveDateTime>, bool)> = combined
+                .iter()
+                .map(|d| (d.id, d.due_at, d.base))
+                .collect();
+            uniq.len() > 1
+        }
+    } else if is_admin {
+        let dates = all_dates_visible_to(ctx.uid, false);
+        let uniq: HashSet<Option<i64>> =
+            dates.iter().map(|d| due_date_compare_value(d.due_at)).collect();
+        uniq.len() > 1
+    } else if no_enr {
+        all_due_dates().len() > 1
+    } else {
+        false
+    };
+
+    if multiple {
+        if !ctx.is_utc {
+            return Err(Fallback("content_tag_assignment_data non-UTC time_zone"));
+        }
+        let raw_dates = all_dates_visible_to(ctx.uid, true);
+
+        // Compute overridden targets if any module overrides are present
+        let has_mod_ovs_in_dates = raw_dates.iter().any(|d| d.context_module_id.is_some());
+        let (dup_sections, dup_groups, dup_students) = if has_mod_ovs_in_dates {
+            let mut sec_counts: HashMap<i64, usize> = HashMap::new();
+            let mut grp_counts: HashMap<i64, usize> = HashMap::new();
+            let mut stu_counts: HashMap<i64, usize> = HashMap::new();
+            for d in &raw_dates {
+                match d.set_type {
+                    Some("CourseSection") => {
+                        if let Some(sid) = d.set_id {
+                            *sec_counts.entry(sid).or_insert(0) += 1;
+                        }
+                    }
+                    Some("Group") => {
+                        if let Some(gid) = d.set_id {
+                            *grp_counts.entry(gid).or_insert(0) += 1;
+                        }
+                    }
+                    Some("ADHOC") => {
+                        if let Some(oid) = d.id {
+                            if let Some(sids) = ctx.ov_students.get(&oid) {
+                                for &s in sids {
+                                    *stu_counts.entry(s).or_insert(0) += 1;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (
+                sec_counts
+                    .into_iter()
+                    .filter(|(_, c)| *c > 1)
+                    .map(|(k, _)| k)
+                    .collect::<HashSet<i64>>(),
+                grp_counts
+                    .into_iter()
+                    .filter(|(_, c)| *c > 1)
+                    .map(|(k, _)| k)
+                    .collect::<HashSet<i64>>(),
+                stu_counts
+                    .into_iter()
+                    .filter(|(_, c)| *c > 1)
+                    .map(|(k, _)| k)
+                    .collect::<HashSet<i64>>(),
+            )
+        } else {
+            (HashSet::new(), HashSet::new(), HashSet::new())
+        };
+
+        let mut everyone_ovs: Vec<DateEntry<'_>> = Vec::new();
+        let mut section_ov_ids: Vec<i64> = Vec::new();
+        let mut result: Vec<DateEntry<'_>> = Vec::new();
+
+        for mut d in raw_dates {
+            if d.unassign_item {
+                continue;
+            }
+            if d.context_module_id.is_some() {
+                match d.set_type {
+                    Some("CourseSection") => {
+                        if d.set_id.is_some_and(|sid| dup_sections.contains(&sid)) {
+                            continue;
+                        }
+                    }
+                    Some("Group") => {
+                        if d.set_id.is_some_and(|gid| dup_groups.contains(&gid)) {
+                            continue;
+                        }
+                    }
+                    Some("ADHOC") => {
+                        if let Some(oid) = d.id {
+                            let mut sids = ctx
+                                .ov_students
+                                .get(&oid)
+                                .cloned()
+                                .unwrap_or_default();
+                            if !dup_students.is_empty() {
+                                sids.retain(|s| !dup_students.contains(s));
+                                if sids.is_empty() {
+                                    continue;
+                                }
+                            }
+                            if !sids.is_empty() {
+                                d.title = Some(format!("{} students", sids.len()));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if d.set_type == Some("CourseSection") {
+                if let Some(sid) = d.set_id {
+                    section_ov_ids.push(sid);
+                }
+            }
+            if d.set_type == Some("Course") || d.base {
+                everyone_ovs.push(d);
+                continue;
+            }
+            result.push(d);
+        }
+
+        let include_everyone = if ctx.active_sections_count > 0 {
+            !everyone_ovs.is_empty()
+                && (section_ov_ids.len() as i64) != ctx.active_sections_count
+        } else {
+            !everyone_ovs.is_empty()
+        };
+
+        if include_everyone {
+            if everyone_ovs.len() > 1 {
+                everyone_ovs.retain(|o| !o.base);
+            }
+            if let Some(mut ev) = everyone_ovs.into_iter().next() {
+                ev.title = Some(if result.is_empty() {
+                    "Everyone".into()
+                } else {
+                    "Everyone else".into()
+                });
+                result.push(ev);
+            }
+        }
+
+        // Sort: non-nil due_at ascending first, then nil due_at
+        result.sort_by_key(|d| (d.due_at.is_none(), d.due_at));
+
+        // Build adhoc_current_override_count_hash for direct overrides on this assignment
+        let mut adhoc_counts: HashMap<i64, usize> = HashMap::new();
+        for o in direct_ovs {
+            if let Some(sids) = ctx.ov_students.get(&o.id) {
+                let cnt = sids
+                    .iter()
+                    .filter(|s| ctx.current_invited_users.contains(s))
+                    .count();
+                if cnt > 0 {
+                    adhoc_counts.insert(o.id, cnt);
+                }
+            }
+        }
+
+        let has_active_direct = !direct_ovs.is_empty();
+        let max_dates = 10usize;
+        let total = result.len();
+        let visible = total.min(max_dates);
+        let hidden = total - visible;
+
+        let due_dates_json: Vec<Value> = result[..visible]
+            .iter()
+            .map(|d| {
+                let due_for = if let Some(cnt) = d.id.and_then(|id| adhoc_counts.get(&id).copied())
+                {
+                    if cnt == 1 {
+                        "1 student".to_string()
+                    } else {
+                        format!("{cnt} students")
+                    }
+                } else if let Some(ref t) = d.title {
+                    t.clone()
+                } else if has_active_direct {
+                    "Everyone else".to_string()
+                } else {
+                    "Everyone".to_string()
+                };
+                let due_at_str = format_vdd_due_at(d.due_at, now);
+                json!({
+                    "due_for": due_for,
+                    "due_at": due_at_str,
+                })
+            })
+            .collect();
+
+        let more_message = if hidden > 0 {
+            format!("and {hidden} more...")
+        } else {
+            String::new()
+        };
+
+        hash.insert(
+            "vdd_tooltip".into(),
+            json!({
+                "selector": format!("{}_{}", lo.selector_prefix, lo.id),
+                "link_text": "Multiple Due Dates",
+                "link_href": null,
+                "due_dates": due_dates_json,
+                "more_message": more_message,
+            }),
+        );
+        return Ok((hash, None));
+    }
+
+    // Single due date path: `overridden_for(user).due_at || (user_is_admin && all_due_dates[0][:due_at])`
+    let overridden_due = ctx.overridden_due_at(ctx.uid, &lo, &all_ovs);
+    let first_due = all_due_dates().into_iter().next().and_then(|d| d.due_at);
+    let eff_due = overridden_due.or_else(|| if ctx.user_is_admin { first_due } else { None });
+    Ok((hash, eff_due))
+}
+
+fn format_vdd_due_at(dt: Option<NaiveDateTime>, now: NaiveDateTime) -> String {
+    let Some(dt) = dt else {
+        return "-".into();
+    };
+    if dt.hour() == 23 && dt.minute() == 59 {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let mon = MONTHS[(dt.month() - 1) as usize];
+        let day = dt.day();
+        if dt.year() == now.year() {
+            format!("{mon} {day}")
+        } else {
+            format!("{mon} {day}, {}", dt.year())
+        }
+    } else {
+        datetime_string_event(dt, now)
+    }
 }
 
 /// `ContextModulesController#content_tag_estimated_duration_data` (21 reqs).
@@ -589,19 +1390,17 @@ async fn prerequisites_action(
         return Ok(web_json(&call, json!({})));
     };
     let all_mod_ids: Vec<i64> = active_mods.iter().map(|m| m.id).collect();
-    let progs = mdb::progressions_for_user(pool, uid, &all_mod_ids).await?;
-    let progs_by_mod: HashMap<i64, &mdb::ProgressionRow> = progs
-        .iter()
-        .filter_map(|p| p.context_module_id.map(|mid| (mid, p)))
-        .collect();
-
-    let now = call.ctx.clock.now_naive();
-    let Some(&prog) = progs_by_mod.get(&cm.id) else {
-        return Err(Fallback("progression evaluation write"));
+    let scope = GroupScope {
+        users: vec![UserId(uid)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
     };
-    if progression_is_outdated(prog, cm, now) {
-        return Err(Fallback("progression evaluation write"));
-    }
+    let mut perm = ModPerm::load(&call, scope, None, &all_mod_ids, &[]).await?;
+    let now = call.ctx.clock.now_naive();
+    let Some(prog) = super::progression::evaluate_for(pool, &mut perm, &course, cm, uid, now).await?
+    else {
+        return Ok(web_json(&call, json!({})));
+    };
 
     let active_tags = mdb::context_module_tags_for_modules(pool, &all_mod_ids, false).await?;
     let tag = if asset_type == "ContentTag" {
@@ -644,16 +1443,15 @@ async fn prerequisites_action(
         valid_prev.reverse();
         let mut out_mods = Vec::new();
         for m in valid_prev {
-            let Some(&mp) = progs_by_mod.get(&m.id) else {
-                return Err(Fallback("progression evaluation write"));
+            let Some(mp) =
+                super::progression::evaluate_for(pool, &mut perm, &course, m, uid, now).await?
+            else {
+                continue;
             };
-            if progression_is_outdated(mp, m, now) {
-                return Err(Fallback("progression evaluation write"));
-            }
             if mp.workflow_state == "completed" {
                 continue;
             }
-            let pres = prereqs_needing_finishing(course.id, m, mp, &active_tags, None)?;
+            let pres = prereqs_needing_finishing(course.id, m, &mp, &active_tags, None)?;
             out_mods.push(json!({
                 "id": m.id,
                 "name": m.name,
@@ -667,7 +1465,7 @@ async fn prerequisites_action(
     if cm.require_sequential_progress == Some(true)
         && tag.and_then(|t| t.position).is_some_and(|tp| cur_pos < tp)
     {
-        let pres = prereqs_needing_finishing(course.id, cm, prog, &active_tags, tag)?;
+        let pres = prereqs_needing_finishing(course.id, cm, &prog, &active_tags, tag)?;
         return Ok(web_json(&call, json!({
             "locked": true,
             "modules": [{

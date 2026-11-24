@@ -258,6 +258,62 @@ pub fn dump_completion_requirements(reqs: &[CompletionRequirement]) -> String {
     yaml::encode(&YamlVal::Array(arr))
 }
 
+pub fn dump_requirements_met(reqs: &[RequirementMet]) -> String {
+    let arr: Vec<YamlVal> = reqs
+        .iter()
+        .map(|r| {
+            let mut pairs = vec![
+                (YamlVal::Symbol("id".into()), YamlVal::Int(r.id)),
+                (
+                    YamlVal::Symbol("type".into()),
+                    YamlVal::Str(r.kind.clone()),
+                ),
+            ];
+            if let Some(ms) = r.min_score {
+                pairs.push((YamlVal::Symbol("min_score".into()), YamlVal::Float(ms)));
+            }
+            if let Some(mp) = r.min_percentage {
+                pairs.push((
+                    YamlVal::Symbol("min_percentage".into()),
+                    YamlVal::Float(mp),
+                ));
+            }
+            YamlVal::Hash(pairs)
+        })
+        .collect();
+    yaml::encode(&YamlVal::Array(arr))
+}
+
+pub fn dump_incomplete_requirements(reqs: &[IncompleteRequirement]) -> String {
+    let arr: Vec<YamlVal> = reqs
+        .iter()
+        .map(|r| {
+            let mut pairs = vec![
+                (YamlVal::Symbol("id".into()), YamlVal::Int(r.id)),
+                (
+                    YamlVal::Symbol("type".into()),
+                    YamlVal::Str(r.kind.clone()),
+                ),
+            ];
+            if let Some(ms) = r.min_score {
+                pairs.push((YamlVal::Symbol("min_score".into()), YamlVal::Float(ms)));
+            }
+            if let Some(mp) = r.min_percentage {
+                pairs.push((
+                    YamlVal::Symbol("min_percentage".into()),
+                    YamlVal::Float(mp),
+                ));
+            }
+            pairs.push((
+                YamlVal::Symbol("score".into()),
+                r.score.map(YamlVal::Float).unwrap_or(YamlVal::Nil),
+            ));
+            YamlVal::Hash(pairs)
+        })
+        .collect();
+    yaml::encode(&YamlVal::Array(arr))
+}
+
 // ============================================================================
 // Core Row Structs
 // ============================================================================
@@ -2844,4 +2900,434 @@ pub async fn clear_override_students(
         .execute(conn)
         .await
         .map(drop)
+}
+
+// ============================================================================
+// Progression evaluation queries & writes
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ProgSubmissionRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub workflow_state: String,
+    pub score: Option<f64>,
+    pub attempt: Option<i32>,
+    pub excused: Option<bool>,
+    pub posted_at: Option<NaiveDateTime>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ProgQuizSubmissionRow {
+    pub id: i64,
+    pub quiz_id: i64,
+    pub workflow_state: String,
+    pub kept_score: Option<f64>,
+    pub attempt: Option<i32>,
+}
+
+pub async fn user_has_any_course_enrollment(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM public.enrollments \
+            WHERE course_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
+        )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_all_course_enrollments_completed(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (total, completed): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COUNT(*) FILTER (WHERE es.state = 'completed') \
+         FROM public.enrollments e \
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE e.course_id = $1 AND e.user_id = $2 AND e.workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(total > 0 && total == completed)
+}
+
+pub async fn user_exists(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.users WHERE id = $1)")
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn find_progression(
+    pool: &PgPool,
+    module_id: i64,
+    user_id: i64,
+) -> Result<Option<ProgressionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_module_id, user_id, requirements_met, workflow_state, \
+                created_at, updated_at, collapsed, current_position, completed_at, \
+                current, lock_version, evaluated_at, incomplete_requirements, root_account_id \
+         FROM public.context_module_progressions \
+         WHERE user_id = $1 AND context_module_id = $2 \
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(module_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn create_progression_if_missing(
+    pool: &PgPool,
+    module_id: i64,
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<ProgressionRow, sqlx::Error> {
+    let inserted: Option<ProgressionRow> = sqlx::query_as(
+        "INSERT INTO public.context_module_progressions \
+            (context_module_id, user_id, workflow_state, created_at, updated_at, \
+             lock_version, root_account_id) \
+         VALUES ($1, $2, 'locked', $3, $3, 0, $4) \
+         ON CONFLICT (user_id, context_module_id) DO NOTHING \
+         RETURNING id, context_module_id, user_id, requirements_met, workflow_state, \
+                   created_at, updated_at, collapsed, current_position, completed_at, \
+                   current, lock_version, evaluated_at, incomplete_requirements, root_account_id",
+    )
+    .bind(module_id)
+    .bind(user_id)
+    .bind(now)
+    .bind(root_account_id)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(row) = inserted {
+        touch_user(pool, user_id, now).await?;
+        return Ok(row);
+    }
+    find_progression(pool, module_id, user_id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+pub async fn save_evaluated_progression(
+    pool: &PgPool,
+    row: &ProgressionRow,
+    now: NaiveDateTime,
+) -> Result<ProgressionRow, sqlx::Error> {
+    let updated: ProgressionRow = sqlx::query_as(
+        "UPDATE public.context_module_progressions \
+         SET workflow_state = $2, \
+             requirements_met = $3, \
+             incomplete_requirements = $4, \
+             current_position = $5, \
+             completed_at = $6, \
+             current = $7, \
+             evaluated_at = $8, \
+             lock_version = lock_version + 1, \
+             updated_at = $9 \
+         WHERE id = $1 \
+         RETURNING id, context_module_id, user_id, requirements_met, workflow_state, \
+                   created_at, updated_at, collapsed, current_position, completed_at, \
+                   current, lock_version, evaluated_at, incomplete_requirements, root_account_id",
+    )
+    .bind(row.id)
+    .bind(&row.workflow_state)
+    .bind(&row.requirements_met)
+    .bind(&row.incomplete_requirements)
+    .bind(row.current_position)
+    .bind(row.completed_at)
+    .bind(row.current)
+    .bind(row.evaluated_at)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+
+    if let Some(uid) = updated.user_id {
+        touch_user(pool, uid, now).await?;
+    }
+    Ok(updated)
+}
+
+pub async fn mark_progressions_outdated(
+    pool: &PgPool,
+    prog_ids: &[i64],
+    user_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if !prog_ids.is_empty() {
+        sqlx::query(
+            "UPDATE public.context_module_progressions \
+             SET current = false \
+             WHERE id = ANY($1) AND current = true",
+        )
+        .bind(prog_ids)
+        .execute(pool)
+        .await?;
+    }
+    if !user_ids.is_empty() {
+        sqlx::query("UPDATE public.users SET updated_at = $2 WHERE id = ANY($1)")
+            .bind(user_ids)
+            .bind(now)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn active_submissions_for_progression(
+    pool: &PgPool,
+    user_id: i64,
+    assignment_ids: &[i64],
+) -> Result<Vec<ProgSubmissionRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_id, workflow_state, score, attempt, excused, posted_at \
+         FROM public.submissions \
+         WHERE user_id = $1 AND assignment_id = ANY($2) AND workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn quiz_submissions_for_progression(
+    pool: &PgPool,
+    user_id: i64,
+    quiz_ids: &[i64],
+) -> Result<Vec<ProgQuizSubmissionRow>, sqlx::Error> {
+    if quiz_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, quiz_id, workflow_state, kept_score, attempt \
+         FROM public.quiz_submissions \
+         WHERE user_id = $1 AND quiz_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(quiz_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn plugin_setting_enabled(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    let disabled: Option<Option<bool>> = sqlx::query_scalar(
+        "SELECT disabled FROM public.plugin_settings WHERE name = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(matches!(disabled, Some(Some(false)) | Some(None)))
+}
+
+// ============================================================================
+// content_tag_assignment_data: checkpoints & assignment overrides
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubAssignmentMeta {
+    pub id: i64,
+    pub parent_assignment_id: i64,
+    pub sub_assignment_tag: Option<String>,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+}
+
+pub async fn sub_assignments_for_parents(
+    pool: &PgPool,
+    parent_ids: &[i64],
+) -> Result<Vec<SubAssignmentMeta>, sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, parent_assignment_id, sub_assignment_tag, points_possible, \
+                due_at, unlock_at, lock_at, COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides \
+         FROM public.assignments \
+         WHERE parent_assignment_id = ANY($1) \
+           AND workflow_state <> 'deleted' \
+           AND sub_assignment_tag IN ('reply_to_topic', 'reply_to_entry') \
+         ORDER BY id",
+    )
+    .bind(parent_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct OverrideDetailRow {
+    pub id: i64,
+    pub assignment_id: Option<i64>,
+    pub quiz_id: Option<i64>,
+    pub context_module_id: Option<i64>,
+    pub set_type: String,
+    pub set_id: Option<i64>,
+    pub title: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unassign_item: bool,
+}
+
+pub async fn active_overrides_for_tag_info(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+    quiz_ids: &[i64],
+    module_ids: &[i64],
+) -> Result<Vec<OverrideDetailRow>, sqlx::Error> {
+    if assignment_ids.is_empty() && quiz_ids.is_empty() && module_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_id, quiz_id, context_module_id, set_type, set_id, \
+                title, due_at, unlock_at, lock_at, COALESCE(unassign_item, false) AS unassign_item \
+         FROM public.assignment_overrides \
+         WHERE workflow_state = 'active' \
+           AND (assignment_id = ANY($1) OR quiz_id = ANY($2) OR context_module_id = ANY($3)) \
+         ORDER BY id",
+    )
+    .bind(assignment_ids)
+    .bind(quiz_ids)
+    .bind(module_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn active_override_students_map(
+    pool: &PgPool,
+    override_ids: &[i64],
+) -> Result<HashMap<i64, Vec<i64>>, sqlx::Error> {
+    if override_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT assignment_override_id, user_id \
+         FROM public.assignment_override_students \
+         WHERE assignment_override_id = ANY($1) AND workflow_state = 'active' \
+         ORDER BY id",
+    )
+    .bind(override_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (oid, uid) in rows {
+        map.entry(oid).or_default().push(uid);
+    }
+    Ok(map)
+}
+
+pub async fn current_and_invited_course_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<HashSet<i64>, sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 AND workflow_state IN ('active', 'invited', 'creation_pending')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseEnrollmentInfo {
+    pub user_id: i64,
+    pub course_section_id: i64,
+    pub enrollment_type: String,
+    pub workflow_state: String,
+    pub associated_user_id: Option<i64>,
+    pub limit_privileges_to_course_section: Option<bool>,
+}
+
+pub async fn course_enrollments_for_users(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<CourseEnrollmentInfo>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT user_id, course_section_id, type AS enrollment_type, workflow_state, \
+                associated_user_id, limit_privileges_to_course_section \
+         FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = ANY($2) AND workflow_state <> 'deleted' \
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_accepted_group_ids(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<HashMap<i64, HashSet<i64>>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT gm.user_id, gm.group_id \
+         FROM public.group_memberships gm \
+         JOIN public.groups g ON g.id = gm.group_id AND g.workflow_state <> 'deleted' \
+         WHERE gm.user_id = ANY($1) AND gm.workflow_state = 'accepted'",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut map: HashMap<i64, HashSet<i64>> = HashMap::new();
+    for (uid, gid) in rows {
+        map.entry(uid).or_default().insert(gid);
+    }
+    Ok(map)
+}
+
+pub async fn active_course_sections_count(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.course_sections \
+         WHERE course_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_time_zone(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT time_zone FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}
+
+pub async fn account_default_time_zone(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT default_time_zone FROM public.accounts WHERE id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
 }

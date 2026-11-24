@@ -27,7 +27,7 @@ use super::{
     ModPerm, Outcome, accept_language, bad_request_msg, check_english,
     course_conditional_release_enabled, da_filter_user_ids, encryption_key, find_course,
     find_student, is_horizon_course, jwt_encryption_key, map_unported, module_items_visible_to,
-    modules_visible_to, parse_id, progression_is_outdated, redirect_302, require_user, ruby_array,
+    modules_visible_to, parse_id, redirect_302, require_user, ruby_array,
     unauthorized, unique_i64,
 };
 use crate::AppState;
@@ -493,14 +493,7 @@ async fn index_action(
 
     let now = call.ctx.clock.now_naive();
     let prog = if let Some(sid) = student {
-        let progs = mdb::progressions_for_user(pool, sid, &[cm.id]).await?;
-        let Some(p) = progs.into_iter().next() else {
-            return Err(Fallback("progression evaluation write"));
-        };
-        if progression_is_outdated(&p, cm, now) {
-            return Err(Fallback("progression evaluation write"));
-        }
-        Some(p)
+        super::progression::evaluate_for(pool, &mut perm, &course, cm, sid, now).await?
     } else {
         None
     };
@@ -726,14 +719,7 @@ async fn show_action(
 
     let now = call.ctx.clock.now_naive();
     let prog = if let Some(sid) = student {
-        let progs = mdb::progressions_for_user(pool, sid, &[cm.id]).await?;
-        let Some(p) = progs.into_iter().next() else {
-            return Err(Fallback("progression evaluation write"));
-        };
-        if progression_is_outdated(&p, cm, now) {
-            return Err(Fallback("progression evaluation write"));
-        }
-        Some(p)
+        super::progression::evaluate_for(pool, &mut perm, &course, cm, sid, now).await?
     } else {
         None
     };

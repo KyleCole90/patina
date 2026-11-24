@@ -21,7 +21,7 @@ use super::{
     ModPerm, Outcome, accept_language, bad_request_msg, check_english, da_filter_user_ids,
     encryption_key, find_course, find_student, is_horizon_course, is_token_request,
     jwt_encryption_key, map_unported, modules_visible_to, not_found_msg, parse_id,
-    progression_is_outdated, require_user, ruby_array, unauthorized,
+    require_user, ruby_array, unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
@@ -299,24 +299,12 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     let now = call.ctx.clock.now_naive();
     let page_mod_ids: Vec<i64> = page_mods.iter().map(|m| m.id).collect();
 
-    // If `@student` is set, verify progressions exist and are not outdated (otherwise `evaluate_for` writes)
     let mut progs_by_mod: HashMap<i64, mdb::ProgressionRow> = HashMap::new();
     if let Some(sid) = student {
         if !page_mod_ids.is_empty() {
-            let progs = mdb::progressions_for_user(pool, sid, &page_mod_ids).await?;
-            for p in progs {
-                if let Some(mid) = p.context_module_id {
-                    progs_by_mod.insert(mid, p);
-                }
-            }
-            for m in page_mods {
-                let Some(p) = progs_by_mod.get(&m.id) else {
-                    return Err(Fallback("progression evaluation write"));
-                };
-                if progression_is_outdated(p, m, now) {
-                    return Err(Fallback("progression evaluation write"));
-                }
-            }
+            progs_by_mod =
+                super::progression::evaluate_for_modules(pool, &mut perm, &course, page_mods, sid, now)
+                    .await?;
         }
     }
 
@@ -474,14 +462,7 @@ async fn show_action(
 
     let now = call.ctx.clock.now_naive();
     let prog = if let Some(sid) = student {
-        let progs = mdb::progressions_for_user(pool, sid, &[cm.id]).await?;
-        let Some(p) = progs.into_iter().next() else {
-            return Err(Fallback("progression evaluation write"));
-        };
-        if progression_is_outdated(&p, cm, now) {
-            return Err(Fallback("progression evaluation write"));
-        }
-        Some(p)
+        super::progression::evaluate_for(pool, &mut perm, &course, cm, sid, now).await?
     } else {
         None
     };

@@ -444,22 +444,48 @@ async fn toggle_collapse_action(
     let uid = me.ok_or(Fallback("no user"))?;
     let now = call.ctx.clock.now_naive();
 
-    // Check if progression exists and is up-to-date (no evaluate! needed)
-    let progs = mdb::progressions_for_user(pool, uid, &[cm.id]).await?;
-    let Some(existing) = progs.into_iter().next() else {
-        // Need to create/evaluate progression (or user not enrolled and not read_as_admin -> unsaved)
-        return Err(Fallback("progression evaluation write"));
-    };
-    if progression_is_outdated(&existing, cm, now) {
-        return Err(Fallback("progression evaluation write"));
-    }
-
-    let updated = if existing.collapsed == Some(should_collapse) {
-        existing
-    } else {
-        let p = mdb::update_progression_collapsed(pool, existing.id, should_collapse, now).await?;
-        mdb::touch_user(pool, uid, now).await?;
-        p
+    let updated = match super::progression::evaluate_for(pool, &mut perm, &course, cm, uid, now).await? {
+        Some(existing) => {
+            if existing.collapsed == Some(should_collapse) {
+                existing
+            } else {
+                let p = mdb::update_progression_collapsed(pool, existing.id, should_collapse, now).await?;
+                mdb::touch_user(pool, uid, now).await?;
+                p
+            }
+        }
+        None => {
+            // Unsaved `ContextModuleProgression.new` with collapsed set (skips save)
+            if !wants_json(accept.as_deref()) {
+                let loc = format!("{}/courses/{}/modules", call.origin, course.id);
+                return redirect_302(&loc, true);
+            }
+            if should_collapse {
+                return Ok(web_json(
+                    &call,
+                    json!({
+                        "context_module_progression": {
+                            "id": null,
+                            "context_module_id": null,
+                            "user_id": null,
+                            "requirements_met": [],
+                            "workflow_state": "locked",
+                            "created_at": null,
+                            "updated_at": null,
+                            "collapsed": true,
+                            "current_position": null,
+                            "completed_at": null,
+                            "current": null,
+                            "lock_version": 0,
+                            "evaluated_at": null,
+                            "incomplete_requirements": [],
+                            "root_account_id": null
+                        }
+                    }),
+                ));
+            }
+            return Err(Fallback("toggle_collapse unsaved expand"));
+        }
     };
 
     if !wants_json(accept.as_deref()) {
@@ -535,28 +561,13 @@ async fn toggle_collapse_all_action(
 
     let uid = me.ok_or(Fallback("no user"))?;
     let now = call.ctx.clock.now_naive();
-    let mod_ids: Vec<i64> = vis_mods.iter().map(|m| m.id).collect();
-    let progs = mdb::progressions_for_user(pool, uid, &mod_ids).await?;
-    let progs_by_mod: HashMap<i64, ProgressionRow> = progs
-        .into_iter()
-        .filter_map(|p| p.context_module_id.map(|mid| (mid, p)))
-        .collect();
-
-    for m in &vis_mods {
-        let Some(p) = progs_by_mod.get(&m.id) else {
-            return Err(Fallback("progression evaluation write"));
-        };
-        if progression_is_outdated(p, m, now) {
-            return Err(Fallback("progression evaluation write"));
-        }
-    }
-
     let mut touched = false;
     for m in &vis_mods {
-        let p = &progs_by_mod[&m.id];
-        if p.collapsed != Some(should_collapse) {
-            mdb::update_progression_collapsed(pool, p.id, should_collapse, now).await?;
-            touched = true;
+        if let Some(p) = super::progression::evaluate_for(pool, &mut perm, &course, m, uid, now).await? {
+            if p.collapsed != Some(should_collapse) {
+                mdb::update_progression_collapsed(pool, p.id, should_collapse, now).await?;
+                touched = true;
+            }
         }
     }
     if touched {
@@ -625,37 +636,42 @@ async fn progressions_action(
             if enrs.is_empty() {
                 return Ok(call.error(ApiError::NotFound));
             }
-            let mod_ids: Vec<i64> = active_mods.iter().map(|m| m.id).collect();
-            let progs = mdb::progressions_for_user(pool, target_uid, &mod_ids).await?;
-            let by_mod: HashMap<i64, ProgressionRow> = progs
-                .into_iter()
-                .filter_map(|p| p.context_module_id.map(|mid| (mid, p)))
-                .collect();
             let mut out = Vec::with_capacity(active_mods.len());
             for m in &active_mods {
-                let Some(p) = by_mod.get(&m.id) else {
-                    return Err(Fallback("progression evaluation write"));
-                };
-                if progression_is_outdated(p, m, now) {
-                    return Err(Fallback("progression evaluation write"));
+                let p = super::progression::evaluate_for(pool, &mut perm, &course, m, target_uid, now)
+                    .await?;
+                match p {
+                    Some(row) => out.push(progression_as_json(&row)?),
+                    None => out.push(Value::Null),
                 }
-                out.push(progression_as_json(p)?);
             }
             return Ok(web_json(&call, Value::Array(out)));
         }
-        // Teacher viewing all progressions: check large_roster (Course#large_roster = >100 students)
+        // Teacher viewing all progressions: check Course#large_roster setting
+        let cs = canvas_policy::facts::Settings::parse(course.settings.as_deref());
+        let is_large_roster = match cs.get("large_roster") {
+            Some(_) => cs.truthy("large_roster"),
+            None => perm
+                .facts
+                .accounts
+                .get(&canvas_policy::ids::AccountId(course.root_account_id))
+                .is_some_and(|a| a.settings.truthy("large_course_rosters")),
+        };
+        if is_large_roster {
+            return Ok(web_json(&call, Value::Array(vec![])));
+        }
         let mod_ids: Vec<i64> = active_mods.iter().map(|m| m.id).collect();
         let mods_by_id: HashMap<i64, &mdb::ContextModuleRow> =
             active_mods.iter().map(|m| (m.id, m)).collect();
         let progs = mdb::progressions_for_modules(pool, &mod_ids).await?;
         let mut out = Vec::with_capacity(progs.len());
-        for p in &progs {
-            if let Some(cm) = p.context_module_id.and_then(|mid| mods_by_id.get(&mid)) {
-                if progression_is_outdated(p, cm, now) {
-                    return Err(Fallback("progression evaluation write"));
-                }
-            }
-            out.push(progression_as_json(p)?);
+        for p in progs {
+            let evaluated = if let Some(cm) = p.context_module_id.and_then(|mid| mods_by_id.get(&mid)) {
+                super::progression::evaluate_existing(pool, &mut perm, &course, cm, p, now).await?
+            } else {
+                p
+            };
+            out.push(progression_as_json(&evaluated)?);
         }
         return Ok(web_json(&call, Value::Array(out)));
     }
@@ -663,21 +679,13 @@ async fn progressions_action(
     if is_student {
         let uid = me.ok_or(Fallback("student without login"))?;
         active_mods.sort_by_key(|m| m.id);
-        let mod_ids: Vec<i64> = active_mods.iter().map(|m| m.id).collect();
-        let progs = mdb::progressions_for_user(pool, uid, &mod_ids).await?;
-        let by_mod: HashMap<i64, ProgressionRow> = progs
-            .into_iter()
-            .filter_map(|p| p.context_module_id.map(|mid| (mid, p)))
-            .collect();
         let mut out = Vec::with_capacity(active_mods.len());
         for m in &active_mods {
-            let Some(p) = by_mod.get(&m.id) else {
-                return Err(Fallback("progression evaluation write"));
-            };
-            if progression_is_outdated(p, m, now) {
-                return Err(Fallback("progression evaluation write"));
+            let p = super::progression::evaluate_for(pool, &mut perm, &course, m, uid, now).await?;
+            match p {
+                Some(row) => out.push(progression_as_json(&row)?),
+                None => out.push(Value::Null),
             }
-            out.push(progression_as_json(p)?);
         }
         return Ok(web_json(&call, Value::Array(out)));
     }
