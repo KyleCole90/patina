@@ -772,9 +772,6 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
         return Err(Fallback("param shape Rack refuses"));
     }
     let pool = ctx.app.db.default_pool();
-    if chrome_counts::any_enabled_plugin(pool).await? {
-        return Err(Fallback("enabled plugin for error_reports"));
-    }
     // Check captcha settings
     if canvas_db::settings::get(pool, "captcha_type").await?.is_some_and(|v| !v.trim().is_empty()) {
         return Err(Fallback("captcha validation"));
@@ -892,6 +889,15 @@ async fn create_error_report(ctx: Ctx, parts: &Parts, body: &[u8]) -> Outcome {
         now,
     )
     .await?;
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let (job, opts) = canvas_jobs::ruby::error_report_send_to_external(
+        id,
+        canvas_jobs::ruby::shard_id_from_default(default_shard),
+    );
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue error_report job"))?;
     let enc = Encoding::from_headers(&parts.headers);
     Ok(enc.render(StatusCode::OK, json!({ "logged": true, "id": id })))
 }

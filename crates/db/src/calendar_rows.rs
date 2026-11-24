@@ -1825,7 +1825,8 @@ pub async fn active_group_categories_for_courses(
     sqlx::query_as(
         "SELECT context_id, id, COALESCE(name, '')
          FROM public.group_categories
-         WHERE context_type = 'Course' AND context_id = ANY($1) AND deleted_at IS NULL
+         WHERE context_type = 'Course' AND context_id = ANY($1)
+           AND deleted_at IS NULL AND non_collaborative = FALSE
          ORDER BY id ASC",
     )
     .bind(course_ids)
@@ -2051,4 +2052,96 @@ pub async fn update_calendar_event_rrule(
         .bind(now)
         .fetch_one(pool)
         .await
+}
+
+/// First enrollment type per course (`context.enrollments.where(user_id:).first&.type`).
+pub async fn user_first_enrollment_type_by_course(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT DISTINCT ON (course_id) course_id, type
+         FROM public.enrollments
+         WHERE user_id = $1 AND course_id = ANY($2)
+         ORDER BY course_id, id ASC",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `User#has_student_enrollment?` (single-shard).
+pub async fn user_has_student_enrollment(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.enrollments
+           WHERE user_id = $1
+             AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+             AND workflow_state NOT IN ('rejected', 'inactive', 'deleted')
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether any web-conferencing plugin is enabled in `plugin_settings`.
+pub async fn any_enabled_web_conference_plugin(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.plugin_settings
+           WHERE disabled IS NOT TRUE
+             AND name IN (
+               'big_blue_button', 'wiziq', 'webex', 'zoom',
+               'microsoft_teams', 'google_meet', 'adobe_connect', 'gotomeeting'
+             )
+         )",
+    )
+    .fetch_one(pool)
+    .await
+}
+
+/// Updates `courses.settings` (used by `set_course_timetable`).
+pub async fn update_course_settings(
+    pool: &PgPool,
+    course_id: i64,
+    settings_yaml: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(course_id)
+        .bind(settings_yaml)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// Soft-deletes timetable calendar events for course sections not in an updated timetable.
+pub async fn soft_delete_section_timetable_events(
+    pool: &PgPool,
+    section_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if section_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE public.calendar_events
+         SET workflow_state = 'deleted', deleted_at = $2
+         WHERE workflow_state IN ('active', 'locked')
+           AND timetable_code IS NOT NULL
+           AND context_type = 'CourseSection'
+           AND context_id = ANY($1)",
+    )
+    .bind(section_ids)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
 }

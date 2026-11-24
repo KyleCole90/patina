@@ -1387,11 +1387,46 @@ async fn assign_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({}))));
     }
 
-    // Async delayed job or by_section or actual distribution (broadcast notifications + SubmissionLifecycleManager)
+    let by_section = call.params.boolean("group_by_section");
     if !call.params.boolean("sync") {
-        return Err(Fallback("assign_unassigned_members async delayed job"));
+        // GroupCategory#assign_unassigned_members_in_background (`app/models/group_category.rb:539`)
+        let pool = call.ctx.app.db.default_pool();
+        let now = call.ctx.clock.now_naive();
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+        let mut progress = canvas_jobs::progress::create(
+            &mut tx,
+            "assign_unassigned_members",
+            "GroupCategory",
+            cat.id,
+            None,
+            now,
+        )
+        .await?;
+        // `start_progress`: completion = 0, then `current_progress.start` -> workflow_state = 'running'
+        gdb::set_progress_completion(&mut tx, progress.id, 0.0, now).await?;
+        canvas_jobs::progress::fire(
+            &mut tx,
+            progress.id,
+            canvas_jobs::progress::Event::Start,
+            now,
+        )
+        .await?;
+        progress.completion = Some(0.0);
+        progress.workflow_state = "running".into();
+        let (job, opts) = canvas_jobs::ruby::group_category_assign_unassigned_members(
+            cat.id,
+            by_section,
+            Some(me),
+            canvas_jobs::ruby::shard_id_from_default(default_shard),
+        );
+        canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("enqueue assign_unassigned_members"))?;
+        tx.commit().await?;
+        return Ok(call.json(progress.json(None, &call.origin)));
     }
-    if call.params.boolean("group_by_section") {
+    if by_section {
         return Err(Fallback("assign_unassigned_members group_by_section"));
     }
     // Sync distribution enqueues broadcast notifications per member & calls SubmissionLifecycleManager

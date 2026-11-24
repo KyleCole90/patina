@@ -2816,3 +2816,18 @@ pub async fn filter_user_ids_by_search(
         .filter(|id| set.contains(id))
         .collect())
 }
+
+pub async fn set_progress_completion(
+    conn: &mut PgConnection,
+    id: i64,
+    completion: f64,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query("UPDATE public.progresses SET completion = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(completion)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}

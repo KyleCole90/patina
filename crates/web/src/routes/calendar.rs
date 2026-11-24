@@ -72,7 +72,8 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(events_api::show)
                     .put(events_api::update)
-                    .delete(events_api::destroy),
+                    .delete(events_api::destroy)
+                    .post(events_api::method_override),
             ),
         )
         .route(

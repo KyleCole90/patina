@@ -1591,10 +1591,12 @@ pub async fn batches(call: Call, lang: Option<String>) -> Outcome {
 // ---------------------------------------------------------------------------
 
 pub async fn batch_update(call: Call, lang: Option<String>) -> Outcome {
-    let _login = match require_inbox_user(&call, lang.as_deref(), true).await? {
+    let login = match require_inbox_user(&call, lang.as_deref(), true).await? {
         Ok(l) => l,
         Err(res) => return Ok(res),
     };
+    let me = login.user.id;
+    let pool = call.ctx.app.db.default_pool();
     let params = &call.params;
 
     let Some(Param::List(ids)) = params.value("conversation_ids") else {
@@ -1630,8 +1632,67 @@ pub async fn batch_update(call: Call, lang: Option<String>) -> Outcome {
         ));
     }
 
-    // Valid batch_update enqueues a Delayed::Job running `ProgressRunner`
-    Err(Fallback("ConversationParticipant.batch_update delayed job"))
+    // ConversationParticipant.batch_update (`app/models/conversation_participant.rb:614`)
+    let mut conv_ids: Vec<canvas_jobs::ruby::RubyValue> = Vec::with_capacity(ids.len());
+    for item in ids {
+        let Some(s) = item.text() else {
+            return Err(Fallback("non-scalar conversation_id in batch_update"));
+        };
+        conv_ids.push(canvas_jobs::ruby::RubyValue::Str(s.to_string()));
+    }
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+    let mut progress = canvas_jobs::progress::create(
+        &mut tx,
+        "conversation_batch_update",
+        "User",
+        me,
+        Some(me),
+        now,
+    )
+    .await?;
+    progress.completion = Some(0.0);
+
+    let update_params = canvas_jobs::ruby::RubyValue::Hash(vec![(
+        canvas_jobs::ruby::RubyValue::Symbol("event".into()),
+        canvas_jobs::ruby::RubyValue::Str(event.to_string()),
+    )]);
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_class(
+            "ConversationParticipant",
+            "do_batch_update",
+        )
+        .arg(canvas_jobs::ruby::RubyValue::ActiveRecord {
+            class: "Progress".into(),
+            id: progress.id,
+        })
+        .arg(canvas_jobs::ruby::RubyValue::ActiveRecord {
+            class: "User".into(),
+            id: me,
+        })
+        .arg(canvas_jobs::ruby::RubyValue::Array(conv_ids))
+        .arg(update_params),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    let enq = canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue conversation_batch_update"))?;
+    let dj_id = enq.id().map(|id| id.to_string());
+    inbox_store::update_progress_completion_and_job(
+        &mut tx,
+        progress.id,
+        0.0,
+        dj_id.as_deref(),
+        now,
+    )
+    .await?;
+    progress.delayed_job_id = dj_id;
+    tx.commit().await?;
+    Ok(call.enc.render(StatusCode::OK, progress.json(None, &call.origin)))
 }
 
 // ---------------------------------------------------------------------------

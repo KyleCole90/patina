@@ -3,27 +3,942 @@
 //! - `GET /appointment_groups/{id}/edit` (`AppointmentGroupsController#edit`)
 //! - `CalendarEventsController` HTML actions (`new`, `edit`, `show`) -> named fallbacks.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
+
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_db::calendar_rows as cdb;
+use canvas_core::yaml::Value as YVal;
+use canvas_db::calendar_rows::{self as cdb, CourseCalRow};
+use canvas_flags::{Env, Target};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use serde_json::{Map, json};
+use serde_json::{Map, Value, json};
+use yaml_rust2::Yaml as RYaml;
 
-use super::{ag_rights, parse_id};
+use super::{
+    ag_rights, ascii_collation_key, course_concluded, course_friendly_name, course_settings,
+    get_enabled_account_calendar_ids, get_selected_calendar_contexts, get_user_course_nicknames,
+    get_user_pref, parse_id, set_user_pref,
+};
 use crate::AppState;
 use crate::api::Fallback;
-use crate::page::{self, Page, Req, Shell};
+use crate::page::{self, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
-/// `GET /calendar` & `GET /calendar2`: currently falls back with named reason until
-/// we wire `calendars/show.html.erb` + `extra_body_classes` / `head_extra` in `page/`.
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// `GET /calendar` & `GET /calendar2` (`CalendarsController#show`).
 pub async fn calendars_show(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("calendars#show HTML page"))
-    })
-    .await
+    page::serve(app, req, calendars_show_page).await
+}
+
+async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    if cdb::multiple_shards(pool).await? {
+        return Err(Fallback("multi-shard environment"));
+    }
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+
+    // before_action :check_limited_access_for_students
+    let flag_env = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let root_target = Target::account(&flag_env, shell.root.id).await?;
+    if flag_env
+        .feature_enabled(&root_target, "allow_limited_access_for_students")
+        .await?
+    {
+        return Err(Fallback("allow_limited_access_for_students"));
+    }
+
+    if req.params.get("only_contexts").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("calendars#show only_contexts"));
+    }
+
+    // LTI tools with post_grades or conference_selection placements need Lti::AppLaunchCollator
+    if !shell.tools.is_empty() {
+        return Err(Fallback("calendars#show LTI tools"));
+    }
+    if cdb::any_enabled_web_conference_plugin(pool).await? {
+        return Err(Fallback("calendars#show web conference plugin"));
+    }
+
+    let Some(user_row) = cdb::users_by_ids(pool, &[me]).await?.pop() else {
+        return Err(Fallback("user row"));
+    };
+    let uuid = shell
+        .user
+        .uuid
+        .as_deref()
+        .ok_or(Fallback("user without a uuid"))?;
+    let base_url = req.base_url();
+    let feed_url = format!("{base_url}/feeds/calendars/user_{uuid}");
+
+    // Account calendars
+    let all_acct_cals = cdb::user_all_account_calendars(pool, me).await?;
+    let show_account_calendars = !all_acct_cals.is_empty();
+
+    // Parse include_contexts (strip course_section_*)
+    let include_contexts_list: Option<Vec<String>> = req.params.get("include_contexts").and_then(|s| {
+        let filtered: Vec<String> = s
+            .split(',')
+            .filter(|c| !c.starts_with("course_section_"))
+            .map(str::to_string)
+            .collect();
+        if filtered.is_empty() || filtered.iter().all(|c| c.is_empty()) {
+            None
+        } else {
+            Some(filtered)
+        }
+    });
+
+    // Pertinent courses (favorites first, ICU/ASCII sorted by name)
+    let mut raw_courses = cdb::user_pertinent_courses(pool, me, None, None).await?;
+    let fav_ids: HashSet<i64> = cdb::user_favorite_course_ids(pool, me)
+        .await?
+        .into_iter()
+        .collect();
+    let mut keyed_courses: Vec<(u8, String, CourseCalRow)> = Vec::with_capacity(raw_courses.len());
+    for c in raw_courses.drain(..) {
+        let fav = if fav_ids.contains(&c.id) { 0 } else { 1 };
+        let k = ascii_collation_key(c.name.as_deref().unwrap_or(""))
+            .ok_or(Fallback("non-ASCII course name ICU sort"))?;
+        keyed_courses.push((fav, k, c));
+    }
+    keyed_courses.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let courses: Vec<CourseCalRow> = keyed_courses.into_iter().map(|(_, _, c)| c).collect();
+
+    // Pertinent groups (Shell::load already guards group_memberships, so empty here)
+    let groups = cdb::user_current_groups(pool, me, None, None).await?;
+    if !groups.is_empty() {
+        return Err(Fallback("calendars#show groups"));
+    }
+
+    // Enabled account calendars
+    let enabled_accts = if show_account_calendars {
+        let enabled_ids: HashSet<i64> = get_enabled_account_calendar_ids(pool, &user_row)
+            .await?
+            .into_iter()
+            .collect();
+        let has_enabled_pref = get_user_pref(pool, &user_row, "enabled_account_calendars")
+            .await?
+            .is_some();
+        if !has_enabled_pref
+            && all_acct_cals
+                .iter()
+                .any(|a| a.account_calendar_subscription_type == "auto")
+        {
+            return Err(Fallback("calendars#show auto-sub account calendars"));
+        }
+        all_acct_cals
+            .iter()
+            .filter(|a| enabled_ids.contains(&a.id))
+            .cloned()
+            .collect::<Vec<_>>()
+    } else {
+        vec![]
+    };
+
+    // If include_contexts names any context not already loaded, fall back to Rails
+    let mut loaded_assets: HashSet<String> = HashSet::new();
+    loaded_assets.insert(format!("user_{me}"));
+    for c in &courses {
+        loaded_assets.insert(format!("course_{}", c.id));
+    }
+    for a in &enabled_accts {
+        loaded_assets.insert(format!("account_{}", a.id));
+    }
+    if let Some(ref inc) = include_contexts_list {
+        if inc.iter().any(|code| !loaded_assets.contains(code)) {
+            return Err(Fallback("calendars#show extra include_contexts"));
+        }
+    }
+
+    // Preferences
+    let account_calendar_events_seen: Value =
+        match get_user_pref(pool, &user_row, "account_calendar_events_seen").await? {
+            None | Some(YVal::Nil) => Value::Null,
+            Some(YVal::Bool(b)) => Value::Bool(b),
+            Some(YVal::Str(s)) => Value::String(s),
+            _ => return Err(Fallback("account_calendar_events_seen pref type")),
+        };
+    let viewed_auto_sub: Vec<i64> =
+        match get_user_pref(pool, &user_row, "viewed_auto_subscribed_account_calendars").await? {
+            None | Some(YVal::Nil) => vec![],
+            Some(YVal::Array(arr)) => arr
+                .into_iter()
+                .filter_map(|v| match v {
+                    YVal::Int(n) => Some(n),
+                    YVal::Str(s) => s.parse().ok(),
+                    _ => None,
+                })
+                .collect(),
+            _ => return Err(Fallback("viewed_auto_subscribed_account_calendars pref type")),
+        };
+    let viewed_auto_set: HashSet<i64> = viewed_auto_sub.iter().copied().collect();
+
+    let selected_contexts: Value = if let Some(inc) = include_contexts_list {
+        json!(inc)
+    } else {
+        let mut unseen_auto: Vec<String> = Vec::new();
+        for a in &all_acct_cals {
+            if a.account_calendar_subscription_type == "auto" {
+                let gid = shell.shard * 10_000_000_000_000 + a.id;
+                if !viewed_auto_set.contains(&gid) && !viewed_auto_set.contains(&a.id) {
+                    unseen_auto.push(format!("account_{}", a.id));
+                }
+            }
+        }
+        match get_selected_calendar_contexts(pool, &user_row).await? {
+            None => Value::Null,
+            Some(mut current) => {
+                if !unseen_auto.is_empty() {
+                    let mut seen: HashSet<String> = current.iter().cloned().collect();
+                    for u in unseen_auto {
+                        if seen.insert(u.clone()) {
+                            current.push(u);
+                        }
+                    }
+                    let yval = YVal::Array(current.iter().cloned().map(YVal::Str).collect());
+                    set_user_pref(pool, &user_row, "selected_calendar_contexts", yval, now).await?;
+                }
+                json!(current)
+            }
+        }
+    };
+
+    // Optional event_id param
+    let (mut active_event_id, mut view_start): (Value, Value) = (Value::Null, Value::Null);
+    if let Some(raw_eid) = req.params.get("event_id") {
+        if let Ok(eid) = parse_id(raw_eid) {
+            if let Some(ev) = cdb::calendar_event_by_id(pool, eid).await? {
+                if let Some(sa) = ev.start_at {
+                    active_event_id = json!(ev.id);
+                    view_start = json!(sa.format("%Y-%m-%d").to_string());
+                }
+            }
+        }
+    }
+
+    // Batch-load course data
+    let course_ids: Vec<i64> = courses.iter().map(|c| c.id).collect();
+    let term_ids: Vec<i64> = courses
+        .iter()
+        .map(|c| c.enrollment_term_id)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let terms: HashMap<i64, _> = cdb::terms_by_ids(pool, &term_ids)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+    let all_secs = cdb::active_sections_for_courses(pool, &course_ids).await?;
+    let all_sec_ids: Vec<i64> = all_secs.iter().map(|s| s.id).collect();
+    let mut secs_by_course: HashMap<i64, Vec<_>> = HashMap::new();
+    for s in all_secs {
+        secs_by_course.entry(s.course_id).or_default().push(s);
+    }
+    let mut ags_by_course: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
+    for (cid, id, name) in cdb::active_assignment_groups_for_courses(pool, &course_ids).await? {
+        ags_by_course.entry(cid).or_default().push((id, name));
+    }
+    let mut gcs_by_course: HashMap<i64, Vec<(i64, String)>> = HashMap::new();
+    for (cid, id, name) in cdb::active_group_categories_for_courses(pool, &course_ids).await? {
+        gcs_by_course.entry(cid).or_default().push((id, name));
+    }
+    let first_enr_type: HashMap<i64, String> =
+        cdb::user_first_enrollment_type_by_course(pool, me, &course_ids)
+            .await?
+            .into_iter()
+            .collect();
+    let nicknames = get_user_course_nicknames(pool, &user_row).await?;
+    let has_student_enrollment = cdb::user_has_student_enrollment(pool, me).await?;
+
+    // Load policy facts for all contexts
+    let mut acct_ids: Vec<AccountId> = vec![AccountId(shell.site_admin), AccountId(shell.root.id)];
+    for c in &courses {
+        acct_ids.push(AccountId(c.account_id));
+    }
+    for a in &enabled_accts {
+        acct_ids.push(AccountId(a.id));
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: acct_ids,
+        courses: course_ids.iter().copied().map(CourseId).collect(),
+        course_sections: all_sec_ids,
+        ..GroupScope::default()
+    };
+    let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+
+    // Feature flags checked by CalendarsController#show
+    let sa_target = Target::account(&flag_env, shell.site_admin).await?;
+    let observer_ag_flag = flag_env
+        .feature_enabled(&sa_target, "observer_appointment_groups")
+        .await?;
+
+    let mut acct_cp_cache: HashMap<i64, bool> = HashMap::new();
+    let mut acct_sis_int_cache: HashMap<i64, bool> = HashMap::new();
+    let mut course_post_grades: HashMap<i64, bool> = HashMap::new();
+    for c in &courses {
+        if !acct_cp_cache.contains_key(&c.account_id) {
+            let t = Target::account(&flag_env, c.account_id).await?;
+            acct_cp_cache.insert(
+                c.account_id,
+                flag_env.feature_enabled(&t, "discussion_checkpoints").await?,
+            );
+            acct_sis_int_cache.insert(
+                c.account_id,
+                flag_env.feature_enabled(&t, "new_sis_integrations").await?,
+            );
+        }
+        let ct = Target::load(&flag_env, canvas_db::feature_flags::ContextRef::Course(c.id))
+            .await?
+            .ok_or(Fallback("course flag target"))?;
+        course_post_grades.insert(c.id, flag_env.feature_enabled(&ct, "post_grades").await?);
+    }
+    let show_checkpoints = acct_cp_cache.values().any(|&v| v);
+
+    let max_group_conv_size: i64 = canvas_db::settings::get(pool, "max_group_conversation_size")
+        .await?
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(100);
+    let visible_contexts_limit: Value = match shell.root_settings.get("calendar_contexts_limit") {
+        Some(RYaml::Integer(n)) => json!(n),
+        Some(RYaml::String(s)) if !s.is_empty() => json!(s),
+        _ => json!(10),
+    };
+    let show_scheduler = shell.root_settings.truthy("show_scheduler");
+
+    // Evaluate all contexts JSON + @manage_contexts + @hash
+    let (contexts_json, manage_contexts, last_course_sis_hash): (
+        Vec<Value>,
+        Vec<String>,
+        Option<Map<String, Value>>,
+    ) = flags
+        .settle(&flag_env, |features| {
+            let p = Policy::new(&facts, features, now);
+            let u = Some(UserId(me));
+            let mut ctxs_out: Vec<Value> = Vec::with_capacity(1 + courses.len() + enabled_accts.len());
+            let mut manage_out: Vec<String> = Vec::new();
+            let mut sis_hash: Option<Map<String, Value>> = None;
+
+            // 1. User context (@current_user)
+            let pu = &p.facts.users[&UserId(me)];
+            let u_asset = format!("user_{me}");
+            if p.grants(pu, u, "manage_calendar") {
+                manage_out.push(u_asset.clone());
+            }
+            let u_info = json!({
+                "name": user_row.name,
+                "asset_string": u_asset,
+                "id": me,
+                "type": "user",
+                "url": format!("{}/about/{me}", shell.base_url),
+                "create_calendar_event_url": format!("/users/{me}/calendar_events"),
+                "create_assignment_url": "",
+                "create_appointment_group_url": "",
+                "new_calendar_event_url": format!("/users/{me}/calendar_events/new"),
+                "new_assignment_url": "",
+                "calendar_event_url": format!("/users/{me}/calendar_events/%7B%7B%20id%20%7D%7D"),
+                "assignment_url": "",
+                "assignment_override_url": "",
+                "appointment_group_url": "",
+                "can_create_calendar_events": true,
+                "can_create_assignments": false,
+                "assignment_groups": [],
+                "can_create_appointment_groups": false,
+                "user_is_student": p.grants(pu, u, "participate_as_student"),
+                "can_update_todo_date": p.grants(pu, u, "manage_course_content_edit"),
+                "can_update_discussion_topic": p.grants(pu, u, "moderate_forum"),
+                "can_update_wiki_page": p.grants(pu, u, "update"),
+                "concluded": false,
+                "k5_course": false,
+                "k5_account": false,
+                "course_pacing_enabled": false,
+                "user_is_observer": false,
+                "default_due_time": false,
+                "can_view_context": p.grants(pu, u, "read"),
+                "allow_observers_in_appointment_groups": false,
+                "default_allow_observer_signup": false,
+            });
+            ctxs_out.push(u_info);
+
+            // 2. Courses
+            for c in &courses {
+                let pc = &p.facts.courses[&CourseId(c.id)];
+                let c_asset = format!("course_{}", c.id);
+                let can_manage_cal = p.grants(pc, u, "manage_calendar");
+                if can_manage_cal {
+                    manage_out.push(c_asset.clone());
+                }
+
+                // ag_permission
+                let mut ag_all_sections = false;
+                let mut ag_sec_ids: HashSet<i64> = HashSet::new();
+                let ag_perm_val: Value = if can_manage_cal && !c.horizon_course.unwrap_or(false) {
+                    let fake_ag = cdb::AppointmentGroupRow {
+                        id: 0,
+                        title: None,
+                        description: None,
+                        location_name: None,
+                        location_address: None,
+                        participants_per_appointment: None,
+                        min_appointments_per_participant: None,
+                        max_appointments_per_participant: None,
+                        participant_visibility: None,
+                        workflow_state: "active".into(),
+                        context_code: None,
+                        sub_context_code: None,
+                        start_at: None,
+                        end_at: None,
+                        created_at: now,
+                        updated_at: now,
+                        allow_observer_signup: false,
+                    };
+                    let fake_ctx = vec![cdb::AppointmentGroupContextRow {
+                        id: 0,
+                        appointment_group_id: Some(0),
+                        context_id: Some(c.id),
+                        context_type: Some("Course".into()),
+                        context_code: Some(c_asset.clone()),
+                    }];
+                    if ag_rights(&p, &fake_ag, &fake_ctx, &[], u, false).create {
+                        ag_all_sections = true;
+                        json!({ "all_sections": true })
+                    } else {
+                        // Section-level fallback: check user's visible sections with manage_calendar
+                        let mut sec_ids: Vec<i64> = Vec::new();
+                        if let Some(enrs) = p.facts.group_facts.course_enrollments.get(&CourseId(c.id)) {
+                            let mut seen_s = HashSet::new();
+                            for eid in enrs {
+                                let e = &p.facts.group_facts.enrollments[eid];
+                                if e.user == UserId(me)
+                                    && !matches!(
+                                        e.workflow_state.as_str(),
+                                        "deleted" | "rejected" | "inactive"
+                                    )
+                                    && (!e.is_temporary || e.active_by_date())
+                                    && seen_s.insert(e.course_section)
+                                {
+                                    if let Some(sec) =
+                                        p.facts.group_facts.course_sections.get(&e.course_section)
+                                    {
+                                        if p.grants(sec, u, "manage_calendar") {
+                                            sec_ids.push(e.course_section);
+                                            ag_sec_ids.insert(e.course_section);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if sec_ids.is_empty() {
+                            Value::Bool(false)
+                        } else {
+                            json!({ "all_sections": false, "section_ids": sec_ids })
+                        }
+                    }
+                } else {
+                    Value::Bool(false)
+                };
+
+                let c_settings = course_settings(c);
+                let display_name = course_friendly_name(c)
+                    .or_else(|| nicknames.get(&c.id).cloned())
+                    .or_else(|| c.name.clone());
+                let elem_enabled = p
+                    .inherited_setting(AccountId(c.account_id), "enable_as_k5_account", false)
+                    .0;
+                let allow_obs = observer_ag_flag
+                    && p.inherited_setting(
+                        AccountId(c.account_id),
+                        "allow_observers_in_appointment_groups",
+                        false,
+                    )
+                    .0;
+                let default_obs_signup = p
+                    .inherited_setting(
+                        AccountId(c.account_id),
+                        "default_allow_observer_signup",
+                        false,
+                    )
+                    .0;
+                let default_due_time = resolve_default_due_time(&p, c.account_id, &c_settings);
+                let user_is_obs: Value = match first_enr_type.get(&c.id) {
+                    Some(t) => Value::Bool(t == "ObserverEnrollment"),
+                    None => Value::Null,
+                };
+                let term = terms.get(&c.enrollment_term_id);
+                let conclude_at = if c.restrict_enrollments_to_course_dates.unwrap_or(false) {
+                    c.conclude_at
+                } else {
+                    term.and_then(|t| t.end_at)
+                };
+                let ag_groups: Vec<Value> = ags_by_course
+                    .get(&c.id)
+                    .map(|v| v.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect())
+                    .unwrap_or_default();
+
+                let mut info = Map::new();
+                info.insert("name".into(), json!(display_name));
+                info.insert("asset_string".into(), json!(c_asset));
+                info.insert("id".into(), json!(c.id));
+                info.insert("type".into(), json!("course"));
+                info.insert("url".into(), json!(format!("/courses/{}", c.id)));
+                info.insert(
+                    "create_calendar_event_url".into(),
+                    json!(format!("/courses/{}/calendar_events", c.id)),
+                );
+                info.insert(
+                    "create_assignment_url".into(),
+                    json!(format!("/api/v1/courses/{}/assignments", c.id)),
+                );
+                info.insert(
+                    "create_appointment_group_url".into(),
+                    json!(format!("{base_url}/api/v1/appointment_groups")),
+                );
+                info.insert(
+                    "new_calendar_event_url".into(),
+                    json!(format!("/courses/{}/calendar_events/new", c.id)),
+                );
+                info.insert(
+                    "new_assignment_url".into(),
+                    json!(format!("/courses/{}/assignments/new", c.id)),
+                );
+                info.insert(
+                    "calendar_event_url".into(),
+                    json!(format!("/courses/{}/calendar_events/%7B%7B%20id%20%7D%7D", c.id)),
+                );
+                info.insert(
+                    "assignment_url".into(),
+                    json!(format!("/api/v1/courses/{}/assignments/%7B%7B%20id%20%7D%7D", c.id)),
+                );
+                info.insert(
+                    "assignment_override_url".into(),
+                    json!(format!(
+                        "{base_url}/api/v1/courses/{}/assignments/%7B%7B%20assignment_id%20%7D%7D/overrides/%7B%7B%20id%20%7D%7D",
+                        c.id
+                    )),
+                );
+                info.insert(
+                    "appointment_group_url".into(),
+                    json!(format!("{base_url}/api/v1/appointment_groups?id=%7B%7B+id+%7D%7D")),
+                );
+                info.insert("can_create_calendar_events".into(), json!(can_manage_cal));
+                info.insert(
+                    "can_create_assignments".into(),
+                    json!(p.grants(pc, u, "manage_assignments_add")),
+                );
+                info.insert("assignment_groups".into(), Value::Array(ag_groups));
+                info.insert("can_create_appointment_groups".into(), ag_perm_val.clone());
+                info.insert(
+                    "user_is_student".into(),
+                    json!(p.grants(pc, u, "participate_as_student")),
+                );
+                info.insert(
+                    "can_update_todo_date".into(),
+                    json!(p.grants(pc, u, "manage_course_content_edit")),
+                );
+                info.insert(
+                    "can_update_discussion_topic".into(),
+                    json!(p.grants(pc, u, "moderate_forum")),
+                );
+                info.insert("can_update_wiki_page".into(), json!(p.grants(pc, u, "update")));
+                info.insert("concluded".into(), json!(course_concluded(c, term, now)));
+                info.insert("k5_course".into(), json!(elem_enabled));
+                info.insert("k5_account".into(), json!(false));
+                info.insert(
+                    "course_pacing_enabled".into(),
+                    json!(c_settings.truthy("enable_course_paces")),
+                );
+                info.insert("user_is_observer".into(), user_is_obs);
+                info.insert("default_due_time".into(), default_due_time);
+                info.insert("can_view_context".into(), json!(p.grants(pc, u, "read")));
+                info.insert("allow_observers_in_appointment_groups".into(), json!(allow_obs));
+                info.insert("default_allow_observer_signup".into(), json!(default_obs_signup));
+                info.insert(
+                    "course_conclude_at".into(),
+                    match conclude_at {
+                        Some(dt) => json!(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                        None => Value::Null,
+                    },
+                );
+
+                // course_sections
+                let has_ag_perm = !matches!(ag_perm_val, Value::Bool(false));
+                let c_secs: Vec<Value> = secs_by_course
+                    .get(&c.id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[])
+                    .iter()
+                    .map(|s| {
+                        let mut sh = Map::new();
+                        sh.insert("id".into(), json!(s.id));
+                        sh.insert("asset_string".into(), json!(format!("course_section_{}", s.id)));
+                        sh.insert("name".into(), json!(s.name));
+                        if has_ag_perm {
+                            sh.insert(
+                                "can_create_ag".into(),
+                                json!(ag_all_sections || ag_sec_ids.contains(&s.id)),
+                            );
+                        }
+                        Value::Object(sh)
+                    })
+                    .collect();
+                info.insert("course_sections".into(), Value::Array(c_secs));
+
+                // group_categories when ag_permission[:all_sections]
+                if ag_all_sections {
+                    let gcs: Vec<Value> = gcs_by_course
+                        .get(&c.id)
+                        .map(Vec::as_slice)
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|(id, name)| {
+                            json!({
+                                "id": id,
+                                "asset_string": format!("group_category_{id}"),
+                                "name": name,
+                            })
+                        })
+                        .collect();
+                    info.insert("group_categories".into(), Value::Array(gcs));
+                }
+
+                // @hash (overwritten per course, matching CalendarsController#show:129-135)
+                let post_to_sis = course_post_grades.get(&c.id).copied().unwrap_or(false);
+                let sis_int = acct_sis_int_cache.get(&c.account_id).copied().unwrap_or(false);
+                let sis_sync = p
+                    .inherited_setting(AccountId(c.account_id), "sis_syncing", false)
+                    .0;
+                let sis_name_len = p
+                    .inherited_setting(AccountId(c.account_id), "sis_assignment_name_length", false)
+                    .0;
+                let sis_due = p
+                    .inherited_setting(
+                        AccountId(c.account_id),
+                        "sis_require_assignment_due_date",
+                        false,
+                    )
+                    .0;
+                let max_name_len = resolve_inherited_i64(
+                    &p,
+                    AccountId(c.account_id),
+                    "sis_assignment_name_length_input",
+                );
+                let root_sis_name = p
+                    .facts
+                    .accounts
+                    .get(&AccountId(c.root_account_id))
+                    .and_then(|a| a.settings.get("sis_name"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("SIS")
+                    .to_string();
+
+                let mut sh = Map::new();
+                sh.insert("POST_TO_SIS".into(), json!(post_to_sis));
+                sh.insert("SIS_NAME".into(), json!(root_sis_name));
+                sh.insert(
+                    "MAX_NAME_LENGTH_REQUIRED_FOR_ACCOUNT".into(),
+                    json!(sis_sync && sis_name_len && sis_int),
+                );
+                sh.insert("MAX_NAME_LENGTH".into(), json!(max_name_len));
+                sh.insert(
+                    "DUE_DATE_REQUIRED_FOR_ACCOUNT".into(),
+                    json!(sis_sync && sis_due && sis_int),
+                );
+                sis_hash = Some(sh);
+
+                ctxs_out.push(Value::Object(info));
+            }
+
+            // 3. Enabled Account calendars
+            for a in &enabled_accts {
+                let pa = &p.facts.accounts[&AccountId(a.id)];
+                let a_asset = format!("account_{}", a.id);
+                let can_manage_cal = p.grants(pa, u, "manage_calendar");
+                if can_manage_cal {
+                    manage_out.push(a_asset.clone());
+                }
+                let k5_acct = p
+                    .inherited_setting(AccountId(a.id), "enable_as_k5_account", false)
+                    .0;
+                let gid = shell.shard * 10_000_000_000_000 + a.id;
+                let info = json!({
+                    "name": a.name,
+                    "asset_string": a_asset,
+                    "id": a.id,
+                    "type": "account",
+                    "url": format!("/accounts/{}", a.id),
+                    "create_calendar_event_url": format!("/accounts/{}/calendar_events", a.id),
+                    "create_assignment_url": "",
+                    "create_appointment_group_url": "",
+                    "new_calendar_event_url": format!("/accounts/{}/calendar_events/new", a.id),
+                    "new_assignment_url": "",
+                    "calendar_event_url": format!("/accounts/{}/calendar_events/%7B%7B%20id%20%7D%7D", a.id),
+                    "assignment_url": "",
+                    "assignment_override_url": "",
+                    "appointment_group_url": "",
+                    "can_create_calendar_events": can_manage_cal,
+                    "can_create_assignments": false,
+                    "assignment_groups": [],
+                    "can_create_appointment_groups": false,
+                    "user_is_student": p.grants(pa, u, "participate_as_student"),
+                    "can_update_todo_date": p.grants(pa, u, "manage_course_content_edit"),
+                    "can_update_discussion_topic": p.grants(pa, u, "moderate_forum"),
+                    "can_update_wiki_page": p.grants(pa, u, "update"),
+                    "concluded": false,
+                    "k5_course": false,
+                    "k5_account": k5_acct,
+                    "course_pacing_enabled": false,
+                    "user_is_observer": false,
+                    "default_due_time": false,
+                    "can_view_context": p.grants(pa, u, "read"),
+                    "allow_observers_in_appointment_groups": false,
+                    "default_allow_observer_signup": false,
+                    "auto_subscribe": a.account_calendar_subscription_type == "auto",
+                    "viewed_auto_subscribed_account_calendars": viewed_auto_set.contains(&gid) || viewed_auto_set.contains(&a.id),
+                });
+                ctxs_out.push(info);
+            }
+
+            (ctxs_out, manage_out, sis_hash)
+        })
+        .await?;
+
+    // Persist viewed_auto_subscribed_account_calendars (CalendarsController#show:146)
+    let auto_sub_gids: Vec<YVal> = enabled_accts
+        .iter()
+        .filter(|a| a.account_calendar_subscription_type == "auto")
+        .map(|a| YVal::Int(shell.shard * 10_000_000_000_000 + a.id))
+        .collect();
+    set_user_pref(
+        pool,
+        &user_row,
+        "viewed_auto_subscribed_account_calendars",
+        YVal::Array(auto_sub_gids),
+        now,
+    )
+    .await?;
+
+    let mut js_env = Map::new();
+    if let Some(sh) = last_course_sis_hash {
+        for (k, v) in sh {
+            js_env.insert(k, v);
+        }
+    }
+    js_env.insert(
+        "conferences".into(),
+        json!({ "conference_types": [] }),
+    );
+    js_env.insert(
+        "CALENDAR".into(),
+        json!({
+            "CONTEXTS": contexts_json,
+            "MANAGE_CONTEXTS": manage_contexts,
+            "SELECTED_CONTEXTS": selected_contexts,
+            "ACTIVE_EVENT": active_event_id,
+            "VIEW_START": view_start,
+            "CAL2_ONLY": true,
+            "SHOW_SCHEDULER": show_scheduler,
+            "MAX_GROUP_CONVERSATION_SIZE": max_group_conv_size,
+            "VISIBLE_CONTEXTS_LIMIT": visible_contexts_limit,
+            "ACCOUNT_CALENDAR_EVENTS_SEEN": account_calendar_events_seen,
+            "SHOW_CHECKPOINTS": show_checkpoints,
+        }),
+    );
+    js_env.insert("STUDENT_PLANNER_ENABLED".into(), json!(has_student_enrollment));
+    js_env.insert(
+        "current_context".into(),
+        json!({
+            "id": me.to_string(),
+            "name": user_row.name,
+            "type": "User",
+            "url": format!("{}/about/{me}", shell.base_url),
+        }),
+    );
+
+    let escaped_feed = html_escape(&feed_url);
+    let head_extra = format!(
+        r#"<link rel="alternate" type="application/atom+xml" title="Course Calendar Atom Feed" href="{escaped_feed}.atom" />"#
+    );
+
+    let other_cals_html = if show_account_calendars {
+        let new_pill = if matches!(account_calendar_events_seen, Value::Null | Value::Bool(false)) {
+            "\n          <div class=\"new-feature-pill\">New</div>"
+        } else {
+            ""
+        };
+        format!(
+            r#"
+    <div id="select-other-calendars-component" class="rs-section"></div>
+    <div class="rs-section">
+      <div id="other-calendars-section-header">
+        <h2 tabindex="-1" id="other-calendar-actions-row">
+          <span role="button" id="other-calendars-toggle-button"   class="element_toggler" aria-controls="other-calendars-list-holder"   aria-expanded="true"
+            aria-label="Other Calendars toggle list visibility" tabindex="0">
+            <i class="icon-mini-arrow-down auto_rotate"></i> Other Calendars
+          </span>{new_pill}
+        </h2>
+        <div id="manage-accounts-btn" ></div>
+      </div>
+      <div id="other-calendars-list-holder" class="editable-list-holder"></div>
+    </div>"#
+        )
+    } else {
+        String::new()
+    };
+
+    let right_side = format!(
+        r##"
+  <div class="rs-section hidden-phone">
+    <div id="minical"></div>
+  </div>
+  <div id="select-course-component" class="rs-section"></div>
+  <div class="rs-section">
+    <h2 tabindex="-1">
+      <span role="button" id="calendar-toggle-button"   class="element_toggler" aria-controls="calendar-list-holder"   aria-expanded="true"
+          aria-label="Calendars toggle list visibility" tabindex="0">
+          <i class="icon-mini-arrow-down auto_rotate"></i> Calendars
+      </span>
+    </h2>
+    <div id="calendar-list-holder"></div>
+  </div>{other_cals_html}
+  <div class="rs-section" id="undated-events-section">
+    <h2 tabindex="-1">
+      <span href="#" role="button" id="undated-events-button" class="element_toggler" aria-controls="undated-events" aria-expanded="false"
+          aria-label="Undated items toggle list visibility" tabindex="0">
+        <i class="icon-mini-arrow-right auto_rotate"></i> Undated
+      </span>
+    </h2>
+    <div id="undated-events"></div>
+  </div>
+  <div class="rs-section" id="calendar-feed">
+    <button id="calendar-feed-button" class="Button Button--link" data-dialog-opts='{{"resizable":false, "width": 400}}'>
+      <i class="icon-calendar-days"></i> Calendar Feed
+    </button>
+  </div>
+"##
+    );
+
+    let content = format!(
+        r#"<h1 class="screenreader-only">Calendar</h1>
+
+<div style="display: none" id="calendar_feed_box" title="Calendar Feed">
+  <p id="calendar-feed-message">
+    Copy the link below and paste it into any calendar app that takes iCal feeds (Google Calendar, iCal, Outlook, etc.)
+  </p>
+  <p id="calendar-feed-box-lower">
+    <label for="calendar-feed-url-input" class="screenreader-only">Calendar Feed Url</label>
+    <input id="calendar-feed-url-input" value="{escaped_feed}.ics"><br>
+    <a href="{escaped_feed}.ics">Click to view Calendar Feed</a>
+  </p>
+</div>
+
+<div id="calendar_header"></div>
+<div id="calendar-app" role="tabpanel" class="inline-calendar-event-titles"></div>
+<div id="calendar-drag-and-drop-container"></div>
+"#
+    );
+
+    // Note: Shell::load guards k12/horizon; double-check root k12 if needed.
+    let _ = Owner::Root;
+    let page = Page {
+        title: Some("Calendar".into()),
+        js_bundles: vec!["calendar"],
+        css_bundles: vec!["calendar2", "agenda_view"],
+        env: js_env,
+        extra_features: vec![
+            ("canvas_k6_theme", json!(false)),
+            ("lti_asset_processor_course", json!(false)),
+        ],
+        body_classes: vec!["full-width", "no-page-block"],
+        crumbs: vec![],
+        context_asset: Some(format!("user_{me}")),
+        context_in_env: true,
+        content,
+        right_side: Some(right_side),
+        head_extra,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+fn resolve_default_due_time(p: &Policy, account_id: i64, course_settings: &Settings) -> Value {
+    if let Some(v) = course_settings.get("default_due_time") {
+        if let Some(s) = v.as_str() {
+            return Value::String(s.to_string());
+        }
+    }
+    let mut cur = Some(AccountId(account_id));
+    while let Some(aid) = cur {
+        let Some(acc) = p.facts.accounts.get(&aid) else {
+            break;
+        };
+        if let Some(RYaml::Hash(h)) = acc.settings.get("default_due_time") {
+            let v = h
+                .get(&RYaml::String("value".into()))
+                .or_else(|| h.get(&RYaml::String(":value".into())));
+            if let Some(s) = v.and_then(|x| x.as_str()) {
+                return Value::String(s.to_string());
+            }
+        }
+        cur = acc.parent;
+    }
+    Value::Null
+}
+
+fn resolve_inherited_i64(p: &Policy, account_id: AccountId, key: &str) -> i64 {
+    let mut cur = Some(account_id);
+    while let Some(aid) = cur {
+        let Some(acc) = p.facts.accounts.get(&aid) else {
+            break;
+        };
+        if let Some(val) = acc.settings.get(key) {
+            match val {
+                RYaml::Hash(h) => {
+                    let v = h
+                        .get(&RYaml::String("value".into()))
+                        .or_else(|| h.get(&RYaml::String(":value".into())));
+                    if let Some(v) = v {
+                        match v {
+                            RYaml::Integer(n) => return *n,
+                            RYaml::String(s) => return s.trim().parse().unwrap_or(0),
+                            _ => {}
+                        }
+                    }
+                }
+                RYaml::Integer(n) => return *n,
+                RYaml::String(s) => return s.trim().parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        cur = acc.parent;
+    }
+    0
 }
 
 /// `GET /appointment_groups/:id/edit` (`AppointmentGroupsController#edit`).

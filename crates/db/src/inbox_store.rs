@@ -7,7 +7,7 @@
 //! `conversation_batches`, and `stream_item_instances`.
 
 use chrono::NaiveDateTime;
-use sqlx::{Error, FromRow, PgPool};
+use sqlx::{Error, FromRow, PgConnection, PgPool};
 
 #[derive(Clone, Debug, FromRow)]
 pub struct ConversationRow {
@@ -2571,4 +2571,25 @@ fn escape_like(s: &str) -> String {
         }
     }
     out
+}
+
+pub async fn update_progress_completion_and_job(
+    conn: &mut PgConnection,
+    id: i64,
+    completion: f64,
+    delayed_job_id: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), Error> {
+    sqlx::query(
+        "UPDATE public.progresses \
+         SET completion = $2, delayed_job_id = COALESCE($3, delayed_job_id), updated_at = $4 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(completion)
+    .bind(delayed_job_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
 }

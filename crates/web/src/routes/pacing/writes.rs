@@ -434,9 +434,6 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
     } else {
         true
     };
-    if will_publish {
-        return Err(Fallback("CoursePace#publish delayed job (SubmissionLifecycleManager)"));
-    }
 
     if parsed.course_section_id.is_some() && parsed.user_id.is_some() {
         return Ok(call.error(ApiError::Json(
@@ -490,6 +487,12 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
         .collect();
 
     let created = db::create_course_pace(pool, &write_input, &item_inputs, now).await?;
+    let progress_val = if will_publish {
+        let p = enqueue_course_pace_publish(pool, created.id, None, now, now).await?;
+        p.json(None, &call.origin)
+    } else {
+        Value::Null
+    };
     let created_items = db::pace_module_items(pool, created.id).await?;
     let model = PaceModel::from_row(&created, created_items);
     let term = db::find_term(pool, course.enrollment_term_id)
@@ -508,7 +511,7 @@ pub async fn create_course_pace(call: Call, raw_course: String) -> Outcome {
     )
     .await?;
 
-    Ok(call.json(json!({ "course_pace": pace_json, "progress": Value::Null })))
+    Ok(call.json(json!({ "course_pace": pace_json, "progress": progress_val })))
 }
 
 /// `PUT /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#update`).
@@ -539,19 +542,17 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
 
     let flags = course_flags(&call, &course).await?;
     let parsed = parse_pace_params(&call, true)?;
-    let next_state = parsed
-        .workflow_state
-        .clone()
-        .unwrap_or_else(|| existing.workflow_state.clone());
-
-    let will_publish = if flags.draft_state {
-        existing.workflow_state == "active" || parsed.workflow_state.as_deref() == Some("active")
+    let should_publish_flag = flags.draft_state
+        && (existing.workflow_state == "active" || parsed.workflow_state.as_deref() == Some("active"));
+    let next_state = if should_publish_flag {
+        "active".to_string()
     } else {
-        next_state == "active"
+        parsed
+            .workflow_state
+            .clone()
+            .unwrap_or_else(|| existing.workflow_state.clone())
     };
-    if will_publish {
-        return Err(Fallback("CoursePace#publish delayed job (SubmissionLifecycleManager)"));
-    }
+    let will_publish = should_publish_flag || next_state == "active";
 
     let next_sec = parsed.course_section_id.or(existing.course_section_id);
     let next_user = parsed.user_id.or(existing.user_id);
@@ -633,6 +634,12 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
     else {
         return Ok(call.error(ApiError::NotFound));
     };
+    let progress_val = if will_publish {
+        let p = enqueue_course_pace_publish(pool, updated.id, None, now, now).await?;
+        p.json(None, &call.origin)
+    } else {
+        Value::Null
+    };
     let updated_items = db::pace_module_items(pool, updated.id).await?;
     let model = PaceModel::from_row(&updated, updated_items);
     let term = db::find_term(pool, course.enrollment_term_id)
@@ -651,7 +658,7 @@ pub async fn update_course_pace(call: Call, raw_course: String, raw_id: String) 
     )
     .await?;
 
-    Ok(call.json(json!({ "course_pace": pace_json, "progress": Value::Null })))
+    Ok(call.json(json!({ "course_pace": pace_json, "progress": progress_val })))
 }
 
 /// `DELETE /api/v1/courses/:course_id/course_pacing/:id` (`course_paces#destroy`).
@@ -691,26 +698,26 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
         )));
     }
 
-    // Check if republish_paces_for_affected_enrollments would enqueue any CoursePace#publish job
     let all_paces = db::course_paces_not_deleted(pool, course.id).await?;
-    if was_published && has_affected_enrollments(pool, &course, &existing, &all_paces).await? {
-        return Err(Fallback("CoursePace#publish delayed job (republish_paces_for_affected_enrollments)"));
-    }
-
     let now = call.ctx.clock.now_naive();
     let deleted = if existing.workflow_state == "deleted" {
-        existing
+        existing.clone()
     } else {
         db::soft_delete_course_pace(pool, existing.id, now)
             .await?
             .ok_or(Fallback("deleted course_pace row"))?
     };
 
+    let remaining_paces = db::course_paces_not_deleted(pool, course.id).await?;
+    if was_published {
+        republish_affected_enrollments(pool, &course, &existing, &all_paces, &remaining_paces, now)
+            .await?;
+    }
+
     let flags = course_flags(&call, &course).await?;
     let term = db::find_term(pool, course.enrollment_term_id)
         .await?
         .ok_or(Fallback("enrollment term"))?;
-    let remaining_paces = db::course_paces_not_deleted(pool, course.id).await?;
     let model = PaceModel::from_row(&deleted, vec![]);
     let pace_json = course_pace_json(
         pool,
@@ -727,35 +734,136 @@ pub async fn destroy_course_pace(call: Call, raw_course: String, raw_id: String)
     Ok(call.json(json!({ "course_pace": pace_json })))
 }
 
-/// Checks if `CoursePace#student_enrollments` is non-empty for `pace` (after deleting `pace`).
-async fn has_affected_enrollments(
+async fn enqueue_course_pace_publish(
+    pool: &canvas_db::PgPool,
+    pace_id: i64,
+    enrollment_ids: Option<Vec<i64>>,
+    run_at: chrono::NaiveDateTime,
+    now: chrono::NaiveDateTime,
+) -> Result<canvas_jobs::progress::Progress, Fallback> {
+    use canvas_jobs::queue::OnConflict;
+    use canvas_jobs::ruby::{
+        RubyValue, Target, progress_job_options, progress_process_job, shard_id_from_default,
+    };
+
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let global_id = shard * 10_000_000_000_000 + pace_id;
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+    let progress = canvas_jobs::progress::create(
+        &mut tx,
+        "course_pace_publish",
+        "CoursePace",
+        pace_id,
+        None,
+        now,
+    )
+    .await?;
+    let mut opts = progress_job_options(shard_id_from_default(shard));
+    opts.run_at = Some(run_at);
+    opts.singleton = Some(format!("course_pace_publish:{global_id}"));
+    opts.on_conflict = Some(OnConflict::Overwrite);
+    let enr_val = match enrollment_ids {
+        Some(ids) => RubyValue::Array(ids.into_iter().map(RubyValue::Int).collect()),
+        None => RubyValue::Nil,
+    };
+    progress_process_job(
+        &mut tx,
+        &progress,
+        Target::ActiveRecord {
+            class: "CoursePace".into(),
+            id: pace_id,
+        },
+        "publish",
+        vec![],
+        vec![("enrollment_ids".into(), enr_val)],
+        opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("enqueue course_pace_publish"))?;
+    tx.commit().await?;
+    Ok(progress)
+}
+
+/// `CoursePace#republish_paces_for_affected_enrollments` (`app/models/course_pace.rb:244`).
+async fn republish_affected_enrollments(
     pool: &canvas_db::PgPool,
     course: &CourseRow,
-    pace: &CoursePaceRow,
-    all_paces: &[CoursePaceRow],
-) -> Result<bool, canvas_db::Error> {
+    deleted_pace: &CoursePaceRow,
+    paces_before: &[CoursePaceRow],
+    remaining_paces: &[CoursePaceRow],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    use std::collections::BTreeMap;
+
     let active = db::active_student_enrollments_in_course(pool, course.id).await?;
-    let user_pace_users: HashSet<i64> = all_paces
+    let user_pace_users: HashSet<i64> = paces_before
         .iter()
-        .filter(|p| p.id != pace.id)
+        .filter(|p| p.id != deleted_pace.id)
         .filter_map(|p| p.user_id)
         .collect();
-    let sec_pace_secs: HashSet<i64> = all_paces
+    let sec_pace_secs: HashSet<i64> = paces_before
         .iter()
-        .filter(|p| p.id != pace.id)
+        .filter(|p| p.id != deleted_pace.id)
         .filter_map(|p| p.course_section_id)
         .collect();
 
-    let affected = if let Some(uid) = pace.user_id {
-        active.iter().any(|e| e.user_id == uid)
-    } else if let Some(sid) = pace.course_section_id {
+    let affected: Vec<_> = if let Some(uid) = deleted_pace.user_id {
+        active.iter().filter(|e| e.user_id == uid).collect()
+    } else if let Some(sid) = deleted_pace.course_section_id {
         active
             .iter()
-            .any(|e| e.course_section_id == sid && !user_pace_users.contains(&e.user_id))
+            .filter(|e| e.course_section_id == sid && !user_pace_users.contains(&e.user_id))
+            .collect()
     } else {
         active
             .iter()
-            .any(|e| !user_pace_users.contains(&e.user_id) && !sec_pace_secs.contains(&e.course_section_id))
+            .filter(|e| !user_pace_users.contains(&e.user_id) && !sec_pace_secs.contains(&e.course_section_id))
+            .collect()
     };
-    Ok(affected)
+    if affected.is_empty() {
+        return Ok(());
+    }
+
+    let primary_published_id = remaining_paces
+        .iter()
+        .find(|p| p.workflow_state == "active" && p.course_section_id.is_none() && p.user_id.is_none())
+        .map(|p| p.id);
+
+    let mut sections_by_user: BTreeMap<i64, HashSet<i64>> = BTreeMap::new();
+    for e in &active {
+        sections_by_user
+            .entry(e.user_id)
+            .or_default()
+            .insert(e.course_section_id);
+    }
+
+    let mut grouped: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for e in affected {
+        let user_secs = sections_by_user.get(&e.user_id);
+        let fallback_pace_id = remaining_paces
+            .iter()
+            .filter(|p| {
+                p.workflow_state == "active"
+                    && p.course_section_id
+                        .is_some_and(|sid| user_secs.is_some_and(|s| s.contains(&sid)))
+            })
+            .max_by_key(|p| p.id)
+            .map(|p| p.id)
+            .or(primary_published_id);
+        if let Some(pid) = fallback_pace_id {
+            grouped.entry(pid).or_default().push(e.id);
+        }
+    }
+
+    let delay_secs: i64 = canvas_db::settings::get(pool, "course_pace_publish_interval")
+        .await?
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(300);
+    let run_at = now + chrono::TimeDelta::seconds(delay_secs);
+    for (pace_id, enr_ids) in grouped {
+        enqueue_course_pace_publish(pool, pace_id, Some(enr_ids), run_at, now).await?;
+    }
+    Ok(())
 }

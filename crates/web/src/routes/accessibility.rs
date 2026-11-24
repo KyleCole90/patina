@@ -223,22 +223,48 @@ async fn queue_course_scan(call: Call, x: Extra) -> Outcome {
     }
     let now = move || clock.now_naive();
     let env = canvas_jobs::worker::Env { pool, flags: c.env.registry, local: c.env.local, now: &now };
-    if let Some(why) = scan::unsupported(&env, c.course).await.map_err(|_| Fallback("course scan precheck"))? {
-        return Err(Fallback(why));
-    }
+    let unsupported_reason = scan::unsupported(&env, c.course)
+        .await
+        .map_err(|_| Fallback("course scan precheck"))?;
+    let use_ruby_job = match unsupported_reason {
+        None => false,
+        Some("course scan of assignments or topics") => true,
+        Some(why) => return Err(Fallback(why)),
+    };
     let shard = canvas_db::default_shard_id(pool).await?;
     let global = shard * 10_000_000_000_000 + c.course;
     let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
     let progress = canvas_jobs::progress::create(&mut tx, SCAN_TAG, "Course", c.course, None, now()).await?;
-    let opts = Options {
-        strand: Strand::N(SCAN_TAG.into(), Some(global.to_string())),
-        singleton: Some(format!("{SCAN_TAG}_{global}")),
-        ..canvas_jobs::progress::job_options()
-    };
-    let job = canvas_jobs::Job::AccessibilityCourseScan { progress_id: progress.id };
-    canvas_jobs::progress::process_job(&mut tx, &progress, &job, opts, now(), shard)
+    if use_ruby_job {
+        let mut opts = canvas_jobs::ruby::progress_job_options(
+            canvas_jobs::ruby::shard_id_from_default(shard),
+        );
+        opts.strand = Strand::N(SCAN_TAG.into(), Some(global.to_string()));
+        opts.singleton = Some(format!("{SCAN_TAG}_{global}"));
+        canvas_jobs::ruby::progress_process_job(
+            &mut tx,
+            &progress,
+            canvas_jobs::ruby::Target::Class("Accessibility::CourseScanService".into()),
+            "scan",
+            vec![],
+            vec![],
+            opts,
+            false,
+            now(),
+        )
         .await
-        .map_err(|_| Fallback("enqueue course scan"))?;
+        .map_err(|_| Fallback("enqueue ruby course scan"))?;
+    } else {
+        let opts = Options {
+            strand: Strand::N(SCAN_TAG.into(), Some(global.to_string())),
+            singleton: Some(format!("{SCAN_TAG}_{global}")),
+            ..canvas_jobs::progress::job_options()
+        };
+        let job = canvas_jobs::Job::AccessibilityCourseScan { progress_id: progress.id };
+        canvas_jobs::progress::process_job(&mut tx, &progress, &job, opts, now(), shard)
+            .await
+            .map_err(|_| Fallback("enqueue course scan"))?;
+    }
     tx.commit().await?;
     Ok(render(&progress))
 }

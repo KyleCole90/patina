@@ -90,6 +90,23 @@ pub async fn destroy(
     api::serve_json(app, req, move |call| destroy_action(call, id, lang)).await
 }
 
+pub async fn method_override(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        match method.as_deref() {
+            Some("put") | Some("patch") => update_action(call, id, lang).await,
+            Some("delete") => destroy_action(call, id, lang).await,
+            _ => Err(Fallback("POST without _method override")),
+        }
+    })
+    .await
+}
+
 pub async fn participants(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -160,9 +177,14 @@ pub async fn set_course_timetable(State(app): State<AppState>, req: Request) -> 
     .await
 }
 
-pub async fn set_course_timetable_events(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, |_| async {
-        Err(Fallback("TimetableEventBuilder delayed job"))
+pub async fn set_course_timetable_events(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        set_course_timetable_events_action(call, course_id, lang)
     })
     .await
 }
@@ -3377,6 +3399,191 @@ fn yaml_to_json(v: &YVal) -> Result<Value, Fallback> {
             }
             Value::Object(m)
         }
+        YVal::Time(t) => Value::String(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            t.year, t.month, t.day, t.hour, t.min, t.sec
+        )),
         _ => return Err(Fallback("unsupported yaml value in timetable_data")),
     })
+}
+
+async fn set_course_timetable_events_action(
+    call: Call,
+    raw_course_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    use canvas_jobs::ruby::{
+        PerformableMethod, RubyJob, RubyOptions, RubyValue, enqueue as enqueue_ruby,
+        naive_utc_to_yaml_time, shard_id_from_default,
+    };
+
+    english(&call, lang.as_deref()).await?;
+    let user_id = match require_user(&call)? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
+    ensure_single_shard(&call).await?;
+    let course_id = parse_id(&raw_course_id)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(course) = cdb::courses_by_ids(pool, &[course_id]).await?.pop() else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if course.workflow_state == "deleted" {
+        return Ok(call.error(ApiError::NotFound));
+    }
+
+    let scope = GroupScope {
+        users: vec![UserId(user_id)],
+        courses: vec![CourseId(course_id)],
+        ..GroupScope::default()
+    };
+    let mut perm = CalPerm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.grants(
+                &p.facts.courses[&CourseId(course_id)],
+                Some(UserId(user_id)),
+                "manage_calendar",
+            )
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let section_id: Option<i64> = if let Some(raw_sid) = call.params.get("course_section_id") {
+        let sid = parse_id(raw_sid)?;
+        let secs = cdb::active_sections_for_courses(pool, &[course_id]).await?;
+        if !secs.iter().any(|s| s.id == sid) {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        Some(sid)
+    } else {
+        None
+    };
+
+    let event_items: Vec<&crate::api::Param> = match call.params.value("events") {
+        Some(crate::api::Param::List(items)) => items.iter().collect(),
+        Some(crate::api::Param::Hash(map)) => {
+            // Rack indexed hash: {"0" => {...}, "1" => {...}}
+            let mut indexed: Vec<(usize, &crate::api::Param)> = Vec::new();
+            for (k, v) in map {
+                let Ok(idx) = k.parse::<usize>() else {
+                    return Err(Fallback("non-array events param"));
+                };
+                indexed.push((idx, v));
+            }
+            indexed.sort_by_key(|(i, _)| *i);
+            indexed.into_iter().map(|(_, v)| v).collect()
+        }
+        _ => return Err(Fallback("missing or non-array events param")),
+    };
+
+    let ctx_asset = match section_id {
+        Some(sid) => format!("course_section_{sid}"),
+        None => format!("course_{course_id}"),
+    };
+
+    let parse_dt = |s: &str| -> Option<NaiveDateTime> {
+        chrono::DateTime::parse_from_rfc3339(s)
+            .ok()
+            .map(|dt| dt.naive_utc())
+            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S").ok())
+            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S").ok())
+    };
+
+    let mut parsed_events: Vec<RubyValue> = Vec::with_capacity(event_items.len());
+    let mut codes: HashSet<String> = HashSet::with_capacity(event_items.len());
+    let mut errors: Vec<&'static str> = Vec::new();
+    let mut missing_dates = false;
+
+    for item in event_items {
+        let crate::api::Param::Hash(m) = item else {
+            return Err(Fallback("non-map timetable event item"));
+        };
+        let get_str = |k: &str| m.get(k).and_then(crate::api::Param::text);
+        let start_dt = get_str("start_at").and_then(parse_dt);
+        let end_dt = get_str("end_at").and_then(parse_dt);
+        let (Some(sdt), Some(edt)) = (start_dt, end_dt) else {
+            missing_dates = true;
+            continue;
+        };
+        let code = match get_str("code").filter(|s| !s.is_empty()) {
+            Some(c) => c.to_string(),
+            None => format!(
+                "{ctx_asset}_{}-{}",
+                sdt.and_utc().timestamp(),
+                edt.and_utc().timestamp()
+            ),
+        };
+        codes.insert(code.clone());
+        let mut h = vec![
+            (RubyValue::Symbol("start_at".into()), RubyValue::Time(naive_utc_to_yaml_time(sdt))),
+            (RubyValue::Symbol("end_at".into()), RubyValue::Time(naive_utc_to_yaml_time(edt))),
+            (RubyValue::Symbol("code".into()), RubyValue::Str(code)),
+        ];
+        if let Some(loc) = get_str("location_name") {
+            h.push((RubyValue::Symbol("location_name".into()), RubyValue::Str(loc.to_string())));
+        }
+        if let Some(title) = get_str("title") {
+            h.push((RubyValue::Symbol("title".into()), RubyValue::Str(title.to_string())));
+        }
+        parsed_events.push(RubyValue::Hash(h));
+    }
+
+    if missing_dates {
+        errors.push("start_at and end_at are required");
+    }
+    if !missing_dates && codes.len() != parsed_events.len() {
+        errors.push("events (or codes) are not unique");
+    }
+    if !errors.is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": errors }),
+        )));
+    }
+
+    let course_ref = RubyValue::ActiveRecord {
+        class: "Course".into(),
+        id: course_id,
+    };
+    let section_ref = match section_id {
+        Some(sid) => RubyValue::ActiveRecord {
+            class: "CourseSection".into(),
+            id: sid,
+        },
+        None => RubyValue::Nil,
+    };
+    let event_ctx_ref = match section_id {
+        Some(sid) => RubyValue::ActiveRecord {
+            class: "CourseSection".into(),
+            id: sid,
+        },
+        None => course_ref.clone(),
+    };
+    let ivars = vec![
+        (RubyValue::Str("course".into()), course_ref),
+        (RubyValue::Str("course_section".into()), section_ref),
+        (RubyValue::Str("event_context".into()), event_ctx_ref),
+    ];
+    let job = RubyJob::PerformableMethod(
+        PerformableMethod::on_object(
+            "Courses::TimetableEventBuilder",
+            ivars,
+            "create_or_update_events",
+        )
+        .arg(RubyValue::Array(parsed_events)),
+    );
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let opts = RubyOptions {
+        shard_id: shard_id_from_default(default_shard),
+        ..RubyOptions::default()
+    };
+    let now = call.ctx.clock.now_naive();
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db connection"))?;
+    enqueue_ruby(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("enqueue timetable_events job"))?;
+    Ok(call.json(json!({ "status": "ok" })))
 }

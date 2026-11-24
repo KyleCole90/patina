@@ -2594,7 +2594,83 @@ pub async fn bulk_enrollment(call: Call, raw_account: String, lang: Option<Strin
         }
     }
 
-    Err(Fallback("Enrollment::BulkUpdate delayed job"))
+    // EnrollmentsApiController#bulk_enrollment (`app/controllers/enrollments_api_controller.rb:917-929`)
+    use canvas_jobs::queue::priority;
+    use canvas_jobs::ruby::{
+        RubyValue, Target as RubyTarget, progress_job_options, progress_process_job,
+        shard_id_from_default,
+    };
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db transaction"))?;
+    let progress = canvas_jobs::progress::create(
+        &mut tx,
+        "bulk_enrollment",
+        "Account",
+        account.id,
+        Some(me),
+        now,
+    )
+    .await?;
+    let mut opts = progress_job_options(shard_id_from_default(default_shard));
+    opts.priority = priority::NORMAL;
+    opts.run_at = Some(now);
+
+    let to_ruby_str_or_nil = |k: &str| match params.get(k) {
+        Some(s) => RubyValue::Str(s.to_string()),
+        None => RubyValue::Nil,
+    };
+    let kwargs = vec![
+        (
+            "user_ids".into(),
+            RubyValue::Array(user_ids.into_iter().map(RubyValue::Str).collect()),
+        ),
+        (
+            "course_ids".into(),
+            RubyValue::Array(course_ids.into_iter().map(RubyValue::Str).collect()),
+        ),
+        ("enrollment_type".into(), RubyValue::Str(enrollment_type)),
+        (
+            "role_id".into(),
+            role.as_ref().map(|r| RubyValue::Int(r.id)).unwrap_or(RubyValue::Nil),
+        ),
+        ("start_at".into(), to_ruby_str_or_nil("start_at")),
+        ("end_at".into(), to_ruby_str_or_nil("end_at")),
+    ];
+    let target = RubyTarget::Object {
+        class: "Enrollment::BulkUpdate".into(),
+        ivars: vec![
+            (
+                RubyValue::Str("context".into()),
+                RubyValue::ActiveRecord {
+                    class: "Account".into(),
+                    id: account.id,
+                },
+            ),
+            (
+                RubyValue::Str("current_user".into()),
+                RubyValue::ActiveRecord {
+                    class: "User".into(),
+                    id: me,
+                },
+            ),
+        ],
+    };
+    progress_process_job(
+        &mut tx,
+        &progress,
+        target,
+        "bulk_enrollment",
+        vec![],
+        kwargs,
+        opts,
+        false,
+        now,
+    )
+    .await
+    .map_err(|_| Fallback("enqueue bulk_enrollment"))?;
+    tx.commit().await?;
+    Ok(call.json(progress.json(None, &call.origin)))
 }
 
 #[allow(dead_code)]
