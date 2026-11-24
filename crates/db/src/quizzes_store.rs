@@ -160,7 +160,7 @@ pub async fn list_course_quizzes(
         let param_idx = if search_term.is_some() { 3 } else { 2 };
         sql.push_str(&format!(" AND id = ANY(${param_idx})"));
     }
-    sql.push_str(" ORDER BY id ASC");
+    sql.push_str(" ORDER BY lock_at ASC, title ASC, id ASC");
 
     let mut q = sqlx::query_as::<_, QuizRow>(&sql).bind(course_id);
     if let Some(term) = search_term {
@@ -1287,16 +1287,18 @@ pub async fn quiz_ids_in_modules(
     Ok(rows.into_iter().collect())
 }
 
-/// Whether the course has `enable_course_paces` enabled.
+/// Whether the course has `enable_course_paces` enabled (stored in `courses.settings` YAML).
 pub async fn course_enable_paces(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
-    let val: Option<bool> = sqlx::query_scalar(
-        "SELECT enable_course_paces FROM public.courses WHERE id = $1",
+    let raw: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT settings FROM public.courses WHERE id = $1",
     )
     .bind(course_id)
     .fetch_optional(pool)
-    .await?
-    .flatten();
-    Ok(val.unwrap_or(false))
+    .await?;
+    let Some(s) = raw.flatten() else {
+        return Ok(false);
+    };
+    Ok(s.contains(":enable_course_paces: true") || s.contains("enable_course_paces: true"))
 }
 
 /// Check if a course has `quiz_lti` assignments (for `new_quizzes/assignment_overrides` and `all_quizzes`).
@@ -1800,4 +1802,46 @@ pub async fn update_quiz_simple_fields(
     let yaml = format!("---\nid: {quiz_id}\n");
     let _ = insert_quiz_version(pool, quiz_id, &yaml, now).await;
     Ok(())
+}
+
+pub async fn course_has_closed_grading_periods(
+    pool: &PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.grading_periods gp \
+           JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id \
+           WHERE gp.workflow_state <> 'deleted' AND gpg.workflow_state <> 'deleted' \
+             AND COALESCE(gp.close_date, gp.end_date) <= $2 \
+             AND (gpg.course_id = $1 OR gpg.id = ( \
+               SELECT et.grading_period_group_id FROM public.courses c \
+               JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id \
+               WHERE c.id = $1 \
+             )) \
+         )",
+    )
+    .bind(course_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn quiz_has_active_overrides(
+    pool: &PgPool,
+    quiz_id: i64,
+    assignment_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.assignment_overrides \
+           WHERE workflow_state = 'active' \
+             AND (quiz_id = $1 OR ($2 IS NOT NULL AND assignment_id = $2)) \
+         )",
+    )
+    .bind(quiz_id)
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
 }

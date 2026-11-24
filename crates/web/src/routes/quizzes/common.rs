@@ -163,15 +163,20 @@ pub async fn quizzes_tab_enabled(
     if can_manage {
         return Ok(true);
     }
-    // Check course.tab_configuration for quizzes hidden flag.
+    // Check course.tab_configuration for quizzes hidden flag (`Course::TAB_QUIZZES = 4`).
     let pool = call.ctx.app.db.default_pool();
     if let Some(raw_tc) = qdb::course_tab_configuration(pool, course.id).await? {
         if let Ok(YamlValue::Array(items)) = yaml::decode(&raw_tc) {
             for item in items {
-                if item.get("id").and_then(YamlValue::as_str) == Some("quizzes") {
-                    if item.get("hidden").and_then(YamlValue::as_bool) == Some(true) {
-                        return Ok(false);
+                let is_quizzes_tab = match item.get("id") {
+                    Some(YamlValue::Int(4)) => true,
+                    Some(YamlValue::Str(s)) | Some(YamlValue::Symbol(s)) => {
+                        s == "quizzes" || s == "4"
                     }
+                    _ => false,
+                };
+                if is_quizzes_tab && item.get("hidden").and_then(YamlValue::as_bool) == Some(true) {
+                    return Ok(false);
                 }
             }
         }
@@ -516,8 +521,20 @@ pub async fn eval_quiz_rights(
     let delete = if cp.manage_assignments_delete {
         if cp.account_membership_allows || !course_has_grading_periods {
             true
+        } else if quiz.due_at.is_none()
+            && !qdb::quiz_has_active_overrides(pool, quiz.id, quiz.assignment_id).await?
+        {
+            true
+        } else if !qdb::course_has_closed_grading_periods(
+            pool,
+            _course.id,
+            chrono::Utc::now().naive_utc(),
+        )
+        .await?
+        {
+            true
         } else {
-            // Closed grading period check needed for non-admin with grading periods
+            // Closed grading period check needed for non-admin with closed grading periods
             return Err(Fallback("quiz delete closed grading period check"));
         }
     } else {
@@ -951,16 +968,10 @@ pub async fn serialize_quiz_json_parts(
         (quiz.due_at, quiz.lock_at, quiz.unlock_at)
     };
 
-    // Lock check (`LockedFor#locked_for?`)
+    // Lock check (`Quizzes::Quiz#low_level_locked_for?` via `LockedFor#locked_for?`)
     let lock_info: Option<LockInfo> = if opts.skip_lock_tests || me.is_none() {
         None
-    } else if cp.may_manage_assignments() || cp.read_as_admin || cp.manage_grades {
-        None
     } else {
-        if in_module {
-            return Err(Fallback("quiz locked_for module check"));
-        }
-        // Check manually_unlocked on student's quiz_submission before declaring date lock
         let unlocked_manually = if let Some(uid) = me {
             qdb::find_quiz_submission_for_user(pool, quiz.id, uid, false)
                 .await?
@@ -971,7 +982,7 @@ pub async fn serialize_quiz_json_parts(
         };
         if unlocked_manually {
             None
-        } else if eff_unlock.is_some_and(|u| u > now) {
+        } else if !in_paced_course && eff_unlock.is_some_and(|u| u > now) {
             Some(LockInfo {
                 asset_string: format!("quizzes:quiz_{}", quiz.id),
                 unlock_at: eff_unlock,
@@ -981,15 +992,27 @@ pub async fn serialize_quiz_json_parts(
                 manually_locked: None,
                 missing_permission: None,
             })
-        } else if eff_lock.is_some_and(|l| l < now) {
+        } else if !in_paced_course && eff_lock.is_some_and(|l| l <= now) {
             Some(LockInfo {
                 asset_string: format!("quizzes:quiz_{}", quiz.id),
                 unlock_at: None,
                 lock_at: eff_lock,
-                can_view: None,
+                can_view: Some(true),
                 context_module: None,
                 manually_locked: None,
                 missing_permission: None,
+            })
+        } else if in_module && !cp.read_as_admin {
+            return Err(Fallback("quiz locked_for module check"));
+        } else if !cp.course_is_public && !cp.participate_as_student && !cp.user_is_observer {
+            Some(LockInfo {
+                asset_string: format!("quizzes:quiz_{}", quiz.id),
+                unlock_at: None,
+                lock_at: None,
+                can_view: None,
+                context_module: None,
+                manually_locked: None,
+                missing_permission: Some("participate_as_student".to_string()),
             })
         } else {
             None

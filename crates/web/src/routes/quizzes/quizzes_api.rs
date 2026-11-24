@@ -400,7 +400,11 @@ async fn update_action(
     if !rights.update {
         return Ok(unauthorized(&call));
     }
-    if has_gp || qdb::course_has_master_course(pool, course.id).await? {
+    if (has_gp
+        && qdb::course_has_closed_grading_periods(pool, course.id, call.ctx.clock.now_naive())
+            .await?)
+        || qdb::course_has_master_course(pool, course.id).await?
+    {
         return Err(Fallback("quizzes_api update grading_periods or master_course"));
     }
 

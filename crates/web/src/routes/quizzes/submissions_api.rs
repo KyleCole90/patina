@@ -1448,7 +1448,7 @@ fn format_number_with_precision(raw: &str, significant_16: bool) -> Option<Strin
     };
 
     let out = if significant_16 {
-        let (mut sig, mut dec_pos): (Vec<u8>, isize) = if !int_part.is_empty() {
+        let (mut sig, dec_pos): (Vec<u8>, isize) = if !int_part.is_empty() {
             let mut v: Vec<u8> = int_part
                 .bytes()
                 .chain(frac_raw.bytes())
