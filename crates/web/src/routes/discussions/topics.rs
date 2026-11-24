@@ -610,9 +610,6 @@ pub(crate) async fn destroy(
             return Err(Fallback("discussion_topic#destroy lock_all_announcements"));
         }
     }
-    if ddb::any_active_notifications(pool).await? {
-        return Err(Fallback("discussion_topic#destroy notifications"));
-    }
 
     let deleted = ddb::soft_delete_topic(
         pool,

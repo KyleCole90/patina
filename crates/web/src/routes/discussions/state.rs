@@ -526,3 +526,106 @@ pub(crate) async fn messageable_users(
     // MessageableUser::Calculator (4 requests total)
     Err(Fallback("MessageableUser::Calculator"))
 }
+
+const SUMMARY_REFINED_CONFIG_VERSION: &str = "refined-V2_A";
+
+async fn user_can_summarize(
+    call: &Call,
+    ctx: &super::ResolvedContext,
+    topic: &ddb::TopicRow,
+    me: i64,
+) -> Result<bool, Fallback> {
+    if topic.is_announcement() {
+        return Ok(false);
+    }
+    let super::ResolvedContext::Course(course) = ctx else {
+        return Ok(false);
+    };
+    let gscope = context_base_scope(ctx, Some(me));
+    let mut perm = DiscPerm::load(
+        call,
+        &gscope,
+        &CourseworkScope::default(),
+        &FilesScope::default(),
+    )
+    .await?;
+    let course_target = canvas_flags::Target::load(
+        &perm.env,
+        canvas_db::feature_flags::ContextRef::Course(course.id),
+    )
+    .await?
+    .ok_or(Fallback("summary course target missing"))?;
+    if !perm
+        .env
+        .feature_enabled(&course_target, "discussion_summary")
+        .await?
+    {
+        return Ok(false);
+    }
+    let read_as_admin = perm
+        .ask(|p| context_can(p, ctx, Some(UserId(me)), "read_as_admin"))
+        .await?;
+    if read_as_admin {
+        return Ok(true);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    Ok(ddb::user_is_course_instructor(pool, course.id, me).await?)
+}
+
+/// `DiscussionTopicsApiController#find_summary` (`GET .../summaries`).
+pub(crate) async fn find_summary(
+    call: Call,
+    course_raw: String,
+    topic_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) =
+        match load_readable_topic(&call, &ContextParam::Course(course_raw), &topic_raw, me).await? {
+            Ok(pair) => pair,
+            Err(res) => return Ok(res),
+        };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    if !user_can_summarize(&call, &ctx, &topic, me).await? {
+        return Ok(unauthorized(&call));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    match ddb::find_latest_discussion_summary(pool, topic.id, me, SUMMARY_REFINED_CONFIG_VERSION)
+        .await?
+    {
+        Some((_, Some(_))) => Err(Fallback("discussion_topic#find_summary existing summary hash")),
+        _ => Ok(call
+            .enc
+            .render(StatusCode::NOT_FOUND, json!({ "error": "No summary found." }))),
+    }
+}
+
+/// `DiscussionTopicsApiController#find_or_create_summary` (`POST .../summaries`).
+pub(crate) async fn find_or_create_summary(
+    call: Call,
+    course_raw: String,
+    topic_raw: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = check_prereqs(&call, lang.as_deref()).await? {
+        return Ok(res);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let (ctx, topic) =
+        match load_readable_topic(&call, &ContextParam::Course(course_raw), &topic_raw, me).await? {
+            Ok(pair) => pair,
+            Err(res) => return Ok(res),
+        };
+    if check_initial_post(&call, &ctx, &topic, me).await? {
+        return Ok(forbidden_require_initial_post(&call));
+    }
+    if !user_can_summarize(&call, &ctx, &topic, me).await? {
+        return Ok(unauthorized(&call));
+    }
+    Err(Fallback("discussion_topic#find_or_create_summary LLM call"))
+}

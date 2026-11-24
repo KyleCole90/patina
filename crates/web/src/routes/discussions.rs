@@ -4,6 +4,7 @@
 //! `DiscussionEntriesController` (API update/destroy),
 //! `DiscussionTopicUsersController`, and `ExternalFeedsController`.
 
+mod a11y_rules;
 mod announcements;
 mod entries;
 mod external_feeds;
@@ -213,6 +214,14 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/insights/entries",
             ported(get(course_topic_insight_entries)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/summaries",
+            ported(get(course_topic_find_summary).post(course_topic_find_or_create_summary)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/summaries.json",
+            ported(get(course_topic_find_summary).post(course_topic_find_or_create_summary)),
         )
         .route(
             "/api/v1/courses/{course_id}/discussion_topics/{topic_id}/messageable_users",
@@ -1034,6 +1043,30 @@ async fn course_topic_insight_entries(
     let lang = accept_language(&req);
     api::serve(app, req, move |call| {
         state::insight_entries(call, course_id, topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_find_summary(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        state::find_summary(call, course_id, topic_id, lang)
+    })
+    .await
+}
+
+async fn course_topic_find_or_create_summary(
+    State(app): State<AppState>,
+    Path((course_id, topic_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        state::find_or_create_summary(call, course_id, topic_id, lang)
     })
     .await
 }

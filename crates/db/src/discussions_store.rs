@@ -2510,3 +2510,283 @@ pub async fn authored_topic_ids(
     .fetch_all(pool)
     .await
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct A11yScanRow {
+    pub id: i64,
+    pub course_id: i64,
+    pub announcement_id: Option<i64>,
+    pub resource_name: Option<String>,
+    pub resource_workflow_state: String,
+    pub resource_updated_at: Option<NaiveDateTime>,
+    pub workflow_state: String,
+    pub error_message: Option<String>,
+    pub issue_count: i32,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct A11yIssueRow {
+    pub id: i64,
+    pub rule_type: String,
+    pub node_path: Option<String>,
+    pub workflow_state: String,
+    pub metadata: String,
+}
+
+pub async fn find_pending_announcement_a11y_scan(
+    conn: &mut sqlx::PgConnection,
+    announcement_id: i64,
+) -> Result<Option<A11yScanRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, course_id, announcement_id, resource_name, resource_workflow_state, \
+                resource_updated_at, workflow_state, error_message, issue_count \
+         FROM public.accessibility_resource_scans \
+         WHERE announcement_id = $1 AND workflow_state IN ('queued', 'in_progress') \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(announcement_id)
+    .fetch_optional(conn)
+    .await
+}
+
+pub async fn upsert_announcement_a11y_scan(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    topic: &TopicRow,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<A11yScanRow, sqlx::Error> {
+    let res_state = if topic.workflow_state == "active" {
+        "published"
+    } else {
+        "unpublished"
+    };
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.accessibility_resource_scans \
+         WHERE announcement_id = $1 ORDER BY id ASC LIMIT 1",
+    )
+    .bind(topic.id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = existing {
+        sqlx::query_as(
+            "UPDATE public.accessibility_resource_scans SET \
+                course_id = $2, workflow_state = $3, resource_name = $4, \
+                resource_workflow_state = $5, resource_updated_at = $6, \
+                issue_count = 0, error_message = NULL, updated_at = $7 \
+             WHERE id = $1 \
+             RETURNING id, course_id, announcement_id, resource_name, resource_workflow_state, \
+                       resource_updated_at, workflow_state, error_message, issue_count",
+        )
+        .bind(id)
+        .bind(course_id)
+        .bind(workflow_state)
+        .bind(&topic.title)
+        .bind(res_state)
+        .bind(topic.updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    } else {
+        sqlx::query_as(
+            "INSERT INTO public.accessibility_resource_scans \
+                (course_id, root_account_id, announcement_id, workflow_state, resource_name, \
+                 resource_workflow_state, resource_updated_at, issue_count, is_syllabus, \
+                 created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, 0, false, $8, $8) \
+             RETURNING id, course_id, announcement_id, resource_name, resource_workflow_state, \
+                       resource_updated_at, workflow_state, error_message, issue_count",
+        )
+        .bind(course_id)
+        .bind(root_account_id)
+        .bind(topic.id)
+        .bind(workflow_state)
+        .bind(&topic.title)
+        .bind(res_state)
+        .bind(topic.updated_at)
+        .bind(now)
+        .fetch_one(conn)
+        .await
+    }
+}
+
+pub async fn delete_rescannable_a11y_issues(
+    conn: &mut sqlx::PgConnection,
+    scan_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.accessibility_issues \
+         WHERE accessibility_resource_scan_id = $1 \
+           AND workflow_state IN ('active', 'resolved')",
+    )
+    .bind(scan_id)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn count_active_course_a11y_issues(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.accessibility_issues \
+         WHERE course_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(course_id)
+    .fetch_one(conn)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_announcement_a11y_issue(
+    conn: &mut sqlx::PgConnection,
+    scan_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    announcement_id: i64,
+    rule_type: &str,
+    node_path: &str,
+    metadata_json: &str,
+    now: NaiveDateTime,
+) -> Result<A11yIssueRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.accessibility_issues \
+            (accessibility_resource_scan_id, course_id, root_account_id, announcement_id, \
+             rule_type, node_path, metadata, workflow_state, is_syllabus, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, 'active', false, $8, $8) \
+         RETURNING id, rule_type, node_path, workflow_state, metadata::text AS metadata",
+    )
+    .bind(scan_id)
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(announcement_id)
+    .bind(rule_type)
+    .bind(node_path)
+    .bind(metadata_json)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn finish_announcement_a11y_scan(
+    conn: &mut sqlx::PgConnection,
+    scan_id: i64,
+    workflow_state: &str,
+    issue_count: i32,
+    error_message: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<A11yScanRow, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.accessibility_resource_scans SET \
+            workflow_state = $2, issue_count = $3, error_message = $4, \
+            closed_at = NULL, updated_at = $5 \
+         WHERE id = $1 \
+         RETURNING id, course_id, announcement_id, resource_name, resource_workflow_state, \
+                   resource_updated_at, workflow_state, error_message, issue_count",
+    )
+    .bind(scan_id)
+    .bind(workflow_state)
+    .bind(issue_count)
+    .bind(error_message)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn list_active_a11y_scan_issues(
+    conn: &mut sqlx::PgConnection,
+    scan_id: i64,
+) -> Result<Vec<A11yIssueRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, rule_type, node_path, workflow_state, metadata::text AS metadata \
+         FROM public.accessibility_issues \
+         WHERE accessibility_resource_scan_id = $1 AND workflow_state = 'active' \
+         ORDER BY id ASC",
+    )
+    .bind(scan_id)
+    .fetch_all(conn)
+    .await
+}
+
+/// `Accessibility::CourseStatisticCalculatorService.queue_calculation(course)` DB part.
+/// Returns `Some(stat_id)` if transitioned to `'queued'` and needs a delayed job.
+pub async fn upsert_and_queue_a11y_course_statistic(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<Option<i64>, sqlx::Error> {
+    let existing: Option<(i64, String)> = sqlx::query_as(
+        "SELECT id, workflow_state FROM public.accessibility_course_statistics \
+         WHERE course_id = $1 LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match existing {
+        Some((_, state)) if state == "queued" || state == "in_progress" => Ok(None),
+        Some((id, _)) => {
+            sqlx::query(
+                "UPDATE public.accessibility_course_statistics \
+                 SET workflow_state = 'queued', updated_at = $2 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(now)
+            .execute(conn)
+            .await?;
+            Ok(Some(id))
+        }
+        None => {
+            let id: i64 = sqlx::query_scalar(
+                "INSERT INTO public.accessibility_course_statistics \
+                    (course_id, root_account_id, workflow_state, created_at, updated_at) \
+                 VALUES ($1, $2, 'queued', $3, $3) RETURNING id",
+            )
+            .bind(course_id)
+            .bind(root_account_id)
+            .bind(now)
+            .fetch_one(conn)
+            .await?;
+            Ok(Some(id))
+        }
+    }
+}
+
+pub async fn find_latest_discussion_summary(
+    pool: &PgPool,
+    topic_id: i64,
+    user_id: i64,
+    llm_config_version: &str,
+) -> Result<Option<(i64, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, parent_id FROM public.discussion_topic_summaries \
+         WHERE discussion_topic_id = $1 AND user_id = $2 AND llm_config_version = $3 \
+         ORDER BY created_at DESC LIMIT 1",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .bind(llm_config_version)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn user_is_course_instructor(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM public.enrollments \
+            WHERE course_id = $1 AND user_id = $2 \
+              AND workflow_state IN ('active', 'completed', 'invited', 'creation_pending') \
+              AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
