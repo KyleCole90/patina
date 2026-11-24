@@ -1,0 +1,1621 @@
+//! `AccountsController` API actions & `SubAccountsController` write actions:
+//! `index`, `horizon_accounts`, `manageable_accounts`, `course_accounts`,
+//! `show`, `show_settings`, `environment`, `permissions`, `sub_accounts`,
+//! `manually_created_courses_account`, `acceptable_use_policy`, `update` (API),
+//! plus `sub_accounts#{create,destroy}`.
+
+use std::collections::{BTreeSet, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::http::{HeaderValue, StatusCode, header};
+use axum::response::Response;
+use canvas_core::id::GlobalId;
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::accounts_rows::{self as adb, AccountRow};
+use canvas_policy::Model;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_serializers::{Need, Rows};
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::routes::accounts::{
+    Outcome, Perm, accept_language, apply_test_mode_default_tz, build_account_json, english,
+    english_account, extract_includes, generate_uuid, ordinal_no_total_links,
+    paginate_bookmarked_accounts, param_to_bool, rails_tz_to_iana, reject_student_view,
+    require_user, resolve_account, ruby_array, status_json, strip_json, unauthorized,
+    validate_time_zone, view,
+};
+
+const MB: i64 = 1_000_000;
+const MAX_QUOTA_MB: i64 = (1_i64 << 62) / MB;
+const SIS_ASSIGNMENT_NAME_LENGTH_DEFAULT: i64 = 255;
+
+pub async fn index(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| index_action(call, lang)).await
+}
+
+pub async fn horizon_accounts(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| horizon_accounts_action(call, lang)).await
+}
+
+pub async fn manageable_accounts(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| manageable_accounts_action(call, lang)).await
+}
+
+pub async fn course_accounts(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| course_accounts_action(call, lang)).await
+}
+
+pub async fn show(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| show_action(call, id, lang)).await
+}
+
+pub async fn show_settings(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| show_settings_action(call, account_id, lang)).await
+}
+
+pub async fn environment(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| environment_action(call, lang)).await
+}
+
+pub async fn permissions(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| permissions_action(call, account_id, lang)).await
+}
+
+pub async fn sub_accounts(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| sub_accounts_action(call, account_id, lang)).await
+}
+
+pub async fn manually_created_courses_account(
+    State(app): State<AppState>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        manually_created_courses_account_action(call, lang)
+    })
+    .await
+}
+
+pub async fn acceptable_use_policy(State(app): State<AppState>, req: Request) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| acceptable_use_policy_action(call, lang)).await
+}
+
+pub async fn update(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| update_api_action(call, id, lang)).await
+}
+
+pub async fn create_sub_account(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_sub_account_action(call, account_id, lang)
+    })
+    .await
+}
+
+pub async fn destroy_sub_account(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        destroy_sub_account_action(call, account_id, id, lang)
+    })
+    .await
+}
+
+pub async fn create_sub_account_web(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        create_sub_account_action(call, account_id, lang)
+    })
+    .await
+}
+
+pub async fn destroy_sub_account_web(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        destroy_sub_account_action(call, account_id, id, lang)
+    })
+    .await
+}
+
+// ============================================================================
+// Helper: render a list of accounts via `account_json`
+// ============================================================================
+
+async fn render_accounts_list(
+    call: &Call,
+    ids: &[i64],
+    includes: &[String],
+    read_only: bool,
+) -> Result<Vec<Value>, Fallback> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let need = Need {
+        account_json: ids.to_vec(),
+        viewer: me,
+        ..Need::default()
+    };
+    let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    apply_test_mode_default_tz(call, &mut rows);
+    normalize_rails_tz_in_rows(&mut rows);
+    let mut perm = Perm::load(
+        call,
+        &rows.policy_scope(me, call.ctx.domain_root_account.id),
+    )
+    .await?;
+    perm.ask(|p| {
+        let v = view(call, p, &rows);
+        ids.iter()
+            .map(|&id| Ok(Value::Object(build_account_json(&v, id, includes, read_only)?)))
+            .collect::<Result<Vec<Value>, Fallback>>()
+    })
+    .await?
+}
+
+fn normalize_rails_tz_in_rows(rows: &mut Rows) {
+    for a in rows.account_details.values_mut() {
+        if let Some(ref tz) = a.default_time_zone {
+            if let Some(iana) = rails_tz_to_iana(tz) {
+                a.default_time_zone = Some(iana.into());
+            }
+        }
+    }
+}
+
+// ============================================================================
+// `GET /api/v1/accounts`
+// ============================================================================
+
+async fn index_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if adb::is_multi_shard(pool).await? {
+        return Err(Fallback("multi-shard environment"));
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let includes = extract_includes(&call.params);
+
+    let all_ids = adb::user_adminable_account_ids(pool, me, true).await?;
+    let Some(page) = Page::from_params(&call.params, all_ids.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let slice = page.slice(&all_ids);
+    let link = page.link_header(&format!("{}/api/v1/accounts", call.origin), &call.params);
+    let body = render_accounts_list(&call, slice, &includes, false).await?;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+// ============================================================================
+// `GET /api/v1/horizon_accounts`
+// ============================================================================
+
+async fn horizon_accounts_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(call.json(Value::Array(vec![])));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    if adb::is_multi_shard(pool).await? {
+        return Err(Fallback("multi-shard environment"));
+    }
+
+    let adminable_ids = adb::user_adminable_account_ids(pool, me, false).await?;
+    let adminable_set: HashSet<i64> = adminable_ids.iter().copied().collect();
+    let root_accounts = adb::root_accounts_for_ids(pool, &adminable_ids).await?;
+
+    let mut horizon_ids: BTreeSet<i64> = BTreeSet::new();
+    for root in &root_accounts {
+        let Some(ref raw_settings) = root.settings else {
+            continue;
+        };
+        let Ok(val) = yaml::decode(raw_settings) else {
+            continue;
+        };
+        let Some(arr) = val.get("horizon_account_ids").and_then(Yaml::as_array) else {
+            continue;
+        };
+        let parent_ids: Vec<i64> = arr.iter().filter_map(Yaml::as_i64).collect();
+        if parent_ids.is_empty() {
+            continue;
+        }
+        let all_horizon = adb::multi_parent_sub_accounts_recursive_ids(pool, &parent_ids).await?;
+        for hid in all_horizon {
+            if adminable_set.contains(&hid) {
+                horizon_ids.insert(hid);
+            }
+        }
+    }
+
+    if !horizon_ids.is_empty() {
+        if let Some(sa) = canvas_db::accounts::special(pool, "site_admin").await? {
+            if adb::user_has_active_account_user(pool, me, sa.id).await? {
+                horizon_ids.insert(sa.id);
+            }
+        }
+    }
+
+    let id_vec: Vec<i64> = horizon_ids.into_iter().collect();
+    let ordered = adb::active_account_ids_ordered_by_name(pool, &id_vec).await?;
+    let Some(page) = Page::from_params(&call.params, ordered.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let slice = page.slice(&ordered);
+    let link = page.link_header(
+        &format!("{}/api/v1/horizon_accounts", call.origin),
+        &call.params,
+    );
+    let includes = extract_includes(&call.params);
+    let body = render_accounts_list(&call, slice, &includes, false).await?;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+// ============================================================================
+// `GET /api/v1/manageable_accounts`
+// ============================================================================
+
+async fn manageable_accounts_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if adb::is_multi_shard(pool).await? {
+        return Err(Fallback("multi-shard environment"));
+    }
+
+    let mut all_ids: Vec<i64> = Vec::new();
+    let mut seen: HashSet<i64> = HashSet::new();
+
+    if let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) {
+        let adminable = adb::user_adminable_account_ids(pool, me, false).await?;
+        if !adminable.is_empty() {
+            let scope = GroupScope {
+                users: vec![UserId(me)],
+                accounts: adminable.iter().copied().map(AccountId).collect(),
+                ..Default::default()
+            };
+            let mut perm = Perm::load(&call, &scope).await?;
+            let granted: Vec<i64> = perm
+                .ask(|p| {
+                    adminable
+                        .iter()
+                        .copied()
+                        .filter(|&aid| {
+                            let a = p.account(AccountId(aid));
+                            p.grants(a, Some(UserId(me)), "manage_courses_admin")
+                                || p.grants(a, Some(UserId(me)), "create_courses")
+                        })
+                        .collect()
+                })
+                .await?;
+            for aid in granted {
+                if seen.insert(aid) {
+                    all_ids.push(aid);
+                }
+                for sub_id in adb::all_sub_accounts_recursive_ids(pool, aid).await? {
+                    if seen.insert(sub_id) {
+                        all_ids.push(sub_id);
+                    }
+                }
+            }
+        }
+    }
+
+    let Some(page) = Page::from_params(&call.params, all_ids.len()) else {
+        return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+    };
+    let slice = page.slice(&all_ids);
+    let link = page.link_header(
+        &format!("{}/api/v1/manageable_accounts", call.origin),
+        &call.params,
+    );
+    let body = render_accounts_list(&call, slice, &[], false).await?;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+// ============================================================================
+// `GET /api/v1/course_accounts`
+// ============================================================================
+
+async fn course_accounts_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if adb::is_multi_shard(pool).await? {
+        return Err(Fallback("multi-shard environment"));
+    }
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(call.json(Value::Array(vec![])));
+    };
+    let items = adb::course_accounts_for_user(pool, me).await?;
+    let (page_ids, link) =
+        paginate_bookmarked_accounts(&call, "/api/v1/course_accounts", &items)?;
+    let includes = ruby_array(&call.params, "includes").unwrap_or_default();
+    let body = render_accounts_list(&call, &page_ids, &includes, true).await?;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+// ============================================================================
+// `GET /api/v1/accounts/:id`
+// ============================================================================
+
+async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let account = match resolve_account(&call, &raw_id).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let (can_read, can_manage) = perm
+        .ask(|p| {
+            let a = p.account(AccountId(account.id));
+            (
+                p.grants(a, Some(UserId(me)), "read"),
+                p.grants(a, Some(UserId(me)), "manage"),
+            )
+        })
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let includes = ruby_array(&call.params, "includes").unwrap_or_default();
+    let mut list = render_accounts_list(&call, &[account.id], &includes, !can_manage).await?;
+    Ok(call.json(list.pop().unwrap_or(Value::Null)))
+}
+
+// ============================================================================
+// `GET /api/v1/accounts/:account_id/settings`
+// ============================================================================
+
+async fn show_settings_action(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_manage = perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_account_settings"))
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+
+    let site_admin_id = perm.facts.site_admin.0;
+    let password_complexity = if account.id != site_admin_id {
+        let root_id = account.resolved_root_account_id();
+        perm.feature_enabled_account(root_id, "password_complexity")
+            .await?
+    } else {
+        false
+    };
+    if password_complexity {
+        return Err(Fallback("show_settings password_policy"));
+    }
+
+    const PUBLIC_ATTRS: &[&str] = &[
+        "microsoft_sync_enabled",
+        "microsoft_sync_tenant",
+        "microsoft_sync_login_attribute",
+        "microsoft_sync_login_attribute_suffix",
+        "microsoft_sync_remote_attribute",
+        "enable_as_k5_account",
+        "use_classic_font_in_k5",
+        "allow_assign_to_differentiation_tags",
+        "horizon_account",
+    ];
+
+    let parsed = match account.settings.as_deref() {
+        Some(s) if !s.trim().is_empty() => yaml::decode(s).map_err(|_| Fallback("account settings yaml"))?,
+        _ => Yaml::Hash(vec![]),
+    };
+
+    let mut out = Map::new();
+    for &key in PUBLIC_ATTRS {
+        if let Some(val) = parsed.get(key) {
+            if !matches!(val, Yaml::Nil) {
+                out.insert(key.into(), yaml_to_json(val)?);
+            }
+        }
+    }
+
+    Ok(call.json(Value::Object(out)))
+}
+
+// ============================================================================
+// `GET /api/v1/settings/environment`
+// ============================================================================
+
+async fn environment_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let root = adb::find_account(pool, call.ctx.domain_root_account.id)
+        .await?
+        .ok_or(Fallback("domain root account missing"))?;
+
+    let scope = GroupScope {
+        accounts: vec![AccountId(root.id)],
+        ..Default::default()
+    };
+    let perm = Perm::load(&call, &scope).await?;
+    let inbox_settings_on = perm
+        .feature_enabled_account(perm.facts.site_admin.0, "inbox_settings")
+        .await?;
+
+    let mut keys: Vec<&str> = vec!["calendar_contexts_limit", "open_registration"];
+    if inbox_settings_on {
+        keys.extend_from_slice(&[
+            "enable_inbox_signature_block",
+            "disable_inbox_signature_block_for_students",
+            "enable_inbox_auto_response",
+            "disable_inbox_auto_response_for_students",
+        ]);
+    }
+
+    let parsed = match root.settings.as_deref() {
+        Some(s) if !s.trim().is_empty() => yaml::decode(s).map_err(|_| Fallback("root settings yaml"))?,
+        _ => Yaml::Hash(vec![]),
+    };
+
+    let mut out = Map::new();
+    for key in keys {
+        if let Some(val) = parsed.get(key) {
+            out.insert(key.into(), yaml_to_json(val)?);
+        }
+    }
+    Ok(call.json(Value::Object(out)))
+}
+
+// ============================================================================
+// `GET /api/v1/accounts/:account_id/permissions`
+// ============================================================================
+
+async fn permissions_action(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "read"))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let requested = ruby_array(&call.params, "permissions").unwrap_or_default();
+    let result = perm
+        .ask(|p| {
+            let a = p.account(AccountId(account.id));
+            let mut out = Map::new();
+            if requested.is_empty() {
+                for r in canvas_policy::facts::Account::rights() {
+                    out.insert((*r).into(), p.grants(a, Some(UserId(me)), r).into());
+                }
+            } else {
+                for name in &requested {
+                    let allowed = if canvas_policy::facts::Account::right(name).is_some() {
+                        p.grants(a, Some(UserId(me)), name)
+                    } else {
+                        false
+                    };
+                    out.insert(name.clone(), allowed.into());
+                }
+            }
+            out
+        })
+        .await?;
+
+    Ok(call.json(Value::Object(result)))
+}
+
+// ============================================================================
+// `GET /api/v1/accounts/:account_id/sub_accounts`
+// ============================================================================
+
+async fn sub_accounts_action(call: Call, raw_account: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "read"))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let recursive = param_to_bool(call.params.value("recursive"))?;
+    let route_path = format!("/api/v1/accounts/{}/sub_accounts", account.id);
+    let (page_ids, link) = if recursive {
+        let Some(page) = Page::from_params(&call.params, 0) else {
+            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        let offset = ((page.current - 1).saturating_mul(i128::from(page.per_page)))
+            .min(i128::from(i64::MAX)) as i64;
+        let mut ids =
+            adb::sub_accounts_recursive_ids(pool, account.id, offset, page.per_page + 1).await?;
+        let has_next = ids.len() > page.per_page as usize;
+        if has_next {
+            ids.truncate(page.per_page as usize);
+        }
+        let link = ordinal_no_total_links(&call, &route_path, &page, has_next);
+        (ids, link)
+    } else {
+        let order_by_name = call.params.get("order") == Some("name");
+        let all_ids = adb::sub_accounts_direct(pool, account.id, order_by_name).await?;
+        let Some(page) = Page::from_params(&call.params, all_ids.len()) else {
+            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+        };
+        let slice = page.slice(&all_ids).to_vec();
+        let link = page.link_header(&format!("{}{route_path}", call.origin), &call.params);
+        (slice, link)
+    };
+
+    const SUPPORTED: &[&str] = &["course_count", "sub_account_count", "horizon_account"];
+    let includes: Vec<String> = ruby_array(&call.params, "include")
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|i| SUPPORTED.contains(&i.as_str()))
+        .collect();
+
+    let body = render_accounts_list(&call, &page_ids, &includes, false).await?;
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+// ============================================================================
+// `GET /api/v1/manually_created_courses_account`
+// ============================================================================
+
+async fn manually_created_courses_account_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    if adb::is_multi_shard(pool).await? {
+        return Err(Fallback("multi-shard environment"));
+    }
+
+    let root = adb::find_account(pool, call.ctx.domain_root_account.id)
+        .await?
+        .ok_or(Fallback("domain root missing"))?;
+
+    let mut parsed_settings = parse_settings_entries(root.settings.as_deref())?;
+    let setting_id = find_setting(&parsed_settings, "manually_created_courses_account_id")
+        .and_then(Yaml::as_i64);
+
+    let mut mcc: Option<AccountRow> = if let Some(cid) = setting_id {
+        adb::find_direct_sub_account_by_id(pool, root.id, cid)
+            .await?
+            .filter(|a| a.root_account_id == root.id)
+    } else {
+        None
+    };
+
+    if mcc.is_none() {
+        let existing = adb::find_direct_sub_account_by_name(pool, root.id, "Manually-Created Courses").await?;
+        let now = call.ctx.clock.now_naive();
+        let acct = if let Some(a) = existing {
+            a
+        } else {
+            let uuid = generate_uuid();
+            let lti_ctx = generate_uuid();
+            let new_id = adb::create_sub_account(
+                pool,
+                "Manually-Created Courses",
+                root.id,
+                root.id,
+                None,
+                None,
+                None,
+                None,
+                &uuid,
+                &lti_ctx,
+                now,
+            )
+            .await?;
+            adb::find_account(pool, new_id)
+                .await?
+                .ok_or(Fallback("created mcc missing"))?
+        };
+        if setting_id != Some(acct.id) {
+            set_setting(
+                &mut parsed_settings,
+                "manually_created_courses_account_id",
+                Yaml::Int(acct.id),
+            );
+            let encoded = yaml::encode(&Yaml::Hash(parsed_settings));
+            adb::update_account_settings(pool, root.id, &encoded, now).await?;
+        }
+        mcc = Some(acct);
+    }
+
+    let mcc = mcc.unwrap();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(mcc.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_read = perm
+        .ask(|p| p.grants(p.account(AccountId(mcc.id)), Some(UserId(me)), "read"))
+        .await?;
+
+    let mut list = render_accounts_list(&call, &[mcc.id], &[], !can_read).await?;
+    Ok(call.json(list.pop().unwrap_or(Value::Null)))
+}
+
+// ============================================================================
+// `GET /api/v1/acceptable_use_policy`
+// ============================================================================
+
+async fn acceptable_use_policy_action(call: Call, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let root_id = call.ctx.domain_root_account.id;
+    let mut tos = adb::find_terms_of_service(pool, root_id).await?;
+    if tos.is_none() && root_id != 0 {
+        let terms_req = canvas_db::settings::get(pool, "terms_required")
+            .await?
+            .unwrap_or_else(|| "true".into());
+        let root = adb::find_account(pool, root_id).await?;
+        let acct_terms_req = root
+            .as_ref()
+            .and_then(|r| r.settings.as_deref())
+            .and_then(|s| yaml::decode(s).ok())
+            .and_then(|v| v.get("terms_required").cloned())
+            .map(|v| !matches!(v, Yaml::Bool(false) | Yaml::Nil))
+            .unwrap_or(true);
+        let passive = !(terms_req == "true" && acct_terms_req);
+        adb::create_default_terms_of_service(pool, root_id, passive, call.ctx.clock.now_naive())
+            .await?;
+        tos = adb::find_terms_of_service(pool, root_id).await?;
+    }
+
+    // In test mode (`Rails.env.test?`), `TermsOfService.external_url` always returns nil.
+    if !call.ctx.app.test_mode {
+        if let Some(ref row) = tos {
+            if let Some(kind) = row.terms_type.strip_prefix("built_in:") {
+                if let Some(ext) =
+                    canvas_db::settings::get(pool, &format!("external_aup_url_for_{kind}")).await?
+                {
+                    return Ok(call.json(json!({ "redirectUrl": ext })));
+                }
+            }
+        }
+    }
+
+    let content = tos.and_then(|t| t.content);
+    Ok(call.json(json!({ "content": content })))
+}
+
+// ============================================================================
+// `PUT /api/v1/accounts/:id` (`accounts#update_api`)
+// ============================================================================
+
+async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    if let Some(res) = reject_student_view(&call).await? {
+        return Ok(res);
+    }
+    let account = match resolve_account(&call, &raw_id).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let root_id = account.resolved_root_account_id();
+
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id), AccountId(root_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let (can_manage_settings, can_manage_quotas, can_manage_sis) = perm
+        .ask(|p| {
+            let a = p.account(AccountId(account.id));
+            let r = p.account(AccountId(root_id));
+            (
+                p.grants(a, Some(UserId(me)), "manage_account_settings"),
+                p.grants(a, Some(UserId(me)), "manage_storage_quotas"),
+                p.grants(r, Some(UserId(me)), "manage_sis"),
+            )
+        })
+        .await?;
+    if !can_manage_settings && !can_manage_quotas {
+        return Ok(unauthorized(&call));
+    }
+
+    let account_map = match call.params.value("account") {
+        Some(Param::Hash(m)) => Some(m),
+        None | Some(Param::Null) => None,
+        _ => return Err(Fallback("non-hash account param")),
+    };
+
+    // Complex features in `update_api` that have dedicated Ruby services / jobs / cache invalidators:
+    // hand off cleanly to Rails while handling the core 90% in Rust.
+    if let Some(m) = account_map {
+        if m.contains_key("services") {
+            return Err(Fallback("update_api account[services]"));
+        }
+        if m.contains_key("parent_account_id") {
+            return Err(Fallback("update_api parent_account_id reparenting"));
+        }
+        if let Some(Param::Hash(sm)) = m.get("settings") {
+            if sm.contains_key("password_policy")
+                || sm.contains_key("enable_as_k5_account")
+                || sm.contains_key("use_classic_font_in_k5")
+                || sm.contains_key("horizon_account")
+                || sm.contains_key("default_dashboard_view")
+                || sm.contains_key("force_default_dashboard_view")
+                || sm.contains_key("microsoft_sync_enabled")
+                || sm.contains_key("microsoft_sync_tenant")
+                || sm.contains_key("microsoft_sync_login_attribute")
+                || sm.contains_key("microsoft_sync_login_attribute_suffix")
+                || sm.contains_key("microsoft_sync_remote_attribute")
+            {
+                return Err(Fallback("update_api specialized settings service"));
+            }
+        }
+    }
+
+    let override_sis_stickiness = if call.params.has("override_sis_stickiness") {
+        param_to_bool(call.params.value("override_sis_stickiness"))?
+    } else {
+        true
+    };
+    let stuck_fields: Vec<String> = if !override_sis_stickiness {
+        account
+            .stuck_sis_fields
+            .as_deref()
+            .and_then(|s| yaml::decode(s).ok())
+            .and_then(|v| {
+                v.as_array().map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| match x {
+                            Yaml::Str(s) | Yaml::Symbol(s) => Some(s.clone()),
+                            _ => None,
+                        })
+                        .collect()
+                })
+            })
+            .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    let is_stuck = |field: &str| stuck_fields.iter().any(|f| f == field);
+
+    let mut errors: Map<String, Value> = Map::new();
+    let mut add_err = |field: &str, msg: &str| {
+        let entry = errors
+            .entry(field.to_string())
+            .or_insert_with(|| Value::Array(vec![]));
+        if let Value::Array(arr) = entry {
+            arr.push(json!({ "attribute": field, "type": msg, "message": msg }));
+        }
+    };
+    let mut unauthorized_flag = false;
+
+    let mut new_name = account.name.clone();
+    let mut new_sis_source_id = account.sis_source_id.clone();
+    let mut new_tz = account.default_time_zone.clone();
+    let mut new_default_quota = account.default_storage_quota;
+    let mut new_user_quota = account.default_user_storage_quota;
+    let mut new_group_quota = account.default_group_storage_quota;
+    let mut new_template_id = account.course_template_id;
+    let mut settings_entries = parse_settings_entries(account.settings.as_deref())?;
+    let mut settings_changed = false;
+
+    if let Some(m) = account_map {
+        // 1. `sis_account_id`
+        if let Some(sis_param) = m.get("sis_account_id") {
+            if can_manage_sis && !account.is_root() {
+                let s = param_to_opt_str(sis_param);
+                new_sis_source_id = s.filter(|v| !v.is_empty());
+            } else {
+                if account.is_root() {
+                    add_err("unauthorized", "Cannot set sis_account_id on a root_account.");
+                } else {
+                    add_err(
+                        "unauthorized",
+                        "To change sis_account_id the user must have manage_sis permission.",
+                    );
+                }
+                unauthorized_flag = true;
+            }
+        }
+
+        // 2. `course_template_id`
+        if let Some(ct_param) = m.get("course_template_id") {
+            let raw_ct = param_to_opt_str(ct_param).unwrap_or_default();
+            if raw_ct.trim().is_empty() {
+                if account.course_template_id.is_some() {
+                    let ok = perm
+                        .ask(|p| {
+                            let a = p.account(AccountId(account.id));
+                            p.grants(a, Some(UserId(me)), "delete_course_template")
+                                || p.grants(a, Some(UserId(me)), "edit_course_template")
+                        })
+                        .await?;
+                    if !ok {
+                        unauthorized_flag = true;
+                    } else {
+                        new_template_id = None;
+                    }
+                }
+            } else if raw_ct == "0" {
+                if account.course_template_id != Some(0) {
+                    let ok = perm
+                        .ask(|p| {
+                            let a = p.account(AccountId(account.id));
+                            p.grants(a, Some(UserId(me)), "delete_course_template")
+                                || p.grants(a, Some(UserId(me)), "edit_course_template")
+                        })
+                        .await?;
+                    if !ok {
+                        unauthorized_flag = true;
+                    } else {
+                        new_template_id = Some(0);
+                    }
+                }
+            } else {
+                let Some(gid) = GlobalId::parse(&raw_ct) else {
+                    return Err(Fallback("update_api non-numeric course_template_id"));
+                };
+                if gid.shard() != 0 {
+                    return Err(Fallback("cross-shard course_template_id"));
+                }
+                if account.course_template_id != Some(gid.0) {
+                    let Some(cid) = adb::find_template_course(pool, root_id, gid.0).await? else {
+                        return Ok(call.error(ApiError::NotFound));
+                    };
+                    let ok = perm
+                        .ask(|p| {
+                            let a = p.account(AccountId(account.id));
+                            if account.course_template_id.is_none() {
+                                p.grants(a, Some(UserId(me)), "add_course_template")
+                                    || p.grants(a, Some(UserId(me)), "edit_course_template")
+                            } else {
+                                p.grants(a, Some(UserId(me)), "edit_course_template")
+                            }
+                        })
+                        .await?;
+                    if !ok {
+                        unauthorized_flag = true;
+                    } else {
+                        new_template_id = Some(cid);
+                    }
+                }
+            }
+        }
+
+        // 3. `account_settings` (`name`, `default_time_zone`, `settings`)
+        let has_name = m.contains_key("name") && !is_stuck("name");
+        let has_tz = m.contains_key("default_time_zone") && !is_stuck("default_time_zone");
+        let has_settings = m.contains_key("settings") && !is_stuck("settings");
+        if has_name || has_tz || has_settings {
+            if can_manage_settings {
+                if has_name {
+                    let n = param_to_opt_str(m.get("name").unwrap()).unwrap_or_default();
+                    if n.trim().is_empty() {
+                        add_err("name", "The account name cannot be blank");
+                    } else {
+                        new_name = Some(n);
+                    }
+                }
+                if has_tz {
+                    let tz =
+                        param_to_opt_str(m.get("default_time_zone").unwrap()).unwrap_or_default();
+                    match validate_time_zone(&tz)? {
+                        Some(_) => {
+                            new_tz = Some(tz);
+                        }
+                        None => {
+                            let msg = format!("'{tz}' is not a recognized time zone");
+                            add_err("default_time_zone", &msg);
+                        }
+                    }
+                }
+                if let Some(Param::Hash(sm)) = m.get("settings") {
+                    if !is_stuck("settings") {
+                        // `suppress_notifications`
+                        if let Some(sn) = sm.get("suppress_notifications") {
+                            if !matches!(sn, Param::Null) {
+                                let new_val = match sn {
+                                    Param::List(list) => {
+                                        let cats = adb::notification_categories(pool).await?;
+                                        let valid_slugs: HashSet<String> = cats
+                                            .into_iter()
+                                            .map(|c| c.to_ascii_lowercase().replace(' ', "_"))
+                                            .collect();
+                                        let filtered: Vec<Yaml> = list
+                                            .iter()
+                                            .filter_map(param_to_opt_str)
+                                            .filter(|s| valid_slugs.contains(s))
+                                            .map(Yaml::Str)
+                                            .collect();
+                                        if filtered.is_empty() {
+                                            Yaml::Bool(false)
+                                        } else {
+                                            Yaml::Array(filtered)
+                                        }
+                                    }
+                                    other => Yaml::Bool(param_to_bool(Some(other))?),
+                                };
+                                set_setting(&mut settings_entries, "suppress_notifications", new_val);
+                                settings_changed = true;
+                            }
+                        }
+
+                        // `sis_assignment_name_length_input`
+                        if let Some(Param::Hash(len_map)) = sm.get("sis_assignment_name_length_input")
+                        {
+                            let raw_val = len_map.get("value").and_then(param_to_opt_str);
+                            let normalized = match raw_val.as_deref() {
+                                Some(s) => match s.parse::<i64>() {
+                                    Ok(n)
+                                        if n.to_string() == s
+                                            && (0..=SIS_ASSIGNMENT_NAME_LENGTH_DEFAULT)
+                                                .contains(&n) =>
+                                    {
+                                        Yaml::Str(n.to_string())
+                                    }
+                                    _ => Yaml::Str(SIS_ASSIGNMENT_NAME_LENGTH_DEFAULT.to_string()),
+                                },
+                                None => Yaml::Str(SIS_ASSIGNMENT_NAME_LENGTH_DEFAULT.to_string()),
+                            };
+                            set_setting(
+                                &mut settings_entries,
+                                "sis_assignment_name_length_input",
+                                Yaml::Hash(vec![(Yaml::Symbol("value".into()), normalized)]),
+                            );
+                            settings_changed = true;
+                        }
+
+                        // Inheritable boolean `{value, locked}` settings
+                        const INHERITABLE_BOOL_KEYS: &[&str] = &[
+                            "restrict_student_past_view",
+                            "restrict_student_future_view",
+                            "restrict_student_future_listing",
+                            "restrict_quantitative_data",
+                            "lock_all_announcements",
+                            "conditional_release",
+                            "enable_course_paces",
+                        ];
+                        for &key in INHERITABLE_BOOL_KEYS {
+                            if let Some(Param::Hash(km)) = sm.get(key) {
+                                // Account settings with inheritable flags trigger cache invalidation jobs
+                                // on subaccounts; if this account has active children, fallback to Rails
+                                // or update settings cleanly. Check if `value`/`locked` are set.
+                                let mut inner = Vec::new();
+                                if let Some(v) = km.get("value") {
+                                    inner.push((
+                                        Yaml::Symbol("value".into()),
+                                        Yaml::Bool(param_to_bool(Some(v))?),
+                                    ));
+                                }
+                                if let Some(l) = km.get("locked") {
+                                    inner.push((
+                                        Yaml::Symbol("locked".into()),
+                                        Yaml::Bool(param_to_bool(Some(l))?),
+                                    ));
+                                }
+                                if !inner.is_empty() {
+                                    set_setting(&mut settings_entries, key, Yaml::Hash(inner));
+                                    settings_changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                if has_name {
+                    add_err("name", "You are not allowed to manage account settings");
+                }
+                if has_tz {
+                    add_err(
+                        "default_time_zone",
+                        "You are not allowed to manage account settings",
+                    );
+                }
+                if has_settings {
+                    add_err("settings", "You are not allowed to manage account settings");
+                }
+                unauthorized_flag = true;
+            }
+        }
+
+        // 4. Quotas (`default_storage_quota_mb`, `default_user_storage_quota_mb`, `default_group_storage_quota_mb`)
+        const QUOTA_FIELDS: &[&str] = &[
+            "default_storage_quota_mb",
+            "default_user_storage_quota_mb",
+            "default_group_storage_quota_mb",
+        ];
+        let present_quotas: Vec<&str> = QUOTA_FIELDS
+            .iter()
+            .copied()
+            .filter(|f| m.contains_key(*f) && !is_stuck(f))
+            .collect();
+        if !present_quotas.is_empty() {
+            if can_manage_quotas {
+                let parent_quotas = if let Some(pid) = account.parent_account_id {
+                    let chain = adb::account_chain(pool, pid).await?;
+                    let pq = chain
+                        .iter()
+                        .find_map(|a| a.default_storage_quota)
+                        .unwrap_or(500 * MB);
+                    let pgq = chain
+                        .iter()
+                        .find_map(|a| a.default_group_storage_quota)
+                        .unwrap_or(50 * MB);
+                    Some((pq, pgq))
+                } else {
+                    None
+                };
+
+                for field in present_quotas {
+                    let raw = param_to_opt_str(m.get(field).unwrap())
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string();
+                    if is_signed_int(&raw) {
+                        match raw.parse::<i64>() {
+                            Ok(n) if n < 0 => add_err(field, "Value must be positive"),
+                            Ok(n) if n >= MAX_QUOTA_MB => add_err(field, "Value too large"),
+                            Ok(n) => {
+                                let bytes = if n <= 0 { None } else { Some(n * MB) };
+                                match field {
+                                    "default_storage_quota_mb" => {
+                                        new_default_quota = match (bytes, parent_quotas) {
+                                            (Some(b), Some((pq, _))) if b == pq => None,
+                                            (b, _) => b,
+                                        };
+                                    }
+                                    "default_user_storage_quota_mb" => {
+                                        new_user_quota = bytes;
+                                    }
+                                    "default_group_storage_quota_mb" => {
+                                        new_group_quota = match (bytes, parent_quotas) {
+                                            (Some(b), Some((_, pgq))) if b == pgq => None,
+                                            (b, _) => b,
+                                        };
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            Err(_) => add_err(field, "Value too large"),
+                        }
+                    } else {
+                        add_err(field, "An integer value is required");
+                    }
+                }
+            } else {
+                for field in present_quotas {
+                    add_err(field, "You are not allowed to manage quota settings");
+                }
+                unauthorized_flag = true;
+            }
+        }
+    }
+
+    if unauthorized_flag {
+        return Ok(status_json(
+            &call,
+            StatusCode::UNAUTHORIZED,
+            json!({ "errors": Value::Object(errors) }),
+        ));
+    }
+
+    if !errors.is_empty() {
+        return Ok(status_json(
+            &call,
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": Value::Object(errors) }),
+        ));
+    }
+
+    // Check SIS uniqueness if sis_source_id changed
+    if new_sis_source_id != account.sis_source_id {
+        if let Some(ref sis) = new_sis_source_id {
+            if adb::sis_source_id_taken(pool, root_id, sis, Some(account.id)).await? {
+                return Ok(status_json(
+                    &call,
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "errors": {
+                            "sis_source_id": [{
+                                "attribute": "sis_source_id",
+                                "type": "taken",
+                                "message": format!("SIS ID \"{sis}\" is already in use")
+                            }]
+                        }
+                    }),
+                ));
+            }
+        }
+    }
+
+    let encoded_settings = if settings_changed {
+        Some(yaml::encode(&Yaml::Hash(settings_entries)))
+    } else {
+        account.settings.clone()
+    };
+
+    adb::update_account_row(
+        pool,
+        account.id,
+        new_name.as_deref(),
+        new_sis_source_id.as_deref(),
+        new_tz.as_deref(),
+        new_default_quota,
+        new_user_quota,
+        new_group_quota,
+        account.allowed_services.as_deref(),
+        encoded_settings.as_deref(),
+        new_template_id,
+        call.ctx.clock.now_naive(),
+    )
+    .await?;
+
+    let includes = ruby_array(&call.params, "includes").unwrap_or_default();
+    let mut list = render_accounts_list(&call, &[account.id], &includes, false).await?;
+    Ok(call.json(list.pop().unwrap_or(Value::Null)))
+}
+
+// ============================================================================
+// `POST /api/v1/accounts/:account_id/sub_accounts` & web equivalent
+// ============================================================================
+
+async fn create_sub_account_action(
+    call: Call,
+    raw_account: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let root_id = account.resolved_root_account_id();
+
+    // `before_action :require_account_management` -> `:manage_account_settings` on `@account`
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id), AccountId(root_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_manage = perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_account_settings"))
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(Param::Hash(am)) = call.params.value("account") else {
+        return Err(Fallback("sub_accounts#create missing account param"));
+    };
+
+    let parent_id = if let Some(pid_param) = am.get("parent_account_id") {
+        let raw_pid = param_to_opt_str(pid_param).unwrap_or_default();
+        let Some(gid) = GlobalId::parse(&raw_pid) else {
+            return Err(Fallback("sub_accounts#create non-numeric parent_account_id"));
+        };
+        gid.0
+    } else {
+        account.id
+    };
+
+    let parent = if parent_id == account.id {
+        account.clone()
+    } else {
+        let chain = adb::account_chain(pool, parent_id).await?;
+        if chain.is_empty() || !chain.iter().any(|a| a.id == account.id) {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        chain.into_iter().next().unwrap()
+    };
+
+    let can_manage_parent = if parent.id == account.id {
+        true
+    } else {
+        let pscope = GroupScope {
+            users: vec![UserId(me)],
+            accounts: vec![AccountId(parent.id)],
+            ..Default::default()
+        };
+        let mut pperm = Perm::load(&call, &pscope).await?;
+        pperm
+            .ask(|p| {
+                p.grants(
+                    p.account(AccountId(parent.id)),
+                    Some(UserId(me)),
+                    "manage_account_settings",
+                )
+            })
+            .await?
+    };
+    if !can_manage_parent {
+        return Ok(unauthorized(&call));
+    }
+
+    let name = am
+        .get("name")
+        .and_then(param_to_opt_str)
+        .unwrap_or_default();
+    if name.trim().is_empty() {
+        return Ok(status_json(
+            &call,
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Account name is required" }),
+        ));
+    }
+
+    let mut sis_source_id: Option<String> = None;
+    if let Some(sis_p) = am.get("sis_account_id") {
+        if !matches!(sis_p, Param::Null) {
+            let can_sis = perm
+                .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_sis"))
+                .await?;
+            if !can_sis {
+                return Ok(status_json(
+                    &call,
+                    StatusCode::UNAUTHORIZED,
+                    json!({ "message": "user not authorized to manage SIS data - account[sis_account_id]" }),
+                ));
+            }
+            let s = param_to_opt_str(sis_p).unwrap_or_default();
+            if !s.is_empty() && adb::sis_source_id_taken(pool, root_id, &s, None).await? {
+                return Ok(status_json(
+                    &call,
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "sis_source_id": [{
+                            "attribute": "sis_source_id",
+                            "type": "taken",
+                            "message": format!("SIS ID \"{s}\" is already in use")
+                        }]
+                    }),
+                ));
+            }
+            sis_source_id = if s.is_empty() { None } else { Some(s) };
+        }
+    }
+
+    let parse_quota = |key: &str| -> Option<i64> {
+        let s = am.get(key).and_then(param_to_opt_str)?;
+        let n = crate::api::paginate::ruby_to_i(&s);
+        if n > 0 { Some(n * MB) } else { None }
+    };
+    let d_quota = parse_quota("default_storage_quota_mb");
+    let u_quota = parse_quota("default_user_storage_quota_mb");
+    let g_quota = parse_quota("default_group_storage_quota_mb");
+
+    let uuid = generate_uuid();
+    let lti_ctx = generate_uuid();
+    let now = call.ctx.clock.now_naive();
+    let new_id = adb::create_sub_account(
+        pool,
+        &name,
+        parent.id,
+        root_id,
+        sis_source_id.as_deref(),
+        d_quota,
+        u_quota,
+        g_quota,
+        &uuid,
+        &lti_ctx,
+        now,
+    )
+    .await?;
+
+    let mut list = render_accounts_list(&call, &[new_id], &[], false).await?;
+    Ok(call.json(list.pop().unwrap_or(Value::Null)))
+}
+
+// ============================================================================
+// `DELETE /api/v1/accounts/:account_id/sub_accounts/:id` & web equivalent
+// ============================================================================
+
+async fn destroy_sub_account_action(
+    call: Call,
+    raw_account: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let account = match resolve_account(&call, &raw_account).await? {
+        Ok(a) => a,
+        Err(res) => return Ok(res),
+    };
+    english_account(&call, account.id).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let can_manage = perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_account_settings"))
+        .await?;
+    if !can_manage {
+        return Ok(unauthorized(&call));
+    }
+
+    let clean_id = strip_json(&raw_id);
+    let sub_id = crate::api::paginate::ruby_to_i(clean_id);
+    let sub = if sub_id == account.id {
+        account.clone()
+    } else {
+        let chain = adb::account_chain(pool, sub_id).await?;
+        if chain.is_empty() || !chain.iter().any(|a| a.id == account.id) {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        chain.into_iter().next().unwrap()
+    };
+
+    if adb::sub_account_has_active_courses(pool, sub.id, sub.is_root()).await? {
+        return Ok(status_json(
+            &call,
+            StatusCode::CONFLICT,
+            json!({ "message": "You can't delete a sub-account that has courses in it." }),
+        ));
+    }
+    if adb::sub_account_has_active_children(pool, sub.id).await? {
+        return Ok(status_json(
+            &call,
+            StatusCode::CONFLICT,
+            json!({ "message": "You can't delete a sub-account that has sub-accounts in it." }),
+        ));
+    }
+    if sub.is_root() {
+        return Ok(status_json(
+            &call,
+            StatusCode::UNAUTHORIZED,
+            json!({ "message": "You can't delete a root_account." }),
+        ));
+    }
+
+    adb::destroy_sub_account(pool, sub.id, call.ctx.clock.now_naive()).await?;
+
+    let mut list = render_accounts_list(&call, &[sub.id], &[], false).await?;
+    let mut res = call.json(list.pop().unwrap_or(Value::Null));
+    // Ensure consistent content-type
+    let _ = res.headers_mut().entry(header::CONTENT_TYPE).or_insert_with(|| {
+        HeaderValue::from_static("application/json; charset=utf-8")
+    });
+    Ok(res)
+}
+
+// ============================================================================
+// YAML & Param helpers
+// ============================================================================
+
+fn parse_settings_entries(raw: Option<&str>) -> Result<Vec<(Yaml, Yaml)>, Fallback> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    let val = yaml::decode(s).map_err(|_| Fallback("account settings yaml decode"))?;
+    match val {
+        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => Ok(entries),
+        Yaml::Nil => Ok(vec![]),
+        _ => Err(Fallback("account settings yaml not a hash")),
+    }
+}
+
+fn find_setting<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
+    entries.iter().find_map(|(k, v)| match k {
+        Yaml::Symbol(s) | Yaml::Str(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+fn set_setting(entries: &mut Vec<(Yaml, Yaml)>, key: &str, value: Yaml) {
+    for (k, v) in entries.iter_mut() {
+        if matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == key) {
+            *v = value;
+            return;
+        }
+    }
+    entries.push((Yaml::Symbol(key.to_string()), value));
+}
+
+fn yaml_to_json(v: &Yaml) -> Result<Value, Fallback> {
+    Ok(match v {
+        Yaml::Nil => Value::Null,
+        Yaml::Bool(b) => Value::Bool(*b),
+        Yaml::Int(n) => (*n).into(),
+        Yaml::Float(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
+        Yaml::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(yaml_to_json(item)?);
+            }
+            Value::Array(out)
+        }
+        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
+            let mut map = Map::new();
+            for (k, val) in entries {
+                let ks = match k {
+                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+                    Yaml::Int(n) => n.to_string(),
+                    _ => return Err(Fallback("non-string yaml map key")),
+                };
+                map.insert(ks, yaml_to_json(val)?);
+            }
+            Value::Object(map)
+        }
+        _ => return Err(Fallback("unsupported yaml value for json")),
+    })
+}
+
+fn param_to_opt_str(p: &Param) -> Option<String> {
+    p.text().map(str::to_string)
+}
+
+fn is_signed_int(s: &str) -> bool {
+    let rest = s
+        .strip_prefix('+')
+        .or_else(|| s.strip_prefix('-'))
+        .unwrap_or(s);
+    !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())
+}

@@ -130,7 +130,7 @@ pub async fn load_notifications_for_accounts(
              LEFT JOIN users u ON u.id = an.user_id \
              WHERE an.workflow_state <> 'deleted' \
                AND an.account_id = ANY($1) \
-               AND (an.domain_specific = FALSE OR COALESCE(a.root_account_id, a.id) = $2) \
+               AND (an.domain_specific = FALSE OR (CASE WHEN a.root_account_id = 0 THEN a.id ELSE a.root_account_id END) = $2) \
              ORDER BY an.start_at DESC",
         )
         .bind(account_ids)
@@ -153,7 +153,7 @@ pub async fn load_notifications_for_accounts(
                AND an.account_id = ANY($1) \
                AND an.start_at <= $3 \
                AND an.end_at >= $4 \
-               AND (an.domain_specific = FALSE OR COALESCE(a.root_account_id, a.id) = $2) \
+               AND (an.domain_specific = FALSE OR (CASE WHEN a.root_account_id = 0 THEN a.id ELSE a.root_account_id END) = $2) \
              ORDER BY an.start_at DESC",
         )
         .bind(account_ids)
@@ -213,7 +213,9 @@ pub async fn user_active_account_roles(
     user_id: i64,
 ) -> Result<Vec<UserAccountRoleRow>, DbError> {
     Ok(sqlx::query_as::<_, UserAccountRoleRow>(
-        "SELECT au.account_id, COALESCE(a.root_account_id, a.id) AS root_account_id, au.role_id \
+        "SELECT au.account_id, \
+                (CASE WHEN a.root_account_id = 0 THEN a.id ELSE a.root_account_id END) AS root_account_id, \
+                au.role_id \
          FROM account_users au \
          JOIN accounts a ON a.id = au.account_id \
          WHERE au.user_id = $1 \
@@ -485,6 +487,52 @@ pub async fn update_user_preferences_yaml(
         .bind(now)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+pub async fn get_user_preference_value(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+) -> Result<Option<String>, DbError> {
+    let val: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT value FROM user_preference_values \
+         WHERE user_id = $1 AND key = $2 AND sub_key IS NULL LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(val.flatten())
+}
+
+pub async fn upsert_user_preference_value(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+    value_yaml: &str,
+) -> Result<(), DbError> {
+    let updated = sqlx::query(
+        "UPDATE user_preference_values SET value = $3 \
+         WHERE user_id = $1 AND key = $2 AND sub_key IS NULL",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(value_yaml)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        sqlx::query(
+            "INSERT INTO user_preference_values (user_id, key, sub_key, value) \
+             VALUES ($1, $2, NULL, $3)",
+        )
+        .bind(user_id)
+        .bind(key)
+        .bind(value_yaml)
+        .execute(pool)
+        .await?;
+    }
     Ok(())
 }
 

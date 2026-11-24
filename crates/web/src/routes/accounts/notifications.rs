@@ -1,0 +1,1170 @@
+//! `AccountNotificationsController` API endpoints:
+//! `user_index`, `user_index_deprecated`, `show`, `show_deprecated`,
+//! `create`, `update`, `user_close_notification`, `user_close_notification_deprecated`.
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_core::id::GlobalId;
+use canvas_core::yaml::{self, Value as YVal};
+use canvas_db::accounts_ext_rows::{self as edb, AccountNotificationRow, NotificationRoleRow};
+use canvas_db::accounts_roles_rows as rdb;
+use canvas_db::accounts_rows::{self as adb, AccountRow};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, UserId};
+use chrono::{DateTime, Datelike, Duration, NaiveDateTime, Utc};
+use serde_json::{Map, Value, json};
+
+use super::{
+    Outcome, Perm, accept_language, english, english_account, param_to_bool, require_user,
+    resolve_account, status_json, strip_json, unauthorized,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+
+const VALID_SERVICES: &[&str] = &["account_survey_notifications"];
+
+pub async fn user_index(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    api::serve(app, req, move |call| user_index_inner(call, account_id, None, al)).await
+}
+
+pub async fn user_index_deprecated(
+    State(app): State<AppState>,
+    Path((account_id, user_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    api::serve(app, req, move |call| {
+        user_index_inner(call, account_id, Some(user_id), al)
+    })
+    .await
+}
+
+pub async fn show(
+    State(app): State<AppState>,
+    Path((_account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    api::serve(app, req, move |call| show_inner(call, None, id, al)).await
+}
+
+pub async fn show_deprecated(
+    State(app): State<AppState>,
+    Path((_account_id, user_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    api::serve(app, req, move |call| show_inner(call, Some(user_id), id, al)).await
+}
+
+pub async fn create(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    api::serve_json(app, req, move |call| create_inner(call, account_id, al)).await
+}
+
+pub async fn update(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    api::serve_json(app, req, move |call| update_inner(call, account_id, id, al)).await
+}
+
+pub async fn user_close_notification(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    api::serve(app, req, move |call| user_close_inner(call, account_id, None, id, al)).await
+}
+
+pub async fn user_close_notification_deprecated(
+    State(app): State<AppState>,
+    Path((account_id, user_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    api::serve(app, req, move |call| {
+        user_close_inner(call, account_id, Some(user_id), id, al)
+    })
+    .await
+}
+
+async fn user_index_inner(
+    call: Call,
+    account_id: String,
+    user_id_param: Option<String>,
+    al: Option<String>,
+) -> Outcome {
+    english(&call, al.as_deref()).await?;
+
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    if let Some(uid_raw) = user_id_param {
+        if let Some(resp) = check_user_param(&call, &uid_raw, me)? {
+            return Ok(resp);
+        }
+    }
+
+    let include_near_past = param_to_bool(call.params.value("include_past"))?;
+    let show_is_closed = param_to_bool(call.params.value("show_is_closed"))?;
+    let include_all = param_to_bool(call.params.value("include_all"))?;
+    let pool = call.ctx.app.db.default_pool();
+
+    let (notifications, display_author) = if include_all {
+        let account = match resolve_account(&call, &account_id).await? {
+            Ok(a) => a,
+            Err(r) => return Ok(r),
+        };
+        english_account(&call, account.id).await?;
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            accounts: vec![AccountId(account.id), AccountId(account.resolved_root_account_id())],
+            ..Default::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        if !perm
+            .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_alerts"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        let list = notifications_for_account(&call, &account, None, false, true).await?;
+        (list, true)
+    } else {
+        let domain_root = adb::find_account(pool, call.ctx.domain_root_account.id)
+            .await?
+            .ok_or(Fallback("missing domain root account"))?;
+        let list =
+            notifications_for_user_and_account(&call, me, &domain_root, include_near_past).await?;
+        (list, false)
+    };
+
+    let notif_ids: Vec<i64> = notifications.iter().map(|n| n.id).collect();
+    let role_rows = edb::load_notification_roles(pool, &notif_ids).await?;
+    let mut roles_by_notif: HashMap<i64, Vec<NotificationRoleRow>> = HashMap::new();
+    for r in role_rows {
+        roles_by_notif.entry(r.account_notification_id).or_default().push(r);
+    }
+
+    let closed_ids: HashSet<i64> = if show_is_closed {
+        load_closed_notification_ids(pool, me).await?.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut out = Vec::with_capacity(notifications.len());
+    for n in &notifications {
+        let roles = roles_by_notif.get(&n.id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut obj = notification_json(n, roles, display_author);
+        if show_is_closed {
+            obj.insert("closed".into(), closed_ids.contains(&n.id).into());
+        }
+        out.push(Value::Object(obj));
+    }
+
+    Ok(call.json(Value::Array(out)))
+}
+
+async fn show_inner(
+    call: Call,
+    user_id_param: Option<String>,
+    id_raw: String,
+    al: Option<String>,
+) -> Outcome {
+    english(&call, al.as_deref()).await?;
+
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    if let Some(uid_raw) = user_id_param {
+        if let Some(resp) = check_user_param(&call, &uid_raw, me)? {
+            return Ok(resp);
+        }
+    }
+    let Some(nid) = GlobalId::parse(strip_json(&id_raw)).map(|g| g.0) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = adb::find_account(pool, call.ctx.domain_root_account.id)
+        .await?
+        .ok_or(Fallback("missing domain root account"))?;
+    let notifications = notifications_for_user_and_account(&call, me, &domain_root, false).await?;
+
+    let Some(target) = edb::find_active_notification(pool, nid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if !notifications.iter().any(|n| n.id == target.id) {
+        return Ok(unauthorized(&call));
+    }
+    let roles = edb::load_notification_roles(pool, &[target.id]).await?;
+    Ok(call.json(Value::Object(notification_json(&target, &roles, false))))
+}
+
+async fn create_inner(call: Call, account_id: String, al: Option<String>) -> Outcome {
+    english(&call, al.as_deref()).await?;
+
+    let account = match resolve_account(&call, &account_id).await? {
+        Ok(a) => a,
+        Err(r) => return Ok(r),
+    };
+    english_account(&call, account.id).await?;
+
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id), AccountId(account.resolved_root_account_id())],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    if !perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_alerts"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(Param::Hash(an_map)) = call.params.value("account_notification") else {
+        return Err(Fallback("missing account_notification param"));
+    };
+
+    let subject = an_map.get("subject").and_then(Param::text).unwrap_or("").to_string();
+    let message = an_map.get("message").and_then(Param::text).unwrap_or("").to_string();
+    if message_needs_html_processing(&message) {
+        return Err(Fallback("account_notification html sanitization"));
+    }
+    let icon = an_map
+        .get("icon")
+        .and_then(Param::text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("warning")
+        .to_string();
+    let start_at = parse_datetime_opt(an_map.get("start_at").and_then(Param::text))?;
+    let end_at = parse_datetime_opt(an_map.get("end_at").and_then(Param::text))?;
+    let required_account_service = an_map
+        .get("required_account_service")
+        .and_then(Param::text)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let months_in_display_cycle = parse_opt_i32(an_map.get("months_in_display_cycle"))?;
+    let domain_specific = param_to_bool(an_map.get("domain_specific"))?;
+    let send_message = param_to_bool(an_map.get("send_message"))?;
+
+    let is_site_admin = perm.ask(|p| p.site_admin() == AccountId(account.id)).await?;
+    let mut errors: Map<String, Value> = Map::new();
+    validate_notification(
+        &subject,
+        &message,
+        start_at,
+        end_at,
+        required_account_service.as_deref(),
+        months_in_display_cycle,
+        send_message,
+        is_site_admin,
+        &mut errors,
+    );
+    if !errors.is_empty() {
+        return Ok(status_json(&call, StatusCode::BAD_REQUEST, json!({ "errors": Value::Object(errors) })));
+    }
+    let start_at = start_at.unwrap();
+    let end_at = end_at.unwrap();
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    if send_message {
+        return Err(Fallback("account_notification send_message broadcast job"));
+    }
+    if start_at > now {
+        return Err(Fallback("future account_notification delayed create_alert job"));
+    }
+    if edb::has_observer_alert_thresholds_for_announcement(pool, account.id).await? {
+        return Err(Fallback("account_notification observer alerts"));
+    }
+
+    let role_ids =
+        resolve_notification_roles(pool, &account, call.params.value("account_notification_roles"))
+            .await?;
+    let created = edb::insert_notification(
+        pool,
+        &edb::CreateNotificationArgs {
+            account_id: account.id,
+            user_id: me,
+            subject,
+            message,
+            icon,
+            start_at,
+            end_at,
+            required_account_service,
+            months_in_display_cycle,
+            domain_specific,
+            send_message,
+        },
+        &role_ids,
+        now,
+    )
+    .await?;
+
+    let roles = edb::load_notification_roles(pool, &[created.id]).await?;
+    Ok(call.json(Value::Object(notification_json(&created, &roles, false))))
+}
+
+async fn update_inner(
+    call: Call,
+    account_id: String,
+    id_raw: String,
+    al: Option<String>,
+) -> Outcome {
+    english(&call, al.as_deref()).await?;
+
+    let account = match resolve_account(&call, &account_id).await? {
+        Ok(a) => a,
+        Err(r) => return Ok(r),
+    };
+    english_account(&call, account.id).await?;
+
+    if let Some(r) = require_user(&call)? {
+        return Ok(r);
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id), AccountId(account.resolved_root_account_id())],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    if !perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_alerts"))
+        .await?
+    {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(nid) = GlobalId::parse(strip_json(&id_raw)).map(|g| g.0) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(existing) = edb::find_account_notification(pool, account.id, nid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(Param::Hash(an_map)) = call.params.value("account_notification") else {
+        return Err(Fallback("missing account_notification param"));
+    };
+
+    let subject = match an_map.get("subject") {
+        Some(p) => p.text().unwrap_or("").to_string(),
+        None => existing.subject.clone().unwrap_or_default(),
+    };
+    let message = match an_map.get("message") {
+        Some(p) => {
+            let m = p.text().unwrap_or("").to_string();
+            if message_needs_html_processing(&m) {
+                return Err(Fallback("account_notification html sanitization"));
+            }
+            m
+        }
+        None => existing.message.clone().unwrap_or_default(),
+    };
+    let icon = match an_map.get("icon") {
+        Some(p) => p.text().unwrap_or("").to_string(),
+        None => existing.icon.clone().unwrap_or_else(|| "warning".into()),
+    };
+    let start_at = match an_map.get("start_at") {
+        Some(p) => parse_datetime_opt(p.text())?,
+        None => Some(existing.start_at),
+    };
+    let end_at = match an_map.get("end_at") {
+        Some(p) => parse_datetime_opt(p.text())?,
+        None => Some(existing.end_at),
+    };
+    let required_account_service = match an_map.get("required_account_service") {
+        Some(p) => p.text().filter(|s| !s.is_empty()).map(str::to_string),
+        None => existing.required_account_service.clone(),
+    };
+    let months_in_display_cycle = match an_map.get("months_in_display_cycle") {
+        Some(p) => parse_opt_i32(Some(p))?,
+        None => existing.months_in_display_cycle,
+    };
+    let domain_specific = match an_map.get("domain_specific") {
+        Some(p) => param_to_bool(Some(p))?,
+        None => existing.domain_specific,
+    };
+    let send_message = match an_map.get("send_message") {
+        Some(p) => param_to_bool(Some(p))?,
+        None => existing.send_message,
+    };
+    let messages_sent_at = if an_map.get("send_message").is_some() && send_message {
+        None
+    } else {
+        existing.messages_sent_at
+    };
+
+    let is_site_admin = perm.ask(|p| p.site_admin() == AccountId(account.id)).await?;
+    let mut errors: Map<String, Value> = Map::new();
+    validate_notification(
+        &subject,
+        &message,
+        start_at,
+        end_at,
+        required_account_service.as_deref(),
+        months_in_display_cycle,
+        send_message,
+        is_site_admin,
+        &mut errors,
+    );
+    if !errors.is_empty() {
+        return Ok(status_json(&call, StatusCode::BAD_REQUEST, json!({ "errors": Value::Object(errors) })));
+    }
+    let start_at = start_at.unwrap();
+    let end_at = end_at.unwrap();
+
+    let now = call.ctx.clock.now_naive();
+    if send_message && messages_sent_at.is_none() {
+        return Err(Fallback("account_notification send_message broadcast job"));
+    }
+    if start_at > now {
+        return Err(Fallback("future account_notification delayed create_alert job"));
+    }
+    if edb::has_observer_alert_thresholds_for_announcement(pool, account.id).await? {
+        return Err(Fallback("account_notification observer alerts"));
+    }
+
+    let existing_roles = edb::load_notification_roles(pool, &[existing.id]).await?;
+    let existing_rids: Vec<Option<i64>> = existing_roles.iter().map(|r| r.role_id).collect();
+    let requested_rids =
+        resolve_notification_roles(pool, &account, call.params.value("account_notification_roles"))
+            .await?;
+
+    let new_rids: Vec<Option<i64>> = requested_rids
+        .iter()
+        .copied()
+        .filter(|r| !existing_rids.contains(r))
+        .collect();
+    let remove_rids: Vec<Option<i64>> = existing_rids
+        .iter()
+        .copied()
+        .filter(|r| !requested_rids.contains(r))
+        .collect();
+
+    let updated = edb::update_notification(
+        pool,
+        &edb::UpdateNotificationArgs {
+            id: existing.id,
+            account_id: account.id,
+            subject,
+            message,
+            icon,
+            start_at,
+            end_at,
+            required_account_service,
+            months_in_display_cycle,
+            domain_specific,
+            send_message,
+            messages_sent_at,
+        },
+        &new_rids,
+        &remove_rids,
+        now,
+    )
+    .await?;
+
+    let roles = edb::load_notification_roles(pool, &[updated.id]).await?;
+    Ok(call.json(Value::Object(notification_json(&updated, &roles, false))))
+}
+
+async fn user_close_inner(
+    call: Call,
+    account_id: String,
+    user_id_param: Option<String>,
+    id_raw: String,
+    al: Option<String>,
+) -> Outcome {
+    english(&call, al.as_deref()).await?;
+
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    if let Some(uid_raw) = user_id_param {
+        if let Some(resp) = check_user_param(&call, &uid_raw, me)? {
+            return Ok(resp);
+        }
+    }
+    let Some(nid) = GlobalId::parse(strip_json(&id_raw)).map(|g| g.0) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(notif) = edb::find_active_notification(pool, nid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let roles = edb::load_notification_roles(pool, &[notif.id]).await?;
+    let remove = param_to_bool(call.params.value("remove"))?;
+    let now = call.ctx.clock.now_naive();
+
+    if remove {
+        let account = match resolve_account(&call, &account_id).await? {
+            Ok(a) => a,
+            Err(r) => return Ok(r),
+        };
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            accounts: vec![AccountId(account.id), AccountId(account.resolved_root_account_id())],
+            ..Default::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        if !perm
+            .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_alerts"))
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        edb::soft_delete_notification(pool, notif.id, notif.account_id, now).await?;
+    } else {
+        add_closed_notification_id(pool, me, notif.id, now).await?;
+    }
+
+    Ok(call.json(Value::Object(notification_json(&notif, &roles, false))))
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+fn check_user_param(call: &Call, raw: &str, me: i64) -> Result<Option<Response>, Fallback> {
+    let raw = strip_json(raw);
+    if raw == "self" {
+        return Ok(None);
+    }
+    let Some(gid) = GlobalId::parse(raw) else {
+        return Ok(Some(call.error(ApiError::NotFound)));
+    };
+    if gid.0 != me {
+        return Ok(Some(call.error(ApiError::NotFound)));
+    }
+    Ok(None)
+}
+
+fn message_needs_html_processing(msg: &str) -> bool {
+    msg.contains('<') || msg.contains('&')
+}
+
+fn parse_datetime_opt(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Ok(Some(dt.with_timezone(&Utc).naive_utc()));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Ok(Some(dt));
+    }
+    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Ok(Some(dt));
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(Some(d.and_hms_opt(0, 0, 0).unwrap()));
+    }
+    Err(Fallback("unrecognized account_notification datetime"))
+}
+
+fn parse_opt_i32(p: Option<&Param>) -> Result<Option<i32>, Fallback> {
+    let Some(p) = p else {
+        return Ok(None);
+    };
+    if matches!(p, Param::Null) {
+        return Ok(None);
+    }
+    let Some(t) = p.text().map(str::trim) else {
+        return Err(Fallback("non-scalar months_in_display_cycle"));
+    };
+    if t.is_empty() {
+        return Ok(None);
+    }
+    t.parse::<i32>()
+        .map(Some)
+        .map_err(|_| Fallback("non-integer months_in_display_cycle"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_notification(
+    subject: &str,
+    message: &str,
+    start_at: Option<NaiveDateTime>,
+    end_at: Option<NaiveDateTime>,
+    required_service: Option<&str>,
+    months: Option<i32>,
+    send_message: bool,
+    is_site_admin: bool,
+    errors: &mut Map<String, Value>,
+) {
+    let mut add = |field: &str, err_type: &str, msg: &str| {
+        let arr = errors
+            .entry(field.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(v) = arr {
+            v.push(json!({ "attribute": field, "type": err_type, "message": msg }));
+        }
+    };
+    if start_at.is_none() {
+        add("start_at", "blank", "can't be blank");
+    }
+    if end_at.is_none() {
+        add("end_at", "blank", "can't be blank");
+    }
+    if subject.trim().is_empty() {
+        add("subject", "blank", "can't be blank");
+    } else if subject.chars().count() > 255 {
+        add("subject", "too_long", "is too long (maximum is 255 characters)");
+    }
+    if message.trim().is_empty() {
+        add("message", "blank", "can't be blank");
+    }
+    if let (Some(s), Some(e)) = (start_at, end_at) {
+        if e < s {
+            add("end_at", "Account notification end time precedes start time", "Account notification end time precedes start time");
+        }
+    }
+    if send_message && is_site_admin {
+        add("send_message", "Cannot send messages for site admin accounts", "Cannot send messages for site admin accounts");
+    }
+    if let Some(svc) = required_service {
+        if !VALID_SERVICES.contains(&svc) {
+            add("required_account_service", "inclusion", "is not included in the list");
+        }
+    }
+    if let Some(m) = months {
+        if !(1..=48).contains(&m) {
+            add("months_in_display_cycle", "inclusion", "is not included in the list");
+        }
+    }
+}
+
+async fn resolve_notification_roles(
+    pool: &canvas_db::PgPool,
+    account: &AccountRow,
+    param: Option<&Param>,
+) -> Result<Vec<Option<i64>>, Fallback> {
+    let Some(param) = param else {
+        return Ok(Vec::new());
+    };
+    let items: Vec<Option<String>> = match param {
+        Param::List(list) => list
+            .iter()
+            .map(|p| match p {
+                Param::Null => None,
+                other => other.text().map(str::to_string),
+            })
+            .collect(),
+        Param::Null => return Ok(Vec::new()),
+        other => vec![other.text().map(str::to_string)],
+    };
+
+    let root_id = account.resolved_root_account_id();
+    let chain_ids: Vec<i64> = adb::account_chain(pool, account.id)
+        .await?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    let built_ins = rdb::built_in_roles(pool, root_id).await?;
+
+    let mut out: Vec<Option<i64>> = Vec::new();
+    for item in items {
+        let Some(raw) = item else {
+            if !out.contains(&None) {
+                out.push(None);
+            }
+            continue;
+        };
+        if raw == "NilEnrollment" {
+            if !out.contains(&None) {
+                out.push(None);
+            }
+            continue;
+        }
+        let mut found: Option<rdb::RoleRow> = None;
+        if let Some(gid) = GlobalId::parse(&raw) {
+            if let Some(r) = rdb::find_role_by_id(pool, gid.0).await? {
+                if r.workflow_state != "deleted"
+                    && (r.is_built_in() || r.account_id.is_some_and(|a| chain_ids.contains(&a)))
+                {
+                    found = Some(r);
+                }
+            }
+        }
+        if found.is_none() {
+            if let Some(b) = built_ins.iter().find(|r| r.name == raw) {
+                found = Some(b.clone());
+            } else {
+                let custom = rdb::find_custom_roles_by_name(pool, &chain_ids, &raw).await?;
+                found = custom.into_iter().find(|r| r.workflow_state == "active");
+            }
+        }
+        if let Some(r) = found {
+            let target_id = if r.is_built_in() && r.root_account_id != root_id {
+                built_ins
+                    .iter()
+                    .find(|b| b.name == r.name)
+                    .map(|b| b.id)
+                    .unwrap_or(r.id)
+            } else {
+                r.id
+            };
+            if !out.contains(&Some(target_id)) {
+                out.push(Some(target_id));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn notifications_for_account(
+    call: &Call,
+    root_account: &AccountRow,
+    all_visible_account_ids: Option<&[i64]>,
+    include_near_past: bool,
+    include_all: bool,
+) -> Result<Vec<AccountNotificationRow>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|s| s.id);
+
+    let mut account_ids: Vec<i64> = adb::account_chain(pool, root_account.id)
+        .await?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    if let Some(sa) = site_admin {
+        if !account_ids.contains(&sa) {
+            account_ids.push(sa);
+        }
+    }
+    if let Some(extra) = all_visible_account_ids {
+        for &id in extra {
+            if !account_ids.contains(&id) {
+                account_ids.push(id);
+            }
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let start_at_max = if include_near_past {
+        now
+    } else {
+        now.date().and_hms_opt(23, 59, 59).unwrap()
+    };
+    let end_at_min = if include_near_past {
+        (now - Duration::days(125)).date().and_hms_opt(0, 0, 0).unwrap()
+    } else {
+        now.date().and_hms_opt(0, 0, 0).unwrap()
+    };
+
+    let mut rows = edb::load_notifications_for_accounts(
+        pool,
+        &account_ids,
+        root_account.resolved_root_account_id(),
+        include_all,
+        start_at_max,
+        end_at_min,
+    )
+    .await?;
+
+    let allowed_services = parse_allowed_services(root_account.allowed_services.as_deref());
+    rows.retain(|n| match &n.required_account_service {
+        None => true,
+        Some(svc) => allowed_services.contains(svc),
+    });
+
+    if !include_near_past && !include_all {
+        rows.retain(|n| now >= n.start_at && now <= n.end_at);
+    } else if include_near_past && !include_all {
+        let four_months_ago = subtract_months(now, 4);
+        rows.retain(|n| {
+            n.start_at <= now && n.end_at >= four_months_ago.date().and_hms_opt(0, 0, 0).unwrap()
+        });
+    }
+
+    Ok(rows)
+}
+
+async fn notifications_for_user_and_account(
+    call: &Call,
+    user_id: i64,
+    root_account: &AccountRow,
+    include_near_past: bool,
+) -> Result<Vec<AccountNotificationRow>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|s| s.id);
+    let is_site_admin = site_admin_id == Some(root_account.id);
+
+    let enrollments = edb::user_active_or_pending_enrollment_contexts(pool, user_id).await?;
+    let account_users = edb::user_active_account_roles(pool, user_id).await?;
+
+    let mut current = if is_site_admin {
+        notifications_for_account(call, root_account, None, include_near_past, false).await?
+    } else {
+        let mut seed_ids: Vec<i64> = Vec::new();
+        for e in &enrollments {
+            if !seed_ids.contains(&e.course_account_id) {
+                seed_ids.push(e.course_account_id);
+            }
+            if !seed_ids.contains(&e.course_root_account_id) {
+                seed_ids.push(e.course_root_account_id);
+            }
+        }
+        for au in &account_users {
+            if !seed_ids.contains(&au.account_id) {
+                seed_ids.push(au.account_id);
+            }
+        }
+        let mut all_visible: Vec<i64> = Vec::new();
+        for sid in seed_ids {
+            for a in adb::account_chain(pool, sid).await? {
+                if !all_visible.contains(&a.id) {
+                    all_visible.push(a.id);
+                }
+            }
+        }
+        notifications_for_account(call, root_account, Some(&all_visible), include_near_past, false)
+            .await?
+    };
+
+    if current.is_empty() {
+        return Ok(current);
+    }
+
+    let notif_ids: Vec<i64> = current.iter().map(|n| n.id).collect();
+    let role_rows = edb::load_notification_roles(pool, &notif_ids).await?;
+    let mut roles_by_notif: HashMap<i64, Vec<NotificationRoleRow>> = HashMap::new();
+    for r in role_rows {
+        roles_by_notif.entry(r.account_notification_id).or_default().push(r);
+    }
+
+    let mut all_role_ids: Vec<i64> = enrollments.iter().map(|e| e.role_id).collect();
+    all_role_ids.extend(account_users.iter().map(|au| au.role_id));
+    all_role_ids.sort_unstable();
+    all_role_ids.dedup();
+    let role_map: HashMap<i64, edb::SimpleRoleRow> =
+        edb::find_simple_roles_by_ids(pool, &all_role_ids)
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+
+    let mut sub_account_cache: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut filtered = Vec::with_capacity(current.len());
+    for ann in current {
+        if ann.months_in_display_cycle.is_some() {
+            return Err(Fallback("account_notification months_in_display_cycle"));
+        }
+        let ann_roles = roles_by_notif.get(&ann.id).map(Vec::as_slice).unwrap_or(&[]);
+        if !ann_roles.is_empty() {
+            let ann_is_site_admin = site_admin_id == Some(ann.account_id);
+            let ann_is_root = ann.account_root_account_id.is_none_or(|id| id == 0);
+            let ann_root = match ann.account_root_account_id {
+                Some(r) if r != 0 => r,
+                _ => ann.account_id,
+            };
+
+            let sub_set = if !ann_is_root {
+                if let Some(s) = sub_account_cache.get(&ann.account_id) {
+                    Some(s.clone())
+                } else {
+                    let mut subs = adb::all_sub_accounts_recursive_ids(pool, ann.account_id).await?;
+                    subs.push(ann.account_id);
+                    let set: HashSet<i64> = subs.into_iter().collect();
+                    sub_account_cache.insert(ann.account_id, set.clone());
+                    Some(set)
+                }
+            } else {
+                None
+            };
+
+            let mut user_match_keys: HashSet<Option<String>> = HashSet::new();
+            let mut has_any_enrollment = false;
+            for e in &enrollments {
+                let in_scope = if ann_is_site_admin {
+                    true
+                } else if ann_is_root {
+                    e.course_root_account_id == ann_root
+                } else {
+                    e.course_root_account_id == ann_root
+                        && sub_set.as_ref().is_some_and(|s| s.contains(&e.course_account_id))
+                };
+                if in_scope {
+                    has_any_enrollment = true;
+                    if let Some(r) = role_map.get(&e.role_id) {
+                        user_match_keys.insert(Some(simple_role_match_key(r)));
+                    }
+                }
+            }
+            if !has_any_enrollment {
+                user_match_keys.insert(None);
+            }
+            for au in &account_users {
+                if ann_is_site_admin || au.root_account_id == ann_root {
+                    if let Some(r) = role_map.get(&au.role_id) {
+                        user_match_keys.insert(Some(simple_role_match_key(r)));
+                    }
+                }
+            }
+
+            let matched = ann_roles.iter().any(|ar| {
+                let key = match (ar.role_id, &ar.role_name) {
+                    (None, _) => None,
+                    (Some(_), Some(name)) if is_built_in_role_name(name) => {
+                        Some(format!("builtin:{name}"))
+                    }
+                    (Some(rid), _) => Some(format!("id:{rid}")),
+                };
+                user_match_keys.contains(&key)
+            });
+            if !matched {
+                continue;
+            }
+        }
+        filtered.push(ann);
+    }
+    current = filtered;
+
+    if !include_near_past {
+        let closed = load_closed_notification_ids(pool, user_id).await?;
+        if !closed.is_empty() {
+            let current_ids: HashSet<i64> = current.iter().map(|n| n.id).collect();
+            let stale = closed.iter().any(|id| !current_ids.contains(id));
+            if stale {
+                let kept: Vec<i64> = closed
+                    .iter()
+                    .copied()
+                    .filter(|id| current_ids.contains(id))
+                    .collect();
+                save_closed_notification_ids(pool, user_id, &kept, call.ctx.clock.now_naive())
+                    .await?;
+            }
+            let closed_set: HashSet<i64> = closed.into_iter().collect();
+            current.retain(|n| !closed_set.contains(&n.id));
+        }
+    }
+
+    if current
+        .iter()
+        .any(|a| a.required_account_service.as_deref() == Some("account_survey_notifications"))
+    {
+        let include_students = root_account
+            .settings
+            .as_deref()
+            .and_then(|s| yaml::decode(s).ok())
+            .and_then(|v| {
+                v.get("include_students_in_global_survey")
+                    .and_then(|inner| inner.get("value"))
+                    .and_then(YVal::as_bool)
+            })
+            .unwrap_or(false);
+        if !include_students {
+            let mut types: Vec<&str> = enrollments.iter().map(|e| e.enrollment_type.as_str()).collect();
+            types.sort_unstable();
+            types.dedup();
+            if types == ["StudentEnrollment"] {
+                current.retain(|a| {
+                    a.required_account_service.as_deref() != Some("account_survey_notifications")
+                });
+            }
+        }
+    }
+
+    current.sort_by(|a, b| a.end_at.cmp(&b.end_at));
+    current.reverse();
+    Ok(current)
+}
+
+fn simple_role_match_key(r: &edb::SimpleRoleRow) -> String {
+    if r.workflow_state == "built_in" {
+        format!("builtin:{}", r.name)
+    } else {
+        format!("id:{}", r.id)
+    }
+}
+
+fn is_built_in_role_name(name: &str) -> bool {
+    matches!(
+        name,
+        "AccountAdmin"
+            | "StudentEnrollment"
+            | "TeacherEnrollment"
+            | "TaEnrollment"
+            | "ObserverEnrollment"
+            | "DesignerEnrollment"
+            | "StudentViewEnrollment"
+            | "RootAccountAdmin"
+    )
+}
+
+fn parse_allowed_services(raw: Option<&str>) -> HashSet<String> {
+    let mut out = HashSet::new();
+    let Some(s) = raw else { return out };
+    for part in s.split(',') {
+        let trimmed = part.trim().trim_start_matches('+').trim_start_matches('-');
+        if !trimmed.is_empty() && !part.trim().starts_with('-') {
+            out.insert(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn subtract_months(dt: NaiveDateTime, months: u32) -> NaiveDateTime {
+    let total_months = dt.year() * 12 + (dt.month() as i32 - 1) - months as i32;
+    let y = total_months.div_euclid(12);
+    let m = (total_months.rem_euclid(12) + 1) as u32;
+    let d = dt.day().min(28);
+    chrono::NaiveDate::from_ymd_opt(y, m, d)
+        .unwrap()
+        .and_time(dt.time())
+}
+
+async fn load_closed_notification_ids(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+) -> Result<Vec<i64>, Fallback> {
+    let Some(raw) = edb::user_preferences_yaml(pool, user_id).await? else {
+        return Ok(Vec::new());
+    };
+    let parsed = yaml::decode(&raw).map_err(|_| Fallback("unparseable user preferences yaml"))?;
+    let Some(val) = parsed.get("closed_notifications") else {
+        return Ok(Vec::new());
+    };
+    if matches!(val, YVal::Symbol(s) | YVal::Str(s) if s == "external") {
+        let Some(ext_raw) = edb::get_user_preference_value(pool, user_id, "closed_notifications").await? else {
+            return Ok(Vec::new());
+        };
+        let ext_val = yaml::decode(&ext_raw).map_err(|_| Fallback("unparseable user_preference_value yaml"))?;
+        let Some(items) = ext_val.as_array() else {
+            return Ok(Vec::new());
+        };
+        return Ok(items.iter().filter_map(YVal::as_i64).collect());
+    }
+    let Some(items) = val.as_array() else {
+        return Ok(Vec::new());
+    };
+    Ok(items.iter().filter_map(YVal::as_i64).collect())
+}
+
+async fn add_closed_notification_id(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    notification_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mut ids = load_closed_notification_ids(pool, user_id).await?;
+    if !ids.contains(&notification_id) {
+        ids.push(notification_id);
+        save_closed_notification_ids(pool, user_id, &ids, now).await?;
+    }
+    Ok(())
+}
+
+async fn save_closed_notification_ids(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let raw = edb::user_preferences_yaml(pool, user_id).await?;
+    let mut pairs: Vec<(YVal, YVal)> = match raw {
+        Some(s) if !s.trim().is_empty() => match yaml::decode(&s) {
+            Ok(YVal::Hash(h)) | Ok(YVal::HashWithIndifferentAccess(h)) => h,
+            _ => return Err(Fallback("unparseable user preferences yaml")),
+        },
+        _ => Vec::new(),
+    };
+    let seq = YVal::Array(ids.iter().map(|&id| YVal::Int(id)).collect());
+    let pref_val = if ids.is_empty() {
+        seq
+    } else {
+        let ext_yaml = yaml::encode(&seq);
+        edb::upsert_user_preference_value(pool, user_id, "closed_notifications", &ext_yaml).await?;
+        YVal::Symbol("external".into())
+    };
+    let key = YVal::Symbol("closed_notifications".into());
+    if let Some(pos) = pairs.iter().position(|(k, _)| {
+        matches!(k, YVal::Symbol(s) | YVal::Str(s) if s == "closed_notifications")
+    }) {
+        pairs[pos].1 = pref_val;
+    } else {
+        pairs.push((key, pref_val));
+    }
+    let dumped = yaml::encode(&YVal::Hash(pairs));
+    edb::update_user_preferences_yaml(pool, user_id, &dumped, now).await?;
+    Ok(())
+}
+
+fn notification_json(
+    n: &AccountNotificationRow,
+    roles: &[NotificationRoleRow],
+    display_author: bool,
+) -> Map<String, Value> {
+    let mut obj = Map::new();
+    obj.insert("id".into(), n.id.into());
+    obj.insert(
+        "subject".into(),
+        n.subject.as_deref().map(Value::from).unwrap_or(Value::Null),
+    );
+    obj.insert("start_at".into(), format_iso8601(n.start_at).into());
+    obj.insert("end_at".into(), format_iso8601(n.end_at).into());
+    obj.insert(
+        "icon".into(),
+        n.icon.as_deref().map(Value::from).unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "message".into(),
+        n.message.as_deref().map(Value::from).unwrap_or(Value::Null),
+    );
+    let role_ids: Vec<Value> = roles
+        .iter()
+        .map(|r| r.role_id.map(Value::from).unwrap_or(Value::Null))
+        .collect();
+    let role_names: Vec<Value> = roles
+        .iter()
+        .map(|r| {
+            let name = match (r.role_id, r.role_name.as_deref()) {
+                (Some(_), Some(nm)) => nm,
+                _ => "NilEnrollment",
+            };
+            Value::String(name.to_string())
+        })
+        .collect();
+    obj.insert("role_ids".into(), Value::Array(role_ids));
+    obj.insert("roles".into(), Value::Array(role_names));
+    if display_author {
+        let name = n
+            .author_short_name
+            .as_deref()
+            .or(n.author_name.as_deref())
+            .unwrap_or("");
+        obj.insert("author".into(), json!({ "id": n.user_id, "name": name }));
+    } else {
+        obj.insert("author".into(), Value::Null);
+    }
+    obj
+}
+
+fn format_iso8601(dt: NaiveDateTime) -> String {
+    dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
