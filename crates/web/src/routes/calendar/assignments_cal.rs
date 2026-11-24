@@ -209,10 +209,10 @@ pub(crate) async fn render_assignment_events_for_user(
     let courses_map: HashMap<i64, CourseCalRow> =
         courses_vec.iter().cloned().map(|c| (c.id, c)).collect();
 
-    // Determine which courses have `discussion_checkpoints` enabled.
+    // Determine which courses have `discussion_checkpoints` enabled (`applies_to: Account`).
     let mut checkpoint_courses: Vec<i64> = Vec::new();
     for c in &courses_vec {
-        if course_flag(&flag_env, c.id, "discussion_checkpoints").await? {
+        if account_flag(&flag_env, c.account_id, "discussion_checkpoints").await? {
             checkpoint_courses.push(c.id);
         }
     }
