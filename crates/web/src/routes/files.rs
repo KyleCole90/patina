@@ -130,7 +130,8 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(folder_show)
                     .put(folder_update)
-                    .delete(folder_api_destroy),
+                    .delete(folder_api_destroy)
+                    .post(folder_method_override),
             ),
         )
         .route(
@@ -196,7 +197,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/groups/{group_id}/files",
-            ported(get(group_files_index)),
+            ported(get(group_files_index).post(group_create_file)),
         )
         .route(
             "/api/v1/users/{user_id}/files",
@@ -227,8 +228,23 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(files_api_show)
                     .put(files_api_update)
-                    .delete(files_destroy),
+                    .delete(files_destroy)
+                    .post(files_api_method_override),
             ),
+        )
+        // ---- Course Files HTML (files#index / files#react_files) ----
+        .route("/courses/{course_id}/files", ported(get(course_files_html)))
+        .route(
+            "/courses/{course_id}/files/folder",
+            ported(get(course_files_html)),
+        )
+        .route(
+            "/courses/{course_id}/files/folder/{*full_path}",
+            ported(get(course_files_html_path)),
+        )
+        .route(
+            "/courses/{course_id}/files/search",
+            ported(get(course_files_html)),
         )
         // ---- Local Upload & Downloads ----
         .route("/files_api", ported(post(files_api_upload)))
@@ -1861,12 +1877,31 @@ async fn folder_create_action(
     render_single_folder(&call, created_id, None).await
 }
 
-async fn folder_update(
+async fn folder_method_override(
     State(app): State<AppState>,
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
     api::serve_json(app, req, |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        match method.as_deref() {
+            Some("put") | Some("patch") => folder_update_inner(call, raw_id).await,
+            Some("delete") => folder_api_destroy_inner(call, raw_id).await,
+            _ => Err(Fallback("POST without _method override")),
+        }
+    })
+    .await
+}
+
+async fn folder_update(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| folder_update_inner(call, raw_id)).await
+}
+
+async fn folder_update_inner(call: Call, raw_id: String) -> Outcome {
         if let Some(r) = require_user(&call)? {
             return Ok(r);
         }
@@ -2020,8 +2055,6 @@ async fn folder_update(
             fdb::update_subfolder_full_names(pool, folder.id, &full_name, now).await?;
         }
         render_single_folder(&call, folder.id, None).await
-    })
-    .await
 }
 
 async fn folder_api_destroy(
@@ -2029,7 +2062,10 @@ async fn folder_api_destroy(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| async move {
+    api::serve(app, req, |call| folder_api_destroy_inner(call, raw_id)).await
+}
+
+async fn folder_api_destroy_inner(call: Call, raw_id: String) -> Outcome {
         if let Some(r) = require_user(&call)? {
             return Ok(r);
         }
@@ -2076,8 +2112,6 @@ async fn folder_api_destroy(
         let now = call.ctx.clock.now_naive();
         fdb::soft_delete_folder_tree(pool, folder.id, now).await?;
         render_single_folder(&call, folder.id, None).await
-    })
-    .await
 }
 
 async fn folder_create_file(
@@ -2882,12 +2916,31 @@ async fn file_show_action(
     .await
 }
 
-async fn files_api_update(
+async fn files_api_method_override(
     State(app): State<AppState>,
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
     api::serve_json(app, req, |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        match method.as_deref() {
+            Some("put") | Some("patch") => files_api_update_inner(call, raw_id).await,
+            Some("delete") => files_destroy_inner(call, raw_id).await,
+            _ => Err(Fallback("POST without _method override")),
+        }
+    })
+    .await
+}
+
+async fn files_api_update(
+    State(app): State<AppState>,
+    Path(raw_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| files_api_update_inner(call, raw_id)).await
+}
+
+async fn files_api_update_inner(call: Call, raw_id: String) -> Outcome {
         if let Some(r) = require_user(&call)? {
             return Ok(r);
         }
@@ -3085,8 +3138,6 @@ async fn files_api_update(
             None,
         )
         .await
-    })
-    .await
 }
 
 async fn files_destroy(
@@ -3094,7 +3145,10 @@ async fn files_destroy(
     Path(raw_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |call| async move {
+    api::serve(app, req, |call| files_destroy_inner(call, raw_id)).await
+}
+
+async fn files_destroy_inner(call: Call, raw_id: String) -> Outcome {
         if let Some(r) = require_user(&call)? {
             return Ok(r);
         }
@@ -3228,8 +3282,269 @@ async fn files_destroy(
         let now = call.ctx.clock.now_naive();
         fdb::soft_delete_attachment(pool, att.id, now).await?;
         render_single_attachment(&call, att.id, None, None, &[], true, false, None).await
+}
+
+async fn group_create_file(
+    State(app): State<AppState>,
+    Path(raw_gid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+        let pool = call.ctx.app.db.default_pool();
+        let gid = parse_numeric_id(&raw_gid)?;
+        let Some(group) = fdb::find_group(pool, gid).await? else {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::NOT_FOUND,
+                json!({ "message": "Group not found" }),
+            )));
+        };
+        if group.workflow_state == "deleted" {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        if canvas_db::groups_collab_store::find_group(pool, gid)
+            .await?
+            .is_some_and(|g| g.non_collaborative)
+        {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNAUTHORIZED,
+                json!({ "message": "Not authorized to upload file to Differentiation Tag" }),
+            )));
+        }
+        let rctx = match resolve_context(&call, "Group", &raw_gid).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        let viewer = viewer_id(&call);
+        let mut perm = FilePerm::load(&call, scope_for_ctx(&rctx)).await?;
+        if !perm
+            .ask(|p| {
+                p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_add")
+            })
+            .await?
+        {
+            return Ok(unauthorized(&call));
+        }
+        let submit_assignment = matches!(
+            call.params.get("submit_assignment").map(str::to_ascii_lowercase).as_deref(),
+            Some("true" | "1" | "t" | "yes" | "on")
+        );
+        if submit_assignment {
+            return Err(Fallback("group create_file submit_assignment"));
+        }
+        let outcome = file_store::preflight(
+            &call,
+            &store,
+            &PreflightOpts {
+                context_type: rctx.context_type,
+                context_id: rctx.context_id,
+                root_account_id: rctx.root_account_id,
+                user_id: viewer,
+                default_folder_id: None,
+                check_quota: true,
+                temporary: false,
+                file_param: None,
+                usage_rights_required: rctx.usage_rights_required,
+            },
+            None,
+        )
+        .await?;
+        Ok(outcome.response)
     })
     .await
+}
+
+/// `GET /courses/:course_id/files`, `/courses/:course_id/files/folder(/*full_path)`,
+/// `/courses/:course_id/files/search` (`FilesController#index` / `#react_files`).
+async fn course_files_html(
+    State(app): State<AppState>,
+    Path(raw_cid): Path<String>,
+    req: Request,
+) -> Response {
+    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid)).await
+}
+
+async fn course_files_html_path(
+    State(app): State<AppState>,
+    Path((raw_cid, _full_path)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    crate::page::serve(app, req, move |req| course_files_html_inner(req, raw_cid)).await
+}
+
+async fn course_files_html_inner(
+    req: crate::page::Req,
+    raw_cid: String,
+) -> Result<Response, Fallback> {
+    use crate::page::env_helpers::{course_inherited_bool, insert_tutorial_js_env};
+    use crate::page::{CourseShell, Owner, Page, Shell};
+
+    let cid = parse_numeric_id(&raw_cid)?;
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let extra = &[
+        "read_files",
+        "manage_files_add",
+        "manage_files_edit",
+        "manage_files_delete",
+        "manage_content",
+    ];
+    let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    let authorized = (ctx.can("read_files")
+        || ctx.can("manage_files_add")
+        || ctx.can("manage_files_edit")
+        || ctx.can("manage_files_delete"))
+        && ctx.tab_enabled(crate::page::nav::TAB_FILES);
+    if !authorized {
+        return Err(Fallback("files#react_files not authorized or tab disabled"));
+    }
+
+    let files_a11y = shell.flag(Owner::SiteAdmin, "files_a11y_rewrite");
+    let files_toggle = shell.flag(Owner::SiteAdmin, "files_a11y_rewrite_toggle");
+    let files_v2 = if !files_a11y {
+        false
+    } else if !files_toggle {
+        true
+    } else {
+        // Check `user.files_ui_version` (`get_preference(:files_ui_version) || "v2"`)
+        let pref = shell.prefs.get("files_ui_version").and_then(|v| v.as_str());
+        pref != Some("v1")
+    };
+
+    let now = req.ctx.clock.now_naive();
+    let (root_folder_id, root_folder_right): (Value, Value) = if files_v2 {
+        let folder = fdb::get_or_create_root_folder(
+            pool,
+            "Course",
+            cid,
+            ctx.course.root_account_id,
+            now,
+        )
+        .await?;
+        let rctx = ResolvedContext {
+            context_type: "Course",
+            context_id: cid,
+            root_account_id: ctx.course.root_account_id,
+            usage_rights_required: false,
+        };
+        let mut scope = scope_for_ctx(&rctx);
+        scope.users.push(UserId(shell.user.id));
+        scope.folders.push(folder.id);
+        let facts = load_files(pool, &scope).await?;
+        let fenv = Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let mut pf = PolicyFlags::new(&req.ctx.app.flags);
+        let fid = folder.id;
+        let me = UserId(shell.user.id);
+        let can_read = pf
+            .settle(&fenv, |f| {
+                let p = Policy::new(&facts, f, now);
+                p.grants(&p.facts.files.folders[&fid], Some(me), "read_contents")
+            })
+            .await?;
+        (json!(folder.id), json!(can_read))
+    } else {
+        (Value::Null, Value::Null)
+    };
+
+    let course_env = canvas_db::page_env_store::course_env(pool, cid)
+        .await?
+        .ok_or(Fallback("course env row"))?;
+    let account_chain =
+        canvas_db::page_env_store::account_chain_settings(pool, ctx.course.account_id).await?;
+    let usage_rights_required = course_inherited_bool(
+        course_env.settings.as_deref(),
+        &account_chain,
+        "usage_rights_required",
+        false,
+    );
+
+    let ctx_obj = json!({
+        "asset_string": format!("course_{cid}"),
+        "name": ctx.course.name,
+        "usage_rights_required": usage_rights_required,
+        "permissions": {
+            "manage_files_add": ctx.can("manage_files_add"),
+            "manage_files_edit": ctx.can("manage_files_edit"),
+            "manage_files_delete": ctx.can("manage_files_delete"),
+        },
+        "file_menu_tools": [],
+        "file_index_menu_tools": [],
+        "root_folder_id": root_folder_id,
+        "root_folder_right": root_folder_right,
+    });
+    let files_contexts = if files_v2 {
+        if root_folder_right == Value::Bool(true) {
+            vec![ctx_obj]
+        } else {
+            vec![]
+        }
+    } else {
+        vec![ctx_obj]
+    };
+
+    let mut js_env = Map::new();
+    js_env.insert("FILES_CONTEXTS".into(), Value::Array(files_contexts));
+    js_env.insert("COURSE_ID".into(), json!(cid.to_string()));
+
+    let fenv = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    insert_tutorial_js_env(&mut js_env, pool, &fenv, &shell, true, ctx.can("manage_content"))
+        .await?;
+
+    // log_asset_access(["files", @context], "files", "other")
+    let mem_type = canvas_db::groups_collab_store::user_course_membership_type(
+        pool,
+        shell.user.id,
+        cid,
+    )
+    .await?;
+    canvas_db::groups_collab_store::log_asset_access(
+        pool,
+        shell.user.id,
+        "Course",
+        cid,
+        ctx.course.root_account_id,
+        &format!("files_course_{cid}"),
+        "files",
+        "other",
+        Some("Files"),
+        mem_type.as_deref(),
+        now,
+    )
+    .await?;
+
+    let student_view_button = (ctx.can("use_student_view")
+        && !ctx.tab_hidden(crate::page::nav::TAB_FILES))
+    .then(|| format!("/courses/{cid}/student_view/1"));
+
+    let page = ctx.page(Page {
+        title: Some("Files".into()),
+        js_bundles: vec![if files_v2 { "files_v2" } else { "files" }],
+        css_bundles: vec!["react_files"],
+        env: js_env,
+        body_classes: vec!["full-width", "padless-content"],
+        crumbs: vec![],
+        active_tab: Some("files"),
+        context_in_env: true,
+        content: String::new(),
+        student_view_button,
+        ..Page::default()
+    });
+    crate::page::render(&req, &shell, page).await
 }
 
 async fn files_create_success(
