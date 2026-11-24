@@ -147,14 +147,24 @@ pub(super) async fn web_update(
     .await
 }
 
+/// Rails routes these GETs to the preview controllers only when the query has
+/// a `preview` key; otherwise they go to `submissions#show` and friends.
+fn has_preview_param(req: &Request) -> bool {
+    form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).any(|(k, _)| k == "preview")
+}
+
 pub(super) async fn preview_show(
     State(app): State<AppState>,
     Path((course_id, assignment_id, user_id)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| {
-        preview_show_action(call, course_id, assignment_id, Some(user_id), None, lang)
+    let preview = has_preview_param(&req);
+    api::serve(app, req, move |call| async move {
+        if !preview {
+            return Err(Fallback("submissions#show without ?preview"));
+        }
+        preview_show_action(call, course_id, assignment_id, Some(user_id), None, lang).await
     })
     .await
 }
@@ -165,8 +175,12 @@ pub(super) async fn anonymous_preview_show(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| {
-        preview_show_action(call, course_id, assignment_id, None, Some(anonymous_id), lang)
+    let preview = has_preview_param(&req);
+    api::serve(app, req, move |call| async move {
+        if !preview {
+            return Err(Fallback("anonymous_submissions#show without ?preview"));
+        }
+        preview_show_action(call, course_id, assignment_id, None, Some(anonymous_id), lang).await
     })
     .await
 }

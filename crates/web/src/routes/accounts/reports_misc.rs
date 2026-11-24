@@ -984,7 +984,8 @@ async fn remove_user_inner(
         return Ok(r);
     }
     let Some(target_uid) = GlobalId::parse(strip_json(&user_id_raw)).map(|g| g.0) else {
-        return Ok(call.error(ApiError::NotFound));
+        // `sis_user_id:…` and other api_find forms resolve in Rails.
+        return Err(Fallback("accounts#remove_user non-numeric user id"));
     };
     let pool = call.ctx.app.db.default_pool();
     if canvas_db::users::profile(pool, target_uid).await?.is_none() {

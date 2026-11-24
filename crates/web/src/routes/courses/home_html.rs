@@ -778,7 +778,9 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
                 e.r#type.as_str(),
                 "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
             );
-            let show_link = (!unpub || is_admin_enr) && !is_past;
+            // `_current_enrollment.html.erb`: state_based_on_date in
+            // active/invited/accepted/completed; past rows are :completed.
+            let show_link = (!unpub || is_admin_enr) && e.workflow_state != "inactive";
             let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
             let row_cls = if unpub_row { "course-list-unpublished-course-row" } else { "" };
             out.push_str(&format!("<tr class=\"course-list-table-row {row_cls}\">\n"));
