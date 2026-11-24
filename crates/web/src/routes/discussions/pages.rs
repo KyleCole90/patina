@@ -34,6 +34,8 @@ use crate::policy_flags::PolicyFlags;
 
 const EXTRA_RIGHTS: &[&'static str] = &[
     "read",
+    "read_forum",
+    "read_announcements",
     "manage",
     "read_as_admin",
     "moderate_forum",
@@ -100,7 +102,7 @@ fn build_prefetch_script(id: &str, url: &str) -> String {
         .replace('<', "\\u003c")
         .replace('>', "\\u003e");
     format!(
-        "<script>\n//<![CDATA[\nINST = INST || {{}};\nINST.prefetches = INST.prefetches || {{}};\nINST.prefetches[{id_json}] = {{\n  url: {url_json},\n  xhr: (function() {{\n    var xhr = new XMLHttpRequest();\n    xhr.open('GET', {url_json}, true);\n    xhr.setRequestHeader('Accept', 'application/json');\n    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');\n    xhr.send();\n    return xhr;\n  }})()\n}};\n//]]>\n</script>\n"
+        "<script>\n//<![CDATA[\n(window.prefetched_xhrs = (window.prefetched_xhrs || {{}}))[{id_json}] = fetch({url_json}, {{\"credentials\":\"same-origin\",\"headers\":{{\"Accept\":\"application/json+canvas-string-ids, application/json\",\"X-Requested-With\":\"XMLHttpRequest\"}}}})\n//]]>\n</script>\n"
     )
 }
 
@@ -352,7 +354,7 @@ async fn course_topics_index_inner(req: Req, raw_course: String) -> Result<Respo
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
-    if !ctx.can("read") {
+    if !ctx.can("read") || !ctx.can("read_forum") {
         return Err(Fallback("discussion_topics#index unauthorized HTML"));
     }
 
@@ -709,6 +711,9 @@ async fn course_topic_show_inner(
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    if !ctx.can("read") {
+        return Err(Fallback("discussion_topics#show unauthorized HTML"));
+    }
 
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -1187,6 +1192,9 @@ async fn course_topic_insights_inner(
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    if !ctx.can("read") {
+        return Err(Fallback("discussion_topics#insights unauthorized HTML"));
+    }
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let Some(topic) = ddb::find_topic(pool, "Course", course_id, topic_id, true).await? else {
@@ -1288,7 +1296,7 @@ async fn course_topic_insights_inner(
         ],
         active_tab: Some("discussions"),
         context_in_env: true,
-        content: String::new(),
+        content: "<div id='discussion-insights-container'/>".into(),
         ..Page::default()
     });
     page::render(&req, &shell, page).await
