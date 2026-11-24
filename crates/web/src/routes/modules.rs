@@ -810,8 +810,24 @@ pub(crate) fn jwt_encryption_key() -> Result<&'static str, Fallback> {
     opt.as_deref().ok_or(Fallback("jwt_encryption_key missing"))
 }
 
-pub(crate) fn course_has_conditional_release_setting(course: &CourseRow) -> bool {
-    Settings::parse(course.settings.as_deref()).truthy("conditional_release")
+/// `ConditionalRelease::Service.enabled_in_context?(course)` -> `course.conditional_release?`
+/// (`add_setting :conditional_release, default: false, boolean: true, inherited: true`).
+pub(crate) async fn course_conditional_release_enabled(
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+) -> Result<bool, Fallback> {
+    let acc_id = AccountId(course.account_id);
+    let (acc_val, locked) = perm
+        .ask(|p| p.inherited_setting(acc_id, "conditional_release", false))
+        .await?;
+    if locked {
+        return Ok(acc_val);
+    }
+    let cs = Settings::parse(course.settings.as_deref());
+    Ok(match cs.get("conditional_release") {
+        None => acc_val,
+        Some(_) => cs.truthy("conditional_release"),
+    })
 }
 
 pub(crate) fn course_has_course_paces_setting(course: &CourseRow) -> bool {

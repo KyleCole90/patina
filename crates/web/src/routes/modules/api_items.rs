@@ -25,7 +25,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ModPerm, Outcome, accept_language, bad_request_msg, check_english,
-    course_has_conditional_release_setting, da_filter_user_ids, encryption_key, find_course,
+    course_conditional_release_enabled, da_filter_user_ids, encryption_key, find_course,
     find_student, is_horizon_course, jwt_encryption_key, map_unported, module_items_visible_to,
     modules_visible_to, parse_id, progression_is_outdated, redirect_302, require_user, ruby_array,
     unauthorized, unique_i64,
@@ -209,11 +209,7 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
     };
 
     // Check CYOE / mastery paths enabled in context
-    if course_has_conditional_release_setting(&course)
-        && perm
-            .course_feature_enabled(course.id, "conditional_release")
-            .await?
-    {
+    if course_conditional_release_enabled(&mut perm, &course).await? {
         return Err(Fallback("item_sequence mastery_paths"));
     }
 
@@ -1134,10 +1130,7 @@ async fn select_mastery_path_action(
     if student != me && !can_edit_asgs {
         return Ok(unauthorized(&call));
     }
-    let cyoe = course_has_conditional_release_setting(&course)
-        && perm
-            .course_feature_enabled(course.id, "conditional_release")
-            .await?;
+    let cyoe = course_conditional_release_enabled(&mut perm, &course).await?;
     if !cyoe {
         return Ok(bad_request_msg(&call, "mastery paths not enabled"));
     }
