@@ -494,7 +494,13 @@ async fn build_assignment_date_details_response(
         return Err(Fallback("date_details blueprint child course"));
     }
 
-    let module_ids = store::assignment_context_module_ids(pool, asg_id).await?;
+    let module_ids = if asset_content_type == "Assignment" {
+        store::assignment_context_module_ids(pool, asg_id).await?
+    } else {
+        // Matches ActiveRecord `inverse_of`: when `overridable = asset.assignment`,
+        // `assignment.discussion_topic` (or `wiki_page`) is already bound to `asset`.
+        store::context_module_ids_for_content(pool, asset_content_type, asset_id).await?
+    };
     let all_ovs =
         store::active_overrides_for_object_with_modules(pool, "assignment_id", asg_id, &module_ids).await?;
     let page = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;

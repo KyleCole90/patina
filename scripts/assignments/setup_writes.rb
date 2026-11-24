@@ -101,28 +101,41 @@ Course.active.limit(3).each_with_index do |c, idx|
   q = c.quizzes.active.first || c.quizzes.create!(title: "Parity Quiz #{c.id}", workflow_state: "available")
   mod_ov_disc_id = nil
   mod_ov_asg_id = nil
+  mod_ov_standalone_asg_id = nil
+  mod_ov_page_id = nil
   if idx == 0
     ag = c.assignment_groups.active.first || c.assignment_groups.create!(name: "Parity Group")
-    mod_asg = c.assignments.create!(
-      title: "Module Override Graded Disc #{c.id}",
-      assignment_group: ag,
-      points_possible: 10,
-      submission_types: "discussion_topic",
-      workflow_state: "published"
-    )
-    mod_disc = c.discussion_topics.create!(
+    mod_disc = DiscussionTopic.create_graded_topic!(
+      course: c,
       title: "Module Override Graded Disc #{c.id}",
       message: "hi",
-      assignment: mod_asg,
+      assignment_group: ag,
+      points_possible: 10
+    )
+    mod_asg = mod_disc.assignment
+    mod_standalone_asg = c.assignments.create!(
+      title: "Module Override Standalone Asg #{c.id}",
+      assignment_group: ag,
+      points_possible: 10,
+      submission_types: "online_upload",
+      workflow_state: "published"
+    )
+    mod_page = c.wiki_pages.create!(
+      title: "Module Override Page #{c.id}",
+      body: "hi",
       workflow_state: "active"
     )
     cm = c.context_modules.create!(name: "Parity Module 1")
     mod_disc.context_module_tags.create!(context_module: cm, context: c, tag_type: "context_module")
+    mod_standalone_asg.context_module_tags.create!(context_module: cm, context: c, tag_type: "context_module")
+    mod_page.context_module_tags.create!(context_module: cm, context: c, tag_type: "context_module")
     ov = cm.assignment_overrides.create!
     stu = c.student_enrollments.active.first&.user
     ov.assignment_override_students.create!(user: stu) if stu
     mod_ov_disc_id = mod_disc.id
     mod_ov_asg_id = mod_asg.id
+    mod_ov_standalone_asg_id = mod_standalone_asg.id
+    mod_ov_page_id = mod_page.id
   end
   extra_reads << {
     "course_id" => c.id,
@@ -132,6 +145,8 @@ Course.active.limit(3).each_with_index do |c, idx|
     "graded_disc_id" => gd&.id,
     "mod_ov_disc_id" => mod_ov_disc_id,
     "mod_ov_asg_id" => mod_ov_asg_id,
+    "mod_ov_standalone_asg_id" => mod_ov_standalone_asg_id,
+    "mod_ov_page_id" => mod_ov_page_id,
     "quiz_id" => q.id,
   }
 end
