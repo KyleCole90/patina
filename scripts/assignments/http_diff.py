@@ -432,6 +432,11 @@ for who, path in html_cases:
     elif a[0] in (301, 302, 303, 307, 308):
         if a[1].get("location") != b[1].get("location"):
             probs.append(f"location: rails {a[1].get('location')!r} rust {b[1].get('location')!r}")
+    elif a[0] == 404:
+        ha = re.search(r"<h1[^>]*>(.*?)</h1>", a[2], re.S)
+        hb = re.search(r"<h1[^>]*>(.*?)</h1>", b[2], re.S)
+        if (ha.group(1).strip() if ha else None) != (hb.group(1).strip() if hb else None):
+            probs.append(f"404 h1: rails {ha.group(1).strip() if ha else None!r} rust {hb.group(1).strip() if hb else None!r}")
     elif a[0] == 200:
         fa, fb = extract_html_facts(a[2]), extract_html_facts(b[2])
         for k in ("title", "body_class", "prefetch", "has_hidden_div", "has_keyboard_nav", "has_student_view"):

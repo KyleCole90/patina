@@ -10,7 +10,6 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::assignments_store as store;
 use canvas_db::feature_flags::ContextRef;
@@ -121,12 +120,6 @@ fn flag_env<'a>(req: &'a Req, shell: &Shell) -> FlagEnv<'a> {
     }
 }
 
-fn html_not_found() -> Response {
-    let mut res = Response::new(axum::body::Body::from("Not Found"));
-    *res.status_mut() = StatusCode::NOT_FOUND;
-    res
-}
-
 fn emoji_deny_list(chain: &[penv::AccountSettingRow]) -> Value {
     let Some(root) = chain.first() else {
         return Value::Null;
@@ -233,10 +226,10 @@ async fn show_moderate_inner(
 
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Ok(html_not_found());
+        return Err(Fallback("assignments HTML 404 error page"));
     };
     if !asg.moderated_grading || asg.workflow_state != "published" {
-        return Ok(html_not_found());
+        return Err(Fallback("assignments HTML 404 error page"));
     }
 
     let me = shell.user.id;
@@ -399,10 +392,10 @@ async fn peer_reviews_inner(
 
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Ok(html_not_found());
+        return Err(Fallback("assignments HTML 404 error page"));
     };
     if asg.workflow_state == "deleted" {
-        return Ok(html_not_found());
+        return Err(Fallback("assignments HTML 404 error page"));
     }
 
     if !asg.peer_reviews {
@@ -518,7 +511,7 @@ async fn show_assignment_inner(
 
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Ok(html_not_found());
+        return Err(Fallback("assignments HTML 404 error page"));
     };
     if asg.workflow_state == "deleted" {
         return Err(Fallback("assignments#show deleted flash redirect"));
@@ -627,10 +620,10 @@ async fn edit_assignment_inner(
 
     let pool = req.ctx.app.db.default_pool();
     let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
-        return Ok(html_not_found());
+        return Err(Fallback("assignments HTML 404 error page"));
     };
     if asg.workflow_state == "deleted" {
-        return Ok(html_not_found());
+        return Err(Fallback("assignments HTML 404 error page"));
     }
 
     let can_update = assignment_perm(&req, &shell, course_id, asg.id, "update").await?;
@@ -720,7 +713,7 @@ async fn rubric_inner(
         .await?
         .is_none()
     {
-        return Ok(html_not_found());
+        return Err(Fallback("assignments HTML 404 error page"));
     }
     let can_read = assignment_perm(&req, &shell, course_id, asg_id, "read").await?;
     if !can_read {

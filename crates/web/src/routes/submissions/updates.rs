@@ -11,6 +11,8 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::submissions_rows as sdb;
+use canvas_policy::coursework_facts::Submission as PolicySubmission;
+use canvas_policy::facts::Settings;
 use canvas_policy::ids::{CourseId, UserId};
 use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::submission::SubmissionArgs;
@@ -212,7 +214,7 @@ async fn api_update_action(
         return Ok(call.error(ApiError::NotFound));
     };
     let is_anon = raw_anon.is_some();
-    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, !is_anon).await?
+    let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, true).await?
     else {
         return Ok(call.error(ApiError::NotFound));
     };
@@ -261,10 +263,12 @@ async fn api_update_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    // Load assignment & check visibility for `target_uid`
+    // Load assignment & existing submission (if any) for visibility + Submission policy
+    let existing_sub = sdb::find_submission_basic(pool, asg.id, target_uid).await?;
     let need = AssignmentNeed {
         course: Some(ctx.course.id),
         assignments: vec![asg.id],
+        submissions: existing_sub.as_ref().map(|s| vec![s.id]).unwrap_or_default(),
         users: vec![viewer, target_uid],
         viewer: Some(viewer),
         ..AssignmentNeed::default()
@@ -276,7 +280,25 @@ async fn api_update_action(
     let ek = sub_encryption_key(&call)?.to_string();
     let jk = sub_jwt_key()?;
 
-    let (visible_to_target, can_grade, can_comment, is_admin_in_ctx) = perm
+    let synth_sub = PolicySubmission {
+        id: 0,
+        assignment_id: asg.id,
+        course_id: CourseId(ctx.course.id),
+        user_id: UserId(target_uid),
+        workflow_state: "unsubmitted".into(),
+        submission_type: None,
+        score: None,
+        submitted_at: None,
+        graded_at: None,
+        posted_at: None,
+        excused: false,
+        grade_matches_current_submission: None,
+        grader_id: None,
+        grading_period_id: None,
+        turnitin_data: Settings::default(),
+    };
+    let existing_sub_id = existing_sub.as_ref().map(|s| s.id);
+    let (visible_to_target, is_published, can_grade, can_comment, is_admin_in_ctx) = perm
         .ask(|p| {
             let v = view(&call, p, &rows.base);
             let av = AssignmentView {
@@ -289,10 +311,13 @@ async fn api_update_action(
             let c = &p.facts.courses[&CourseId(ctx.course.id)];
             let me = Some(UserId(viewer));
             let pa = &p.facts.coursework.assignments[&asg.id];
-            let grd = p.grants(pa, me, "grade");
-            let cmt = grd || viewer == target_uid || p.grants(c, me, "manage_grades");
+            let sub_fact = existing_sub_id
+                .and_then(|id| p.facts.coursework.submissions.get(&id))
+                .unwrap_or(&synth_sub);
+            let grd = p.grants(sub_fact, me, "grade");
+            let cmt = p.grants(sub_fact, me, "comment");
             let adm = p.grants(c, me, "manage_grades") || p.grants(c, me, "read_as_admin");
-            (vis, grd, cmt, adm)
+            (vis, pa.published(), grd, cmt, adm)
         })
         .await?;
 
@@ -308,7 +333,7 @@ async fn api_update_action(
         return Ok(unauthorized(&call));
     }
     if !needs_grade_perm && !can_comment {
-        if asg.peer_reviews || asg.group_category_id.is_some() {
+        if is_published && (asg.peer_reviews || asg.group_category_id.is_some()) {
             return Err(Fallback("submissions_api#update peer/group comment policy"));
         }
         return Ok(unauthorized(&call));

@@ -181,10 +181,38 @@ a_alloc = course_alloc.assignments.create!(
 a_alloc.submit_homework(student1, submission_type: "online_text_entry", body: "<p>Alloc 1</p>")
 a_alloc.submit_homework(student2, submission_type: "online_text_entry", body: "<p>Alloc 2</p>")
 
+# Draft (unpublished) assignment in course_alloc for 403 comment parity
+a_draft = course_alloc.assignments.create!(
+  title: "Draft Assignment",
+  points_possible: 10,
+  grading_type: "points",
+  submission_types: "online_text_entry",
+  workflow_state: "unpublished"
+)
+
+# Peer review sub-assignment with anonymous grading for update_anonymous parity
+a_pr_parent = course_alloc.assignments.create!(
+  title: "Anon PR Parent",
+  points_possible: 10,
+  peer_reviews: true,
+  anonymous_grading: true,
+  workflow_state: "published"
+)
+a_pr_sub = a_pr_parent.create_peer_review_sub_assignment!(
+  peer_reviews: true,
+  anonymous_grading: true,
+  points_possible: 10
+)
+s_pr_sub = a_pr_sub.submit_homework(student1, submission_type: "online_text_entry", body: "peer review")
+
 puts({
   course_id: course.id,
   course_alloc_id: course_alloc.id,
   a_alloc_id: a_alloc.id,
+  a_draft_id: a_draft.id,
+  a_pr_sub_id: a_pr_sub.id,
+  s_pr_sub_id: s_pr_sub.id,
+  s_pr_sub_anon_id: s_pr_sub.anonymous_id,
   sec1_id: sec1.id,
   sec2_id: sec2.id,
   teacher_id: teacher.id,

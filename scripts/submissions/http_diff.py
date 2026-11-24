@@ -291,6 +291,9 @@ def main():
         ("sub_update_sticker", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}", "teacher", {"submission[sticker]": "apple"}, None),
         ("peer_review_allocate_ok", "POST", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_alloc_id']}/allocate", "student1", {}, lambda o: [{**r, "id": "<ar_id>", "asset_id": "<asset_id>"} for r in o] if isinstance(o, list) else o),
         ("peer_review_allocate_teacher_403", "POST", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_alloc_id']}/allocate", "teacher", {}, None),
+        ("sub_update_draft_comment_teacher_403", "PUT", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_draft_id']}/submissions/{x['student1_id']}", "teacher", {"comment[text_comment]": "Draft comment"}, None),
+        ("sub_update_draft_comment_student_403", "PUT", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_draft_id']}/submissions/{x['student1_id']}", "student1", {"comment[text_comment]": "Draft comment"}, None),
+        ("sub_update_anon_pr_sub_grade", "PUT", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_pr_sub_id']}/anonymous_submissions/{x['s_pr_sub_anon_id']}.json", "teacher", {"submission[posted_grade]": "8"}, None),
     ]
 
     same_w = diff_w = 0
@@ -307,7 +310,7 @@ def main():
 
         # Normalize generated IDs across separate seeds
         def norm_ids(val, base_seed):
-            id_keys = ("course_id", "course_alloc_id", "a_alloc_id", "sec1_id", "sec2_id",
+            id_keys = ("course_id", "course_alloc_id", "a_alloc_id", "a_draft_id", "a_pr_sub_id", "s_pr_sub_id", "s_pr_sub_anon_id", "sec1_id", "sec2_id",
                        "teacher_id", "student1_id", "student2_id",
                        "student3_id", "observer_id", "admin_id", "a1_id", "a2_id", "a3_id",
                        "s1_id", "s1_2_id", "s2_1_id", "s2_2_id", "s3_1_id",
