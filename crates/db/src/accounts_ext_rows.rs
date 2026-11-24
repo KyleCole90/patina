@@ -1,0 +1,984 @@
+//! Postgres queries for account notifications, CSP settings, account reports,
+//! shared brand configs, alerts, and Kaltura plugin settings.
+
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgPool};
+
+use crate::Error as DbError;
+
+// ---------------------------------------------------------------------------
+// Account notifications
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AccountNotificationRow {
+    pub id: i64,
+    pub subject: Option<String>,
+    pub icon: Option<String>,
+    pub message: Option<String>,
+    pub account_id: i64,
+    pub user_id: i64,
+    pub start_at: NaiveDateTime,
+    pub end_at: NaiveDateTime,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub required_account_service: Option<String>,
+    pub months_in_display_cycle: Option<i32>,
+    pub domain_specific: bool,
+    pub send_message: bool,
+    pub messages_sent_at: Option<NaiveDateTime>,
+    pub workflow_state: String,
+    pub account_root_account_id: Option<i64>,
+    pub account_settings: Option<String>,
+    pub author_short_name: Option<String>,
+    pub author_name: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct NotificationRoleRow {
+    pub account_notification_id: i64,
+    pub role_id: Option<i64>,
+    pub role_name: Option<String>,
+    pub role_root_account_id: Option<i64>,
+    pub role_base_role_type: Option<String>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserEnrollmentContextRow {
+    pub course_id: i64,
+    pub course_account_id: i64,
+    pub course_root_account_id: i64,
+    pub role_id: i64,
+    pub enrollment_type: String,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserAccountRoleRow {
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub role_id: i64,
+}
+
+pub async fn find_active_notification(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<AccountNotificationRow>, DbError> {
+    Ok(sqlx::query_as::<_, AccountNotificationRow>(
+        "SELECT an.id, an.subject, an.icon, an.message, an.account_id, an.user_id, \
+                an.start_at, an.end_at, an.created_at, an.updated_at, \
+                an.required_account_service, an.months_in_display_cycle, \
+                an.domain_specific, an.send_message, an.messages_sent_at, an.workflow_state, \
+                a.root_account_id AS account_root_account_id, \
+                a.settings AS account_settings, \
+                u.short_name AS author_short_name, u.name AS author_name \
+         FROM account_notifications an \
+         JOIN accounts a ON a.id = an.account_id \
+         LEFT JOIN users u ON u.id = an.user_id \
+         WHERE an.id = $1 AND an.workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn find_account_notification(
+    pool: &PgPool,
+    account_id: i64,
+    id: i64,
+) -> Result<Option<AccountNotificationRow>, DbError> {
+    Ok(sqlx::query_as::<_, AccountNotificationRow>(
+        "SELECT an.id, an.subject, an.icon, an.message, an.account_id, an.user_id, \
+                an.start_at, an.end_at, an.created_at, an.updated_at, \
+                an.required_account_service, an.months_in_display_cycle, \
+                an.domain_specific, an.send_message, an.messages_sent_at, an.workflow_state, \
+                a.root_account_id AS account_root_account_id, \
+                a.settings AS account_settings, \
+                u.short_name AS author_short_name, u.name AS author_name \
+         FROM account_notifications an \
+         JOIN accounts a ON a.id = an.account_id \
+         LEFT JOIN users u ON u.id = an.user_id \
+         WHERE an.account_id = $1 AND an.id = $2 AND an.workflow_state <> 'deleted'",
+    )
+    .bind(account_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn load_notifications_for_accounts(
+    pool: &PgPool,
+    account_ids: &[i64],
+    root_account_id: i64,
+    include_all: bool,
+    start_at_max: NaiveDateTime,
+    end_at_min: NaiveDateTime,
+) -> Result<Vec<AccountNotificationRow>, DbError> {
+    if account_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    if include_all {
+        Ok(sqlx::query_as::<_, AccountNotificationRow>(
+            "SELECT an.id, an.subject, an.icon, an.message, an.account_id, an.user_id, \
+                    an.start_at, an.end_at, an.created_at, an.updated_at, \
+                    an.required_account_service, an.months_in_display_cycle, \
+                    an.domain_specific, an.send_message, an.messages_sent_at, an.workflow_state, \
+                    a.root_account_id AS account_root_account_id, \
+                    a.settings AS account_settings, \
+                    u.short_name AS author_short_name, u.name AS author_name \
+             FROM account_notifications an \
+             JOIN accounts a ON a.id = an.account_id \
+             LEFT JOIN users u ON u.id = an.user_id \
+             WHERE an.workflow_state <> 'deleted' \
+               AND an.account_id = ANY($1) \
+               AND (an.domain_specific = FALSE OR COALESCE(a.root_account_id, a.id) = $2) \
+             ORDER BY an.start_at DESC",
+        )
+        .bind(account_ids)
+        .bind(root_account_id)
+        .fetch_all(pool)
+        .await?)
+    } else {
+        Ok(sqlx::query_as::<_, AccountNotificationRow>(
+            "SELECT an.id, an.subject, an.icon, an.message, an.account_id, an.user_id, \
+                    an.start_at, an.end_at, an.created_at, an.updated_at, \
+                    an.required_account_service, an.months_in_display_cycle, \
+                    an.domain_specific, an.send_message, an.messages_sent_at, an.workflow_state, \
+                    a.root_account_id AS account_root_account_id, \
+                    a.settings AS account_settings, \
+                    u.short_name AS author_short_name, u.name AS author_name \
+             FROM account_notifications an \
+             JOIN accounts a ON a.id = an.account_id \
+             LEFT JOIN users u ON u.id = an.user_id \
+             WHERE an.workflow_state <> 'deleted' \
+               AND an.account_id = ANY($1) \
+               AND an.start_at <= $3 \
+               AND an.end_at >= $4 \
+               AND (an.domain_specific = FALSE OR COALESCE(a.root_account_id, a.id) = $2) \
+             ORDER BY an.start_at DESC",
+        )
+        .bind(account_ids)
+        .bind(root_account_id)
+        .bind(start_at_max)
+        .bind(end_at_min)
+        .fetch_all(pool)
+        .await?)
+    }
+}
+
+pub async fn load_notification_roles(
+    pool: &PgPool,
+    notification_ids: &[i64],
+) -> Result<Vec<NotificationRoleRow>, DbError> {
+    if notification_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as::<_, NotificationRoleRow>(
+        "SELECT anr.account_notification_id, anr.role_id, \
+                r.name AS role_name, r.root_account_id AS role_root_account_id, \
+                r.base_role_type AS role_base_role_type \
+         FROM account_notification_roles anr \
+         LEFT JOIN roles r ON r.id = anr.role_id \
+         WHERE anr.account_notification_id = ANY($1) \
+           AND anr.workflow_state <> 'deleted' \
+         ORDER BY anr.id ASC",
+    )
+    .bind(notification_ids)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn user_active_or_pending_enrollment_contexts(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<UserEnrollmentContextRow>, DbError> {
+    Ok(sqlx::query_as::<_, UserEnrollmentContextRow>(
+        "SELECT e.course_id, c.account_id AS course_account_id, \
+                c.root_account_id AS course_root_account_id, \
+                e.role_id, e.type AS enrollment_type \
+         FROM enrollments e \
+         JOIN enrollment_states es ON es.enrollment_id = e.id \
+         JOIN courses c ON c.id = e.course_id \
+         WHERE e.user_id = $1 \
+           AND es.restricted_access = FALSE \
+           AND es.state IN ('active', 'invited', 'pending_invited', 'pending_active') \
+           AND c.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn user_active_account_roles(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<UserAccountRoleRow>, DbError> {
+    Ok(sqlx::query_as::<_, UserAccountRoleRow>(
+        "SELECT au.account_id, COALESCE(a.root_account_id, a.id) AS root_account_id, au.role_id \
+         FROM account_users au \
+         JOIN accounts a ON a.id = au.account_id \
+         WHERE au.user_id = $1 \
+           AND au.workflow_state <> 'deleted' \
+           AND a.workflow_state = 'active'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn has_observer_alert_thresholds_for_announcement(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<bool, DbError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM observer_alert_thresholds oat \
+             JOIN user_account_associations uaa ON uaa.user_id = oat.observer_id \
+             WHERE oat.workflow_state = 'active' \
+               AND oat.alert_type = 'institution_announcement' \
+               AND uaa.account_id = $1 \
+         )",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateNotificationArgs {
+    pub account_id: i64,
+    pub user_id: i64,
+    pub subject: String,
+    pub message: String,
+    pub icon: String,
+    pub start_at: NaiveDateTime,
+    pub end_at: NaiveDateTime,
+    pub required_account_service: Option<String>,
+    pub months_in_display_cycle: Option<i32>,
+    pub domain_specific: bool,
+    pub send_message: bool,
+}
+
+pub async fn insert_notification(
+    pool: &PgPool,
+    args: &CreateNotificationArgs,
+    role_ids: &[Option<i64>],
+    now: NaiveDateTime,
+) -> Result<AccountNotificationRow, DbError> {
+    let mut tx = pool.begin().await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO account_notifications \
+         (account_id, user_id, subject, message, icon, start_at, end_at, \
+          required_account_service, months_in_display_cycle, domain_specific, \
+          send_message, workflow_state, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'active', $12, $12) \
+         RETURNING id",
+    )
+    .bind(args.account_id)
+    .bind(args.user_id)
+    .bind(&args.subject)
+    .bind(&args.message)
+    .bind(&args.icon)
+    .bind(args.start_at)
+    .bind(args.end_at)
+    .bind(args.required_account_service.as_deref())
+    .bind(args.months_in_display_cycle)
+    .bind(args.domain_specific)
+    .bind(args.send_message)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    for rid in role_ids {
+        sqlx::query(
+            "INSERT INTO account_notification_roles \
+             (account_notification_id, role_id, workflow_state) \
+             VALUES ($1, $2, 'active')",
+        )
+        .bind(id)
+        .bind(*rid)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    sqlx::query("UPDATE accounts SET updated_at = $2 WHERE id = $1")
+        .bind(args.account_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    find_active_notification(pool, id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateNotificationArgs {
+    pub id: i64,
+    pub account_id: i64,
+    pub subject: String,
+    pub message: String,
+    pub icon: String,
+    pub start_at: NaiveDateTime,
+    pub end_at: NaiveDateTime,
+    pub required_account_service: Option<String>,
+    pub months_in_display_cycle: Option<i32>,
+    pub domain_specific: bool,
+    pub send_message: bool,
+    pub messages_sent_at: Option<NaiveDateTime>,
+}
+
+pub async fn update_notification(
+    pool: &PgPool,
+    args: &UpdateNotificationArgs,
+    new_role_ids: &[Option<i64>],
+    remove_role_ids: &[Option<i64>],
+    now: NaiveDateTime,
+) -> Result<AccountNotificationRow, DbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE account_notifications \
+         SET subject = $2, message = $3, icon = $4, start_at = $5, end_at = $6, \
+             required_account_service = $7, months_in_display_cycle = $8, \
+             domain_specific = $9, send_message = $10, messages_sent_at = $11, updated_at = $12 \
+         WHERE id = $1",
+    )
+    .bind(args.id)
+    .bind(&args.subject)
+    .bind(&args.message)
+    .bind(&args.icon)
+    .bind(args.start_at)
+    .bind(args.end_at)
+    .bind(args.required_account_service.as_deref())
+    .bind(args.months_in_display_cycle)
+    .bind(args.domain_specific)
+    .bind(args.send_message)
+    .bind(args.messages_sent_at)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    for rid in remove_role_ids {
+        match rid {
+            Some(r) => {
+                sqlx::query(
+                    "UPDATE account_notification_roles SET workflow_state = 'deleted' \
+                     WHERE account_notification_id = $1 AND role_id = $2 AND workflow_state <> 'deleted'",
+                )
+                .bind(args.id)
+                .bind(*r)
+                .execute(&mut *tx)
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE account_notification_roles SET workflow_state = 'deleted' \
+                     WHERE account_notification_id = $1 AND role_id IS NULL AND workflow_state <> 'deleted'",
+                )
+                .bind(args.id)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+    }
+
+    for rid in new_role_ids {
+        // Reactivate existing soft-deleted role link or insert new one (unique index on (account_notification_id, role_id))
+        let reactivated = match rid {
+            Some(r) => {
+                sqlx::query(
+                    "UPDATE account_notification_roles SET workflow_state = 'active' \
+                     WHERE account_notification_id = $1 AND role_id = $2",
+                )
+                .bind(args.id)
+                .bind(*r)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+            }
+            None => {
+                sqlx::query(
+                    "UPDATE account_notification_roles SET workflow_state = 'active' \
+                     WHERE account_notification_id = $1 AND role_id IS NULL",
+                )
+                .bind(args.id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+            }
+        };
+        if reactivated == 0 {
+            sqlx::query(
+                "INSERT INTO account_notification_roles \
+                 (account_notification_id, role_id, workflow_state) \
+                 VALUES ($1, $2, 'active')",
+            )
+            .bind(args.id)
+            .bind(*rid)
+            .execute(&mut *tx)
+            .await?;
+        }
+    }
+
+    sqlx::query("UPDATE accounts SET updated_at = $2 WHERE id = $1")
+        .bind(args.account_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    find_active_notification(pool, args.id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+pub async fn soft_delete_notification(
+    pool: &PgPool,
+    id: i64,
+    account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), DbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE account_notification_roles SET workflow_state = 'deleted' \
+         WHERE account_notification_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "UPDATE account_notifications SET workflow_state = 'deleted', updated_at = $2 \
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("UPDATE accounts SET updated_at = $2 WHERE id = $1")
+        .bind(account_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+pub async fn user_preferences_yaml(pool: &PgPool, user_id: i64) -> Result<Option<String>, DbError> {
+    let pref: Option<Option<String>> =
+        sqlx::query_scalar("SELECT preferences FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(pref.flatten())
+}
+
+pub async fn update_user_preferences_yaml(
+    pool: &PgPool,
+    user_id: i64,
+    yaml: &str,
+    now: NaiveDateTime,
+) -> Result<(), DbError> {
+    sqlx::query("UPDATE users SET preferences = $2, updated_at = $3 WHERE id = $1")
+        .bind(user_id)
+        .bind(yaml)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// CSP settings
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct CourseCspRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    pub settings: Option<String>,
+}
+
+pub async fn find_course_csp(pool: &PgPool, course_id: i64) -> Result<Option<CourseCspRow>, DbError> {
+    Ok(sqlx::query_as::<_, CourseCspRow>(
+        "SELECT id, account_id, root_account_id, workflow_state, settings \
+         FROM courses WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn update_course_settings_yaml(
+    pool: &PgPool,
+    course_id: i64,
+    settings_yaml: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), DbError> {
+    sqlx::query("UPDATE courses SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(course_id)
+        .bind(settings_yaml)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn active_csp_domains(pool: &PgPool, account_id: i64) -> Result<Vec<String>, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT domain FROM csp_domains \
+         WHERE account_id = $1 AND workflow_state <> 'deleted' \
+         ORDER BY domain ASC",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn upsert_csp_domain(
+    pool: &PgPool,
+    account_id: i64,
+    domain: &str,
+    now: NaiveDateTime,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "INSERT INTO csp_domains (account_id, domain, workflow_state, created_at, updated_at) \
+         VALUES ($1, $2, 'active', $3, $3) \
+         ON CONFLICT (account_id, domain) DO UPDATE \
+         SET workflow_state = 'active', updated_at = $3",
+    )
+    .bind(account_id)
+    .bind(domain)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn soft_delete_csp_domain(
+    pool: &PgPool,
+    account_id: i64,
+    domain: &str,
+    now: NaiveDateTime,
+) -> Result<(), DbError> {
+    sqlx::query(
+        "UPDATE csp_domains SET workflow_state = 'deleted', updated_at = $3 \
+         WHERE account_id = $1 AND domain = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(account_id)
+    .bind(domain)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn count_active_external_tools_for_accounts(
+    pool: &PgPool,
+    account_ids: &[i64],
+) -> Result<i64, DbError> {
+    if account_ids.is_empty() {
+        return Ok(0);
+    }
+    let cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM context_external_tools \
+         WHERE context_type = 'Account' AND context_id = ANY($1) AND workflow_state <> 'deleted'",
+    )
+    .bind(account_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(cnt)
+}
+
+pub async fn count_active_external_tools_for_course(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i64, DbError> {
+    let cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM context_external_tools \
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(cnt)
+}
+
+pub async fn setting_get(pool: &PgPool, name: &str) -> Result<Option<String>, DbError> {
+    let val: Option<Option<String>> =
+        sqlx::query_scalar("SELECT value FROM settings WHERE name = $1")
+            .bind(name)
+            .fetch_optional(pool)
+            .await?;
+    Ok(val.flatten())
+}
+
+// ---------------------------------------------------------------------------
+// Account reports
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AccountReportRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub message: Option<String>,
+    pub account_id: i64,
+    pub attachment_id: Option<i64>,
+    pub workflow_state: String,
+    pub report_type: Option<String>,
+    pub progress: Option<i32>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub parameters: Option<String>,
+    pub current_line: Option<i32>,
+    pub total_lines: Option<i32>,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+}
+
+pub async fn list_account_reports(
+    pool: &PgPool,
+    account_id: i64,
+    report_type: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<(Vec<AccountReportRow>, i64), DbError> {
+    let total: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM account_reports \
+         WHERE account_id = $1 AND report_type = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(account_id)
+    .bind(report_type)
+    .fetch_one(pool)
+    .await?;
+    let rows = sqlx::query_as::<_, AccountReportRow>(
+        "SELECT id, user_id, message, account_id, attachment_id, workflow_state, \
+                report_type, progress, created_at, updated_at, parameters, \
+                current_line, total_lines, start_at, end_at \
+         FROM account_reports \
+         WHERE account_id = $1 AND report_type = $2 AND workflow_state <> 'deleted' \
+         ORDER BY created_at DESC \
+         LIMIT $3 OFFSET $4",
+    )
+    .bind(account_id)
+    .bind(report_type)
+    .bind(limit)
+    .bind(offset)
+    .fetch_all(pool)
+    .await?;
+    Ok((rows, total))
+}
+
+pub async fn last_reports_for_account(
+    pool: &PgPool,
+    account_id: i64,
+    report_types: &[String],
+) -> Result<Vec<AccountReportRow>, DbError> {
+    if report_types.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as::<_, AccountReportRow>(
+        "SELECT DISTINCT ON (report_type) \
+                id, user_id, message, account_id, attachment_id, workflow_state, \
+                report_type, progress, created_at, updated_at, parameters, \
+                current_line, total_lines, start_at, end_at \
+         FROM account_reports \
+         WHERE account_id = $1 AND report_type = ANY($2) AND workflow_state <> 'deleted' \
+         ORDER BY report_type, created_at DESC",
+    )
+    .bind(account_id)
+    .bind(report_types)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn find_active_report(
+    pool: &PgPool,
+    account_id: i64,
+    report_type: &str,
+    id: i64,
+) -> Result<Option<AccountReportRow>, DbError> {
+    Ok(sqlx::query_as::<_, AccountReportRow>(
+        "SELECT id, user_id, message, account_id, attachment_id, workflow_state, \
+                report_type, progress, created_at, updated_at, parameters, \
+                current_line, total_lines, start_at, end_at \
+         FROM account_reports \
+         WHERE account_id = $1 AND report_type = $2 AND id = $3 AND workflow_state <> 'deleted'",
+    )
+    .bind(account_id)
+    .bind(report_type)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn find_created_or_running_report(
+    pool: &PgPool,
+    account_id: i64,
+    report_type: &str,
+    id: i64,
+) -> Result<Option<AccountReportRow>, DbError> {
+    Ok(sqlx::query_as::<_, AccountReportRow>(
+        "SELECT id, user_id, message, account_id, attachment_id, workflow_state, \
+                report_type, progress, created_at, updated_at, parameters, \
+                current_line, total_lines, start_at, end_at \
+         FROM account_reports \
+         WHERE account_id = $1 AND report_type = $2 AND id = $3 \
+           AND workflow_state IN ('created', 'running', 'compiling')",
+    )
+    .bind(account_id)
+    .bind(report_type)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn recent_reports_for_account(
+    pool: &PgPool,
+    account_id: i64,
+    report_type: &str,
+    since: NaiveDateTime,
+) -> Result<Vec<AccountReportRow>, DbError> {
+    Ok(sqlx::query_as::<_, AccountReportRow>(
+        "SELECT id, user_id, message, account_id, attachment_id, workflow_state, \
+                report_type, progress, created_at, updated_at, parameters, \
+                current_line, total_lines, start_at, end_at \
+         FROM account_reports \
+         WHERE account_id = $1 AND report_type = $2 \
+           AND workflow_state IN ('created', 'running', 'compiling') \
+           AND created_at >= $3 \
+         ORDER BY created_at DESC",
+    )
+    .bind(account_id)
+    .bind(report_type)
+    .bind(since)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn insert_account_report(
+    pool: &PgPool,
+    account_id: i64,
+    user_id: i64,
+    report_type: &str,
+    parameters_yaml: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<AccountReportRow, DbError> {
+    Ok(sqlx::query_as::<_, AccountReportRow>(
+        "INSERT INTO account_reports \
+         (account_id, user_id, report_type, parameters, workflow_state, progress, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, 'created', 0, $5, $5) \
+         RETURNING id, user_id, message, account_id, attachment_id, workflow_state, \
+                   report_type, progress, created_at, updated_at, parameters, \
+                   current_line, total_lines, start_at, end_at",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .bind(report_type)
+    .bind(parameters_yaml)
+    .bind(now)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn update_account_report_state(
+    pool: &PgPool,
+    id: i64,
+    new_state: &str,
+    now: NaiveDateTime,
+) -> Result<AccountReportRow, DbError> {
+    let mut tx = pool.begin().await?;
+    let row = sqlx::query_as::<_, AccountReportRow>(
+        "UPDATE account_reports SET workflow_state = $2, updated_at = $3 \
+         WHERE id = $1 \
+         RETURNING id, user_id, message, account_id, attachment_id, workflow_state, \
+                   report_type, progress, created_at, updated_at, parameters, \
+                   current_line, total_lines, start_at, end_at",
+    )
+    .bind(id)
+    .bind(new_state)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        "UPDATE account_report_runners SET workflow_state = 'aborted', updated_at = $2 \
+         WHERE account_report_id = $1 AND workflow_state NOT IN ('complete', 'error', 'aborted')",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(row)
+}
+
+pub async fn any_enrollment_term_exists(
+    pool: &PgPool,
+    root_account_id: i64,
+    ids: &[i64],
+) -> Result<bool, DbError> {
+    if ids.is_empty() {
+        return Ok(false);
+    }
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+             SELECT 1 FROM enrollment_terms \
+             WHERE root_account_id = $1 AND id = ANY($2) AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(root_account_id)
+    .bind(ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+// ---------------------------------------------------------------------------
+// Shared brand configs
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct SharedBrandConfigRow {
+    pub id: i64,
+    pub account_id: Option<i64>,
+    pub brand_config_md5: String,
+    pub name: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn brand_config_exists(pool: &PgPool, md5: &str) -> Result<bool, DbError> {
+    let exists: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM brand_configs WHERE md5 = $1)")
+            .bind(md5)
+            .fetch_one(pool)
+            .await?;
+    Ok(exists)
+}
+
+pub async fn find_shared_brand_config(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<SharedBrandConfigRow>, DbError> {
+    Ok(sqlx::query_as::<_, SharedBrandConfigRow>(
+        "SELECT id, account_id, brand_config_md5, name, created_at, updated_at \
+         FROM shared_brand_configs WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn insert_shared_brand_config(
+    pool: &PgPool,
+    account_id: i64,
+    name: Option<&str>,
+    brand_config_md5: &str,
+    now: NaiveDateTime,
+) -> Result<SharedBrandConfigRow, DbError> {
+    Ok(sqlx::query_as::<_, SharedBrandConfigRow>(
+        "INSERT INTO shared_brand_configs \
+         (account_id, name, brand_config_md5, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $4) \
+         RETURNING id, account_id, brand_config_md5, name, created_at, updated_at",
+    )
+    .bind(account_id)
+    .bind(name)
+    .bind(brand_config_md5)
+    .bind(now)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn update_shared_brand_config(
+    pool: &PgPool,
+    id: i64,
+    name: Option<&str>,
+    brand_config_md5: &str,
+    now: NaiveDateTime,
+) -> Result<SharedBrandConfigRow, DbError> {
+    Ok(sqlx::query_as::<_, SharedBrandConfigRow>(
+        "UPDATE shared_brand_configs \
+         SET name = $2, brand_config_md5 = $3, updated_at = $4 \
+         WHERE id = $1 \
+         RETURNING id, account_id, brand_config_md5, name, created_at, updated_at",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(brand_config_md5)
+    .bind(now)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn delete_shared_brand_config(pool: &PgPool, id: i64) -> Result<(), DbError> {
+    sqlx::query("DELETE FROM shared_brand_configs WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Plugin settings (Kaltura) & User account associations
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct PluginSettingRow {
+    pub settings: Option<String>,
+    pub disabled: Option<bool>,
+}
+
+pub async fn find_plugin_setting(
+    pool: &PgPool,
+    name: &str,
+) -> Result<Option<PluginSettingRow>, DbError> {
+    Ok(sqlx::query_as::<_, PluginSettingRow>(
+        "SELECT settings, disabled FROM plugin_settings WHERE name = $1 LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn user_associated_with_account(
+    pool: &PgPool,
+    account_id: i64,
+    user_id: i64,
+) -> Result<bool, DbError> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM user_account_associations WHERE account_id = $1 AND user_id = $2)",
+    )
+    .bind(account_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct SimpleRoleRow {
+    pub id: i64,
+    pub name: String,
+    pub workflow_state: String,
+    pub root_account_id: Option<i64>,
+}
+
+pub async fn find_simple_roles_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<SimpleRoleRow>, DbError> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as::<_, SimpleRoleRow>(
+        "SELECT id, name, workflow_state, root_account_id FROM roles WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await?)
+}
