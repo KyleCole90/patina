@@ -93,6 +93,18 @@
             </div>
           </a>
         </li>
+{%- if has_groups %}
+        <li class="menu-item ic-app-header__menu-list-item {% if active.groups %} ic-app-header__menu-list-item--active{% endif %}">
+          <a id="global_nav_groups_link" role="button" href="/groups" class="ic-app-header__menu-list-link">
+            <div class="menu-item-icon-container" aria-hidden="true">
+              {{ svg.groups }}
+            </div>
+            <div class="menu-item__text">
+              Groups
+            </div>
+          </a>
+        </li>
+{%- endif %}
       <li class="menu-item ic-app-header__menu-list-item {% if active.calendar %} ic-app-header__menu-list-item--active{% endif %}">
         <a id="global_nav_calendar_link" href="/calendar" class="ic-app-header__menu-list-link">
           <div class="menu-item-icon-container" aria-hidden="true">
@@ -136,8 +148,8 @@
           role="button"
           href="#"
           class="ic-app-header__menu-list-link ic-app-header__menu-list-link--nav-toggle"
-          aria-label="Minimize global navigation"
-          title="Minimize global navigation"
+          aria-label="{% if collapse_global_nav %}Expand global navigation{% else %}Minimize global navigation{% endif %}"
+          title="{% if collapse_global_nav %}Expand global navigation{% else %}Minimize global navigation{% endif %}"
         >
           <div class="menu-item-icon-container" aria-hidden="true">
             {{ svg.navtoggle }}

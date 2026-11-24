@@ -44,6 +44,8 @@ pub struct Shell {
     /// `Account.site_admin.lookup_feature_flag("use_dyslexic_font")` on the
     /// user, as `can_see_dyslexic_font_feature_flag?` reads it.
     pub can_see_dyslexic: bool,
+    /// `User#current_active_groups?`: shows the Groups link in global nav.
+    pub has_groups: bool,
     /// Every active LTI tool; [`super::context`] reads their tabs.
     pub tools: Vec<canvas_db::nav_tabs::NavTool>,
 }
@@ -114,7 +116,8 @@ const USER_FLAGS: &[&str] = &[
     "disable_keyboard_shortcuts", "disable_alert_timeouts", "underline_all_links",
 ];
 
-/// `users.preferences` keys whose every value the port renders.
+/// `users.preferences` keys whose every value the port renders (or that do not
+/// affect the shared page layout shell).
 const KNOWN_PREFERENCES: &[&str] = &[
     "send_scores_in_emails", "read_notification_privacy_info", "accepted_terms", "disable_inbox",
     "dashboard_view", "hide_dashcard_color_overlays", "recent_activity_dashboard",
@@ -124,6 +127,13 @@ const KNOWN_PREFERENCES: &[&str] = &[
     "widget_dashboard_user_preference", "widget_dashboard_config",
     "gradebook_version", "gradebook_settings", "gradebook_column_order",
     "gradebook_column_size", "course_grades_assignment_order",
+    "files_ui_version", "enable_speedgrader_grade_by_question",
+    "discussions_splitscreen_view", "inbox_labels",
+    "learning_mastery_gradebook_settings", "learner_dashboard_tab_selection",
+    "create_announcements_unlocked", "educator_dashboard_config",
+    "elementary_dashboard_disabled", "collapse_global_nav", "collapse_course_nav",
+    "split_screen_view_deeply_nested_alert", "send_scores_in_emails_override",
+    "unread_submission_annotations", "unread_rubric_comments", "manual_mark_as_read",
 ];
 
 /// `params` that switch layout modes the port doesn't render.
@@ -165,10 +175,15 @@ impl Shell {
             // the save may have renamed the user
             user = users::profile(pool, me).await?.ok_or(Fallback("user row"))?;
         }
-        let prefs = Settings::parse(user.preferences.as_deref());
+        let mut prefs = Settings::parse(user.preferences.as_deref());
         if let Some(k) = prefs.keys().into_iter().find(|k| !KNOWN_PREFERENCES.contains(&k.as_str())) {
             tracing::info!(preference = k, "unported user preference");
             return Err(Fallback("user preferences"));
+        }
+        if prefs.str("files_ui_version") == Some(":external") {
+            let ext = unported::preference_value(pool, me, "files_ui_version").await?;
+            prefs = replace_external_pref(user.preferences.as_deref(), "files_ui_version", ext.as_deref())
+                .ok_or(Fallback("external files_ui_version yaml"))?;
         }
         let root = accounts::layout(pool, ctx.domain_root_account.id)
             .await?
@@ -188,14 +203,16 @@ impl Shell {
                 return Err(Fallback("root account setting"));
             }
         }
-        if accounts::any_brand_config(pool).await?
-            || accounts::any_k5(pool).await?
-            || unported::nav_menu_links(pool).await?
-            || unported::group_memberships(pool, me).await?
-            || unported::user_preference_values(pool, me).await?
-        {
-            return Err(Fallback("unported rows"));
+        if accounts::any_brand_config(pool).await? {
+            return Err(Fallback("brand_config"));
         }
+        if accounts::any_k5(pool).await? {
+            return Err(Fallback("k5 account"));
+        }
+        if unported::user_preference_values(pool, me).await? {
+            return Err(Fallback("user_preference_values"));
+        }
+        let has_groups = unported::has_current_active_groups(pool, me, ctx.clock.now_naive()).await?;
         // LTI tools: only course and account tabs read the ones allowed here
         let tools = canvas_db::nav_tabs::active_tools(pool).await?;
         if !super::context::tools_supported(&tools) {
@@ -245,6 +262,9 @@ impl Shell {
         }
         if flags[&(Owner::Root, "javascript_csp")] {
             return Err(Fallback("javascript_csp"));
+        }
+        if flags[&(Owner::Root, "nav_menu_links")] && unported::nav_menu_links(pool).await? {
+            return Err(Fallback("nav_menu_links"));
         }
         // `brand_config_account`: `any_brand_config` and `javascript_csp` are
         // false, so a subaccount of `root` differs from `root` only if one of
@@ -299,6 +319,7 @@ impl Shell {
             root,
             flags,
             can_see_dyslexic,
+            has_groups,
             tools,
         })
     }
@@ -448,6 +469,16 @@ impl Shell {
     pub fn potentially_underage(&self) -> bool {
         self.prefs.truthy("underage") || self.k12()
     }
+
+    /// `User#collapse_global_nav?`
+    pub fn collapse_global_nav(&self) -> bool {
+        self.prefs.truthy("collapse_global_nav")
+    }
+
+    /// `User#collapse_course_nav?`
+    pub fn collapse_course_nav(&self) -> bool {
+        self.prefs.truthy("collapse_course_nav")
+    }
 }
 
 /// `infer_locale` for a user and root with no locale of their own: the
@@ -478,9 +509,42 @@ pub(crate) fn english_only(accept_language: Option<&str>, browser_locale: Option
     }
 }
 
+/// Replaces an `:external` preference entry in a user's Psych YAML hash with
+/// the resolved value from `user_preference_values`, so callers reading
+/// `shell.prefs` (e.g. `routes/files.rs`) see the actual value.
+fn replace_external_pref(raw_prefs: Option<&str>, key: &str, ext_yaml: Option<&str>) -> Option<Settings> {
+    use yaml_rust2::{Yaml, YamlEmitter, YamlLoader};
+    let mut doc = raw_prefs.and_then(|t| YamlLoader::load_from_str(t).ok())?.pop()?;
+    let Yaml::Hash(ref mut h) = doc else { return None };
+    let val = match ext_yaml.and_then(|t| YamlLoader::load_from_str(t).ok()).and_then(|mut d| d.pop()) {
+        Some(v) => v,
+        None => Yaml::Null,
+    };
+    let sym = Yaml::String(format!(":{key}"));
+    let plain = Yaml::String(key.to_string());
+    if h.contains_key(&sym) {
+        h.insert(sym, val);
+    } else {
+        h.insert(plain, val);
+    }
+    let mut out = String::new();
+    YamlEmitter::new(&mut out).dump(&doc).ok()?;
+    Some(Settings::parse(Some(&out)))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::english_only;
+    use super::{english_only, replace_external_pref};
+
+    #[test]
+    fn resolves_external_pref_into_settings() {
+        let raw = "---\n:files_ui_version: :external\n:collapse_global_nav: true\n";
+        let s = replace_external_pref(Some(raw), "files_ui_version", Some("--- v1\n")).unwrap();
+        assert_eq!(s.str("files_ui_version"), Some("v1"));
+        assert!(s.truthy("collapse_global_nav"));
+        let s_none = replace_external_pref(Some(raw), "files_ui_version", None).unwrap();
+        assert_eq!(s_none.str("files_ui_version"), None);
+    }
 
     #[test]
     fn english_browsers_only() {

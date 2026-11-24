@@ -44,6 +44,7 @@ fn svgs() -> Tpl {
         accounts => svg!("_svg_icon_accounts_new_styles.svg"),
         dashboard => svg!("_svg_icon_dashboard.svg"),
         courses => svg!("_svg_icon_courses_new_styles.svg"),
+        groups => svg!("_svg_icon_groups_new_styles.svg"),
         calendar => svg!("_svg_icon_calendar_new_styles.svg"),
         inbox => svg!("_svg_icon_inbox.svg"),
         help => svg!("_svg_icon_help.svg"),
@@ -170,10 +171,12 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     head_scripts.push(a.url_for("timezone/en_US.js").ok_or(missing("locale js"))?);
 
     let right_side = page.right_side.filter(|r| !r.trim().is_empty());
+    let collapse_course_menu = page.collapse_course_menu || shell.collapse_course_nav();
+    let collapse_global_nav = shell.collapse_global_nav();
     let mut body: Vec<String> = page.body_classes.into_iter().map(str::to_string).collect();
     if page.tabs.is_some() {
         body.push("with-left-side".to_string());
-        if !page.collapse_course_menu {
+        if !collapse_course_menu {
             body.push("course-menu-expanded".into());
         }
     }
@@ -193,7 +196,11 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if shell.flag(Owner::User, "underline_all_links") {
         body.push("Underline-All-Links__enabled".into());
     }
-    body.push("primary-nav-expanded".into());
+    if collapse_global_nav {
+        body.push("primary-nav-transitions".into());
+    } else {
+        body.push("primary-nav-expanded".into());
+    }
     if shell.flag(Owner::Root, "full_width_everywhere") {
         body.push("full-width".into());
     }
@@ -261,8 +268,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 student_view_href => page.student_view_button,
                 tabs => (!tabs.is_empty()).then_some(tabs),
                 nav_name => nav::nav_name(path),
-                hide_menu_text => if page.collapse_course_menu { nav::show_menu_text(path) } else { nav::hide_menu_text(path) },
-                left_side_display => if page.collapse_course_menu { "none" } else { "block" },
+                hide_menu_text => if collapse_course_menu { nav::show_menu_text(path) } else { nav::hide_menu_text(path) },
+                left_side_display => if collapse_course_menu { "none" } else { "block" },
                 content => Tpl::from_safe_string(page.content),
                 right_side => Tpl::from_safe_string(right_side.unwrap_or_default()),
                 keyboard_navigation => page.keyboard_navigation.map(Tpl::from_safe_string),
@@ -276,11 +283,14 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 avatar_url => shell.avatar_url,
                 user_short_name => shell.user.short_name(),
                 adminable => shell.adminable(),
+                has_groups => shell.has_groups,
+                collapse_global_nav,
                 active => context! {
                     profile => path.starts_with("/profile"),
                     accounts => path.starts_with("/accounts"),
                     dashboard => req.path == "/",
                     courses => path.starts_with("/courses"),
+                    groups => path.starts_with("/groups"),
                     calendar => path.starts_with("/calendar"),
                     conversations => path.starts_with("/conversations"),
                 },
