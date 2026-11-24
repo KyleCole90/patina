@@ -1314,7 +1314,7 @@ pub async fn list_files(
         "updated_at" => sql.push_str(&format!(" ORDER BY attachments.updated_at {dir}, attachments.id {dir}")),
         "content_type" => sql.push_str(&format!(" ORDER BY attachments.content_type {dir}, attachments.id {dir}")),
         "user" | "modified_by" => sql.push_str(&format!(
-            " ORDER BY u.sortable_name IS NULL {dir}, LOWER(u.sortable_name) {dir}, attachments.id {dir}"
+            " ORDER BY u.sortable_name IS NULL ASC, LOWER(u.sortable_name) {dir}, attachments.id {dir}"
         )),
         "rights" => sql.push_str(&format!(
             " ORDER BY ur.use_justification {dir}, attachments.id {dir}"
@@ -2394,11 +2394,13 @@ pub fn clone_folder_recursive<'a>(
         };
 
         let parent_full = dest_parent.full_name.as_deref().unwrap_or("");
-        let src_name = src_folder.name.as_deref().unwrap_or("");
+        let raw_name = src_folder.name.as_deref().unwrap_or("New Folder").trim().replace('/', "_");
+        let base_name = if raw_name.is_empty() { "New Folder" } else { raw_name.as_str() };
+        let final_name = deduplicate_folder_name(pool, dest_parent.id, base_name, None).await?;
         let full_name = if parent_full.is_empty() {
-            src_name.to_string()
+            final_name.clone()
         } else {
-            format!("{parent_full}/{src_name}")
+            format!("{parent_full}/{final_name}")
         };
         let pos = next_folder_position(pool, dest_parent.id).await?;
         let dest_root_account_id = dest_parent.root_account_id.unwrap_or(0);
@@ -2411,7 +2413,7 @@ pub fn clone_folder_recursive<'a>(
              VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)
              RETURNING {FOLDER_COLS}"
         ))
-        .bind(&src_folder.name)
+        .bind(&final_name)
         .bind(&full_name)
         .bind(dest_parent.context_id)
         .bind(&dest_parent.context_type)

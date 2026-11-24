@@ -1955,7 +1955,7 @@ async fn create_self_enrollment(
                     None => {
                         return Ok(call.error(ApiError::Json(
                             StatusCode::BAD_REQUEST,
-                            json!({"message": "Course does not have an open section for self-enrollment"}),
+                            json!({"message": "Course has no open sections"}),
                         )));
                     }
                 }
@@ -2001,7 +2001,7 @@ async fn create_self_enrollment(
             .collect();
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
-            json!({"user": {"self_enrollment_code": errs}}),
+            json!({"user": {"errors": {"self_enrollment_code": errs}}}),
         )));
     }
 
