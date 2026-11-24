@@ -2218,3 +2218,17 @@ pub async fn account_chain_has_default_grading_standard(
     .await?;
     Ok(exists)
 }
+
+/// Whether `course_id` has an active (non-deleted) blueprint child subscription.
+pub async fn course_is_blueprint_child(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.master_courses_child_subscriptions \
+           WHERE child_course_id = $1 AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}

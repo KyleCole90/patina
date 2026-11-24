@@ -470,6 +470,9 @@ async fn build_assignment_date_details_response(
     let Some(asg) = store::find_active_assignment_meta(pool, course.id, asg_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if store::course_is_blueprint_child(pool, course.id).await? {
+        return Err(Fallback("date_details blueprint child course"));
+    }
 
     let all_ovs = store::all_active_overrides_for_assignment(pool, asg_id).await?;
     let page = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
@@ -478,6 +481,9 @@ async fn build_assignment_date_details_response(
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
     let excludes = ruby_array(&call.params, "exclude").unwrap_or_default();
+    if has_str(&includes, "peer_review") {
+        return Err(Fallback("date_details include peer_review"));
+    }
 
     let scope = GroupScope {
         users: me.map(UserId).into_iter().collect(),
@@ -678,6 +684,9 @@ async fn show_page_action(
         // but `graded?` is STILL `false` for `WikiPage`!
         return Err(Fallback("date_details wiki_page with assignment"));
     }
+    if store::course_is_blueprint_child(pool, course.id).await? {
+        return Err(Fallback("date_details blueprint child course"));
+    }
 
     let all_ovs = store::active_overrides_for_object(pool, "wiki_page_id", page.id, "WikiPage").await?;
     let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
@@ -790,6 +799,9 @@ async fn show_discussion_action(
     }
 
     // Ungraded discussion topic.
+    if store::course_is_blueprint_child(pool, course.id).await? {
+        return Err(Fallback("date_details blueprint child course"));
+    }
     let all_ovs = store::active_overrides_for_object(pool, "discussion_topic_id", topic.id, "DiscussionTopic").await?;
     let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
     let page_ovs = pager.slice(&all_ovs);
@@ -906,6 +918,9 @@ async fn show_quiz_action(
         .await?;
     if !allowed {
         return Ok(unauthorized(&call));
+    }
+    if store::course_is_blueprint_child(pool, course.id).await? {
+        return Err(Fallback("date_details blueprint child course"));
     }
 
     let route = format!("{}/api/v1/courses/{}/quizzes/{}/date_details", call.origin, course.id, quiz.id);
@@ -1047,6 +1062,7 @@ async fn update_page_action(
     // Simple ungraded page date update without overrides or blueprint locks.
     if page.assignment_id.is_some()
         || call.params.has("assignment_overrides")
+        || store::course_is_blueprint_child(pool, course.id).await?
         || store::is_master_course_child_content(pool, "WikiPage", page.id).await?
         || cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
     {
@@ -1134,6 +1150,7 @@ async fn update_discussion_action(
     if topic.assignment_id.is_some()
         || topic.is_section_specific
         || call.params.has("assignment_overrides")
+        || store::course_is_blueprint_child(pool, course.id).await?
         || store::is_master_course_child_content(pool, "DiscussionTopic", topic.id).await?
         || cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC")
     {

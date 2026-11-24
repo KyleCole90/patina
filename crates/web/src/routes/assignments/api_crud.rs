@@ -109,6 +109,9 @@ async fn show_action(
     let now = call.ctx.clock.now_naive();
 
     let mut includes = ruby_array(params, "include").unwrap_or_default();
+    if has_str(&includes, "peer_review") {
+        return Err(Fallback("assignments_api show include peer_review"));
+    }
     let include_can_submit = has_str(&includes, "can_submit");
     if include_can_submit && !has_str(&includes, "submission") {
         includes.push("submission".into());
@@ -181,6 +184,17 @@ async fn show_action(
                 jwt_key,
             };
             let a_row = &rows.assignments[&asg_id];
+            let is_active_observer = me.is_some_and(|uid| {
+                p.facts.coursework.cw_enrollments.iter().any(|e| {
+                    e.course_id == CourseId(course.id)
+                        && e.user_id == UserId(uid)
+                        && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive" | "completed")
+                })
+            });
+            if is_active_observer && a_row.only_visible_to_overrides {
+                return Err(Unported("observer differentiated assignment visibility"));
+            }
             if !av.assignment_visible_to_user(a_row, me) {
                 return Ok(Err(()));
             }

@@ -618,6 +618,9 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     let filter_asg_ids = parse_assignment_ids(params)?;
 
     let include_assignments = has_str(&includes, "assignments");
+    if include_assignments && has_str(&includes, "peer_review") {
+        return Err(Fallback("assignment_groups include peer_review"));
+    }
     let include_submission = include_assignments && has_str(&includes, "submission");
     let observed_users = include_submission && has_str(&includes, "observed_users");
     if observed_users && me.is_none() {
@@ -737,6 +740,22 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                         && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
                 })
             });
+            let is_active_observer = me.is_some_and(|uid| {
+                p.facts.coursework.cw_enrollments.iter().any(|e| {
+                    e.course_id == CourseId(course.id)
+                        && e.user_id == UserId(uid)
+                        && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive" | "completed")
+                })
+            });
+            if !can_read_all_asgs
+                && is_active_observer
+                && candidate_asgs
+                    .iter()
+                    .any(|a| rows.assignments.get(&a.id).is_some_and(|ar| ar.only_visible_to_overrides))
+            {
+                return Err(Unported("observer differentiated assignment visibility"));
+            }
             let visible_asgs: Vec<&adb::CourseAssignmentRef> = if !can_read_all_asgs && enrolled_in_course {
                 candidate_asgs
                     .iter()
@@ -953,8 +972,23 @@ async fn assignments_action(
                         && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
                 })
             });
+            let is_active_observer = me.is_some_and(|uid| {
+                p.facts.coursework.cw_enrollments.iter().any(|e| {
+                    e.course_id == CourseId(course.id)
+                        && e.user_id == UserId(uid)
+                        && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive" | "completed")
+                })
+            });
+            if is_active_observer
+                && all_ids
+                    .iter()
+                    .any(|id| vis_rows.assignments.get(id).is_some_and(|ar| ar.only_visible_to_overrides))
+            {
+                return Err(Unported("observer differentiated assignment visibility"));
+            }
             if !enrolled_in_course {
-                return all_ids.clone();
+                return Ok(all_ids.clone());
             }
             let v = view(&call, p, &vis_rows.base);
             let av = AssignmentView {
@@ -963,13 +997,15 @@ async fn assignments_action(
                 encryption_key: &ek,
                 jwt_key: jk,
             };
-            all_ids
-                .iter()
-                .copied()
-                .filter(|id| av.assignment_visible_to_user(&vis_rows.assignments[id], me))
-                .collect()
+            Ok::<Vec<i64>, Unported>(
+                all_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| av.assignment_visible_to_user(&vis_rows.assignments[id], me))
+                    .collect(),
+            )
         })
-        .await?
+        .await??
     } else {
         all_ids
     };
@@ -998,6 +1034,9 @@ async fn assignments_action(
     }
 
     let includes = ruby_array(params, "include").unwrap_or_default();
+    if has_str(&includes, "peer_review") {
+        return Err(Fallback("assignments_api include peer_review"));
+    }
     let include_submission = has_str(&includes, "submission");
     let observed_users = include_submission && has_str(&includes, "observed_users");
     let override_dates = if params.has("override_assignment_dates") {
