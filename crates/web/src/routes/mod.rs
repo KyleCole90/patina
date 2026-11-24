@@ -16,6 +16,7 @@ mod eportfolios;
 mod feature_flags;
 mod files;
 mod grading_config;
+mod graphql;
 mod groups_collab;
 mod health;
 mod inbox;
