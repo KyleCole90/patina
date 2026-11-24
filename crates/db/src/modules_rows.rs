@@ -2820,8 +2820,8 @@ pub async fn sync_module_override_students(
             sqlx::query(
                 "INSERT INTO public.assignment_override_students \
                     (assignment_override_id, context_module_id, user_id, workflow_state, \
-                     root_account_id, no_enrollment, created_at, updated_at) \
-                 VALUES ($1, $2, $3, 'active', $4, FALSE, $5, $5)",
+                     root_account_id, created_at, updated_at) \
+                 VALUES ($1, $2, $3, 'active', $4, $5, $5)",
             )
             .bind(override_id)
             .bind(module_id)
