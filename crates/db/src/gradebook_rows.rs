@@ -1921,9 +1921,9 @@ pub async fn find_or_create_conversation_attachments_folder(
             sqlx::query_scalar(
                 "INSERT INTO public.folders
                    (name, full_name, context_id, context_type, parent_folder_id,
-                    workflow_state, position, hidden, locked, created_at, updated_at)
+                    workflow_state, root_account_id, created_at, updated_at)
                  VALUES ('my files', 'my files', $1, 'User', NULL,
-                         'visible', 1, false, false, $2, $2)
+                         'visible', 0, $2, $2)
                  RETURNING id",
             )
             .bind(user_id)
@@ -1936,9 +1936,9 @@ pub async fn find_or_create_conversation_attachments_folder(
     let sub_id: i64 = sqlx::query_scalar(
         "INSERT INTO public.folders
            (name, full_name, context_id, context_type, parent_folder_id,
-            workflow_state, position, hidden, locked, created_at, updated_at)
+            workflow_state, position, root_account_id, created_at, updated_at)
          VALUES ('conversation attachments', 'my files/conversation attachments', $1, 'User', $2,
-                 'visible', 1, false, false, $3, $3)
+                 'visible', 1, 0, $3, $3)
          RETURNING id",
     )
     .bind(user_id)
