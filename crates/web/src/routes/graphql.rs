@@ -15,6 +15,10 @@ mod ops_batch2;
 mod ops_batch3;
 mod ops_extra;
 mod ops_modules;
+mod ops_dashboard;
+mod ops_discussions;
+mod ops_grading;
+mod ops_inbox_outcomes;
 
 use axum::Router;
 use axum::extract::{Request, State};
@@ -141,6 +145,18 @@ async fn execute_action(call: Call, accept_json: bool) -> Outcome {
         return res;
     }
     if let Some(res) = ops_batch3::dispatch(&gql).await {
+        return res;
+    }
+    if let Some(res) = ops_discussions::dispatch(&gql).await {
+        return res;
+    }
+    if let Some(res) = ops_dashboard::dispatch(&gql).await {
+        return res;
+    }
+    if let Some(res) = ops_grading::dispatch(&gql).await {
+        return res;
+    }
+    if let Some(res) = ops_inbox_outcomes::dispatch(&gql).await {
         return res;
     }
 
