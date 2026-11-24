@@ -33,6 +33,10 @@ mod sis_jobs;
 mod speedgrader;
 mod submissions;
 mod users;
+mod quizzes;
+mod migrations;
+mod lti;
+mod gradebook;
 
 use axum::Router;
 use axum::routing::{MethodRouter, get};
@@ -84,6 +88,10 @@ pub fn table() -> Router<AppState> {
         .merge(submissions::routes())
         .merge(polls_ai::routes())
         .merge(users::routes())
+        .merge(quizzes::routes())
+        .merge(migrations::routes())
+        .merge(lti::routes())
+        .merge(gradebook::routes())
 }
 
 pub(crate) fn ported(route: MethodRouter<AppState>) -> MethodRouter<AppState> {

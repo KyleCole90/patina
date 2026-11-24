@@ -51,6 +51,10 @@ mod shards;
 pub mod unported;
 pub mod users;
 pub mod users_rows;
+pub mod gradebook_rows;
+pub mod lti_rows;
+pub mod migrations_rows;
+pub mod quizzes_store;
 
 pub use config::DbConfig;
 pub use shards::{Shard, Shards, default_shard_id};
