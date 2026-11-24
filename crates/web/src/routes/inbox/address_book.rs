@@ -1830,10 +1830,11 @@ async fn load_all_contexts(
         .cloned()
         .collect();
 
-    let (course_perms_map, group_perms_map, group_read_map) = pflags
+    let (course_perms_map, course_can_manage_tags, group_perms_map, group_read_map) = pflags
         .settle(&fenv, |features| {
             let p = Policy::new(&facts, features, now);
             let mut cp: HashMap<i64, Map<String, Value>> = HashMap::new();
+            let mut ctags: HashMap<i64, bool> = HashMap::new();
             for &cid in &all_course_ids {
                 let mut m = Map::new();
                 if let Some(c) = facts.courses.get(&CourseId(cid)) {
@@ -1842,6 +1843,12 @@ async fn load_all_contexts(
                             m.insert(perm.clone(), json!(true));
                         }
                     }
+                    ctags.insert(
+                        cid,
+                        p.grants(c, Some(UserId(me)), "manage_tags_add")
+                            || p.grants(c, Some(UserId(me)), "manage_tags_manage")
+                            || p.grants(c, Some(UserId(me)), "manage_tags_delete"),
+                    );
                 }
                 cp.insert(cid, m);
             }
@@ -1859,7 +1866,7 @@ async fn load_all_contexts(
                 }
                 gp.insert(gid, m);
             }
-            (cp, gp, gread)
+            (cp, ctags, gp, gread)
         })
         .await?;
 
@@ -2000,6 +2007,14 @@ async fn load_all_contexts(
 
     let mut diff_tags_map: HashMap<i64, ContextEntry> = HashMap::new();
     for g in diff_tags_list {
+        if g.context_type == "Course"
+            && !course_can_manage_tags
+                .get(&g.context_id)
+                .copied()
+                .unwrap_or(false)
+        {
+            continue;
+        }
         let ctx_name = cname_map.get(&g.context_id).cloned();
         diff_tags_map.insert(
             g.id,
