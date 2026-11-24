@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use crate::AppState;
 use crate::proxy::Proxied;
 
-pub async fn layer(State(app): State<AppState>, req: Request, next: Next) -> Response {
+pub async fn layer(State(app): State<AppState>, mut req: Request, next: Next) -> Response {
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     // the spec example that sent it (test-mode contract), for per-example counts
@@ -21,12 +21,25 @@ pub async fn layer(State(app): State<AppState>, req: Request, next: Next) -> Res
         .test_mode
         .then(|| header_string(req.headers(), HeaderName::from_static("x-canvas-test-example")))
         .flatten();
+    let mut operation_name: Option<String> = None;
+    if method == Method::POST && (path == "/api/graphql" || path == "/api/graphql.json") {
+        let (op, rebuilt) = peek_graphql_operation_name(req).await;
+        operation_name = op;
+        req = rebuilt;
+    }
     let conditional = matches!(method, Method::GET | Method::HEAD);
     let if_none_match = header_string(req.headers(), header::IF_NONE_MATCH);
     let if_modified_since = header_string(req.headers(), header::IF_MODIFIED_SINCE);
     let res = next.run(req).await;
     if res.extensions().get::<Proxied>().is_some() {
-        tracing::info!(served = "proxy", %method, path, status = res.status().as_u16(), example);
+        tracing::info!(
+            served = "proxy",
+            %method,
+            path,
+            status = res.status().as_u16(),
+            example,
+            operationName = operation_name,
+        );
         return res;
     }
     let mut res = etag(res).await;
@@ -39,8 +52,134 @@ pub async fn layer(State(app): State<AppState>, req: Request, next: Next) -> Res
         res.headers_mut().remove(header::CONTENT_LENGTH);
         *res.body_mut() = Body::empty();
     }
-    tracing::info!(served = "rust", %method, path, status = res.status().as_u16(), example);
+    tracing::info!(
+        served = "rust",
+        %method,
+        path,
+        status = res.status().as_u16(),
+        example,
+        operationName = operation_name,
+    );
     res
+}
+
+/// Peeks the request body of a `POST /api/graphql` request to extract its
+/// GraphQL `operationName` (for proxy/server logging), returning the request
+/// intact so downstream handlers and Rails see the original bytes.
+async fn peek_graphql_operation_name(req: Request) -> (Option<String>, Request) {
+    const MAX_PEEK: usize = 4 << 20;
+    let content_len = req
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    if content_len.is_some_and(|n| n > MAX_PEEK) {
+        return (None, req);
+    }
+    let content_type = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let can_peek = content_type.is_empty()
+        || content_type.starts_with("application/json")
+        || content_type.starts_with("application/x-www-form-urlencoded");
+    if !can_peek {
+        let op = extract_op_from_urlencoded(req.uri().query().unwrap_or(""));
+        return (op, req);
+    }
+    let (parts, body) = req.into_parts();
+    match to_bytes(body, MAX_PEEK).await {
+        Ok(bytes) => {
+            let op = extract_graphql_op(&content_type, parts.uri.query().unwrap_or(""), &bytes);
+            (op, Request::from_parts(parts, Body::from(bytes)))
+        }
+        Err(_) => (None, Request::from_parts(parts, Body::empty())),
+    }
+}
+
+fn extract_graphql_op(content_type: &str, uri_query: &str, body: &[u8]) -> Option<String> {
+    if content_type.starts_with("application/x-www-form-urlencoded") {
+        if let Some(op) = std::str::from_utf8(body).ok().and_then(extract_op_from_urlencoded) {
+            return Some(op);
+        }
+    } else if !body.is_empty() {
+        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) {
+            if let Some(op) = extract_op_from_json(&val) {
+                return Some(op);
+            }
+        }
+    }
+    extract_op_from_urlencoded(uri_query)
+}
+
+fn extract_op_from_json(val: &serde_json::Value) -> Option<String> {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(name) = map
+                .get("operationName")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(name.to_string());
+            }
+            map.get("query")
+                .and_then(|v| v.as_str())
+                .map(extract_op_from_query_doc)
+        }
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            let names: Vec<String> = items.iter().filter_map(extract_op_from_json).collect();
+            (!names.is_empty()).then(|| names.join(","))
+        }
+        _ => None,
+    }
+}
+
+fn extract_op_from_urlencoded(qs: &str) -> Option<String> {
+    let mut query_doc: Option<String> = None;
+    for (k, v) in form_urlencoded::parse(qs.as_bytes()) {
+        if k == "operationName" {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        } else if k == "query" && query_doc.is_none() {
+            query_doc = Some(v.into_owned());
+        }
+    }
+    query_doc.as_deref().map(extract_op_from_query_doc)
+}
+
+/// Extracts the operation name from a GraphQL document when `operationName`
+/// was not explicitly supplied. Returns `"<anonymous>"` for shorthand/unnamed ops.
+fn extract_op_from_query_doc(doc: &str) -> String {
+    let mut rest = doc;
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix('#') {
+            rest = after.split_once('\n').map_or("", |(_, tail)| tail);
+            continue;
+        }
+        break;
+    }
+    for kw in ["query", "mutation", "subscription"] {
+        if let Some(after) = rest.strip_prefix(kw) {
+            if after.chars().next().is_some_and(|c| c.is_ascii_whitespace()) {
+                let after = after.trim_start();
+                let name: String = after
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect();
+                if !name.is_empty() {
+                    return name;
+                }
+            }
+            return "<anonymous>".to_string();
+        }
+    }
+    "<anonymous>".to_string()
 }
 
 fn header_string(h: &HeaderMap, name: header::HeaderName) -> Option<String> {
@@ -113,5 +252,41 @@ mod tests {
         h.insert(header::LAST_MODIFIED, HeaderValue::from_static("Tue, 01 Apr 2025 10:00:00 GMT"));
         assert!(fresh(&h, None, Some("Tue, 01 Apr 2025 10:00:00 GMT")));
         assert!(!fresh(&h, None, Some("Mon, 31 Mar 2025 10:00:00 GMT")));
+    }
+
+    #[test]
+    fn extracts_graphql_operation_name() {
+        assert_eq!(
+            extract_graphql_op(
+                "application/json",
+                "",
+                br#"{"operationName":"GetModulesQuery","query":"query GetModulesQuery { course(id: \"1\") { id } }"}"#,
+            ),
+            Some("GetModulesQuery".into())
+        );
+        assert_eq!(
+            extract_graphql_op(
+                "application/json; charset=utf-8",
+                "",
+                br##"{"operationName":null,"query":"# comment\nmutation UpdateModule { updateModule { errors { message } } }"}"##,
+            ),
+            Some("UpdateModule".into())
+        );
+        assert_eq!(
+            extract_graphql_op(
+                "application/json",
+                "",
+                br#"{"query":"{ course(id: \"1\") { id } }"}"#,
+            ),
+            Some("<anonymous>".into())
+        );
+        assert_eq!(
+            extract_graphql_op(
+                "application/x-www-form-urlencoded",
+                "",
+                b"operationName=MyFormOp&query=query+MyFormOp+%7B+id+%7D",
+            ),
+            Some("MyFormOp".into())
+        );
     }
 }
