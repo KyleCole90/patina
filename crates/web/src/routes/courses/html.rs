@@ -216,9 +216,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     if !ctx.tab_enabled(TAB_PEOPLE) {
         return Err(Fallback("people tab disabled"));
     }
-    if root_flag_enabled(&req, &shell, "people_page_modernization").await? {
-        return Err(Fallback("people_page_modernization"));
-    }
+    let modernized_people = root_flag_enabled(&req, &shell, "people_page_modernization").await?;
 
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -490,9 +488,6 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         .await?;
     }
 
-    // `roster.html.erb:40`
-    env.insert("canManageCourse".into(), json!(ctx.can("manage")));
-
     // `log_asset_access(["roster", @context], "roster", "other")`
     let membership_type = cdb::first_course_enrollment_type(pool, cid, me).await?;
     let _ = cdb::log_course_asset_access(
@@ -508,6 +503,27 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         req.ctx.clock.now_naive(),
     )
     .await;
+
+    let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(TAB_PEOPLE))
+        .then(|| format!("/courses/{cid}/student_view/1"));
+
+    if modernized_people {
+        // `context_controller.rb:169`: `add_crumb t("People"), ...; js_bundle :course_people_new; render html: "", layout: true`
+        let page = ctx.page(Page {
+            js_bundles: vec!["course_people_new"],
+            env,
+            crumbs: vec![Crumb::link("People", format!("/courses/{cid}/users"))],
+            active_tab: Some("people"),
+            content: String::new(),
+            instui_topnav: true,
+            student_view_button,
+            ..Page::default()
+        });
+        return page::render(&req, &shell, page).await;
+    }
+
+    // `roster.html.erb:40`
+    env.insert("canManageCourse".into(), json!(ctx.can("manage")));
 
     // Render `app/views/context/roster.html.erb` + `_roster_right_side.html.erb`
     let mut menu = String::new();
@@ -557,8 +573,6 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         menu = menu,
     );
 
-    let student_view_button = (ctx.can("use_student_view") && !ctx.tab_hidden(TAB_PEOPLE))
-        .then(|| format!("/courses/{cid}/student_view/1"));
     let page = ctx.page(Page {
         title: Some(format!("Course Roster: {course_name}")),
         js_bundles: vec!["roster"],

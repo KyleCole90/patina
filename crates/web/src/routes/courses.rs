@@ -4,6 +4,8 @@
 //! `get_context` on a course and one request's permissions ([`Perm`]).
 
 mod a11y_rules;
+mod extra_actions;
+mod home_html;
 mod html;
 mod misc;
 mod settings;
@@ -211,11 +213,95 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/syllabus/accessibility/queue_scan",
             ported(post(misc::syllabus_accessibility_queue_scan)),
         )
-        // HTML pages (`context#roster`, `courses#link_validator`)
+        // HTML pages (`courses#show`, `courses#index`, `context#roster`, `courses#link_validator`,
+        // `courses#confirm_action`, `context#prior_users`, `context#roster_user_services`)
+        .route("/courses", ported(get(home_html::courses_index)))
+        .route(
+            "/courses/{id}",
+            ported(
+                get(home_html::course_show)
+                    .put(writes::web_update)
+                    .patch(writes::web_update),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/update_nav",
+            ported(post(writes::update_nav)),
+        )
         .route("/courses/{course_id}/users", ported(get(html::course_roster)))
+        .route("/courses/{course_id}/users/prior", ported(get(home_html::prior_users)))
+        .route(
+            "/courses/{course_id}/user_services",
+            ported(get(home_html::course_user_services)),
+        )
+        .route(
+            "/courses/{course_id}/confirm_action",
+            ported(get(home_html::confirm_action)),
+        )
         .route(
             "/courses/{course_id}/link_validator",
             ported(get(html::link_validator)),
+        )
+        .route("/courses/{course_id}/students", ported(get(misc::students)))
+        // Additional web/context actions (`courses#statistics`, `courses#copy`/`copy_course`,
+        // `context#roster_user`, `unenroll`/`conclude`/`unconclude_user`, `enroll_users`,
+        // `student_view`/`leave`/`reset_test_student`, `enrollment_invitation`, group roster)
+        .route(
+            "/courses/{course_id}/statistics",
+            ported(get(extra_actions::course_statistics)),
+        )
+        .route(
+            "/courses/{course_id}/copy",
+            ported(
+                get(extra_actions::course_copy_get).post(extra_actions::course_copy_post),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/users/{id}",
+            ported(get(extra_actions::roster_user)),
+        )
+        .route(
+            "/courses/{course_id}/unenroll/{id}",
+            ported(axum::routing::delete(extra_actions::unenroll_user)),
+        )
+        .route(
+            "/courses/{course_id}/conclude_user/{id}",
+            ported(axum::routing::delete(extra_actions::conclude_user)),
+        )
+        .route(
+            "/courses/{course_id}/unconclude_user/{id}",
+            ported(post(extra_actions::unconclude_user)),
+        )
+        .route(
+            "/courses/{course_id}/enroll_users",
+            ported(post(extra_actions::enroll_users)),
+        )
+        .route(
+            "/courses/{course_id}/student_view",
+            ported(
+                post(extra_actions::student_view)
+                    .delete(extra_actions::leave_student_view),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/student_view/{redirect_to_referer}",
+            ported(post(extra_actions::student_view_with_redirect)),
+        )
+        .route(
+            "/courses/{course_id}/test_student",
+            ported(axum::routing::delete(extra_actions::reset_test_student)),
+        )
+        .route(
+            "/courses/{course_id}/enrollment_invitation",
+            ported(post(extra_actions::enrollment_invitation)),
+        )
+        .route(
+            "/groups/{group_id}/users",
+            ported(get(extra_actions::group_roster)),
+        )
+        .route(
+            "/groups/{group_id}/user_services",
+            ported(get(extra_actions::group_user_services)),
         )
 }
 

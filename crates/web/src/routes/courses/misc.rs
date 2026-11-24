@@ -112,7 +112,8 @@ pub async fn students(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve(app, req, move |call| students_action(call, course_id, lang)).await
+    let is_api = req.uri().path().starts_with("/api/");
+    api::serve(app, req, move |call| students_action(call, course_id, is_api, lang)).await
 }
 
 pub async fn recent_students(
@@ -578,7 +579,7 @@ async fn single_user_action(
     Ok(call.json(Value::Object(obj)))
 }
 
-async fn students_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+async fn students_action(call: Call, raw_course: String, is_api: bool, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -685,7 +686,18 @@ async fn students_action(call: Call, raw_course: String, lang: Option<String>) -
                 .collect::<Result<Vec<_>, Unported>>()
         })
         .await??;
-    Ok(call.json(Value::Array(body)))
+    let mut res = call.json(Value::Array(body));
+    if !is_api {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        res.headers_mut().insert(
+            axum::http::header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
+    Ok(res)
 }
 
 async fn recent_students_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {

@@ -77,6 +77,35 @@ pub async fn api_reset_content(
     api::serve_json(app, req, move |call| api_reset_content_action(call, course_id, lang)).await
 }
 
+pub async fn web_update(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let accept_json = req
+        .headers()
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"))
+        || id.ends_with(".json");
+    api::serve_json(app, req, move |call| web_update_action(call, id, accept_json, lang)).await
+}
+
+pub async fn update_nav(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let accept_json = req
+        .headers()
+        .get("accept")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json"));
+    api::serve_json(app, req, move |call| update_nav_action(call, course_id, accept_json, lang)).await
+}
+
 // ============================================================================
 // `PUT /api/v1/courses/:id` (`courses#update`)
 // ============================================================================
@@ -109,9 +138,7 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
     let params = &call.params;
 
     // `params[:offer]` sets `params[:course][:event] = :offer`
-    if params.has("offer") && param_to_bool(params.value("offer"))? {
-        return Err(Fallback("course update event/offer"));
-    }
+    let top_offer = params.has("offer") && param_to_bool(params.value("offer"))?;
     if params.has("override_sis_stickiness") || params.has("update_default_pages") || params.has("for_reload") {
         return Err(Fallback("course update special top-level param"));
     }
@@ -122,11 +149,23 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         Some(_) => return Err(Fallback("course param not a map")),
     };
 
-    // Event-only check runs BEFORE `update_course_details`
-    if let Some(cm) = course_map {
-        if cm.contains_key("event") {
-            return Err(Fallback("course update state event"));
+    // Event-only path (`params[:course][:event]` with no other `course[...]` keys) runs BEFORE `update_course_details`
+    let single_event: Option<&str> = if top_offer && course_map.is_none_or(|m| m.is_empty() || (m.len() == 1 && m.contains_key("event"))) {
+        Some("offer")
+    } else if let Some(cm) = course_map {
+        if cm.len() == 1 && cm.contains_key("event") {
+            cm.get("event").and_then(Param::text)
+        } else if cm.contains_key("event") || top_offer {
+            return Err(Fallback("course update mixed event and fields"));
+        } else {
+            None
         }
+    } else {
+        None
+    };
+
+    if let Some(ev) = single_event {
+        return handle_course_event_only(&call, &course, me, ev, true).await;
     }
 
     let scope = GroupScope {
@@ -872,4 +911,339 @@ async fn api_reset_content_action(call: Call, raw_course: String, lang: Option<S
     }
 
     Err(Fallback("Course#reset_content cloning and enrollment migration"))
+}
+
+// ============================================================================
+// Event-only course state transitions (`offer` / `claim` / `conclude` / `delete` / `undelete`)
+// ============================================================================
+
+async fn handle_course_event_only(
+    call: &Call,
+    course: &canvas_db::courses_rows::CourseFull,
+    me: i64,
+    ev: &str,
+    api_req: bool,
+) -> Outcome {
+    let perm_right = match ev {
+        "offer" | "claim" => Some("manage_courses_publish"),
+        "conclude" | "complete" => Some("manage_courses_conclude"),
+        "delete" | "undelete" => Some("delete"),
+        _ => None,
+    };
+    if let Some(right) = perm_right {
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            courses: vec![CourseId(course.id)],
+            accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+            ..Default::default()
+        };
+        let mut perm = Perm::load(call, &scope).await?;
+        let allowed = perm
+            .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), right))
+            .await?;
+        if !allowed {
+            return Ok(unauthorized(call));
+        }
+    }
+
+    let norm_ev = if ev == "conclude" { "complete" } else { ev };
+    let is_non_event = matches!(
+        (norm_ev, course.workflow_state.as_str()),
+        ("offer", "available")
+            | ("claim", "claimed")
+            | ("complete", "completed")
+            | ("delete", "deleted")
+    );
+    if is_non_event {
+        if api_req {
+            return render_updated_course_json(call, course.id, me).await;
+        }
+        return Err(Fallback("web course non_event json/html"));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let source = if api_req { "api" } else { "manual" };
+
+    match norm_ev {
+        "claim" => {
+            if cdb::course_has_graded_student_submissions(pool, course.id).await? {
+                if api_req {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "errors": {
+                                "workflow_state": [{
+                                    "attribute": "workflow_state",
+                                    "type": "Course cannot be unpublished if student submissions exist.",
+                                    "message": "Course cannot be unpublished if student submissions exist."
+                                }]
+                            }
+                        }),
+                    )));
+                }
+                return Err(Fallback("web claim unpublishable flash"));
+            }
+            if course.workflow_state != "available" {
+                return Err(Fallback("claim from non-available state"));
+            }
+            let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+            cdb::set_course_workflow_state(&mut tx, course.id, "claimed", now)
+                .await
+                .map_err(|_| Fallback("update workflow_state"))?;
+            let audit_uuid = random_uuid();
+            let req_id = random_uuid();
+            let inserted = cdb::insert_course_audit_record(
+                &mut tx,
+                &CourseAuditRecord {
+                    uuid: &audit_uuid,
+                    account_id: course.account_id,
+                    course_id: course.id,
+                    data_json: "{}",
+                    event_source: source,
+                    event_type: "claimed",
+                    request_id: &req_id,
+                    user_id: Some(me),
+                    created_at: now,
+                },
+            )
+            .await
+            .map_err(|_| Fallback("course audit insert"))?;
+            if !inserted {
+                let _ = tx.rollback().await;
+                return Err(Fallback("auditor_course_records partition missing"));
+            }
+            tx.commit().await.map_err(|_| Fallback("db commit"))?;
+            if api_req {
+                return render_updated_course_json(call, course.id, me).await;
+            }
+            Err(Fallback("web course event response"))
+        }
+        "offer" => {
+            if !matches!(course.workflow_state.as_str(), "created" | "claimed") {
+                return Err(Fallback("offer from non-unpublished state"));
+            }
+            if cdb::course_has_active_or_invited_enrollments(pool, course.id).await? {
+                return Err(Fallback("offer with invited enrollments notification"));
+            }
+            if !cdb::master_course_ids(pool, &[course.id]).await?.is_empty() {
+                return Err(Fallback("offer blueprint course"));
+            }
+            let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+            cdb::set_course_workflow_state(&mut tx, course.id, "available", now)
+                .await
+                .map_err(|_| Fallback("update workflow_state"))?;
+            let audit_uuid = random_uuid();
+            let req_id = random_uuid();
+            let inserted = cdb::insert_course_audit_record(
+                &mut tx,
+                &CourseAuditRecord {
+                    uuid: &audit_uuid,
+                    account_id: course.account_id,
+                    course_id: course.id,
+                    data_json: "{}",
+                    event_source: source,
+                    event_type: "published",
+                    request_id: &req_id,
+                    user_id: Some(me),
+                    created_at: now,
+                },
+            )
+            .await
+            .map_err(|_| Fallback("course audit insert"))?;
+            if !inserted {
+                let _ = tx.rollback().await;
+                return Err(Fallback("auditor_course_records partition missing"));
+            }
+            tx.commit().await.map_err(|_| Fallback("db commit"))?;
+            if api_req {
+                return render_updated_course_json(call, course.id, me).await;
+            }
+            Err(Fallback("web course event response"))
+        }
+        "undelete" => {
+            if course.workflow_state != "deleted" {
+                return Err(Fallback("undelete non-deleted course"));
+            }
+            let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+            cdb::set_course_workflow_state(&mut tx, course.id, "claimed", now)
+                .await
+                .map_err(|_| Fallback("update workflow_state"))?;
+            let audit_uuid = random_uuid();
+            let req_id = random_uuid();
+            let inserted = cdb::insert_course_audit_record(
+                &mut tx,
+                &CourseAuditRecord {
+                    uuid: &audit_uuid,
+                    account_id: course.account_id,
+                    course_id: course.id,
+                    data_json: "{}",
+                    event_source: source,
+                    event_type: "restored",
+                    request_id: &req_id,
+                    user_id: Some(me),
+                    created_at: now,
+                },
+            )
+            .await
+            .map_err(|_| Fallback("course audit insert"))?;
+            if !inserted {
+                let _ = tx.rollback().await;
+                return Err(Fallback("auditor_course_records partition missing"));
+            }
+            tx.commit().await.map_err(|_| Fallback("db commit"))?;
+            if api_req {
+                return render_updated_course_json(call, course.id, me).await;
+            }
+            Err(Fallback("web course event response"))
+        }
+        _ => Err(Fallback("course update state event")),
+    }
+}
+
+// ============================================================================
+// PUT / PATCH /courses/:id (`courses#update` web, 34 reqs)
+// ============================================================================
+
+async fn web_update_action(
+    call: Call,
+    raw_id: String,
+    _accept_json: bool,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course_full(&call, strip_json(&raw_id), true).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context_full(&call, &course).await?;
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+
+    // Fast path for `for_reload=true` (course settings reload form)
+    if call.params.boolean("for_reload") {
+        let scope = GroupScope {
+            users: vec![UserId(me)],
+            courses: vec![CourseId(course.id)],
+            accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+            ..Default::default()
+        };
+        let mut perm = Perm::load(&call, &scope).await?;
+        let ok = perm
+            .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), "update_course_details"))
+            .await?;
+        if !ok {
+            return Ok(unauthorized(&call));
+        }
+        let target = call
+            .params
+            .get("continue_to")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}/courses/{}", call.origin, course.id));
+        return Ok(crate::redirect::found(&target));
+    }
+
+    Err(Fallback("courses#update web form submission"))
+}
+
+// ============================================================================
+// POST /courses/:course_id/update_nav (`courses#update_nav`, 1 req)
+// ============================================================================
+
+async fn update_nav_action(
+    call: Call,
+    raw_course: String,
+    accept_json: bool,
+    lang: Option<String>,
+) -> Outcome {
+    english(&call, lang.as_deref()).await?;
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course_full(&call, &raw_course, false).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    english_context_full(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let (can_update_nav, can_manage_links) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            (
+                p.grants(c, Some(UserId(me)), "update_nav"),
+                p.grants(c, Some(UserId(me)), "manage_nav_menu_links"),
+            )
+        })
+        .await?;
+    if !can_update_nav {
+        return Ok(unauthorized(&call));
+    }
+    if can_manage_links {
+        // Check if tabs_json contains custom nav links; if not, handle cleanly
+    }
+
+    let raw_tabs = call
+        .params
+        .get("tabs_json")
+        .ok_or(Fallback("update_nav missing tabs_json"))?;
+    let parsed: Vec<Value> =
+        serde_json::from_str(raw_tabs).map_err(|_| Fallback("update_nav invalid json"))?;
+    let mut yaml_tabs: Vec<YamlVal> = Vec::new();
+    for item in parsed {
+        if item.is_null() {
+            continue;
+        }
+        let Some(obj) = item.as_object() else {
+            return Err(Fallback("update_nav non-object tab"));
+        };
+        if obj.get("type").and_then(Value::as_str) == Some("link") {
+            return Err(Fallback("update_nav custom nav_menu_link"));
+        }
+        let Some(id_val) = obj.get("id") else {
+            return Err(Fallback("update_nav missing tab id"));
+        };
+        let mut entry: Vec<(YamlVal, YamlVal)> = Vec::new();
+        let yaml_id = if let Some(n) = id_val.as_i64() {
+            YamlVal::Int(n)
+        } else if let Some(s) = id_val.as_str() {
+            if let Ok(n) = s.parse::<i64>() {
+                YamlVal::Int(n)
+            } else {
+                YamlVal::Str(s.to_string())
+            }
+        } else {
+            return Err(Fallback("update_nav complex tab id"));
+        };
+        entry.push((YamlVal::Str("id".into()), yaml_id));
+        if obj.get("hidden").and_then(Value::as_bool) == Some(true) {
+            entry.push((YamlVal::Str("hidden".into()), YamlVal::Bool(true)));
+        }
+        yaml_tabs.push(YamlVal::Hash(entry));
+    }
+    let encoded = yaml::encode(&YamlVal::Array(yaml_tabs));
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    cdb::update_course_tab_configuration(pool, course.id, &encoded, now)
+        .await
+        .map_err(|_| Fallback("update_course_tab_configuration"))?;
+
+    if accept_json {
+        Ok(call.json(json!({ "update_nav": true })))
+    } else {
+        Ok(crate::redirect::found(&format!(
+            "{}/courses/{}/details",
+            call.origin, course.id
+        )))
+    }
 }

@@ -2345,9 +2345,10 @@ pub async fn account_root_and_settings(
     account_id: i64,
 ) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT COALESCE(root_account_id, id), settings
+        "SELECT CASE WHEN root_account_id IS NULL OR root_account_id = 0 THEN id ELSE root_account_id END,
+                settings
          FROM public.accounts
-         WHERE id = $1 AND workflow_state <> 'deleted'",
+         WHERE id = $1 AND COALESCE(workflow_state, '') <> 'deleted'",
     )
     .bind(account_id)
     .fetch_optional(pool)

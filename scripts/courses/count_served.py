@@ -32,10 +32,11 @@ def classify(method, path):
     if re.match(r"^/api/v1/courses/[^/]+/(students|recent_students|student_view_student|content_share_users|link_validation|activity_stream|todo|effective_due_dates|bulk_user_progress|permissions|preview_html|reset_content|ping)$", p):
         tail = p.rsplit("/", 1)[1]
         return f"{method} /api/v1/courses/:id/{tail}"
-    if re.match(r"^/api/v1/courses/[^/]+/convert_tag_overrides/status$", p):
-        return f"{method} /api/v1/courses/:id/convert_tag_overrides/status"
-    if re.match(r"^/api/v1/courses/[^/]+/syllabus/accessibility/scan$", p):
-        return f"{method} /api/v1/courses/:id/syllabus/accessibility/scan"
+    if re.match(r"^/api/v1/courses/[^/]+/convert_tag_overrides(/status)?$", p):
+        return f"{method} /api/v1/courses/:id/convert_tag_overrides"
+    if re.match(r"^/api/v1/courses/[^/]+/syllabus/accessibility/(scan|queue_scan)$", p):
+        tail = p.rsplit("/", 1)[1]
+        return f"{method} /api/v1/courses/:id/syllabus/accessibility/{tail}"
     if re.match(r"^/api/v1/courses/[^/]+/restore/[^/]+$", p):
         return f"{method} /api/v1/courses/:id/restore/:vid"
     if re.match(r"^/api/v1/courses/[^/]+$", p):
@@ -48,9 +49,16 @@ def classify(method, path):
         return f"{method} /api/v1/accounts/:id/courses/:cid"
     if re.match(r"^/api/v1/accounts/[^/]+/courses$", p):
         return f"{method} /api/v1/accounts/:id/courses"
-    if re.match(r"^/courses/[^/]+/(ping|users|link_validator|settings|syllabus|details|confirm_action|copy|copy_course|undelete|conclude|unconclude)$", p):
-        tail = p.rsplit("/", 1)[1]
+    if re.match(r"^/courses/[^/]+/(ping|users|users/prior|user_services|students|statistics|link_validator|settings|syllabus|details|confirm_action|copy|copy_course|undelete|conclude|unconclude|update_nav|enroll_users|student_view|test_student|enrollment_invitation)(/[^/]+)?$", p):
+        parts = p.split("/")
+        tail = parts[3] if len(parts) > 3 else ""
         return f"{method} /courses/:id/{tail}"
+    if re.match(r"^/courses/[^/]+/(unenroll|conclude_user|unconclude_user)/[^/]+$", p):
+        tail = p.split("/")[3]
+        return f"{method} /courses/:id/{tail}/:eid"
+    if re.match(r"^/groups/[^/]+/(users|user_services)$", p):
+        tail = p.rsplit("/", 1)[1]
+        return f"{method} /groups/:id/{tail}"
     if re.match(r"^/courses/[^/]+$", p):
         return f"{method} /courses/:id"
     if p == "/courses":

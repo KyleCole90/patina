@@ -1764,14 +1764,17 @@ pub async fn course_roles_for_account(
 
 pub async fn course_wiki_front_page_title(
     pool: &PgPool,
-    wiki_id: i64,
+    course_id: i64,
 ) -> Result<Option<String>, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT title FROM public.wiki_pages
-         WHERE wiki_id = $1 AND front_page = true AND workflow_state <> 'deleted'
-         ORDER BY id ASC LIMIT 1",
+        "SELECT wp.title
+         FROM public.courses c
+         INNER JOIN public.wikis w ON w.id = c.wiki_id
+         INNER JOIN public.wiki_pages wp ON wp.wiki_id = w.id AND wp.url = w.front_page_url
+         WHERE c.id = $1 AND w.front_page_url IS NOT NULL AND wp.workflow_state <> 'deleted'
+         ORDER BY wp.id ASC LIMIT 1",
     )
-    .bind(wiki_id)
+    .bind(course_id)
     .fetch_optional(pool)
     .await
 }
@@ -1780,7 +1783,7 @@ pub async fn course_has_web_conferences(pool: &PgPool, course_id: i64) -> Result
     sqlx::query_scalar(
         "SELECT EXISTS(
             SELECT 1 FROM public.web_conferences
-            WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+            WHERE context_type = 'Course' AND context_id = $1
         )",
     )
     .bind(course_id)
@@ -2163,6 +2166,672 @@ pub async fn course_has_mastery_paths_only_visible_items(
          )",
     )
     .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+// ============================================================================
+// Course Home (`GET /courses/:id`) & All Courses (`GET /courses`) HTML
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseHomeEnrollmentRow {
+    pub id: i64,
+    pub r#type: String,
+    pub workflow_state: String,
+    pub uuid: String,
+}
+
+pub async fn first_course_enrollment_for_user(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<CourseHomeEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, type, workflow_state, uuid
+         FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn course_user_groups(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.id, COALESCE(g.name, '') AS name
+         FROM public.groups g
+         INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+         WHERE g.context_type = 'Course' AND g.context_id = $1
+           AND g.workflow_state <> 'deleted'
+           AND COALESCE(g.non_collaborative, false) = false
+           AND gm.user_id = $2 AND gm.workflow_state = 'accepted'
+         ORDER BY g.id ASC",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseHomeChecklistRow {
+    pub has_attachments: bool,
+    pub has_assignments: bool,
+    pub has_students: bool,
+    pub has_calendar_events: bool,
+    pub has_tas: bool,
+    pub has_stream_items: bool,
+    pub has_pending_enrollment: bool,
+    pub has_unpublish_blocker: bool,
+    pub has_user_active_enrollment: bool,
+    pub has_user_future_enrollment: bool,
+    pub has_sub_nav_tools: bool,
+    pub has_course_groups_any: bool,
+    pub has_recent_feedback: bool,
+    pub has_upcoming_events: bool,
+    pub has_todo_items: bool,
+}
+
+pub async fn course_home_facts(
+    pool: &PgPool,
+    course_id: i64,
+    account_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<CourseHomeChecklistRow, sqlx::Error> {
+    let one_week = now + chrono::Duration::days(7);
+    let four_weeks_ago = now - chrono::Duration::days(28);
+    sqlx::query_as(
+        "SELECT
+            EXISTS(SELECT 1 FROM public.attachments WHERE context_type = 'Course' AND context_id = $1 AND file_state <> 'deleted') AS has_attachments,
+            EXISTS(SELECT 1 FROM public.assignments WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted') AS has_assignments,
+            EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = $1 AND type IN ('StudentEnrollment', 'StudentViewEnrollment') AND workflow_state IN ('active', 'invited', 'creation_pending')) AS has_students,
+            EXISTS(SELECT 1 FROM public.calendar_events WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted') AS has_calendar_events,
+            EXISTS(SELECT 1 FROM public.enrollments WHERE course_id = $1 AND type = 'TaEnrollment' AND workflow_state IN ('active', 'invited', 'creation_pending')) AS has_tas,
+            EXISTS(
+                SELECT 1 FROM public.stream_item_instances sii
+                INNER JOIN public.stream_items si ON si.id = sii.stream_item_id
+                WHERE sii.user_id = $3 AND sii.hidden = false
+                  AND si.context_type = 'Course' AND si.context_id = $1
+            ) AS has_stream_items,
+            EXISTS(
+                SELECT 1 FROM public.enrollments
+                WHERE course_id = $1 AND user_id = $3 AND workflow_state IN ('invited', 'creation_pending')
+            ) AS has_pending_enrollment,
+            EXISTS(
+                SELECT 1 FROM public.submissions s
+                INNER JOIN public.assignments a ON a.id = s.assignment_id
+                WHERE a.context_type = 'Course' AND a.context_id = $1
+                  AND a.workflow_state <> 'deleted'
+                  AND s.workflow_state = 'graded'
+                  AND s.grade IS NOT NULL
+            ) AS has_unpublish_blocker,
+            EXISTS(
+                SELECT 1 FROM public.enrollments e
+                INNER JOIN public.courses c ON c.id = e.course_id
+                WHERE e.user_id = $3 AND e.workflow_state = 'active'
+                  AND c.workflow_state IN ('available', 'claimed', 'created')
+            ) AS has_user_active_enrollment,
+            EXISTS(
+                SELECT 1 FROM public.enrollments e
+                INNER JOIN public.courses c ON c.id = e.course_id
+                WHERE e.user_id = $3 AND e.workflow_state = 'active'
+                  AND c.start_at > $4
+            ) AS has_user_future_enrollment,
+            EXISTS(
+                SELECT 1 FROM public.context_external_tools cet
+                WHERE cet.workflow_state <> 'deleted'
+                  AND ((cet.context_type = 'Course' AND cet.context_id = $1)
+                       OR (cet.context_type = 'Account' AND cet.context_id = $2))
+                  AND cet.settings LIKE '%course_home_sub_navigation%'
+            ) AS has_sub_nav_tools,
+            EXISTS(
+                SELECT 1 FROM public.groups g
+                WHERE g.context_type = 'Course' AND g.context_id = $1
+                  AND g.workflow_state <> 'deleted' AND COALESCE(g.non_collaborative, false) = false
+            ) AS has_course_groups_any,
+            EXISTS(
+                SELECT 1 FROM public.submissions s
+                INNER JOIN public.assignments a ON a.id = s.assignment_id
+                WHERE a.context_type = 'Course' AND a.context_id = $1
+                  AND s.user_id = $3 AND s.graded_at >= $6
+                  AND s.workflow_state = 'graded'
+            ) AS has_recent_feedback,
+            (EXISTS(
+                SELECT 1 FROM public.assignments a
+                WHERE a.context_type = 'Course' AND a.context_id = $1
+                  AND a.workflow_state = 'published'
+                  AND a.due_at >= $4 AND a.due_at <= $5
+            ) OR EXISTS(
+                SELECT 1 FROM public.calendar_events ce
+                WHERE ce.context_type = 'Course' AND ce.context_id = $1
+                  AND ce.workflow_state = 'active'
+                  AND ce.start_at >= $4 AND ce.start_at <= $5
+            )) AS has_upcoming_events,
+            EXISTS(
+                SELECT 1 FROM public.submissions s
+                INNER JOIN public.assignments a ON a.id = s.assignment_id
+                WHERE a.context_type = 'Course' AND a.context_id = $1
+                  AND a.workflow_state = 'published'
+                  AND s.workflow_state = 'submitted' AND s.grade IS NULL
+            ) AS has_todo_items",
+    )
+    .bind(course_id)
+    .bind(account_id)
+    .bind(user_id)
+    .bind(now)
+    .bind(one_week)
+    .bind(four_weeks_ago)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_primary_email(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT path FROM public.communication_channels
+         WHERE user_id = $1 AND path_type = 'email' AND workflow_state <> 'retired'
+         ORDER BY position ASC, id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn user_sortable_name(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT sortable_name FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}
+
+pub async fn pseudonym_login_count(pool: &PgPool, pseudonym_id: i64) -> Result<i32, sqlx::Error> {
+    let c: Option<i32> = sqlx::query_scalar("SELECT login_count FROM public.pseudonyms WHERE id = $1")
+        .bind(pseudonym_id)
+        .fetch_optional(pool)
+        .await?
+        .flatten();
+    Ok(c.unwrap_or(0))
+}
+
+pub async fn course_notifications_enabled_for_user(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT NOT EXISTS(
+             SELECT 1 FROM public.notification_policy_overrides npo
+             INNER JOIN public.communication_channels cc ON cc.id = npo.communication_channel_id
+             WHERE npo.context_type = 'Course' AND npo.context_id = $1
+               AND cc.user_id = $2
+               AND npo.notification_id IS NULL
+               AND npo.workflow_state = 'disabled'
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_nickname_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let val: Option<String> = sqlx::query_scalar(
+        "SELECT value FROM public.user_preference_values
+         WHERE user_id = $1 AND key = 'course_nicknames' AND sub_key = $2
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(course_id.to_string())
+    .fetch_optional(pool)
+    .await?;
+    Ok(val.filter(|s| !s.is_empty()))
+}
+
+pub async fn course_observed_users_for_observer(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<String>, Option<String>, NaiveDateTime)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT u.id, u.name, u.short_name, u.sortable_name, u.created_at
+         FROM public.enrollments e
+         INNER JOIN public.users u ON u.id = e.associated_user_id
+         WHERE e.course_id = $1 AND e.user_id = $2
+           AND e.type = 'ObserverEnrollment'
+           AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed')
+         ORDER BY u.id ASC",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_uuid(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT uuid FROM public.courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}
+
+// ============================================================================
+// Courses Index (`GET /courses`)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseIndexEnrollmentRow {
+    pub id: i64,
+    pub course_id: i64,
+    pub r#type: String,
+    pub workflow_state: String,
+    pub uuid: String,
+    pub start_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub role_name: Option<String>,
+    pub role_base_type: Option<String>,
+    pub course_name: Option<String>,
+    pub course_workflow_state: String,
+    pub course_start_at: Option<NaiveDateTime>,
+    pub course_conclude_at: Option<NaiveDateTime>,
+    pub restrict_enrollments_to_course_dates: Option<bool>,
+    pub homeroom_course: bool,
+    pub horizon_course: bool,
+    pub term_name: Option<String>,
+    pub term_start_at: Option<NaiveDateTime>,
+    pub term_end_at: Option<NaiveDateTime>,
+    pub is_default_term: bool,
+}
+
+pub async fn user_enrollments_for_courses_index(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<CourseIndexEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id, e.course_id, e.type, e.workflow_state, e.uuid, e.start_at, e.end_at,
+                r.name AS role_name, r.base_role_type AS role_base_type,
+                c.name AS course_name, c.workflow_state AS course_workflow_state,
+                c.start_at AS course_start_at, c.conclude_at AS course_conclude_at,
+                c.restrict_enrollments_to_course_dates,
+                COALESCE(c.homeroom_course, false) AS homeroom_course,
+                COALESCE(c.horizon_course, false) AS horizon_course,
+                et.name AS term_name, et.start_at AS term_start_at, et.end_at AS term_end_at,
+                (et.sis_source_id IS NULL AND et.name = 'Default Term') AS is_default_term
+         FROM public.enrollments e
+         INNER JOIN public.courses c ON c.id = e.course_id
+         LEFT JOIN public.roles r ON r.id = e.role_id
+         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         WHERE e.user_id = $1
+           AND e.workflow_state <> 'deleted'
+           AND c.workflow_state <> 'deleted'
+         ORDER BY c.name ASC, e.id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_favorite_course_ids(pool: &PgPool, user_id: i64) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT context_id FROM public.favorites
+         WHERE user_id = $1 AND context_type = 'Course'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_has_visible_groups(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.group_memberships gm
+            INNER JOIN public.groups g ON g.id = gm.group_id
+            WHERE gm.user_id = $1 AND gm.workflow_state = 'accepted'
+              AND g.workflow_state <> 'deleted'
+              AND COALESCE(g.non_collaborative, false) = false
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_feed_uuid(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT uuid FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
+}
+
+pub async fn course_prior_users_count(pool: &PgPool, course_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT user_id) FROM public.enrollments
+         WHERE course_id = $1 AND workflow_state = 'completed'
+           AND type <> 'StudentViewEnrollment'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_has_user_services(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.user_services us
+            WHERE us.user_id = $2
+         ) OR EXISTS(
+            SELECT 1 FROM public.enrollments e
+            INNER JOIN public.users u ON u.id = e.user_id
+            INNER JOIN public.user_services us ON us.user_id = u.id
+            WHERE e.course_id = $1 AND e.workflow_state <> 'deleted'
+              AND u.show_user_services = true
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_has_graded_student_submissions(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.submissions s
+            INNER JOIN public.assignments a ON a.id = s.assignment_id
+            WHERE a.context_type = 'Course' AND a.context_id = $1
+              AND a.workflow_state <> 'deleted'
+              AND s.workflow_state = 'graded'
+              AND s.grade IS NOT NULL
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn course_has_active_or_invited_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.enrollments
+            WHERE course_id = $1
+              AND workflow_state IN ('invited', 'creation_pending')
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn set_course_workflow_state(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    course_id: i64,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.courses
+         SET workflow_state = $2, updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(course_id)
+    .bind(workflow_state)
+    .bind(now)
+    .execute(&mut **tx)
+    .await
+    .map(drop)
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct CourseStatisticsCounts {
+    pub file_count: i64,
+    pub files_size: i64,
+    pub media_file_count: i64,
+    pub total_topics: i64,
+    pub total_entries: i64,
+    pub assignments_total: i64,
+    pub submittable_assignments: i64,
+    pub assignment_groups: i64,
+    pub course_rubrics: i64,
+    pub all_rubrics: i64,
+    pub active_students: i64,
+    pub inactive_students: i64,
+    pub has_quizzes: bool,
+    pub total_submissions: i64,
+    pub a_upload: i64,
+    pub s_upload: i64,
+    pub a_text: i64,
+    pub s_text: i64,
+    pub a_url: i64,
+    pub s_url: i64,
+    pub a_quiz: i64,
+    pub s_quiz: i64,
+    pub a_disc: i64,
+    pub s_disc: i64,
+    pub a_annot: i64,
+    pub s_annot: i64,
+}
+
+pub async fn course_statistics_counts(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<CourseStatisticsCounts, sqlx::Error> {
+    let (file_count, files_size): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(id), COALESCE(SUM(size), 0)::bigint FROM public.attachments
+         WHERE context_id = $1 AND context_type = 'Course'
+           AND root_attachment_id IS NULL AND file_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let media_file_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(id) FROM public.media_objects
+         WHERE context_id = $1 AND context_type = 'Course'
+           AND attachment_id IS NULL AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let has_quizzes: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.quizzes WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let total_topics: i64 = sqlx::query_scalar(
+        "SELECT COUNT(id) FROM public.discussion_topics
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let total_entries: i64 = sqlx::query_scalar(
+        "SELECT COUNT(de.id) FROM public.discussion_entries de
+         INNER JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+         WHERE dt.context_id = $1 AND dt.context_type = 'Course'
+           AND dt.workflow_state <> 'deleted' AND de.workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let assignment_groups: i64 = sqlx::query_scalar(
+        "SELECT COUNT(id) FROM public.assignment_groups
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let course_rubrics: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT rubric_id) FROM public.rubric_associations
+         WHERE context_id = $1 AND context_type = 'Course'
+           AND workflow_state <> 'deleted' AND bookmarked = TRUE",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let all_rubrics: i64 = sqlx::query_scalar(
+        "SELECT COUNT(id) FROM public.rubrics
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let active_students: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT user_id) FROM public.enrollments
+         WHERE course_id = $1 AND type = 'StudentEnrollment' AND workflow_state = 'active'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let inactive_students: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT user_id) FROM public.enrollments
+         WHERE course_id = $1 AND type = 'StudentEnrollment'
+           AND workflow_state IN ('invited', 'creation_pending')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+
+    let assign_types: Vec<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT submission_types, COUNT(id) FROM public.assignments
+         WHERE context_id = $1 AND context_type = 'Course'
+           AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'duplicating', 'migrating', 'importing')
+         GROUP BY submission_types",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+
+    let mut st = CourseStatisticsCounts {
+        file_count,
+        files_size,
+        media_file_count,
+        total_topics,
+        total_entries,
+        assignment_groups,
+        course_rubrics,
+        all_rubrics,
+        active_students,
+        inactive_students,
+        has_quizzes,
+        ..Default::default()
+    };
+
+    for (types_opt, cnt) in assign_types {
+        st.assignments_total += cnt;
+        let types_str = types_opt.as_deref().unwrap_or("");
+        let expects = types_str.split(',').any(|t| {
+            !matches!(t, "" | "none" | "not_graded" | "on_paper" | "wiki_page")
+        });
+        if expects {
+            st.submittable_assignments += cnt;
+        }
+        for t in types_str.split(',') {
+            match t {
+                "online_upload" => st.a_upload += cnt,
+                "online_text_entry" => st.a_text += cnt,
+                "online_url" => st.a_url += cnt,
+                "online_quiz" => st.a_quiz += cnt,
+                "discussion_topic" => st.a_disc += cnt,
+                "student_annotation" => st.a_annot += cnt,
+                _ => {}
+            }
+        }
+    }
+
+    let sub_types: Vec<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT s.submission_type, COUNT(s.id) FROM public.submissions s
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE a.context_id = $1 AND a.context_type = 'Course'
+           AND s.submission_type IS NOT NULL AND s.workflow_state <> 'deleted'
+         GROUP BY s.submission_type",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+
+    for (t_opt, cnt) in sub_types {
+        st.total_submissions += cnt;
+        match t_opt.as_deref() {
+            Some("online_upload") => st.s_upload += cnt,
+            Some("online_text_entry") => st.s_text += cnt,
+            Some("online_url") => st.s_url += cnt,
+            Some("online_quiz") => st.s_quiz += cnt,
+            Some("discussion_topic") => st.s_disc += cnt,
+            Some("student_annotation") => st.s_annot += cnt,
+            _ => {}
+        }
+    }
+
+    Ok(st)
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseEnrollmentBasic {
+    pub id: i64,
+    pub user_id: i64,
+    pub r#type: String,
+    pub workflow_state: String,
+    pub sis_batch_id: Option<i64>,
+}
+
+pub async fn course_enrollment_by_id(
+    pool: &PgPool,
+    course_id: i64,
+    id: i64,
+) -> Result<Option<CourseEnrollmentBasic>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, type, workflow_state, sis_batch_id
+         FROM public.enrollments
+         WHERE course_id = $1 AND id = $2",
+    )
+    .bind(course_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn user_has_pending_course_enrollment(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.enrollments
+            WHERE course_id = $1 AND user_id = $2
+              AND workflow_state IN ('invited', 'creation_pending')
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
     .fetch_one(pool)
     .await
 }

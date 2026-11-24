@@ -255,6 +255,18 @@ def norm_tab_pair(obj):
                 obj[k] = re.sub(r"/courses/\d+", "/courses/<ID>", obj[k])
     return obj
 
+def norm_progress(obj):
+    if isinstance(obj, dict):
+        import re
+        obj = dict(obj)
+        obj.pop("id", None)
+        obj.pop("created_at", None)
+        obj.pop("updated_at", None)
+        obj.pop("context_id", None)
+        if isinstance(obj.get("url"), str):
+            obj["url"] = re.sub(r"/progress/\d+", "/progress/<ID>", obj["url"])
+    return obj
+
 WRITES = [
     ("POST", f"/api/v1/courses/{C['c1']}/ping", None, "teacher", None, None, None),
     ("POST", f"/api/v1/courses/{C['c1']}/preview_html", None, "teacher", {"html": ""}, "form", None),
@@ -278,6 +290,16 @@ WRITES = [
     ("POST", f"/api/v1/courses/{C['c_a11y_a']}/syllabus/accessibility/scan", None, "student1", None, None, None),
     ("POST", f"/api/v1/courses/{C['c2']}/syllabus/accessibility/scan", None, "teacher", None, None, None),
     ("POST", f"/api/v1/courses/{C['c1']}/restore/99", None, "teacher", None, None, None),
+    # Wave 4: lifted Ruby job fallbacks & event transitions & new web endpoints
+    ("PUT", f"/api/v1/courses/{C['c_update_a']}", f"/api/v1/courses/{C['c_update_b']}", "teacher", {"course[event]": "claim"}, "form", norm_course_pair),
+    ("PUT", f"/api/v1/courses/{C['c_update_a']}", f"/api/v1/courses/{C['c_update_b']}", "teacher", {"course[event]": "offer"}, "form", norm_course_pair),
+    ("PUT", f"/api/v1/accounts/{ROOT}/courses", f"/api/v1/accounts/{ROOT}/courses", "admin", {"course_ids[]": [str(C["c_settings_a"])], "event": "offer"}, "form", norm_progress),
+    ("POST", f"/api/v1/courses/{C['c_update_a']}/link_validation", f"/api/v1/courses/{C['c_update_b']}/link_validation", "teacher", None, None, norm_progress),
+    ("POST", f"/api/v1/courses/{C['c_a11y_a']}/syllabus/accessibility/queue_scan", f"/api/v1/courses/{C['c_a11y_b']}/syllabus/accessibility/queue_scan", "teacher", None, None, norm_a11y),
+    ("PUT", f"/api/v1/courses/{C['c_update_a']}/convert_tag_overrides", f"/api/v1/courses/{C['c_update_b']}/convert_tag_overrides", "teacher", None, None, None),
+    ("POST", f"/courses/{C['c1']}/enroll_users", None, "student1", {"enrollment_type": "StudentEnrollment"}, "form", None),
+    ("POST", f"/courses/{C['c1']}/student_view", None, "student1", None, None, None),
+    ("GET", f"/courses/{C['c1']}/students", None, "teacher", None, None, None),
 ]
 
 wsame = wdiffs = 0
@@ -412,6 +434,16 @@ HTML_CASES = [
     ("teacher", f"/courses/{C['c2']}/users"),
     ("admin", f"/courses/{C['c2']}/users"),
     ("student1", f"/courses/{C['c2']}/users"),
+    ("teacher", f"/courses/{C['c_settings_a']}"),
+    ("student1", f"/courses/{C['c_settings_a']}"),
+    ("teacher", f"/courses/{C['c2']}"),
+    ("student1", f"/courses/{C['c2']}"),
+    ("ta", "/courses"),
+    ("student1", "/courses"),
+    ("teacher", f"/courses/{C['c2']}/confirm_action"),
+    ("teacher", f"/courses/{C['c2']}/users/prior"),
+    ("teacher", f"/courses/{C['c2']}/user_services"),
+    ("teacher", f"/courses/{C['c2']}/statistics"),
 ]
 
 hsame = hdiffs = 0
