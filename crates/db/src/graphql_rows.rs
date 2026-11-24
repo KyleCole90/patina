@@ -68,7 +68,14 @@ pub async fn student_course_submissions_for_stats(
                 s.graded_at, s.grade, s.score,
                 s.custom_grade_status_id, s.grader_id,
                 a.submission_types AS assignment_submission_types,
-                COALESCE((a.settings->>'quiz_lti')::boolean, false) AS assignment_quiz_lti
+                (COALESCE(a.submission_types = 'external_tool', false) AND EXISTS (
+                  SELECT 1 FROM content_tags ct_ext
+                  INNER JOIN context_external_tools cet ON cet.id = ct_ext.content_id
+                  WHERE ct_ext.context_type = 'Assignment'
+                    AND ct_ext.context_id = a.id
+                    AND ct_ext.content_type = 'ContextExternalTool'
+                    AND cet.tool_id = 'Quizzes 2'
+                )) AS assignment_quiz_lti
          FROM submissions s
          INNER JOIN assignments a ON a.id = s.assignment_id
          WHERE s.user_id = $1
@@ -278,15 +285,21 @@ pub async fn module_item_assignments(
     sqlx::query_as(
         "SELECT a.id, a.title, a.points_possible, a.grading_type, a.due_at, a.lock_at, a.unlock_at,
                 a.submission_types,
-                COALESCE((a.settings->>'quiz_lti')::boolean, false) AS quiz_lti,
+                (COALESCE(a.submission_types = 'external_tool', false) AND EXISTS (
+                  SELECT 1 FROM content_tags ct_ext
+                  INNER JOIN context_external_tools cet ON cet.id = ct_ext.content_id
+                  WHERE ct_ext.context_type = 'Assignment'
+                    AND ct_ext.context_id = a.id
+                    AND ct_ext.content_type = 'ContextExternalTool'
+                    AND cet.tool_id = 'Quizzes 2'
+                )) AS quiz_lti,
                 a.workflow_state,
                 COALESCE(a.only_visible_to_overrides, false) AS only_visible_to_overrides,
                 COALESCE(a.has_sub_assignments, false) AS has_sub_assignments,
                 EXISTS (
                   SELECT 1 FROM content_tags ct
-                  WHERE ct.content_type = 'ContextExternalTool'
-                    AND ct.associated_asset_type = 'Assignment'
-                    AND ct.associated_asset_id = a.id
+                  WHERE ct.context_type = 'Assignment'
+                    AND ct.context_id = a.id
                     AND ct.workflow_state <> 'deleted'
                 ) AS is_external_tool_tag,
                 EXISTS (
@@ -666,11 +679,17 @@ pub async fn course_quizzes(
 
 pub async fn course_has_lti_quizzes(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     let exists: Option<i32> = sqlx::query_scalar(
-        "SELECT 1 FROM assignments
-         WHERE context_type = 'Course' AND context_id = $1
-           AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'duplicating', 'migrating', 'importing')
-           AND submission_types = 'external_tool'
-           AND (settings->>'quiz_lti')::boolean IS TRUE
+        "SELECT 1 FROM assignments a
+         WHERE a.context_type = 'Course' AND a.context_id = $1
+           AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'duplicating', 'migrating', 'importing')
+           AND EXISTS (
+             SELECT 1 FROM content_tags ct
+             INNER JOIN context_external_tools cet ON cet.id = ct.content_id
+             WHERE ct.context_type = 'Assignment'
+               AND ct.context_id = a.id
+               AND ct.content_type = 'ContextExternalTool'
+               AND cet.tool_id = 'Quizzes 2'
+           )
          LIMIT 1",
     )
     .bind(course_id)
@@ -925,10 +944,17 @@ pub async fn assignment_new_quiz_flags(
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT id, submission_types,
-                COALESCE((settings->>'quiz_lti')::boolean, false) AS quiz_lti
-         FROM assignments
-         WHERE id = ANY($1)",
+        "SELECT a.id, a.submission_types,
+                (COALESCE(a.submission_types = 'external_tool', false) AND EXISTS (
+                  SELECT 1 FROM content_tags ct_ext
+                  INNER JOIN context_external_tools cet ON cet.id = ct_ext.content_id
+                  WHERE ct_ext.context_type = 'Assignment'
+                    AND ct_ext.context_id = a.id
+                    AND ct_ext.content_type = 'ContextExternalTool'
+                    AND cet.tool_id = 'Quizzes 2'
+                )) AS quiz_lti
+         FROM assignments a
+         WHERE a.id = ANY($1)",
     )
     .bind(assignment_ids)
     .fetch_all(pool)
@@ -1340,7 +1366,14 @@ pub async fn student_submissions_for_assignments(
                 s.custom_grade_status_id, s.grader_id, s.late_policy_status,
                 s.submitted_at,
                 a.submission_types AS assignment_submission_types,
-                COALESCE((a.settings->>'quiz_lti')::boolean, false) AS assignment_quiz_lti
+                (COALESCE(a.submission_types = 'external_tool', false) AND EXISTS (
+                  SELECT 1 FROM content_tags ct_ext
+                  INNER JOIN context_external_tools cet ON cet.id = ct_ext.content_id
+                  WHERE ct_ext.context_type = 'Assignment'
+                    AND ct_ext.context_id = a.id
+                    AND ct_ext.content_type = 'ContextExternalTool'
+                    AND cet.tool_id = 'Quizzes 2'
+                )) AS assignment_quiz_lti
          FROM submissions s
          INNER JOIN assignments a ON a.id = s.assignment_id
          WHERE s.user_id = $1
@@ -1573,7 +1606,14 @@ pub async fn student_module_submission_stats(
                 s.cached_due_date, s.excused, s.custom_grade_status_id,
                 s.grader_id, s.late_policy_status, s.submitted_at,
                 a.submission_types AS assignment_submission_types,
-                COALESCE((a.settings->>'quiz_lti')::boolean, false) AS assignment_quiz_lti,
+                (COALESCE(a.submission_types = 'external_tool', false) AND EXISTS (
+                  SELECT 1 FROM content_tags ct_ext
+                  INNER JOIN context_external_tools cet ON cet.id = ct_ext.content_id
+                  WHERE ct_ext.context_type = 'Assignment'
+                    AND ct_ext.context_id = a.id
+                    AND ct_ext.content_type = 'ContextExternalTool'
+                    AND cet.tool_id = 'Quizzes 2'
+                )) AS assignment_quiz_lti,
                 COALESCE(a.has_sub_assignments, false) AS has_sub_assignments,
                 COALESCE(a.only_visible_to_overrides, false) AS only_visible_to_overrides
          FROM content_tags ct

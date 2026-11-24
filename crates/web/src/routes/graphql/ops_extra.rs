@@ -1436,7 +1436,12 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
     // Load `canManageAssignTo` policy for assignments/discussions/pages via coursework/wiki policy
     // only when needed, or fall back if any item has complex overrides/submissions/checkpoints.
     for a in asgns.values() {
-        if a.has_overrides || a.has_submissions || a.has_sub_assignments || a.only_visible_to_overrides || a.is_external_tool_tag {
+        if a.has_overrides
+            || a.has_submissions
+            || a.has_sub_assignments
+            || a.only_visible_to_overrides
+            || (a.is_external_tool_tag && !a.quiz_lti)
+        {
             return Err(Fallback("graphql: GetModuleItemsQuery complex assignment item"));
         }
     }
@@ -1550,7 +1555,10 @@ async fn get_module_items(req: &GqlRequest) -> Outcome {
                 m.insert("isNewQuiz".into(), Value::Bool(is_new_quiz));
                 m.insert("canUnpublish".into(), Value::Bool(true));
                 m.insert("isLockedByMasterCourse".into(), Value::Bool(false));
-                m.insert("canDuplicate".into(), Value::Bool(!is_new_quiz));
+                m.insert(
+                    "canDuplicate".into(),
+                    Value::Bool(a.submission_types.as_deref() != Some("online_quiz")),
+                );
                 m.insert(
                     "canManageAssignTo".into(),
                     Value::Bool(can_manage_assign_to_course),

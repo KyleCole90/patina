@@ -145,6 +145,24 @@ unpub_course = root.courses.create!(name: "Secret Unpublished Course", workflow_
 unpub_course.enroll_teacher(teacher, enrollment_state: "active")
 unpub_course.enroll_student(student, enrollment_state: "active")
 
+# Course with a New Quiz (Quizzes 2 LTI assignment) for quiz_lti parity
+nq_course = root.courses.create!(name: "GraphQL New Quizzes Course", workflow_state: "available")
+nq_course.enroll_teacher(teacher, enrollment_state: "active")
+nq_course.enroll_student(student, enrollment_state: "active")
+nq_course.enable_feature!(:quizzes_next)
+nq_course.context_external_tools.create!(
+  name: "Quizzes.Next",
+  consumer_key: "test_key",
+  shared_secret: "test_secret",
+  tool_id: "Quizzes 2",
+  url: "http://example.com/launch"
+)
+nq_asgn = nq_course.assignments.create!(title: "New Quiz 1", points_possible: 15.0)
+nq_asgn.quiz_lti!
+nq_asgn.save!
+nq_mod = nq_course.context_modules.create!(name: "NQ Module", position: 1, workflow_state: "active")
+nq_mod.add_item(type: "assignment", id: nq_asgn.id)
+
 puts JSON.pretty_generate(
   root_account_id: root.id,
   teacher_id: teacher.id,
@@ -155,6 +173,8 @@ puts JSON.pretty_generate(
   outsider_pseudonym_id: outsider_p.id,
   course_id: course.id,
   unpub_course_id: unpub_course.id,
+  nq_course_id: nq_course.id,
+  nq_module_id: nq_mod.id,
   module1_id: m1.id,
   module2_id: m2.id,
   discussion1_id: d1.id,

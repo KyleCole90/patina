@@ -1310,6 +1310,13 @@ read_cases.append((
     {"courseId": cid},
 ))
 
+# New Quizzes (quiz_lti via content_tags + context_external_tools) parity
+nq_cid = str(setup["nq_course_id"])
+nq_mid = str(setup["nq_module_id"])
+read_cases.append(("GetQuizzesQuery:teacher:nq_fallback", "teacher", "GetQuizzesQuery", QUERIES["GetQuizzesQuery"], {"courseId": nq_cid, "searchTerm": None, "after": None}))
+read_cases.append(("GetModuleItemsQuery:teacher:nq_item", "teacher", "GetModuleItemsQuery", QUERIES["GetModuleItemsQuery"], {"moduleId": nq_mid, "cursor": None, "first": 50}))
+read_cases.append(("GetModuleItemTitlesQuery:teacher:nq_item", "teacher", "GetModuleItemTitlesQuery", QUERIES["GetModuleItemTitlesQuery"], {"moduleId": nq_mid}))
+
 same = diffs = 0
 for label, who, op, q, v in read_cases:
     a = post_gql(rails, who, op, q, v)
