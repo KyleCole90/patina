@@ -465,8 +465,10 @@ async fn planner_items_action(
     .await?;
 
     let ungraded_only = filter.as_deref() == Some("ungraded_todo_items");
-    if !ungraded_only && (presence.has_quizzes || presence.has_assessment_requests) {
-        return Err(Fallback("planner quizzes or peer_reviews in range"));
+    if !ungraded_only
+        && (presence.has_quizzes || presence.has_assessment_requests || presence.has_sub_assignments)
+    {
+        return Err(Fallback("planner quizzes, peer_reviews, or sub_assignments in range"));
     }
 
     // Check `planner_submittable_completion_filter` feature flag on site_admin if filtering by completion

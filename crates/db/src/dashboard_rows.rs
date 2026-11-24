@@ -1297,6 +1297,7 @@ pub struct PlannerRangePresence {
     pub has_discussion_topics: bool,
     pub has_calendar_events: bool,
     pub has_assessment_requests: bool,
+    pub has_sub_assignments: bool,
 }
 
 pub async fn planner_range_presence(
@@ -1425,6 +1426,22 @@ pub async fn planner_range_presence(
         .await?
     };
 
+    let has_sub_assignments = if course_ids.is_empty() {
+        false
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS (
+                SELECT 1 FROM public.assignments a
+                WHERE a.context_type = 'Course' AND a.context_id = ANY($1)
+                  AND a.workflow_state = 'published'
+                  AND a.type IN ('SubAssignment', 'PeerReviewSubAssignment')
+            )",
+        )
+        .bind(course_ids)
+        .fetch_one(pool)
+        .await?
+    };
+
     Ok(PlannerRangePresence {
         has_assignments,
         has_quizzes,
@@ -1432,6 +1449,7 @@ pub async fn planner_range_presence(
         has_discussion_topics,
         has_calendar_events,
         has_assessment_requests,
+        has_sub_assignments,
     })
 }
 
@@ -2182,7 +2200,13 @@ pub async fn user_all_enrolled_course_ids(
          JOIN public.courses c ON c.id = e.course_id
          WHERE e.user_id = $1
            AND e.workflow_state <> 'deleted'
-           AND c.workflow_state <> 'deleted'",
+           AND (
+             c.workflow_state = 'available'
+             OR (
+               c.workflow_state <> 'deleted'
+               AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
+             )
+           )",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -2439,7 +2463,15 @@ pub async fn ungraded_quizzes_needing_submitting_count(
            AND q.assignment_id IS NULL
            AND (q.unlock_at IS NULL OR q.unlock_at < $5)
            AND (q.lock_at IS NULL OR q.lock_at > $5)
-           AND q.due_at >= $3 AND q.due_at <= $4
+           AND (
+             (q.due_at >= $3 AND q.due_at <= $4)
+             OR EXISTS (
+               SELECT 1 FROM public.assignment_overrides ao
+               WHERE ao.quiz_id = q.id
+                 AND ao.workflow_state = 'active'
+                 AND ao.due_at >= $3 AND ao.due_at <= $4
+             )
+           )
            AND NOT EXISTS (
              SELECT 1 FROM public.quiz_submissions qs
              WHERE qs.quiz_id = q.id
@@ -2476,7 +2508,13 @@ pub async fn user_cached_context_ids(
          WHERE e.user_id = $1
            AND e.workflow_state IN ('active', 'invited')
            AND es.state = 'active'
-           AND c.workflow_state <> 'deleted'",
+           AND (
+             c.workflow_state = 'available'
+             OR (
+               c.workflow_state <> 'deleted'
+               AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
+             )
+           )",
     )
     .bind(user_id)
     .fetch_all(pool)
@@ -2868,6 +2906,22 @@ pub async fn planner_discussions(
         }
         _ => "",
     };
+    let sec_clause = if user_id.is_some() {
+        "AND (
+           COALESCE(dt.is_section_specific, FALSE) = FALSE
+           OR (dt.context_type = 'Course' AND dt.context_id = ANY($2))
+           OR EXISTS (
+             SELECT 1 FROM public.discussion_topic_section_visibilities dtsv
+             JOIN public.enrollments e ON e.course_section_id = dtsv.course_section_id
+             WHERE dtsv.discussion_topic_id = dt.id
+               AND dtsv.workflow_state = 'active'
+               AND e.user_id = $6
+               AND e.workflow_state = 'active'
+           )
+         )"
+    } else {
+        "AND COALESCE(dt.is_section_specific, FALSE) = FALSE"
+    };
     let sql = format!(
         "SELECT dt.id, dt.context_type, dt.context_id, dt.title, dt.todo_date,
                 dt.posted_at, dt.delayed_post_at, dt.created_at, dt.updated_at, dt.type
@@ -2879,6 +2933,7 @@ pub async fn planner_discussions(
              OR (dt.context_type = 'Course' AND dt.context_id = ANY($2) AND {unpub_state})
              OR (dt.context_type = 'Group' AND dt.context_id = ANY($3) AND {pub_state})
            )
+           {sec_clause}
            {comp_clause}
          ORDER BY COALESCE(dt.todo_date, dt.posted_at, dt.created_at) ASC, dt.id ASC"
     );
@@ -2888,8 +2943,8 @@ pub async fn planner_discussions(
         .bind(group_ids)
         .bind(start)
         .bind(end);
-    if matches!((user_id, completion_filter), (Some(_), Some("incomplete_items" | "complete_items"))) {
-        q = q.bind(user_id.unwrap());
+    if let Some(uid) = user_id {
+        q = q.bind(uid);
     }
     q.fetch_all(pool).await
 }

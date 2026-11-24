@@ -244,8 +244,10 @@ pub(crate) fn calendar_event_json(
             let ecc_parts: Vec<&str> = ecc.split(',').collect();
             let effective_common: Vec<String> = if !opts.for_scheduler {
                 let event_uid = event.user_id.or_else(|| {
-                    let unique: std::collections::HashSet<Option<i64>> =
-                        children.iter().map(|c| c.user_id).collect();
+                    let unique: std::collections::HashSet<Option<i64>> = children
+                        .iter()
+                        .map(|c| (c.context_type == "User").then_some(c.context_id).or(c.user_id))
+                        .collect();
                     if unique.len() == 1 {
                         unique.into_iter().next().flatten()
                     } else {

@@ -97,6 +97,15 @@ async fn account_flag(env: &Env<'_>, account_id: i64, flag: &str) -> Result<bool
     Ok(env.feature_enabled(&target, flag).await?)
 }
 
+async fn course_flag(env: &Env<'_>, course_id: i64, flag: &str) -> Result<bool, Fallback> {
+    let Some(target) =
+        Target::load(env, canvas_db::feature_flags::ContextRef::Course(course_id)).await?
+    else {
+        return Ok(false);
+    };
+    Ok(env.feature_enabled(&target, flag).await?)
+}
+
 /// First `jwt_encryption_keys` entry from `config/security.yml`.
 pub(crate) fn jwt_encryption_key() -> Result<&'static str, Fallback> {
     static KEY: OnceLock<Option<String>> = OnceLock::new();
@@ -203,7 +212,7 @@ pub(crate) async fn render_assignment_events_for_user(
     // Determine which courses have `discussion_checkpoints` enabled.
     let mut checkpoint_courses: Vec<i64> = Vec::new();
     for c in &courses_vec {
-        if account_flag(&flag_env, c.account_id, "discussion_checkpoints").await? {
+        if course_flag(&flag_env, c.id, "discussion_checkpoints").await? {
             checkpoint_courses.push(c.id);
         }
     }
@@ -421,7 +430,7 @@ pub(crate) async fn render_assignment_events_for_user(
     // Check if any course has `peer_review_allocation_and_grading` enabled.
     let mut pr_courses: HashSet<i64> = HashSet::new();
     for c in &courses_vec {
-        if account_flag(&flag_env, c.account_id, "peer_review_allocation_and_grading").await? {
+        if course_flag(&flag_env, c.id, "peer_review_allocation_and_grading").await? {
             pr_courses.insert(c.id);
         }
     }
@@ -599,7 +608,7 @@ pub(crate) async fn show_assignment_event(
         local: call.ctx.app.test_mode,
     };
     let pr_flag = match course_row {
-        Some(c) => account_flag(&flag_env, c.account_id, "peer_review_allocation_and_grading").await?,
+        Some(c) => course_flag(&flag_env, c.id, "peer_review_allocation_and_grading").await?,
         None => false,
     };
 
@@ -728,14 +737,9 @@ fn expand_page_assignments(
         }
 
         // Non-student path (teacher / admin / observer / anonymous): `all_dates_visible_to(user)`
-        let has_observed_students = observer_courses
-            .get(&base.context_id)
-            .is_some_and(|list| list.iter().any(Option::is_some));
-        if has_observed_students {
-            // Observer with linked students: fall back only if overrides exist on this assignment
-            if !active_ovs.is_empty() {
-                return Err(Fallback("observer assignment overrides in calendar"));
-            }
+        let is_observer_in_course = observer_courses.contains_key(&base.context_id);
+        if is_observer_in_course && !active_ovs.is_empty() {
+            return Err(Fallback("observer assignment overrides in calendar"));
         }
 
         let visible_ovs: Vec<&adb::AssignmentOverride> = match target_user_id {
@@ -1046,6 +1050,9 @@ pub(crate) fn build_assignment_event_json(
             .map_err(|Unported(why)| Fallback(why))?;
         if let Some(us) = user_submitted {
             aj = insert_user_submitted(aj, us);
+        }
+        if !exclude_desc && aj.get("locked_for_user") == Some(&Value::Bool(true)) {
+            h.insert("description".into(), Value::Null);
         }
         let html_url = aj.get("html_url").cloned();
         if a.peer_reviews && peer_review_alloc_flag {

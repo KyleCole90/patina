@@ -461,7 +461,10 @@ pub(crate) async fn load_render_data<'a>(
                     if let Some(uid) = ev.user_id {
                         ag_event_users.insert((aid, uid));
                     } else if let Some(ch) = data.child_events.get(&ev.id) {
-                        let uniq: HashSet<Option<i64>> = ch.iter().map(|c| c.user_id).collect();
+                        let uniq: HashSet<Option<i64>> = ch
+                            .iter()
+                            .map(|c| (c.context_type == "User").then_some(c.context_id).or(c.user_id))
+                            .collect();
                         if uniq.len() == 1 {
                             if let Some(uid) = uniq.into_iter().next().flatten() {
                                 ag_event_users.insert((aid, uid));

@@ -1079,16 +1079,23 @@ async fn upcoming_events_action(call: Call) -> Outcome {
             entries.push(UpcomingEntry::Asg(aid, due, key));
         }
 
+        let flag_env = Env {
+            pool,
+            registry: &call.ctx.app.flags,
+            site_admin_id: Some(site_admin),
+            domain_root_account_id: Some(domain_root),
+            local: call.ctx.app.test_mode,
+        };
         for c in cdb::courses_by_ids(pool, &course_ids).await? {
-            if account_flag_enabled(
-                &call,
-                site_admin,
-                c.account_id,
-                "peer_review_allocation_and_grading",
-            )
-            .await?
+            if let Some(target) =
+                Target::load(&flag_env, canvas_db::feature_flags::ContextRef::Course(c.id)).await?
             {
-                pr_courses.insert(c.id);
+                if flag_env
+                    .feature_enabled(&target, "peer_review_allocation_and_grading")
+                    .await?
+                {
+                    pr_courses.insert(c.id);
+                }
             }
             courses_map.insert(c.id, c);
         }
