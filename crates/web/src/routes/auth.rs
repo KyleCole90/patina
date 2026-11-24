@@ -8,9 +8,11 @@
 //!
 //! External SSO login callbacks (SAML/CAS/LDAP) remain proxied to Rails.
 
+mod auth_providers_page;
 mod communication_channels;
 pub mod crypto;
 mod login;
+mod login_pages;
 mod oauth2;
 mod providers;
 mod pseudonyms;
@@ -135,15 +137,28 @@ pub fn routes() -> Router<AppState> {
         )
         // ---- LoginController & Login::CanvasController ----
         .route("/login", ported(get(login::login_new)))
-        .route("/login/canvas", ported(post(login::canvas_create)))
+        .route(
+            "/login/canvas",
+            ported(get(login_pages::canvas_new).post(login::canvas_create)),
+        )
+        .route("/login/canvas/forgot-password", ported(get(login_pages::canvas_new)))
+        .route("/login/canvas/register", ported(get(login_pages::canvas_new)))
+        .route("/login/canvas/register/student", ported(get(login_pages::canvas_new)))
+        .route("/login/canvas/register/parent", ported(get(login_pages::canvas_new)))
+        .route("/login/canvas/register/teacher", ported(get(login_pages::canvas_new)))
         .route("/login/canvas.json", ported(post(login::canvas_create)))
         .route("/login/{id}", ported(get(login::login_new_with_id)))
         .route(
             "/logout",
-            ported(get(login::logout_landing).delete(login::logout_destroy)),
+            ported(
+                get(login::logout_landing)
+                    .delete(login::logout_destroy)
+                    .post(login::logout_post),
+            ),
         )
         // ---- OAuth2ProviderController ----
         .route("/login/oauth2/auth", ported(get(oauth2::auth)))
+        .route("/login/oauth2/confirm", ported(get(login_pages::oauth2_confirm)))
         .route("/login/oauth2/accept", ported(post(oauth2::accept)))
         .route("/login/oauth2/deny", ported(get(oauth2::deny).post(oauth2::deny)))
         .route(
@@ -181,7 +196,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/accounts/{account_id}/authentication_providers",
-            ported(post(providers::web_create).delete(providers::web_destroy_all)),
+            ported(
+                get(auth_providers_page::web_index)
+                    .post(providers::web_create)
+                    .delete(providers::web_destroy_all),
+            ),
         )
         .route(
             "/accounts/{account_id}/authentication_providers/{id}",

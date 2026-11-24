@@ -1,0 +1,1275 @@
+//! HTML pages for `Login::CanvasController#new` and `OAuth2ProviderController#confirm`:
+//! - `GET /login/canvas`
+//! - `GET /login/canvas/forgot-password`
+//! - `GET /login/canvas/register`
+//! - `GET /login/canvas/register/student`
+//! - `GET /login/canvas/register/parent`
+//! - `GET /login/canvas/register/teacher`
+//! - `GET /login/oauth2/confirm`
+//!
+//! Security-sensitive endpoints: every Rails `before_action` and authorization
+//! check is ported before any rendering path:
+//! - `validate_auth_type` (active `canvas` auth provider required on domain root account, else 404)
+//! - `forbid_on_files_domain`
+//! - `fix_ms_office_redirects` / `mobile_device?`
+//! - BREACH-masked `_csrf_token` cookie + hidden `authenticity_token`
+//! - `OAuth2ProviderController#confirm`: `require_user`, `session[:oauth2]` presence,
+//!   `can_issue_token?(current_user, logged_in_user)`, fresh 48-hex `custom_csrf_token`
+//!   persisted into `_normandy_session`, and `oauth2_deny_post` enforcement.
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use canvas_core::csrf;
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::auth_rows::{self as db, AuthAccountRow, AuthProviderRow};
+use canvas_policy::ids::AccountId;
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::{Fallback, Params};
+use crate::ctx::{Ctx, CtxError};
+use crate::page::{self, Page, Req, Shell, assets};
+use crate::proxy;
+use crate::redirect;
+use crate::routes::auth::crypto::{random_bytes, random_hex};
+use crate::routes::auth::oauth2;
+use crate::routes::auth::session_cookie::{
+    SessionHash, SessionVal, cookie_raw, fresh_csrf_cookie, hash_get, hash_get_str,
+    hash_get_vec_str,
+};
+use crate::routes::auth::tokens;
+use crate::routes::auth::{
+    Outcome, account_setting_bool, account_setting_str, eval_policy, parse_local_id,
+};
+
+const INSTRUCTURE_LOGO_SVG: &str =
+    include_str!("../../../../../../app/views/login/canvas/_instructure_logo.svg");
+
+const SVG_ICON_APPLE: &str =
+    include_str!("../../../../../../app/views/shared/svg/_svg_icon_apple.svg");
+const SVG_ICON_CLEVER: &str =
+    include_str!("../../../../../../app/views/shared/svg/_svg_icon_clever.svg");
+const SVG_ICON_FACEBOOK: &str =
+    include_str!("../../../../../../app/views/shared/svg/_svg_icon_facebook.svg");
+const SVG_ICON_GITHUB: &str =
+    include_str!("../../../../../../app/views/shared/svg/_svg_icon_github.svg");
+const SVG_ICON_GOOGLE: &str =
+    include_str!("../../../../../../app/views/shared/svg/_svg_icon_google.svg");
+const SVG_ICON_LINKEDIN: &str =
+    include_str!("../../../../../../app/views/shared/svg/_svg_icon_linkedin.svg");
+const SVG_ICON_MICROSOFT: &str =
+    include_str!("../../../../../../app/views/shared/svg/_svg_icon_microsoft.svg");
+
+const DEFAULT_LOGIN_LOGO_URL: &str =
+    "https://du11hjcvx0uqb.cloudfront.net/dist/images/canvas_logomark_only@2x-e197434829.png";
+
+pub async fn canvas_new(State(app): State<AppState>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let ctx = match Ctx::build(&app, &parts).await {
+        Ok(c) => c,
+        Err(CtxError::Unsupported(why)) => {
+            return proxy::forward_parts(&app, parts, body, why).await;
+        }
+        Err(e) => return e.into_response(),
+    };
+    let parts_for_fallback = parts.clone();
+    match canvas_new_action(ctx, parts).await {
+        Ok(res) => res,
+        Err(Fallback(why)) => proxy::forward_parts(&app, parts_for_fallback, body, why).await,
+    }
+}
+
+pub async fn oauth2_confirm(State(app): State<AppState>, req: Request) -> Response {
+    let cookie_hdr = req.headers().get(header::COOKIE).cloned();
+    page::serve(app, req, move |r| oauth2_confirm_page(r, cookie_hdr)).await
+}
+
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+fn auth_type_display_name(auth_type: &str) -> &'static str {
+    match auth_type {
+        "apple" => "Apple",
+        "canvas" => "Canvas",
+        "cas" => "CAS",
+        "clever" => "Clever",
+        "facebook" => "Facebook",
+        "github" => "GitHub",
+        "google" => "Google",
+        "ldap" => "LDAP",
+        "linkedin" => "LinkedIn",
+        "microsoft" => "Microsoft",
+        "openid_connect" => "OpenID Connect",
+        "saml" => "SAML",
+        "saml_idp_discovery" => "SAML IdP Discovery",
+        _ => "SSO",
+    }
+}
+
+fn auth_type_svg(auth_type: &str) -> Option<&'static str> {
+    match auth_type {
+        "apple" => Some(SVG_ICON_APPLE),
+        "clever" => Some(SVG_ICON_CLEVER),
+        "facebook" => Some(SVG_ICON_FACEBOOK),
+        "github" => Some(SVG_ICON_GITHUB),
+        "google" => Some(SVG_ICON_GOOGLE),
+        "linkedin" => Some(SVG_ICON_LINKEDIN),
+        "microsoft" => Some(SVG_ICON_MICROSOFT),
+        _ => None,
+    }
+}
+
+fn ensure_csrf_token(headers: &HeaderMap) -> (String, Option<HeaderValue>) {
+    if let Some(raw_cookie) = cookie_raw(headers, "_csrf_token")
+        && let Some(raw) = csrf::unmask(raw_cookie)
+    {
+        return (csrf::mask(&raw, random_bytes()), None);
+    }
+    let (raw, set_cookie) = fresh_csrf_cookie();
+    let masked = csrf::mask(&raw, random_bytes());
+    (masked, Some(set_cookie))
+}
+
+/// Extract password policy subset matching `NewLoginHelper#password_policy`.
+fn extract_password_policy(settings_yaml: Option<&str>) -> Value {
+    let mut out = Map::new();
+    out.insert("minimum_character_length".into(), json!("8"));
+    if let Some(raw) = settings_yaml
+        && let Ok(Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) = yaml::decode(raw)
+    {
+        for (k, v) in entries {
+            if matches!(&k, Yaml::Symbol(s) | Yaml::Str(s) if s == "password_policy")
+                && let Yaml::Hash(pp) | Yaml::HashWithIndifferentAccess(pp) = v
+            {
+                for (pk, pv) in pp {
+                    let key = match &pk {
+                        Yaml::Symbol(s) | Yaml::Str(s) => s.as_str(),
+                        _ => continue,
+                    };
+                    if matches!(
+                        key,
+                        "minimum_character_length"
+                            | "require_number_characters"
+                            | "require_symbol_characters"
+                    ) {
+                        match pv {
+                            Yaml::Nil => {
+                                out.remove(key);
+                            }
+                            Yaml::Bool(b) => {
+                                out.insert(key.into(), Value::Bool(b));
+                            }
+                            Yaml::Int(n) => {
+                                out.insert(key.into(), json!(n));
+                            }
+                            Yaml::Str(s) => {
+                                out.insert(key.into(), Value::String(s));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+/// `Login::CanvasController#new` (HTML)
+async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outcome {
+    if !ctx.app.test_mode {
+        return Err(Fallback("login/canvas outside test mode"));
+    }
+    let accept = header_str(&parts.headers, "accept").unwrap_or("*/*");
+    if !(accept.contains("text/html") || accept.starts_with("*/*"))
+        || parts.uri.path().ends_with(".json")
+    {
+        return Err(Fallback("non-HTML format on login/canvas"));
+    }
+    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
+        return Err(Fallback("check_pending_otp"));
+    }
+    let params = Params::from_query(parts.uri.query().unwrap_or(""));
+    if params.get("session_token").is_some() {
+        return Err(Fallback("initiate_session_from_token"));
+    }
+    if params.get("message").is_some() || params.get("password_changed").is_some() {
+        return Err(Fallback("login/canvas flash query param"));
+    }
+
+    // `forbid_on_files_domain`
+    let host = header_str(&parts.headers, "host").unwrap_or("localhost");
+    if let Some(th) = header_str(&parts.headers, "x-canvas-test-host")
+        && !th.is_empty()
+        && th != host
+    {
+        return Err(Fallback("forbid_on_files_domain"));
+    }
+
+    // `fix_ms_office_redirects` & `mobile_device?`
+    let ua = header_str(&parts.headers, "user-agent")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if [
+        "ipod",
+        "iphone",
+        "ipad",
+        "android",
+        "ms-office",
+        "microsoft office",
+        "word",
+        "excel",
+        "powerpoint",
+        "onenote",
+    ]
+    .iter()
+    .any(|m| ua.contains(m))
+    {
+        return Err(Fallback("mobile or ms-office user-agent on login"));
+    }
+
+    let pool = ctx.app.db.default_pool();
+    if canvas_db::settings::get(pool, "enable_page_views")
+        .await?
+        .is_some_and(|v| v != "false")
+    {
+        return Err(Fallback("page views"));
+    }
+    if canvas_db::settings::get(pool, "deferred_js_bundles")
+        .await?
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Err(Fallback("deferred_js_bundles"));
+    }
+
+    let root_id = ctx.domain_root_account.id;
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .map(|a| a.id);
+
+    // SECURITY: `before_action :validate_auth_type`
+    // `@domain_root_account.authentication_providers.where(auth_type: "canvas").active.take!`
+    let canvas_ap = db::find_active_auth_provider_by_type(pool, root_id, "canvas")
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let Some(canvas_ap) = canvas_ap else {
+        let mut res = (StatusCode::NOT_FOUND, "<h1>Page Not Found</h1>").into_response();
+        res.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        return Ok(res);
+    };
+
+    // Custom brand config modifies login logo / bg color / bg image / CSS
+    if db::account_brand_config_md5(pool, root_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .is_some()
+    {
+        return Err(Fallback("login/canvas custom brand_config"));
+    }
+
+    let Some(root_row) = db::find_account(pool, root_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+    else {
+        return Err(Fallback("missing domain root account"));
+    };
+
+    // Check incoming session flash & `used_remember_me_token`
+    let now_ts = ctx.clock.now().timestamp();
+    let mut outgoing_session_cookie: Option<HeaderValue> = None;
+    let mut used_remember_me = false;
+    let mut logged_out_flash = false;
+    if let Some(cookie_key) = ctx.app.cookie_key.as_ref() {
+        let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
+        used_remember_me = matches!(sess.get("used_remember_me_token"), Some(SessionVal::Bool(true)));
+        if let Some(flash) = sess.get("flash").cloned()
+            && let Some(SessionVal::Hash(entries, _)) = hash_get(&flash, "flashes")
+        {
+            for (k, v) in entries {
+                let key_str = match k {
+                    SessionVal::Symbol(s) => s.clone(),
+                    SessionVal::Str(b, _) => String::from_utf8_lossy(&b).into_owned(),
+                    _ => String::new(),
+                };
+                if key_str == "logged_out" {
+                    if !matches!(v, SessionVal::Nil | SessionVal::Bool(false)) {
+                        logged_out_flash = true;
+                    }
+                } else if !matches!(v, SessionVal::Nil | SessionVal::Bool(false)) {
+                    return Err(Fallback("login/canvas incoming session flash"));
+                }
+            }
+            if logged_out_flash {
+                sess.delete("flash");
+                outgoing_session_cookie = Some(sess.to_set_cookie(cookie_key, now_ts));
+            }
+        }
+    }
+
+    // Feature flags on domain root account & site admin
+    let mut acc_ids = vec![root_id];
+    if let Some(sa) = site_admin_id {
+        acc_ids.push(sa);
+    }
+    let (new_login_ui, default_recaptcha, custom_labels_flag, confetti_branding, discovery_allowed) =
+        eval_policy(&ctx, &[], &acc_ids, |p| {
+            let root = AccountId(root_id);
+            let new_ui = p.feature_enabled(root, "login_registration_ui_identity");
+            let recaptcha = site_admin_id
+                .is_some_and(|sa| p.feature_enabled(AccountId(sa), "default_recaptcha_registration_enable"));
+            let custom_labels = site_admin_id
+                .is_some_and(|sa| p.feature_enabled(AccountId(sa), "new_login_ui_custom_labels"));
+            let confetti = site_admin_id
+                .is_some_and(|sa| p.feature_enabled(AccountId(sa), "confetti_branding"));
+            let disc = p.feature_enabled(root, "native_discovery_page");
+            (new_ui, recaptcha, custom_labels, confetti, disc)
+        })
+        .await?;
+
+    // If reCAPTCHA is enabled on self-registration, fall back to Rails (needs credentials)
+    let captcha_enabled = serde_json::from_str::<Value>(&canvas_ap.settings)
+        .ok()
+        .and_then(|v| v.get("enable_captcha").and_then(Value::as_bool));
+    let self_reg_captcha = match captcha_enabled {
+        Some(b) => b,
+        None => default_recaptcha,
+    };
+    if self_reg_captcha {
+        return Err(Fallback("login/canvas recaptcha enabled"));
+    }
+
+    // Non-English default locale or Accept-Language
+    if root_row
+        .default_locale
+        .as_deref()
+        .is_some_and(|l| !l.is_empty() && l != "en")
+    {
+        return Err(Fallback("login/canvas non-en locale"));
+    }
+
+    let all_aps = db::list_active_auth_providers(pool, root_id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let aacs_with_buttons: Vec<&AuthProviderRow> = all_aps
+        .iter()
+        .filter(|ap| {
+            ap.auth_type
+                .as_deref()
+                .is_some_and(|t| auth_type_svg(t).is_some())
+        })
+        .collect();
+
+    let a = assets::get().map_err(Fallback)?;
+    let shard = canvas_db::default_shard_id(pool)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let (masked_csrf, csrf_set_cookie) = ensure_csrf_token(&parts.headers);
+
+    let scheme = header_str(&parts.headers, "x-forwarded-proto").unwrap_or("http");
+    let base_url = format!("{scheme}://{host}");
+    let default_host = header_str(&parts.headers, "x-canvas-test-host")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host);
+
+    let allow_robot_indexing =
+        account_setting_bool(root_row.settings.as_deref(), "enable_search_indexing", false)
+            && !account_setting_bool(
+                root_row.settings.as_deref(),
+                "disable_login_search_indexing",
+                false,
+            );
+    let login_handle_name = account_setting_str(root_row.settings.as_deref(), "login_handle_name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Email".to_string());
+    let enable_course_catalog =
+        account_setting_bool(root_row.settings.as_deref(), "enable_course_catalog", false);
+    let previewing = params
+        .get("previewing_from_themeeditor")
+        .is_some_and(|s| s.eq_ignore_ascii_case("true"));
+    let self_reg_type: Option<&str> = if canvas_ap.jit_provisioning {
+        match canvas_ap.auth_filter.as_deref() {
+            Some("all") => Some("all"),
+            Some("observer") => Some("observer"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let html = if new_login_ui {
+        if custom_labels_flag {
+            // Custom messages come from active_brand_config which we already verified is None above
+        }
+        render_new_login_html(
+            pool,
+            a,
+            shard,
+            &root_row,
+            &aacs_with_buttons,
+            &params,
+            &base_url,
+            default_host,
+            allow_robot_indexing,
+            &login_handle_name,
+            enable_course_catalog,
+            previewing,
+            self_reg_type,
+            confetti_branding,
+            discovery_allowed,
+        )
+        .await?
+    } else {
+        // Classic login page (`login/canvas/new.html.erb`)
+        if self_reg_type == Some("observer") {
+            return Err(Fallback("classic login observer coenrollment banner"));
+        }
+        render_classic_login_html(
+            pool,
+            a,
+            shard,
+            &root_row,
+            &aacs_with_buttons,
+            &params,
+            &base_url,
+            default_host,
+            allow_robot_indexing,
+            &login_handle_name,
+            enable_course_catalog,
+            previewing,
+            self_reg_type,
+            used_remember_me,
+            logged_out_flash,
+            &masked_csrf,
+            confetti_branding,
+        )
+        .await?
+    };
+
+    let mut res = (StatusCode::OK, html).into_response();
+    let h = res.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-cache, no-store, max-age=0, must-revalidate"),
+    );
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    if let Some(c) = csrf_set_cookie {
+        h.append(header::SET_COOKIE, c);
+    }
+    if let Some(c) = outgoing_session_cookie {
+        h.append(header::SET_COOKIE, c);
+    }
+    Ok(res)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_anon_env(
+    a: &assets::Assets,
+    shard: i64,
+    root: &AuthAccountRow,
+    base_url: &str,
+    default_host: &str,
+    confetti_branding: bool,
+    new_login_ui: bool,
+) -> Result<Value, Fallback> {
+    let variant = "new_styles_normal_contrast";
+    let hc_variant = "new_styles_high_contrast";
+    let fonts = a.css_url("fonts", variant).map_err(Fallback)?;
+    let tinymce_css = a
+        .css_url("what_gets_loaded_inside_the_tinymce_editor", variant)
+        .map_err(Fallback)?;
+    let tinymce_hc_css = a
+        .css_url("what_gets_loaded_inside_the_tinymce_editor", hc_variant)
+        .map_err(Fallback)?;
+    let translation = a
+        .url_for("javascripts/translations/en.json")
+        .ok_or(Fallback("no translation file"))?;
+
+    let mut features = Map::new();
+    features.insert("login_registration_ui_identity".into(), json!(new_login_ui));
+    features.insert("new_math_equation_handling".into(), json!(true));
+
+    let mut env = Map::new();
+    env.insert("ASSET_HOST".into(), Value::Null);
+    env.insert(
+        "active_brand_config_json_url".into(),
+        json!(a.default_brand_url("json", false)),
+    );
+    env.insert("active_brand_config".into(), Value::Null);
+    env.insert("confetti_branding_enabled".into(), json!(confetti_branding));
+    env.insert(
+        "url_to_what_gets_loaded_inside_the_tinymce_editor_css".into(),
+        json!([a.default_brand_url("css", false), tinymce_css, fonts]),
+    );
+    env.insert(
+        "url_for_high_contrast_tinymce_editor_css".into(),
+        json!([a.default_brand_url("css", true), tinymce_hc_css, fonts]),
+    );
+    env.insert("captcha_site_key".into(), Value::Null);
+    env.insert("current_user_id".into(), Value::Null);
+    env.insert("current_user_global_id".into(), Value::Null);
+    env.insert("current_user_roles".into(), json!(["none"]));
+    env.insert("current_user_is_student".into(), json!(false));
+    env.insert("current_user_types".into(), json!([]));
+    env.insert("current_user_disabled_inbox".into(), json!(false));
+    env.insert("files_domain".into(), json!(default_host));
+    env.insert("group_information".into(), Value::Null);
+    env.insert(
+        "DOMAIN_ROOT_ACCOUNT_ID".into(),
+        json!((shard * 10_000_000_000_000 + root.id).to_string()),
+    );
+    env.insert("DOMAIN_ROOT_ACCOUNT_UUID".into(), json!(root.uuid));
+    env.insert("k12".into(), json!(false));
+    env.insert("help_link_name".into(), json!("Help"));
+    env.insert("help_link_icon".into(), json!("help"));
+    env.insert("use_high_contrast".into(), json!(false));
+    env.insert("DEEP_LINKING_POST_MESSAGE_ORIGIN".into(), json!(base_url));
+    env.insert(
+        "SETTINGS".into(),
+        json!({
+            "open_registration": false,
+            "collapse_global_nav": false,
+            "release_notes_badge_disabled": false,
+            "can_add_pronouns": account_setting_bool(root.settings.as_deref(), "can_add_pronouns", false),
+            "show_sections_in_course_tray": account_setting_bool(root.settings.as_deref(), "show_sections_in_course_tray", true),
+            "enable_content_a11y_checker": false,
+            "suppress_assignments": account_setting_bool(root.settings.as_deref(), "suppress_assignments", false),
+        }),
+    );
+    env.insert("RAILS_ENVIRONMENT".into(), json!("test"));
+    env.insert("DIRECT_SHARE_ENABLED".into(), json!(false));
+    env.insert("CAN_VIEW_CONTENT_SHARES".into(), json!(false));
+    env.insert("FEATURES".into(), Value::Object(features));
+    env.insert("PRE_COOKIE_CONSENT".into(), json!("null"));
+    env.insert("EXPECTED_USAGE_METRICS_BEHAVIOR".into(), json!("no_track_usage"));
+    env.insert("current_user".into(), Value::Null);
+    env.insert("context_asset_string".into(), Value::Null);
+    env.insert("TIMEZONE".into(), json!("Etc/UTC"));
+    env.insert("CONTEXT_TIMEZONE".into(), Value::Null);
+    env.insert("LOCALES".into(), json!(["en"]));
+    env.insert("BIGEASY_LOCALE".into(), json!("en_US"));
+    env.insert("FULLCALENDAR_LOCALE".into(), json!("en"));
+    env.insert("MOMENT_LOCALE".into(), json!("en"));
+    env.insert("rce_auto_save_max_age_ms".into(), json!(86_400_000));
+    env.insert("K5_USER".into(), json!(false));
+    env.insert("USE_CLASSIC_FONT".into(), json!(false));
+    env.insert("LOCALE_TRANSLATION_FILE".into(), json!(translation));
+    env.insert("ACCOUNT_ID".into(), json!(root.id.to_string()));
+    env.insert("notices".into(), json!([]));
+    env.insert("active_context_tab".into(), Value::Null);
+    Ok(Value::Object(env))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_head_html(
+    a: &assets::Assets,
+    title: &str,
+    login_metadata: Option<&str>,
+    allow_robot_indexing: bool,
+    css_bundles: &[&str],
+    js_bundles: &[&str],
+    env_val: &Value,
+) -> Result<String, Fallback> {
+    let variant = "new_styles_normal_contrast";
+    let fonts_css = a.css_url("fonts", variant).map_err(Fallback)?;
+    let brand_css = a.default_brand_url("css", false);
+    let common_css = a.css_url("common", variant).map_err(Fallback)?;
+    let mut extra_css = Vec::new();
+    for b in css_bundles {
+        extra_css.push(a.css_url(b, variant).map_err(Fallback)?);
+    }
+    if !extra_css.is_empty()
+        && std::env::var("DISABLE_CSS_TRANSITIONS").as_deref().unwrap_or("1") == "1"
+    {
+        extra_css.push(a.css_url("disable_transitions", variant).map_err(Fallback)?);
+    }
+    let fonts = ["Regular", "Bold", "Italic"]
+        .iter()
+        .map(|w| {
+            a.url_for(&format!("fonts/lato/extended/Lato-{w}.woff2"))
+                .ok_or(Fallback("font"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let zone = a
+        .url_for("timezone/Etc/UTC.js")
+        .ok_or(Fallback("timezone js"))?;
+    let locale_js = a
+        .url_for("timezone/en_US.js")
+        .ok_or(Fallback("locale js"))?;
+    let head_scripts = [a.default_brand_url("js", false), zone, locale_js];
+    let entries = a.entries();
+    let preloads: Vec<String> = js_bundles
+        .iter()
+        .flat_map(|b| a.scripts_for(b))
+        .filter(|p| !entries.contains(p))
+        .collect();
+
+    let inst_json = json!({
+        "environment": "test",
+        "logPageViews": false,
+        "editorButtons": [],
+        "kalturaSettings": {},
+    });
+    let env_json = serde_json::to_string(env_val).unwrap_or_else(|_| "{}".into());
+
+    let mut out = String::with_capacity(4096);
+    out.push_str("<!DOCTYPE html>\n<html dir=\"ltr\" lang=\"en\">\n<head>\n");
+    out.push_str("  <meta charset=\"utf-8\">\n");
+    out.push_str("  <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
+    out.push_str("  <meta name=\"theme-color\" content=\"#334451\">\n");
+    if let Some(meta) = login_metadata {
+        out.push_str(&format!(
+            "  <meta name=\"description\" content=\"{}\">\n",
+            html_escape(meta)
+        ));
+    }
+    if !allow_robot_indexing {
+        out.push_str("  <meta name=\"robots\" content=\"noindex,nofollow\" />\n");
+    }
+    out.push_str(&format!("  <title>{}</title>\n", html_escape(title)));
+    for f in &fonts {
+        out.push_str(&format!(
+            "  <link rel=\"preload\" href=\"{f}\" as=\"font\" type=\"font/woff2\" crossorigin=\"anonymous\">\n"
+        ));
+    }
+    out.push_str(&format!(
+        "  <link rel=\"stylesheet\" href=\"{fonts_css}\" media=\"screen\" />\n"
+    ));
+    out.push_str(&format!(
+        "  <link rel=\"stylesheet\" href=\"{brand_css}\" media=\"all\" />\n"
+    ));
+    out.push_str("  <script type=\"text/javascript\">\n    window.CANVAS_COOKIE_CONSENT_STATE = null;\n  </script>\n");
+    out.push_str(&format!(
+        "  <link rel=\"stylesheet\" href=\"{common_css}\" media=\"all\" />\n"
+    ));
+    for c in &extra_css {
+        out.push_str(&format!(
+            "  <link rel=\"stylesheet\" href=\"{c}\" media=\"screen\" />\n"
+        ));
+    }
+    out.push_str("  <script>if (navigator.userAgent.match(/(MSIE|Trident\\/)/)) location.replace('/ie-is-not-supported.html')</script>\n");
+    out.push_str("  <script>\n");
+    out.push_str(&format!("    INST = {};\n", inst_json));
+    out.push_str(&format!("    ENV = {};\n", env_json));
+    out.push_str(&format!(
+        "    BRANDABLE_CSS_HANDLEBARS_INDEX = {}\n",
+        a.handlebars_index
+    ));
+    out.push_str("      REMOTES = {};\n  </script>\n");
+    for s in &head_scripts {
+        out.push_str(&format!("  <script src=\"{s}\" defer=\"defer\"></script>"));
+    }
+    out.push('\n');
+    for s in &entries {
+        out.push_str(&format!(
+            "  <script src=\"{s}\" crossorigin=\"anonymous\" defer=\"defer\"></script>"
+        ));
+    }
+    out.push('\n');
+    for p in &preloads {
+        out.push_str(&format!(
+            "<link rel=\"preload\" href=\"{p}\" as=\"script\" type=\"text/javascript\">\n"
+        ));
+    }
+    if !js_bundles.is_empty() {
+        out.push_str("<script>\n//<![CDATA[\n");
+        for b in js_bundles {
+            out.push_str(&format!("(window.bundles || (window.bundles = [])).push('{b}');\n"));
+        }
+        out.push_str("//]]>\n</script>\n");
+    }
+    out.push_str("</head>\n");
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_new_login_html(
+    pool: &canvas_db::PgPool,
+    a: &assets::Assets,
+    shard: i64,
+    root: &AuthAccountRow,
+    aacs_with_buttons: &[&AuthProviderRow],
+    params: &Params,
+    base_url: &str,
+    default_host: &str,
+    allow_robot_indexing: bool,
+    login_handle_name: &str,
+    enable_course_catalog: bool,
+    previewing: bool,
+    self_reg_type: Option<&str>,
+    confetti_branding: bool,
+    discovery_allowed: bool,
+) -> Result<String, Fallback> {
+    let env_val = build_anon_env(a, shard, root, base_url, default_host, confetti_branding, true)?;
+
+    // Terms of service (`TermsOfService.ensure_terms_for_account`)
+    let tos = db::find_terms_of_service(pool, root.id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let (terms_type, passive) = match tos {
+        Some(t) => (t.terms_type, t.passive),
+        None => {
+            let global_req = canvas_db::settings::get(pool, "terms_required")
+                .await?
+                .unwrap_or_else(|| "true".into())
+                == "true";
+            let acct_req =
+                account_setting_bool(root.settings.as_deref(), "account_terms_required", true);
+            ("default".to_string(), !(global_req && acct_req))
+        }
+    };
+    let terms_required = !(terms_type == "no_terms" || passive);
+    let require_aup = terms_type != "no_terms";
+
+    let tou_url = canvas_db::settings::get(pool, "terms_of_use_url")
+        .await?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/acceptable_use_policy".to_string());
+    let pp_url = canvas_db::settings::get(pool, "privacy_policy_url")
+        .await?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "http://www.canvaslms.com/policies/privacy-policy".to_string());
+    let require_email = account_setting_bool(
+        root.settings.as_deref(),
+        "require_email_for_registration",
+        false,
+    );
+    let password_policy = extract_password_policy(root.settings.as_deref());
+    let forgot_password_url = if params.get("canvas_login") == Some("1") {
+        None
+    } else {
+        account_setting_str(root.settings.as_deref(), "change_password_url")
+            .filter(|s| !s.trim().is_empty())
+    };
+    let invalid_login_faq_url = account_setting_str(root.settings.as_deref(), "login_help_url")
+        .filter(|s| !s.trim().is_empty())
+        .or(canvas_db::settings::get(pool, "invalid_login_faq_url")
+            .await?
+            .filter(|s| !s.trim().is_empty()));
+    let fft_url = account_setting_str(root.settings.as_deref(), "fft_registration_url")
+        .filter(|s| !s.trim().is_empty());
+    let discovery_url = account_setting_str(root.settings.as_deref(), "auth_discovery_url")
+        .filter(|s| !s.trim().is_empty());
+    let discovery_page_active = discovery_allowed
+        && account_setting_bool(root.settings.as_deref(), "discovery_page_active", false);
+    let discovery_enabled = discovery_page_active || discovery_url.is_some();
+
+    let help_link_name = account_setting_str(root.settings.as_deref(), "help_link_name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Help".to_string());
+    let help_link_json = json!({
+        "text": help_link_name,
+        "trackCategory": "help system",
+        "trackLabel": "help button",
+    })
+    .to_string();
+
+    let mut attrs: Vec<(&str, String)> = Vec::new();
+    if enable_course_catalog {
+        attrs.push(("data-enable-course-catalog", "true".into()));
+    }
+    if !aacs_with_buttons.is_empty() {
+        let arr: Vec<Value> = aacs_with_buttons
+            .iter()
+            .map(|ap| {
+                let t = ap.auth_type.as_deref().unwrap_or("");
+                json!({
+                    "id": ap.id,
+                    "auth_type": t,
+                    "display_name": auth_type_display_name(t),
+                })
+            })
+            .collect();
+        attrs.push((
+            "data-auth-providers",
+            serde_json::to_string(&arr).unwrap_or_default(),
+        ));
+    }
+    if !login_handle_name.is_empty() {
+        attrs.push(("data-login-handle-name", login_handle_name.to_string()));
+    }
+    // Default brand config -> `body_bg_color` is `#394B58` (`ic-brand-Login-body-bgd-color`)
+    attrs.push(("data-body-bg-color", "#394B58".into()));
+    if previewing {
+        attrs.push(("data-is-preview-mode", "true".into()));
+    }
+    if let Some(sr) = self_reg_type {
+        attrs.push(("data-self-registration-type", sr.to_string()));
+    }
+    if terms_required {
+        attrs.push(("data-terms-required", "true".into()));
+    }
+    attrs.push(("data-terms-of-use-url", tou_url));
+    attrs.push(("data-privacy-policy-url", pp_url));
+    if require_email {
+        attrs.push(("data-require-email", "true".into()));
+    }
+    if let Value::Object(ref m) = password_policy
+        && !m.is_empty()
+    {
+        attrs.push((
+            "data-password-policy",
+            serde_json::to_string(&password_policy).unwrap_or_default(),
+        ));
+    }
+    if let Some(u) = forgot_password_url {
+        attrs.push(("data-forgot-password-url", u));
+    }
+    if let Some(u) = invalid_login_faq_url {
+        attrs.push(("data-invalid-login-faq-url", u));
+    }
+    attrs.push(("data-help-link", help_link_json));
+    if require_aup {
+        attrs.push(("data-require-aup", "true".into()));
+    }
+    if discovery_enabled {
+        attrs.push(("data-discovery-enabled", "true".into()));
+    }
+    if let Some(u) = fft_url {
+        attrs.push(("data-free-for-teacher-registration-url", u));
+    }
+
+    let mut out = render_head_html(
+        a,
+        "Log in to Canvas",
+        None,
+        allow_robot_indexing,
+        &[],
+        &[],
+        &env_val,
+    )?;
+    out.push_str("<body class=\"bare-layout\">\n<div id=\"new_login_data\"");
+    for (k, v) in attrs {
+        out.push_str(&format!(" {k}=\"{}\"", html_escape(&v)));
+    }
+    out.push_str("></div>\n\n<div id=\"new_login_safe_to_mount\"></div>\n<div id=\"react-router-portals\"></div>\n</body>\n</html>\n");
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn render_classic_login_html(
+    pool: &canvas_db::PgPool,
+    a: &assets::Assets,
+    shard: i64,
+    root: &AuthAccountRow,
+    aacs_with_buttons: &[&AuthProviderRow],
+    params: &Params,
+    base_url: &str,
+    default_host: &str,
+    allow_robot_indexing: bool,
+    login_handle_name: &str,
+    enable_course_catalog: bool,
+    previewing: bool,
+    self_reg_type: Option<&str>,
+    used_remember_me: bool,
+    logged_out_flash: bool,
+    masked_csrf: &str,
+    confetti_branding: bool,
+) -> Result<String, Fallback> {
+    let env_val = build_anon_env(a, shard, root, base_url, default_host, confetti_branding, false)?;
+    let btn_type = if previewing { "button" } else { "submit" };
+    let unique_id = params
+        .get("login_hint")
+        .or_else(|| {
+            if let Some(crate::api::Param::Hash(m)) = params.value("pseudonym_session") {
+                m.get("unique_id").and_then(|p| p.text())
+            } else {
+                None
+            }
+        })
+        .unwrap_or("");
+    let forgot_url = if params.get("canvas_login") == Some("1") {
+        None
+    } else {
+        account_setting_str(root.settings.as_deref(), "change_password_url")
+            .filter(|s| !s.trim().is_empty())
+    };
+    let show_opensource = canvas_db::settings::get(pool, "show_opensource_linkback")
+        .await?
+        .as_deref()
+        == Some("true");
+    let help_link_name = account_setting_str(root.settings.as_deref(), "help_link_name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Help".to_string());
+    let session_timeout_enabled = canvas_db::settings::get(pool, "session_timeout_in_seconds")
+        .await?
+        .and_then(|s| s.parse::<i64>().ok())
+        .is_some_and(|n| n > 0);
+
+    let mut out = render_head_html(
+        a,
+        "Canvas Login | Instructure",
+        Some(
+            "Official Login page for Canvas student login, School Search Canvas, Canvas Network, Canvas Community, and Canvas Free For Teacher accounts.",
+        ),
+        allow_robot_indexing,
+        &["login"],
+        &["login"],
+        &env_val,
+    )?;
+
+    out.push_str("<body class=\"full-width ic-Login-Body no-headers\">\n");
+    out.push_str("<div id=\"flash_message_holder\"></div>\n<div id=\"flash_screenreader_holder\"></div>\n");
+    out.push_str("<div id=\"application\" class=\"ic-app \">\n");
+    out.push_str("  <div id=\"wrapper\" class=\"ic-Layout-wrapper\">\n    <div id=\"main\" class=\"ic-Layout-columns\">\n");
+    out.push_str("      <div id=\"not_right_side\" class=\"ic-app-main-content\">\n        <div id=\"content-wrapper\" class=\"ic-Layout-contentWrapper\">\n          <div id=\"content\" class=\"ic-Layout-contentMain\" role=\"main\">\n");
+
+    let preview_cls = if previewing { " ic-Login--previewing" } else { "" };
+    out.push_str(&format!(
+        "<div class=\"ic-Login{preview_cls}\">\n  <div class=\"ic-Login__container\">\n    <div class=\"ic-Login__content\">\n      <div class=\"ic-Login__innerContent\">\n"
+    ));
+    out.push_str("        <div class=\"ic-Login-header\">\n          <div class=\"ic-Login-header__logo\">\n");
+    out.push_str(&format!(
+        "            <img alt=\"Canvas by Instructure\" src=\"{DEFAULT_LOGIN_LOGO_URL}\" />\n"
+    ));
+    out.push_str("          </div>\n          <div class=\"ic-Login-header__links\">\n");
+    if self_reg_type == Some("all") {
+        out.push_str(
+            "            <a id=\"register_link\" class=\"ic-Login__link ic-Login__register-banner\" href=\"/register_from_website\">\n              <div class=\"ic-Login__banner-title\">Need a Canvas Account?</div>\n              <div class=\"ic-Login__banner-subtitle\">Click Here, It&#39;s Free!</div>\n            </a>\n",
+        );
+    }
+    if enable_course_catalog {
+        out.push_str("            <a href=\"/search/all_courses\" class=\"ic-Login__link\">Browse courses</a>\n");
+    }
+    out.push_str("          </div>\n        </div>\n");
+
+    let handle_esc = html_escape(login_handle_name);
+    let uid_esc = html_escape(unique_id);
+    let csrf_esc = html_escape(masked_csrf);
+    let autofocus = if previewing { "" } else { " autofocus=\"autofocus\"" };
+
+    out.push_str("        <div class=\"ic-Login__body\">\n");
+    out.push_str(&format!(
+        "          <form id=\"login_form\" action=\"/login/canvas\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" />\n"
+    ));
+    out.push_str("            <h1 class=\"ui-helper-hidden-accessible\">Log In</h1>\n");
+    out.push_str("            <input type=\"hidden\" name=\"redirect_to_ssl\" value=\"1\"/>\n");
+    out.push_str(&format!(
+        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label class=\"ic-Label\" for=\"pseudonym_session_unique_id\">{handle_esc}</label>\n              <input class=\"ic-Input text\" value=\"{uid_esc}\"{autofocus} type=\"text\" name=\"pseudonym_session[unique_id]\" id=\"pseudonym_session_unique_id\" />\n            </div>\n"
+    ));
+    out.push_str(
+        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label class=\"ic-Label\" for=\"pseudonym_session_password\">Password</label>\n              <input class=\"ic-Input text\" role=\"textbox\" type=\"password\" name=\"pseudonym_session[password]\" id=\"pseudonym_session_password\" />\n            </div>\n",
+    );
+    out.push_str("            <div class=\"ic-Login__actions\">\n              <div class=\"ic-Login__actions-timeout\">\n");
+    if !session_timeout_enabled {
+        let checked = if used_remember_me { " checked=\"checked\"" } else { "" };
+        out.push_str(&format!(
+            "                <input name=\"pseudonym_session[remember_me]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" /><input type=\"checkbox\" value=\"1\"{checked} name=\"pseudonym_session[remember_me]\" id=\"pseudonym_session_remember_me\" />\n                <label for=\"pseudonym_session_remember_me\">Stay signed in</label>\n"
+        ));
+    }
+    let (fp_href, fp_cls) = match forgot_url {
+        Some(ref u) => (html_escape(u), "ic-Login__link not_external"),
+        None => ("#".to_string(), "ic-Login__link forgot_password_link"),
+    };
+    out.push_str(&format!(
+        "                <div class=\"ic-Login__forgot\">\n                  <a class=\"{fp_cls}\" id=\"login_forgot_password\" href=\"{fp_href}\">Forgot Password?</a>\n                </div>\n              </div>\n"
+    ));
+    out.push_str(&format!(
+        "              <div class=\"ic-Form-control ic-Form-control--login\">\n                <button type=\"{btn_type}\" class=\"Button Button--login\">Log In</button>\n              </div>\n            </div>\n"
+    ));
+
+    // SSO buttons (`_sso_buttons.html.erb`)
+    if !aacs_with_buttons.is_empty() {
+        let only_one = aacs_with_buttons.len() < 2;
+        out.push_str("            <div class=\"ic-Login__sso\">\n              <ul class=\"ic-Login__sso-list\">\n");
+        for ap in aacs_with_buttons {
+            let t = ap.auth_type.as_deref().unwrap_or("");
+            let same_type_count = aacs_with_buttons
+                .iter()
+                .filter(|other| other.auth_type.as_deref() == Some(t))
+                .count();
+            let href = if same_type_count < 2 {
+                format!("/login/{t}")
+            } else {
+                format!("/login/{t}/{}", ap.id)
+            };
+            let has_text_cls = if only_one {
+                "ic-Login__sso-button--has-text "
+            } else {
+                ""
+            };
+            let msg = format!("Login with {}", auth_type_display_name(t));
+            let svg = auth_type_svg(t).unwrap_or("");
+            out.push_str(&format!(
+                "                <li class=\"ic-Login__sso-list__item\">\n                  <a href=\"{href}\" class=\"Button Button--primary {has_text_cls}ic-Login__sso-button ic-Login__sso-button--{t}\">\n                    <span class=\"ic-Login_icon-sso ic-Login_icon-sso--icon-only\" role=\"presentation\">{svg}</span>\n"
+            ));
+            if only_one {
+                out.push_str(&format!(
+                    "                    <span class=\"ic-Login__sso-button__title ic-Login__sso-button__title--{t}\">{msg}</span>\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "                    <span class=\"screenreader-only\">{msg}</span>\n"
+                ));
+            }
+            out.push_str("                  </a>\n                </li>\n");
+        }
+        out.push_str("              </ul>\n            </div>\n");
+    }
+
+    out.push_str("          </form>\n");
+    out.push_str(&format!(
+        "          <form id=\"forgot_password_form\" style=\"display: none;\" action=\"/forgot_password\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" />\n"
+    ));
+    out.push_str("            <h1 class=\"ui-helper-hidden-accessible\">Forgot Password?</h1>\n");
+    out.push_str(&format!(
+        "            <p id=\"forgot_password_instructions\" class=\"ic-Login__forgot-text\">Enter your {handle_esc} and we&#39;ll send you a link to change your password.</p>\n"
+    ));
+    out.push_str(&format!(
+        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <label for=\"pseudonym_session_unique_id_forgot\" class=\"ic-Label\">{handle_esc}</label>\n              <input aria-describedby=\"forgot_password_instructions\" class=\"ic-Input email_address text\" type=\"text\" name=\"pseudonym_session[unique_id_forgot]\" value=\"\" id=\"pseudonym_session_unique_id_forgot\" />\n            </div>\n"
+    ));
+    out.push_str(&format!(
+        "            <div class=\"ic-Form-control ic-Form-control--login\">\n              <div class=\"ic-Login__actions\">\n                <a class=\"ic-Login__actions--left ic-Login__link login_link\" href=\"/login\">Back to Login</a>\n                <button type=\"{btn_type}\" class=\"Button Button--login\">Request Password</button>\n              </div>\n            </div>\n          </form>\n"
+    ));
+    out.push_str("        </div>\n      </div>\n      <footer role=\"contentinfo\" id=\"footer\" class=\"ic-Login-footer\">\n        <div id=\"footer-links\" class=\"ic-Login-footer__links\">\n");
+    if show_opensource {
+        out.push_str("          <a href=\"http://instructure.com\">Open Source LMS</a>\n");
+    }
+    out.push_str(&format!(
+        "          <a class=\"help_dialog_trigger\" data-track-category=\"help system\" data-track-label=\"help button\" href=\"#help\">{}</a>\n",
+        html_escape(&help_link_name)
+    ));
+    out.push_str("        </div>\n        <a href=\"http://www.instructure.com\" class=\"ic-Login-footer__logo-link\" aria-label=\"By Instructure\">\n");
+    out.push_str(INSTRUCTURE_LOGO_SVG);
+    out.push_str("\n        </a>\n        <div id=\"footer-epilogue\" class=\"ic-Login-footer__links\"></div>\n      </footer>\n    </div>\n  </div>\n</div>\n");
+    if logged_out_flash && !default_host.is_empty() {
+        out.push_str(&format!(
+            "<img class=\"hidden-readable\" src=\"//{}/file_session/clear\"/>\n",
+            html_escape(default_host)
+        ));
+    }
+    out.push_str("          </div>\n        </div>\n      </div>\n    </div>\n  </div>\n</div>\n");
+    out.push_str("<div id=\"aria_alerts\" class=\"hide-text affix\" role=\"alert\" aria-live=\"assertive\"></div>\n</body>\n</html>\n");
+    Ok(out)
+}
+
+// ============================================================================
+// GET /login/oauth2/confirm (`OAuth2ProviderController#confirm`)
+// ============================================================================
+
+async fn oauth2_confirm_page(
+    req: Req,
+    cookie_hdr: Option<HeaderValue>,
+) -> Result<Response, Fallback> {
+    // `before_action :require_user`
+    let shell = Shell::load(&req).await?;
+    let Some(cookie_key) = req.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("no session cookie key"));
+    };
+    let mut hdrs = HeaderMap::new();
+    if let Some(c) = cookie_hdr {
+        hdrs.insert(header::COOKIE, c);
+    }
+    let now_ts = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(cookie_key, &hdrs, now_ts);
+
+    let Some(oauth2_val) = sess.get("oauth2").cloned() else {
+        // Rails sets `flash[:error] = "Must submit new OAuth2 request"` and redirects to login_url
+        return Err(Fallback("oauth2 confirm missing session[:oauth2]"));
+    };
+
+    let client_id_raw = hash_get_str(&oauth2_val, "client_id").unwrap_or_default();
+    let redirect_uri = hash_get_str(&oauth2_val, "redirect_uri").unwrap_or_default();
+    let scopes = hash_get_vec_str(&oauth2_val, "scopes");
+
+    let pool = req.ctx.app.db.default_pool();
+    let Some(key_id) = parse_local_id(&client_id_raw)? else {
+        return Err(Fallback("oauth2 confirm invalid client_id"));
+    };
+    let Some(key) = db::find_developer_key(pool, key_id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .filter(|k| k.workflow_state == "active")
+    else {
+        return Err(Fallback("oauth2 confirm missing developer key"));
+    };
+
+    // SECURITY: `provider.can_issue_token?(@current_user, logged_in_user)`
+    let current_user_id = shell.user.id;
+    let logged_in_user_id = req
+        .ctx
+        .login
+        .as_ref()
+        .and_then(|l| l.real.as_ref().map(|r| r.user.id))
+        .unwrap_or(current_user_id);
+    let can_issue = if key.trusted.unwrap_or(false) {
+        true
+    } else {
+        tokens::token_grants_create_or_update(&req.ctx, current_user_id, logged_in_user_id).await?
+    };
+    if !can_issue {
+        let mut q = vec![
+            ("error", "client_not_allowed_for_user".to_string()),
+            (
+                "error_description",
+                "The current user is logged in but does not have permission to authorize this application."
+                    .to_string(),
+            ),
+        ];
+        if let Some(st) = req.params.get("state") {
+            q.push(("state", st.to_string()));
+        }
+        let target = oauth2::build_final_redirect(&mut sess, &req.base_url(), &redirect_uri, &q);
+        let mut res = redirect::found(&target);
+        res.headers_mut()
+            .append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
+        return Ok(res);
+    }
+
+    // Special Commons confirmation message -> fall back if Commons developer key matches
+    if let Some(commons_id) = canvas_db::settings::get(pool, "commons_developer_key_id").await?
+        && !commons_id.is_empty()
+        && (commons_id == key.id.to_string() || commons_id == shell.global_id(key.id).to_string())
+    {
+        return Err(Fallback("oauth2 confirm commons special message"));
+    }
+
+    // Generate `custom_csrf_token = SecureRandom.hex(24)` (48 hex chars) and persist in session[:oauth2]
+    let custom_csrf_token = random_hex(24);
+    let updated_oauth2 = match oauth2_val {
+        SessionVal::Hash(mut entries, default) => {
+            entries.retain(|(k, _)| {
+                !matches!(k, SessionVal::Symbol(s) if s == "custom_csrf_token")
+                    && !matches!(k, SessionVal::Str(b, _) if b == b"custom_csrf_token")
+            });
+            entries.push((
+                SessionVal::Symbol("custom_csrf_token".into()),
+                SessionVal::str_utf8(&custom_csrf_token),
+            ));
+            SessionVal::Hash(entries, default)
+        }
+        other => other,
+    };
+    sess.set("oauth2", updated_oauth2);
+
+    let (masked_csrf, csrf_set_cookie) = ensure_csrf_token(&hdrs);
+    let mut flag_acc_ids = vec![shell.root.id];
+    if shell.site_admin != shell.root.id {
+        flag_acc_ids.push(shell.site_admin);
+    }
+    let deny_post = eval_policy(&req.ctx, &[], &flag_acc_ids, |p| {
+        p.feature_enabled(AccountId(shell.root.id), "oauth2_deny_post")
+    })
+    .await?;
+    let app_name = html_escape(&key.app_name());
+    let short_name = html_escape(shell.user.short_name());
+    let profile_url = format!("{}/about/{}", req.base_url(), shell.user.id);
+    let logo_src = assets::get()
+        .ok()
+        .and_then(|a| a.url_for("images/login/canvas-logo@2x.png"))
+        .unwrap_or_else(|| "/images/login/canvas-logo@2x.png".to_string());
+
+    let mut content = String::with_capacity(2048);
+    content.push_str("<div id=\"modal-box\" class=\"ic-Login-confirmation\">\n");
+    content.push_str("  <header class=\"ic-Login-confirmation__header\">\n");
+    content.push_str(&format!(
+        "    <img class=\"ic-Login-confirmation__logo\" alt=\"Canvas by Instructure\" src=\"{}\" />\n",
+        html_escape(&logo_src)
+    ));
+    content.push_str("  </header>\n  <div class=\"ic-Login-confirmation__content\">\n");
+    content.push_str("    <h2 class=\"ic-Login-confirmation__headline\">\n");
+    if let Some(ref icon_url) = key.icon_url
+        && !icon_url.is_empty()
+    {
+        content.push_str(&format!(
+            "      <img alt=\"Provider icon\" class=\"ic-Login-confirmation__auth-icon\" src=\"{}\" />\n",
+            html_escape(icon_url)
+        ));
+    }
+    content.push_str(&format!("      {app_name}\n    </h2>\n"));
+    content.push_str(&format!(
+        "    <p><strong>{app_name} is requesting access to your account.</strong></p>\n"
+    ));
+    content.push_str(&format!(
+        "    <p>You are authorizing this app as <a popup=\"true\" target=\"_blank\" href=\"{}\">{short_name}</a>.",
+        html_escape(&profile_url)
+    ));
+    if let Some(ref email) = shell.email
+        && !email.is_empty()
+        && email != shell.user.short_name()
+    {
+        content.push_str(&format!(
+            "<br/>Your email address is {}.",
+            html_escape(email)
+        ));
+    }
+    content.push_str("</p>\n");
+
+    let csrf_esc = html_escape(&masked_csrf);
+    if deny_post {
+        content.push_str(&format!(
+            "    <form id=\"oauth2_deny_form\" style=\"display:none\" action=\"/login/oauth2/deny\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" /></form>\n"
+        ));
+    }
+    content.push_str(&format!(
+        "    <form id=\"oauth2_accept_form\" action=\"/login/oauth2/accept\" accept-charset=\"UTF-8\" method=\"post\"><input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf_esc}\" autocomplete=\"off\" />\n"
+    ));
+    content.push_str(&format!(
+        "      <input type=\"hidden\" name=\"custom_csrf_token\" id=\"custom_csrf_token\" value=\"{}\" autocomplete=\"off\" />\n",
+        html_escape(&custom_csrf_token)
+    ));
+    content.push_str("      <div class=\"button_box ic-Login-confirmation__actions\">\n");
+    if deny_post {
+        content.push_str(
+            "        <button type=\"submit\" form=\"oauth2_deny_form\" class=\"Button Button--block\">Cancel</button>\n",
+        );
+    } else {
+        content.push_str(
+            "        <a class=\"Button Button--block\" href=\"/login/oauth2/deny\">Cancel</a>\n",
+        );
+    }
+    content.push_str(
+        "        <input type=\"submit\" name=\"commit\" value=\"Authorize\" class=\"Button Button--primary Button--block\" data-disable-with=\"Please wait...\" />\n      </div>\n",
+    );
+    if scopes.len() == 1 && scopes[0] == "/auth/userinfo" {
+        content.push_str(
+            "      <div class=\"control-group\">\n        <input type=\"checkbox\" name=\"remember_access\" id=\"remember_access\" value=\"1\" class=\"checkbox\" />\n        <label class=\"checkbox\" for=\"remember_access\">Remember my authorization for this service</label>\n      </div>\n",
+        );
+    }
+    content.push_str("    </form>\n  </div>\n</div>\n");
+
+    let page = Page {
+        title: Some("App Login".into()),
+        css_bundles: vec!["login_confirm"],
+        js_bundles: vec!["oauth2_confirm"],
+        no_headers: true,
+        body_classes: vec!["full-width", "modal", "body--login-confirmation"],
+        content,
+        ..Page::default()
+    };
+    let mut res = page::render(&req, &shell, page).await?;
+    res.headers_mut()
+        .append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
+    if let Some(c) = csrf_set_cookie {
+        res.headers_mut().append(header::SET_COOKIE, c);
+    }
+    Ok(res)
+}

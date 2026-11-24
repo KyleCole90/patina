@@ -122,6 +122,20 @@ pub async fn logout_destroy(State(app): State<AppState>, req: Request) -> Respon
     run_web(app, req, logout_destroy_action).await
 }
 
+pub async fn logout_post(State(app): State<AppState>, req: Request) -> Response {
+    run_web(app, req, |ctx, parts, params, origin| async move {
+        if params
+            .get("_method")
+            .is_some_and(|m| m.eq_ignore_ascii_case("delete"))
+        {
+            logout_destroy_action(ctx, parts, params, origin).await
+        } else {
+            Err(Fallback("POST /logout without _method=delete"))
+        }
+    })
+    .await
+}
+
 pub async fn logout_landing(State(app): State<AppState>, req: Request) -> Response {
     run_web(app, req, logout_landing_action).await
 }

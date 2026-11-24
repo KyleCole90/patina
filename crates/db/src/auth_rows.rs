@@ -40,6 +40,19 @@ pub async fn find_account(pool: &PgPool, id: i64) -> Result<Option<AuthAccountRo
     .await
 }
 
+pub async fn account_brand_config_md5(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT brand_config_md5 FROM public.accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(m,)| m).filter(|s| !s.is_empty()))
+}
+
 pub async fn update_account_settings(
     pool: &PgPool,
     account_id: i64,

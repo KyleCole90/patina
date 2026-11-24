@@ -228,7 +228,7 @@ fn parse_scheme_host(url: &str) -> Option<(&str, &str)> {
     Some((scheme, host))
 }
 
-fn build_final_redirect(
+pub(super) fn build_final_redirect(
     sess: &mut SessionHash,
     origin: &str,
     redirect_uri: &str,
