@@ -163,15 +163,23 @@ for er in fx["extra_reads"]:
         reads.append((who, f"/api/v1/courses/{c}/discussion_topics/{er['disc_id']}/date_details"))
         if er["graded_disc_id"]:
             reads.append((who, f"/api/v1/courses/{c}/discussion_topics/{er['graded_disc_id']}/date_details"))
-        if er.get("mod_ov_disc_id"):
-            reads.append((who, f"/api/v1/courses/{c}/discussion_topics/{er['mod_ov_disc_id']}/date_details"))
-            reads.append((who, f"/api/v1/courses/{c}/assignments/{er['mod_ov_asg_id']}/date_details"))
-            reads.append((who, f"/api/v1/courses/{c}/assignments/{er['mod_ov_standalone_asg_id']}/date_details"))
-            reads.append((who, f"/api/v1/courses/{c}/pages/{er['mod_ov_page_id']}/date_details"))
         reads.append((who, f"/api/v1/courses/{c}/quizzes/{er['quiz_id']}/date_details"))
         reads.append((who, f"/api/v1/courses/{c}/assignments/999999/date_details"))
         reads.append((who, f"/api/v1/courses/{c}/assignment_groups/999999"))
         reads.append((who, f"/api/v1/courses/{c}/assignments/999999"))
+
+# Module-override (selective release) date_details parity across all 4 learning objects
+if fx.get("mod_ov_read"):
+    mo = fx["mod_ov_read"]
+    c = str(mo["course_id"])
+    logins[str(mo["teacher_id"])] = str(mo["teacher_pseudonym"])
+    logins[str(mo["student_id"])] = str(mo["student_pseudonym"])
+    for who in (str(mo["teacher_id"]), str(mo["student_id"]), None):
+        reads.append((who, f"/api/v1/courses/{c}/discussion_topics/{mo['disc_id']}/date_details"))
+        reads.append((who, f"/api/v1/courses/{c}/assignments/{mo['disc_asg_id']}/date_details"))
+        reads.append((who, f"/api/v1/courses/{c}/assignments/{mo['asg_id']}/date_details"))
+        reads.append((who, f"/api/v1/courses/{c}/pages/{mo['page_id']}/date_details"))
+        reads.append((who, f"/api/v1/courses/{c}/quizzes/{mo['quiz_id']}/date_details"))
 
 read_same = read_diffs = 0
 for who, path in reads:

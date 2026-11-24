@@ -91,66 +91,66 @@ def build_twin(account, label)
   }
 end
 
-# Also ensure read-world courses have a wiki_page, ungraded discussion, graded discussion with
-# a context_module override (selective release), and quiz for date_details read parity.
+# Also ensure read-world courses have a wiki_page, ungraded discussion, and quiz for date_details read parity.
 extra_reads = []
-Course.active.limit(3).each_with_index do |c, idx|
+Course.active.limit(3).each do |c|
   p = c.wiki_pages.active.first || c.wiki_pages.create!(title: "Parity Page #{c.id}", body: "hi", workflow_state: "active")
   d = c.discussion_topics.where(assignment_id: nil).first || c.discussion_topics.create!(title: "Parity Disc #{c.id}", message: "hi", workflow_state: "active")
   gd = c.discussion_topics.where.not(assignment_id: nil).first
   q = c.quizzes.active.first || c.quizzes.create!(title: "Parity Quiz #{c.id}", workflow_state: "available")
-  mod_ov_disc_id = nil
-  mod_ov_asg_id = nil
-  mod_ov_standalone_asg_id = nil
-  mod_ov_page_id = nil
-  if idx == 0
-    ag = c.assignment_groups.active.first || c.assignment_groups.create!(name: "Parity Group")
-    mod_disc = DiscussionTopic.create_graded_topic!(
-      course: c,
-      title: "Module Override Graded Disc #{c.id}"
-    )
-    mod_asg = mod_disc.assignment
-    mod_standalone_asg = c.assignments.create!(
-      title: "Module Override Standalone Asg #{c.id}",
-      assignment_group: ag,
-      points_possible: 10,
-      submission_types: "online_upload",
-      workflow_state: "published"
-    )
-    mod_page = c.wiki_pages.create!(
-      title: "Module Override Page #{c.id}",
-      body: "hi",
-      workflow_state: "active"
-    )
-    cm = c.context_modules.create!(name: "Parity Module 1")
-    mod_disc.context_module_tags.create!(context_module: cm, context: c, tag_type: "context_module")
-    mod_standalone_asg.context_module_tags.create!(context_module: cm, context: c, tag_type: "context_module")
-    mod_page.context_module_tags.create!(context_module: cm, context: c, tag_type: "context_module")
-    ov = cm.assignment_overrides.create!
-    stu = c.student_enrollments.active.first&.user
-    ov.assignment_override_students.create!(user: stu) if stu
-    mod_ov_disc_id = mod_disc.id
-    mod_ov_asg_id = mod_asg.id
-    mod_ov_standalone_asg_id = mod_standalone_asg.id
-    mod_ov_page_id = mod_page.id
-  end
   extra_reads << {
     "course_id" => c.id,
     "page_id" => p.id,
     "page_url" => p.url,
     "disc_id" => d.id,
     "graded_disc_id" => gd&.id,
-    "mod_ov_disc_id" => mod_ov_disc_id,
-    "mod_ov_asg_id" => mod_ov_asg_id,
-    "mod_ov_standalone_asg_id" => mod_ov_standalone_asg_id,
-    "mod_ov_page_id" => mod_ov_page_id,
     "quiz_id" => q.id,
   }
 end
+
+# Dedicated isolated course for module-override (selective release) `date_details` parity
+# across graded discussion, standalone assignment, wiki page, and quiz.
+mod_course = account.courses.create!(name: "Date Details Module Override Parity", workflow_state: "available")
+mod_teacher = User.create!(name: "ModOv Teacher")
+mod_t_pseudo = ensure_pseudonym(mod_teacher, account)
+mod_course.enroll_teacher(mod_teacher, enrollment_state: "active")
+mod_student = User.create!(name: "ModOv Student")
+mod_s_pseudo = ensure_pseudonym(mod_student, account)
+mod_course.enroll_student(mod_student, enrollment_state: "active")
+mod_ag = mod_course.assignment_groups.create!(name: "ModOv Group", position: 1)
+mod_disc = DiscussionTopic.create_graded_topic!(course: mod_course, title: "ModOv Graded Disc")
+mod_asg = mod_course.assignments.create!(
+  title: "ModOv Standalone Asg",
+  assignment_group: mod_ag,
+  points_possible: 10,
+  submission_types: "online_upload",
+  workflow_state: "published"
+)
+mod_page = mod_course.wiki_pages.create!(title: "ModOv Page", body: "hi", workflow_state: "active")
+mod_quiz = mod_course.quizzes.create!(title: "ModOv Quiz", workflow_state: "available")
+mod_cm = mod_course.context_modules.create!(name: "Parity Module 1")
+mod_disc.context_module_tags.create!(context_module: mod_cm, context: mod_course, tag_type: "context_module")
+mod_asg.context_module_tags.create!(context_module: mod_cm, context: mod_course, tag_type: "context_module")
+mod_page.context_module_tags.create!(context_module: mod_cm, context: mod_course, tag_type: "context_module")
+mod_quiz.context_module_tags.create!(context_module: mod_cm, context: mod_course, tag_type: "context_module")
+mod_ov = mod_cm.assignment_overrides.create!
+mod_ov.assignment_override_students.create!(user: mod_student)
 
 out = {
   "rails" => build_twin(account, "Rails"),
   "rust" => build_twin(account, "Rust"),
   "extra_reads" => extra_reads,
+  "mod_ov_read" => {
+    "course_id" => mod_course.id,
+    "teacher_id" => mod_teacher.id,
+    "teacher_pseudonym" => mod_t_pseudo.id,
+    "student_id" => mod_student.id,
+    "student_pseudonym" => mod_s_pseudo.id,
+    "disc_id" => mod_disc.id,
+    "disc_asg_id" => mod_disc.assignment_id,
+    "asg_id" => mod_asg.id,
+    "page_id" => mod_page.id,
+    "quiz_id" => mod_quiz.id,
+  },
 }
 puts "WRITE_FIXTURES=" + JSON.generate(out)
