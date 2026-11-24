@@ -1,0 +1,4 @@
+spec/apis/v1/courses_api_spec.rb[2:1:14:1:11]
+spec/selenium/courses/course_settings_spec.rb[1:11:2:3]
+spec/selenium/master_courses/blueprint_setting_spec.rb[1:2]
+spec/selenium/navigation/links_spec.rb[1:1:11]

@@ -1,0 +1,6 @@
+spec/selenium/admin/duplications/discussion_duplications_spec.rb[1:1:1:1:1]
+spec/selenium/announcements/announcement_permission_spec.rb[1:1:10:1]
+spec/selenium/announcements/announcement_permission_spec.rb[1:1:11:1]
+spec/selenium/announcements/announcement_permission_spec.rb[1:1:12:1]
+spec/selenium/announcements/announcement_permission_spec.rb[1:1:8:1]
+spec/selenium/announcements/announcement_permission_spec.rb[1:1:9:1]

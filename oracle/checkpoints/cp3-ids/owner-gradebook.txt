@@ -1,0 +1,1 @@
+spec/selenium/grades/gradebook/gradebook_grade_detail_spec.rb[1:2:1:9]

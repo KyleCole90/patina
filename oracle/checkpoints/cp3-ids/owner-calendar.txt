@@ -1,0 +1,3 @@
+spec/selenium/calendar/calendar2_event_create_spec.rb[1:1:2:1]
+spec/selenium/calendar/calendar2_month_spec.rb[1:1:2:10]
+spec/selenium/calendar/calendar2_month_spec.rb[1:1:2:3]
