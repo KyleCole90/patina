@@ -37,6 +37,19 @@ pub async fn index(
     .await
 }
 
+pub async fn create(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let jsonapi = accepts_jsonapi(req.headers());
+    api::serve_json(app, req, move |call| {
+        create_action(call, course_id, lang, jsonapi)
+    })
+    .await
+}
+
 pub async fn show(
     State(app): State<AppState>,
     Path((course_id, quiz_id)): Path<(String, String)>,
@@ -235,6 +248,387 @@ async fn index_action(
     let base_url = format!("{}/api/v1/courses/{}/quizzes", call.origin, course.id);
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+/// `POST /api/v1/courses/{course_id}/quizzes` (`Quizzes::QuizzesApiController#create`)
+async fn create_action(
+    call: Call,
+    raw_course_id: String,
+    lang: Option<String>,
+    jsonapi: bool,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let pool = call.ctx.app.db.default_pool();
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, me).await?;
+
+    // `authorized_action(@context.quizzes.temp_record, @current_user, :create)`
+    if !cp.manage_assignments_add {
+        return Ok(unauthorized(&call));
+    }
+
+    if jsonapi {
+        return Err(Fallback("quizzes_api create jsonapi"));
+    }
+    if qdb::course_has_master_course(pool, course.id).await?
+        || qdb::course_is_horizon(pool, course.id).await?
+    {
+        return Err(Fallback("quizzes_api create master or horizon course"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    if has_gp && qdb::course_has_closed_grading_periods(pool, course.id, now).await? {
+        return Err(Fallback("quizzes_api create closed grading periods"));
+    }
+
+    let empty_obj = indexmap::IndexMap::new();
+    let obj = match call.params.value("quiz") {
+        Some(Param::Hash(h)) => h,
+        None | Some(Param::Null) => &empty_obj,
+        _ => return Err(Fallback("quizzes_api create non-hash quiz param")),
+    };
+
+    // Fallback on fields that trigger assignment creation, publish callbacks, HTML sanitization,
+    // IP/date validations, or LDB settings.
+    for complex_key in [
+        "ip_filter",
+        "show_correct_answers_at",
+        "hide_correct_answers_at",
+        "require_lockdown_browser",
+        "require_lockdown_browser_for_results",
+        "require_lockdown_browser_monitor",
+        "lockdown_browser_monitor_data",
+    ] {
+        if obj.contains_key(complex_key) {
+            return Err(Fallback("quizzes_api create complex field"));
+        }
+    }
+    if let Some(p) = obj.get("published") {
+        let non_blank = match p {
+            Param::Null => false,
+            Param::Bool(_) => true,
+            _ => p.text().is_some_and(|s| !s.trim().is_empty()),
+        };
+        if non_blank {
+            return Err(Fallback("quizzes_api create published param"));
+        }
+    }
+    if let Some(desc_p) = obj.get("description") {
+        if let Some(s) = desc_p.text() {
+            if s.contains('<') || s.contains("/files/") || s.contains("$CANVAS_") {
+                return Err(Fallback("quizzes_api create html description"));
+            }
+        }
+    }
+
+    // Check explicit quiz_type: if explicitly graded ("assignment" or "graded_survey"),
+    // Rails `before_save :build_assignment` runs before `set_defaults` and creates a linked
+    // Assignment; fall back so Rails handles assignment creation & callbacks.
+    let quiz_type = if let Some(p) = obj.get("quiz_type") {
+        match p {
+            Param::Null => "assignment".to_string(),
+            _ => {
+                let s = p.text().unwrap_or("");
+                if matches!(s, "assignment" | "graded_survey") {
+                    return Err(Fallback("quizzes_api create explicit graded quiz_type"));
+                } else if matches!(s, "practice_quiz" | "survey") {
+                    s.to_string()
+                } else if s.is_empty() {
+                    "assignment".to_string()
+                } else {
+                    return Err(Fallback("quizzes_api create invalid quiz_type"));
+                }
+            }
+        }
+    } else {
+        "assignment".to_string()
+    };
+
+    // Title (validate max 255; blank -> "Unnamed Quiz")
+    let title = if let Some(p) = obj.get("title") {
+        match p {
+            Param::Null => "Unnamed Quiz".to_string(),
+            _ => {
+                let t = p.text().unwrap_or("");
+                if t.chars().count() > 255 {
+                    return Err(Fallback("quizzes_api create title validation"));
+                }
+                if t.trim().is_empty() {
+                    "Unnamed Quiz".to_string()
+                } else {
+                    t.to_string()
+                }
+            }
+        }
+    } else {
+        "Unnamed Quiz".to_string()
+    };
+
+    let description = obj.get("description").and_then(|p| match p {
+        Param::Null => None,
+        _ => p.text().map(str::to_string),
+    });
+
+    // Verify assignment_group_id belongs to course
+    let assignment_group_id = if let Some(p) = obj.get("assignment_group_id") {
+        match p.text().and_then(|s| s.trim().parse::<i64>().ok()) {
+            Some(ag_id) => qdb::find_course_assignment_group_id(pool, course.id, ag_id).await?,
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // allowed_attempts (default 1; nil -> -1; < -1 discarded)
+    let mut allowed_attempts: i32 = 1;
+    if let Some(p) = obj.get("allowed_attempts") {
+        let aa = match p {
+            Param::Null => Some(-1),
+            _ => p.text().and_then(|s| s.trim().parse::<i32>().ok()),
+        };
+        if let Some(v) = aa {
+            if v >= -1 {
+                allowed_attempts = v;
+            }
+        }
+    }
+
+    // hide_results ("until_after_last_attempt" only if allowed_attempts > 1)
+    let mut hide_results: Option<String> = None;
+    if let Some(p) = obj.get("hide_results") {
+        match p {
+            Param::Null => hide_results = None,
+            Param::Hash(_) => return Err(Fallback("quizzes_api create hash hide_results")),
+            _ => {
+                let s = p.text().unwrap_or("");
+                if s.is_empty() {
+                    hide_results = None;
+                } else if s == "always" {
+                    hide_results = Some("always".to_string());
+                } else if s == "until_after_last_attempt" {
+                    if allowed_attempts > 1 {
+                        hide_results = Some("until_after_last_attempt".to_string());
+                    }
+                } else {
+                    return Err(Fallback("quizzes_api create invalid hide_results"));
+                }
+            }
+        }
+    }
+    let hide_blank = hide_results.as_deref().is_none_or(|s| s.is_empty());
+
+    // show_correct_answers (default true; only valid if hide_results is blank)
+    let mut show_correct_answers = true;
+    if let Some(p) = obj.get("show_correct_answers") {
+        if hide_blank {
+            if let Some(b) = param_bool_opt(p) {
+                show_correct_answers = b;
+            }
+        }
+    }
+
+    // show_correct_answers_last_attempt (default false; only if show_correct_answers && allowed_attempts > 1)
+    let mut show_correct_answers_last_attempt = false;
+    if let Some(p) = obj.get("show_correct_answers_last_attempt") {
+        if show_correct_answers && allowed_attempts > 1 {
+            if let Some(b) = param_bool_opt(p) {
+                show_correct_answers_last_attempt = b;
+            }
+        }
+    }
+
+    // one_time_results (default false; only if hide_results is blank)
+    let mut one_time_results = false;
+    if let Some(p) = obj.get("one_time_results") {
+        if hide_blank {
+            if let Some(b) = param_bool_opt(p) {
+                one_time_results = b;
+            }
+        }
+    }
+
+    // scoring_policy (default "keep_highest"; only valid if allowed_attempts > 1)
+    let mut scoring_policy = "keep_highest".to_string();
+    if let Some(p) = obj.get("scoring_policy") {
+        if allowed_attempts > 1 {
+            if let Some(s) = p.text() {
+                if matches!(s, "keep_highest" | "keep_latest" | "keep_average") {
+                    scoring_policy = s.to_string();
+                } else {
+                    return Err(Fallback("quizzes_api create invalid scoring_policy"));
+                }
+            }
+        }
+    }
+
+    let one_question_at_a_time = obj
+        .get("one_question_at_a_time")
+        .and_then(param_bool_opt)
+        .unwrap_or(false);
+    let cant_go_back = if one_question_at_a_time {
+        obj.get("cant_go_back")
+            .and_then(param_bool_opt)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let shuffle_answers = obj
+        .get("shuffle_answers")
+        .and_then(param_bool_opt)
+        .unwrap_or(false);
+    let disable_timer_autosubmission = obj
+        .get("disable_timer_autosubmission")
+        .and_then(param_bool_opt)
+        .unwrap_or(false);
+    let only_visible_to_overrides = obj
+        .get("only_visible_to_overrides")
+        .and_then(param_bool_opt)
+        .unwrap_or(false);
+    let anonymous_submissions = obj
+        .get("anonymous_submissions")
+        .and_then(param_bool_opt)
+        .unwrap_or(false);
+
+    let mut time_limit: Option<i32> = None;
+    if let Some(p) = obj.get("time_limit") {
+        match p {
+            Param::Null => time_limit = None,
+            _ => {
+                let s = p.text().unwrap_or("").trim();
+                if !s.is_empty() {
+                    if let Ok(v) = s.parse::<i32>() {
+                        if v > 0 {
+                            time_limit = Some(v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let access_code = obj.get("access_code").and_then(|p| match p {
+        Param::Null => None,
+        _ => p.text().filter(|s| !s.is_empty()).map(str::to_string),
+    });
+
+    let parse_dt_opt = |key: &str| -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+        let Some(p) = obj.get(key) else {
+            return Ok(None);
+        };
+        match p {
+            Param::Null => Ok(None),
+            _ => {
+                let s = p.text().unwrap_or("").trim();
+                if s.is_empty() {
+                    return Ok(None);
+                }
+                if !s.contains(':') {
+                    return Err(Fallback("quizzes_api create date without time"));
+                }
+                super::common::parse_iso8601_utc(s)
+                    .map(Some)
+                    .ok_or(Fallback("quizzes_api create unparseable datetime"))
+            }
+        }
+    };
+    let due_at = parse_dt_opt("due_at")?;
+    let lock_at = parse_dt_opt("lock_at")?;
+    let unlock_at = parse_dt_opt("unlock_at")?;
+
+    let points_possible = if quiz_type == "survey" {
+        if let Some(p) = obj.get("points_possible") {
+            match p {
+                Param::Null => None,
+                _ => {
+                    let v = p.text().and_then(|s| s.trim().parse::<f64>().ok());
+                    if v.is_some_and(|x| x > 2_000_000_000.0) {
+                        return Err(Fallback("quizzes_api create points_possible overflow"));
+                    }
+                    v
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        Some(0.0)
+    };
+
+    let quiz = qdb::insert_api_quiz(
+        pool,
+        course.id,
+        course.root_account_id,
+        &title,
+        description.as_deref(),
+        &quiz_type,
+        assignment_group_id,
+        time_limit,
+        disable_timer_autosubmission,
+        shuffle_answers,
+        hide_results.as_deref(),
+        show_correct_answers,
+        show_correct_answers_last_attempt,
+        None,
+        None,
+        allowed_attempts,
+        &scoring_policy,
+        one_question_at_a_time,
+        cant_go_back,
+        access_code.as_deref(),
+        None,
+        due_at,
+        lock_at,
+        unlock_at,
+        one_time_results,
+        only_visible_to_overrides,
+        anonymous_submissions,
+        points_possible,
+        now,
+    )
+    .await?;
+
+    let _ = qdb::insert_initial_quiz_version(pool, quiz.id, now).await;
+
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;
+    let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let opts = QuizJsonOpts {
+        include_question_types: true,
+        jsonapi: false,
+        ..QuizJsonOpts::default()
+    };
+    let serialized = serialize_quiz_json(
+        &call,
+        pool,
+        &course,
+        &quiz,
+        None,
+        &cp,
+        &rights,
+        &[],
+        &HashMap::new(),
+        &[],
+        active_sections_count,
+        1,
+        true,
+        false,
+        in_paced,
+        &opts,
+    )
+    .await?;
+    Ok(call.json(serialized))
 }
 
 async fn show_action(

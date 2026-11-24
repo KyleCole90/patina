@@ -411,6 +411,18 @@ pub async fn submissions_complete(
     .await
 }
 
+pub async fn submissions_create(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        submissions_create_action(call, course_id, quiz_id, lang)
+    })
+    .await
+}
+
 async fn render_quiz_submissions_payload(
     call: &Call,
     pool: &canvas_db::PgPool,
@@ -1120,6 +1132,18 @@ pub async fn submission_questions_index(
     .await
 }
 
+pub async fn submission_questions_answer(
+    State(app): State<AppState>,
+    Path(qs_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        submission_questions_answer_action(call, qs_id, lang)
+    })
+    .await
+}
+
 pub async fn submission_questions_formatted_answer(
     State(app): State<AppState>,
     Path((qs_id, question_id)): Path<(String, String)>,
@@ -1156,35 +1180,13 @@ pub async fn submission_questions_unflag(
     .await
 }
 
-fn deserialize_submission_answer(qtype: &str, qid: i64, qdata: &Value, sub_data: &Map<String, Value>) -> Result<Value, Fallback> {
-    let qkey = format!("question_{qid}");
-    match qtype {
-        "multiple_choice_question" | "true_false_question" | "missing_word_question" => {
-            Ok(sub_data.get(&qkey).cloned().unwrap_or(Value::Null))
-        }
-        "short_answer_question" | "essay_question" => {
-            match sub_data.get(&qkey).and_then(Value::as_str) {
-                Some(s) if !s.trim().is_empty() => Ok(Value::String(s.to_string())),
-                _ => Ok(Value::Null),
-            }
-        }
-        "multiple_answers_question" => {
-            let mut out = Vec::new();
-            if let Some(arr) = qdata.get("answers").and_then(Value::as_array) {
-                for a in arr {
-                    if let Some(aid) = a.get("id").and_then(Value::as_i64) {
-                        let k = format!("{qkey}_answer_{aid}");
-                        if value_to_bool(sub_data.get(&k)) {
-                            out.push(Value::String(aid.to_string()));
-                        }
-                    }
-                }
-            }
-            Ok(Value::Array(out))
-        }
-        "text_only_question" => Ok(Value::Null),
-        _ => Err(Fallback("quiz_submission_questions answer deserialize complex type")),
-    }
+fn deserialize_submission_answer(
+    qtype: &str,
+    qid: i64,
+    qdata: &Value,
+    sub_data: &Map<String, Value>,
+) -> Result<Value, Fallback> {
+    super::answer_serializers::deserialize_submission_answer(qtype, qid, qdata, sub_data, true)
 }
 
 async fn submission_questions_index_action(
@@ -1673,4 +1675,453 @@ async fn flag_action(
     obj.insert("answer".into(), ans);
 
     Ok(call.json(json!({ "quiz_submission_questions": [Value::Object(obj)] })))
+}
+
+/// `POST /api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions` (`Quizzes::QuizSubmissionsApiController#create`)
+async fn submissions_create_action(
+    call: Call,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+
+    // Teacher preview submissions use temporary_user_code + session state -> fallback
+    if call
+        .params
+        .value("preview")
+        .is_some_and(|p| match p {
+            Param::Bool(b) => *b,
+            Param::Str(s) | Param::Num(s) => {
+                matches!(s.trim().to_ascii_lowercase().as_str(), "true" | "1" | "t" | "yes" | "on")
+            }
+            _ => false,
+        })
+    {
+        return Err(Fallback("quiz_submissions create preview"));
+    }
+
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    if quiz.require_lockdown_browser {
+        return Err(Fallback("quiz_submissions create lockdown browser"));
+    }
+
+    let Some(me) = call.ctx.login.as_ref().map(|l| l.user.id) else {
+        return Ok(unauthorized(&call));
+    };
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
+    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
+    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
+    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+    let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
+    let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
+    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp).await?;
+
+    // Check module prerequisite locks via Rails when quiz belongs to a module.
+    let mod_ids = qdb::quiz_ids_in_modules(pool, course.id, &[quiz.id]).await?;
+    if mod_ids.contains(&quiz.id) {
+        return Err(Fallback("quiz_submissions create module lock check"));
+    }
+
+    // Security check: `quiz.grants_right?(participant.user, :submit)`
+    if !rights.submit {
+        return Ok(reject_json(
+            &call,
+            StatusCode::FORBIDDEN,
+            "you are not allowed to participate in this quiz",
+        ));
+    }
+
+    // `assert_takeability!`
+    if quiz.cant_go_back {
+        return Ok(reject_json(
+            &call,
+            StatusCode::NOT_IMPLEMENTED,
+            "that type of quizzes is not supported yet",
+        ));
+    }
+    if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.trim().is_empty()) {
+        if call.params.get("access_code") != Some(code) {
+            return Ok(reject_json(
+                &call,
+                StatusCode::FORBIDDEN,
+                "invalid access code",
+            ));
+        }
+    }
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return Err(Fallback("quiz_submissions create ip_filter"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let existing = qdb::find_quiz_submission_for_user(pool, quiz.id, me, false).await?;
+    let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let (_eff_due, eff_unlock, eff_lock) = super::take_page::effective_dates_for_user(
+        &quiz,
+        &q_ovs,
+        &ov_students,
+        &student_secs,
+        me,
+    );
+    let inactive_enrollment =
+        !cp.read_as_admin && qdb::user_all_enrollments_inactive(pool, course.id, me).await?;
+    let locked = !quiz.is_published()
+        || inactive_enrollment
+        || super::take_page::quiz_is_date_locked(eff_unlock, eff_lock, existing.as_ref(), in_paced, now);
+    if locked {
+        return Ok(reject_json(
+            &call,
+            StatusCode::BAD_REQUEST,
+            "quiz is locked",
+        ));
+    }
+
+    // `assert_retriability!`
+    let settings_only_id = if let Some(ref ex) = existing {
+        if ex.workflow_state == "settings_only" {
+            Some(ex.id)
+        } else {
+            let allowed = quiz.allowed_attempts.unwrap_or(1);
+            let extra = ex.extra_attempts.unwrap_or(0);
+            let att = ex.attempt.unwrap_or(0);
+            let retriable =
+                ex.is_completed() && (allowed < 1 || att < allowed + extra);
+            if !retriable {
+                return Ok(reject_json(
+                    &call,
+                    StatusCode::CONFLICT,
+                    "a quiz submission already exists",
+                ));
+            }
+            // Retry (attempt >= 2) creates a version snapshot of the previous attempt -> fallback
+            return Err(Fallback("quiz_submissions create retry attempt"));
+        }
+    } else {
+        None
+    };
+
+    let sub_questions = if quiz.quiz_data.is_some() {
+        super::take_page::build_submission_questions_json(&quiz)?
+    } else {
+        if qdb::count_active_quiz_questions(pool, quiz.id).await? > 0 {
+            return Err(Fallback("quiz_submissions create ungenerated quiz_data"));
+        }
+        Vec::new()
+    };
+    let quiz_data_yaml = yaml::encode(&json_to_yaml(&Value::Array(sub_questions.clone())));
+    let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
+    let extra_time = existing.as_ref().and_then(|s| s.extra_time).unwrap_or(0);
+    let manually_unlocked = existing
+        .as_ref()
+        .is_some_and(|s| s.manually_unlocked.unwrap_or(false));
+    let end_at = super::take_page::compute_submission_end_at(
+        &quiz,
+        extra_time,
+        manually_unlocked,
+        eff_lock,
+        in_paced,
+        now,
+    );
+    let token = random_hex_token();
+
+    let qs_id = qdb::create_or_start_first_quiz_submission(
+        pool,
+        settings_only_id,
+        quiz.id,
+        me,
+        quiz.points_possible,
+        quiz.root_account_id.or(Some(course.root_account_id)),
+        ver as i32,
+        &quiz_data_yaml,
+        &token,
+        end_at,
+        now,
+    )
+    .await?;
+
+    let ev_data = json!({
+        "quiz_version": ver,
+        "quiz_data": sub_questions,
+    });
+    let ev_data_str = serde_json::to_string(&ev_data).unwrap_or_default();
+    let _ = qdb::insert_quiz_submission_event(
+        pool,
+        qs_id,
+        1,
+        "submission_created",
+        Some(&ev_data_str),
+        None,
+        quiz.root_account_id.or(Some(course.root_account_id)),
+        now,
+    )
+    .await;
+
+    let _ = qdb::log_asset_user_access(
+        pool,
+        me,
+        "Course",
+        course.id,
+        course.root_account_id,
+        &format!("quizzes:quiz_{}", quiz.id),
+        "quizzes",
+        "quizzes",
+        quiz.title.as_deref(),
+        now,
+    )
+    .await;
+
+    let Some(created_qs) = qdb::find_quiz_submission(pool, Some(quiz.id), qs_id, false).await?
+    else {
+        return Err(Fallback("quiz_submissions create reload"));
+    };
+
+    let body = render_quiz_submissions_payload(
+        &call,
+        pool,
+        &course,
+        &quiz,
+        &[created_qs],
+        &cp,
+        &rights,
+    )
+    .await?;
+    Ok(call.json(body))
+}
+
+/// `POST /api/v1/quiz_submissions/{quiz_submission_id}/questions`
+/// (`Quizzes::QuizSubmissionQuestionsController#answer`)
+async fn submission_questions_answer_action(
+    call: Call,
+    raw_qs_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let Some(qs) = resolve_quiz_submission(pool, None, &raw_qs_id, me, false).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(quiz) = qdb::find_quiz_by_id(pool, qs.quiz_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let course = match find_course(&call, &quiz.context_id.to_string()).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+
+    if quiz.require_lockdown_browser {
+        return Err(Fallback("quiz answer lockdown browser check"));
+    }
+
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let now = call.ctx.clock.now_naive();
+
+    let can_update = quiz_submission_grants_right(
+        pool, &course, &quiz, &qs, &rights, &cp, me, now, false, "update",
+    )
+    .await?;
+    if !can_update {
+        return Ok(reject_json(
+            &call,
+            StatusCode::FORBIDDEN,
+            "you are not allowed to update questions for this quiz submission",
+        ));
+    }
+
+    if qs.is_completed() {
+        return Ok(reject_json(
+            &call,
+            StatusCode::BAD_REQUEST,
+            "quiz submission is already complete",
+        ));
+    }
+    if qs
+        .end_at
+        .is_some_and(|e| e < now - chrono::TimeDelta::minutes(5))
+    {
+        return Ok(reject_json(
+            &call,
+            StatusCode::BAD_REQUEST,
+            "quiz submission is overdue",
+        ));
+    }
+    if quiz.cant_go_back {
+        return Ok(reject_json(
+            &call,
+            StatusCode::NOT_IMPLEMENTED,
+            "that type of quizzes is not supported yet",
+        ));
+    }
+    if let Some(code) = quiz.access_code.as_deref().filter(|s| !s.trim().is_empty()) {
+        if call.params.get("access_code") != Some(code) {
+            return Ok(reject_json(
+                &call,
+                StatusCode::FORBIDDEN,
+                "invalid access code",
+            ));
+        }
+    }
+    if quiz.ip_filter.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return Err(Fallback("quiz answer ip_filter validation"));
+    }
+    let provided_tok = call.params.get("validation_token");
+    if qs.validation_token.as_deref() != provided_tok || provided_tok.is_none() {
+        return Ok(reject_json(&call, StatusCode::FORBIDDEN, "invalid token"));
+    }
+    let Some(raw_att) = call.params.get("attempt") else {
+        return Ok(reject_json(&call, StatusCode::BAD_REQUEST, "invalid attempt"));
+    };
+    let Ok(req_att) = raw_att.trim().parse::<i32>() else {
+        return Ok(reject_json(&call, StatusCode::BAD_REQUEST, "invalid attempt"));
+    };
+    if !qs.is_preview() && qs.attempt != Some(req_att) {
+        return Ok(reject_json(
+            &call,
+            StatusCode::BAD_REQUEST,
+            &format!("attempt {req_att} can not be modified"),
+        ));
+    }
+
+    let empty_list = Param::List(Vec::new());
+    let mut answers_by_qid: HashMap<i64, &Param> = HashMap::new();
+    let mut ordered_qids: Vec<i64> = Vec::new();
+    if let Some(Param::List(items)) = call.params.value("quiz_questions") {
+        for item in items {
+            let Param::Hash(obj) = item else { continue };
+            let Some(qid) = obj
+                .get("id")
+                .and_then(Param::text)
+                .and_then(|s| s.trim().parse::<i64>().ok())
+            else {
+                continue;
+            };
+            let ans_param = match obj.get("answer") {
+                Some(Param::Null) | None => &empty_list,
+                Some(p) => p,
+            };
+            if !answers_by_qid.contains_key(&qid) {
+                ordered_qids.push(qid);
+            }
+            answers_by_qid.insert(qid, ans_param);
+        }
+    }
+
+    let loaded_qs = qdb::list_quiz_questions_by_ids(pool, &ordered_qids).await?;
+    let quiz_questions: Vec<_> = loaded_qs
+        .into_iter()
+        .filter(|q| q.quiz_id == Some(quiz.id))
+        .collect();
+
+    let parsed_qdata = decode_yaml_json(qs.quiz_data.as_deref())?;
+    let qdata_arr = parsed_qdata
+        .as_ref()
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut qdata_by_id: HashMap<i64, Value> = HashMap::new();
+    for item in &qdata_arr {
+        if let Some(id) = item.get("id").and_then(Value::as_i64) {
+            qdata_by_id.insert(id, item.clone());
+        }
+    }
+
+    let mut record = Map::new();
+    for q in &quiz_questions {
+        let Some(ans_param) = answers_by_qid.get(&q.id) else {
+            continue;
+        };
+        let fallback_qd = decode_yaml_json(q.question_data.as_deref())?.unwrap_or_else(|| json!({}));
+        let effective_qd = qdata_by_id.get(&q.id).unwrap_or(&fallback_qd);
+        let qtype = effective_qd
+            .get("question_type")
+            .and_then(Value::as_str)
+            .or_else(|| fallback_qd.get("question_type").and_then(Value::as_str))
+            .unwrap_or("");
+        match super::answer_serializers::serialize_submission_answer(
+            qtype,
+            q.id,
+            effective_qd,
+            ans_param,
+        )? {
+            Ok(serialized_entries) => {
+                for (k, v) in serialized_entries {
+                    record.insert(k, v);
+                }
+            }
+            Err(err_msg) => {
+                return Ok(reject_json(&call, StatusCode::BAD_REQUEST, &err_msg));
+            }
+        }
+    }
+
+    let mut sub_map = match decode_yaml_json(qs.submission_data.as_deref())? {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
+    for (k, v) in &record {
+        sub_map.insert(k.clone(), v.clone());
+    }
+    sub_map.insert("attempt".into(), Value::Number(req_att.into()));
+    sub_map.insert(
+        "validation_token".into(),
+        Value::String(provided_tok.unwrap_or("").to_string()),
+    );
+    sub_map.insert("cnt".into(), Value::Number(1.into()));
+
+    let snap_yaml = yaml::encode(&json_to_yaml(&Value::Object(record)));
+    let _ = qdb::insert_quiz_submission_snapshot(pool, qs.id, req_att, &snap_yaml, now).await;
+
+    let encoded_yaml = yaml::encode(&json_to_yaml(&Value::Object(sub_map.clone())));
+    qdb::update_quiz_submission_data(pool, qs.id, qs.user_id, &encoded_yaml).await?;
+
+    let mut qsq_out = Vec::with_capacity(quiz_questions.len());
+    for q in &quiz_questions {
+        let qd = qdata_by_id.get(&q.id);
+        let base_json = serialize_question_json(q, qd, true, false, None, false)?;
+        let mut obj = match base_json {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let qtype = obj
+            .get("question_type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let flagged = value_to_bool(sub_map.get(&format!("question_{}_marked", q.id)));
+        let ans = deserialize_submission_answer(&qtype, q.id, qd.unwrap_or(&Value::Null), &sub_map)?;
+        obj.insert("flagged".into(), Value::Bool(flagged));
+        obj.insert("answer".into(), ans);
+        qsq_out.push(Value::Object(obj));
+    }
+
+    Ok(call.json(json!({ "quiz_submission_questions": qsq_out })))
 }

@@ -2,17 +2,22 @@
 //! quiz submissions, quiz submission questions, events, statistics, reports,
 //! extensions, IP filters, assignment overrides, and quiz HTML pages.
 
+mod answer_serializers;
 pub mod common;
+mod edit_page;
 pub mod grader;
 mod groups_questions_api;
 mod index_page;
 mod overrides_api;
-mod quizzes_api;
+pub mod quizzes_api;
+mod show_page;
 mod stats_reports_api;
 mod submissions_api;
+mod take_page;
+mod web_mutations;
 
 use axum::Router;
-use axum::routing::{delete, get, post, put};
+use axum::routing::{get, post, put};
 
 use super::ported;
 use crate::AppState;
@@ -48,7 +53,7 @@ pub fn routes() -> Router<AppState> {
         // Quizzes API (note: bare `/api/v1/courses/{id}/quizzes` is registered by `courses.rs`)
         .route(
             "/api/v1/courses/{course_id}/quizzes.json",
-            ported(get(quizzes_api::index)),
+            ported(get(quizzes_api::index).post(quizzes_api::create)),
         )
         .route(
             "/api/v1/courses/{course_id}/quizzes/{id}",
@@ -140,11 +145,15 @@ pub fn routes() -> Router<AppState> {
         // Quiz Submissions API
         .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions",
-            ported(get(submissions_api::submissions_index)),
+            ported(
+                get(submissions_api::submissions_index).post(submissions_api::submissions_create),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions.json",
-            ported(get(submissions_api::submissions_index)),
+            ported(
+                get(submissions_api::submissions_index).post(submissions_api::submissions_create),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submission",
@@ -186,11 +195,17 @@ pub fn routes() -> Router<AppState> {
         // Quiz Submission Questions
         .route(
             "/api/v1/quiz_submissions/{quiz_submission_id}/questions",
-            ported(get(submissions_api::submission_questions_index)),
+            ported(
+                get(submissions_api::submission_questions_index)
+                    .post(submissions_api::submission_questions_answer),
+            ),
         )
         .route(
             "/api/v1/quiz_submissions/{quiz_submission_id}/questions.json",
-            ported(get(submissions_api::submission_questions_index)),
+            ported(
+                get(submissions_api::submission_questions_index)
+                    .post(submissions_api::submission_questions_answer),
+            ),
         )
         .route(
             "/api/v1/quiz_submissions/{quiz_submission_id}/questions/{id}/formatted_answer",
@@ -267,6 +282,32 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/quizzes/{id}",
-            ported(delete(index_page::quizzes_web_destroy)),
+            ported(get(show_page::quizzes_show).delete(index_page::quizzes_web_destroy)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}/edit",
+            ported(get(edit_page::quizzes_edit)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}/take",
+            ported(get(take_page::quizzes_take_get).post(take_page::quizzes_take_post)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}/take/questions/{question_id}",
+            ported(get(take_page::quizzes_take_question_get)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}/submission_versions",
+            ported(get(show_page::submission_versions)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/submissions/backup",
+            ported(put(web_mutations::backup).post(web_mutations::backup)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/record_answer",
+            ported(
+                post(web_mutations::record_answer_post).get(web_mutations::record_answer_get),
+            ),
         )
 }
