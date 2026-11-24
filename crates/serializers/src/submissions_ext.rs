@@ -932,6 +932,20 @@ pub fn full_submission_attempt_json(
     if handle_preview_here {
         excludes.push("preview_url".into());
     }
+    // Historical versions rehydrated from `versions` YAML may have `posted_at = None`
+    // even when the current submission is posted. `Submission#set_policy` grants
+    // `:read_grade` to observers only when `posted?` is true on the attempt itself.
+    let version_hides_grade_from_observer = version_override.is_some()
+        && s.posted_at.is_none()
+        && av.view.viewer != Some(s.user_id)
+        && !av.view.course_can(a.context_id, "view_all_grades")
+        && !(a.workflow_state == "published" && av.view.course_can(a.context_id, "manage_grades"));
+    if version_hides_grade_from_observer {
+        excludes.push("score".into());
+        excludes.push("grade".into());
+        excludes.push("entered_grade".into());
+        excludes.push("entered_score".into());
+    }
 
     let inner_args = SubmissionArgs {
         submission: args.submission,
