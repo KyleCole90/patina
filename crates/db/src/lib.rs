@@ -22,6 +22,7 @@ pub mod feature_flags;
 pub mod files_store;
 pub mod grants;
 pub mod grading_config_rows;
+pub mod graphql_rows;
 pub mod groups_collab_store;
 pub mod inbox_store;
 pub mod modules_rows;
