@@ -1,0 +1,6 @@
+spec/apis/v1/context_module_items_api_spec.rb[1:2:5:2:1]
+spec/selenium/context_modules/context_modules_progressions_spec.rb[1:3:9]
+spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb[1:2:11:2]
+spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb[1:2:11:3]
+spec/selenium/context_modules_v2/teachers/course_modules2_selective_release_item_assign_to_spec.rb[1:2:11:2]
+spec/selenium/context_modules_v2/teachers/course_modules2_selective_release_item_assign_to_spec.rb[1:2:11:3]

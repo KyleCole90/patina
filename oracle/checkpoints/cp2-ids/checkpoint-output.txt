@@ -1,0 +1,248 @@
+## pass counts (of 13375)
+run	selenium	api	total
+external	7111/7120	6254/6255	13365
+rust	7042/7120	6223/6255	13265
+
+rust-only failures: 108, both: 2, external-only: 8
+
+## rust-only failures by cause
+15	Selenium::WebDriver::Error::WebDriverError: no such frame: Context EBNANENBANAANDNCNDNFBDBA not found
+	spec/selenium/files/new_files_spec.rb[1:1:1]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/users/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/users/:id/folders/by_path 200; rust GET /api/v1/users/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:2:5:1]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:2:5:2]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:2:5:3]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:2:5:4]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:2:5:5]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200 x2; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:3:1]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:5:1]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:5:2]	rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:7:1]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:7:2:1]	rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:7:2:2]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:9:1]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:10:1]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200; rust GET /api/v1/folders/:id/files 200
+	spec/selenium/files/new_files_spec.rb[1:10:2]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/eh%3F 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200 x2; rust GET /api/v1/folders/:id/files 200
+7	RuntimeError: http://N.N.N.N:N/dist/webpack-production/main-entry-NbeefNdNcNa.js N:N Uncaught TypeError: o(...)(...).click(...).fixDialogButtons is not a functi
+	spec/selenium/courses/course_settings_spec.rb[1:3:1]	rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/courses/:id/settings 304; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/courses/:id 200
+	spec/selenium/courses/course_settings_spec.rb[1:5:5]	rust GET /api/v1/courses/:id/features 200 x2; rust GET /api/v1/courses/:id/settings 200 x2; rust GET /api/v1/release_notes/unread_count 304 x2; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id 200 x2; rust GET /api/v1/courses/:id/features 304 x2; rust GET /api/v1/courses/:id 304
+	spec/selenium/master_courses/add_remove_associations_spec.rb[1:1]	rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+	spec/selenium/master_courses/blueprint_course_settings_spec.rb[1:1:2]	rust GET /api/v1/courses/:id/settings 200 x2; rust GET /api/v1/release_notes/unread_count 304 x2; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+	spec/selenium/master_courses/blueprint_external_tools_spec.rb[1:1]	rust GET /post_message_forwarding 200; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/release_notes/unread_count 200; rust GET /api/v1/users/self/content_shares/unread_count 200; rust GET /api/v1/conversations/unread_count 200; rust GET /api/v1/courses/:id 200; rust GET /api/v1/courses/:id/features 200 x2
+	spec/selenium/master_courses/blueprint_setting_spec.rb[1:2]	rust GET /api/v1/courses/:id/settings 200 x2; rust GET /api/v1/release_notes/unread_count 304 x2; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id 200
+	spec/selenium/rcs/alerts_spec.rb[1:2:1:4]	rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/courses/:id/features 200 x2; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id 200
+6	RSpec::Core::MultipleExceptionError: expected new page load, none happened
+	spec/selenium/enrollment/self_enrollment_spec.rb[1:3:1:1:4]	rust POST /api/v1/courses/:id/enrollments 400
+	spec/selenium/enrollment/self_enrollment_spec.rb[1:3:2:1:4]	rust POST /api/v1/courses/:id/enrollments 400
+	spec/selenium/enrollment/self_enrollment_spec.rb[1:4:1:1:4]	rust POST /api/v1/courses/:id/enrollments 400
+	spec/selenium/enrollment/self_enrollment_spec.rb[1:4:2:1:4]	rust POST /api/v1/courses/:id/enrollments 400
+	spec/selenium/enrollment/self_enrollment_spec.rb[1:5:1:1:4]	rust POST /api/v1/courses/:id/enrollments 400
+	spec/selenium/enrollment/self_enrollment_spec.rb[1:5:2:1:4]	rust POST /api/v1/courses/:id/enrollments 400
+5	RSpec::Expectations::ExpectationNotMetError: expected #<Integer:N> => N
+	spec/apis/v1/todo_items_api_spec.rb[1:24:1]	rust GET /api/v1/users/self/todo 200
+	spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb[1:2:11:2]	rust GET /courses/:id/modules/items/assignment_info 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/modules/:id/assignment_overrides 200; rust GET /api/v1/courses/:id/sections 200; rust GET /api/v1/courses/:id/groups 200; rust GET /api/v1/courses/:id/assignments/:id/date_details 200; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/courses/:id/sections 304; rust GET /api/v1/courses/:id/groups 304
+	spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb[1:2:11:3]	rust GET /courses/:id/modules/items/assignment_info 200; rust GET /api/v1/release_notes/unread_count 304 x2; rust GET /api/v1/conversations/unread_count 304 x2; rust GET /api/v1/users/self/content_shares/unread_count 304 x2; rust GET /api/v1/courses/:id/modules/:id/assignment_overrides 200; rust GET /api/v1/courses/:id/sections 200; rust GET /api/v1/courses/:id/groups 200; rust GET /api/v1/courses/:id/assignments/:id/date_details 200 x2; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/courses/:id/groups 304 x2; rust GET /api/v1/courses/:id/sections 304 x2; rust GET /api/v1/courses/:id/settings 304
+	spec/selenium/context_modules_v2/teachers/course_modules2_selective_release_item_assign_to_spec.rb[1:2:11:2]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/modules/:id/assignment_overrides 200; rust GET /api/v1/courses/:id/sections 200; rust GET /api/v1/courses/:id/groups 200; rust GET /api/v1/courses/:id/assignments/:id/date_details 200; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/courses/:id/sections 304; rust GET /api/v1/courses/:id/groups 304
+	spec/selenium/context_modules_v2/teachers/course_modules2_selective_release_item_assign_to_spec.rb[1:2:11:3]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/modules/:id/assignment_overrides 200; rust GET /api/v1/courses/:id/sections 200; rust GET /api/v1/courses/:id/groups 200; rust GET /api/v1/courses/:id/assignments/:id/date_details 200 x2; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/courses/:id/groups 304 x2; rust GET /api/v1/courses/:id/sections 304 x2; rust GET /api/v1/courses/:id/settings 304
+5	RSpec::Expectations::ExpectationNotMetError: expected new page load, none happened
+	spec/selenium/calendar/calendar2_month_spec.rb[1:1:2:8]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/appointment_groups 304; rust GET /api/v1/calendar_events 200 x3; rust GET /api/v1/planner/items 200; rust PUT /api/v1/users/:id/colors/user_27641 200; rust PUT /api/v1/users/:id/colors/course_15411 200
+	spec/selenium/calendar/calendar2_month_spec.rb[1:1:2:9]	rust GET /api/v1/release_notes/unread_count 304 x2; rust GET /api/v1/users/self/content_shares/unread_count 304 x2; rust GET /api/v1/conversations/unread_count 304 x2; rust GET /api/v1/appointment_groups 304 x2; rust GET /api/v1/calendar_events 200 x3; rust GET /api/v1/planner/items 200; rust PUT /api/v1/users/:id/colors/user_27645 200; rust PUT /api/v1/users/:id/colors/course_15415 200; rust GET /api/v1/calendar_events 304 x3; rust GET /api/v1/planner/items 304
+	spec/selenium/enrollment/self_enrollment_spec.rb[1:3:1:1:1]	rust POST /api/v1/courses/:id/enrollments 401
+	spec/selenium/enrollment/self_enrollment_spec.rb[1:4:1:1:1]	rust POST /api/v1/courses/:id/enrollments 401
+	spec/selenium/enrollment/self_enrollment_spec.rb[1:5:1:1:1]	rust POST /api/v1/courses/:id/enrollments 401
+4	RSpec::Expectations::ExpectationNotMetError: expected false
+	spec/apis/v1/submissions_api_spec.rb[1:6:2]	rust GET /api/v1/courses/:id/assignments/:id/submissions/26860.json 200
+	spec/apis/v1/submissions_api_spec.rb[1:6:3]	rust GET /api/v1/courses/:id/assignments/:id/submissions/26871.json 200
+	spec/apis/v1/submissions_api_spec.rb[1:6:6]	rust GET /api/v1/courses/:id/assignments/:id/submissions/26863.json 200
+	spec/apis/v1/submissions_api_spec.rb[1:6:7:2]	rust GET /api/v1/courses/:id/students/submissions.json 200
+3	RSpec::Expectations::ExpectationNotMetError: expected: N
+	spec/apis/v1/calendar_events_api_spec.rb[1:2:17:4:1:1]	rust GET /api/v1/calendar_events 200
+	spec/apis/v1/courses_api_spec.rb[2:1:14:1:3]	rust PUT /api/v1/courses/:id 200
+	spec/apis/v1/submissions_api_spec.rb[1:96:4]	rust GET /api/v1/courses/:id/assignments/gradeable_students 200
+3	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#microfrontend-override-indicator"; For documentation on this error, please vis
+	spec/selenium/microfrontends_release_tag_override/microfrontends_release_tag_override_spec.rb[1:1]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /dashboard-sidebar 304; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust PUT /api/v1/users/:id/colors/course_15912 200; rust GET /api/v1/courses/:id/activity_stream/summary 200
+	spec/selenium/microfrontends_release_tag_override/microfrontends_release_tag_override_spec.rb[1:2]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /dashboard-sidebar 304; rust PUT /api/v1/users/:id/colors/course_15913 200; rust GET /api/v1/courses/:id/activity_stream/summary 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+	spec/selenium/microfrontends_release_tag_override/microfrontends_release_tag_override_spec.rb[1:3]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /dashboard-sidebar 200; rust GET /post_message_forwarding 200; rust PUT /api/v1/users/:id/colors/course_15911 200; rust GET /api/v1/courses/:id/activity_stream/summary 200; rust GET /api/v1/release_notes/unread_count 200; rust GET /api/v1/users/self/content_shares/unread_count 200; rust GET /api/v1/conversations/unread_count 200
+3	RSpec::Expectations::ExpectationNotMetError: expected: falsey value
+	spec/selenium/master_courses/blueprint_assignments_spec.rb[1:1:6]	rust GET /api/v1/courses/:id/assignments/:id/date_details 200; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/courses/:id/sections 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+	spec/selenium/master_courses/blueprint_assignments_spec.rb[1:1:7]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/assignments/:id/date_details 200; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/courses/:id/sections 200
+	spec/selenium/master_courses/blueprint_assignments_spec.rb[1:1:8]	rust GET /api/v1/courses/:id/assignments/:id/date_details 200; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/courses/:id/sections 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+3	RSpec::Expectations::ExpectationNotMetError: expected: {"assessor_id" => N, "asset_id" => N, "asset_type" => "Submission", "id" => N, "submission_c...NTN:N:NZ",
+	spec/apis/v1/peer_reviews_api_spec.rb[1:3:1:5]	rust GET /api/v1/courses/:id/assignments/:id/peer_reviews 200
+	spec/apis/v1/peer_reviews_api_spec.rb[1:3:2:4]	rust GET /api/v1/courses/:id/assignments/:id/peer_reviews 200
+	spec/apis/v1/peer_reviews_api_spec.rb[1:3:3:6]	rust GET /api/v1/courses/:id/assignments/:id/peer_reviews 200
+2	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#flashalert_message_holder"; For documentation on this error, please visit: htt
+	spec/selenium/calendar/calendar2_month_spec.rb[1:1:2:4:8]	rust GET /api/v1/release_notes/unread_count 304 x2; rust GET /api/v1/users/self/content_shares/unread_count 304 x2; rust GET /api/v1/conversations/unread_count 304 x2; rust GET /api/v1/appointment_groups 304 x2; rust GET /api/v1/calendar_events 200 x6; rust GET /api/v1/planner/items 200 x2; rust PUT /api/v1/users/:id/colors/user_27665 200; rust PUT /api/v1/users/:id/colors/course_15433 200; rust GET /api/v1/calendar_events 304 x3; rust GET /api/v1/planner/items 304
+	spec/selenium/calendar/calendar2_month_spec.rb[1:1:2:4:9]	rust GET /api/v1/release_notes/unread_count 304 x2; rust GET /api/v1/users/self/content_shares/unread_count 304 x2; rust GET /api/v1/conversations/unread_count 304 x2; rust GET /api/v1/appointment_groups 304 x2; rust GET /api/v1/calendar_events 200 x6; rust GET /api/v1/planner/items 200 x2; rust PUT /api/v1/users/:id/colors/user_27674 200; rust PUT /api/v1/users/:id/colors/course_15441 200; rust GET /api/v1/calendar_events 304 x3; rust GET /api/v1/planner/items 304
+2	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#assignment_group_upcoming"; For documentation on this error, please visit: htt
+	spec/selenium/differentiated_assignments/da_assignments_spec.rb[1:2:1:2]	rust GET /courses/:id/assignments 200; rust GET /api/v1/courses/:id/assignment_groups 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/students/submissions 200
+	spec/selenium/differentiated_assignments/da_quizzes_spec.rb[1:2:1:2]	rust GET /courses/:id/assignments 200; rust GET /api/v1/courses/:id/assignment_groups 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/students/submissions 200
+2	RSpec::Expectations::ExpectationNotMetError: expected true
+	spec/apis/v1/submissions_api_spec.rb[1:6:1]	rust GET /api/v1/courses/:id/assignments/:id/submissions/26879.json 200
+	spec/apis/v1/submissions_api_spec.rb[1:6:7:1]	rust GET /api/v1/courses/:id/students/submissions.json 200
+2	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".assignment-list"; For documentation on this error, please visit: https://www.s
+	spec/selenium/differentiated_assignments/refactored_specs/assignments_da_index_student_observer_spec.rb[1:2:1:1]	rust GET /courses/:id/assignments 200; rust GET /api/v1/courses/:id/assignment_groups 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+	spec/selenium/differentiated_assignments/refactored_specs/assignments_da_index_student_observer_spec.rb[1:5:1:1]	rust GET /courses/:id/assignments 200; rust GET /api/v1/courses/:id/assignment_groups 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+2	RSpec::Expectations::ExpectationNotMetError: expected [{"action" => "user_generated_tokens", "controller" => "tokens", "path" => "/api/vN/users/:user_id/us... I
+	spec/apis/v1/scopes_api_controller_spec.rb[1:1:1:1]	rust GET /api/v1/accounts/:id/scopes 200
+	spec/apis/v1/scopes_api_controller_spec.rb[1:1:1:3]	rust GET /api/v1/accounts/:id/scopes 200
+2	NoMethodError: undefined method '[]' for nil
+	spec/apis/v1/courses_api_spec.rb[2:1:14:1:17]	rust PUT /api/v1/courses/:id 400
+	spec/apis/v1/tabs_api_spec.rb[1:1:5]	rust GET /api/v1/courses/:id/tabs 200
+2	RSpec::Expectations::ExpectationNotMetError: expected: ["outcomeN", "outcomeN"]
+	spec/selenium/outcomes/outcome_gradebook_spec.rb[1:1:1:2:7:4]	rust GET /api/v1/release_notes/unread_count 304 x3; rust GET /api/v1/users/self/content_shares/unread_count 304 x2; rust GET /api/v1/conversations/unread_count 304 x2; rust GET /api/v1/courses/:id/assignment_groups 200; rust GET /api/v1/courses/:id/students/submissions 200; rust GET /api/v1/courses/:id/outcome_rollups 200 x2; rust POST /api/v1/courses/:id/assign_outcome_order 204; rust GET /api/v1/courses/:id/outcome_rollups 304 x3
+	spec/selenium/outcomes/outcome_gradebook_spec.rb[1:2:1:2:7:4]	rust GET /api/v1/release_notes/unread_count 304 x3; rust GET /api/v1/users/self/content_shares/unread_count 304 x2; rust GET /api/v1/conversations/unread_count 304 x2; rust GET /api/v1/courses/:id/assignment_groups 200; rust GET /api/v1/courses/:id/students/submissions 200; rust GET /api/v1/courses/:id/outcome_rollups 200 x2; rust POST /api/v1/courses/:id/assign_outcome_order 204; rust GET /api/v1/courses/:id/outcome_rollups 304 x3
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :xpath, "//*[contains(@class, 'PlannerApp')]//*[contains(text(),'Graded')]"; For docum
+	spec/selenium/dashboard/planner/student_planner_sub_assignments_spec.rb[1:1:3]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /api/v1/planner/items 304 x6; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :xpath, "//*[contains(@class, 'PlannerApp')]//*[contains(text(),'Feedback')]"; For doc
+	spec/selenium/dashboard/planner/student_planner_sub_assignments_spec.rb[1:1:4]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /api/v1/planner/items 304 x6; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :xpath, "//*[contains(@class, 'PlannerApp')]//*[contains(text(),'nice work')]"; For do
+	spec/selenium/dashboard/planner/student_planner_sub_assignments_spec.rb[1:1:5]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /api/v1/planner/items 200 x5; rust GET /post_message_forwarding 200; rust GET /api/v1/release_notes/unread_count 200; rust GET /api/v1/conversations/unread_count 200; rust GET /api/v1/planner/items 304
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :xpath, "//*[contains(@class, \"PlannerApp\")]//*[contains(text(),\"Show N completed i
+	spec/selenium/dashboard/planner/student_planner_sub_assignments_spec.rb[1:1:2]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /api/v1/planner/items 304 x6; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+1	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:NxceNaNfeNdNa id="f.FFNDCNFNFBNANANFNFFNFNCCFN.d.NBANFCNEFNBFENFNFBNB.e.N">
+	spec/selenium/dashboard/planner/student_planner_sub_assignments_spec.rb[1:1:1]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /api/v1/planner/items 304 x6; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+1	RuntimeError: security - Framing 'https://drive.google.com/' violates the following report-only Content Security Policy directive: "frame-ancestors 'self'". The
+	spec/selenium/dashboard/elementary/k5_dashboard_student_spec.rb[1:2:2:2:1]	rust GET /api/v1/planner/items 200 x2; rust GET /api/v1/announcements 200 x2; rust GET /api/v1/calendar_events 200 x2; rust PUT /api/v1/users/:id/colors/course_15512 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+1	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  [["course_N", N], ["course_N", N]]
+	spec/apis/v1/calendar_events_api_spec.rb[1:1:30:3:1]	rust GET /api/v1/calendar_events 200
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: "button:contains('Load prior')"; For documentation on this error, please visit: https:
+	spec/selenium/dashboard/planner/student_planner_sub_assignments_spec.rb[1:1:6]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /api/v1/planner/items 304 x6; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+1	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:Nx..faNdaadNafaN id="f.NFNENCNANFDNAANANANENFN.d.NCNDNCBNBNANDFNBNAENFNFDNE
+	spec/selenium/dashboard/recent_activity/dashboard_spec.rb[1:1:2]	rust GET / 200; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /dashboard-sidebar 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust PUT /api/v1/users/:id/colors/course_16454 200; rust GET /api/v1/courses/:id/activity_stream/summary 200; rust GET /api/v1/planner/items 200; rust POST /api/v1/planner/overrides 201
+1	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:Nx..fNbNdNcNeNe id="f.NFNENCNANFDNAANANANENFN.d.DDNFNDNDNDNBENCDANFDFNENFN.
+	spec/selenium/dashboard/recent_activity/dashboard_spec.rb[1:2:2]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/dashboard/dashboard_cards 200; rust GET /api/v1/planner/items 200; rust POST /api/v1/planner/overrides 201
+1	RSpec::Expectations::ExpectationNotMetError: expected #<Selenium::WebDriver::Element:Nx..fcNcaNdNbNa id="f.NFNENCNANFDNAANANANENFN.d.NCNABNENBNFFNDFENANFNACN.e.
+	spec/selenium/dashboard/recent_activity/dashboard_spec.rb[1:3:1]	rust GET /api/v1/courses/:id/discussion_topics 200 x3; rust GET /api/v1/release_notes/unread_count 304 x3; rust GET /api/v1/users/self/content_shares/unread_count 200; rust GET /api/v1/conversations/unread_count 304 x2; rust DELETE /api/v1/courses/:id/discussion_topics/:id 200; rust GET /api/v1/users/self/content_shares/unread_count 304
+1	RSpec::Expectations::ExpectationNotMetError: expected: ["User"]
+	spec/selenium/discussions/discussions_index_page_teacher_v2_spec.rb[1:1:19:1]	rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/users/:id/settings 200; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/courses/:id/discussion_topics/:id/date_details 200; rust GET /api/v1/courses/:id/settings 304; rust GET /api/v1/courses/:id/sections 200
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :class, "ef-item-row"; For documentation on this error, please visit: https://www.sele
+	spec/selenium/files/new_files_folders_spec.rb[1:2:4]	rust GET /api/v1/release_notes/unread_count 304 x3; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/folders/root 200 x2; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/folders 200 x6; rust GET /api/v1/folders/:id/files 200 x3; rust POST /api/v1/folders/:id/folders 200 x3; rust GET /api/v1/courses/:id/folders/by_path/New%20Folder 200; rust GET /api/v1/courses/:id/files/quota 304 x2; rust GET /api/v1/courses/:id/folders/root 304; rust GET /api/v1/courses/:id/folders/by_path/New%20Folder/New%20Folder%202 200
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :xpath, "//button[descendant::text()[contains(., 'Switch to Old Files Page')]]"; For d
+	spec/selenium/files_v2/files_toggle_spec.rb[1:1:6]	rust GET /api/v1/release_notes/unread_count 304 x3; rust GET /api/v1/users/self/content_shares/unread_count 304 x2; rust GET /api/v1/conversations/unread_count 304 x2; rust GET /api/v1/courses/:id/files/quota 200; rust GET /api/v1/folders/:id/all 200 x2; rust GET /api/v1/courses/:id/folders/:id/duplicates 200; rust POST /api/v1/folders/:id/folders 200; rust GET /api/v1/courses/:id/folders/:id/duplicates 304 x2; rust GET /api/v1/courses/:id/folders/root 200; rust GET /api/v1/courses/:id/folders/by_path/ 200; rust GET /api/v1/courses/:id/files/quota 304 x2; rust GET /api/v1/folders/:id/folders 200 x2; rust GET /api/v1/folders/:id/files 200; rust PUT /api/v1/users/self/files_ui_version_preference 200; rust GET /api/v1/folders/:id/all 304
+1	RSpec::Core::MultipleExceptionError: PG::UniqueViolation: ERROR:  duplicate key value violates unique constraint "index_settings_on_name"
+	spec/selenium/grades/speedgrader/speedgrader_spec.rb[1:6:2]	-
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#take_quiz_link"; For documentation on this error, please visit: https://www.se
+	spec/selenium/quizzes/quizzes_teacher_students_spec.rb[1:1:2:1]	rust GET /courses/:id/users 200; rust GET /api/v1/courses/:id/group_categories 200; rust GET /api/v1/courses/:id/users 200; rust GET /api/v1/users/self/content_shares/unread_count 200; rust GET /api/v1/release_notes/unread_count 304 x2; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/module_item_sequence 200
+1	RSpec::Expectations::ExpectationNotMetError: expected "http://N.N.N.N:N/" to include "/grades"
+	spec/selenium/widget_dashboard/student_experience/dashboard_observer_spec.rb[1:6:2]	rust GET /post_message_forwarding 200; rust GET /api/v1/release_notes/unread_count 200; rust GET /api/v1/conversations/unread_count 200
+1	RSpec::Expectations::ExpectationNotMetError: expected: nil
+	spec/apis/v1/calendar_events_api_spec.rb[1:2:3]	rust GET /api/v1/calendar_events 200
+1	RSpec::Expectations::ExpectationNotMetError: expected `nil.present?` to be truthy, got false
+	spec/apis/v1/context_module_items_api_spec.rb[1:2:5:2:1]	rust GET /api/v1/courses/:id/module_item_sequence 200
+1	RSpec::Expectations::ExpectationNotMetError: expected: [N, N]
+	spec/apis/v1/courses_api_spec.rb[2:1:30:2]	rust GET /api/v1/courses.json 200
+1	RSpec::Expectations::ExpectationNotMetError: expected [N, N] not to include N
+	spec/apis/v1/courses_api_spec.rb[2:1:31:8]	rust GET /api/v1/courses.json 200
+1	RSpec::Expectations::ExpectationNotMetError: expected [N] to include N
+	spec/apis/v1/courses_api_spec.rb[2:1:31:15]	rust GET /api/v1/courses.json 200
+1	RSpec::Expectations::ExpectationNotMetError: expected: not nil
+	spec/apis/v1/courses_api_spec.rb[2:1:60]	rust POST /api/v1/courses/:id/ping 200
+1	RSpec::Expectations::ExpectationNotMetError: expected collection contained:  ["N", "N"]
+	spec/apis/v1/courses_api_spec.rb[2:3:1:4]	rust GET /api/v1/courses/:id/effective_due_dates 422
+1	RSpec::Expectations::ExpectationNotMetError: expected "Course does not have an open section for self-enrollment" to include "Course has no open sections"
+	spec/apis/v1/enrollments_api_spec.rb[1:1:4:10]	rust POST /api/v1/courses/:id/enrollments 400
+1	RSpec::Expectations::ExpectationNotMetError: expected: value != "teh folder"
+	spec/apis/v1/folders_controller_api_spec.rb[1:10:5:2]	rust POST /api/v1/folders/:id/copy_folder 200
+1	RSpec::Expectations::ExpectationNotMetError: expected: ["folderN", "folderN", "fileN.txt", "fileN.txt"]
+	spec/apis/v1/folders_controller_api_spec.rb[1:13:9:8]	rust GET /api/v1/folders/:id/all 200
+1	RSpec::Expectations::ExpectationNotMetError: expected: [{"resource" => "oauthN", "resource_name" => "oauthN", "scope" => "/auth/userinfo", "verb" => "GET"}]
+	spec/apis/v1/scopes_api_controller_spec.rb[1:1:1:2]	rust GET /api/v1/accounts/:id/scopes 200
+1	RSpec::Expectations::ExpectationNotMetError: expected: [N]
+	spec/apis/v1/submissions_api_spec.rb[1:80]	rust GET /api/v1/courses/:id/assignments/:id/submissions 200
+1	RSpec::Expectations::ExpectationNotMetError: expected: [{"full_url" => "http://localhost/courses/N/announcements", "html_url" => "/courses/N/announc...settings"
+	spec/apis/v1/tabs_api_spec.rb[1:1:13:2]	rust GET /api/v1/courses/:id/tabs 200
+1	RSpec::Expectations::ExpectationNotMetError: expected `[{"all_context_codes" => "course_N", "all_day" => false, "all_day_date" => nil, "blackout_date" =...> "ht
+	spec/apis/v1/upcoming_events_api_spec.rb[1:2:3:3]	rust GET /api/v1/users/self/upcoming_events 200
+1	RSpec::Expectations::ExpectationNotMetError: expected: ""
+	spec/selenium/admin/account_admin_auth_providers_spec.rb[1:2:1:2]	rust GET /api/v1/release_notes/unread_count 304 x3; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+1	NoMethodError: undefined method 'id' for nil
+	spec/selenium/admin/account_admin_auth_providers_spec.rb[1:2:5:3]	rust GET /api/v1/release_notes/unread_count 304 x2; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304
+1	RSpec::Expectations::ExpectationNotMetError: Expected #<Selenium::WebDriver::Element:Nx..fbeNaNfeNbNbN id="f.NDBNEDNFNBNANENBCNEN.d.NDANBNCCCCNANDNCNCNANA.e.N">
+	spec/selenium/assignments/assignments_index_peer_review_spec.rb[1:8:1]	rust GET /courses/:id/assignments 200; rust GET /api/v1/courses/:id/assignment_groups 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 200; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/modules 200
+1	RSpec::Expectations::ExpectationNotMetError: Expected #<Selenium::WebDriver::Element:Nx..fdNaNbNdfcNcN id="f.NDBNEDNFNBNANENBCNEN.d.NFNANAENBNFNANANFFENA.e.N"> 
+	spec/selenium/assignments/assignments_index_peer_review_spec.rb[1:8:2]	rust GET /courses/:id/assignments 200; rust GET /api/v1/courses/:id/assignment_groups 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/modules 200
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".submit_assignment_link"; For documentation on this error, please visit: https:
+	spec/selenium/assignments/assignments_submissions_teacher_spec.rb[1:2:1]	rust GET /courses/:id/users 200; rust GET /post_message_forwarding 200; rust GET /api/v1/courses/:id/group_categories 200; rust GET /api/v1/courses/:id/users 200; rust GET /api/v1/release_notes/unread_count 200; rust GET /api/v1/conversations/unread_count 200; rust GET /api/v1/users/self/content_shares/unread_count 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/courses/:id/module_item_sequence 200
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, ".completed"; For documentation on this error, please visit: https://www.seleniu
+	spec/selenium/context_modules/context_modules_progressions_spec.rb[1:3:9]	rust GET /courses/:id/modules/items/assignment_info 200; rust GET /api/v1/release_notes/unread_count 304 x3; rust GET /api/v1/conversations/unread_count 304; rust GET /courses/:id/modules/progressions 200; rust GET /courses/:id/modules/items/:id 302; rust GET /courses/:id/pages/wiki-page 200; rust GET /api/v1/courses/:id/module_item_sequence 200; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/courses/:id/users 200; rust GET /api/v1/courses/:id/modules 200
+1	RSpec::Core::MultipleExceptionError: Expected #<Selenium::WebDriver::Element:NxNbNdaNaNbee id="f.NAENCFACFNANDDDNDNBNAEA.d.NFENDNBBNBANFANANBNC.e.N"> text to in
+	spec/selenium/courses/course_settings_spec.rb[1:6:8]	rust GET /api/v1/courses/:id/features 200 x2; rust GET /api/v1/courses/:id/settings 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id 200; rust POST /courses/:id/sections 200
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#masquerade_bar .leave_student_view"; For documentation on this error, please v
+	spec/selenium/courses/course_settings_spec.rb[1:7:1]	rust GET /courses/:id/users 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/group_categories 200; rust GET /api/v1/courses/:id/users 200
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "#masquerade_bar .reset_test_student"; For documentation on this error, please v
+	spec/selenium/courses/course_settings_spec.rb[1:7:2]	rust GET /courses/:id/users 200; rust GET /api/v1/release_notes/unread_count 304; rust GET /api/v1/users/self/content_shares/unread_count 304; rust GET /api/v1/conversations/unread_count 304; rust GET /api/v1/courses/:id/group_categories 200; rust GET /api/v1/courses/:id/users 200
+
+## failing in both modes
+1	RuntimeError: http://N.N.N.N:N/dist/webpack-production/main-entry-NbeefNdNcNa.js N:N Uncaught TypeError: o(...)(...).click(...).fixDialogButtons is not a functi
+	spec/selenium/master_courses/blueprint_course_settings_spec.rb[1:1:1]	rust: RuntimeError: http://172.18.0.24:41611/dist/webpack-production/main-entry-471beef3d4c3350a.js 82:239157 Uncaught TypeError: o(...)(...).click(...).fixDialogButt
+1	Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "span[role = 'dialog'] input[type='text']"; For documentation on this error, ple
+	spec/selenium/widget_dashboard/student_experience/dashboard_observer_spec.rb[1:4:2]	rust: Selenium::WebDriver::Error::NoSuchElementError: Unable to locate element: :css, "span[role = 'dialog'] input[type='text']"; For documentation on this error, ple
+
+## failing only in external
+spec/apis/v1/submissions_api_spec.rb[1:82:1:7:6:1:1]	RSpec::Expectations::ExpectationNotMetError: expected: ["http://www.example.com/files/2325/download?download_frd=1", "http://www.example.com/files/2326/download
+spec/selenium/calendar/calendar2_general_spec.rb[1:1:7]	RuntimeError: http://172.18.0.20:39825/dist/webpack-production/main-entry-471beef3d4c3350a.js 82:239157 Uncaught TypeError: o(...)(...).click(...).fixDialogButt
+spec/selenium/context_modules_v2/teachers/course_modules2_selective_release_item_assign_to_spec.rb[1:4:1:4]	Selenium::WebDriver::Error::JavascriptError: javascript error: Syntax error, unrecognized expression: # [role='option']:contains(Student 2)
+spec/selenium/dashboard/elementary/k5_course_dashboard_teacher_spec.rb[1:2:4]	RuntimeError: http://172.18.0.22:42557/dist/webpack-production/main-entry-471beef3d4c3350a.js 82:239157 Uncaught TypeError: o(...)(...).click(...).fixDialogButt
+spec/selenium/grades/gradebook/gradebook_spec.rb[1:2:8:5]	RSpec::Expectations::ExpectationNotMetError: expected: 100.0
+spec/selenium/master_courses/add_remove_associations_spec.rb[1:2]	RuntimeError: http://172.18.0.22:44931/dist/webpack-production/main-entry-471beef3d4c3350a.js 82:239157 Uncaught TypeError: o(...)(...).click(...).fixDialogButt
+spec/selenium/master_courses/blueprint_course_settings_spec.rb[1:1:3]	RuntimeError: http://172.18.0.21:36685/dist/webpack-production/main-entry-471beef3d4c3350a.js 82:239157 Uncaught TypeError: o(...)(...).click(...).fixDialogButt
+spec/selenium/rcs/rce_next_spec.rb[1:1:19:5]	RSpec::Expectations::ExpectationNotMetError: expected: #<Selenium::WebDriver::Element:0x5781a8b69c680a30 id="f.A8263F950B23C2A0BE16CDA79F6754FF.d.A98CE66700731E
+
+## requests (health checks excluded)
+fallback	8479
+proxy	33531
+rust	53081
+
+rust-served routes:
+8880	GET /api/v1/release_notes/unread_count
+7319	GET /api/v1/conversations/unread_count
+5642	GET /api/v1/users/self/content_shares/unread_count
+2472	GET /api/v1/calendar_events
+2373	GET /api/v1/planner/items
+1407	GET /api/v1/courses/:id/sections
+1214	GET /api/v1/accounts/:id/features
+1194	GET /courses/:id/modules/items/assignment_info
+1163	GET /api/v1/courses/:id/settings
+1081	GET /api/v1/courses/:id/assignment_groups
+851	GET /api/v1/courses/:id/students/submissions
+741	GET /api/v1/courses/:id/module_item_sequence
+707	GET /api/v1/courses/:id/users
+678	POST /rust_test/run_jobs
+662	GET /api/v1/courses/:id/folders/root
+
+top fallback reasons:
+946	context_modules#index HTML view (GET /courses/:id/modules)
+448	calendars#show HTML page (GET /calendar2)
+387	score_to_grade with a grading standard (GET /api/v1/courses/:id/users)
+357	missing_submissions current_grading_period (GET /api/v1/users/self/missing_submissions)
+305	context_modules#items_html ERB fragment (GET /courses/:id/modules/:id/items_html)
+296	progression evaluation write (POST /courses/:id/modules/:id/collapse)
+215	user preferences (GET /)
+204	unported rows (GET /)
+200	K5 menu courses (GET /api/v1/dashboard/dashboard_cards)
+185	submissions_api#update grading/comment write triggers score recomputation and notifications (PUT /api/v1/courses/:id/assignments/:id/submissions/:id)
+
+## examples by what served them
+examples recorded: 13375 of 13375
+Rust and proxy	6919	(selenium 6675, api 244)
+only Rust	3305	(selenium 349, api 2956)
+proxy only	2659	(selenium 90, api 2569)
+no request seen	492	(selenium 6, api 486)
+only Rust, top files:
+	195	spec/apis/v1/enrollments_api_spec.rb
+	175	spec/apis/v1/calendar_events_api_spec.rb
+	172	spec/apis/v1/submissions_api_spec.rb
+	134	spec/apis/v1/courses_api_spec.rb
+	131	spec/apis/v1/folders_controller_api_spec.rb
+	126	spec/apis/v1/files_controller_api_spec.rb
+	108	spec/apis/v1/discussion_topics_api_spec.rb
+	106	spec/apis/v1/pages_api_spec.rb
+no request seen, top files:
+	79	spec/apis/v1/users_api_spec.rb
+	43	spec/apis/v1/course_json_spec.rb
+	42	spec/apis/swagger/argument_view_spec.rb
+	40	spec/apis/swagger/formatted_type_spec.rb
+	35	spec/apis/v1/courses_api_spec.rb
+	30	spec/apis/swagger/response_field_view_spec.rb
+	27	spec/apis/v1/lti/registration_spec.rb
+	22	spec/apis/lti/subscriptions_validator_spec.rb
