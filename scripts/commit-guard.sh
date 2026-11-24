@@ -7,10 +7,13 @@
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 git diff --cached --name-only | grep -qE '^rust/(crates/|Cargo\.toml)' || exit 0
+patch=$(mktemp /scratch/wt/guard-patch.XXXXXX)
 wt=$(mktemp -d /scratch/wt/guard.XXXXXX)
-trap 'git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
+trap 'rm -f "$patch"; unset GIT_INDEX_FILE; git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
+git diff --cached --binary >"$patch"
+unset GIT_INDEX_FILE
 git worktree add -q --detach "$wt" HEAD
-git diff --cached --binary | git -C "$wt" apply --index
+git -C "$wt" apply --index "$patch"
 cd "$wt/rust"
 # one shared target dir: cargo's lock queues concurrent guards instead of
 # rebuilding the workspace once per worker
