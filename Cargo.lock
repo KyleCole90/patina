@@ -219,6 +219,7 @@ name = "canvas-jobs"
 version = "0.1.0"
 dependencies = [
  "canvas-a11y",
+ "canvas-core",
  "canvas-db",
  "canvas-flags",
  "chrono",
