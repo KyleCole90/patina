@@ -1248,11 +1248,75 @@ pub async fn find_override_by_id(
 }
 
 /// Active overrides for a quiz, discussion_topic, or wiki_page (plus any context_module overrides for it).
-pub async fn active_overrides_for_object(
+/// Non-deleted `context_modules` linked to `(content_type, content_id)` via non-deleted
+/// `content_tags` (`tag_type = 'context_module'`), matching `DatesOverridable#assignment_context_modules`.
+pub async fn context_module_ids_for_content(
+    pool: &PgPool,
+    content_type: &str,
+    content_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT cm.id \
+         FROM context_modules cm \
+         WHERE cm.workflow_state <> 'deleted' \
+           AND cm.id IN ( \
+             SELECT ct.context_module_id FROM content_tags ct \
+             WHERE ct.content_type = $1 AND ct.content_id = $2 \
+               AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted' \
+               AND ct.context_module_id IS NOT NULL \
+           ) \
+         ORDER BY cm.id",
+    )
+    .bind(content_type)
+    .bind(content_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Non-deleted `context_modules` for an `Assignment`, following `DatesOverridable#assignment_context_modules`:
+/// if the assignment backs a `Quizzes::Quiz`, `DiscussionTopic`, or `WikiPage`, tags live on that object.
+pub async fn assignment_context_module_ids(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if let Some(qid) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM quizzes WHERE assignment_id = $1 LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return context_module_ids_for_content(pool, "Quizzes::Quiz", qid).await;
+    }
+    if let Some(dtid) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM discussion_topics \
+         WHERE assignment_id = $1 AND root_topic_id IS NULL \
+         ORDER BY created_at LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return context_module_ids_for_content(pool, "DiscussionTopic", dtid).await;
+    }
+    if let Some(wpid) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM wiki_pages WHERE assignment_id = $1 LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return context_module_ids_for_content(pool, "WikiPage", wpid).await;
+    }
+    context_module_ids_for_content(pool, "Assignment", assignment_id).await
+}
+
+/// Load active overrides for a learning object given its precomputed non-deleted `module_ids`.
+pub async fn active_overrides_for_object_with_modules(
     pool: &PgPool,
     col: &str,
     object_id: i64,
-    content_type: &str,
+    module_ids: &[i64],
 ) -> Result<Vec<AssignmentOverride>, sqlx::Error> {
     // Only allow known column names to prevent any SQL injection.
     let filter = match col {
@@ -1269,27 +1333,35 @@ pub async fn active_overrides_for_object(
            unlock_at_overridden, unlock_at, lock_at_overridden, lock_at, unassign_item \
          FROM assignment_overrides \
          WHERE workflow_state = 'active' \
-           AND ({filter} OR context_module_id IN ( \
-             SELECT context_module_id FROM content_tags \
-             WHERE content_type = $2 AND content_id = $1 \
-               AND tag_type = 'context_module' AND workflow_state <> 'deleted' \
-               AND context_module_id IS NOT NULL \
-           )) \
+           AND ({filter} OR context_module_id = ANY($2)) \
          ORDER BY id"
     );
     sqlx::query_as(&sql)
         .bind(object_id)
-        .bind(content_type)
+        .bind(module_ids)
         .fetch_all(pool)
         .await
 }
 
-/// Active overrides on an assignment (strictly `assignment_id = $1` OR `context_module_id IN ...`).
+/// Load active overrides for a learning object (direct + non-deleted `context_module_id` overrides).
+pub async fn active_overrides_for_object(
+    pool: &PgPool,
+    col: &str,
+    object_id: i64,
+    content_type: &str,
+) -> Result<Vec<AssignmentOverride>, sqlx::Error> {
+    let module_ids = context_module_ids_for_content(pool, content_type, object_id).await?;
+    active_overrides_for_object_with_modules(pool, col, object_id, &module_ids).await
+}
+
+/// Active overrides on an assignment (direct + module overrides resolved through any associated
+/// quiz/discussion_topic/wiki_page `context_module_tags`).
 pub async fn all_active_overrides_for_assignment(
     pool: &PgPool,
     assignment_id: i64,
 ) -> Result<Vec<AssignmentOverride>, sqlx::Error> {
-    active_overrides_for_object(pool, "assignment_id", assignment_id, "Assignment").await
+    let module_ids = assignment_context_module_ids(pool, assignment_id).await?;
+    active_overrides_for_object_with_modules(pool, "assignment_id", assignment_id, &module_ids).await
 }
 
 pub struct OverrideWrite<'a> {

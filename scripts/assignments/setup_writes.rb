@@ -91,19 +91,47 @@ def build_twin(account, label)
   }
 end
 
-# Also ensure read-world courses have a wiki_page, ungraded discussion, and quiz for date_details read parity.
+# Also ensure read-world courses have a wiki_page, ungraded discussion, graded discussion with
+# a context_module override (selective release), and quiz for date_details read parity.
 extra_reads = []
-Course.active.limit(3).each do |c|
+Course.active.limit(3).each_with_index do |c, idx|
   p = c.wiki_pages.active.first || c.wiki_pages.create!(title: "Parity Page #{c.id}", body: "hi", workflow_state: "active")
   d = c.discussion_topics.where(assignment_id: nil).first || c.discussion_topics.create!(title: "Parity Disc #{c.id}", message: "hi", workflow_state: "active")
   gd = c.discussion_topics.where.not(assignment_id: nil).first
   q = c.quizzes.active.first || c.quizzes.create!(title: "Parity Quiz #{c.id}", workflow_state: "available")
+  mod_ov_disc_id = nil
+  mod_ov_asg_id = nil
+  if idx == 0
+    ag = c.assignment_groups.active.first || c.assignment_groups.create!(name: "Parity Group")
+    mod_asg = c.assignments.create!(
+      title: "Module Override Graded Disc #{c.id}",
+      assignment_group: ag,
+      points_possible: 10,
+      submission_types: "discussion_topic",
+      workflow_state: "published"
+    )
+    mod_disc = c.discussion_topics.create!(
+      title: "Module Override Graded Disc #{c.id}",
+      message: "hi",
+      assignment: mod_asg,
+      workflow_state: "active"
+    )
+    cm = c.context_modules.create!(name: "Parity Module 1")
+    mod_disc.context_module_tags.create!(context_module: cm, context: c, tag_type: "context_module")
+    ov = cm.assignment_overrides.create!
+    stu = c.student_enrollments.active.first&.user
+    ov.assignment_override_students.create!(user: stu) if stu
+    mod_ov_disc_id = mod_disc.id
+    mod_ov_asg_id = mod_asg.id
+  end
   extra_reads << {
     "course_id" => c.id,
     "page_id" => p.id,
     "page_url" => p.url,
     "disc_id" => d.id,
     "graded_disc_id" => gd&.id,
+    "mod_ov_disc_id" => mod_ov_disc_id,
+    "mod_ov_asg_id" => mod_ov_asg_id,
     "quiz_id" => q.id,
   }
 end

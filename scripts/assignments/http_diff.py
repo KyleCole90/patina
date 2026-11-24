@@ -163,6 +163,9 @@ for er in fx["extra_reads"]:
         reads.append((who, f"/api/v1/courses/{c}/discussion_topics/{er['disc_id']}/date_details"))
         if er["graded_disc_id"]:
             reads.append((who, f"/api/v1/courses/{c}/discussion_topics/{er['graded_disc_id']}/date_details"))
+        if er.get("mod_ov_disc_id"):
+            reads.append((who, f"/api/v1/courses/{c}/discussion_topics/{er['mod_ov_disc_id']}/date_details"))
+            reads.append((who, f"/api/v1/courses/{c}/assignments/{er['mod_ov_asg_id']}/date_details"))
         reads.append((who, f"/api/v1/courses/{c}/quizzes/{er['quiz_id']}/date_details"))
         reads.append((who, f"/api/v1/courses/{c}/assignments/999999/date_details"))
         reads.append((who, f"/api/v1/courses/{c}/assignment_groups/999999"))

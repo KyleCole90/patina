@@ -166,14 +166,34 @@ fn blueprint_date_locks(raw_restrictions: Option<&str>) -> Option<Vec<Value>> {
     Some(locks)
 }
 
-/// Whether an object is `visible_to_everyone`: `!only_visible_to_overrides || active Course override exists`.
-fn compute_visible_to_everyone(only_visible_to_overrides: bool, overrides: &[adb::AssignmentOverride]) -> bool {
-    if !only_visible_to_overrides {
+/// `DatesOverridable#visible_to_everyone`:
+/// `course_overrides? || (!only_visible_to_overrides && !is_section_specific && (module_ids.empty? || modules_without_overrides?))`.
+fn compute_visible_to_everyone(
+    only_visible_to_overrides: bool,
+    is_section_specific: bool,
+    module_ids: &[i64],
+    overrides: &[adb::AssignmentOverride],
+) -> bool {
+    let has_course_override = overrides.iter().any(|o| {
+        o.workflow_state == "active"
+            && o.context_module_id.is_none()
+            && o.set_type.as_deref() == Some("Course")
+    });
+    if has_course_override {
         return true;
     }
-    overrides
+    if only_visible_to_overrides || is_section_specific {
+        return false;
+    }
+    if module_ids.is_empty() {
+        return true;
+    }
+    let mods_with_ov: HashSet<i64> = overrides
         .iter()
-        .any(|o| o.workflow_state == "active" && o.set_type.as_deref() == Some("Course"))
+        .filter(|o| o.workflow_state == "active")
+        .filter_map(|o| o.context_module_id)
+        .collect();
+    module_ids.iter().any(|mid| !mods_with_ov.contains(mid))
 }
 
 /// Serialize a list of `AssignmentOverride` rows with `include_names: true` plus optional
@@ -474,7 +494,9 @@ async fn build_assignment_date_details_response(
         return Err(Fallback("date_details blueprint child course"));
     }
 
-    let all_ovs = store::all_active_overrides_for_assignment(pool, asg_id).await?;
+    let module_ids = store::assignment_context_module_ids(pool, asg_id).await?;
+    let all_ovs =
+        store::active_overrides_for_object_with_modules(pool, "assignment_id", asg_id, &module_ids).await?;
     let page = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
     let page_ovs = page.slice(&all_ovs);
     let link = page.link_header(route_url, &call.params);
@@ -525,7 +547,7 @@ async fn build_assignment_date_details_response(
     hash.insert("only_visible_to_overrides".into(), asg.only_visible_to_overrides.into());
     hash.insert(
         "visible_to_everyone".into(),
-        compute_visible_to_everyone(asg.only_visible_to_overrides, &all_ovs).into(),
+        compute_visible_to_everyone(asg.only_visible_to_overrides, false, &module_ids, &all_ovs).into(),
     );
     let gc_id = asg.group_category_id.or(extra_group_category_id);
     hash.insert("group_category_id".into(), gc_id.map_or(Value::Null, Value::from));
@@ -565,7 +587,7 @@ async fn build_assignment_date_details_response(
             pr_obj.insert("only_visible_to_overrides".into(), pr_sub.only_visible_to_overrides.into());
             pr_obj.insert(
                 "visible_to_everyone".into(),
-                compute_visible_to_everyone(pr_sub.only_visible_to_overrides, &pr_all_ovs).into(),
+                compute_visible_to_everyone(pr_sub.only_visible_to_overrides, false, &[], &pr_all_ovs).into(),
             );
             if !exclude_pr_overrides {
                 let pr_ov_json = render_date_details_overrides(
@@ -688,7 +710,9 @@ async fn show_page_action(
         return Err(Fallback("date_details blueprint child course"));
     }
 
-    let all_ovs = store::active_overrides_for_object(pool, "wiki_page_id", page.id, "WikiPage").await?;
+    let module_ids = store::context_module_ids_for_content(pool, "WikiPage", page.id).await?;
+    let all_ovs =
+        store::active_overrides_for_object_with_modules(pool, "wiki_page_id", page.id, &module_ids).await?;
     let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
     let page_ovs = pager.slice(&all_ovs);
     let link = pager.link_header(&route, &call.params);
@@ -721,7 +745,7 @@ async fn show_page_action(
     hash.insert("only_visible_to_overrides".into(), page.only_visible_to_overrides.into());
     hash.insert(
         "visible_to_everyone".into(),
-        compute_visible_to_everyone(page.only_visible_to_overrides, &all_ovs).into(),
+        compute_visible_to_everyone(page.only_visible_to_overrides, false, &module_ids, &all_ovs).into(),
     );
     hash.insert("graded".into(), false.into());
     if let Some(raw_rest) = store::master_course_child_restrictions_raw(pool, "WikiPage", page.id).await? {
@@ -802,7 +826,9 @@ async fn show_discussion_action(
     if store::course_is_blueprint_child(pool, course.id).await? {
         return Err(Fallback("date_details blueprint child course"));
     }
-    let all_ovs = store::active_overrides_for_object(pool, "discussion_topic_id", topic.id, "DiscussionTopic").await?;
+    let module_ids = store::context_module_ids_for_content(pool, "DiscussionTopic", topic.id).await?;
+    let all_ovs =
+        store::active_overrides_for_object_with_modules(pool, "discussion_topic_id", topic.id, &module_ids).await?;
     let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
     let page_ovs = pager.slice(&all_ovs);
     let link = pager.link_header(&route, &call.params);
@@ -858,7 +884,13 @@ async fn show_discussion_action(
     hash.insert("only_visible_to_overrides".into(), topic.only_visible_to_overrides.into());
     hash.insert(
         "visible_to_everyone".into(),
-        compute_visible_to_everyone(topic.only_visible_to_overrides, &all_ovs).into(),
+        compute_visible_to_everyone(
+            topic.only_visible_to_overrides,
+            topic.is_section_specific,
+            &module_ids,
+            &all_ovs,
+        )
+        .into(),
     );
     hash.insert(
         "group_category_id".into(),
@@ -924,7 +956,9 @@ async fn show_quiz_action(
     }
 
     let route = format!("{}/api/v1/courses/{}/quizzes/{}/date_details", call.origin, course.id, quiz.id);
-    let all_ovs = store::active_overrides_for_object(pool, "quiz_id", quiz.id, "Quizzes::Quiz").await?;
+    let module_ids = store::context_module_ids_for_content(pool, "Quizzes::Quiz", quiz.id).await?;
+    let all_ovs =
+        store::active_overrides_for_object_with_modules(pool, "quiz_id", quiz.id, &module_ids).await?;
     let pager = Page::from_params(&call.params, all_ovs.len()).ok_or(Fallback("date_details invalid page"))?;
     let page_ovs = pager.slice(&all_ovs);
     let link = pager.link_header(&route, &call.params);
@@ -958,7 +992,7 @@ async fn show_quiz_action(
     hash.insert("only_visible_to_overrides".into(), quiz.only_visible_to_overrides.into());
     hash.insert(
         "visible_to_everyone".into(),
-        compute_visible_to_everyone(quiz.only_visible_to_overrides, &all_ovs).into(),
+        compute_visible_to_everyone(quiz.only_visible_to_overrides, false, &module_ids, &all_ovs).into(),
     );
     let gc_id = if let Some(aid) = quiz.assignment_id {
         store::find_active_assignment_meta(pool, course.id, aid)
