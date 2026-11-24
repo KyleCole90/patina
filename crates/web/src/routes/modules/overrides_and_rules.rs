@@ -14,7 +14,7 @@ use serde_json::{Map, Value, json};
 
 use super::{
     ModPerm, Outcome, accept_language, bad_request_err, bad_request_msg, check_english,
-    find_course, parse_id, require_user, ruby_array, unauthorized,
+    find_course, no_content, parse_id, require_user, ruby_array, unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -273,65 +273,268 @@ async fn overrides_bulk_update_action(
     }
 
     // Validate overrides array shape if present
-    if let Some(val) = call.params.value("overrides") {
-        let Param::List(items) = val else {
-            return Ok(bad_request_err(&call, "List of overrides required"));
+    let allow_tags = perm
+        .ask(|p| {
+            let acc = AccountId(course.account_id);
+            p.inherited_setting(acc, "allow_assign_to_differentiation_tags", false)
+                .0
+        })
+        .await?;
+    let items: &[Param] = match call.params.value("overrides") {
+        None | Some(Param::Null) => &[],
+        Some(Param::List(list)) => list.as_slice(),
+        Some(_) => return Ok(bad_request_err(&call, "List of overrides required")),
+    };
+    for ov in items {
+        let has_group = ov.get("group_id").is_some_and(param_present);
+        let has_sec = ov.get("course_section_id").is_some_and(param_present);
+        let has_studs = ov.get("student_ids").is_some_and(param_present);
+        let has_id = ov.get("id").is_some_and(param_present);
+        if allow_tags && has_group {
+            if has_studs && has_sec {
+                return Ok(bad_request_err(
+                    &call,
+                    "cannot provide group_id, course_section_id, and student_ids on the same override",
+                ));
+            } else if has_sec {
+                return Ok(bad_request_err(
+                    &call,
+                    "cannot provide group_id and course_section_id on the same override",
+                ));
+            } else if has_studs {
+                return Ok(bad_request_err(
+                    &call,
+                    "cannot provide group_id and student_ids on the same override",
+                ));
+            }
+        } else if has_group {
+            return Ok(bad_request_err(
+                &call,
+                "group_id is not allowed as an override",
+            ));
+        }
+        let any_req = has_id || has_studs || has_sec || (allow_tags && has_group);
+        if !any_req {
+            let msg = if allow_tags {
+                "id, student_ids, course_section_id, or group_id required with each override"
+            } else {
+                "id, student_ids, or course_section_id required with each override"
+            };
+            return Ok(bad_request_err(&call, msg));
+        }
+        if has_sec && has_studs {
+            return Ok(bad_request_err(
+                &call,
+                "cannot provide course_section_id and student_ids on the same override",
+            ));
+        }
+    }
+
+    let (asg_ids, auditable_ids, has_subs) =
+        mdb::module_assignment_ids_for_slm(pool, module_id).await?;
+    if call.ctx.app.test_mode && !asg_ids.is_empty() {
+        return Err(Fallback(
+            "module_assignment_overrides bulk_update test_mode sync SLM",
+        ));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let course_gid = default_shard * 10_000_000_000_000 + course.id;
+
+    let mut update_ids = Vec::new();
+    for ov in items {
+        if let Some(id_val) = ov.get("id").filter(|v| param_present(v)) {
+            let raw = param_as_str(id_val)
+                .ok_or(Fallback("module_assignment_overrides non-scalar id"))?;
+            update_ids.push(parse_id(&raw, "non-numeric override id")?);
+        }
+    }
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let existing_ids = mdb::module_active_override_ids(&mut tx, module_id).await?;
+    let to_delete: Vec<i64> = existing_ids
+        .into_iter()
+        .filter(|id| !update_ids.contains(id))
+        .collect();
+    mdb::delete_module_overrides(&mut tx, module_id, &to_delete, now).await?;
+
+    for ov in items {
+        let opt_title = ov
+            .get("title")
+            .filter(|v| param_present(v))
+            .and_then(param_as_str);
+        let opt_sec = match ov.get("course_section_id").filter(|v| param_present(v)) {
+            Some(v) => {
+                let raw = param_as_str(v).ok_or(Fallback("non-scalar course_section_id"))?;
+                Some(parse_id(&raw, "non-numeric course_section_id")?)
+            }
+            None => None,
         };
-        let allow_tags = perm
-            .ask(|p| {
-                let acc = AccountId(course.account_id);
-                p.inherited_setting(acc, "allow_assign_to_differentiation_tags", false)
-                    .0
-            })
-            .await?;
-        for ov in items {
-            let has_group = ov.get("group_id").is_some_and(param_present);
-            let has_sec = ov.get("course_section_id").is_some_and(param_present);
-            let has_studs = ov.get("student_ids").is_some_and(param_present);
-            let has_id = ov.get("id").is_some_and(param_present);
-            if allow_tags && has_group {
-                if has_studs && has_sec {
-                    return Ok(bad_request_err(
-                        &call,
-                        "cannot provide group_id, course_section_id, and student_ids on the same override",
-                    ));
-                } else if has_sec {
-                    return Ok(bad_request_err(
-                        &call,
-                        "cannot provide group_id and course_section_id on the same override",
-                    ));
-                } else if has_studs {
-                    return Ok(bad_request_err(
-                        &call,
-                        "cannot provide group_id and student_ids on the same override",
-                    ));
+        let opt_group = match ov.get("group_id").filter(|v| param_present(v)) {
+            Some(v) if allow_tags => {
+                let raw = param_as_str(v).ok_or(Fallback("non-scalar group_id"))?;
+                Some(parse_id(&raw, "non-numeric group_id")?)
+            }
+            _ => None,
+        };
+        let opt_students: Option<Vec<i64>> =
+            match ov.get("student_ids").filter(|v| param_present(v)) {
+                Some(Param::List(arr)) => {
+                    let mut out = Vec::with_capacity(arr.len());
+                    for s in arr {
+                        let raw = param_as_str(s).ok_or(Fallback("non-scalar student_id"))?;
+                        out.push(parse_id(&raw, "non-numeric student_id")?);
+                    }
+                    Some(uniq_i64(out))
                 }
-            } else if has_group {
-                return Ok(bad_request_err(
-                    &call,
-                    "group_id is not allowed as an override",
-                ));
-            }
-            let any_req = has_id || has_studs || has_sec || (allow_tags && has_group);
-            if !any_req {
-                let msg = if allow_tags {
-                    "id, student_ids, course_section_id, or group_id required with each override"
-                } else {
-                    "id, student_ids, or course_section_id required with each override"
+                Some(_) => return Err(Fallback("non-list student_ids")),
+                None => None,
+            };
+
+        if let Some(id_val) = ov.get("id").filter(|v| param_present(v)) {
+            let oid = parse_id(
+                &param_as_str(id_val).ok_or(Fallback("non-scalar override id"))?,
+                "non-numeric override id",
+            )?;
+            let Some((_, cur_set_type, cur_set_id, cur_title)) =
+                mdb::find_active_module_override(&mut tx, module_id, oid).await?
+            else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            let mut new_set_type = cur_set_type.unwrap_or_else(|| "ADHOC".into());
+            let mut new_set_id = cur_set_id;
+            let mut new_title = opt_title.unwrap_or(cur_title);
+
+            if let Some(sec_id) = opt_sec {
+                if new_set_type == "ADHOC" {
+                    mdb::clear_override_students(&mut tx, oid).await?;
+                }
+                let Some(sec_name) = mdb::course_section_name(&mut tx, course.id, sec_id).await?
+                else {
+                    return Ok(call.error(ApiError::NotFound));
                 };
-                return Ok(bad_request_err(&call, msg));
+                new_set_type = "CourseSection".into();
+                new_set_id = Some(sec_id);
+                new_title = sec_name;
+            } else if let Some(gid) = opt_group {
+                let Some(gname) = mdb::non_collab_group_name(&mut tx, course.id, gid).await? else {
+                    return Err(Fallback("module_assignment_overrides missing group"));
+                };
+                if new_set_type == "ADHOC" {
+                    mdb::clear_override_students(&mut tx, oid).await?;
+                }
+                new_set_type = "Group".into();
+                new_set_id = Some(gid);
+                new_title = gname;
+            } else if let Some(sids) = opt_students {
+                let valid = mdb::course_student_ids_in(&mut tx, course.id, &sids).await?;
+                new_set_type = "ADHOC".into();
+                new_set_id = None;
+                mdb::sync_module_override_students(
+                    &mut tx,
+                    module_id,
+                    oid,
+                    course.root_account_id,
+                    &valid,
+                    now,
+                )
+                .await?;
             }
-            if has_sec && has_studs {
-                return Ok(bad_request_err(
-                    &call,
-                    "cannot provide course_section_id and student_ids on the same override",
-                ));
+            mdb::update_module_override_row(
+                &mut tx,
+                oid,
+                &new_set_type,
+                new_set_id,
+                &new_title,
+                now,
+            )
+            .await?;
+        } else {
+            // Create new override
+            if let Some(sec_id) = opt_sec {
+                let Some(sec_name) = mdb::course_section_name(&mut tx, course.id, sec_id).await?
+                else {
+                    return Ok(call.error(ApiError::NotFound));
+                };
+                mdb::insert_module_override_row(
+                    &mut tx,
+                    module_id,
+                    course.root_account_id,
+                    "CourseSection",
+                    Some(sec_id),
+                    &sec_name,
+                    now,
+                )
+                .await?;
+            } else if let Some(gid) = opt_group {
+                let Some(gname) = mdb::non_collab_group_name(&mut tx, course.id, gid).await? else {
+                    return Err(Fallback("module_assignment_overrides missing group"));
+                };
+                mdb::insert_module_override_row(
+                    &mut tx,
+                    module_id,
+                    course.root_account_id,
+                    "Group",
+                    Some(gid),
+                    &gname,
+                    now,
+                )
+                .await?;
+            } else if let Some(sids) = opt_students {
+                let valid = mdb::course_student_ids_in(&mut tx, course.id, &sids).await?;
+                let title = opt_title.unwrap_or_else(|| match valid.len() {
+                    0 => "No Title".into(),
+                    1 => "1 student".into(),
+                    n => format!("{n} students"),
+                });
+                let new_oid = mdb::insert_module_override_row(
+                    &mut tx,
+                    module_id,
+                    course.root_account_id,
+                    "ADHOC",
+                    None,
+                    &title,
+                    now,
+                )
+                .await?;
+                mdb::sync_module_override_students(
+                    &mut tx,
+                    module_id,
+                    new_oid,
+                    course.root_account_id,
+                    &valid,
+                    now,
+                )
+                .await?;
             }
         }
     }
 
-    // Calls `@context_module.update_assignment_submissions` (SubmissionLifecycleManager)
-    Err(Fallback("module_assignment_overrides bulk_update SubmissionLifecycleManager"))
+    mdb::touch_course_conn(&mut tx, course.id, now).await?;
+    if !asg_ids.is_empty() && !call.ctx.app.test_mode {
+        let (slm_job, slm_opts) = canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
+            course.id,
+            course_gid,
+            asg_ids,
+            auditable_ids,
+            true,
+            me,
+            "rust:module_assignment_overrides#bulk_update",
+            has_subs,
+            shard_opt,
+        );
+        canvas_jobs::ruby::enqueue(&mut tx, &slm_job, &slm_opts, now)
+            .await
+            .map_err(|_| Fallback("module_assignment_overrides SLM enqueue"))?;
+    }
+    tx.commit().await?;
+    Ok(no_content())
+}
+
+fn param_as_str(v: &Param) -> Option<String> {
+    v.text().map(str::to_string)
 }
 
 fn param_present(v: &Param) -> bool {

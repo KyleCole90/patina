@@ -167,10 +167,27 @@ masg = master_course.assignments.create!(title: "Master Asg", workflow_state: "p
 mt_asg = mm1.add_item(type: "assignment", id: masg.id)
 tmpl.create_content_tag_for!(masg, restrictions: { content: true, points: false })
 
+# Extra disposable modules/items for write parity (relock, destroy, batch_update, overrides)
+m_relock = course.context_modules.create!(name: "Relock Mod", position: 4, workflow_state: "unpublished")
+m_del_api_rails = course.context_modules.create!(name: "Del API R", position: 5, workflow_state: "unpublished")
+m_del_api_rust = course.context_modules.create!(name: "Del API U", position: 6, workflow_state: "unpublished")
+m_del_web_rails = course.context_modules.create!(name: "Del Web R", position: 7, workflow_state: "unpublished")
+m_del_web_rust = course.context_modules.create!(name: "Del Web U", position: 8, workflow_state: "unpublished")
+m_batch_rails = course.context_modules.create!(name: "Batch R", position: 9, workflow_state: "unpublished")
+m_batch_rust = course.context_modules.create!(name: "Batch U", position: 10, workflow_state: "unpublished")
+m_ov_rails = course.context_modules.create!(name: "Ov Mod R", position: 11, workflow_state: "unpublished")
+m_ov_rust = course.context_modules.create!(name: "Ov Mod U", position: 12, workflow_state: "unpublished")
+t_del_api_rails = m1.add_item(type: "sub_header", title: "Temp Del API R")
+t_del_api_rust = m1.add_item(type: "sub_header", title: "Temp Del API U")
+t_del_web_rails = m1.add_item(type: "sub_header", title: "Temp Del Web R")
+t_del_web_rust = m1.add_item(type: "sub_header", title: "Temp Del Web U")
+
 puts({
   course: course.id,
   public_course: public_course.id,
   master_course: master_course.id,
+  sec1_id: sec1.id,
+  sec2_id: sec2.id,
   teacher_id: teacher.id,
   teacher_pid: teacher_pid,
   teacher_tok: teacher_tok,
@@ -189,6 +206,15 @@ puts({
   m1: m1.id,
   m2: m2.id,
   m3: m3.id,
+  m_relock: m_relock.id,
+  m_del_api_rails: m_del_api_rails.id,
+  m_del_api_rust: m_del_api_rust.id,
+  m_del_web_rails: m_del_web_rails.id,
+  m_del_web_rust: m_del_web_rust.id,
+  m_batch_rails: m_batch_rails.id,
+  m_batch_rust: m_batch_rust.id,
+  m_ov_rails: m_ov_rails.id,
+  m_ov_rust: m_ov_rust.id,
   pm1: pm1.id,
   t_sub: t_sub.id,
   t_asg1: t_asg1.id,
@@ -203,6 +229,10 @@ puts({
   t_quiz1: t_quiz1.id,
   t2_url: t2_url.id,
   t3_url: t3_url.id,
+  t_del_api_rails: t_del_api_rails.id,
+  t_del_api_rust: t_del_api_rust.id,
+  t_del_web_rails: t_del_web_rails.id,
+  t_del_web_rust: t_del_web_rust.id,
   asg1: asg1.id,
   wp1_url: wp1.url,
   att1: att1.id,

@@ -439,14 +439,9 @@ pub(crate) fn no_content() -> Response {
 }
 
 pub(crate) fn redirect_302(loc: &str, web_headers: bool) -> Result<Response, Fallback> {
-    let hv = HeaderValue::from_str(loc).map_err(|_| Fallback("invalid redirect header"))?;
-    let mut res = StatusCode::FOUND.into_response();
+    let _ = HeaderValue::from_str(loc).map_err(|_| Fallback("invalid redirect header"))?;
+    let mut res = crate::redirect::found(loc);
     let h = res.headers_mut();
-    h.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("text/html; charset=utf-8"),
-    );
-    h.insert(header::LOCATION, hv);
     if web_headers {
         h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));

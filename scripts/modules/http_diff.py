@@ -102,6 +102,8 @@ read_cases.extend([
     ("GET", f"/api/v1/courses/{c}/modules/{m3}", "student1", "session"),
     ("GET", f"/api/v1/courses/{c}/modules/999999", "teacher", "session"),
     ("GET", f"/api/v1/courses/{c}/modules/{m1}?include[]=items", "student1", "session"),
+    ("GET", f"/api/v1/courses/{c}/modules", "teacher", "token"),
+    ("GET", f"/api/v1/courses/{c}/modules", "student1", "token"),
 ])
 
 # 8. context_module_items_api#index & #show (71 + 16 reqs)
@@ -234,7 +236,7 @@ def norm_dynamic(obj):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if k in ("id", "position", "created_at", "updated_at", "lock_version", "evaluated_at"):
+            if k in ("id", "position", "created_at", "updated_at", "lock_version", "evaluated_at", "delayed_job_id"):
                 out[k] = "<NORM>"
             elif k == "items_url" and isinstance(v, str):
                 out[k] = "/api/v1/courses/<C>/modules/<M>/items"
@@ -292,6 +294,89 @@ if a[0] == b[0] == 200 and a[2] == b[2]:
 else:
     write_diffs += 1
     print(f"WRITE DIFF delete rule: rails=({a[0]}, {a[2]}) rust=({b[0]}, {b[2]})")
+
+# relock module (teacher 200 + student1 refused)
+for who in ["student1", "teacher"]:
+    a = send(rails, "PUT", f"/api/v1/courses/{c}/modules/{s['m_relock']}/relock", who, "session")
+    b = send(rust, "PUT", f"/api/v1/courses/{c}/modules/{s['m_relock']}/relock", who, "session")
+    if a[0] == b[0] and norm_dynamic(json.loads(a[2])) == norm_dynamic(json.loads(b[2])):
+        write_same += 1
+    else:
+        write_diffs += 1
+        print(f"WRITE DIFF relock who={who}: rails=({a[0]}, {a[2][:300]}) rust=({b[0]}, {b[2][:300]})")
+
+# destroy module via API & web (plus student1 refused)
+a = send(rails, "DELETE", f"/api/v1/courses/{c}/modules/{s['m_del_api_rails']}", "student1", "session")
+b = send(rust, "DELETE", f"/api/v1/courses/{c}/modules/{s['m_del_api_rust']}", "student1", "session")
+if a[0] == b[0] and a[2] == b[2]:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF destroy mod student1: rails={a[0]} rust={b[0]}")
+
+for label, p_rails, p_rust, extra in [
+    ("api_destroy_mod", f"/api/v1/courses/{c}/modules/{s['m_del_api_rails']}", f"/api/v1/courses/{c}/modules/{s['m_del_api_rust']}", None),
+    ("web_destroy_mod", f"/courses/{c}/modules/{s['m_del_web_rails']}", f"/courses/{c}/modules/{s['m_del_web_rust']}", {"Accept": "application/json"}),
+    ("api_destroy_item", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_del_api_rails']}", f"/api/v1/courses/{c}/modules/{m1}/items/{s['t_del_api_rust']}", None),
+    ("web_remove_item", f"/courses/{c}/modules/items/{s['t_del_web_rails']}", f"/courses/{c}/modules/items/{s['t_del_web_rust']}", {"Accept": "application/json"}),
+]:
+    a = send(rails, "DELETE", p_rails, "teacher", "session", extra=extra)
+    b = send(rust, "DELETE", p_rust, "teacher", "session", extra=extra)
+    ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+    for d in (ja, jb):
+        if isinstance(d, dict):
+            for k in ("name", "title", "deleted_at", "html_url", "url"):
+                if k in d:
+                    d[k] = "<NORM>"
+            for inner_k in ("context_module", "content_tag"):
+                if isinstance(d.get(inner_k), dict):
+                    for k in ("name", "title", "deleted_at"):
+                        if k in d[inner_k]:
+                            d[inner_k][k] = "<NORM>"
+    if a[0] == b[0] == 200 and ja == jb:
+        write_same += 1
+    else:
+        write_diffs += 1
+        print(f"WRITE DIFF {label}: rails=({a[0]}, {ja}) rust=({b[0]}, {jb})")
+
+# batch_update sync publish + async=true Progress
+a = send(rails, "PUT", f"/api/v1/courses/{c}/modules", "teacher", "session",
+         body=json.dumps({"event": "publish", "skip_content_tags": True, "module_ids": [s["m_batch_rails"]]}),
+         content_type="application/json")
+b = send(rust, "PUT", f"/api/v1/courses/{c}/modules", "teacher", "session",
+         body=json.dumps({"event": "publish", "skip_content_tags": True, "module_ids": [s["m_batch_rust"]]}),
+         content_type="application/json")
+if a[0] == b[0] == 200 and json.loads(a[2]).get("progress") is None and json.loads(b[2]).get("progress") is None \
+        and json.loads(a[2]).get("completed") == [s["m_batch_rails"]] and json.loads(b[2]).get("completed") == [s["m_batch_rust"]]:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF batch_update sync: rails=({a[0]}, {a[2]}) rust=({b[0]}, {b[2]})")
+
+a = send(rails, "PUT", f"/api/v1/courses/{c}/modules", "teacher", "session",
+         body=json.dumps({"event": "unpublish", "async": True, "module_ids": [s["m_batch_rails"]]}),
+         content_type="application/json")
+b = send(rust, "PUT", f"/api/v1/courses/{c}/modules", "teacher", "session",
+         body=json.dumps({"event": "unpublish", "async": True, "module_ids": [s["m_batch_rust"]]}),
+         content_type="application/json")
+ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+if a[0] == b[0] == 200 and ja == jb:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF batch_update async: rails=({a[0]}, {ja}) rust=({b[0]}, {jb})")
+
+# module_assignment_overrides#bulk_update (returns 204 No Content)
+ov_body = json.dumps({"overrides": [{"course_section_id": s["sec1_id"]}, {"student_ids": [s["student2_id"]]}]})
+a = send(rails, "PUT", f"/api/v1/courses/{c}/modules/{s['m_ov_rails']}/assignment_overrides", "teacher", "session",
+         body=ov_body, content_type="application/json")
+b = send(rust, "PUT", f"/api/v1/courses/{c}/modules/{s['m_ov_rust']}/assignment_overrides", "teacher", "session",
+         body=ov_body, content_type="application/json")
+if a[0] == b[0] == 204 and a[2] == b[2]:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF overrides bulk_update: rails=({a[0]}, {a[2]!r}) rust=({b[0]}, {b[2]!r})")
 
 print(f"reads: {same} same, {diffs} differ | writes: {write_same} same, {write_diffs} differ")
 sys.exit(1 if (diffs or write_diffs) else 0)

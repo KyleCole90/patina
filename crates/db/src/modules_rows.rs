@@ -2193,3 +2193,655 @@ pub async fn soft_delete_conditional_release_rule(
     .await?;
     Ok(())
 }
+
+/// `AssetUserAccess.log` upsert (`log_api_asset_access`).
+#[allow(clippy::too_many_arguments)]
+pub async fn log_asset_access(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    display_name: Option<&str>,
+    membership_type: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
+        "SELECT id, view_score FROM public.asset_user_accesses \
+         WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(asset_code)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some((id, view_score)) = existing {
+        sqlx::query(
+            "UPDATE public.asset_user_accesses \
+             SET view_score = $2, last_access = $3, updated_at = $3, \
+                 membership_type = COALESCE(membership_type, $4) \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(view_score.unwrap_or(0.0) + 1.0)
+        .bind(now)
+        .bind(membership_type)
+        .execute(pool)
+        .await
+        .map(drop)
+    } else {
+        sqlx::query(
+            "INSERT INTO public.asset_user_accesses \
+             (asset_code, asset_group_code, user_id, context_id, context_type, \
+              last_access, created_at, updated_at, asset_category, view_score, \
+              action_level, display_name, membership_type, root_account_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9, $10)",
+        )
+        .bind(asset_code)
+        .bind(asset_group_code)
+        .bind(user_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(now)
+        .bind(asset_category)
+        .bind(display_name)
+        .bind(membership_type)
+        .bind(root_account_id)
+        .execute(pool)
+        .await
+        .map(drop)
+    }
+}
+
+pub async fn user_course_membership_type(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT type FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND workflow_state IN ('active', 'completed', 'invited', 'creation_pending') \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map(|o| o.flatten())
+}
+
+/// Returns `(assignment_ids, auditable_assignment_ids, has_sub_assignments)` for `ContextModule#current_items_with_assignment`.
+pub async fn module_assignment_ids_for_slm(
+    pool: &PgPool,
+    module_id: i64,
+) -> Result<(Vec<i64>, Vec<i64>, bool), sqlx::Error> {
+    let direct: Vec<i64> = sqlx::query_scalar(
+        "SELECT a.id FROM public.assignments a \
+         WHERE a.workflow_state <> 'deleted' \
+           AND a.id IN ( \
+             SELECT content_id FROM public.content_tags \
+             WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND content_type = 'Assignment' AND content_id IS NOT NULL \
+           )",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await?;
+
+    let from_disc: Vec<i64> = sqlx::query_scalar(
+        "SELECT a.id FROM public.assignments a \
+         WHERE a.workflow_state <> 'deleted' \
+           AND a.id IN ( \
+             SELECT dt.assignment_id FROM public.discussion_topics dt \
+             WHERE dt.workflow_state <> 'deleted' AND dt.assignment_id IS NOT NULL \
+               AND dt.id IN ( \
+                 SELECT content_id FROM public.content_tags \
+                 WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND content_type = 'DiscussionTopic' AND content_id IS NOT NULL \
+               ) \
+           )",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await?;
+
+    let from_quiz: Vec<i64> = sqlx::query_scalar(
+        "SELECT a.id FROM public.assignments a \
+         WHERE a.workflow_state <> 'deleted' \
+           AND a.id IN ( \
+             SELECT q.assignment_id FROM public.quizzes q \
+             WHERE q.workflow_state <> 'deleted' AND q.assignment_id IS NOT NULL \
+               AND q.id IN ( \
+                 SELECT content_id FROM public.content_tags \
+                 WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND content_type = 'Quizzes::Quiz' AND content_id IS NOT NULL \
+               ) \
+           )",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await?;
+
+    let all_ids = uniq_i64(direct.into_iter().chain(from_disc).chain(from_quiz));
+    if all_ids.is_empty() {
+        return Ok((vec![], vec![], false));
+    }
+    let auditable: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.assignments \
+         WHERE id = ANY($1) AND workflow_state = 'published' AND grading_type <> 'not_graded'",
+    )
+    .bind(&all_ids)
+    .fetch_all(pool)
+    .await?;
+    let has_subs: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.assignments WHERE id = ANY($1) AND has_sub_assignments = TRUE)",
+    )
+    .bind(&all_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok((all_ids, auditable, has_subs))
+}
+
+pub async fn module_has_active_overrides(
+    pool: &PgPool,
+    module_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.assignment_overrides WHERE context_module_id = $1 AND workflow_state = 'active')",
+    )
+    .bind(module_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn module_has_unlocked_progressions(
+    pool: &PgPool,
+    module_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    if module_ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+            SELECT 1 FROM public.context_module_progressions \
+            WHERE context_module_id = ANY($1) AND workflow_state <> 'locked' \
+         )",
+    )
+    .bind(module_ids)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn relock_module_progressions(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+) -> Result<u64, sqlx::Error> {
+    let res = sqlx::query(
+        "UPDATE public.context_module_progressions \
+         SET workflow_state = 'locked', lock_version = lock_version + 1, current = FALSE \
+         WHERE context_module_id = $1 AND workflow_state <> 'locked'",
+    )
+    .bind(module_id)
+    .execute(conn)
+    .await?;
+    Ok(res.rows_affected())
+}
+
+pub async fn soft_delete_context_module(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<ContextModuleRow, sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.content_tags \
+         SET workflow_state = 'deleted', updated_at = $2 \
+         WHERE context_module_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(module_id)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+
+    let row: ContextModuleRow = sqlx::query_as(
+        "UPDATE public.context_modules \
+         SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
+         WHERE id = $1 \
+         RETURNING id, context_id, context_type, name, position, prerequisites, \
+                   completion_requirements, created_at, updated_at, workflow_state, deleted_at, \
+                   unlock_at, require_sequential_progress, completion_events, requirement_count, \
+                   root_account_id",
+    )
+    .bind(module_id)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(course_id)
+        .execute(&mut *conn)
+        .await?;
+
+    Ok(row)
+}
+
+pub async fn downstream_modules(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    position: i32,
+) -> Result<Vec<ContextModuleRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, name, position, prerequisites, \
+                completion_requirements, created_at, updated_at, workflow_state, deleted_at, \
+                unlock_at, require_sequential_progress, completion_events, requirement_count, \
+                root_account_id \
+         FROM public.context_modules \
+         WHERE context_type = 'Course' AND context_id = $1 \
+           AND workflow_state <> 'deleted' AND COALESCE(position, 0) > $2 \
+         ORDER BY position ASC, id ASC",
+    )
+    .bind(course_id)
+    .bind(position)
+    .fetch_all(conn)
+    .await
+}
+
+pub async fn update_module_prerequisites_yaml(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+    prereqs_yaml: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.context_modules SET prerequisites = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(module_id)
+    .bind(prereqs_yaml)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn update_module_workflow_state(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+    state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.context_modules SET workflow_state = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(module_id)
+    .bind(state)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn touch_course_conn(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+        .bind(now)
+        .bind(course_id)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+pub async fn module_non_deleted_tags(
+    pool: &PgPool,
+    module_id: i64,
+) -> Result<Vec<ContentTagRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, content_id, content_type, context_id, context_type, title, tag, url, \
+                created_at, updated_at, comments, tag_type, context_module_id, position, indent, \
+                learning_outcome_id, context_code, workflow_state, associated_asset_id, \
+                associated_asset_type, new_tab, link_settings::text AS link_settings, \
+                root_account_id, external_data::text AS external_data \
+         FROM public.content_tags \
+         WHERE context_module_id = $1 AND workflow_state <> 'deleted' \
+         ORDER BY position ASC, id ASC",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn update_tag_workflow_state(
+    conn: &mut sqlx::PgConnection,
+    tag_id: i64,
+    state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.content_tags SET workflow_state = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(tag_id)
+    .bind(state)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn soft_delete_content_tag(
+    conn: &mut sqlx::PgConnection,
+    tag_id: i64,
+    now: NaiveDateTime,
+) -> Result<ContentTagRow, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.content_tags \
+         SET workflow_state = 'deleted', updated_at = $2 \
+         WHERE id = $1 \
+         RETURNING id, content_id, content_type, context_id, context_type, title, tag, url, \
+                   created_at, updated_at, comments, tag_type, context_module_id, position, indent, \
+                   learning_outcome_id, context_code, workflow_state, associated_asset_id, \
+                   associated_asset_type, new_tab, link_settings::text AS link_settings, \
+                   root_account_id, external_data::text AS external_data",
+    )
+    .bind(tag_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn update_module_completion_requirements(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+    reqs_yaml: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if let Some(yaml) = reqs_yaml {
+        sqlx::query(
+            "UPDATE public.context_modules SET completion_requirements = $2, updated_at = $3 WHERE id = $1",
+        )
+        .bind(module_id)
+        .bind(yaml)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+    } else {
+        sqlx::query("UPDATE public.context_modules SET updated_at = $2 WHERE id = $1")
+            .bind(module_id)
+            .bind(now)
+            .execute(conn)
+            .await
+            .map(drop)
+    }
+}
+
+/// Returns `(assignment_id, auditable, checkpoints_parent)` for a tag's assignment if any.
+pub async fn tag_assignment_info_for_slm(
+    pool: &PgPool,
+    tag: &ContentTagRow,
+) -> Result<Option<(i64, bool, bool)>, sqlx::Error> {
+    let Some(cid) = tag.content_id else {
+        return Ok(None);
+    };
+    let aid: Option<i64> = match tag.content_type_str() {
+        "Assignment" => Some(cid),
+        "DiscussionTopic" => sqlx::query_scalar(
+            "SELECT assignment_id FROM public.discussion_topics WHERE id = $1 AND workflow_state <> 'deleted'",
+        )
+        .bind(cid)
+        .fetch_optional(pool)
+        .await?
+        .flatten(),
+        "Quizzes::Quiz" => sqlx::query_scalar(
+            "SELECT assignment_id FROM public.quizzes WHERE id = $1 AND workflow_state <> 'deleted'",
+        )
+        .bind(cid)
+        .fetch_optional(pool)
+        .await?
+        .flatten(),
+        _ => None,
+    };
+    let Some(aid) = aid else {
+        return Ok(None);
+    };
+    let row: Option<(String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT workflow_state, grading_type, has_sub_assignments \
+         FROM public.assignments WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(aid)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(ws, gt, subs)| {
+        let auditable = ws == "published" && gt.as_deref() != Some("not_graded");
+        (aid, auditable, subs)
+    }))
+}
+
+pub async fn module_active_override_ids(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.assignment_overrides \
+         WHERE context_module_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(module_id)
+    .fetch_all(conn)
+    .await
+}
+
+pub async fn delete_module_overrides(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+    override_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if override_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "DELETE FROM public.assignment_override_students \
+         WHERE context_module_id = $1 AND assignment_override_id = ANY($2)",
+    )
+    .bind(module_id)
+    .bind(override_ids)
+    .execute(&mut *conn)
+    .await?;
+
+    sqlx::query(
+        "UPDATE public.assignment_overrides \
+         SET workflow_state = 'deleted', updated_at = $3 \
+         WHERE context_module_id = $1 AND id = ANY($2) AND workflow_state = 'active'",
+    )
+    .bind(module_id)
+    .bind(override_ids)
+    .bind(now)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn course_section_name(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    section_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT name FROM public.course_sections \
+         WHERE course_id = $1 AND id = $2 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(section_id)
+    .fetch_optional(conn)
+    .await
+    .map(|o| o.flatten())
+}
+
+pub async fn non_collab_group_name(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    group_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT name FROM public.groups \
+         WHERE context_type = 'Course' AND context_id = $1 AND id = $2 \
+           AND workflow_state <> 'deleted' AND non_collaborative = TRUE",
+    )
+    .bind(course_id)
+    .bind(group_id)
+    .fetch_optional(conn)
+    .await
+    .map(|o| o.flatten())
+}
+
+pub async fn course_student_ids_in(
+    conn: &mut sqlx::PgConnection,
+    course_id: i64,
+    candidate_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if candidate_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = ANY($2) \
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed')",
+    )
+    .bind(course_id)
+    .bind(candidate_ids)
+    .fetch_all(conn)
+    .await
+}
+
+pub async fn find_active_module_override(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+    override_id: i64,
+) -> Result<Option<(i64, Option<String>, Option<i64>, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, set_type, set_id, title FROM public.assignment_overrides \
+         WHERE context_module_id = $1 AND id = $2 AND workflow_state = 'active'",
+    )
+    .bind(module_id)
+    .bind(override_id)
+    .fetch_optional(conn)
+    .await
+}
+
+pub async fn update_module_override_row(
+    conn: &mut sqlx::PgConnection,
+    override_id: i64,
+    set_type: &str,
+    set_id: Option<i64>,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignment_overrides \
+         SET set_type = $2, set_id = $3, title = $4, updated_at = $5 \
+         WHERE id = $1",
+    )
+    .bind(override_id)
+    .bind(set_type)
+    .bind(set_id)
+    .bind(title)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn insert_module_override_row(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+    root_account_id: i64,
+    set_type: &str,
+    set_id: Option<i64>,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.assignment_overrides \
+            (context_module_id, root_account_id, set_type, set_id, title, workflow_state, \
+             due_at_overridden, unlock_at_overridden, lock_at_overridden, unassign_item, \
+             created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, 'active', FALSE, FALSE, FALSE, FALSE, $6, $6) \
+         RETURNING id",
+    )
+    .bind(module_id)
+    .bind(root_account_id)
+    .bind(set_type)
+    .bind(set_id)
+    .bind(title)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn sync_module_override_students(
+    conn: &mut sqlx::PgConnection,
+    module_id: i64,
+    override_id: i64,
+    root_account_id: i64,
+    student_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Vec<i64> = sqlx::query_scalar(
+        "SELECT user_id FROM public.assignment_override_students \
+         WHERE assignment_override_id = $1",
+    )
+    .bind(override_id)
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let want: HashSet<i64> = student_ids.iter().copied().collect();
+    let to_del: Vec<i64> = existing.iter().copied().filter(|id| !want.contains(id)).collect();
+    if !to_del.is_empty() {
+        sqlx::query(
+            "DELETE FROM public.assignment_override_students \
+             WHERE assignment_override_id = $1 AND user_id = ANY($2)",
+        )
+        .bind(override_id)
+        .bind(&to_del)
+        .execute(&mut *conn)
+        .await?;
+    }
+
+    let have: HashSet<i64> = existing.into_iter().collect();
+    for &uid in student_ids {
+        if !have.contains(&uid) {
+            sqlx::query(
+                "INSERT INTO public.assignment_override_students \
+                    (assignment_override_id, context_module_id, user_id, workflow_state, \
+                     root_account_id, no_enrollment, created_at, updated_at) \
+                 VALUES ($1, $2, $3, 'active', $4, FALSE, $5, $5)",
+            )
+            .bind(override_id)
+            .bind(module_id)
+            .bind(uid)
+            .bind(root_account_id)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn clear_override_students(
+    conn: &mut sqlx::PgConnection,
+    override_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.assignment_override_students WHERE assignment_override_id = $1")
+        .bind(override_id)
+        .execute(conn)
+        .await
+        .map(drop)
+}

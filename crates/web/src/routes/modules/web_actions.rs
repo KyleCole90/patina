@@ -105,13 +105,63 @@ pub(crate) async fn update_module(
 
 pub(crate) async fn destroy_module(
     State(app): State<AppState>,
-    Path((_course, _module_id)): Path<(String, String)>,
+    Path((course, module_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |_call| async {
-        Err(Fallback("context_modules#destroy delayed job"))
+    let lang = accept_language(&req);
+    let accept = accept_header(&req);
+    api::serve(app, req, move |call| {
+        destroy_module_action(call, course, module_id, lang, accept)
     })
     .await
+}
+
+async fn destroy_module_action(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    lang: Option<String>,
+    accept: Option<String>,
+) -> Outcome {
+    require_web_user(&call)?;
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mods = mdb::context_modules_by_ids(pool, &[module_id]).await?;
+    let Some(cm) = mods
+        .into_iter()
+        .find(|m| m.context_id == course.id && m.context_type == "Course" && !m.deleted())
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[]).await?;
+    let can_delete = perm
+        .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "delete"))
+        .await?;
+    let is_json = wants_json(accept.as_deref());
+    if !can_delete {
+        return web_unauthorized(&call, is_json);
+    }
+    if super::course_has_course_paces_setting(&course) {
+        return Err(Fallback("context_modules#destroy with course_paces"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let deleted = super::api_modules::destroy_module_db(&call, &course, &cm, me, now).await?;
+    if !is_json {
+        let loc = format!("{}/courses/{}/modules", call.origin, course.id);
+        return redirect_302(&loc, true);
+    }
+    Ok(web_json(&call, context_module_as_json(&deleted)?))
 }
 
 pub(crate) async fn add_item(
@@ -138,13 +188,68 @@ pub(crate) async fn update_item(
 
 pub(crate) async fn remove_item(
     State(app): State<AppState>,
-    Path((_course, _id)): Path<(String, String)>,
+    Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, |_call| async {
-        Err(Fallback("context_modules#remove_item web write"))
-    })
-    .await
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| remove_item_action(call, course, id, lang)).await
+}
+
+async fn remove_item_action(
+    call: Call,
+    raw_course: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    require_web_user(&call)?;
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
+    let Some(tag) = tags.into_iter().find(|t| {
+        t.context_id == course.id
+            && t.context_type == "Course"
+            && t.tag_type.as_deref() == Some("context_module")
+            && !t.deleted()
+    }) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(cm_id) = tag.context_module_id else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm_id], &[tag.id]).await?;
+    let can_update = perm
+        .ask(|p| p.grants(p.context_module(cm_id), me.map(UserId), "update"))
+        .await?;
+    if !can_update {
+        return web_unauthorized(&call, true);
+    }
+    if super::course_has_course_paces_setting(&course) {
+        return Err(Fallback("context_modules#remove_item with course_paces"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let deleted = super::api_items::destroy_tag_db(&call, &course, cm_id, &tag, me, now).await?;
+    let quiz_lti = if deleted.content_type_str() == "Assignment" {
+        if let Some(cid) = deleted.content_id {
+            let m = mdb::assignments_basic_meta(pool, &[cid]).await?;
+            m.get(&cid).is_some_and(|a| a.quiz_lti)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    Ok(web_json(&call, content_tag_as_json(&deleted, quiz_lti)?))
 }
 
 pub(crate) async fn reorder_items(
@@ -890,6 +995,81 @@ fn content_tag_as_json(t: &mdb::ContentTagRow, quiz_lti: bool) -> Result<Value, 
 
     let mut outer = Map::new();
     outer.insert("content_tag".into(), Value::Object(inner));
+    Ok(Value::Object(outer))
+}
+
+fn context_module_as_json(cm: &mdb::ContextModuleRow) -> Result<Value, Fallback> {
+    let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
+        .map_err(|_| Fallback("context_module prerequisites yaml"))?;
+    let prereqs_json: Vec<Value> = prereqs
+        .into_iter()
+        .map(|p| {
+            let mut m = Map::new();
+            m.insert("id".into(), p.id.into());
+            m.insert("type".into(), p.kind.into());
+            if let Some(n) = p.name {
+                m.insert("name".into(), n.into());
+            }
+            Value::Object(m)
+        })
+        .collect();
+    let reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+        .map_err(|_| Fallback("context_module completion_requirements yaml"))?;
+    let reqs_json: Vec<Value> = reqs
+        .into_iter()
+        .map(|r| {
+            let mut m = Map::new();
+            m.insert("id".into(), r.id.into());
+            m.insert("type".into(), r.kind.into());
+            if let Some(ms) = r.min_score {
+                if let Some(n) = serde_json::Number::from_f64(ms) {
+                    m.insert("min_score".into(), Value::Number(n));
+                }
+            }
+            if let Some(mp) = r.min_percentage {
+                if let Some(n) = serde_json::Number::from_f64(mp) {
+                    m.insert("min_percentage".into(), Value::Number(n));
+                }
+            }
+            Value::Object(m)
+        })
+        .collect();
+
+    let mut inner = Map::new();
+    inner.insert("id".into(), cm.id.into());
+    inner.insert("context_id".into(), cm.context_id.into());
+    inner.insert("context_type".into(), cm.context_type.clone().into());
+    inner.insert("name".into(), opt_val(cm.name.clone()));
+    inner.insert("position".into(), opt_val(cm.position));
+    inner.insert("prerequisites".into(), Value::Array(prereqs_json));
+    inner.insert("completion_requirements".into(), Value::Array(reqs_json));
+    inner.insert("created_at".into(), time(Some(cm.created_at)));
+    inner.insert("updated_at".into(), time(Some(cm.updated_at)));
+    inner.insert("workflow_state".into(), cm.workflow_state.clone().into());
+    inner.insert("deleted_at".into(), time(cm.deleted_at));
+    inner.insert("unlock_at".into(), time(cm.unlock_at));
+    inner.insert("migration_id".into(), Value::Null);
+    inner.insert(
+        "require_sequential_progress".into(),
+        opt_val(cm.require_sequential_progress),
+    );
+    inner.insert("cloned_item_id".into(), Value::Null);
+    let comp_events: Vec<Value> = cm
+        .completion_events
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .filter(|x| !x.is_empty())
+                .map(|x| Value::String(x.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    inner.insert("completion_events".into(), Value::Array(comp_events));
+    inner.insert("requirement_count".into(), opt_val(cm.requirement_count));
+    inner.insert("root_account_id".into(), opt_val(cm.root_account_id));
+
+    let mut outer = Map::new();
+    outer.insert("context_module".into(), Value::Object(inner));
     Ok(Value::Object(outer))
 }
 

@@ -964,7 +964,128 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    Err(Fallback("module_items_api destroy SubmissionLifecycleManager"))
+    if super::course_has_course_paces_setting(&course) {
+        return Err(Fallback("module_items_api destroy with course_paces"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let _deleted = destroy_tag_db(&call, &course, cm_id, &tag, me, now).await?;
+
+    let domain_root = call.ctx.domain_root_account.id;
+    let need = ModuleNeed {
+        course_id: course.id,
+        modules: vec![cm_id],
+        tags: vec![tag.id],
+        viewer: me,
+        include_content_details: false,
+        include_estimated_durations: false,
+        load_module_tags: false,
+        include_unpublished_tags: true,
+        filter_da: false,
+        da_user_ids: vec![],
+    };
+    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let ser_scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut ser_perm = ModPerm::load(&call, ser_scope, None, &[cm_id], &[tag.id]).await?;
+    let origin = call.origin.clone();
+    let obj: Result<Map<String, Value>, Fallback> = ser_perm
+        .ask(|p| {
+            let mv = ModuleView {
+                p,
+                rows: &mrows,
+                assignment_view: None,
+                viewer: me,
+                domain_root,
+                origin: &origin,
+                now,
+            };
+            mv.module_item_json(&ModuleItemArgs {
+                tag_id: tag.id,
+                module_id: Some(cm_id),
+                progression: None,
+                includes: &[],
+                can_view_published: None,
+                can_have_estimated_time: false,
+                frame_external_urls: false,
+                only: None,
+                for_admin: false,
+            })
+            .map_err(map_unported)
+        })
+        .await?;
+    Ok(call.json(Value::Object(obj?)))
+}
+
+/// Shared `ContentTag#destroy` side effects: remove completion requirement, soft-delete tag,
+/// touch context_module, and enqueue `SubmissionLifecycleManager#recompute` via `canvas_jobs::ruby`.
+pub(crate) async fn destroy_tag_db(
+    call: &Call,
+    course: &mdb::CourseRow,
+    cm_id: i64,
+    tag: &mdb::ContentTagRow,
+    me: Option<i64>,
+    now: chrono::NaiveDateTime,
+) -> Result<mdb::ContentTagRow, Fallback> {
+    if tag.content_type_str() == "LearningOutcome" {
+        return Err(Fallback("content_tag destroy LearningOutcome"));
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let slm_info = mdb::tag_assignment_info_for_slm(pool, tag).await?;
+    if call.ctx.app.test_mode
+        && slm_info.is_some()
+        && mdb::module_has_active_overrides(pool, cm_id).await?
+    {
+        return Err(Fallback("content_tag destroy test_mode SLM with overrides"));
+    }
+
+    let mods = mdb::context_modules_by_ids(pool, &[cm_id]).await?;
+    let cm = mods.into_iter().next().ok_or(Fallback("tag module missing"))?;
+    let mut reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+        .map_err(|_| Fallback("completion_requirements yaml"))?;
+    let before = reqs.len();
+    reqs.retain(|r| r.id != tag.id);
+    let new_reqs_yaml = (reqs.len() != before).then(|| mdb::dump_completion_requirements(&reqs));
+
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let course_gid = default_shard * 10_000_000_000_000 + course.id;
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    mdb::update_module_completion_requirements(&mut tx, cm_id, new_reqs_yaml.as_deref(), now)
+        .await?;
+    let deleted = mdb::soft_delete_content_tag(&mut tx, tag.id, now).await?;
+
+    if let Some((aid, auditable, has_subs)) = slm_info {
+        if !call.ctx.app.test_mode {
+            let auditable_ids = if auditable { vec![aid] } else { vec![] };
+            let (mut slm_job, mut slm_opts) =
+                canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
+                    course.id,
+                    course_gid,
+                    vec![aid],
+                    auditable_ids,
+                    true,
+                    me,
+                    "rust:content_tag#destroy",
+                    has_subs,
+                    shard_opt,
+                );
+            let asg_gid = default_shard * 10_000_000_000_000 + aid;
+            slm_opts.singleton = Some(format!(
+                "cached_due_date:calculator:Assignment:{asg_gid}:UpdateGrades:1"
+            ));
+            let _ = &mut slm_job;
+            canvas_jobs::ruby::enqueue(&mut tx, &slm_job, &slm_opts, now)
+                .await
+                .map_err(|_| Fallback("content_tag destroy SLM enqueue"))?;
+        }
+    }
+
+    tx.commit().await?;
+    Ok(deleted)
 }
 
 /// `ContextModuleItemsApiController#redirect` (2 reqs).

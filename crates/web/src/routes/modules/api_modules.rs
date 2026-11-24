@@ -91,13 +91,115 @@ pub(crate) async fn duplicate(
 
 pub(crate) async fn relock(
     State(app): State<AppState>,
-    Path((_course, _module_id)): Path<(String, String)>,
+    Path((course, module_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("relock_progressions delayed job"))
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        relock_action(call, course, module_id, lang)
     })
     .await
+}
+
+async fn relock_action(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mods = mdb::context_modules_by_ids(pool, &[module_id]).await?;
+    let Some(cm) = mods
+        .into_iter()
+        .find(|m| m.context_id == course.id && m.context_type == "Course" && !m.deleted())
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[]).await?;
+    let can_update = perm
+        .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "update"))
+        .await?;
+    if !can_update {
+        return Ok(unauthorized(&call));
+    }
+
+    // Collect `cm` and all transitive prerequisite-dependent modules in this course.
+    let all_mods = mdb::course_modules(pool, course.id, true).await?;
+    let mut to_relock = vec![cm.id];
+    let mut idx = 0;
+    while idx < to_relock.len() {
+        let cur = to_relock[idx];
+        idx += 1;
+        for m in &all_mods {
+            if to_relock.contains(&m.id) {
+                continue;
+            }
+            let prereqs = mdb::parse_prerequisites(m.prerequisites.as_deref())
+                .map_err(|_| Fallback("relock prerequisites yaml"))?;
+            if prereqs
+                .iter()
+                .any(|p| p.kind == "context_module" && p.id == cur)
+            {
+                to_relock.push(m.id);
+            }
+        }
+    }
+
+    // In test_mode, `delay_if_production` runs `evaluate_all_progressions` synchronously
+    // when any unlocked progression exists; fall back only in that case.
+    if call.ctx.app.test_mode && mdb::module_has_unlocked_progressions(pool, &to_relock).await? {
+        return Err(Fallback("relock_progressions test_mode sync evaluate"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let to_gid = |id: i64| default_shard * 10_000_000_000_000 + id;
+
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+    for &mid in &to_relock {
+        let affected = mdb::relock_module_progressions(&mut conn, mid).await?;
+        if affected > 0 && !call.ctx.app.test_mode {
+            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                canvas_jobs::ruby::PerformableMethod::on_record(
+                    "ContextModule",
+                    mid,
+                    "evaluate_all_progressions",
+                ),
+            );
+            let opts = canvas_jobs::ruby::RubyOptions {
+                strand: canvas_jobs::queue::Strand::N(
+                    "evaluate_module_progressions".into(),
+                    Some(to_gid(course.id).to_string()),
+                ),
+                singleton: Some(format!("evaluate_module_progressions:{}", to_gid(mid))),
+                shard_id: shard_opt,
+                ..canvas_jobs::ruby::RubyOptions::default()
+            };
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(|_| Fallback("relock_progressions enqueue"))?;
+        }
+    }
+
+    render_single_module_json(&call, &course, cm.id, me, now).await
 }
 
 async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
@@ -112,11 +214,6 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
     }
     if let Some(res) = require_user(&call)? {
         return Ok(res);
-    }
-    if is_token_request(&call) {
-        // `log_api_asset_access(["modules", @context], "modules", "other")` writes asset_user_accesses
-        // Only runs when authenticated with API token
-        return Err(Fallback("log_api_asset_access"));
     }
 
     let course = match find_course(&call, &raw_course).await? {
@@ -143,6 +240,33 @@ async fn index_action(call: Call, raw_course: String, lang: Option<String>) -> O
         .await?;
     if !can_read {
         return Ok(unauthorized(&call));
+    }
+
+    // `log_api_asset_access(["modules", @context], "modules", "other")` on page 1 for token requests
+    let page_num: i64 = call
+        .params
+        .get("page")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1);
+    if is_token_request(&call) && page_num <= 1 {
+        if let Some(uid) = me {
+            let mtype = mdb::user_course_membership_type(pool, course.id, uid).await?;
+            let asset_code = format!("modules:course_{}", course.id);
+            mdb::log_asset_access(
+                pool,
+                uid,
+                "Course",
+                course.id,
+                course.root_account_id,
+                &asset_code,
+                "modules",
+                "other",
+                Some("modules"),
+                mtype.as_deref(),
+                call.ctx.clock.now_naive(),
+            )
+            .await?;
+        }
     }
 
     let target_user = student.or(me);
@@ -632,8 +756,89 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    // `ContextModule#destroy` enqueues `update_downstreams` delayed job + SubmissionLifecycleManager
-    Err(Fallback("context_module destroy delayed job"))
+    if super::course_has_course_paces_setting(&course) {
+        return Err(Fallback("context_module destroy with course_paces"));
+    }
+    let now = call.ctx.clock.now_naive();
+    let _deleted = destroy_module_db(&call, &course, &cm, me, now).await?;
+    render_single_module_json(&call, &course, cm.id, me, now).await
+}
+
+/// Shared `ContextModule#destroy` side effects: soft-delete module + content_tags,
+/// update/enqueue `update_downstreams`, and enqueue `SubmissionLifecycleManager#recompute`.
+pub(crate) async fn destroy_module_db(
+    call: &Call,
+    course: &mdb::CourseRow,
+    cm: &mdb::ContextModuleRow,
+    me: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<mdb::ContextModuleRow, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let (asg_ids, auditable_ids, has_subs) = mdb::module_assignment_ids_for_slm(pool, cm.id).await?;
+    if call.ctx.app.test_mode
+        && !asg_ids.is_empty()
+        && mdb::module_has_active_overrides(pool, cm.id).await?
+    {
+        return Err(Fallback("context_module destroy test_mode SLM with overrides"));
+    }
+
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+    let course_gid = default_shard * 10_000_000_000_000 + course.id;
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    let deleted = mdb::soft_delete_context_module(&mut tx, cm.id, course.id, now).await?;
+
+    if call.ctx.app.test_mode {
+        let downstreams = mdb::downstream_modules(&mut tx, course.id, cm.position.unwrap_or(0)).await?;
+        for dm in downstreams {
+            let mut prereqs = mdb::parse_prerequisites(dm.prerequisites.as_deref())
+                .map_err(|_| Fallback("downstream prerequisites yaml"))?;
+            let before_len = prereqs.len();
+            prereqs.retain(|p| !(p.kind == "context_module" && p.id == cm.id));
+            if prereqs.len() != before_len {
+                let dumped = mdb::dump_prerequisites(&prereqs);
+                mdb::update_module_prerequisites_yaml(&mut tx, dm.id, &dumped, now).await?;
+            }
+        }
+    } else {
+        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_record(
+                "ContextModule",
+                cm.id,
+                "update_downstreams",
+            ),
+        );
+        let opts = canvas_jobs::ruby::RubyOptions {
+            priority: canvas_jobs::queue::priority::LOW,
+            strand: canvas_jobs::queue::Strand::N("context_module_update_downstreams".into(), None),
+            shard_id: shard_opt,
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        canvas_jobs::ruby::enqueue(&mut tx, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("context_module destroy update_downstreams enqueue"))?;
+    }
+
+    if !asg_ids.is_empty() && !call.ctx.app.test_mode {
+        let (slm_job, slm_opts) = canvas_jobs::ruby::submission_lifecycle_manager_recompute_course(
+            course.id,
+            course_gid,
+            asg_ids,
+            auditable_ids,
+            true,
+            me,
+            "rust:context_modules#destroy",
+            has_subs,
+            shard_opt,
+        );
+        canvas_jobs::ruby::enqueue(&mut tx, &slm_job, &slm_opts, now)
+            .await
+            .map_err(|_| Fallback("context_module destroy SLM enqueue"))?;
+    }
+
+    tx.commit().await?;
+    Ok(deleted)
 }
 
 async fn batch_update_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
@@ -678,22 +883,161 @@ async fn batch_update_action(call: Call, raw_course: String, lang: Option<String
     if raw_ids.is_empty() {
         return Ok(bad_request_msg(&call, "must specify module_ids[]"));
     }
+    // `Api.map_non_sis_ids`: keep purely numeric IDs, ignore non-numeric strings.
     let mut parsed_ids = Vec::with_capacity(raw_ids.len());
     for raw in &raw_ids {
-        parsed_ids.push(parse_id(raw, "non-numeric module_ids")?);
+        let s = raw.trim();
+        if s.contains('~') {
+            return Err(Fallback("cross-shard module_ids"));
+        }
+        if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(id) = s.parse::<i64>() {
+                parsed_ids.push(id);
+            }
+        }
     }
     let existing = mdb::context_modules_by_ids(pool, &parsed_ids).await?;
-    let found: Vec<i64> = existing
+    let found_mods: Vec<mdb::ContextModuleRow> = existing
         .into_iter()
         .filter(|m| m.context_id == course.id && m.context_type == "Course" && !m.deleted())
-        .map(|m| m.id)
         .collect();
-    if found.is_empty() {
+    if found_mods.is_empty() {
         return Ok(not_found_msg(&call, "no modules found"));
     }
+    let found_ids: Vec<i64> = found_mods.iter().map(|m| m.id).collect();
+    let skip_content_tags = call.params.boolean("skip_content_tags");
+    let now = call.ctx.clock.now_naive();
 
-    // Actual batch publish/unpublish/delete may enqueue Progress/delayed jobs and touch submissions
-    Err(Fallback("batch_update_context_modules job/side effects"))
+    if call.params.boolean("async") {
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let shard_opt = canvas_jobs::ruby::shard_id_from_default(default_shard);
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut prog = canvas_jobs::progress::create(
+            &mut tx,
+            "context_module_batch_update",
+            "Course",
+            course.id,
+            me,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("batch_update progress create"))?;
+
+        let opts = canvas_jobs::ruby::RubyOptions {
+            priority: canvas_jobs::queue::priority::HIGH,
+            run_at: Some(now),
+            max_attempts: 1,
+            shard_id: shard_opt,
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        let enqueued = canvas_jobs::ruby::progress_process_job(
+            &mut tx,
+            &prog,
+            canvas_jobs::ruby::Target::ActiveRecord {
+                class: "Course".into(),
+                id: course.id,
+            },
+            "batch_update_context_modules",
+            vec![],
+            vec![
+                ("event".into(), canvas_jobs::ruby::RubyValue::Str(event.into())),
+                (
+                    "module_ids".into(),
+                    canvas_jobs::ruby::RubyValue::Array(
+                        found_ids
+                            .iter()
+                            .map(|&id| canvas_jobs::ruby::RubyValue::Int(id))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "skip_content_tags".into(),
+                    canvas_jobs::ruby::RubyValue::Bool(skip_content_tags),
+                ),
+            ],
+            opts,
+            false,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("batch_update progress_process_job"))?;
+        prog.delayed_job_id = enqueued.id().map(|id| id.to_string());
+        tx.commit().await?;
+
+        let ts = canvas_serializers::time(Some(prog.created_at));
+        let prog_json = serde_json::json!({
+            "progress": {
+                "id": prog.id,
+                "context_id": prog.context_id,
+                "context_type": prog.context_type,
+                "user_id": prog.user_id,
+                "tag": prog.tag,
+                "completion": prog.completion,
+                "delayed_job_id": prog.delayed_job_id,
+                "workflow_state": prog.workflow_state,
+                "created_at": ts,
+                "updated_at": canvas_serializers::time(Some(prog.updated_at)),
+                "message": prog.message,
+                "cache_key_context": Value::Null,
+                "results": Value::Null,
+            }
+        });
+        return Ok(call.json(serde_json::json!({
+            "completed": Value::Null,
+            "progress": prog_json,
+        })));
+    }
+
+    if super::course_has_course_paces_setting(&course) {
+        return Err(Fallback("batch_update_context_modules with course_paces"));
+    }
+
+    if event == "delete" {
+        for cm in &found_mods {
+            destroy_module_db(&call, &course, cm, me, now).await?;
+        }
+        return Ok(call.json(serde_json::json!({
+            "completed": found_ids,
+            "progress": Value::Null,
+        })));
+    }
+
+    // Sync publish / unpublish: handle when `skip_content_tags` is true or all tags are simple
+    // (SubHeader / ExternalUrl with no underlying asset state to sync).
+    let target_state = if event == "publish" { "active" } else { "unpublished" };
+    let mut tags_to_update: Vec<i64> = Vec::new();
+    if !skip_content_tags {
+        for cm in &found_mods {
+            let tags = mdb::module_non_deleted_tags(pool, cm.id).await?;
+            for tag in tags {
+                let ct = tag.content_type_str();
+                if matches!(ct, "ContextModuleSubHeader" | "ExternalUrl") {
+                    if tag.workflow_state != target_state {
+                        tags_to_update.push(tag.id);
+                    }
+                } else {
+                    return Err(Fallback("batch_update_context_modules content item sync"));
+                }
+            }
+        }
+    }
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    for cm in &found_mods {
+        if cm.workflow_state != target_state {
+            mdb::update_module_workflow_state(&mut tx, cm.id, target_state, now).await?;
+        }
+    }
+    for tid in tags_to_update {
+        mdb::update_tag_workflow_state(&mut tx, tid, target_state, now).await?;
+    }
+    mdb::touch_course_conn(&mut tx, course.id, now).await?;
+    tx.commit().await?;
+
+    Ok(call.json(serde_json::json!({
+        "completed": found_ids,
+        "progress": Value::Null,
+    })))
 }
 
 async fn duplicate_action(
