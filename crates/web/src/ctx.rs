@@ -9,9 +9,11 @@ use axum::response::{IntoResponse, Response};
 use canvas_core::cookie::rack_unescape;
 use canvas_core::csrf;
 use canvas_db::accounts::{self, Account};
+use canvas_db::recent_activity::ContextEnrollment;
 use chrono::{DateTime, NaiveDateTime, Utc};
 
 use crate::AppState;
+use crate::activity::{self, ActivitySlot, PendingActivity};
 use crate::auth::{self, Login, Source};
 use crate::session::{self, Session};
 
@@ -24,6 +26,9 @@ pub struct Ctx {
     pub session: Option<Session>,
     pub login: Option<Login>,
     pub csrf: Csrf,
+    /// `@context_enrollment` from `ApplicationController#get_context` for
+    /// course-context requests (used by `activity::layer` after response).
+    pub context_enrollment: Option<ContextEnrollment>,
 }
 
 /// The request's clock. Real outside test mode.
@@ -215,6 +220,35 @@ impl Ctx {
                 && !(api && !in_app),
         };
 
+        let is_xhr = parts
+            .headers
+            .get("x-requested-with")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("XMLHttpRequest"));
+        let context_enrollment = match &login {
+            Some(l) => {
+                activity::resolve_context_enrollment(
+                    app,
+                    &parts.method,
+                    parts.uri.path(),
+                    is_xhr,
+                    domain_root_account.id,
+                    l.user.id,
+                )
+                .await?
+            }
+            None => None,
+        };
+        if let (Some(enrollment), Some(slot)) = (
+            context_enrollment.as_ref(),
+            parts.extensions.get::<ActivitySlot>(),
+        ) {
+            slot.set(PendingActivity {
+                enrollment: enrollment.clone(),
+                clock,
+            });
+        }
+
         Ok(Ctx {
             app: app.clone(),
             clock,
@@ -223,6 +257,7 @@ impl Ctx {
             session,
             login,
             csrf,
+            context_enrollment,
         })
     }
 }

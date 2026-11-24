@@ -42,6 +42,7 @@ pub type AppState = Arc<App>;
 pub fn app(state: AppState) -> Router {
     routes::table()
         .fallback(proxy::forward)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), activity::layer))
         .layer(axum::middleware::from_fn_with_state(state.clone(), conditional::layer))
         .with_state(state)
 }
