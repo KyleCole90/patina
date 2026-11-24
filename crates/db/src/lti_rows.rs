@@ -1,0 +1,1957 @@
+//! Database row types and queries for the `lti` route group.
+//!
+//! Covers `context_external_tools`, `context_external_tool_placements`,
+//! `lti_tool_proxies`, `lti_tool_proxy_bindings`, `lti_product_families`,
+//! `lti_resource_handlers`, `lti_message_handlers`, `lti_resource_placements`,
+//! `lti_resource_links`, `lti_tool_consumer_profiles`, `lti_links`,
+//! `originality_reports`, `assignment_configuration_tool_lookups`,
+//! `user_past_lti_ids`, and read-only lookups on shared tables.
+
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgExecutor, PgPool};
+
+// ============================================================================
+// Context rows (Account, Course, Group)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AccountRow {
+    pub id: i64,
+    pub name: String,
+    pub parent_account_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+    pub workflow_state: String,
+    pub settings: Option<String>,
+    pub lti_guid: Option<String>,
+    pub lti_context_id: Option<String>,
+    pub default_locale: Option<String>,
+}
+
+impl AccountRow {
+    pub fn is_root(&self) -> bool {
+        self.root_account_id.is_none_or(|r| r == 0)
+    }
+
+    pub fn resolved_root_id(&self) -> i64 {
+        if self.is_root() {
+            self.id
+        } else {
+            self.root_account_id.unwrap_or(self.id)
+        }
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseRow {
+    pub id: i64,
+    pub name: String,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+    pub settings: Option<String>,
+    pub tab_configuration: Option<String>,
+    pub lti_context_id: Option<String>,
+    pub locale: Option<String>,
+    pub is_public: Option<bool>,
+    pub template: Option<bool>,
+    pub allow_student_forum_attachments: Option<bool>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GroupRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub context_type: String,
+    pub context_id: i64,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub workflow_state: String,
+}
+
+pub async fn find_account(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<AccountRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') AS name, parent_account_id, root_account_id,
+                workflow_state, settings, lti_guid, lti_context_id, default_locale
+         FROM public.accounts WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_course(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<CourseRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') AS name, account_id, root_account_id,
+                workflow_state, settings, tab_configuration, lti_context_id,
+                locale, is_public, template, allow_student_forum_attachments
+         FROM public.courses WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_courses_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<CourseRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') AS name, account_id, root_account_id,
+                workflow_state, settings, tab_configuration, lti_context_id,
+                locale, is_public, template, allow_student_forum_attachments
+         FROM public.courses WHERE id = ANY($1) AND workflow_state <> 'deleted'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_group(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<GroupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, context_type, context_id, account_id, root_account_id, workflow_state
+         FROM public.groups WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn is_group_member(pool: &PgPool, group_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.group_memberships
+         WHERE group_id = $1 AND user_id = $2 AND workflow_state = 'accepted' LIMIT 1",
+    )
+    .bind(group_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Account chain from `account_id` upward to root (nearest first).
+pub async fn account_chain(pool: &PgPool, account_id: i64) -> Result<Vec<AccountRow>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH RECURSIVE chain(id, depth) AS (
+            SELECT id, 0 FROM public.accounts WHERE id = $1
+            UNION ALL
+            SELECT a.parent_account_id, c.depth + 1
+            FROM public.accounts a
+            JOIN chain c ON c.id = a.id
+            WHERE a.parent_account_id IS NOT NULL AND c.depth < 32
+         )
+         SELECT a.id, COALESCE(a.name, '') AS name, a.parent_account_id, a.root_account_id,
+                a.workflow_state, a.settings, a.lti_guid, a.lti_context_id, a.default_locale
+         FROM chain c
+         JOIN public.accounts a ON a.id = c.id
+         ORDER BY c.depth ASC",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `user_id` is associated with `account_id` (`User#associated_accounts.include?`).
+pub async fn user_in_account(pool: &PgPool, user_id: i64, account_id: i64) -> Result<bool, sqlx::Error> {
+    // `User#associated_accounts` checks:
+    // 1. account_associations (root accounts from pseudonyms/enrollments/etc.)
+    // 2. account_users (direct admin roles)
+    // 3. pseudonyms (active)
+    // 4. courses the user is enrolled in (whose account_id or root_account_id matches)
+    let found: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 WHERE
+            EXISTS (SELECT 1 FROM public.user_account_associations WHERE user_id = $1 AND account_id = $2)
+         OR EXISTS (SELECT 1 FROM public.account_users WHERE user_id = $1 AND account_id = $2 AND workflow_state = 'active')
+         OR EXISTS (SELECT 1 FROM public.pseudonyms WHERE user_id = $1 AND account_id = $2 AND workflow_state <> 'deleted')
+         OR EXISTS (
+                SELECT 1 FROM public.enrollments e
+                JOIN public.courses c ON c.id = e.course_id
+                WHERE e.user_id = $1 AND e.workflow_state NOT IN ('deleted', 'rejected')
+                  AND (c.account_id = $2 OR c.root_account_id = $2)
+            )",
+    )
+    .bind(user_id)
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(found.is_some())
+}
+
+pub async fn update_account_settings(
+    pool: impl PgExecutor<'_>,
+    account_id: i64,
+    settings_yaml: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.accounts SET settings = $2, updated_at = $3 WHERE id = $1")
+        .bind(account_id)
+        .bind(settings_yaml)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+// ============================================================================
+// ContextExternalTool rows & queries
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ExternalToolRow {
+    pub id: i64,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub domain: Option<String>,
+    pub url: Option<String>,
+    pub shared_secret: String,
+    pub consumer_key: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub settings: Option<String>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub tool_id: Option<String>,
+    pub not_selectable: bool,
+    pub app_center_id: Option<String>,
+    pub allow_membership_service_access: bool,
+    pub developer_key_id: Option<i64>,
+    pub root_account_id: i64,
+    pub is_rce_favorite: bool,
+    pub identity_hash: Option<String>,
+    pub lti_version: String,
+    pub unified_tool_id: Option<String>,
+    pub lti_registration_id: Option<i64>,
+    pub app_id: Option<i64>,
+}
+
+const TOOL_COLUMNS: &str = "id, context_id, context_type, domain, url, shared_secret, consumer_key,
+    name, description, settings, workflow_state, created_at, updated_at, tool_id, not_selectable,
+    app_center_id, allow_membership_service_access, developer_key_id, root_account_id,
+    is_rce_favorite, identity_hash, lti_version, unified_tool_id, lti_registration_id, app_id";
+
+pub async fn find_external_tool(pool: impl PgExecutor<'_>, id: i64) -> Result<Option<ExternalToolRow>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {TOOL_COLUMNS} FROM public.context_external_tools WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn find_external_tools_by_ids(pool: &PgPool, ids: &[i64]) -> Result<Vec<ExternalToolRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(&format!(
+        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_active_tool_in_context(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    tool_id: i64,
+) -> Result<Option<ExternalToolRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools
+         WHERE id = $1 AND context_type = $2 AND context_id = $3
+           AND workflow_state NOT IN ('deleted', 'disabled')"
+    ))
+    .bind(tool_id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Active tools directly installed in `(context_type, context_id)`.
+pub async fn list_active_tools_only_for(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<ExternalToolRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools
+         WHERE context_type = $1 AND context_id = $2
+           AND workflow_state NOT IN ('deleted', 'disabled')
+         ORDER BY id ASC"
+    ))
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active tools installed across a list of `(context_type, context_id)` contexts.
+pub async fn list_active_tools_for_contexts(
+    pool: &PgPool,
+    course_ids: &[i64],
+    account_ids: &[i64],
+    group_ids: &[i64],
+) -> Result<Vec<ExternalToolRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {TOOL_COLUMNS} FROM public.context_external_tools
+         WHERE workflow_state NOT IN ('deleted', 'disabled')
+           AND (
+                (context_type = 'Course' AND context_id = ANY($1))
+             OR (context_type = 'Account' AND context_id = ANY($2))
+             OR (context_type = 'Group' AND context_id = ANY($3))
+           )
+         ORDER BY lower(name) ASC, id ASC"
+    ))
+    .bind(course_ids)
+    .bind(account_ids)
+    .bind(group_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// All `placement_type` rows for the given tool IDs.
+pub async fn placements_for_tools(
+    pool: &PgPool,
+    tool_ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if tool_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT context_external_tool_id, placement_type
+         FROM public.context_external_tool_placements
+         WHERE context_external_tool_id = ANY($1) AND placement_type IS NOT NULL",
+    )
+    .bind(tool_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active `lti_context_controls` for any of the given deployment IDs (to check if any exist).
+pub async fn has_context_controls(pool: &PgPool, tool_ids: &[i64]) -> Result<bool, sqlx::Error> {
+    if tool_ids.is_empty() {
+        return Ok(false);
+    }
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.lti_context_controls
+         WHERE deployment_id = ANY($1) AND workflow_state <> 'deleted' LIMIT 1",
+    )
+    .bind(tool_ids)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Whether any non-completed progress exists for the given tool IDs (`ContextExternalTool#migrating?`).
+pub async fn migrating_tool_ids(pool: &PgPool, tool_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
+    if tool_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT context_id FROM public.progresses
+         WHERE context_type = 'ContextExternalTool' AND context_id = ANY($1)
+           AND workflow_state <> 'completed'",
+    )
+    .bind(tool_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Check if an identity hash already exists in `context_external_tools`.
+pub async fn identity_hash_exists(
+    pool: impl PgExecutor<'_>,
+    hash: &str,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.context_external_tools WHERE identity_hash = $1 LIMIT 1",
+    )
+    .bind(hash)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Check if a tool has an `estimated_durations` row.
+pub async fn has_estimated_duration(pool: &PgPool, tool_id: i64) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.estimated_durations WHERE external_tool_id = $1 LIMIT 1",
+    )
+    .bind(tool_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Check if any course/account has a `Quizzes 2` active tool.
+pub async fn has_quiz_lti_tool(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.context_external_tools
+         WHERE tool_id = 'Quizzes 2'
+           AND workflow_state NOT IN ('deleted', 'disabled')
+           AND ((context_type = 'Course' AND context_id = $1)
+             OR (context_type = 'Account' AND context_id = ANY($2)))
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Check if a course is a master course template / child (for `setup_master_course_restrictions`).
+pub async fn is_master_course_or_child(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 WHERE
+            EXISTS (SELECT 1 FROM public.master_courses_master_templates WHERE course_id = $1 AND workflow_state <> 'deleted')
+         OR EXISTS (SELECT 1 FROM public.master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state <> 'deleted')",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+pub struct NewExternalTool<'a> {
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub name: &'a str,
+    pub description: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub domain: Option<&'a str>,
+    pub consumer_key: &'a str,
+    pub shared_secret: &'a str,
+    pub workflow_state: &'a str,
+    pub settings: Option<&'a str>,
+    pub not_selectable: bool,
+    pub app_center_id: Option<&'a str>,
+    pub allow_membership_service_access: bool,
+    pub is_rce_favorite: bool,
+    pub identity_hash: &'a str,
+    pub lti_version: &'a str,
+    pub unified_tool_id: Option<&'a str>,
+    pub now: NaiveDateTime,
+}
+
+pub async fn insert_external_tool(
+    pool: impl PgExecutor<'_>,
+    t: &NewExternalTool<'_>,
+) -> Result<ExternalToolRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO public.context_external_tools
+         (context_type, context_id, root_account_id, name, description, url, domain,
+          consumer_key, shared_secret, workflow_state, settings, not_selectable,
+          app_center_id, allow_membership_service_access, is_rce_favorite,
+          identity_hash, lti_version, unified_tool_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $19)
+         RETURNING {TOOL_COLUMNS}"
+    ))
+    .bind(t.context_type)
+    .bind(t.context_id)
+    .bind(t.root_account_id)
+    .bind(t.name)
+    .bind(t.description)
+    .bind(t.url)
+    .bind(t.domain)
+    .bind(t.consumer_key)
+    .bind(t.shared_secret)
+    .bind(t.workflow_state)
+    .bind(t.settings)
+    .bind(t.not_selectable)
+    .bind(t.app_center_id)
+    .bind(t.allow_membership_service_access)
+    .bind(t.is_rce_favorite)
+    .bind(t.identity_hash)
+    .bind(t.lti_version)
+    .bind(t.unified_tool_id)
+    .bind(t.now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_external_tool(
+    pool: impl PgExecutor<'_>,
+    id: i64,
+    t: &NewExternalTool<'_>,
+) -> Result<ExternalToolRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.context_external_tools
+         SET name = $2, description = $3, url = $4, domain = $5,
+             consumer_key = $6, shared_secret = $7, workflow_state = $8,
+             settings = $9, not_selectable = $10, app_center_id = $11,
+             allow_membership_service_access = $12, is_rce_favorite = $13,
+             identity_hash = $14, unified_tool_id = $15, updated_at = $16
+         WHERE id = $1
+         RETURNING {TOOL_COLUMNS}"
+    ))
+    .bind(id)
+    .bind(t.name)
+    .bind(t.description)
+    .bind(t.url)
+    .bind(t.domain)
+    .bind(t.consumer_key)
+    .bind(t.shared_secret)
+    .bind(t.workflow_state)
+    .bind(t.settings)
+    .bind(t.not_selectable)
+    .bind(t.app_center_id)
+    .bind(t.allow_membership_service_access)
+    .bind(t.is_rce_favorite)
+    .bind(t.identity_hash)
+    .bind(t.unified_tool_id)
+    .bind(t.now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn sync_tool_placements(
+    tx: &mut sqlx::PgConnection,
+    tool_id: i64,
+    placements: &[String],
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.context_external_tool_placements
+         WHERE context_external_tool_id = $1 AND NOT (placement_type = ANY($2))",
+    )
+    .bind(tool_id)
+    .bind(placements)
+    .execute(&mut *tx)
+    .await?;
+
+    for p in placements {
+        sqlx::query(
+            "INSERT INTO public.context_external_tool_placements (context_external_tool_id, placement_type)
+             VALUES ($1, $2)
+             ON CONFLICT (placement_type, context_external_tool_id) DO NOTHING",
+        )
+        .bind(tool_id)
+        .bind(p)
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn soft_delete_external_tool(
+    tx: &mut sqlx::PgConnection,
+    id: i64,
+    identity_hash: &str,
+    now: NaiveDateTime,
+) -> Result<ExternalToolRow, sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.lti_context_controls SET workflow_state = 'deleted', updated_at = $2
+         WHERE deployment_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query_as(&format!(
+        "UPDATE public.context_external_tools
+         SET workflow_state = 'deleted', identity_hash = $2, updated_at = $3
+         WHERE id = $1
+         RETURNING {TOOL_COLUMNS}"
+    ))
+    .bind(id)
+    .bind(identity_hash)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await
+}
+
+pub async fn touch_context(
+    pool: impl PgExecutor<'_>,
+    context_type: &str,
+    context_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let table = match context_type {
+        "Course" => "public.courses",
+        "Account" => "public.accounts",
+        _ => return Ok(()),
+    };
+    sqlx::query(&format!("UPDATE {table} SET updated_at = $2 WHERE id = $1"))
+        .bind(context_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Lookup `context_names` for a batch of `(context_type, context_id)`.
+pub async fn account_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as("SELECT id, name FROM public.accounts WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn course_names(pool: &PgPool, ids: &[i64]) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as("SELECT id, name FROM public.courses WHERE id = ANY($1)")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+// ============================================================================
+// LTI 2 ToolProxy, ProductFamily, ResourceHandler, MessageHandler, TCP
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ToolProxyRow {
+    pub id: i64,
+    pub shared_secret: String,
+    pub guid: String,
+    pub product_version: String,
+    pub lti_version: String,
+    pub product_family_id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub workflow_state: String,
+    pub raw_data: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub update_payload: Option<String>,
+    pub registration_url: Option<String>,
+    pub subscription_id: Option<String>,
+    pub migrated_to_context_external_tool_id: Option<i64>,
+    pub vendor_code: String,
+    pub product_code: String,
+    pub developer_key_id: Option<i64>,
+}
+
+const TOOL_PROXY_SELECT: &str = "SELECT tp.id, tp.shared_secret, tp.guid, tp.product_version,
+    tp.lti_version, tp.product_family_id, tp.context_id, tp.context_type, tp.workflow_state,
+    tp.raw_data, tp.name, tp.description, tp.update_payload, tp.registration_url,
+    tp.subscription_id, tp.migrated_to_context_external_tool_id,
+    pf.vendor_code, pf.product_code, pf.developer_key_id
+    FROM public.lti_tool_proxies tp
+    JOIN public.lti_product_families pf ON pf.id = tp.product_family_id";
+
+pub async fn find_tool_proxy_by_id(pool: &PgPool, id: i64) -> Result<Option<ToolProxyRow>, sqlx::Error> {
+    sqlx::query_as(&format!("{TOOL_PROXY_SELECT} WHERE tp.id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn find_tool_proxy_by_guid(pool: &PgPool, guid: &str) -> Result<Option<ToolProxyRow>, sqlx::Error> {
+    sqlx::query_as(&format!("{TOOL_PROXY_SELECT} WHERE tp.guid = $1 LIMIT 1"))
+        .bind(guid)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `Lti::ToolProxy.find_all_proxies_for_context(context)` filtered by `workflow_state`.
+/// `account_ids` must be nearest-first (`context.account_chain`).
+pub async fn find_proxies_for_context(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    account_ids: &[i64],
+    active_only: bool,
+) -> Result<Vec<ToolProxyRow>, sqlx::Error> {
+    // Build ordering in Rust over bindings to stay clean and safe with bind params.
+    #[derive(FromRow)]
+    struct BindingRow {
+        tool_proxy_id: i64,
+        context_type: String,
+        context_id: i64,
+        enabled: bool,
+    }
+    let bindings: Vec<BindingRow> = sqlx::query_as(
+        "SELECT tool_proxy_id, context_type, context_id, enabled
+         FROM public.lti_tool_proxy_bindings
+         WHERE (context_type = $1 AND context_id = $2)
+            OR (context_type = 'Account' AND context_id = ANY($3))",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(account_ids)
+    .fetch_all(pool)
+    .await?;
+
+    if bindings.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // Closest context wins per tool_proxy_id (same DISTINCT ON ... ORDER BY x.ordering).
+    let rank = |ct: &str, cid: i64| -> usize {
+        if ct == context_type && cid == context_id {
+            0
+        } else {
+            account_ids.iter().position(|&a| a == cid).map(|i| i + 1).unwrap_or(usize::MAX)
+        }
+    };
+    let mut best: std::collections::HashMap<i64, (usize, bool)> = std::collections::HashMap::new();
+    for b in bindings {
+        let r = rank(&b.context_type, b.context_id);
+        best.entry(b.tool_proxy_id)
+            .and_modify(|cur| {
+                if r < cur.0 {
+                    *cur = (r, b.enabled);
+                }
+            })
+            .or_insert((r, b.enabled));
+    }
+    let enabled_ids: Vec<i64> = best
+        .into_iter()
+        .filter_map(|(id, (_, en))| en.then_some(id))
+        .collect();
+    if enabled_ids.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let state_clause = if active_only {
+        "tp.workflow_state = 'active'"
+    } else {
+        "tp.workflow_state <> 'deleted'"
+    };
+    sqlx::query_as(&format!(
+        "{TOOL_PROXY_SELECT} WHERE tp.id = ANY($1) AND {state_clause} ORDER BY lower(COALESCE(tp.name, '')) ASC, tp.id ASC"
+    ))
+    .bind(&enabled_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct MessageHandlerLaunchRow {
+    pub id: i64,
+    pub message_type: String,
+    pub launch_path: String,
+    pub resource_handler_id: i64,
+    pub resource_name: String,
+    pub resource_description: Option<String>,
+    pub tool_proxy_id: i64,
+    pub migrated_to_context_external_tool_id: Option<i64>,
+}
+
+pub async fn find_message_handlers_for_proxies(
+    pool: &PgPool,
+    tool_proxy_ids: &[i64],
+    placements: &[String],
+    exclude_migrated: bool,
+) -> Result<Vec<MessageHandlerLaunchRow>, sqlx::Error> {
+    if tool_proxy_ids.is_empty() || placements.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT mh.id, mh.message_type, mh.launch_path, mh.resource_handler_id,
+                rh.name AS resource_name, rh.description AS resource_description,
+                rh.tool_proxy_id, tp.migrated_to_context_external_tool_id
+         FROM public.lti_message_handlers mh
+         JOIN public.lti_resource_handlers rh ON rh.id = mh.resource_handler_id
+         JOIN public.lti_tool_proxies tp ON tp.id = rh.tool_proxy_id
+         WHERE rh.tool_proxy_id = ANY($1)
+           AND mh.message_type = 'basic-lti-launch-request'
+           AND (NOT $3 OR tp.migrated_to_context_external_tool_id IS NULL)
+           AND EXISTS (
+               SELECT 1 FROM public.lti_resource_placements rp
+               WHERE rp.message_handler_id = mh.id AND rp.placement = ANY($2)
+           )
+         ORDER BY lower(rh.name) ASC, mh.id ASC",
+    )
+    .bind(tool_proxy_ids)
+    .bind(placements)
+    .bind(exclude_migrated)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn placements_for_message_handlers(
+    pool: &PgPool,
+    mh_ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if mh_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT message_handler_id, placement
+         FROM public.lti_resource_placements
+         WHERE message_handler_id = ANY($1)",
+    )
+    .bind(mh_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn resource_type_codes_for_tool_proxy(
+    pool: &PgPool,
+    tool_proxy_id: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT resource_type_code FROM public.lti_resource_handlers WHERE tool_proxy_id = $1",
+    )
+    .bind(tool_proxy_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn tool_proxy_has_reregistration_handler(
+    pool: &PgPool,
+    tool_proxy_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.lti_resource_handlers rh
+         JOIN public.lti_message_handlers mh ON mh.resource_handler_id = rh.id
+         WHERE rh.tool_proxy_id = $1
+           AND rh.resource_type_code = 'instructure.com:default'
+           AND mh.message_type = 'ToolProxyReregistrationRequest'
+         LIMIT 1",
+    )
+    .bind(tool_proxy_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+pub async fn tool_proxy_has_nav_placements(
+    pool: &PgPool,
+    tool_proxy_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.lti_resource_handlers rh
+         JOIN public.lti_message_handlers mh ON mh.resource_handler_id = rh.id
+         JOIN public.lti_resource_placements rp ON rp.message_handler_id = mh.id
+         WHERE rh.tool_proxy_id = $1
+           AND rp.placement IN ('course_navigation', 'account_navigation')
+         LIMIT 1",
+    )
+    .bind(tool_proxy_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+pub async fn update_tool_proxy_workflow_state(
+    pool: &PgPool,
+    id: i64,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.lti_tool_proxies SET workflow_state = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(workflow_state)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn tool_proxy_has_message_handler_for_type_code(
+    pool: &PgPool,
+    tool_proxy_id: i64,
+    resource_type_code: &str,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.lti_resource_handlers rh
+         JOIN public.lti_message_handlers mh ON mh.resource_handler_id = rh.id
+         WHERE rh.tool_proxy_id = $1 AND rh.resource_type_code = $2
+         LIMIT 1",
+    )
+    .bind(tool_proxy_id)
+    .bind(resource_type_code)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ToolConsumerProfileRow {
+    pub id: i64,
+    pub services: Option<String>,
+    pub capabilities: Option<String>,
+    pub uuid: String,
+    pub developer_key_id: i64,
+}
+
+pub async fn find_tcp_by_developer_key(
+    pool: &PgPool,
+    developer_key_id: i64,
+) -> Result<Option<ToolConsumerProfileRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, services, capabilities, uuid, developer_key_id
+         FROM public.lti_tool_consumer_profiles
+         WHERE developer_key_id = $1 LIMIT 1",
+    )
+    .bind(developer_key_id)
+    .fetch_optional(pool)
+    .await
+}
+
+// ============================================================================
+// Developer keys & LTI tool configurations (read-only)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DevKeyRow {
+    pub id: i64,
+    pub account_id: Option<i64>,
+    pub workflow_state: String,
+    pub api_key: Option<String>,
+    pub test_cluster_only: bool,
+    pub is_lti_key: bool,
+    pub oidc_initiation_url: Option<String>,
+    pub redirect_uris: Vec<String>,
+    pub lti_registration_id: Option<i64>,
+}
+
+pub async fn find_developer_key(pool: &PgPool, id: i64) -> Result<Option<DevKeyRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, account_id, workflow_state, api_key, test_cluster_only, is_lti_key,
+                oidc_initiation_url, redirect_uris::text[] AS redirect_uris, lti_registration_id
+         FROM public.developer_keys WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+// ============================================================================
+// Originality Reports, Lti::Link, Assignments, Submissions, Attachments
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct OriginalityReportRow {
+    pub id: i64,
+    pub attachment_id: Option<i64>,
+    pub originality_score: Option<f64>,
+    pub originality_report_attachment_id: Option<i64>,
+    pub originality_report_url: Option<String>,
+    pub originality_report_lti_url: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub submission_id: i64,
+    pub workflow_state: String,
+    pub link_id: Option<String>,
+    pub error_message: Option<String>,
+    pub submission_time: Option<NaiveDateTime>,
+    pub root_account_id: i64,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct LtiLinkRow {
+    pub id: i64,
+    pub resource_link_id: String,
+    pub vendor_code: String,
+    pub product_code: String,
+    pub resource_type_code: String,
+    pub linkable_id: Option<i64>,
+    pub linkable_type: Option<String>,
+    pub resource_url: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentLookupRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub lti_context_id: Option<String>,
+    pub submission_types: Option<String>,
+    pub workflow_state: String,
+    pub root_account_id: i64,
+    pub turnitin_enabled: Option<bool>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ToolConfigLookupRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub tool_id: Option<i64>,
+    pub tool_type: String,
+    pub tool_product_code: Option<String>,
+    pub tool_vendor_code: Option<String>,
+    pub tool_resource_type_code: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionLookupRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub group_id: Option<i64>,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub attachment_ids: Option<String>,
+    pub workflow_state: String,
+    pub root_account_id: i64,
+    pub attempt: Option<i32>,
+}
+
+const OR_COLUMNS: &str = "id, attachment_id, originality_score, originality_report_attachment_id,
+    originality_report_url, originality_report_lti_url, created_at, updated_at, submission_id,
+    workflow_state, link_id, error_message, submission_time, root_account_id";
+
+pub async fn find_assignment_by_id(pool: &PgPool, id: i64) -> Result<Option<AssignmentLookupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, description, points_possible, due_at, context_id, context_type,
+                lti_context_id, submission_types, workflow_state, root_account_id, turnitin_enabled
+         FROM public.assignments WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_assignment_by_lti_context_id(
+    pool: &PgPool,
+    lti_id: &str,
+) -> Result<Option<AssignmentLookupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, description, points_possible, due_at, context_id, context_type,
+                lti_context_id, submission_types, workflow_state, root_account_id, turnitin_enabled
+         FROM public.assignments WHERE lti_context_id = $1 LIMIT 1",
+    )
+    .bind(lti_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_assignment_tool_lookup(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<ToolConfigLookupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_id, tool_id, tool_type, tool_product_code,
+                tool_vendor_code, tool_resource_type_code
+         FROM public.assignment_configuration_tool_lookups
+         WHERE assignment_id = $1 LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_active_submission(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<SubmissionLookupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_id, user_id, course_id, group_id, submitted_at,
+                attachment_ids, workflow_state, root_account_id, attempt
+         FROM public.submissions WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_submission_by_attachment_association(
+    pool: &PgPool,
+    attachment_id: i64,
+) -> Result<Option<SubmissionLookupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id, s.assignment_id, s.user_id, s.course_id, s.group_id, s.submitted_at,
+                s.attachment_ids, s.workflow_state, s.root_account_id, s.attempt
+         FROM public.attachment_associations aa
+         JOIN public.submissions s ON s.id = aa.context_id AND aa.context_type = 'Submission'
+         WHERE aa.attachment_id = $1
+         LIMIT 1",
+    )
+    .bind(attachment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn attachment_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM public.attachments WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.is_some())
+}
+
+/// All `versions.yaml` payloads for a submission (`submission.versions`).
+pub async fn submission_versions_yaml(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT yaml FROM public.versions
+         WHERE versionable_type = 'Submission' AND versionable_id = $1 AND yaml IS NOT NULL
+         ORDER BY number ASC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_originality_report_by_id(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<OriginalityReportRow>, sqlx::Error> {
+    sqlx::query_as(&format!("SELECT {OR_COLUMNS} FROM public.originality_reports WHERE id = $1"))
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn find_originality_report_by_attachment(
+    pool: &PgPool,
+    attachment_id: i64,
+    submission_id: Option<i64>,
+) -> Result<Option<OriginalityReportRow>, sqlx::Error> {
+    match submission_id {
+        Some(sid) => {
+            sqlx::query_as(&format!(
+                "SELECT {OR_COLUMNS} FROM public.originality_reports
+                 WHERE attachment_id = $1 AND submission_id = $2 LIMIT 1"
+            ))
+            .bind(attachment_id)
+            .bind(sid)
+            .fetch_optional(pool)
+            .await
+        }
+        None => {
+            sqlx::query_as(&format!(
+                "SELECT {OR_COLUMNS} FROM public.originality_reports
+                 WHERE attachment_id = $1 LIMIT 1"
+            ))
+            .bind(attachment_id)
+            .fetch_optional(pool)
+            .await
+        }
+    }
+}
+
+pub async fn find_originality_report_by_submission_time(
+    pool: &PgPool,
+    submission_id: i64,
+    submission_time: Option<NaiveDateTime>,
+) -> Result<Option<OriginalityReportRow>, sqlx::Error> {
+    match submission_time {
+        Some(ts) => {
+            sqlx::query_as(&format!(
+                "SELECT {OR_COLUMNS} FROM public.originality_reports
+                 WHERE submission_id = $1 AND submission_time = $2 LIMIT 1"
+            ))
+            .bind(submission_id)
+            .bind(ts)
+            .fetch_optional(pool)
+            .await
+        }
+        None => {
+            sqlx::query_as(&format!(
+                "SELECT {OR_COLUMNS} FROM public.originality_reports
+                 WHERE submission_id = $1 AND submission_time IS NULL LIMIT 1"
+            ))
+            .bind(submission_id)
+            .fetch_optional(pool)
+            .await
+        }
+    }
+}
+
+pub async fn find_originality_report_without_attachment(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Option<OriginalityReportRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {OR_COLUMNS} FROM public.originality_reports
+         WHERE submission_id = $1 AND attachment_id IS NULL LIMIT 1"
+    ))
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_lti_link_for_report(
+    pool: impl PgExecutor<'_>,
+    report_id: i64,
+) -> Result<Option<LtiLinkRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, resource_link_id, vendor_code, product_code, resource_type_code,
+                linkable_id, linkable_type, resource_url
+         FROM public.lti_links
+         WHERE linkable_type = 'OriginalityReport' AND linkable_id = $1 LIMIT 1",
+    )
+    .bind(report_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub struct UpsertOriginalityReport<'a> {
+    pub attachment_id: Option<i64>,
+    pub originality_score: Option<f64>,
+    pub originality_report_attachment_id: Option<i64>,
+    pub originality_report_url: Option<&'a str>,
+    pub submission_id: i64,
+    pub workflow_state: &'a str,
+    pub error_message: Option<&'a str>,
+    pub submission_time: Option<NaiveDateTime>,
+    pub root_account_id: i64,
+    pub now: NaiveDateTime,
+}
+
+pub async fn insert_originality_report(
+    pool: impl PgExecutor<'_>,
+    r: &UpsertOriginalityReport<'_>,
+) -> Result<OriginalityReportRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "INSERT INTO public.originality_reports
+         (attachment_id, originality_score, originality_report_attachment_id,
+          originality_report_url, submission_id, workflow_state, error_message,
+          submission_time, root_account_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10)
+         RETURNING {OR_COLUMNS}"
+    ))
+    .bind(r.attachment_id)
+    .bind(r.originality_score)
+    .bind(r.originality_report_attachment_id)
+    .bind(r.originality_report_url)
+    .bind(r.submission_id)
+    .bind(r.workflow_state)
+    .bind(r.error_message)
+    .bind(r.submission_time)
+    .bind(r.root_account_id)
+    .bind(r.now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_originality_report(
+    pool: impl PgExecutor<'_>,
+    id: i64,
+    r: &UpsertOriginalityReport<'_>,
+) -> Result<OriginalityReportRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.originality_reports
+         SET originality_score = $2, originality_report_attachment_id = $3,
+             originality_report_url = $4, workflow_state = $5, error_message = $6,
+             updated_at = $7
+         WHERE id = $1
+         RETURNING {OR_COLUMNS}"
+    ))
+    .bind(id)
+    .bind(r.originality_score)
+    .bind(r.originality_report_attachment_id)
+    .bind(r.originality_report_url)
+    .bind(r.workflow_state)
+    .bind(r.error_message)
+    .bind(r.now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn touch_originality_report(
+    pool: impl PgExecutor<'_>,
+    id: i64,
+    now: NaiveDateTime,
+) -> Result<OriginalityReportRow, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "UPDATE public.originality_reports SET updated_at = $2 WHERE id = $1 RETURNING {OR_COLUMNS}"
+    ))
+    .bind(id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn upsert_lti_link_for_report(
+    pool: impl PgExecutor<'_>,
+    report_id: i64,
+    existing_id: Option<i64>,
+    resource_link_id: &str,
+    vendor_code: &str,
+    product_code: &str,
+    resource_type_code: &str,
+    resource_url: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<LtiLinkRow, sqlx::Error> {
+    if let Some(id) = existing_id {
+        sqlx::query_as(
+            "UPDATE public.lti_links
+             SET vendor_code = $2, product_code = $3, resource_type_code = $4,
+                 resource_url = $5, updated_at = $6
+             WHERE id = $1
+             RETURNING id, resource_link_id, vendor_code, product_code, resource_type_code,
+                       linkable_id, linkable_type, resource_url",
+        )
+        .bind(id)
+        .bind(vendor_code)
+        .bind(product_code)
+        .bind(resource_type_code)
+        .bind(resource_url)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "INSERT INTO public.lti_links
+             (resource_link_id, vendor_code, product_code, resource_type_code,
+              linkable_id, linkable_type, resource_url, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, 'OriginalityReport', $6, $7, $7)
+             RETURNING id, resource_link_id, vendor_code, product_code, resource_type_code,
+                       linkable_id, linkable_type, resource_url",
+        )
+        .bind(resource_link_id)
+        .bind(vendor_code)
+        .bind(product_code)
+        .bind(resource_type_code)
+        .bind(report_id)
+        .bind(resource_url)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+pub async fn delete_lti_link_for_report(
+    pool: impl PgExecutor<'_>,
+    report_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM public.lti_links WHERE linkable_type = 'OriginalityReport' AND linkable_id = $1",
+    )
+    .bind(report_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Peer group submissions (`assignment.submissions.where.not(id: sub.id).where(group_id: group_id)`).
+pub async fn peer_group_submissions(
+    pool: &PgPool,
+    assignment_id: i64,
+    group_id: i64,
+    exclude_submission_id: i64,
+) -> Result<Vec<SubmissionLookupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, assignment_id, user_id, course_id, group_id, submitted_at,
+                attachment_ids, workflow_state, root_account_id, attempt
+         FROM public.submissions
+         WHERE assignment_id = $1 AND group_id = $2 AND id <> $3",
+    )
+    .bind(assignment_id)
+    .bind(group_id)
+    .bind(exclude_submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn has_newer_report(
+    pool: impl PgExecutor<'_>,
+    submission_id: i64,
+    attachment_id: Option<i64>,
+    since: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = match attachment_id {
+        Some(aid) => {
+            sqlx::query_as(
+                "SELECT 1 FROM public.originality_reports
+                 WHERE submission_id = $1 AND attachment_id = $2 AND updated_at >= $3 LIMIT 1",
+            )
+            .bind(submission_id)
+            .bind(aid)
+            .bind(since)
+            .fetch_optional(pool)
+            .await?
+        }
+        None => {
+            sqlx::query_as(
+                "SELECT 1 FROM public.originality_reports
+                 WHERE submission_id = $1 AND attachment_id IS NULL AND updated_at >= $2 LIMIT 1",
+            )
+            .bind(submission_id)
+            .bind(since)
+            .fetch_optional(pool)
+            .await?
+        }
+    };
+    Ok(row.is_some())
+}
+
+pub async fn delete_older_reports(
+    tx: &mut sqlx::PgConnection,
+    submission_id: i64,
+    attachment_id: Option<i64>,
+    before: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let ids: Vec<i64> = match attachment_id {
+        Some(aid) => {
+            sqlx::query_scalar(
+                "SELECT id FROM public.originality_reports
+                 WHERE submission_id = $1 AND attachment_id = $2 AND updated_at < $3",
+            )
+            .bind(submission_id)
+            .bind(aid)
+            .bind(before)
+            .fetch_all(&mut *tx)
+            .await?
+        }
+        None => {
+            sqlx::query_scalar(
+                "SELECT id FROM public.originality_reports
+                 WHERE submission_id = $1 AND attachment_id IS NULL AND updated_at < $2",
+            )
+            .bind(submission_id)
+            .bind(before)
+            .fetch_all(&mut *tx)
+            .await?
+        }
+    };
+    if !ids.is_empty() {
+        sqlx::query(
+            "DELETE FROM public.lti_links WHERE linkable_type = 'OriginalityReport' AND linkable_id = ANY($1)",
+        )
+        .bind(&ids)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM public.originality_reports WHERE id = ANY($1)")
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Users API & Plagiarism Assignments API lookups
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct LtiUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub short_name: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub lti_context_id: Option<String>,
+    pub workflow_state: String,
+    pub email: Option<String>,
+}
+
+const LTI_USER_SELECT: &str = "SELECT u.id, u.name, u.sortable_name, u.short_name,
+    u.created_at, u.lti_context_id, u.workflow_state,
+    (SELECT cc.path FROM public.communication_channels cc
+     WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'deleted'
+     ORDER BY cc.position ASC, cc.id ASC LIMIT 1) AS email
+    FROM public.users u";
+
+pub async fn find_user_by_past_lti_id(pool: &PgPool, lti_id: &str) -> Result<Option<LtiUserRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "{LTI_USER_SELECT}
+         JOIN public.user_past_lti_ids p ON p.user_id = u.id
+         WHERE p.user_lti_context_id = $1 LIMIT 1"
+    ))
+    .bind(lti_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_active_user_by_lti_context_id(
+    pool: &PgPool,
+    lti_id: &str,
+) -> Result<Option<LtiUserRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "{LTI_USER_SELECT}
+         WHERE u.lti_context_id = $1 AND u.workflow_state NOT IN ('deleted', 'rejected') LIMIT 1"
+    ))
+    .bind(lti_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_active_user_by_id(pool: &PgPool, id: i64) -> Result<Option<LtiUserRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "{LTI_USER_SELECT}
+         WHERE u.id = $1 AND u.workflow_state NOT IN ('deleted', 'rejected') LIMIT 1"
+    ))
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_past_lti_id(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT user_lti_context_id FROM public.user_past_lti_ids
+         WHERE user_id = $1 AND context_type = $2 AND context_id = $3 LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+    .map(|opt| opt.flatten())
+}
+
+pub async fn set_user_lti_context_id(
+    pool: &PgPool,
+    user_id: i64,
+    lti_context_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET lti_context_id = $2, updated_at = $3 WHERE id = $1 AND lti_context_id IS NULL")
+        .bind(user_id)
+        .bind(lti_context_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_course_lti_context_id(
+    pool: &PgPool,
+    course_id: i64,
+    lti_context_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.courses SET lti_context_id = $2, updated_at = $3 WHERE id = $1 AND lti_context_id IS NULL")
+        .bind(course_id)
+        .bind(lti_context_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_account_lti_context_id(
+    pool: &PgPool,
+    account_id: i64,
+    lti_context_id: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.accounts SET lti_context_id = $2, updated_at = $3 WHERE id = $1 AND lti_context_id IS NULL")
+        .bind(account_id)
+        .bind(lti_context_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `Course#students.find_by(id: user_id)`: active/invited/completed StudentEnrollment.
+pub async fn user_is_student_in_course(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2
+           AND type = 'StudentEnrollment'
+           AND workflow_state IN ('active', 'invited', 'creation_pending', 'completed')
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// Whether `user_id` is enrolled in any active course with an active assignment linked to `tool_proxy`.
+pub async fn user_visible_to_tool_proxy(
+    pool: &PgPool,
+    user_id: i64,
+    vendor_code: &str,
+    product_code: &str,
+    resource_type_codes: &[String],
+) -> Result<bool, sqlx::Error> {
+    if resource_type_codes.is_empty() {
+        return Ok(false);
+    }
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.enrollments e
+         JOIN public.courses c ON c.id = e.course_id
+         JOIN public.assignments a ON a.context_id = c.id AND a.context_type = 'Course'
+         JOIN public.assignment_configuration_tool_lookups actl ON actl.assignment_id = a.id
+         WHERE e.user_id = $1
+           AND c.workflow_state NOT IN ('deleted')
+           AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate')
+           AND actl.tool_vendor_code = $2
+           AND actl.tool_product_code = $3
+           AND actl.tool_resource_type_code = ANY($4)
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(vendor_code)
+    .bind(product_code)
+    .bind(resource_type_codes)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+/// `group.participating_users` for `Lti::UsersApiController#group_index`.
+pub async fn group_participating_users(
+    pool: &PgPool,
+    group_id: i64,
+) -> Result<Vec<LtiUserRow>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "{LTI_USER_SELECT}
+         JOIN public.group_memberships gm ON gm.user_id = u.id
+         WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted'
+           AND u.workflow_state NOT IN ('deleted', 'rejected')
+         ORDER BY u.id ASC"
+    ))
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Check if an assignment has any active assignment_overrides.
+pub async fn assignment_has_overrides(pool: &PgPool, assignment_id: i64) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM public.assignment_overrides
+         WHERE assignment_id = $1 AND workflow_state = 'active' LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.is_some())
+}
+
+// ============================================================================
+// LTI Analytics (xAPI, Caliper), Logout, Turnitin, ErrorReport
+// ============================================================================
+
+pub async fn increment_enrollment_activity_time(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    seconds: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.enrollments
+         SET total_activity_time = COALESCE(total_activity_time, 0) + $3
+         WHERE course_id = $1 AND user_id = $2",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .bind(seconds as i32)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn log_asset_user_access(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_group_code: &str,
+    asset_category: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM public.asset_user_accesses
+         WHERE user_id = $1 AND context_type = 'Course' AND context_id = $2
+           AND asset_code = $3 LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .bind(asset_code)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some((id,)) = existing {
+        sqlx::query(
+            "UPDATE public.asset_user_accesses
+             SET view_score = COALESCE(view_score, 0) + 1, updated_at = $2, last_access = $2
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO public.asset_user_accesses
+             (user_id, context_type, context_id, root_account_id, asset_code,
+              asset_group_code, asset_category, view_score, participate_score,
+              last_access, created_at, updated_at)
+             VALUES ($1, 'Course', $2, $3, $4, $5, $6, 1, 0, $7, $7, $7)",
+        )
+        .bind(user_id)
+        .bind(course_id)
+        .bind(root_account_id)
+        .bind(asset_code)
+        .bind(asset_group_code)
+        .bind(asset_category)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn insert_page_view(
+    pool: &PgPool,
+    request_id: &str,
+    user_id: i64,
+    course_id: i64,
+    account_id: i64,
+    url: Option<&str>,
+    interaction_seconds: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.page_views
+         (request_id, user_id, context_type, context_id, account_id, url,
+          interaction_seconds, created_at, updated_at)
+         VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $7)",
+    )
+    .bind(request_id)
+    .bind(user_id)
+    .bind(course_id)
+    .bind(account_id)
+    .bind(url)
+    .bind(interaction_seconds.map(|s| s as f64))
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn insert_error_report(
+    pool: &PgPool,
+    category: &str,
+    message: &str,
+    subject: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.error_reports (category, message, subject, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $4)",
+    )
+    .bind(category)
+    .bind(message)
+    .bind(subject)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn pseudonym_exists(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> =
+        sqlx::query_as("SELECT 1 FROM public.pseudonyms WHERE id = $1")
+            .bind(id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(row.is_some())
+}
+
+pub async fn disable_assignment_turnitin(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET turnitin_enabled = false WHERE id = $1")
+        .bind(assignment_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+// ============================================================================
+// ContentTag / Lti::ResourceLink (for sessionless launch & launches)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ContentTagRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub content_id: Option<i64>,
+    pub content_type: Option<String>,
+    pub context_module_id: Option<i64>,
+    pub tag_type: String,
+    pub title: Option<String>,
+    pub url: Option<String>,
+    pub workflow_state: String,
+}
+
+pub async fn find_content_tag(pool: &PgPool, id: i64) -> Result<Option<ContentTagRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, content_id, content_type,
+                context_module_id, tag_type, title, url, workflow_state
+         FROM public.content_tags WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_assignment_external_tool_tag(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<ContentTagRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, content_id, content_type,
+                context_module_id, tag_type, title, url, workflow_state
+         FROM public.content_tags
+         WHERE context_type = 'Assignment' AND context_id = $1
+           AND tag_type = 'learning_outcomes' IS FALSE
+           AND workflow_state <> 'deleted'
+           AND content_type IN ('ContextExternalTool', 'Lti::MessageHandler')
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ResourceLinkRow {
+    pub id: i64,
+    pub context_external_tool_id: i64,
+    pub workflow_state: String,
+    pub root_account_id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub lookup_uuid: String,
+    pub resource_link_uuid: String,
+    pub url: Option<String>,
+    pub lti_1_1_id: Option<String>,
+    pub title: Option<String>,
+}
+
+pub async fn find_resource_link_by_lookup_uuid(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    lookup_uuid: &str,
+) -> Result<Option<ResourceLinkRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_external_tool_id, workflow_state, root_account_id,
+                context_id, context_type, lookup_uuid::text, resource_link_uuid::text,
+                url, lti_1_1_id, title
+         FROM public.lti_resource_links
+         WHERE lookup_uuid::text = $1 AND context_type = $2 AND context_id = $3
+           AND workflow_state = 'active'
+         LIMIT 1",
+    )
+    .bind(lookup_uuid)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await
+}
+
+// ============================================================================
+// LTI launch role facts (`Lti::SubstitutionsHelper#current_lis_roles` & `#all_roles`)
+// ============================================================================
+
+#[derive(Clone, Debug, Default)]
+pub struct UserLtiRoleFacts {
+    /// `course.current_enrollments.where(user_id:)` types (non-rejected/completed/deleted/inactive).
+    pub course_enrollment_types: Vec<String>,
+    /// Whether the user has any active `AccountUser` in `context.account_chain`.
+    pub has_context_account_admin: bool,
+    /// Whether the user has any active `AccountUser` in `Account.site_admin`.
+    pub is_site_admin: bool,
+    /// Distinct active enrollment types for `user_id` across `root_account_id`.
+    pub root_active_enrollment_types: Vec<String>,
+    /// Whether the user has any active `AccountUser` in an active account under `root_account_id`.
+    pub has_root_account_admin: bool,
+}
+
+pub async fn user_lti_role_facts(
+    pool: &PgPool,
+    user_id: i64,
+    course_id: Option<i64>,
+    context_account_ids: &[i64],
+    root_account_id: i64,
+) -> Result<UserLtiRoleFacts, sqlx::Error> {
+    let course_enrollment_types: Vec<String> = if let Some(cid) = course_id {
+        sqlx::query_scalar(
+            "SELECT type
+             FROM public.enrollments
+             WHERE course_id = $1 AND user_id = $2
+               AND workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+             ORDER BY id",
+        )
+        .bind(cid)
+        .bind(user_id)
+        .fetch_all(pool)
+        .await?
+    } else {
+        Vec::new()
+    };
+
+    let has_context_account_admin: bool = if context_account_ids.is_empty() {
+        false
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM public.account_users
+                WHERE user_id = $1 AND account_id = ANY($2) AND workflow_state = 'active'
+            )",
+        )
+        .bind(user_id)
+        .bind(context_account_ids)
+        .fetch_one(pool)
+        .await?
+    };
+
+    let is_site_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM public.account_users au
+            INNER JOIN public.accounts a ON a.id = au.account_id
+            WHERE au.user_id = $1 AND au.workflow_state = 'active'
+              AND a.name = 'Site Admin' AND a.workflow_state = 'active'
+              AND a.parent_account_id IS NULL AND a.root_account_id IS NULL
+        )",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+
+    let root_active_enrollment_types: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT type
+         FROM public.enrollments
+         WHERE root_account_id = $1 AND user_id = $2 AND workflow_state = 'active'",
+    )
+    .bind(root_account_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+
+    let has_root_account_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM public.account_users au
+            INNER JOIN public.accounts a ON a.id = au.account_id
+            WHERE au.user_id = $1 AND au.workflow_state = 'active'
+              AND a.workflow_state = 'active'
+              AND (a.id = $2 OR a.root_account_id = $2)
+        )",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await?;
+
+    Ok(UserLtiRoleFacts {
+        course_enrollment_types,
+        has_context_account_admin,
+        is_site_admin,
+        root_active_enrollment_types,
+        has_root_account_admin,
+    })
+}

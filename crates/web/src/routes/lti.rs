@@ -1,0 +1,514 @@
+//! Route group `lti` (`rust/docs/route-groups.md`).
+//!
+//! Submodules:
+//! - `crypto`: OAuth 1.0a HMAC-SHA1, Canvas::Security JWT, LTI 2 OAuth2 AccessToken,
+//!   Analytics/Logout HMAC tokens, MD5, and minimal Redis RESP client.
+//! - `settings`: `ContextExternalTool` YAML settings, placements, URL matching,
+//!   identity hash, and `external_tool_json`.
+//! - `lti_apps`: `lti/lti_apps#{launch_definitions,index}`, `lti/tool_default_icon#show`.
+//! - `external_tools`: `external_tools` JSON API (`index`, `show`, `create`, `update`,
+//!   `destroy`, `all_visible_nav_tools`, `visible_course_nav_tools`, `mark/unmark_rce_favorite`).
+
+pub mod crypto;
+mod external_tools;
+pub mod ims_services;
+mod launches;
+mod lti_api;
+mod lti_apps;
+mod originality_reports;
+pub mod settings;
+
+use axum::Router;
+use axum::response::Response;
+use axum::routing::{get, post, put};
+use canvas_core::id::{GlobalId, IDS_PER_SHARD};
+use canvas_db::PgPool;
+use canvas_db::lti_rows::{self as db, AccountRow, CourseRow, GroupRow};
+use canvas_flags::{Env as FlagEnv, Target};
+use canvas_policy::Policy;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::load::{Scope, load};
+
+use super::ported;
+use crate::AppState;
+use crate::api::{ApiError, Call, Fallback};
+use crate::policy_flags::PolicyFlags;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // LTI Apps (`lti/lti_apps`)
+        .route(
+            "/api/v1/courses/{course_id}/lti_apps/launch_definitions",
+            ported(get(lti_apps::course_launch_definitions)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/lti_apps/launch_definitions.json",
+            ported(get(lti_apps::course_launch_definitions)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/lti_apps/launch_definitions",
+            ported(get(lti_apps::account_launch_definitions)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/lti_apps/launch_definitions.json",
+            ported(get(lti_apps::account_launch_definitions)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/lti_apps",
+            ported(get(lti_apps::course_lti_apps_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/lti_apps.json",
+            ported(get(lti_apps::course_lti_apps_index)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/lti_apps",
+            ported(get(lti_apps::account_lti_apps_index)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/lti_apps.json",
+            ported(get(lti_apps::account_lti_apps_index)),
+        )
+        .route("/lti/tool_default_icon", ported(get(lti_apps::tool_default_icon)))
+        // External Tools API (`external_tools`)
+        .route(
+            "/api/v1/external_tools/visible_course_nav_tools",
+            ported(get(external_tools::all_visible_nav_tools)),
+        )
+        .route(
+            "/api/v1/external_tools/visible_course_nav_tools.json",
+            ported(get(external_tools::all_visible_nav_tools)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/external_tools/visible_course_nav_tools",
+            ported(get(external_tools::visible_course_nav_tools)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/external_tools/visible_course_nav_tools.json",
+            ported(get(external_tools::visible_course_nav_tools)),
+        )
+        // Sessionless & HTML External Tool Launches
+        .route(
+            "/api/v1/courses/{course_id}/external_tools/sessionless_launch",
+            ported(get(launches::course_generate_sessionless_launch)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/external_tools/sessionless_launch.json",
+            ported(get(launches::course_generate_sessionless_launch)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/external_tools/sessionless_launch",
+            ported(get(launches::account_generate_sessionless_launch)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/external_tools/sessionless_launch.json",
+            ported(get(launches::account_generate_sessionless_launch)),
+        )
+        .route(
+            "/courses/{course_id}/external_tools/sessionless_launch",
+            ported(get(launches::course_sessionless_launch_html)),
+        )
+        .route(
+            "/accounts/{account_id}/external_tools/sessionless_launch",
+            ported(get(launches::account_sessionless_launch_html)),
+        )
+        .route(
+            "/courses/{course_id}/external_tools/{id}",
+            ported(get(launches::course_external_tool_show_html)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/external_tools",
+            ported(get(external_tools::course_index).post(external_tools::course_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/external_tools.json",
+            ported(get(external_tools::course_index).post(external_tools::course_create)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/external_tools",
+            ported(get(external_tools::account_index).post(external_tools::account_create)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/external_tools.json",
+            ported(get(external_tools::account_index).post(external_tools::account_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/external_tools",
+            ported(get(external_tools::group_index)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/external_tools.json",
+            ported(get(external_tools::group_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/external_tools/{external_tool_id}",
+            ported(
+                get(external_tools::course_show)
+                    .put(external_tools::course_update)
+                    .delete(external_tools::course_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/external_tools/{external_tool_id}",
+            ported(
+                get(external_tools::account_show)
+                    .put(external_tools::account_update)
+                    .delete(external_tools::account_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/external_tools/rce_favorites/{id}",
+            ported(
+                post(external_tools::mark_rce_favorite).delete(external_tools::unmark_rce_favorite),
+            ),
+        )
+        // Originality Reports API (`lti/originality_reports_api`)
+        .route(
+            "/api/lti/assignments/{assignment_id}/submissions/{submission_id}/originality_report",
+            ported(post(originality_reports::create_by_submission)),
+        )
+        .route(
+            "/api/lti/assignments/{assignment_id}/submissions/{submission_id}/originality_report/{id}",
+            ported(
+                get(originality_reports::show_by_submission)
+                    .put(originality_reports::update_by_submission),
+            ),
+        )
+        .route(
+            "/api/lti/assignments/{assignment_id}/files/{file_id}/originality_report",
+            ported(
+                get(originality_reports::show_by_file).put(originality_reports::update_by_file),
+            ),
+        )
+        // IMS / LTI 2 Services (`lti/ims/*`, `lti/plagiarism_assignments_api`, `lti/users_api`, `lti/tool_proxy`)
+        .route(
+            "/api/lti/accounts/{account_id}/authorize",
+            ported(post(ims_services::ims_authorize)),
+        )
+        .route(
+            "/api/lti/assignments/{assignment_id}",
+            ported(get(ims_services::plagiarism_assignment_show)),
+        )
+        .route(
+            "/api/lti/users/{id}",
+            ported(get(ims_services::lti_users_show)),
+        )
+        .route(
+            "/api/lti/groups/{group_id}/users",
+            ported(get(ims_services::lti_users_group_index)),
+        )
+        .route(
+            "/api/lti/accounts/{account_id}/tool_consumer_profile",
+            ported(get(ims_services::tool_consumer_profile_show)),
+        )
+        .route(
+            "/api/lti/accounts/{account_id}/tool_consumer_profile/{tool_consumer_profile_id}",
+            ported(get(ims_services::tool_consumer_profile_show_with_id)),
+        )
+        .route(
+            "/api/lti/tool_proxy/{tool_proxy_guid}",
+            ported(get(ims_services::ims_tool_proxy_show)),
+        )
+        .route(
+            "/api/lti/accounts/{account_id}/tool_proxy",
+            ported(post(ims_services::ims_tool_proxy_re_reg)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/tool_proxies/{tool_proxy_id}",
+            ported(
+                put(ims_services::account_tool_proxy_update)
+                    .delete(ims_services::account_tool_proxy_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/tool_proxies/{tool_proxy_id}",
+            ported(
+                put(ims_services::course_tool_proxy_update)
+                    .delete(ims_services::course_tool_proxy_destroy),
+            ),
+        )
+        // LTI 1.1 OAuth-signed Services (`lti_api`)
+        .route(
+            "/api/lti/v1/xapi/{token}",
+            ported(post(lti_api::xapi_service)),
+        )
+        .route(
+            "/api/lti/v1/caliper/{token}",
+            ported(post(lti_api::caliper_service)),
+        )
+        .route(
+            "/api/lti/v1/logout_service/{token}",
+            ported(post(lti_api::logout_service)),
+        )
+        .route(
+            "/api/lti/v1/turnitin/outcomes_placement/{tool_id}",
+            ported(post(lti_api::turnitin_outcomes_placement)),
+        )
+}
+
+pub(crate) type Outcome = Result<Response, Fallback>;
+
+pub(crate) enum ContextKind {
+    Course(CourseRow),
+    Account(AccountRow),
+}
+
+impl ContextKind {
+    pub fn db_type(&self) -> &'static str {
+        match self {
+            ContextKind::Course(_) => "Course",
+            ContextKind::Account(_) => "Account",
+        }
+    }
+
+    pub fn url_segment(&self) -> &'static str {
+        match self {
+            ContextKind::Course(_) => "courses",
+            ContextKind::Account(_) => "accounts",
+        }
+    }
+
+    pub fn id(&self) -> i64 {
+        match self {
+            ContextKind::Course(c) => c.id,
+            ContextKind::Account(a) => a.id,
+        }
+    }
+
+    pub fn account_id(&self) -> i64 {
+        match self {
+            ContextKind::Course(c) => c.account_id,
+            ContextKind::Account(a) => a.id,
+        }
+    }
+
+    pub fn root_account_id(&self) -> i64 {
+        match self {
+            ContextKind::Course(c) => c.root_account_id,
+            ContextKind::Account(a) => a.resolved_root_id(),
+        }
+    }
+}
+
+pub(crate) fn require_user(call: &Call) -> Option<Response> {
+    if call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref()).is_none() {
+        Some(ims_services::with_no_store(call.error(ApiError::Unauthenticated)))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn path_id(raw: &str) -> Result<&str, Fallback> {
+    let id = raw.strip_suffix(".json").unwrap_or(raw);
+    if id.contains('.') {
+        return Err(Fallback("path format"));
+    }
+    Ok(id)
+}
+
+pub(crate) struct Env<'a> {
+    pub call: &'a Call,
+    pub pool: &'a PgPool,
+    pub site_admin: i64,
+    pub shard: i64,
+}
+
+impl<'a> Env<'a> {
+    pub async fn new(call: &'a Call) -> Result<Env<'a>, Fallback> {
+        if call.ctx.login.as_ref().is_some_and(|l| l.real.is_some()) {
+            return Err(Fallback("masquerading"));
+        }
+        let pool = call.ctx.app.db.default_pool();
+        let site_admin = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .ok_or(Fallback("Account.site_admin creation"))?
+            .id;
+        let shard = canvas_db::default_shard_id(pool).await?;
+        Ok(Env { call, pool, site_admin, shard })
+    }
+
+    pub fn user_id(&self) -> Option<i64> {
+        self.call.ctx.login.as_ref().map(|l| l.user.id)
+    }
+
+    pub fn unauthorized_error(&self) -> ApiError {
+        if self.user_id().is_some() {
+            ApiError::Unauthorized
+        } else {
+            ApiError::Unauthenticated
+        }
+    }
+
+    pub fn render(&self, e: ApiError) -> Outcome {
+        let no_store = matches!(e, ApiError::Unauthenticated);
+        let res = self.call.error(e);
+        Ok(if no_store {
+            ims_services::with_no_store(res)
+        } else {
+            res
+        })
+    }
+
+    pub fn local_id(&self, raw: &str) -> Result<i64, Fallback> {
+        let id = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
+        if id.shard() != 0 && id.shard() != self.shard {
+            return Err(Fallback("cross-shard id"));
+        }
+        Ok(id.local())
+    }
+
+    pub async fn find_account(&self, raw: &str) -> Result<Option<AccountRow>, Fallback> {
+        let id = match raw {
+            "self" => self.call.ctx.domain_root_account.id,
+            "site_admin" => self.site_admin,
+            "default" => match canvas_db::accounts::special(self.pool, "default").await? {
+                Some(a) => a.id,
+                None => return Err(Fallback("Account.default creation")),
+            },
+            raw => self.local_id(raw)?,
+        };
+        Ok(db::find_account(self.pool, id)
+            .await?
+            .filter(|a| a.workflow_state != "deleted"))
+    }
+
+    fn flag_env(&self) -> FlagEnv<'_> {
+        FlagEnv {
+            pool: self.pool,
+            registry: &self.call.ctx.app.flags,
+            site_admin_id: Some(self.site_admin),
+            domain_root_account_id: Some(self.call.ctx.domain_root_account.id),
+            local: self.call.ctx.app.test_mode,
+        }
+    }
+
+    pub async fn site_admin_flag(&self, flag: &str) -> Result<bool, Fallback> {
+        let env = self.flag_env();
+        let target = Target::account(&env, self.site_admin).await?;
+        Ok(env.feature_enabled(&target, flag).await?)
+    }
+
+    pub async fn account_flag(&self, account_id: i64, flag: &str) -> Result<bool, Fallback> {
+        let env = self.flag_env();
+        let target = Target::account(&env, account_id).await?;
+        Ok(env.feature_enabled(&target, flag).await?)
+    }
+
+    pub async fn course_flag(&self, course_id: i64, flag: &str) -> Result<bool, Fallback> {
+        let env = self.flag_env();
+        let Some(target) = Target::load(
+            &env,
+            canvas_db::feature_flags::ContextRef::Course(course_id),
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        Ok(env.feature_enabled(&target, flag).await?)
+    }
+
+    pub async fn grants_account(&self, account_id: i64, right: &'static str) -> Result<bool, Fallback> {
+        let uid = self.user_id().map(UserId);
+        let scope = Scope {
+            users: uid.into_iter().collect(),
+            accounts: vec![AccountId(account_id), AccountId(self.site_admin)],
+            courses: vec![],
+        };
+        let facts = load(self.pool, &scope).await?;
+        let target = facts
+            .accounts
+            .get(&AccountId(account_id))
+            .ok_or(Fallback("account facts"))?;
+        let env = self.flag_env();
+        let now = self.call.ctx.clock.now_naive();
+        let granted = PolicyFlags::new(&self.call.ctx.app.flags)
+            .settle(&env, |flags| Policy::new(&facts, flags, now).grants(target, uid, right))
+            .await?;
+        Ok(granted)
+    }
+
+    pub async fn grants_course(&self, course_id: i64, right: &str) -> Result<bool, Fallback> {
+        let uid = self.user_id().map(UserId);
+        let scope = Scope {
+            users: uid.into_iter().collect(),
+            accounts: vec![AccountId(self.site_admin)],
+            courses: vec![CourseId(course_id)],
+        };
+        let facts = load(self.pool, &scope).await?;
+        let target = facts
+            .courses
+            .get(&CourseId(course_id))
+            .ok_or(Fallback("course facts"))?;
+        let env = self.flag_env();
+        let now = self.call.ctx.clock.now_naive();
+        let granted = PolicyFlags::new(&self.call.ctx.app.flags)
+            .settle(&env, |flags| Policy::new(&facts, flags, now).grants(target, uid, right))
+            .await?;
+        Ok(granted)
+    }
+
+    pub async fn grants_context(&self, ctx: &ContextKind, right: &'static str) -> Result<bool, Fallback> {
+        match ctx {
+            ContextKind::Course(c) => self.grants_course(c.id, right).await,
+            ContextKind::Account(a) => self.grants_account(a.id, right).await,
+        }
+    }
+
+    pub async fn grants_group(&self, g: &GroupRow) -> Result<bool, Fallback> {
+        let Some(uid) = self.user_id() else {
+            return Ok(false);
+        };
+        if db::is_group_member(self.pool, g.id, uid).await? {
+            return Ok(true);
+        }
+        match g.context_type.as_str() {
+            "Course" => self.grants_course(g.context_id, "read").await,
+            "Account" => self.grants_account(g.context_id, "read").await,
+            _ => Err(Fallback("group context read check")),
+        }
+    }
+
+    /// `Lti::V1p1::Asset.opaque_identifier_for(context)` for Course or Account.
+    pub async fn opaque_id_for_context(
+        &self,
+        context_type: &str,
+        context_id: i64,
+    ) -> Result<String, Fallback> {
+        let key = self
+            .call
+            .ctx
+            .app
+            .encryption_keys
+            .first()
+            .ok_or(Fallback("missing encryption key"))?;
+        let global_id = self.shard * IDS_PER_SHARD + context_id;
+        let now = self.call.ctx.clock.now_naive();
+        match context_type {
+            "Course" => {
+                if let Some(c) = db::find_course(self.pool, context_id).await? {
+                    if let Some(id) = c.lti_context_id {
+                        return Ok(id);
+                    }
+                    let computed = crypto::hmac_sha1_hex(&format!("course_{global_id}"), key);
+                    db::set_course_lti_context_id(self.pool, context_id, &computed, now).await?;
+                    return Ok(computed);
+                }
+            }
+            "Account" => {
+                if let Some(a) = db::find_account(self.pool, context_id).await? {
+                    if let Some(id) = a.lti_context_id {
+                        return Ok(id);
+                    }
+                    let computed = crypto::hmac_sha1_hex(&format!("account_{global_id}"), key);
+                    db::set_account_lti_context_id(self.pool, context_id, &computed, now).await?;
+                    return Ok(computed);
+                }
+            }
+            _ => {}
+        }
+        Ok(crypto::hmac_sha1_hex(
+            &format!("{}_{global_id}", context_type.to_lowercase()),
+            key,
+        ))
+    }
+}

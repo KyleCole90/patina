@@ -1,0 +1,1452 @@
+//! `ExternalToolsController` JSON API actions:
+//! - `index` (Course, Account, Group)
+//! - `show` (Course, Account)
+//! - `create`, `update`, `destroy` (Course, Account)
+//! - `all_visible_nav_tools`, `visible_course_nav_tools`
+//! - `mark_rce_favorite`, `unmark_rce_favorite`
+
+use std::collections::HashMap;
+
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use canvas_core::id::IDS_PER_SHARD;
+use canvas_core::yaml::{self, Value as YamlVal};
+use canvas_db::lti_rows::{self as db, AccountRow, CourseRow, ExternalToolRow, NewExternalTool};
+use serde_json::{Map, Value, json};
+
+use super::settings::{
+    ALL_PLACEMENTS, LEGACY_DEFAULT_PLACEMENTS, ToolJsonOpts, account_chain_i64_list,
+    calculate_identity_hash, deployment_id, dump_settings, extension_keys_for_placement,
+    extension_setting_prop, external_tool_json, has_placement, parse_settings, placement_object,
+    valid_placements, yaml_to_json,
+};
+use super::{ContextKind, Env, Outcome, path_id, require_user};
+use crate::AppState;
+use crate::api::{self, ApiError, Fallback, Page, Param};
+
+// ============================================================================
+// Route entrypoints
+// ============================================================================
+
+pub async fn course_index(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = Env::new(&call).await?;
+        let cid = e.local_id(path_id(&course_id)?)?;
+        let Some(c) = db::find_course(e.pool, cid).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if c.workflow_state == "deleted" {
+            return e.render(ApiError::NotFound);
+        }
+        index_action(&e, IndexContext::Course(c)).await
+    })
+    .await
+}
+
+pub async fn account_index(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = Env::new(&call).await?;
+        let Some(a) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        index_action(&e, IndexContext::Account(a)).await
+    })
+    .await
+}
+
+pub async fn group_index(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = Env::new(&call).await?;
+        let gid = e.local_id(path_id(&group_id)?)?;
+        let Some(g) = db::find_group(e.pool, gid).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if g.workflow_state == "deleted" {
+            return e.render(ApiError::NotFound);
+        }
+        index_action(&e, IndexContext::Group(g)).await
+    })
+    .await
+}
+
+pub async fn course_show(
+    State(app): State<AppState>,
+    Path((course_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = Env::new(&call).await?;
+        let cid = e.local_id(path_id(&course_id)?)?;
+        let tid = e.local_id(path_id(&tool_id)?)?;
+        let Some(c) = db::find_course(e.pool, cid).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if c.workflow_state == "deleted" {
+            return e.render(ApiError::NotFound);
+        }
+        show_action(&e, ContextKind::Course(c), tid).await
+    })
+    .await
+}
+
+pub async fn account_show(
+    State(app): State<AppState>,
+    Path((account_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let tid = e.local_id(path_id(&tool_id)?)?;
+        let Some(a) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        show_action(&e, ContextKind::Account(a), tid).await
+    })
+    .await
+}
+
+pub async fn course_create(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let cid = e.local_id(path_id(&course_id)?)?;
+        let Some(c) = db::find_course(e.pool, cid).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if c.workflow_state == "deleted" {
+            return e.render(ApiError::NotFound);
+        }
+        create_action(&e, ContextKind::Course(c)).await
+    })
+    .await
+}
+
+pub async fn account_create(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let Some(a) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        create_action(&e, ContextKind::Account(a)).await
+    })
+    .await
+}
+
+pub async fn course_update(
+    State(app): State<AppState>,
+    Path((course_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let cid = e.local_id(path_id(&course_id)?)?;
+        let tid = e.local_id(path_id(&tool_id)?)?;
+        let Some(c) = db::find_course(e.pool, cid).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if c.workflow_state == "deleted" {
+            return e.render(ApiError::NotFound);
+        }
+        update_action(&e, ContextKind::Course(c), tid).await
+    })
+    .await
+}
+
+pub async fn account_update(
+    State(app): State<AppState>,
+    Path((account_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let tid = e.local_id(path_id(&tool_id)?)?;
+        let Some(a) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        update_action(&e, ContextKind::Account(a), tid).await
+    })
+    .await
+}
+
+pub async fn course_destroy(
+    State(app): State<AppState>,
+    Path((course_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let cid = e.local_id(path_id(&course_id)?)?;
+        let tid = e.local_id(path_id(&tool_id)?)?;
+        let Some(c) = db::find_course(e.pool, cid).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if c.workflow_state == "deleted" {
+            return e.render(ApiError::NotFound);
+        }
+        destroy_action(&e, ContextKind::Course(c), tid).await
+    })
+    .await
+}
+
+pub async fn account_destroy(
+    State(app): State<AppState>,
+    Path((account_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let tid = e.local_id(path_id(&tool_id)?)?;
+        let Some(a) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        destroy_action(&e, ContextKind::Account(a), tid).await
+    })
+    .await
+}
+
+pub async fn all_visible_nav_tools(State(app): State<AppState>, req: Request) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = Env::new(&call).await?;
+        all_visible_nav_tools_action(&e).await
+    })
+    .await
+}
+
+pub async fn visible_course_nav_tools(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        let e = Env::new(&call).await?;
+        let cid = e.local_id(path_id(&course_id)?)?;
+        let Some(c) = db::find_course(e.pool, cid).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        if c.workflow_state == "deleted" {
+            return e.render(ApiError::NotFound);
+        }
+        if !e.grants_course(c.id, "read").await? {
+            return e.render(e.unauthorized_error());
+        }
+        let out = visible_nav_tools_for_courses(&e, &[c]).await?;
+        Ok(e.call.json(Value::Array(out)))
+    })
+    .await
+}
+
+pub async fn mark_rce_favorite(
+    State(app): State<AppState>,
+    Path((account_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let tid = e.local_id(path_id(&tool_id)?)?;
+        let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        mark_rce_favorite_action(&e, acc, tid).await
+    })
+    .await
+}
+
+pub async fn unmark_rce_favorite(
+    State(app): State<AppState>,
+    Path((account_id, tool_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        if let Some(err) = require_user(&call) {
+            return Ok(err);
+        }
+        let e = Env::new(&call).await?;
+        let tid = e.local_id(path_id(&tool_id)?)?;
+        let Some(acc) = e.find_account(path_id(&account_id)?).await? else {
+            return e.render(ApiError::NotFound);
+        };
+        unmark_rce_favorite_action(&e, acc, tid).await
+    })
+    .await
+}
+
+// ============================================================================
+// Implementations
+// ============================================================================
+
+enum IndexContext {
+    Course(CourseRow),
+    Account(AccountRow),
+    Group(db::GroupRow),
+}
+
+async fn index_action(e: &Env<'_>, ctx: IndexContext) -> Outcome {
+    if e.call.params.has("include_personal") {
+        return Err(Fallback("external_tools include_personal"));
+    }
+
+    // Authorization + context chain resolution
+    let (course_ids, account_chain, group_ids, root_account_id, base_url, fav_chain_acc_id) = match &ctx {
+        IndexContext::Course(c) => {
+            if !e.grants_course(c.id, "read").await? {
+                return e.render(e.unauthorized_error());
+            }
+            let chain = db::account_chain(e.pool, c.account_id).await?;
+            let url = format!("{}/api/v1/courses/{}/external_tools", e.call.origin, c.id);
+            (vec![c.id], chain, vec![], c.root_account_id, url, c.account_id)
+        }
+        IndexContext::Account(a) => {
+            if !e.grants_account(a.id, "read").await? {
+                return e.render(e.unauthorized_error());
+            }
+            let chain = db::account_chain(e.pool, a.id).await?;
+            let url = format!("{}/api/v1/accounts/{}/external_tools", e.call.origin, a.id);
+            (vec![], chain, vec![], a.resolved_root_id(), url, a.id)
+        }
+        IndexContext::Group(g) => {
+            if !e.grants_group(g).await? {
+                return e.render(e.unauthorized_error());
+            }
+            let (c_ids, acc_id) = if g.context_type == "Course" {
+                let Some(c) = db::find_course(e.pool, g.context_id).await? else {
+                    return e.render(ApiError::NotFound);
+                };
+                (vec![c.id], c.account_id)
+            } else {
+                (vec![], g.context_id)
+            };
+            let chain = db::account_chain(e.pool, acc_id).await?;
+            let url = format!("{}/api/v1/groups/{}/external_tools", e.call.origin, g.id);
+            (c_ids, chain, vec![g.id], g.root_account_id, url, acc_id)
+        }
+    };
+
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let include_parents = e.call.params.boolean("include_parents");
+
+    let mut tools = if include_parents {
+        db::list_active_tools_for_contexts(e.pool, &course_ids, &account_ids, &group_ids).await?
+    } else {
+        match &ctx {
+            IndexContext::Course(c) => db::list_active_tools_only_for(e.pool, "Course", c.id).await?,
+            IndexContext::Account(a) => db::list_active_tools_only_for(e.pool, "Account", a.id).await?,
+            // Group does not have context_external_tools association (`ContextToolFinder.only_for` returns none)
+            IndexContext::Group(_) => vec![],
+        }
+    };
+
+    let tool_ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
+    if e.account_flag(root_account_id, "lti_registrations_next").await?
+        && tools.iter().any(|t| t.lti_version == "1.3")
+        && db::has_context_controls(e.pool, &tool_ids).await?
+    {
+        return Err(Fallback("lti_registrations_next context controls"));
+    }
+
+    // `search_term` filter (case-insensitive substring match on `name`)
+    if let Some(term) = e.call.params.get("search_term").filter(|s| !s.is_empty()) {
+        let needle = term.to_lowercase();
+        tools.retain(|t| t.name.to_lowercase().contains(&needle));
+    }
+
+    let placement_rows = db::placements_for_tools(e.pool, &tool_ids).await?;
+    let mut tool_placements: HashMap<i64, Vec<String>> = HashMap::new();
+    for (tid, p) in placement_rows {
+        tool_placements.entry(tid).or_default().push(p);
+    }
+
+    if let Some(placement) = e.call.params.get("placement").filter(|s| !s.is_empty()) {
+        let is_legacy = LEGACY_DEFAULT_PLACEMENTS.contains(&placement);
+        tools.retain(|t| {
+            let tp = tool_placements.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
+            if tp.iter().any(|x| x == placement) {
+                return true;
+            }
+            is_legacy
+                && t.lti_version == "1.1"
+                && !t.not_selectable
+                && (t.url.as_deref().is_some_and(|s| !s.is_empty())
+                    || t.domain.as_deref().is_some_and(|s| !s.is_empty()))
+        });
+    }
+
+    if e.call.params.boolean("selectable") {
+        tools.retain(|t| !t.not_selectable);
+    }
+
+    let Some(page) = Page::from_params(&e.call.params, tools.len()) else {
+        return e.render(ApiError::Status(StatusCode::NOT_FOUND));
+    };
+    let slice = page.slice(&tools);
+
+    let serialized = serialize_tools(e, slice, &tool_placements, fav_chain_acc_id, root_account_id).await?;
+    let link = page.link_header(&base_url, &e.call.params);
+    Ok(api::with_link(e.call.json(Value::Array(serialized)), &link))
+}
+
+async fn show_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
+    if matches!(ctx, ContextKind::Course(_)) && !e.grants_context(&ctx, "read").await? {
+        return e.render(e.unauthorized_error());
+    }
+    let Some(tool) = db::find_active_tool_in_context(e.pool, ctx.db_type(), ctx.id(), tool_id).await? else {
+        return e.render(ApiError::NotFound);
+    };
+    // Environment overrides (test_cluster?) fall back to Rails if tool has `environments` setting
+    let settings = parse_settings(tool.settings.as_deref())?;
+    if settings.get("environments").is_some_and(|v| !v.is_null()) {
+        return Err(Fallback("external_tool environments override"));
+    }
+    if db::has_estimated_duration(e.pool, tool.id).await? {
+        return Err(Fallback("external_tool estimated_duration"));
+    }
+
+    let placement_rows = db::placements_for_tools(e.pool, &[tool.id]).await?;
+    let mut tool_placements: HashMap<i64, Vec<String>> = HashMap::new();
+    for (tid, p) in placement_rows {
+        tool_placements.entry(tid).or_default().push(p);
+    }
+
+    let mut list =
+        serialize_tools(e, &[tool], &tool_placements, ctx.account_id(), ctx.root_account_id()).await?;
+    Ok(e.call.json(list.remove(0)))
+}
+
+async fn create_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
+    // `require_tool_create_rights` runs before `require_access_to_context`
+    if !e.grants_context(&ctx, "manage_lti_add").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+    if matches!(ctx, ContextKind::Course(_)) && !e.grants_context(&ctx, "read").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+
+    let p = &e.call.params;
+    if p.has("client_id") {
+        return Err(Fallback("LTI 1.3 create by client_id"));
+    }
+    let root_obj = match p.value("external_tool") {
+        Some(Param::Hash(h)) => Some(h),
+        _ => None,
+    };
+    let get_str = |key: &str| -> Option<String> {
+        if let Some(h) = root_obj {
+            h.get(key).and_then(Param::text).map(str::to_string)
+        } else {
+            p.get(key).map(str::to_string)
+        }
+    };
+    let has_key = |key: &str| -> bool {
+        if let Some(h) = root_obj {
+            h.contains_key(key)
+        } else {
+            p.has(key)
+        }
+    };
+
+    if get_str("config_type").is_some()
+        || get_str("config_url").is_some()
+        || get_str("config_xml").is_some()
+        || get_str("verify_uniqueness").is_some()
+    {
+        return Err(Fallback("external_tool XML/URL config or verify_uniqueness"));
+    }
+    if has_key("estimated_duration_attributes") || has_key("message_settings") {
+        return Err(Fallback("external_tool estimated_duration or message_settings"));
+    }
+
+    let name = get_str("name").unwrap_or_default();
+    let consumer_key = get_str("consumer_key").unwrap_or_default();
+    let shared_secret = get_str("shared_secret").unwrap_or_default();
+    let description = get_str("description");
+    let url = get_str("url").filter(|s| !s.trim().is_empty());
+    let domain = get_str("domain").filter(|s| !s.trim().is_empty());
+    let privacy_level = get_str("privacy_level");
+    let workflow_state = match privacy_level.as_deref() {
+        Some(w @ ("anonymous" | "name_only" | "email_only" | "public")) => w.to_string(),
+        _ => "anonymous".to_string(),
+    };
+    let not_selectable = get_str("not_selectable")
+        .as_deref()
+        .is_some_and(str_to_bool);
+    let app_center_id = get_str("app_center_id");
+    let unified_tool_id = get_str("unified_tool_id");
+    let allow_membership_flag = e
+        .account_flag(ctx.root_account_id(), "membership_service_for_lti_tools")
+        .await?;
+    let allow_membership = if allow_membership_flag {
+        get_str("allow_membership_service_access")
+            .as_deref()
+            .is_some_and(str_to_bool)
+    } else {
+        false
+    };
+
+    let mut settings = Map::new();
+    apply_settings_params(&mut settings, e, root_obj, ctx.root_account_id()).await?;
+
+    let mut is_rce_favorite = get_str("is_rce_favorite").as_deref().is_some_and(str_to_bool);
+
+    // Normalize sizes & infer defaults
+    normalize_and_infer_settings(&mut settings, url.as_deref());
+    is_rce_favorite = is_rce_favorite && placement_object(&settings, "editor_button").is_some();
+
+    // Validations
+    let errors = validate_tool(&name, &consumer_key, &shared_secret, url.as_deref(), domain.as_deref(), &settings);
+    if !errors.is_empty() {
+        return e.render(ApiError::Json(StatusCode::BAD_REQUEST, Value::Object(errors)));
+    }
+
+    let placements: Vec<String> = ALL_PLACEMENTS
+        .iter()
+        .filter(|&&pl| settings.get(pl).is_some_and(|v| !v.is_null()))
+        .map(|s| (*s).to_string())
+        .collect();
+    let settings_yaml = dump_settings(&settings);
+    let raw_hash = calculate_identity_hash(
+        &name,
+        ctx.id(),
+        ctx.db_type(),
+        domain.as_deref(),
+        url.as_deref(),
+        &consumer_key,
+        &shared_secret,
+        description.as_deref(),
+        &workflow_state,
+        &settings,
+    );
+    let now = e.call.ctx.clock.now_naive();
+    let mut tx = e.pool.begin().await?;
+    let identity_hash = if db::identity_hash_exists(&mut *tx, &raw_hash).await? {
+        "duplicate".to_string()
+    } else {
+        raw_hash
+    };
+    let tool = db::insert_external_tool(
+        &mut *tx,
+        &NewExternalTool {
+            context_type: ctx.db_type(),
+            context_id: ctx.id(),
+            root_account_id: ctx.root_account_id(),
+            name: &name,
+            description: description.as_deref(),
+            url: url.as_deref(),
+            domain: domain.as_deref(),
+            consumer_key: &consumer_key,
+            shared_secret: &shared_secret,
+            workflow_state: &workflow_state,
+            settings: Some(&settings_yaml),
+            not_selectable,
+            app_center_id: app_center_id.as_deref(),
+            allow_membership_service_access: allow_membership,
+            is_rce_favorite,
+            identity_hash: &identity_hash,
+            lti_version: "1.1",
+            unified_tool_id: unified_tool_id.as_deref(),
+            now,
+        },
+    )
+    .await?;
+    db::sync_tool_placements(&mut *tx, tool.id, &placements).await?;
+    db::touch_context(&mut *tx, ctx.db_type(), ctx.id(), now).await?;
+    tx.commit().await?;
+
+    let mut tp_map = HashMap::new();
+    tp_map.insert(tool.id, placements);
+    let mut list =
+        serialize_tools(e, &[tool], &tp_map, ctx.account_id(), ctx.root_account_id()).await?;
+    Ok(e.call.json(list.remove(0)))
+}
+
+async fn update_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
+    if matches!(ctx, ContextKind::Course(_)) && !e.grants_context(&ctx, "read").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+    let Some(existing) = db::find_active_tool_in_context(e.pool, ctx.db_type(), ctx.id(), tool_id).await?
+    else {
+        return e.render(ApiError::NotFound);
+    };
+    if !e.grants_context(&ctx, "manage_lti_edit").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+    if existing.lti_version == "1.3" {
+        return Err(Fallback("LTI 1.3 external_tool update"));
+    }
+
+    let p = &e.call.params;
+    let root_obj = match p.value("external_tool") {
+        Some(Param::Hash(h)) => Some(h),
+        _ => None,
+    };
+    let get_str = |key: &str| -> Option<String> {
+        if let Some(h) = root_obj {
+            h.get(key).and_then(Param::text).map(str::to_string)
+        } else {
+            p.get(key).map(str::to_string)
+        }
+    };
+    let has_key = |key: &str| -> bool {
+        if let Some(h) = root_obj {
+            h.contains_key(key)
+        } else {
+            p.has(key)
+        }
+    };
+    if get_str("config_type").is_some()
+        || get_str("config_url").is_some()
+        || get_str("config_xml").is_some()
+        || has_key("estimated_duration_attributes")
+        || has_key("message_settings")
+    {
+        return Err(Fallback("external_tool update XML/URL/estimated_duration"));
+    }
+
+    let name = if has_key("name") {
+        get_str("name").unwrap_or_default()
+    } else {
+        existing.name.clone()
+    };
+    let description = if has_key("description") {
+        get_str("description")
+    } else {
+        existing.description.clone()
+    };
+    let url = if has_key("url") {
+        get_str("url").filter(|s| !s.trim().is_empty())
+    } else {
+        existing.url.clone()
+    };
+    let domain = if has_key("domain") {
+        get_str("domain").filter(|s| !s.trim().is_empty())
+    } else {
+        existing.domain.clone()
+    };
+    let consumer_key = if has_key("consumer_key") {
+        get_str("consumer_key").unwrap_or_default()
+    } else {
+        existing.consumer_key.clone()
+    };
+    let shared_secret = if has_key("shared_secret") {
+        match get_str("shared_secret").filter(|s| !s.trim().is_empty()) {
+            Some(v) => v,
+            None => existing.shared_secret.clone(),
+        }
+    } else {
+        existing.shared_secret.clone()
+    };
+    let workflow_state = if has_key("privacy_level") {
+        match get_str("privacy_level").as_deref() {
+            Some(w @ ("anonymous" | "name_only" | "email_only" | "public")) => w.to_string(),
+            _ => existing.workflow_state.clone(),
+        }
+    } else {
+        existing.workflow_state.clone()
+    };
+    let mut not_selectable = if has_key("not_selectable") {
+        get_str("not_selectable").as_deref().is_some_and(str_to_bool)
+    } else {
+        existing.not_selectable
+    };
+    let app_center_id = if has_key("app_center_id") {
+        get_str("app_center_id")
+    } else {
+        existing.app_center_id.clone()
+    };
+    let unified_tool_id = if has_key("unified_tool_id") {
+        get_str("unified_tool_id")
+    } else {
+        existing.unified_tool_id.clone()
+    };
+    let allow_membership_flag = e
+        .account_flag(ctx.root_account_id(), "membership_service_for_lti_tools")
+        .await?;
+    let allow_membership = if allow_membership_flag && has_key("allow_membership_service_access") {
+        get_str("allow_membership_service_access")
+            .as_deref()
+            .is_some_and(str_to_bool)
+    } else {
+        existing.allow_membership_service_access
+    };
+
+    let mut settings = parse_settings(existing.settings.as_deref())?;
+    let ns_override = apply_settings_params(&mut settings, e, root_obj, ctx.root_account_id()).await?;
+    if let Some(ns) = ns_override {
+        not_selectable = ns;
+    }
+    let mut is_rce_favorite = if has_key("is_rce_favorite") {
+        get_str("is_rce_favorite").as_deref().is_some_and(str_to_bool)
+    } else {
+        existing.is_rce_favorite
+    };
+    normalize_and_infer_settings(&mut settings, url.as_deref());
+    is_rce_favorite = is_rce_favorite && placement_object(&settings, "editor_button").is_some();
+
+    let errors = validate_tool(
+        &name,
+        &consumer_key,
+        &shared_secret,
+        url.as_deref(),
+        domain.as_deref(),
+        &settings,
+    );
+    if !errors.is_empty() {
+        return e.render(ApiError::Json(StatusCode::BAD_REQUEST, Value::Object(errors)));
+    }
+
+    let placements: Vec<String> = ALL_PLACEMENTS
+        .iter()
+        .filter(|&&pl| settings.get(pl).is_some_and(|v| !v.is_null()))
+        .map(|s| (*s).to_string())
+        .collect();
+    let settings_yaml = dump_settings(&settings);
+    let raw_hash = calculate_identity_hash(
+        &name,
+        ctx.id(),
+        ctx.db_type(),
+        domain.as_deref(),
+        url.as_deref(),
+        &consumer_key,
+        &shared_secret,
+        description.as_deref(),
+        &workflow_state,
+        &settings,
+    );
+    let now = e.call.ctx.clock.now_naive();
+    let mut tx = e.pool.begin().await?;
+    let identity_hash = if existing.identity_hash.as_deref() == Some(raw_hash.as_str()) {
+        raw_hash
+    } else if db::identity_hash_exists(&mut *tx, &raw_hash).await? {
+        "duplicate".to_string()
+    } else {
+        raw_hash
+    };
+    let tool = db::update_external_tool(
+        &mut *tx,
+        existing.id,
+        &NewExternalTool {
+            context_type: ctx.db_type(),
+            context_id: ctx.id(),
+            root_account_id: ctx.root_account_id(),
+            name: &name,
+            description: description.as_deref(),
+            url: url.as_deref(),
+            domain: domain.as_deref(),
+            consumer_key: &consumer_key,
+            shared_secret: &shared_secret,
+            workflow_state: &workflow_state,
+            settings: Some(&settings_yaml),
+            not_selectable,
+            app_center_id: app_center_id.as_deref(),
+            allow_membership_service_access: allow_membership,
+            is_rce_favorite,
+            identity_hash: &identity_hash,
+            lti_version: &existing.lti_version,
+            unified_tool_id: unified_tool_id.as_deref(),
+            now,
+        },
+    )
+    .await?;
+    db::sync_tool_placements(&mut *tx, tool.id, &placements).await?;
+    db::touch_context(&mut *tx, ctx.db_type(), ctx.id(), now).await?;
+    tx.commit().await?;
+
+    let mut tp_map = HashMap::new();
+    tp_map.insert(tool.id, placements);
+    let mut list =
+        serialize_tools(e, &[tool], &tp_map, ctx.account_id(), ctx.root_account_id()).await?;
+    Ok(e.call.json(list.remove(0)))
+}
+
+async fn destroy_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
+    if matches!(ctx, ContextKind::Course(_)) && !e.grants_context(&ctx, "read").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+    let Some(existing) = db::find_active_tool_in_context(e.pool, ctx.db_type(), ctx.id(), tool_id).await?
+    else {
+        return e.render(ApiError::NotFound);
+    };
+    if !e.grants_context(&ctx, "manage_lti_delete").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+
+    let settings = parse_settings(existing.settings.as_deref())?;
+    let raw_hash = calculate_identity_hash(
+        &existing.name,
+        ctx.id(),
+        ctx.db_type(),
+        existing.domain.as_deref(),
+        existing.url.as_deref(),
+        &existing.consumer_key,
+        &existing.shared_secret,
+        existing.description.as_deref(),
+        "deleted",
+        &settings,
+    );
+    let now = e.call.ctx.clock.now_naive();
+    let mut tx = e.pool.begin().await?;
+    let identity_hash = if db::identity_hash_exists(&mut *tx, &raw_hash).await? {
+        "duplicate".to_string()
+    } else {
+        raw_hash
+    };
+    let deleted = db::soft_delete_external_tool(&mut *tx, existing.id, &identity_hash, now).await?;
+    db::touch_context(&mut *tx, ctx.db_type(), ctx.id(), now).await?;
+    tx.commit().await?;
+
+    let placement_rows = db::placements_for_tools(e.pool, &[deleted.id]).await?;
+    let mut tp_map: HashMap<i64, Vec<String>> = HashMap::new();
+    for (tid, p) in placement_rows {
+        tp_map.entry(tid).or_default().push(p);
+    }
+    let mut list =
+        serialize_tools(e, &[deleted], &tp_map, ctx.account_id(), ctx.root_account_id()).await?;
+    Ok(e.call.json(list.remove(0)))
+}
+
+// ============================================================================
+// `all_visible_nav_tools` & `visible_course_nav_tools`
+// ============================================================================
+
+async fn all_visible_nav_tools_action(e: &Env<'_>) -> Outcome {
+    let codes: Vec<String> = match e.call.params.value("context_codes") {
+        None | Some(Param::Null) => vec![],
+        Some(Param::List(items)) => items
+            .iter()
+            .filter_map(Param::text)
+            .map(str::to_string)
+            .collect(),
+        Some(p) => p.text().map(|s| vec![s.to_string()]).unwrap_or_default(),
+    };
+    if codes.is_empty() {
+        return e.render(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Missing context_codes" }),
+        ));
+    }
+
+    let mut course_ids = Vec::with_capacity(codes.len());
+    for code in &codes {
+        let Some(rest) = code.strip_prefix("course_") else {
+            return e.render(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "message": "Invalid context_codes; only `course` codes are supported" }),
+            ));
+        };
+        let cid = e.local_id(rest)?;
+        course_ids.push(cid);
+    }
+
+    let found = db::find_courses_by_ids(e.pool, &course_ids).await?;
+    let by_id: HashMap<i64, CourseRow> = found.into_iter().map(|c| (c.id, c)).collect();
+    let mut courses = Vec::with_capacity(course_ids.len());
+    for cid in &course_ids {
+        let Some(c) = by_id.get(cid) else {
+            return e.render(ApiError::NotFound);
+        };
+        courses.push(c.clone());
+    }
+
+    for c in &courses {
+        if !e.grants_course(c.id, "read").await? {
+            return e.render(e.unauthorized_error());
+        }
+    }
+
+    let out = visible_nav_tools_for_courses(e, &courses).await?;
+    Ok(e.call.json(Value::Array(out)))
+}
+
+async fn visible_nav_tools_for_courses(
+    e: &Env<'_>,
+    courses: &[CourseRow],
+) -> Result<Vec<Value>, Fallback> {
+    let mut all_results = Vec::new();
+    for course in courses {
+        let account_chain = db::account_chain(e.pool, course.account_id).await?;
+        let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+        let tools =
+            db::list_active_tools_for_contexts(e.pool, &[course.id], &account_ids, &[]).await?;
+        let tool_ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
+        let placement_rows = db::placements_for_tools(e.pool, &tool_ids).await?;
+        let mut tp_map: HashMap<i64, Vec<String>> = HashMap::new();
+        for (tid, p) in placement_rows {
+            tp_map.entry(tid).or_default().push(p);
+        }
+
+        // Parse course `tab_configuration` (`[{id: "context_external_tool_5", hidden: true}, ...]`)
+        let tab_cfg = parse_tab_configuration(course.tab_configuration.as_deref())?;
+
+        // Filter to `course_navigation` tools, sorted by `id` (matches `Lti::ExternalToolTab#tabs`)
+        let mut nav_tools: Vec<ExternalToolRow> = tools
+            .into_iter()
+            .filter(|t| {
+                let tp = tp_map.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
+                has_placement(t, tp, "course_navigation")
+            })
+            .collect();
+        nav_tools.sort_by_key(|t| t.id);
+
+        let read_as_admin = e.grants_course(course.id, "read_as_admin").await?;
+        let participate = e.grants_course(course.id, "participate_as_student").await?;
+
+        // Apply tab_configuration ordering & hidden flags, plus visibility & feature checks
+        let mut ordered: Vec<(ExternalToolRow, bool)> = Vec::new();
+        let mut remaining: Vec<ExternalToolRow> = nav_tools;
+        for (tab_id, hidden) in &tab_cfg {
+            if let Some(tid_str) = tab_id.strip_prefix("context_external_tool_") {
+                if let Ok(tid) = tid_str.parse::<i64>() {
+                    if let Some(pos) = remaining.iter().position(|t| t.id == tid) {
+                        let tool = remaining.remove(pos);
+                        ordered.push((tool, *hidden));
+                    }
+                }
+            }
+        }
+        for tool in remaining {
+            let s = parse_settings(tool.settings.as_deref())?;
+            let def_disabled = extension_setting_prop(&tool, &s, "course_navigation", "default")
+                .as_str()
+                == Some("disabled");
+            ordered.push((tool, def_disabled));
+        }
+
+        let mut visible = Vec::new();
+        for (tool, hidden) in ordered {
+            if hidden {
+                continue;
+            }
+            if tool.tool_id.as_deref() == Some("admin-analytics")
+                && !e.course_flag(course.id, "analytics_2").await?
+            {
+                continue;
+            }
+            let s = parse_settings(tool.settings.as_deref())?;
+            let vis = extension_setting_prop(&tool, &s, "course_navigation", "visibility");
+            match vis.as_str() {
+                Some("admins") if !read_as_admin => continue,
+                Some("members") if !(read_as_admin || participate) => continue,
+                _ => {}
+            }
+            if let Some(req_perms) =
+                extension_setting_prop(&tool, &s, "course_navigation", "required_permissions").as_str()
+            {
+                let mut ok = true;
+                for perm in req_perms.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    if !e.grants_course(course.id, perm).await? {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    continue;
+                }
+            }
+            visible.push(tool);
+        }
+
+        let serialized =
+            serialize_tools(e, &visible, &tp_map, course.account_id, course.root_account_id).await?;
+        for mut item in serialized {
+            if let Value::Object(ref mut m) = item {
+                m.insert("context_id".into(), json!(course.id));
+                m.insert("context_name".into(), json!(course.name));
+            }
+            all_results.push(item);
+        }
+    }
+    Ok(all_results)
+}
+
+fn parse_tab_configuration(raw: Option<&str>) -> Result<Vec<(String, bool)>, Fallback> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    let val = yaml::decode(s).map_err(|_| Fallback("unparseable tab_configuration"))?;
+    let Value::Array(arr) = yaml_to_json(&val) else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        if let Value::Object(m) = entry {
+            if let Some(id) = m.get("id").and_then(Value::as_str) {
+                let hidden = m.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+                out.push((id.to_string(), hidden));
+            }
+        }
+    }
+    Ok(out)
+}
+
+// ============================================================================
+// `mark_rce_favorite` & `unmark_rce_favorite`
+// ============================================================================
+
+async fn mark_rce_favorite_action(e: &Env<'_>, acc: AccountRow, tool_id: i64) -> Outcome {
+    if !e.grants_account(acc.id, "manage_lti_edit").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+    let account_chain = db::account_chain(e.pool, acc.id).await?;
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+
+    // `Lti::ToolFinder.from_id(params[:id], @context)`
+    let tools = db::list_active_tools_for_contexts(e.pool, &[], &account_ids, &[]).await?;
+    let Some(tool) = tools.iter().find(|t| t.id == tool_id) else {
+        return e.render(ApiError::NotFound);
+    };
+    let tool_settings = parse_settings(tool.settings.as_deref())?;
+    if placement_object(&tool_settings, "editor_button").is_none() {
+        return e.render(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Tool does not have an editor_button placement" }),
+        ));
+    }
+
+    let mut fav_ids = get_rce_favorite_tool_ids(e, &account_chain, &tools).await?;
+    let global_tid = e.shard * IDS_PER_SHARD + tool.id;
+    if !fav_ids.contains(&global_tid) {
+        fav_ids.push(global_tid);
+    }
+
+    if fav_ids.len() > 2 {
+        let all_ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
+        let pl_rows = db::placements_for_tools(e.pool, &all_ids).await?;
+        let valid_global_ids: Vec<i64> = pl_rows
+            .into_iter()
+            .filter(|(_, p)| p == "editor_button")
+            .map(|(tid, _)| e.shard * IDS_PER_SHARD + tid)
+            .collect();
+        fav_ids.retain(|id| valid_global_ids.contains(id));
+    }
+
+    // `on_by_default_ids` don't count towards the limit
+    let on_by_default_raw =
+        canvas_db::settings::get(e.pool, "rce_always_on_developer_key_ids")
+            .await?
+            .unwrap_or_default();
+    let on_by_default_ids: Vec<i64> = on_by_default_raw
+        .split(',')
+        .filter(|s| !s.trim().is_empty())
+        .filter_map(|s| s.trim().parse().ok())
+        .collect();
+    let local_fav_ids: Vec<i64> = fav_ids.iter().map(|&gid| gid % IDS_PER_SHARD).collect();
+    let fav_tools = db::find_external_tools_by_ids(e.pool, &local_fav_ids).await?;
+    let non_default_count = fav_tools
+        .iter()
+        .filter(|t| {
+            let gdk = t.developer_key_id.map(|dk| e.shard * IDS_PER_SHARD + dk);
+            !gdk.is_some_and(|k| on_by_default_ids.contains(&k))
+        })
+        .count();
+
+    if non_default_count > 2 {
+        return e.render(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "message": "Cannot have more than 2 favorited tools" }),
+        ));
+    }
+
+    save_account_rce_favorites(e, &acc, &fav_ids).await?;
+    let rel: Vec<i64> = fav_ids.iter().map(|&gid| gid % IDS_PER_SHARD).collect();
+    Ok(e.call.json(json!({ "rce_favorite_tool_ids": rel })))
+}
+
+async fn unmark_rce_favorite_action(e: &Env<'_>, acc: AccountRow, tool_id: i64) -> Outcome {
+    if !e.grants_account(acc.id, "manage_lti_edit").await? {
+        return e.render(ApiError::Unauthorized);
+    }
+    let account_chain = db::account_chain(e.pool, acc.id).await?;
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let tools = db::list_active_tools_for_contexts(e.pool, &[], &account_ids, &[]).await?;
+    let mut fav_ids = get_rce_favorite_tool_ids(e, &account_chain, &tools).await?;
+    let global_tid = e.shard * IDS_PER_SHARD + tool_id;
+    let before = fav_ids.len();
+    fav_ids.retain(|&id| id != global_tid);
+    if fav_ids.len() != before {
+        save_account_rce_favorites(e, &acc, &fav_ids).await?;
+    }
+    let rel: Vec<i64> = fav_ids.iter().map(|&gid| gid % IDS_PER_SHARD).collect();
+    Ok(e.call.json(json!({ "rce_favorite_tool_ids": rel })))
+}
+
+async fn get_rce_favorite_tool_ids(
+    e: &Env<'_>,
+    account_chain: &[AccountRow],
+    tools: &[ExternalToolRow],
+) -> Result<Vec<i64>, Fallback> {
+    if let Some(ids) = account_chain_i64_list(account_chain, "rce_favorite_tool_ids") {
+        return Ok(ids);
+    }
+    let all_ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
+    let pl_rows = db::placements_for_tools(e.pool, &all_ids).await?;
+    let mut ids = Vec::new();
+    for t in tools {
+        if t.is_rce_favorite && pl_rows.iter().any(|(tid, p)| *tid == t.id && p == "editor_button") {
+            ids.push(e.shard * IDS_PER_SHARD + t.id);
+        }
+    }
+    Ok(ids)
+}
+
+async fn save_account_rce_favorites(
+    e: &Env<'_>,
+    acc: &AccountRow,
+    fav_ids: &[i64],
+) -> Result<(), Fallback> {
+    let mut pairs = match acc.settings.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("account settings YAML"))? {
+            YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
+            YamlVal::Nil => vec![],
+            _ => return Err(Fallback("non-hash account settings")),
+        },
+        None => vec![],
+    };
+    let val_entry = YamlVal::Hash(vec![(
+        YamlVal::Symbol("value".into()),
+        YamlVal::Array(fav_ids.iter().map(|&id| YamlVal::Int(id)).collect()),
+    )]);
+    let key = YamlVal::Symbol("rce_favorite_tool_ids".into());
+    if let Some(slot) = pairs.iter_mut().find(|(k, _)| {
+        matches!(k, YamlVal::Symbol(s) | YamlVal::Str(s) if s == "rce_favorite_tool_ids")
+    }) {
+        slot.1 = val_entry;
+    } else {
+        pairs.push((key, val_entry));
+    }
+    let dumped = yaml::encode(&YamlVal::Hash(pairs));
+    let now = e.call.ctx.clock.now_naive();
+    db::update_account_settings(e.pool, acc.id, &dumped, now).await?;
+    Ok(())
+}
+
+// ============================================================================
+// Shared helpers for external_tools
+// ============================================================================
+
+async fn serialize_tools(
+    e: &Env<'_>,
+    tools: &[ExternalToolRow],
+    tool_placements: &HashMap<i64, Vec<String>>,
+    fav_chain_account_id: i64,
+    root_account_id: i64,
+) -> Result<Vec<Value>, Fallback> {
+    let conf_flag = e.site_admin_flag("conference_selection_lti_placement").await?;
+    let ap_flag = e.account_flag(root_account_id, "lti_asset_processor").await?;
+    let ap_disc_flag = e
+        .account_flag(root_account_id, "lti_asset_processor_discussions")
+        .await?;
+    let top_nav_flag = e.account_flag(root_account_id, "top_navigation_placement").await?;
+    let v_placements = valid_placements(conf_flag, ap_flag, ap_disc_flag, top_nav_flag);
+    let allow_membership_flag = e
+        .account_flag(root_account_id, "membership_service_for_lti_tools")
+        .await?;
+    let lti_reg_templates = e
+        .account_flag(root_account_id, "lti_registrations_templates")
+        .await?;
+
+    let account_chain = db::account_chain(e.pool, fav_chain_account_id).await?;
+    let rce_favs = account_chain_i64_list(&account_chain, "rce_favorite_tool_ids");
+    let top_nav_favs = account_chain_i64_list(&account_chain, "top_nav_favorite_tool_ids");
+
+    let mut out = Vec::with_capacity(tools.len());
+    for t in tools {
+        let ctx_opaque = e
+            .opaque_id_for_context(
+                t.context_type.as_deref().unwrap_or(""),
+                t.context_id.unwrap_or(0),
+            )
+            .await?;
+        let dep_id = deployment_id(t.id, &ctx_opaque);
+        let tp = tool_placements.get(&t.id).map(Vec::as_slice).unwrap_or(&[]);
+        let opts = ToolJsonOpts {
+            valid_placements: &v_placements,
+            allow_membership_flag,
+            rce_favorite_ids: rce_favs.as_deref(),
+            top_nav_favorite_ids: top_nav_favs.as_deref(),
+            tool_placements: tp,
+            shard_id: e.shard,
+            deployment_id: dep_id,
+            lti_registrations_templates_flag: lti_reg_templates,
+        };
+        out.push(external_tool_json(t, &opts)?);
+    }
+    Ok(out)
+}
+
+fn param_to_json(p: &Param) -> Value {
+    match p {
+        Param::Str(s) => Value::String(s.clone()),
+        Param::Num(n) => {
+            if let Ok(i) = n.parse::<i64>() {
+                json!(i)
+            } else if let Ok(f) = n.parse::<f64>() {
+                json!(f)
+            } else {
+                Value::String(n.clone())
+            }
+        }
+        Param::Bool(b) => Value::Bool(*b),
+        Param::Null => Value::Null,
+        Param::List(arr) => Value::Array(arr.iter().map(param_to_json).collect()),
+        Param::Hash(h) => {
+            let mut m = Map::new();
+            for (k, v) in h {
+                m.insert(k.clone(), param_to_json(v));
+            }
+            Value::Object(m)
+        }
+    }
+}
+
+fn str_to_bool(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        "yes" | "y" | "true" | "t" | "on" | "1"
+    )
+}
+
+/// Apply settings & placement params to `settings` map. Returns `Option<bool>` if `not_selectable`
+/// was changed by disabling/enabling `resource_selection`.
+async fn apply_settings_params(
+    settings: &mut Map<String, Value>,
+    e: &Env<'_>,
+    root_obj: Option<&indexmap::IndexMap<String, Param>>,
+    root_account_id: i64,
+) -> Result<Option<bool>, Fallback> {
+    let get_param = |key: &str| -> Option<&Param> {
+        if let Some(h) = root_obj {
+            h.get(key)
+        } else {
+            e.call.params.value(key)
+        }
+    };
+
+    if let Some(p) = get_param("icon_url") {
+        if let Some(s) = p.text() {
+            settings.insert("icon_url".into(), json!(s));
+        }
+    }
+    if let Some(p) = get_param("canvas_icon_class") {
+        if let Some(s) = p.text() {
+            settings.insert("canvas_icon_class".into(), json!(s));
+        }
+    }
+    if let Some(p) = get_param("text") {
+        if let Some(s) = p.text() {
+            settings.insert("text".into(), json!(s));
+        }
+    }
+    if let Some(p) = get_param("oauth_compliant") {
+        if let Some(s) = p.text() {
+            settings.insert("oauth_compliant".into(), json!(str_to_bool(s)));
+        }
+    }
+    if let Some(Param::Hash(cf)) = get_param("custom_fields") {
+        let mut m = Map::new();
+        for (k, v) in cf {
+            m.insert(k.clone(), param_to_json(v));
+        }
+        settings.insert("custom_fields".into(), Value::Object(m));
+    }
+    if let Some(cfs) = get_param("custom_fields_string").and_then(Param::text) {
+        let mut m = Map::new();
+        for line in cfs.split(|c| c == '\r' || c == '\n') {
+            if let Some((k, v)) = line.split_once('=') {
+                if !k.trim().is_empty() && !v.trim().is_empty() {
+                    m.insert(k.to_string(), json!(v));
+                }
+            }
+        }
+        settings.insert("custom_fields".into(), Value::Object(m));
+    }
+
+    let conf_flag = e.site_admin_flag("conference_selection_lti_placement").await?;
+    let ap_flag = e.account_flag(root_account_id, "lti_asset_processor").await?;
+    let ap_disc_flag = e
+        .account_flag(root_account_id, "lti_asset_processor_discussions")
+        .await?;
+    let top_nav_flag = e.account_flag(root_account_id, "top_navigation_placement").await?;
+    let v_placements = valid_placements(conf_flag, ap_flag, ap_disc_flag, top_nav_flag);
+
+    let mut ns_override = None;
+    for placement in v_placements {
+        let Some(p_val) = get_param(placement) else {
+            continue;
+        };
+        let Param::Hash(h) = p_val else {
+            // Non-hash removes the placement
+            settings.remove(placement);
+            if let Some(Value::Object(inact)) = settings.get_mut("inactive_placements") {
+                inact.remove(placement);
+            }
+            continue;
+        };
+
+        let allowed_keys = extension_keys_for_placement(placement);
+        let mut target = match settings.remove(placement) {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        for key in allowed_keys {
+            if let Some(val) = h.get(key) {
+                let mut jv = param_to_json(val);
+                if key == "enabled" {
+                    if let Some(t) = val.text() {
+                        jv = json!(str_to_bool(t));
+                    }
+                }
+                if key == "visibility" {
+                    if let Some(s) = jv.as_str() {
+                        if !matches!(s, "members" | "admins" | "public") {
+                            continue;
+                        }
+                    } else if !jv.is_null() {
+                        continue;
+                    }
+                }
+                target.insert(key.into(), jv);
+            }
+        }
+
+        if target.get("enabled") == Some(&Value::Bool(false)) {
+            if placement == "resource_selection" {
+                ns_override = Some(true);
+            }
+            let inact = settings
+                .entry("inactive_placements")
+                .or_insert_with(|| Value::Object(Map::new()));
+            if let Value::Object(inact_map) = inact {
+                inact_map.insert(placement.into(), Value::Object(target));
+            }
+        } else {
+            target.retain(|_, v| !v.is_null());
+            settings.insert(placement.into(), Value::Object(target));
+        }
+    }
+    Ok(ns_override)
+}
+
+fn normalize_and_infer_settings(settings: &mut Map<String, Value>, tool_url: Option<&str>) {
+    for k in ["selection_width", "selection_height"] {
+        if let Some(v) = settings.get(k).cloned() {
+            if let Some(s) = v.as_str() {
+                settings.insert(k.into(), json!(api::paginate::ruby_to_i(s)));
+            }
+        }
+    }
+    let mut to_remove = Vec::new();
+    for &pl in ALL_PLACEMENTS {
+        if let Some(Value::Object(p_obj)) = settings.get_mut(pl) {
+            for k in ["selection_width", "selection_height"] {
+                if let Some(v) = p_obj.get(k).cloned() {
+                    if let Some(s) = v.as_str() {
+                        p_obj.insert(k.into(), json!(api::paginate::ruby_to_i(s)));
+                    }
+                }
+            }
+            if !p_obj.contains_key("enabled") {
+                let has_url = p_obj
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty())
+                    || tool_url.is_some_and(|s| !s.is_empty());
+                if !has_url {
+                    to_remove.push(pl);
+                }
+            }
+        }
+    }
+    for pl in to_remove {
+        settings.remove(pl);
+    }
+}
+
+fn validate_tool(
+    name: &str,
+    consumer_key: &str,
+    shared_secret: &str,
+    url: Option<&str>,
+    domain: Option<&str>,
+    settings: &Map<String, Value>,
+) -> Map<String, Value> {
+    let mut errs = Map::new();
+    let mut add = |field: &str, msg: &str| {
+        let arr = errs
+            .entry(field.to_string())
+            .or_insert_with(|| Value::Array(vec![]));
+        if let Value::Array(a) = arr {
+            a.push(json!({ "attribute": field, "type": msg, "message": msg }));
+        }
+    };
+    if name.trim().is_empty() {
+        add("name", "can't be blank");
+    }
+    if consumer_key.trim().is_empty() {
+        add("consumer_key", "can't be blank");
+    }
+    if shared_secret.trim().is_empty() {
+        add("shared_secret", "can't be blank");
+    }
+    let any_placement_url = ALL_PLACEMENTS.iter().any(|&pl| {
+        settings.get(pl).and_then(Value::as_object).is_some_and(|m| {
+            m.get("url").and_then(Value::as_str).is_some_and(|s| !s.trim().is_empty())
+                || m.get("target_link_uri")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+    });
+    if url.is_none() && domain.is_none() && !any_placement_url {
+        let msg = "Either the url or domain should be set.";
+        add("url", msg);
+        add("domain", msg);
+    }
+    if !errs.is_empty() {
+        let mut wrap = Map::new();
+        wrap.insert("errors".into(), Value::Object(errs));
+        wrap
+    } else {
+        errs
+    }
+}
