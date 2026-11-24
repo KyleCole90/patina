@@ -21,6 +21,16 @@ pub struct UserPrefsRow {
     pub time_zone: Option<String>,
 }
 
+pub async fn user_is_pre_registered(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    let ws: Option<String> = sqlx::query_scalar(
+        "SELECT workflow_state FROM public.users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(ws.as_deref() == Some("pre_registered"))
+}
+
 pub async fn user_prefs(pool: &PgPool, user_id: i64) -> Result<Option<UserPrefsRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, preferences, updated_at, uuid, features_used, time_zone
@@ -1418,12 +1428,25 @@ pub async fn planner_range_presence(
         sqlx::query_scalar(
             "SELECT EXISTS (
                 SELECT 1 FROM public.assessment_requests ar
-                JOIN public.submissions s ON s.id = ar.assessor_asset_id
-                WHERE ar.assessor_id = $1 AND s.course_id = ANY($2)
+                JOIN public.submissions sub ON sub.id = ar.asset_id AND ar.asset_type = 'Submission'
+                JOIN public.assignments a ON a.id = sub.assignment_id
+                JOIN public.submissions aa
+                  ON aa.id = ar.assessor_asset_id AND aa.assignment_id = a.id
+                JOIN public.enrollments e
+                  ON e.user_id = ar.user_id AND e.course_id = aa.course_id
+                 AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')
+                WHERE ar.assessor_id = $1
+                  AND aa.course_id = ANY($2)
+                  AND sub.workflow_state <> 'deleted'
+                  AND a.workflow_state = 'published'
+                  AND a.peer_reviews = TRUE
+                  AND aa.cached_due_date > $3 AND aa.cached_due_date <= $4
             )",
         )
         .bind(user_id)
         .bind(course_ids)
+        .bind(start)
+        .bind(end)
         .fetch_one(pool)
         .await?
     };
@@ -1692,6 +1715,238 @@ pub async fn has_visible_stream_items(
         .fetch_one(pool)
         .await
     }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct StreamItemPageRow {
+    pub instance_id: i64,
+    pub instance_workflow_state: Option<String>,
+    pub stream_item_id: Option<i64>,
+    pub asset_type: Option<String>,
+    pub asset_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub context_id: Option<i64>,
+    pub notification_category: Option<String>,
+    pub data: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+pub async fn has_cross_shard_stream_items(
+    pool: &PgPool,
+    user_id: i64,
+    context: Option<(&str, i64)>,
+    only_active_courses: Option<&[i64]>,
+) -> Result<bool, sqlx::Error> {
+    const IDS_PER_SHARD: i64 = 10_000_000_000_000;
+    if let Some((ct, cid)) = context {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.stream_item_instances
+             WHERE user_id = $1 AND hidden = false AND stream_item_id > $2
+               AND context_type = $3 AND context_id = $4)",
+        )
+        .bind(user_id)
+        .bind(IDS_PER_SHARD)
+        .bind(ct)
+        .bind(cid)
+        .fetch_one(pool)
+        .await
+    } else if let Some(cids) = only_active_courses {
+        if cids.is_empty() {
+            return Ok(false);
+        }
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.stream_item_instances
+             WHERE user_id = $1 AND hidden = false AND stream_item_id > $2
+               AND context_type = 'Course' AND context_id = ANY($3))",
+        )
+        .bind(user_id)
+        .bind(IDS_PER_SHARD)
+        .bind(cids)
+        .fetch_one(pool)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.stream_item_instances
+             WHERE user_id = $1 AND hidden = false AND stream_item_id > $2)",
+        )
+        .bind(user_id)
+        .bind(IDS_PER_SHARD)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn visible_stream_items_page(
+    pool: &PgPool,
+    user_id: i64,
+    context: Option<(&str, i64)>,
+    only_active_courses: Option<&[i64]>,
+    asset_types: Option<&[String]>,
+    notif_categories: Option<(&[String], bool)>,
+    limit: i64,
+    offset: i64,
+) -> Result<(i64, Vec<StreamItemPageRow>), sqlx::Error> {
+    if let Some(cids) = only_active_courses
+        && context.is_none()
+        && cids.is_empty()
+    {
+        return Ok((0, vec![]));
+    }
+    let inner_join = asset_types.is_some() || notif_categories.is_some();
+    let join_kw = if inner_join { "INNER JOIN" } else { "LEFT JOIN" };
+
+    let mut qb_count = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
+        "SELECT count(*)::bigint FROM public.stream_item_instances sii \
+         {join_kw} public.stream_items si ON si.id = sii.stream_item_id \
+         WHERE sii.user_id = "
+    ));
+    qb_count.push_bind(user_id);
+    qb_count.push(" AND sii.hidden = false");
+
+    let mut qb_rows = sqlx::QueryBuilder::<sqlx::Postgres>::new(format!(
+        "SELECT sii.id AS instance_id, sii.workflow_state AS instance_workflow_state, \
+         si.id AS stream_item_id, si.asset_type, si.asset_id, si.context_type, si.context_id, \
+         si.notification_category, si.data, si.created_at, si.updated_at \
+         FROM public.stream_item_instances sii \
+         {join_kw} public.stream_items si ON si.id = sii.stream_item_id \
+         WHERE sii.user_id = "
+    ));
+    qb_rows.push_bind(user_id);
+    qb_rows.push(" AND sii.hidden = false");
+
+    if let Some((ct, cid)) = context {
+        qb_count.push(" AND sii.context_type = ").push_bind(ct);
+        qb_count.push(" AND sii.context_id = ").push_bind(cid);
+        qb_rows.push(" AND sii.context_type = ").push_bind(ct);
+        qb_rows.push(" AND sii.context_id = ").push_bind(cid);
+    } else if let Some(cids) = only_active_courses {
+        qb_count.push(" AND sii.context_type = 'Course' AND sii.context_id = ANY(").push_bind(cids).push(")");
+        qb_rows.push(" AND sii.context_type = 'Course' AND sii.context_id = ANY(").push_bind(cids).push(")");
+    }
+
+    if let Some(types) = asset_types {
+        qb_count.push(" AND si.asset_type = ANY(").push_bind(types).push(")");
+        qb_rows.push(" AND si.asset_type = ANY(").push_bind(types).push(")");
+    }
+
+    if let Some((cats, include_null)) = notif_categories {
+        match (cats.is_empty(), include_null) {
+            (true, false) => return Ok((0, vec![])),
+            (true, true) => {
+                qb_count.push(" AND si.notification_category IS NULL");
+                qb_rows.push(" AND si.notification_category IS NULL");
+            }
+            (false, false) => {
+                qb_count.push(" AND si.notification_category = ANY(").push_bind(cats).push(")");
+                qb_rows.push(" AND si.notification_category = ANY(").push_bind(cats).push(")");
+            }
+            (false, true) => {
+                qb_count.push(" AND (si.notification_category IS NULL OR si.notification_category = ANY(").push_bind(cats).push("))");
+                qb_rows.push(" AND (si.notification_category IS NULL OR si.notification_category = ANY(").push_bind(cats).push("))");
+            }
+        }
+    }
+
+    qb_rows.push(" ORDER BY sii.id DESC LIMIT ").push_bind(limit).push(" OFFSET ").push_bind(offset);
+
+    let total: i64 = qb_count.build_query_scalar().fetch_one(pool).await?;
+    let rows: Vec<StreamItemPageRow> = if total == 0 {
+        vec![]
+    } else {
+        qb_rows.build_query_as().fetch_all(pool).await?
+    };
+    Ok((total, rows))
+}
+
+pub async fn conversation_participant_read_states(
+    pool: &PgPool,
+    user_id: i64,
+    conversation_ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if conversation_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT conversation_id, workflow_state
+         FROM public.conversation_participants
+         WHERE user_id = $1 AND conversation_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(conversation_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AssessmentRequestStreamInfo {
+    pub id: i64,
+    pub user_id: i64,
+    pub course_id: i64,
+    pub assignment_id: i64,
+    pub assignment_title: Option<String>,
+}
+
+pub async fn assessment_request_stream_info(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<AssessmentRequestStreamInfo>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ar.id, ar.user_id, a.context_id AS course_id,
+                a.id AS assignment_id, a.title AS assignment_title
+         FROM public.assessment_requests ar
+         INNER JOIN public.submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission'
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE ar.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DiscussionEntryStreamTopicInfo {
+    pub id: i64,
+    pub require_initial_post: Option<bool>,
+    pub anonymous_state: Option<String>,
+}
+
+pub async fn discussion_topic_stream_info(
+    pool: &PgPool,
+    topic_ids: &[i64],
+) -> Result<Vec<DiscussionEntryStreamTopicInfo>, sqlx::Error> {
+    if topic_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, require_initial_post, anonymous_state
+         FROM public.discussion_topics
+         WHERE id = ANY($1)",
+    )
+    .bind(topic_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_short_names(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, COALESCE(NULLIF(short_name, ''), name, '')
+         FROM public.users
+         WHERE id = ANY($1)",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
 }
 
 // ============================================================================
@@ -2091,11 +2346,47 @@ pub async fn has_any_upcoming_or_todo_for_sidebar(
     let has_assign: bool = sqlx::query_scalar(
         "SELECT EXISTS (
             SELECT 1 FROM public.assignments a
-            WHERE a.context_type = 'Course' AND a.context_id = ANY($1)
+            WHERE a.context_type = 'Course' AND a.context_id = ANY($2)
               AND a.workflow_state <> 'deleted'
+              AND (
+                a.moderated_grading = TRUE
+                OR (a.workflow_state = 'published' AND (
+                  (a.due_at >= $3 AND a.due_at <= $4)
+                  OR EXISTS (
+                    SELECT 1 FROM public.assignment_overrides ao
+                    WHERE ao.assignment_id = a.id
+                      AND ao.workflow_state = 'active'
+                      AND ao.due_at_overridden = TRUE
+                      AND ao.due_at >= $3 AND ao.due_at <= $4
+                  )
+                ))
+                OR EXISTS (
+                  SELECT 1 FROM public.submissions s
+                  WHERE s.assignment_id = a.id
+                    AND s.workflow_state <> 'deleted'
+                    AND s.submission_type IS NOT NULL
+                    AND COALESCE(s.excused, FALSE) = FALSE
+                    AND (s.workflow_state = 'pending_review'
+                         OR (s.workflow_state IN ('submitted', 'graded')
+                             AND (s.score IS NULL OR s.grade_matches_current_submission = FALSE)))
+                )
+                OR EXISTS (
+                  SELECT 1 FROM public.submissions s
+                  WHERE s.assignment_id = a.id
+                    AND s.user_id = $1
+                    AND s.workflow_state <> 'deleted'
+                    AND s.submission_type IS NULL
+                    AND COALESCE(s.excused, FALSE) = FALSE
+                    AND s.cached_due_date >= ($3 - interval '4 weeks')
+                    AND s.cached_due_date <= $4
+                )
+              )
         )",
     )
+    .bind(user_id)
     .bind(course_ids)
+    .bind(now)
+    .bind(one_week_ahead)
     .fetch_one(pool)
     .await?;
     if has_assign {
@@ -2105,13 +2396,39 @@ pub async fn has_any_upcoming_or_todo_for_sidebar(
         "SELECT EXISTS (
             SELECT 1 FROM public.quizzes q
             WHERE q.context_type = 'Course' AND q.context_id = ANY($1)
-              AND q.workflow_state <> 'deleted'
+              AND q.workflow_state = 'available'
+              AND q.assignment_id IS NULL
+              AND (
+                (q.due_at >= $2 AND q.due_at <= $3)
+                OR EXISTS (
+                  SELECT 1 FROM public.assignment_overrides ao
+                  WHERE ao.quiz_id = q.id
+                    AND ao.workflow_state = 'active'
+                    AND ao.due_at >= $2 AND ao.due_at <= $3
+                )
+              )
         )",
     )
     .bind(course_ids)
+    .bind(now)
+    .bind(one_week_ahead)
     .fetch_one(pool)
     .await?;
-    Ok(has_quiz)
+    if has_quiz {
+        return Ok(true);
+    }
+    let has_pr: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.assessment_requests ar
+            JOIN public.submissions s ON s.id = ar.assessor_asset_id
+            WHERE ar.assessor_id = $1 AND s.course_id = ANY($2)
+        )",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(has_pr)
 }
 
 // ============================================================================
@@ -3436,4 +3753,603 @@ pub async fn planner_calendar_events(
         .bind(end)
         .fetch_all(pool)
         .await
+}
+
+// ============================================================================
+// Wave 5 planner additions: submittables, ungraded quizzes, sub_assignments,
+// account calendars / deep context lookup, and new_activity collections.
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PlannerQuizRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+pub async fn planner_submittable_quizzes(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<PlannerQuizRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, context_id, title, description, assignment_id, points_possible,
+                due_at, created_at, updated_at
+         FROM public.quizzes
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PlannerSubmittableDiscussionRow {
+    pub id: i64,
+    pub context_type: String,
+    pub context_id: i64,
+    pub title: Option<String>,
+    pub todo_date: Option<NaiveDateTime>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub delayed_post_at: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    #[sqlx(rename = "type")]
+    pub kind: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub reply_to_entry_required_count: Option<i32>,
+}
+
+pub async fn planner_submittable_discussions(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<PlannerSubmittableDiscussionRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, context_type, context_id, title, todo_date, posted_at, delayed_post_at,
+                created_at, updated_at, type, assignment_id, reply_to_entry_required_count
+         FROM public.discussion_topics
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn planner_submittable_wiki_pages(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<PlannerWikiPageRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, context_type, context_id, title, url, todo_date, created_at, updated_at
+         FROM public.wiki_pages
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PlannerUngradedQuizRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub user_due_date: Option<NaiveDateTime>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+/// `User#ungraded_quizzes` (`Quizzes::Quiz.ungraded_due_between_for_user`).
+pub async fn planner_ungraded_quizzes_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    completion_filter: Option<&str>,
+) -> Result<Vec<PlannerUngradedQuizRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let comp_clause = match completion_filter {
+        Some("incomplete_items") => {
+            "AND NOT EXISTS (
+                SELECT 1 FROM public.planner_overrides po
+                WHERE po.plannable_type = 'Quizzes::Quiz' AND po.plannable_id = q.id
+                  AND po.user_id = $1 AND po.marked_complete = TRUE
+             )"
+        }
+        Some("complete_items") => {
+            "AND EXISTS (
+                SELECT 1 FROM public.planner_overrides po
+                WHERE po.plannable_type = 'Quizzes::Quiz' AND po.plannable_id = q.id
+                  AND po.user_id = $1 AND po.marked_complete = TRUE
+             )"
+        }
+        _ => "",
+    };
+    let sql = format!(
+        "WITH overrides AS (
+           SELECT DISTINCT ON (o.quiz_id, o.user_id) *
+           FROM (
+             SELECT ao.quiz_id, aos.user_id, ao.due_at, ao.due_at_overridden, 1 AS priority
+             FROM public.assignment_overrides ao
+             INNER JOIN public.assignment_override_students aos
+               ON ao.id = aos.assignment_override_id AND ao.set_type = 'ADHOC'
+             WHERE aos.user_id = $1
+               AND ao.workflow_state = 'active'
+               AND aos.workflow_state <> 'deleted'
+             UNION
+             SELECT ao.quiz_id, e.user_id, ao.due_at, ao.due_at_overridden, 1 AS priority
+             FROM public.assignment_overrides ao
+             INNER JOIN public.enrollments e
+               ON e.course_section_id = ao.set_id AND ao.set_type = 'CourseSection'
+             WHERE e.user_id = $1
+               AND e.workflow_state NOT IN ('rejected', 'deleted', 'inactive')
+               AND ao.workflow_state = 'active'
+             UNION
+             SELECT q2.id, e.user_id, q2.due_at, FALSE AS due_at_overridden, 2 AS priority
+             FROM public.quizzes q2
+             INNER JOIN public.enrollments e ON e.course_id = q2.context_id
+             WHERE e.workflow_state NOT IN ('rejected', 'deleted', 'inactive')
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.user_id = $1
+               AND q2.assignment_id IS NULL
+               AND NOT q2.only_visible_to_overrides
+           ) o
+           ORDER BY o.user_id ASC, o.quiz_id ASC, priority ASC, o.due_at_overridden DESC, o.due_at DESC NULLS FIRST
+         )
+         SELECT q.id, q.context_id, q.title, q.description, q.assignment_id,
+                q.points_possible, q.due_at,
+                (CASE WHEN overrides.due_at_overridden THEN overrides.due_at ELSE q.due_at END) AS user_due_date,
+                q.created_at, q.updated_at
+         FROM public.quizzes q
+         INNER JOIN overrides ON overrides.quiz_id = q.id
+         WHERE q.context_type = 'Course'
+           AND q.context_id = ANY($2)
+           AND q.workflow_state = 'available'
+           AND q.assignment_id IS NULL
+           AND (CASE WHEN overrides.due_at_overridden THEN overrides.due_at ELSE q.due_at END) >= $3
+           AND (CASE WHEN overrides.due_at_overridden THEN overrides.due_at ELSE q.due_at END) <= $4
+           {comp_clause}
+         ORDER BY COALESCE(CASE WHEN overrides.due_at_overridden THEN overrides.due_at ELSE q.due_at END, q.due_at, q.created_at) ASC NULLS LAST, q.id ASC"
+    );
+    sqlx::query_as(&sql)
+        .bind(user_id)
+        .bind(course_ids)
+        .bind(start)
+        .bind(end)
+        .fetch_all(pool)
+        .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PlannerSubAssignmentRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub title: Option<String>,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub cached_due_date: Option<NaiveDateTime>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub submission_types: Option<String>,
+    pub grading_type: Option<String>,
+    pub muted: bool,
+    pub only_visible_to_overrides: bool,
+    pub parent_assignment_id: Option<i64>,
+    pub sub_assignment_tag: Option<String>,
+    pub parent_discussion_topic_id: Option<i64>,
+    pub parent_reply_to_entry_required_count: Option<i32>,
+    pub description: Option<String>,
+    pub is_peer_review: bool,
+}
+
+/// Student sub-assignments or peer-review sub-assignments for `PlannerController`.
+#[allow(clippy::too_many_arguments)]
+pub async fn planner_sub_assignments_for_user(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    is_peer_review: bool,
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+    completion_filter: Option<&str>,
+) -> Result<Vec<PlannerSubAssignmentRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let sti = if is_peer_review {
+        "PeerReviewSubAssignment"
+    } else {
+        "SubAssignment"
+    };
+    let comp_clause = match (completion_filter, is_peer_review) {
+        (Some("incomplete_items"), false) => {
+            "AND NOT EXISTS (
+                SELECT 1 FROM public.planner_overrides po
+                WHERE po.plannable_type = 'SubAssignment' AND po.plannable_id = a.id
+                  AND po.user_id = $1 AND po.marked_complete = TRUE
+             )
+             AND NOT EXISTS (
+                SELECT 1 FROM public.submissions s2
+                LEFT JOIN public.planner_overrides po2
+                  ON po2.plannable_id = s2.assignment_id
+                 AND po2.plannable_type = 'Assignment'
+                 AND po2.user_id = $1
+                WHERE s2.user_id = $1 AND s2.assignment_id = a.id
+                  AND s2.submitted_at IS NOT NULL
+                  AND COALESCE(s2.redo_request, FALSE) = FALSE
+                  AND po2.marked_complete IS NOT FALSE
+             )"
+        }
+        (Some("complete_items"), false) => {
+            "AND (
+                EXISTS (
+                  SELECT 1 FROM public.planner_overrides po
+                  WHERE po.plannable_type = 'SubAssignment' AND po.plannable_id = a.id
+                    AND po.user_id = $1 AND po.marked_complete = TRUE
+                )
+                OR EXISTS (
+                  SELECT 1 FROM public.submissions s2
+                  LEFT JOIN public.planner_overrides po2
+                    ON po2.plannable_id = s2.assignment_id
+                   AND po2.plannable_type = 'SubAssignment'
+                   AND po2.user_id = $1
+                  WHERE s2.user_id = $1 AND s2.assignment_id = a.id
+                    AND s2.submitted_at IS NOT NULL
+                    AND COALESCE(s2.redo_request, FALSE) = FALSE
+                    AND po2.marked_complete IS NOT FALSE
+                )
+             )"
+        }
+        (Some("incomplete_items"), true) => {
+            "AND NOT EXISTS (
+                SELECT 1 FROM public.planner_overrides po
+                WHERE po.plannable_type = 'PeerReviewSubAssignment' AND po.plannable_id = a.id
+                  AND po.user_id = $1 AND po.marked_complete = TRUE
+             )"
+        }
+        (Some("complete_items"), true) => {
+            "AND EXISTS (
+                SELECT 1 FROM public.planner_overrides po
+                WHERE po.plannable_type = 'PeerReviewSubAssignment' AND po.plannable_id = a.id
+                  AND po.user_id = $1 AND po.marked_complete = TRUE
+             )"
+        }
+        _ => "",
+    };
+    let sql = format!(
+        "SELECT a.id, a.context_id, a.title, a.points_possible, a.due_at,
+                s.cached_due_date, a.created_at, a.updated_at, a.submission_types,
+                a.grading_type, a.muted, a.only_visible_to_overrides,
+                a.parent_assignment_id, a.sub_assignment_tag,
+                pdt.id AS parent_discussion_topic_id,
+                pdt.reply_to_entry_required_count AS parent_reply_to_entry_required_count,
+                a.description,
+                $5::boolean AS is_peer_review
+         FROM public.assignments a
+         JOIN public.submissions s
+           ON s.assignment_id = a.id
+          AND s.user_id = $1
+          AND s.workflow_state <> 'deleted'
+         LEFT JOIN public.discussion_topics pdt
+           ON pdt.assignment_id = a.parent_assignment_id
+          AND pdt.workflow_state <> 'deleted'
+         WHERE a.context_type = 'Course'
+           AND a.context_id = ANY($2)
+           AND a.workflow_state = 'published'
+           AND a.suppress_assignment = FALSE
+           AND a.type = '{sti}'
+           AND s.cached_due_date >= $3 AND s.cached_due_date <= $4
+           {comp_clause}
+         ORDER BY COALESCE(s.cached_due_date, a.due_at, a.created_at) ASC NULLS LAST, a.id ASC"
+    );
+    sqlx::query_as(&sql)
+        .bind(user_id)
+        .bind(course_ids)
+        .bind(start)
+        .bind(end)
+        .bind(is_peer_review)
+        .fetch_all(pool)
+        .await
+}
+
+/// `User#all_account_calendars.pluck(:id)` (`app/models/user.rb:4065-4076`).
+pub async fn user_allowed_account_calendar_ids(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH RECURSIVE
+           admin_seeds AS (
+             SELECT a.id
+             FROM public.account_users au
+             JOIN public.accounts a ON a.id = au.account_id
+             WHERE au.user_id = $1
+               AND au.workflow_state = 'active'
+               AND a.workflow_state <> 'deleted'
+               AND a.account_calendar_visible = TRUE
+           ),
+           admin_desc AS (
+             SELECT id FROM admin_seeds
+             UNION
+             SELECT child.id
+             FROM public.accounts child
+             JOIN admin_desc d ON child.parent_account_id = d.id
+             WHERE child.workflow_state <> 'deleted'
+           ),
+           assoc_seeds AS (
+             SELECT DISTINCT c.account_id AS id
+             FROM public.enrollments e
+             JOIN public.courses c ON c.id = e.course_id
+             WHERE e.user_id = $1 AND e.workflow_state NOT IN ('deleted', 'rejected')
+               AND c.workflow_state <> 'deleted'
+             UNION
+             SELECT DISTINCT au.account_id AS id
+             FROM public.account_users au
+             WHERE au.user_id = $1 AND au.workflow_state = 'active'
+             UNION
+             SELECT DISTINCT p.account_id AS id
+             FROM public.pseudonyms p
+             WHERE p.user_id = $1 AND p.workflow_state <> 'deleted'
+           ),
+           assoc_anc AS (
+             SELECT a.id, a.parent_account_id
+             FROM public.accounts a
+             JOIN assoc_seeds s ON s.id = a.id
+             WHERE a.workflow_state <> 'deleted'
+             UNION
+             SELECT p.id, p.parent_account_id
+             FROM public.accounts p
+             JOIN assoc_anc c ON c.parent_account_id = p.id
+             WHERE p.workflow_state <> 'deleted'
+           )
+         SELECT DISTINCT a.id
+         FROM public.accounts a
+         WHERE a.workflow_state <> 'deleted'
+           AND a.account_calendar_visible = TRUE
+           AND (a.id IN (SELECT id FROM admin_desc) OR a.id IN (SELECT id FROM assoc_anc))",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active/existing IDs matching `ActiveRecord::Base.find_all_by_asset_string`.
+pub async fn existing_context_ids_for_planner(
+    pool: &PgPool,
+    courses: &[i64],
+    groups: &[i64],
+    users: &[i64],
+    accounts: &[i64],
+) -> Result<(Vec<i64>, Vec<i64>, Vec<i64>, Vec<i64>), sqlx::Error> {
+    let cids = if courses.is_empty() {
+        vec![]
+    } else {
+        sqlx::query_scalar("SELECT id FROM public.courses WHERE id = ANY($1)")
+            .bind(courses)
+            .fetch_all(pool)
+            .await?
+    };
+    let gids = if groups.is_empty() {
+        vec![]
+    } else {
+        sqlx::query_scalar("SELECT id FROM public.groups WHERE id = ANY($1)")
+            .bind(groups)
+            .fetch_all(pool)
+            .await?
+    };
+    let uids = if users.is_empty() {
+        vec![]
+    } else {
+        sqlx::query_scalar("SELECT id FROM public.users WHERE id = ANY($1)")
+            .bind(users)
+            .fetch_all(pool)
+            .await?
+    };
+    let aids = if accounts.is_empty() {
+        vec![]
+    } else {
+        sqlx::query_scalar("SELECT id FROM public.accounts WHERE id = ANY($1)")
+            .bind(accounts)
+            .fetch_all(pool)
+            .await?
+    };
+    Ok((cids, gids, uids, aids))
+}
+
+/// `PlannerController#unread_discussion_topic_collection`.
+pub async fn planner_unread_discussions(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    group_ids: &[i64],
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+) -> Result<Vec<PlannerDiscussionRow>, sqlx::Error> {
+    if course_ids.is_empty() && group_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT dt.id, dt.context_type, dt.context_id, dt.title, dt.todo_date,
+                dt.posted_at, dt.delayed_post_at, dt.created_at, dt.updated_at, dt.type
+         FROM public.discussion_topics dt
+         LEFT OUTER JOIN public.discussion_topic_participants dtp
+           ON dtp.discussion_topic_id = dt.id AND dtp.user_id = $1
+         WHERE dt.assignment_id IS NULL
+           AND dt.workflow_state = 'active'
+           AND (
+             (dt.context_type = 'Course' AND dt.context_id = ANY($2))
+             OR (dt.context_type = 'Group' AND dt.context_id = ANY($3))
+           )
+           AND (
+             (dt.todo_date >= $4 AND dt.todo_date <= $5)
+             OR (dt.type = 'Announcement'
+                 AND COALESCE(dt.posted_at, dt.delayed_post_at, dt.created_at) >= $4
+                 AND COALESCE(dt.posted_at, dt.delayed_post_at, dt.created_at) <= $5)
+           )
+           AND (
+             COALESCE(dt.is_section_specific, FALSE) = FALSE
+             OR EXISTS (
+               SELECT 1 FROM public.discussion_topic_section_visibilities dtsv
+               JOIN public.enrollments e ON e.course_section_id = dtsv.course_section_id
+               WHERE dtsv.discussion_topic_id = dt.id
+                 AND dtsv.workflow_state = 'active'
+                 AND e.user_id = $1
+                 AND e.workflow_state = 'active'
+             )
+           )
+           AND (dtp.id IS NULL OR dtp.workflow_state <> 'read' OR dtp.unread_entry_count > 0)
+         ORDER BY COALESCE(dt.todo_date, dt.posted_at, dt.delayed_post_at, dt.created_at) ASC, dt.id ASC",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .bind(group_ids)
+    .bind(start)
+    .bind(end)
+    .fetch_all(pool)
+    .await
+}
+
+/// `PlannerController#unread_assignment_collection`.
+pub async fn planner_unread_assignments(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+) -> Result<Vec<PlannerAssignmentRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT a.id, a.context_id, a.title, a.points_possible, a.due_at,
+                s.cached_due_date, a.created_at, a.updated_at, a.submission_types,
+                a.grading_type, a.muted, a.only_visible_to_overrides,
+                q.id AS quiz_id, dt.id AS discussion_topic_id, wp.id AS wiki_page_id,
+                a.description
+         FROM public.assignments a
+         JOIN public.submissions s
+           ON s.assignment_id = a.id
+          AND s.user_id = $1
+          AND s.workflow_state <> 'deleted'
+         LEFT JOIN public.quizzes q
+           ON q.assignment_id = a.id AND q.workflow_state <> 'deleted'
+         LEFT JOIN public.discussion_topics dt
+           ON dt.assignment_id = a.id AND dt.workflow_state <> 'deleted'
+         LEFT JOIN public.wiki_pages wp
+           ON wp.assignment_id = a.id AND wp.workflow_state <> 'deleted'
+         WHERE a.context_type = 'Course'
+           AND a.context_id = ANY($2)
+           AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate')
+           AND (a.type IS NULL OR a.type = 'Assignment')
+           AND s.cached_due_date >= $3 AND s.cached_due_date <= $4
+           AND (
+             ((a.muted IS NULL OR NOT a.muted) AND EXISTS (
+               SELECT 1 FROM public.content_participations cp
+               WHERE cp.content_type = 'Submission'
+                 AND cp.content_id = s.id
+                 AND cp.user_id = $1
+                 AND cp.workflow_state = 'unread'
+             ))
+             OR EXISTS (
+               SELECT 1 FROM public.discussion_topics udt
+               LEFT OUTER JOIN public.discussion_topic_participants dtp
+                 ON dtp.discussion_topic_id = udt.id AND dtp.user_id = $1
+               WHERE udt.assignment_id = a.id
+                 AND udt.context_type = 'Course'
+                 AND udt.context_id = ANY($2)
+                 AND udt.workflow_state = 'active'
+                 AND (dtp.id IS NULL OR dtp.workflow_state <> 'read' OR dtp.unread_entry_count > 0)
+             )
+           )
+         ORDER BY COALESCE(s.cached_due_date, a.due_at, a.created_at) ASC NULLS LAST, a.id ASC",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .bind(start)
+    .bind(end)
+    .fetch_all(pool)
+    .await
+}
+
+/// `PlannerController#unread_sub_assignment_collection`.
+pub async fn planner_unread_sub_assignments(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    start: NaiveDateTime,
+    end: NaiveDateTime,
+) -> Result<Vec<PlannerSubAssignmentRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT a.id, a.context_id, a.title, a.points_possible, a.due_at,
+                s.cached_due_date, a.created_at, a.updated_at, a.submission_types,
+                a.grading_type, a.muted, a.only_visible_to_overrides,
+                a.parent_assignment_id, a.sub_assignment_tag,
+                pdt.id AS parent_discussion_topic_id,
+                pdt.reply_to_entry_required_count AS parent_reply_to_entry_required_count,
+                a.description,
+                FALSE AS is_peer_review
+         FROM public.assignments a
+         JOIN public.submissions s
+           ON s.assignment_id = a.id
+          AND s.user_id = $1
+          AND s.workflow_state <> 'deleted'
+         LEFT JOIN public.discussion_topics pdt
+           ON pdt.assignment_id = a.parent_assignment_id
+          AND pdt.workflow_state <> 'deleted'
+         WHERE a.context_type = 'Course'
+           AND a.context_id = ANY($2)
+           AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate')
+           AND a.type = 'SubAssignment'
+           AND s.cached_due_date >= $3 AND s.cached_due_date <= $4
+           AND (
+             ((a.muted IS NULL OR NOT a.muted) AND EXISTS (
+               SELECT 1 FROM public.content_participations cp
+               WHERE cp.content_type = 'Submission'
+                 AND cp.content_id = s.id
+                 AND cp.user_id = $1
+                 AND cp.workflow_state = 'unread'
+             ))
+             OR EXISTS (
+               SELECT 1 FROM public.discussion_topics udt
+               LEFT OUTER JOIN public.discussion_topic_participants dtp
+                 ON dtp.discussion_topic_id = udt.id AND dtp.user_id = $1
+               WHERE udt.assignment_id = a.parent_assignment_id
+                 AND udt.context_type = 'Course'
+                 AND udt.context_id = ANY($2)
+                 AND udt.workflow_state = 'active'
+                 AND (dtp.id IS NULL OR dtp.workflow_state <> 'read' OR dtp.unread_entry_count > 0)
+             )
+           )
+         ORDER BY COALESCE(s.cached_due_date, a.due_at, a.created_at) ASC NULLS LAST, a.id ASC",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .bind(start)
+    .bind(end)
+    .fetch_all(pool)
+    .await
 }

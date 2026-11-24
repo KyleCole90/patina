@@ -144,45 +144,495 @@ pub async fn user_activity_stream(State(app): State<AppState>, req: Request) -> 
     api::serve(app, req, user_activity_stream_action).await
 }
 
-async fn user_activity_stream_action(call: Call) -> Outcome {
-    let me = match require_user(&call).await? {
-        Ok(id) => id,
-        Err(res) => return Ok(res),
-    };
-    let pool = call.ctx.app.db.default_pool();
-    if call.params.get("context_code").is_some()
-        || call.params.get("asset_type").is_some()
-        || !call.params.list("asset_type").is_empty()
-        || call.params.get("notification_categories").is_some()
-        || !call.params.list("notification_categories").is_empty()
-    {
-        return Err(Fallback("activity_stream filtered query"));
+fn stream_text_needs_rewrite(text: Option<&str>) -> bool {
+    let Some(s) = text else { return false };
+    let lower = s.to_ascii_lowercase();
+    lower.contains("<a")
+        || lower.contains("<img")
+        || lower.contains("<iframe")
+        || lower.contains("<object")
+        || lower.contains("<embed")
+        || lower.contains("/files/")
+        || lower.contains("/courses/")
+        || lower.contains("/groups/")
+        || lower.contains("/users/")
+        || lower.contains("media_objects")
+        || lower.contains("instructure_file_link")
+        || lower.contains("data-api-endpoint")
+        || lower.contains("equation_image")
+        || lower.contains("external_tools")
+        || lower.contains("$canvas_")
+}
+
+fn yaml_time_to_iso8601(v: &canvas_core::yaml::Value) -> Option<String> {
+    use canvas_core::yaml::Value as YV;
+    match v {
+        YV::Time(t) | YV::DateTime(t) => {
+            let naive = chrono::NaiveDate::from_ymd_opt(t.year, u32::from(t.month), u32::from(t.day))?
+                .and_hms_opt(u32::from(t.hour), u32::from(t.min), u32::from(t.sec))?;
+            let utc = if t.utc || t.utc_offset == 0 {
+                naive
+            } else {
+                naive - Duration::seconds(i64::from(t.utc_offset))
+            };
+            Some(utc.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        }
+        YV::Object { ivars, .. } => ivars.iter().find_map(|(k, v)| match k {
+            YV::Str(s) | YV::Symbol(s) if s == "utc" || s == "time" => yaml_time_to_iso8601(v),
+            _ => None,
+        }),
+        YV::Str(s) => Some(s.clone()),
+        _ => None,
     }
-    let active_courses = if value_to_bool(&call.params, "only_active_courses") {
+}
+
+fn yaml_str_or_null(v: Option<&canvas_core::yaml::Value>) -> Value {
+    match v {
+        Some(canvas_core::yaml::Value::Str(s)) => Value::String(s.clone()),
+        _ => Value::Null,
+    }
+}
+
+fn context_plural_path(ct: &str) -> Option<&'static str> {
+    match ct {
+        "Course" => Some("courses"),
+        "Group" => Some("groups"),
+        "Account" => Some("accounts"),
+        "User" => Some("users"),
+        _ => None,
+    }
+}
+
+pub(crate) async fn render_activity_stream(
+    call: &Call,
+    me: i64,
+    context: Option<(&str, i64)>,
+    paginate_base: &str,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    if call.params.get("submission_user_id").is_some() {
+        return Err(Fallback("activity_stream submission_user_id filter"));
+    }
+
+    // Parse context_code if user-level endpoint received one
+    let parsed_ctx_owner: Option<(String, i64)>;
+    let eff_context: Option<(&str, i64)> = if context.is_some() {
+        context
+    } else if let Some(cc) = call.params.get("context_code") {
+        let Some((prefix, raw_id)) = cc.split_once('_') else {
+            return Err(Fallback("activity_stream context_code parse"));
+        };
+        let ct = match prefix {
+            "course" => "Course",
+            "group" => "Group",
+            "account" => "Account",
+            "user" => "User",
+            _ => return Err(Fallback("activity_stream unknown context_code")),
+        };
+        let cid = parse_local_id(raw_id)?;
+        parsed_ctx_owner = Some((ct.to_string(), cid));
+        parsed_ctx_owner.as_ref().map(|(s, id)| (s.as_str(), *id))
+    } else {
+        None
+    };
+
+    // Parse asset_type (scalar or array)
+    let asset_types: Option<Vec<String>> = {
+        let arr = ruby_array(&call.params, "asset_type");
+        if !arr.is_empty() {
+            if arr.iter().any(|t| t == "Submission") {
+                return Err(Fallback("activity_stream submission asset_type filter"));
+            }
+            Some(arr)
+        } else {
+            None
+        }
+    };
+
+    // Parse notification_categories (array only, matching Rails `opts[:notification_categories].is_a?(Array)`)
+    let notif_cats: Option<(Vec<String>, bool)> = if call.params.get("notification_categories").is_some() {
+        // Non-array scalar ignored by Rails (`is_a?(Array)` is false)
+        None
+    } else {
+        let arr = call.params.list("notification_categories");
+        if !arr.is_empty() {
+            let mut vals = Vec::new();
+            let mut has_null = false;
+            for c in arr {
+                if c == "null" {
+                    has_null = true;
+                } else {
+                    vals.push(c.to_string());
+                }
+            }
+            Some((vals, has_null))
+        } else {
+            None
+        }
+    };
+
+    let active_courses = if eff_context.is_none() && value_to_bool(&call.params, "only_active_courses") {
         Some(db::participating_course_ids(pool, me).await?)
     } else {
         None
     };
-    if db::has_visible_stream_items(pool, me, None, active_courses.as_deref()).await? {
-        return Err(Fallback("activity_stream non-empty stream_item_json"));
+
+    if db::has_cross_shard_stream_items(pool, me, eff_context, active_courses.as_deref()).await? {
+        return Err(Fallback("activity_stream cross-shard"));
     }
-    // Empty paginated response (default_per_page: 21)
+
     let per_page = call
         .params
         .get("per_page")
         .map_or(21, crate::api::paginate::ruby_to_i)
         .clamp(1, 100);
-    let page = Page {
-        current: call.params.get("page").map_or(1, |p| crate::api::paginate::ruby_to_i(p) as i128),
-        per_page,
-        total: 0,
-    };
-    if page.current < 1 {
+    let current = call
+        .params
+        .get("page")
+        .map_or(1, |p| crate::api::paginate::ruby_to_i(p) as i128);
+    if current < 1 {
         return Ok(call.error(ApiError::NotFound));
     }
+    let offset = (current - 1).saturating_mul(per_page as i128).min(i64::MAX as i128) as i64;
+
+    let notif_ref = notif_cats.as_ref().map(|(v, n)| (v.as_slice(), *n));
+    let (total, raw_rows) = db::visible_stream_items_page(
+        pool,
+        me,
+        eff_context,
+        active_courses.as_deref(),
+        asset_types.as_deref(),
+        notif_ref,
+        per_page as i64,
+        offset,
+    )
+    .await?;
+
+    // Drop dangling stream_item_instances (where LEFT JOIN stream_items returned NULL)
+    let rows: Vec<db::StreamItemPageRow> = raw_rows
+        .into_iter()
+        .filter(|r| r.stream_item_id.is_some())
+        .collect();
+
+    // Check for unsupported asset types & parse YAML upfront
+    let mut parsed_data: Vec<canvas_core::yaml::Value> = Vec::with_capacity(rows.len());
+    let mut conv_ids: Vec<i64> = Vec::new();
+    let mut ar_ids: Vec<i64> = Vec::new();
+    let mut de_topic_ids: Vec<i64> = Vec::new();
+    let mut de_user_ids: Vec<i64> = Vec::new();
+
+    for r in &rows {
+        let at = r.asset_type.as_deref().unwrap_or("");
+        if at == "Submission" {
+            return Err(Fallback("activity_stream submission item"));
+        }
+        let raw_yaml = r.data.as_deref().ok_or(Fallback("activity_stream empty data"))?;
+        let yv = canvas_core::yaml::decode(raw_yaml)
+            .map_err(|_| Fallback("activity_stream yaml parse"))?;
+        if at == "Conversation" {
+            if let Some(aid) = r.asset_id {
+                conv_ids.push(aid);
+            }
+        } else if at.contains("AssessmentRequest") {
+            if let Some(aid) = r.asset_id {
+                ar_ids.push(aid);
+            }
+        } else if at.contains("DiscussionEntry") {
+            if let Some(tid) = yv.get("discussion_topic_id").and_then(|v| v.as_i64()) {
+                de_topic_ids.push(tid);
+            }
+            if let Some(uid) = yv.get("user_id").and_then(|v| v.as_i64()) {
+                de_user_ids.push(uid);
+            }
+        }
+        parsed_data.push(yv);
+    }
+
+    let conv_read: HashMap<i64, bool> = db::conversation_participant_read_states(pool, me, &conv_ids)
+        .await?
+        .into_iter()
+        .map(|(cid, ws)| (cid, ws == "read"))
+        .collect();
+    let ar_info: HashMap<i64, db::AssessmentRequestStreamInfo> =
+        db::assessment_request_stream_info(pool, &ar_ids)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+    let de_topics: HashMap<i64, db::DiscussionEntryStreamTopicInfo> =
+        db::discussion_topic_stream_info(pool, &de_topic_ids)
+            .await?
+            .into_iter()
+            .map(|row| (row.id, row))
+            .collect();
+    let de_users: HashMap<i64, String> = db::user_short_names(pool, &de_user_ids)
+        .await?
+        .into_iter()
+        .collect();
+
+    let mut out = Vec::with_capacity(rows.len());
+    for (r, yv) in rows.iter().zip(parsed_data.iter()) {
+        let si_id = r.stream_item_id.unwrap();
+        let at = r.asset_type.as_deref().unwrap_or("");
+        let data_type = yv.get("type").and_then(|v| v.as_str()).unwrap_or(at);
+        let mut h = Map::new();
+        h.insert("created_at".into(), r.created_at.map(fmt_time).map_or(Value::Null, Value::String));
+        h.insert("updated_at".into(), r.updated_at.map(fmt_time).map_or(Value::Null, Value::String));
+        h.insert("id".into(), json!(si_id));
+        h.insert("title".into(), yaml_str_or_null(yv.get("title")));
+        h.insert("message".into(), yaml_str_or_null(yv.get("body")));
+        h.insert("type".into(), json!(data_type));
+        h.insert(
+            "read_state".into(),
+            json!(r.instance_workflow_state.as_deref() != Some("unread")),
+        );
+
+        // context_data(stream_item)
+        if let (Some(ct), Some(cid)) = (r.context_type.as_deref().filter(|s| !s.is_empty()), r.context_id) {
+            h.insert("context_type".into(), json!(ct));
+            let key = format!("{}_id", ct.to_ascii_lowercase());
+            h.insert(key, json!(cid));
+        }
+
+        match at {
+            "DiscussionTopic" | "Announcement" => {
+                let msg = yv.get("message").and_then(|v| v.as_str());
+                if stream_text_needs_rewrite(msg) {
+                    return Err(Fallback("activity_stream api_user_content"));
+                }
+                h.insert("message".into(), json!(msg));
+
+                let Some(ct) = r.context_type.as_deref().and_then(context_plural_path) else {
+                    return Err(Fallback("activity_stream dt context"));
+                };
+                let Some(cid) = r.context_id else {
+                    return Err(Fallback("activity_stream dt context_id"));
+                };
+                let Some(aid) = r.asset_id else {
+                    return Err(Fallback("activity_stream dt asset_id"));
+                };
+                if data_type == "DiscussionTopic" {
+                    h.insert("discussion_topic_id".into(), json!(aid));
+                    h.insert(
+                        "html_url".into(),
+                        json!(format!("{}/{ct}/{cid}/discussion_topics/{aid}", call.origin)),
+                    );
+                } else {
+                    h.insert("announcement_id".into(), json!(aid));
+                    h.insert(
+                        "html_url".into(),
+                        json!(format!("{}/{ct}/{cid}/announcements/{aid}", call.origin)),
+                    );
+                }
+
+                let total_entries = yv
+                    .get("total_root_discussion_entries")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0);
+                let req_init = yv
+                    .get("require_initial_post")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let (user_has_posted, hide_entries) = if req_init {
+                    if let Some(allowed_ids) = yv.get("user_ids_that_can_see_responses").and_then(|v| v.as_array()) {
+                        let allowed = allowed_ids.iter().any(|id| id.as_i64() == Some(me));
+                        (Value::Bool(allowed), !allowed)
+                    } else {
+                        (Value::Bool(true), false)
+                    }
+                } else {
+                    (Value::Null, false)
+                };
+
+                h.insert("total_root_discussion_entries".into(), json!(total_entries));
+                h.insert("require_initial_post".into(), json!(req_init));
+                h.insert("user_has_posted".into(), user_has_posted);
+
+                let mut entries_json = Vec::new();
+                if !hide_entries {
+                    if let Some(entries) = yv.get("root_discussion_entries").and_then(|v| v.as_array()) {
+                        for entry in entries.iter().take(3) {
+                            let emsg = entry.get("message").and_then(|v| v.as_str());
+                            if stream_text_needs_rewrite(emsg) {
+                                return Err(Fallback("activity_stream api_user_content"));
+                            }
+                            let e_uid = entry.get("user_id").and_then(|v| v.as_i64());
+                            let e_uname = entry.get("user_short_name").and_then(|v| v.as_str());
+                            entries_json.push(json!({
+                                "user": {
+                                    "user_id": e_uid,
+                                    "user_name": e_uname,
+                                },
+                                "message": emsg,
+                            }));
+                        }
+                    }
+                }
+                h.insert("root_discussion_entries".into(), Value::Array(entries_json));
+            }
+            "ContextMessage" => {}
+            "Conversation" => {
+                let Some(aid) = r.asset_id else {
+                    return Err(Fallback("activity_stream conv asset_id"));
+                };
+                h.insert("conversation_id".into(), json!(aid));
+                h.insert(
+                    "private".into(),
+                    yv.get("private").and_then(|v| v.as_bool()).map_or(Value::Null, Value::Bool),
+                );
+                h.insert(
+                    "participant_count".into(),
+                    yv.get("participant_count").and_then(|v| v.as_i64()).map_or(Value::Null, |n| json!(n)),
+                );
+                h.insert("html_url".into(), json!(format!("{}/conversations/{aid}", call.origin)));
+                if let Some(msgs) = yv.get("latest_messages").and_then(|v| v.as_array()) {
+                    let mut filtered = Vec::new();
+                    for m in msgs {
+                        let parts: Vec<i64> = m
+                            .get("participating_user_ids")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|x| x.as_i64()).collect())
+                            .unwrap_or_default();
+                        if !parts.contains(&me) {
+                            continue;
+                        }
+                        let mut mh = Map::new();
+                        mh.insert("id".into(), m.get("id").and_then(|v| v.as_i64()).map_or(Value::Null, |n| json!(n)));
+                        mh.insert(
+                            "created_at".into(),
+                            m.get("created_at").and_then(yaml_time_to_iso8601).map_or(Value::Null, Value::String),
+                        );
+                        mh.insert(
+                            "author_id".into(),
+                            m.get("author_id").and_then(|v| v.as_i64()).map_or(Value::Null, |n| json!(n)),
+                        );
+                        mh.insert("message".into(), yaml_str_or_null(m.get("message")));
+                        mh.insert("participating_user_ids".into(), json!(parts));
+                        filtered.push(Value::Object(mh));
+                    }
+                    if !filtered.is_empty() {
+                        h.insert("latest_messages".into(), Value::Array(filtered));
+                    }
+                }
+                h.insert(
+                    "read_state".into(),
+                    conv_read.get(&aid).copied().map_or(Value::Null, Value::Bool),
+                );
+            }
+            "Message" => {
+                h.insert("message_id".into(), json!(r.asset_id));
+                h.insert("title".into(), yaml_str_or_null(yv.get("subject")));
+                h.insert(
+                    "notification_category".into(),
+                    yaml_str_or_null(yv.get("notification_category")),
+                );
+                let u = yaml_str_or_null(yv.get("url"));
+                h.insert("url".into(), u.clone());
+                h.insert("html_url".into(), u);
+            }
+            _ if at.contains("Conference") => {
+                h.insert("web_conference_id".into(), json!(r.asset_id));
+                h.insert("type".into(), json!("WebConference"));
+                h.insert("message".into(), yaml_str_or_null(yv.get("description")));
+                if let (Some(ct), Some(cid), Some(aid)) = (
+                    r.context_type.as_deref().and_then(context_plural_path),
+                    r.context_id,
+                    r.asset_id,
+                ) {
+                    h.insert(
+                        "html_url".into(),
+                        json!(format!("{}/{ct}/{cid}/conferences/{aid}", call.origin)),
+                    );
+                }
+            }
+            _ if at.contains("Collaboration") => {
+                h.insert("collaboration_id".into(), json!(r.asset_id));
+                h.insert("type".into(), json!("Collaboration"));
+                h.insert("message".into(), yaml_str_or_null(yv.get("description")));
+                if let (Some(ct), Some(cid), Some(aid)) = (
+                    r.context_type.as_deref().and_then(context_plural_path),
+                    r.context_id,
+                    r.asset_id,
+                ) {
+                    h.insert(
+                        "html_url".into(),
+                        json!(format!("{}/{ct}/{cid}/collaborations/{aid}", call.origin)),
+                    );
+                }
+            }
+            _ if at.contains("AssessmentRequest") => {
+                let Some(aid) = r.asset_id else {
+                    return Err(Fallback("activity_stream ar asset_id"));
+                };
+                let Some(info) = ar_info.get(&aid) else {
+                    return Err(Fallback("activity_stream ar missing info"));
+                };
+                h.insert("assessment_request_id".into(), json!(info.id));
+                h.insert(
+                    "html_url".into(),
+                    json!(format!(
+                        "{}/courses/{}/assignments/{}/submissions/{}",
+                        call.origin, info.course_id, info.assignment_id, info.user_id
+                    )),
+                );
+                h.insert(
+                    "title".into(),
+                    json!(format!("Peer Review for {}", info.assignment_title.as_deref().unwrap_or(""))),
+                );
+            }
+            _ if at.contains("DiscussionEntry") => {
+                let Some(tid) = yv.get("discussion_topic_id").and_then(|v| v.as_i64()) else {
+                    return Err(Fallback("activity_stream de missing topic_id"));
+                };
+                let Some(tinfo) = de_topics.get(&tid) else {
+                    return Err(Fallback("activity_stream de missing topic"));
+                };
+                if tinfo
+                    .anonymous_state
+                    .as_deref()
+                    .is_some_and(|s| !s.is_empty() && s != "off")
+                {
+                    return Err(Fallback("activity_stream de anonymous topic"));
+                }
+                let author_name = yv
+                    .get("user_id")
+                    .and_then(|v| v.as_i64())
+                    .and_then(|uid| de_users.get(&uid))
+                    .cloned()
+                    .or_else(|| yv.get("user_short_name").and_then(|v| v.as_str()).map(str::to_string));
+                let mut emsg = yaml_str_or_null(yv.get("message"));
+                if tinfo.require_initial_post.unwrap_or(false) {
+                    if let Some(allowed_ids) = yv.get("user_ids_that_can_see_responses").and_then(|v| v.as_array()) {
+                        if !allowed_ids.iter().any(|id| id.as_i64() == Some(me)) {
+                            emsg = Value::String(String::new());
+                        }
+                    }
+                }
+                h.insert("author_name".into(), json!(author_name));
+                h.insert("message".into(), emsg);
+            }
+            _ => return Err(Fallback("activity_stream unknown asset_type")),
+        }
+
+        out.push(Value::Object(h));
+    }
+
+    let page = Page {
+        current,
+        per_page,
+        total,
+    };
+    let link = page.link_header(paginate_base, &call.params);
+    Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+async fn user_activity_stream_action(call: Call) -> Outcome {
+    let me = match require_user(&call).await? {
+        Ok(id) => id,
+        Err(res) => return Ok(res),
+    };
     let base = format!("{}/api/v1/users/self/activity_stream", call.origin);
-    let link = page.link_header(&base, &call.params);
-    Ok(api::with_link(call.json(json!([])), &link))
+    render_activity_stream(&call, me, None, &base).await
 }
 
 pub async fn ignore_stream_item(
@@ -545,6 +995,17 @@ async fn todo_items_action(call: Call) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
+    let base_url = format!("{}/api/v1/users/self/todo", call.origin);
+    render_todo_items(&call, me, None, &base_url, true).await
+}
+
+pub(crate) async fn render_todo_items(
+    call: &Call,
+    me: i64,
+    fixed_course_id: Option<i64>,
+    base_url: &str,
+    include_checkpoints: bool,
+) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
     let now = call.ctx.clock.now_naive();
@@ -554,7 +1015,7 @@ async fn todo_items_action(call: Call) -> Outcome {
     }
 
     let includes = ruby_array(&call.params, "include");
-    let include_grading_counts = includes.iter().any(|s| s == "grading_counts");
+    let include_grading_counts = fixed_course_id.is_none() && includes.iter().any(|s| s == "grading_counts");
     let include_ungraded_quizzes = includes.iter().any(|s| s == "ungraded_quizzes");
 
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
@@ -562,12 +1023,14 @@ async fn todo_items_action(call: Call) -> Outcome {
         .ok_or(Fallback("no site admin"))?
         .id;
     if include_grading_counts
-        && account_flag_enabled(&call, site_admin, domain_root, "educator_dashboard").await?
+        && account_flag_enabled(call, site_admin, domain_root, "educator_dashboard").await?
     {
         return Err(Fallback("todo_items educator_dashboard grading_counts"));
     }
 
-    let course_ids_filter: Option<Vec<i64>> = if call.params.has("course_ids") {
+    let course_ids_filter: Option<Vec<i64>> = if let Some(cid) = fixed_course_id {
+        Some(vec![cid])
+    } else if call.params.has("course_ids") {
         let raw = ruby_array(&call.params, "course_ids");
         let mut parsed = Vec::with_capacity(raw.len());
         for r in &raw {
@@ -585,7 +1048,7 @@ async fn todo_items_action(call: Call) -> Outcome {
         None
     };
 
-    let mut grading_cids = manage_grades_course_ids(&call, me).await?;
+    let mut grading_cids = manage_grades_course_ids(call, me).await?;
     let mut student_cids = db::participating_student_course_ids(pool, me).await?;
     let all_enrolled = db::user_all_enrolled_course_ids(pool, me).await?;
     if let Some(ref flt) = course_ids_filter {
@@ -599,7 +1062,11 @@ async fn todo_items_action(call: Call) -> Outcome {
     all_cids.extend(&student_cids);
     all_cids.extend(&all_enrolled);
     let all_cids_vec: Vec<i64> = all_cids.into_iter().collect();
-    let cp_cids = checkpoint_enabled_courses(&call, site_admin, &all_cids_vec).await?;
+    let cp_cids = if include_checkpoints {
+        checkpoint_enabled_courses(call, site_admin, &all_cids_vec).await?
+    } else {
+        vec![]
+    };
     let cp_set: HashSet<i64> = cp_cids.iter().copied().collect();
 
     if include_ungraded_quizzes {
@@ -692,7 +1159,6 @@ async fn todo_items_action(call: Call) -> Outcome {
         .unwrap_or(10)
         .clamp(1, 100) as usize;
 
-    let base_url = format!("{}/api/v1/users/self/todo", call.origin);
     let build_single_page_link = || {
         let query = call
             .params
@@ -719,8 +1185,8 @@ async fn todo_items_action(call: Call) -> Outcome {
     };
     let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
     let (gscope, cw_scope) = rows.policy_scopes(Some(me), domain_root);
-    let mut perm = CwCalPerm::load(&call, &gscope, &cw_scope).await?;
-    let enc_key = encryption_key(&call)?.to_string();
+    let mut perm = CwCalPerm::load(call, &gscope, &cw_scope).await?;
+    let enc_key = encryption_key(call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
     // Filter submitting items by DA visibility & sort by Plannable::Bookmarker order

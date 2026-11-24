@@ -67,16 +67,41 @@ pub async fn user_dashboard(State(app): State<AppState>, req: Request) -> Respon
 }
 
 async fn user_dashboard_action(req: Req) -> Outcome {
-    // Query params like `login_success=1` or `registration_success=1` can set flashes or
-    // trigger incomplete registration checks; keep only clean `GET /`.
-    if req.fullpath.contains('?') {
-        return Err(Fallback("dashboard query params"));
+    // Allow clean `GET /`, `/?login_success=1` (when pseudonym present), and
+    // `/?registration_success=1` (when user is not `pre_registered`).
+    let mut has_reg_success = false;
+    if let Some((_, qs)) = req.fullpath.split_once('?') {
+        for pair in qs.split('&').filter(|s| !s.is_empty()) {
+            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+            match k {
+                "login_success" => {
+                    if v == "1"
+                        && req
+                            .ctx
+                            .login
+                            .as_ref()
+                            .and_then(|l| l.pseudonym.as_ref())
+                            .is_none()
+                    {
+                        return Err(Fallback("dashboard query params"));
+                    }
+                }
+                "registration_success" => {
+                    has_reg_success = true;
+                }
+                _ => return Err(Fallback("dashboard query params")),
+            }
+        }
     }
     let shell = Shell::load(&req).await?;
     if shell.flag(Owner::Root, "widget_dashboard") || shell.flag(Owner::Root, "educator_dashboard") {
         return Err(Fallback("widget or educator dashboard"));
     }
     let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    if has_reg_success && db::user_is_pre_registered(pool, me).await? {
+        return Err(Fallback("dashboard incomplete registration"));
+    }
     if canvas_db::settings::get(pool, "allow_microfrontend_release_tag_override")
         .await?
         .as_deref()
@@ -84,7 +109,6 @@ async fn user_dashboard_action(req: Req) -> Outcome {
     {
         return Err(Fallback("microfrontend release tag override"));
     }
-    let me = shell.user.id;
     let root_id = shell.root.id;
 
     // Check unported dashboard state: global announcements, pending invitations, conferences,
@@ -238,7 +262,7 @@ async fn user_dashboard_action(req: Req) -> Outcome {
 
             let mcc_create = p.grants(p.account(AccountId(mcc_id)), Some(u), "create_courses");
             let show_btn = mcc_create || (alt_acct.is_some() && subacct_picker);
-            let manage_vis = p.grants(p.account(AccountId(root_id)), Some(u), "manage_course_visibility");
+            let manage_vis = p.grants(p.account(AccountId(mcc_id)), Some(u), "manage_course_visibility");
             (can_create, mcc_only, viewable, show_btn, manage_vis)
         })
         .await?;
@@ -290,7 +314,10 @@ async fn user_dashboard_action(req: Req) -> Outcome {
 
     // `check_incomplete_registration` (`ApplicationController`):
     let mut env = Map::new();
-    env.insert("INCOMPLETE_REGISTRATION".into(), Value::Null);
+    env.insert(
+        "INCOMPLETE_REGISTRATION".into(),
+        if has_reg_success { Value::Bool(false) } else { Value::Null },
+    );
     env.insert("USER_EMAIL".into(), json!(shell.email));
     env.insert("K5_USER".into(), json!(false));
     env.insert(
@@ -384,12 +411,6 @@ async fn user_dashboard_action(req: Req) -> Outcome {
     let subacct_picker = shell.flag(Owner::Root, "create_course_subaccount_picker");
     let graphql_dash = shell.flag(Owner::SiteAdmin, "dashboard_graphql_integration");
 
-    if instui_header && show_create_btn && !subacct_picker {
-        // Renders shared/_new_course_form (with CSRF authenticity_token and Course.licenses)
-        let _ = can_manage_vis;
-        return Err(Fallback("dashboard new_course_form partial"));
-    }
-
     let mut content = String::new();
     if show_planner {
         let today = now.date().and_time(NaiveTime::from_hms_opt(0, 0, 0).unwrap());
@@ -446,8 +467,12 @@ async fn user_dashboard_action(req: Req) -> Outcome {
 
     // dashboard_header_container
     let header_props = if instui_header {
-        if show_create_btn && subacct_picker {
-            content.push_str("        <div id=\"create_course_modal_container\"></div>\n");
+        if show_create_btn {
+            if subacct_picker {
+                content.push_str("        <div id=\"create_course_modal_container\"></div>\n");
+            } else {
+                content.push_str(&render_new_course_form(&req.ctx.csrf.token, can_manage_vis));
+            }
         }
         let props = json!({
             "startNewCourseVisible": show_create_btn,
@@ -645,6 +670,71 @@ fn html_escape_attr(s: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Renders `app/views/shared/_new_course_form.html.erb`.
+fn render_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
+    let masked = canvas_core::csrf::mask(csrf_raw, [0u8; 32]);
+    let tok = html_escape_attr(&masked);
+    let vis_checkbox = if can_manage_vis {
+        r#"        <label class="checkbox" for="course_is_public">
+          <input name="course[is_public]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="course[is_public]" id="course_is_public" />
+          Make course publicly visible <div>student data will remain private</div>
+        </label>
+"#
+    } else {
+        ""
+    };
+    format!(
+        r#"<form id="new_course_form" class="bootstrap-form form-horizontal" data-turn-into-dialog="{{&quot;responsive&quot;:true,&quot;width&quot;:500,&quot;resizable&quot;:false}}" title="Start a New Course" style="display:none;" action="/courses" accept-charset="UTF-8" method="post"><input type="hidden" name="authenticity_token" value="{tok}" autocomplete="off" />
+
+  <div class="control-group">
+    <label class="control-label" for="course_name">Course Name</label>
+    <div class="controls">
+      <input placeholder="Course Name" class="input-xlarge" maxlength="255" size="255" type="text" name="course[name]" id="course_name" />
+    </div>
+  </div>
+  <div id="course_code_wrapper" class="control-group" style="display:none">
+    <label class="control-label" for="course_course_code">Short Name</label>
+    <div class="controls">
+      <input placeholder="Course-101" class="input-small" maxlength="255" size="255" type="text" name="course[course_code]" id="course_course_code" />
+      <div>This will be displayed in places with little space</div>
+    </div>
+  </div>
+
+  <div class="control-group">
+    <label class="control-label" for="course_license">Content License</label>
+    <div class="controls">
+      <select name="course[license]" id="course_license" class="input-xlarge">
+        <option value="private">Private (Copyrighted)</option>
+<option value="public_domain">Public Domain</option>
+        <optgroup label="Creative Commons Licenses"><option value="cc_by">CC Attribution</option>
+<option value="cc_by_sa">CC Attribution Share Alike</option>
+<option value="cc_by_nc">CC Attribution Non-Commercial</option>
+<option value="cc_by_nc_sa">CC Attribution Non-Commercial Share Alike</option>
+<option value="cc_by_nd">CC Attribution No Derivatives</option>
+<option value="cc_by_nc_nd">CC Attribution Non-Commercial No Derivatives</option></optgroup>
+      </select>
+    </div>
+  </div>
+
+  <div class="control-group">
+    <div class="controls">
+{vis_checkbox}    </div>
+  </div>
+  <input type="hidden" name="enroll_me" value="true">
+
+  <div class="button-container">
+    <button type="button"
+            data-text-while-loading="Cancel"
+            class="btn dialog_closer">Cancel</button>
+    <button class="btn btn-primary"
+            data-text-while-loading="Creating course..."
+            type="submit">Create course</button>
+  </div>
+</form>
+"#
+    )
+}
+
 const EMPTY_CARD_SVG: &str = r#"      <div class="ic-DashboardCard">
         <svg xmlns="http://www.w3.org/2000/svg" class="ic-DashboardCard__placeholder-svg" version="1.1" x="0" y="0" viewBox="-1087 618 260 254" xml:space="preserve">
           <title>Empty Card</title>
@@ -674,10 +764,25 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if call.params.get("observed_user_id").is_some() {
-        return Err(Fallback("dashboard_sidebar observed_user_id"));
-    }
     let pool = call.ctx.app.db.default_pool();
+    let (target_user, obs_course_ids): (i64, Option<Vec<i64>>) =
+        if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.is_empty()) {
+            let obs_id = super::parse_local_id(obs_raw)?;
+            if db::user_prefs(pool, obs_id).await?.is_none() {
+                return Err(Fallback("dashboard_sidebar observed_user not found HTML"));
+            }
+            if obs_id != me {
+                let cids = db::observer_course_ids(pool, me, obs_id).await?;
+                if cids.is_empty() {
+                    return Err(Fallback("dashboard_sidebar unauthorized HTML"));
+                }
+                (obs_id, Some(cids))
+            } else {
+                (me, None)
+            }
+        } else {
+            (me, None)
+        };
     let root_id = call.ctx.domain_root_account.id;
     let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
     if canvas_db::accounts::any_brand_config(pool).await? {
@@ -714,8 +819,12 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
         return Err(Fallback("dashboard_sidebar limited access"));
     }
 
-    let pseud_id = call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id));
-    let facts = db::dashboard_html_facts(pool, me, pseud_id).await?;
+    let pseud_id = if target_user == me {
+        call.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id))
+    } else {
+        None
+    };
+    let facts = db::dashboard_html_facts(pool, target_user, pseud_id).await?;
     let planner_enabled = facts.has_student_enrollment;
     let render_student_todo = if render_both {
         facts.has_student_enrollment
@@ -728,26 +837,33 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
         !(planner_enabled && render_student_todo)
     };
 
-    // If teacher todo list is rendered, check if any upcoming events or todo items exist.
+    // If teacher todo list / coming up is rendered, check if any upcoming events or todo items exist.
     if render_teacher_todo {
-        let cids = db::participating_course_ids(pool, me).await?;
+        let cids = match obs_course_ids {
+            Some(ref cids) => cids.clone(),
+            None => db::participating_course_ids(pool, target_user).await?,
+        };
         let now = call.ctx.clock.now_naive();
-        if db::has_any_upcoming_or_todo_for_sidebar(pool, me, &cids, now, now + Duration::days(7)).await? {
+        if db::has_any_upcoming_or_todo_for_sidebar(pool, target_user, &cids, now, now + Duration::days(7)).await? {
             return Err(Fallback("dashboard_sidebar teacher todo/coming up items"));
         }
     }
 
     // If student has recent feedback, fallback to Rails' shared/_event_list partial.
     if facts.has_active_student_enrollment {
-        let scids = db::participating_student_course_ids(pool, me).await?;
+        let scids = match obs_course_ids {
+            Some(ref cids) => cids.clone(),
+            None => db::participating_student_course_ids(pool, target_user).await?,
+        };
         let since = call.ctx.clock.now_naive() - Duration::days(28);
-        if db::has_recent_feedback(pool, me, &scids, since).await? {
+        if db::has_recent_feedback(pool, target_user, &scids, since).await? {
             return Err(Fallback("dashboard_sidebar recent feedback items"));
         }
     }
 
     // If !instui_header, check if Start a New Course button is visible.
     let mut show_create_btn = false;
+    let mut can_manage_vis = false;
     if !instui_header {
         let root_layout = canvas_db::accounts::layout(pool, root_id)
             .await?
@@ -770,7 +886,7 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
             ..GroupScope::default()
         };
         let mut perm = Perm::load(&call, &scope).await?;
-        show_create_btn = perm
+        let (btn, vis) = perm
             .ask(|p| {
                 let u = Some(UserId(me));
                 let mcc_create = p.grants(p.account(AccountId(mcc_id)), u, "create_courses");
@@ -783,12 +899,12 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
                             .is_some_and(|a| a.root.unwrap_or(a.id).0 == root_id)
                         && p.grants(p.account(au.account), u, "manage_courses_add")
                 });
-                mcc_create || (alt && subacct_picker)
+                let manage_vis = p.grants(p.account(AccountId(mcc_id)), u, "manage_course_visibility");
+                (mcc_create || (alt && subacct_picker), manage_vis)
             })
             .await?;
-        if show_create_btn && !subacct_picker {
-            return Err(Fallback("dashboard_sidebar new_course_form partial"));
-        }
+        show_create_btn = btn;
+        can_manage_vis = vis;
     }
 
     let mut html = String::new();
@@ -807,7 +923,12 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
     if !instui_header {
         html.push_str("\n\n<div>\n\n");
         if show_create_btn {
-            html.push_str("    <button type=\"button\"\n            id=\"start_new_course\"\n            class=\"element_toggler element_toggler_inst_focus_ring btn button-sidebar-wide\"\n            aria-controls=\"new_course_form\">Start a New Course</button>\n      <div id=\"create_course_modal_container\"></div>\n");
+            html.push_str("    <button type=\"button\"\n            id=\"start_new_course\"\n            class=\"element_toggler element_toggler_inst_focus_ring btn button-sidebar-wide\"\n            aria-controls=\"new_course_form\">Start a New Course</button>\n");
+            if subacct_picker {
+                html.push_str("      <div id=\"create_course_modal_container\"></div>\n");
+            } else {
+                html.push_str(&render_new_course_form(&call.ctx.csrf.token, can_manage_vis));
+            }
         }
         html.push_str("  <a href=\"/grades\" class=\"Button button-sidebar-wide element_toggler_inst_focus_ring\">\n  View Grades\n  </a>\n</div>\n");
     }

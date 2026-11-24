@@ -8,7 +8,7 @@
 //! `ignore_all_stream_items`, `upcoming_events`, `get_dashboard_positions`,
 //! `set_dashboard_positions`).
 
-mod activity;
+pub(crate) mod activity;
 mod cards;
 mod page_views;
 mod planner;

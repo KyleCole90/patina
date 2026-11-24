@@ -6,14 +6,17 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use canvas_db::calendar_rows::CalendarEventRow;
 use canvas_db::dashboard_rows::{
     self as db, PlannerAssignmentRow, PlannerDiscussionRow, PlannerNoteRow, PlannerOverrideRow,
-    PlannerSubStatusRow, PlannerWikiPageRow,
+    PlannerQuizRow, PlannerSubAssignmentRow, PlannerSubStatusRow, PlannerSubmittableDiscussionRow,
+    PlannerUngradedQuizRow, PlannerWikiPageRow,
 };
 use canvas_flags::{Env, Target};
 use canvas_policy::enrollment_facts::GroupScope;
-use canvas_policy::ids::{CourseId, UserId};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::View;
 use chrono::{Duration, NaiveDateTime};
@@ -191,6 +194,110 @@ pub async fn user_items_index(
     .await
 }
 
+#[derive(Clone, Debug)]
+struct PlannerBookmark {
+    label: String,
+    dt: Option<String>,
+    id: i64,
+}
+
+fn fmt_bookmark_dt(dt: NaiveDateTime) -> String {
+    format!(
+        "{}.{:06}",
+        dt.format("%Y-%m-%d %H:%M:%S"),
+        dt.and_utc().timestamp_subsec_micros()
+    )
+}
+
+fn encode_planner_bookmark(label: &str, dt: Option<NaiveDateTime>, id: i64) -> String {
+    let dt_val = match dt {
+        Some(d) => Value::String(fmt_bookmark_dt(d)),
+        None => Value::Null,
+    };
+    let json_str = serde_json::to_string(&json!([label, [dt_val, id]])).unwrap();
+    format!("bookmark:{}", URL_SAFE_NO_PAD.encode(json_str.as_bytes()))
+}
+
+fn decode_planner_bookmark(page_param: &str) -> Result<Option<PlannerBookmark>, Fallback> {
+    if page_param == "first" || page_param == "1" {
+        return Ok(None);
+    }
+    if let Some(tok) = page_param.strip_prefix("bookmark:") {
+        let trimmed = tok.trim_end_matches('=');
+        let bytes = URL_SAFE_NO_PAD
+            .decode(trimmed)
+            .map_err(|_| Fallback("planner invalid bookmark base64"))?;
+        let val: Value = serde_json::from_slice(&bytes)
+            .map_err(|_| Fallback("planner invalid bookmark json"))?;
+        let arr = val
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or(Fallback("planner bookmark shape"))?;
+        let label = arr[0]
+            .as_str()
+            .ok_or(Fallback("planner bookmark label"))?
+            .to_string();
+        let leaf = arr[1]
+            .as_array()
+            .filter(|a| a.len() == 2)
+            .ok_or(Fallback("planner bookmark leaf"))?;
+        let dt = match &leaf[0] {
+            Value::Null => None,
+            Value::String(s) => Some(s.clone()),
+            _ => return Err(Fallback("planner bookmark dt")),
+        };
+        let id = leaf[1]
+            .as_i64()
+            .ok_or(Fallback("planner bookmark id"))?;
+        return Ok(Some(PlannerBookmark { label, dt, id }));
+    }
+    Err(Fallback("planner bookmark pagination page"))
+}
+
+fn build_planner_link(
+    base_url: &str,
+    params: &crate::api::Params,
+    current_page: &str,
+    next_page: Option<&str>,
+    per_page: usize,
+) -> String {
+    let query = params.to_query(&["page", "per_page", "access_token", "api_key"]);
+    let prefix = if query.is_empty() {
+        format!("{base_url}?")
+    } else {
+        format!("{base_url}?{query}&")
+    };
+    let mut parts = Vec::with_capacity(4);
+    parts.push(format!(
+        "<{prefix}page={current_page}&per_page={per_page}>; rel=\"current\""
+    ));
+    if let Some(next) = next_page {
+        parts.push(format!(
+            "<{prefix}page={next}&per_page={per_page}>; rel=\"next\""
+        ));
+    }
+    parts.push(format!(
+        "<{prefix}page=first&per_page={per_page}>; rel=\"first\""
+    ));
+    if next_page.is_none() {
+        parts.push(format!(
+            "<{prefix}page={current_page}&per_page={per_page}>; rel=\"last\""
+        ));
+    }
+    parts.join(",")
+}
+
+fn cmp_leaf(
+    a_dt: Option<&str>,
+    a_id: i64,
+    b_dt: Option<&str>,
+    b_id: i64,
+    descending: bool,
+) -> std::cmp::Ordering {
+    let ord = a_dt.cmp(&b_dt).then_with(|| a_id.cmp(&b_id));
+    if descending { ord.reverse() } else { ord }
+}
+
 async fn planner_items_action(
     call: Call,
     path_user_id: Option<String>,
@@ -218,9 +325,10 @@ async fn planner_items_action(
             return Ok(res);
         }
     }
-    if call.params.get("page").is_some_and(|p| p != "first" && p != "1") {
-        return Err(Fallback("planner bookmark pagination page"));
-    }
+    let current_bm = match call.params.get("page") {
+        None => None,
+        Some(p) => decode_planner_bookmark(p)?,
+    };
     let tz = resolve_planner_tz(&call, me_opt).await?;
 
     let pool = call.ctx.app.db.default_pool();
@@ -354,6 +462,9 @@ async fn planner_items_action(
 
     // Fast path for `filter=all_ungraded_todo_items` (supports public / teacher / student)
     if public_access {
+        if current_bm.is_some() {
+            return Err(Fallback("planner bookmark pagination page"));
+        }
         if has_observed_user && include_all_courses {
             return Err(Fallback("planner all_ungraded observed_user include all_courses"));
         }
@@ -383,7 +494,7 @@ async fn planner_items_action(
         return Err(Fallback("visible account calendars"));
     }
 
-    // Resolve valid course_ids, group_ids, user_ids
+    // Resolve valid course_ids, group_ids, user_ids, account_ids
     let student_courses: Vec<i64> = if include_concluded {
         db::all_course_ids(pool, target_user).await?
     } else {
@@ -393,10 +504,11 @@ async fn planner_items_action(
     let user_groups: Vec<i64> = db::group_ids_for_todo_lists(pool, target_user).await?;
     let user_group_set: HashSet<i64> = user_groups.iter().copied().collect();
 
-    let (course_ids, group_ids, user_ids) = if has_context_codes {
+    let (course_ids, group_ids, user_ids, account_ids) = if has_context_codes {
         let mut req_courses = Vec::new();
         let mut req_groups = Vec::new();
         let mut req_users = Vec::new();
+        let mut req_accounts = Vec::new();
         for code in &raw_context_codes {
             if let Some(rest) = code.strip_prefix("course_") {
                 req_courses.push(parse_local_id(rest)?);
@@ -404,11 +516,19 @@ async fn planner_items_action(
                 req_groups.push(parse_local_id(rest)?);
             } else if let Some(rest) = code.strip_prefix("user_") {
                 req_users.push(parse_local_id(rest)?);
-            } else if code.starts_with("account_") {
-                return Err(Fallback("account context_code in planner"));
+            } else if let Some(rest) = code.strip_prefix("account_") {
+                req_accounts.push(parse_local_id(rest)?);
             }
         }
-        let valid_courses: Vec<i64> = req_courses
+        let allowed_acct_set: HashSet<i64> = if req_accounts.is_empty() {
+            HashSet::new()
+        } else {
+            db::user_allowed_account_calendar_ids(pool, target_user)
+                .await?
+                .into_iter()
+                .collect()
+        };
+        let mut valid_courses: Vec<i64> = req_courses
             .iter()
             .copied()
             .filter(|c| student_course_set.contains(c))
@@ -418,7 +538,7 @@ async fn planner_items_action(
             .copied()
             .filter(|c| !student_course_set.contains(c))
             .collect();
-        let valid_groups: Vec<i64> = req_groups
+        let mut valid_groups: Vec<i64> = req_groups
             .iter()
             .copied()
             .filter(|g| user_group_set.contains(g))
@@ -428,12 +548,90 @@ async fn planner_items_action(
             .copied()
             .filter(|g| !user_group_set.contains(g))
             .collect();
-        let valid_users: Vec<i64> = req_users.iter().copied().filter(|&u| u == target_user).collect();
+        let mut valid_users: Vec<i64> = req_users.iter().copied().filter(|&u| u == target_user).collect();
         let missing_users: Vec<i64> = req_users.iter().copied().filter(|&u| u != target_user).collect();
-        if !missing_courses.is_empty() || !missing_groups.is_empty() || !missing_users.is_empty() {
-            return Err(Fallback("planner deep permission check on requested contexts"));
+        let mut valid_accounts: Vec<i64> = req_accounts
+            .iter()
+            .copied()
+            .filter(|a| allowed_acct_set.contains(a))
+            .collect();
+        let missing_accounts: Vec<i64> = req_accounts
+            .iter()
+            .copied()
+            .filter(|a| !allowed_acct_set.contains(a))
+            .collect();
+
+        if !missing_courses.is_empty()
+            || !missing_groups.is_empty()
+            || !missing_users.is_empty()
+            || !missing_accounts.is_empty()
+        {
+            let (ex_c, ex_g, ex_u, ex_a) = db::existing_context_ids_for_planner(
+                pool,
+                &missing_courses,
+                &missing_groups,
+                &missing_users,
+                &missing_accounts,
+            )
+            .await?;
+            if !ex_c.is_empty() || !ex_g.is_empty() || !ex_u.is_empty() || !ex_a.is_empty() {
+                let mut scope_users = vec![UserId(target_user)];
+                for &u in &ex_u {
+                    if u != target_user {
+                        scope_users.push(UserId(u));
+                    }
+                }
+                let scope = GroupScope {
+                    users: scope_users,
+                    courses: ex_c.iter().copied().map(CourseId).collect(),
+                    groups: ex_g.clone(),
+                    accounts: ex_a.iter().copied().map(AccountId).collect(),
+                    ..GroupScope::default()
+                };
+                let mut perm = Perm::load(&call, &scope).await?;
+                let ok = perm
+                    .ask(|p| {
+                        let u = Some(UserId(target_user));
+                        let c_ok = ex_c.iter().all(|&cid| {
+                            p.facts
+                                .courses
+                                .get(&CourseId(cid))
+                                .is_some_and(|c| p.grants(c, u, "read"))
+                        });
+                        let g_ok = ex_g.iter().all(|&gid| {
+                            p.facts
+                                .group_facts
+                                .groups
+                                .get(&gid)
+                                .is_some_and(|g| p.grants(g, u, "read"))
+                        });
+                        let u_ok = ex_u.iter().all(|&uid| {
+                            p.facts
+                                .users
+                                .get(&UserId(uid))
+                                .is_some_and(|usr| p.grants(usr, u, "read"))
+                        });
+                        let a_ok = ex_a.iter().all(|&aid| {
+                            p.facts
+                                .accounts
+                                .get(&AccountId(aid))
+                                .is_some_and(|a| p.grants(a, u, "read"))
+                        });
+                        c_ok && g_ok && u_ok && a_ok
+                    })
+                    .await?;
+                if !ok {
+                    return Ok(unauthorized(&call));
+                }
+                if !has_observed_user {
+                    valid_courses.extend(ex_c);
+                }
+                valid_groups.extend(ex_g);
+                valid_users.extend(ex_u);
+                valid_accounts.extend(ex_a);
+            }
         }
-        (valid_courses, valid_groups, valid_users)
+        (valid_courses, valid_groups, valid_users, valid_accounts)
     } else if include_all_courses && target_user != me {
         let obs_cids: HashSet<i64> = db::observer_course_ids(pool, me, target_user)
             .await?
@@ -443,41 +641,18 @@ async fn planner_items_action(
             .into_iter()
             .filter(|c| obs_cids.contains(c))
             .collect();
-        (cids, user_groups, vec![target_user])
+        (cids, user_groups, vec![target_user], vec![])
     } else {
-        (student_courses, user_groups, vec![target_user])
+        (student_courses, user_groups, vec![target_user], vec![])
     };
 
     let mut context_codes: Vec<String> = course_ids.iter().map(|c| format!("course_{c}")).collect();
     context_codes.extend(group_ids.iter().map(|g| format!("group_{g}")));
     context_codes.extend(user_ids.iter().map(|u| format!("user_{u}")));
+    context_codes.extend(account_ids.iter().map(|a| format!("account_{a}")));
 
-    // Handle filter=new_activity
-    if filter.as_deref() == Some("new_activity") {
-        if db::planner_new_activity_exists(pool, target_user, &course_ids, &group_ids, start_date, end_date).await? {
-            return Err(Fallback("planner new_activity items"));
-        }
-        return Ok(api::with_link(call.json(json!([])), &build_single_page_link()));
-    }
-
-    // Check unported item types (`quizzes`, `assessment_requests`, `sub_assignments`)
-    let presence = db::planner_range_presence(
-        pool,
-        target_user,
-        &course_ids,
-        &group_ids,
-        &context_codes,
-        start_date,
-        end_date,
-    )
-    .await?;
-
+    let is_new_activity = filter.as_deref() == Some("new_activity");
     let ungraded_only = filter.as_deref() == Some("ungraded_todo_items");
-    if !ungraded_only
-        && (presence.has_quizzes || presence.has_assessment_requests || presence.has_sub_assignments)
-    {
-        return Err(Fallback("planner quizzes, peer_reviews, or sub_assignments in range"));
-    }
 
     // Check `planner_submittable_completion_filter` feature flag on site_admin if filtering by completion
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
@@ -492,69 +667,255 @@ async fn planner_items_action(
         local: call.ctx.app.test_mode,
     };
 
-    // Determine courses with discussion_checkpoints enabled
-    let cinfo_rows = db::course_basic_info(pool, &course_ids).await?;
-    let mut cp_courses: Vec<i64> = Vec::new();
-    let mut acct_cp_cache: HashMap<i64, bool> = HashMap::new();
-    for &(cid, _, _, acct_id, _, _) in &cinfo_rows {
-        let on = if let Some(&v) = acct_cp_cache.get(&acct_id) {
-            v
-        } else {
-            let t = Target::account(&flag_env, acct_id).await?;
-            let v = flag_env.feature_enabled(&t, "discussion_checkpoints").await?;
-            acct_cp_cache.insert(acct_id, v);
-            v
-        };
-        if on {
-            cp_courses.push(cid);
-        }
-    }
-
-    // Fetch each supported collection!
-    let completion_filter = match filter.as_deref() {
-        Some("incomplete_items") => Some("incomplete_items"),
-        Some("complete_items") => Some("complete_items"),
-        _ => None,
-    };
-
-    let mut asg_rows: Vec<PlannerAssignmentRow> = if ungraded_only || !presence.has_assignments {
-        vec![]
-    } else {
-        let submittable_filter = if completion_filter.is_some() {
-            let sa_t = Target::account(&flag_env, site_admin).await?;
-            flag_env
-                .feature_enabled(&sa_t, "planner_submittable_completion_filter")
-                .await?
-        } else {
-            false
-        };
-        db::planner_assignments_for_user_ex(
+    let (
+        mut asg_rows,
+        quiz_rows,
+        cal_rows,
+        page_rows,
+        disc_rows,
+        note_rows,
+        mut sub_asg_rows,
+    ): (
+        Vec<PlannerAssignmentRow>,
+        Vec<PlannerUngradedQuizRow>,
+        Vec<CalendarEventRow>,
+        Vec<PlannerWikiPageRow>,
+        Vec<PlannerDiscussionRow>,
+        Vec<PlannerNoteRow>,
+        Vec<PlannerSubAssignmentRow>,
+    ) = if is_new_activity {
+        let ud = db::planner_unread_discussions(
             pool,
             target_user,
             &course_ids,
-            &cp_courses,
+            &group_ids,
             start_date,
             end_date,
-            completion_filter,
-            submittable_filter,
         )
-        .await?
+        .await?;
+        let ua = db::planner_unread_assignments(
+            pool,
+            target_user,
+            &course_ids,
+            start_date,
+            end_date,
+        )
+        .await?;
+        let usa = db::planner_unread_sub_assignments(
+            pool,
+            target_user,
+            &course_ids,
+            start_date,
+            end_date,
+        )
+        .await?;
+        (ua, vec![], vec![], vec![], ud, vec![], usa)
+    } else {
+        // Check unported item types (`assessment_requests` peer reviews)
+        let presence = db::planner_range_presence(
+            pool,
+            target_user,
+            &course_ids,
+            &group_ids,
+            &context_codes,
+            start_date,
+            end_date,
+        )
+        .await?;
+
+        if !ungraded_only && presence.has_assessment_requests {
+            return Err(Fallback("planner peer_reviews in range"));
+        }
+
+        // Determine courses with discussion_checkpoints and peer_review_allocation_and_grading enabled
+        let cinfo_rows = db::course_basic_info(pool, &course_ids).await?;
+        let mut cp_courses: Vec<i64> = Vec::new();
+        let mut praa_courses: Vec<i64> = Vec::new();
+        let mut acct_cp_cache: HashMap<i64, bool> = HashMap::new();
+        for &(cid, _, _, acct_id, _, _) in &cinfo_rows {
+            let on = if let Some(&v) = acct_cp_cache.get(&acct_id) {
+                v
+            } else {
+                let t = Target::account(&flag_env, acct_id).await?;
+                let v = flag_env.feature_enabled(&t, "discussion_checkpoints").await?;
+                acct_cp_cache.insert(acct_id, v);
+                v
+            };
+            if on {
+                cp_courses.push(cid);
+            }
+            if presence.has_sub_assignments {
+                if let Some(ct) = Target::load(
+                    &flag_env,
+                    canvas_db::feature_flags::ContextRef::Course(cid),
+                )
+                .await?
+                {
+                    if flag_env
+                        .feature_enabled(&ct, "peer_review_allocation_and_grading")
+                        .await?
+                    {
+                        praa_courses.push(cid);
+                    }
+                }
+            }
+        }
+
+        let completion_filter = match filter.as_deref() {
+            Some("incomplete_items") => Some("incomplete_items"),
+            Some("complete_items") => Some("complete_items"),
+            _ => None,
+        };
+
+        let asgs = if ungraded_only || !presence.has_assignments {
+            vec![]
+        } else {
+            let submittable_filter = if completion_filter.is_some() {
+                let sa_t = Target::account(&flag_env, site_admin).await?;
+                flag_env
+                    .feature_enabled(&sa_t, "planner_submittable_completion_filter")
+                    .await?
+            } else {
+                false
+            };
+            db::planner_assignments_for_user_ex(
+                pool,
+                target_user,
+                &course_ids,
+                &cp_courses,
+                start_date,
+                end_date,
+                completion_filter,
+                submittable_filter,
+            )
+            .await?
+        };
+
+        let quizzes = if ungraded_only || !presence.has_quizzes {
+            vec![]
+        } else {
+            db::planner_ungraded_quizzes_for_user(
+                pool,
+                target_user,
+                &course_ids,
+                start_date,
+                end_date,
+                completion_filter,
+            )
+            .await?
+        };
+
+        let cals = if ungraded_only || !presence.has_calendar_events {
+            vec![]
+        } else {
+            let sec_codes =
+                user_section_context_codes(&call, target_user, &context_codes, false, false)
+                    .await?;
+            db::planner_calendar_events(
+                pool,
+                target_user,
+                &context_codes,
+                &sec_codes,
+                start_date,
+                end_date,
+                completion_filter,
+            )
+            .await?
+        };
+
+        let pages = if !presence.has_wiki_pages {
+            vec![]
+        } else {
+            db::planner_wiki_pages(
+                pool,
+                Some(target_user),
+                &course_ids,
+                &[],
+                &group_ids,
+                start_date,
+                end_date,
+                completion_filter,
+            )
+            .await?
+        };
+
+        let discs = if !presence.has_discussion_topics {
+            vec![]
+        } else {
+            db::planner_discussions(
+                pool,
+                Some(target_user),
+                &course_ids,
+                &[],
+                &group_ids,
+                start_date,
+                end_date,
+                completion_filter,
+                ungraded_only,
+            )
+            .await?
+        };
+
+        let include_null_course = !user_ids.is_empty();
+        let notes = if ungraded_only {
+            vec![]
+        } else {
+            db::planner_notes_for_planner(
+                pool,
+                target_user,
+                &course_ids,
+                include_null_course,
+                start_date,
+                end_date,
+                filter.as_deref(),
+            )
+            .await?
+        };
+
+        let mut sub_asgs = if ungraded_only || !presence.has_sub_assignments {
+            vec![]
+        } else {
+            let mut v = db::planner_sub_assignments_for_user(
+                pool,
+                target_user,
+                &cp_courses,
+                false,
+                start_date,
+                end_date,
+                completion_filter,
+            )
+            .await?;
+            if !praa_courses.is_empty() {
+                v.extend(
+                    db::planner_sub_assignments_for_user(
+                        pool,
+                        target_user,
+                        &praa_courses,
+                        true,
+                        start_date,
+                        end_date,
+                        completion_filter,
+                    )
+                    .await?,
+                );
+            }
+            v
+        };
+        let _ = &mut sub_asgs;
+        (asgs, quizzes, cals, pages, discs, notes, sub_asgs)
     };
 
-    // If any assignment is linked to a quiz/discussion/wiki_page submittable, fallback cleanly
-    // so we don't drift on submittable plannable_type/plannable_id rewriting.
-    if asg_rows
-        .iter()
-        .any(|a| a.quiz_id.is_some() || a.discussion_topic_id.is_some() || a.wiki_page_id.is_some())
-    {
-        return Err(Fallback("planner assignment with submittable object"));
+    // Differentiated assignment visibility filter on assignments and sub-assignments
+    let mut ov_aids: Vec<i64> = Vec::new();
+    if asg_rows.iter().any(|a| a.only_visible_to_overrides) {
+        ov_aids.extend(asg_rows.iter().map(|a| a.id));
     }
-
-    // Differentiated assignment visibility filter on assignments
-    if !asg_rows.is_empty() && asg_rows.iter().any(|a| a.only_visible_to_overrides) {
-        let aids: Vec<i64> = asg_rows.iter().map(|a| a.id).collect();
+    if sub_asg_rows.iter().any(|a| a.only_visible_to_overrides) {
+        ov_aids.extend(sub_asg_rows.iter().map(|a| a.id));
+    }
+    if !ov_aids.is_empty() {
         let need = AssignmentNeed {
-            assignments: aids,
+            assignments: ov_aids.clone(),
             viewer: Some(target_user),
             ..AssignmentNeed::default()
         };
@@ -578,124 +939,219 @@ async fn planner_items_action(
                     encryption_key: &enc_key,
                     jwt_key,
                 };
-                asg_rows
+                ov_aids
                     .iter()
-                    .filter(|a| {
+                    .copied()
+                    .filter(|aid| {
                         arows
                             .assignments
-                            .get(&a.id)
+                            .get(aid)
                             .is_some_and(|row| av.assignment_visible_to_user(row, Some(target_user)))
                     })
-                    .map(|a| a.id)
                     .collect()
             })
             .await?;
-        asg_rows.retain(|a| vis.contains(&a.id));
+        if asg_rows.iter().any(|a| a.only_visible_to_overrides) {
+            asg_rows.retain(|a| vis.contains(&a.id));
+        }
+        if sub_asg_rows.iter().any(|a| a.only_visible_to_overrides) {
+            sub_asg_rows.retain(|a| vis.contains(&a.id));
+        }
     }
 
-    let cal_rows: Vec<CalendarEventRow> = if ungraded_only || !presence.has_calendar_events {
-        vec![]
-    } else {
-        let sec_codes =
-            user_section_context_codes(&call, target_user, &context_codes, false, false).await?;
-        db::planner_calendar_events(
-            pool,
-            target_user,
-            &context_codes,
-            &sec_codes,
-            start_date,
-            end_date,
-            completion_filter,
-        )
-        .await?
-    };
-
-    let page_rows: Vec<PlannerWikiPageRow> = if !presence.has_wiki_pages {
-        vec![]
-    } else {
-        db::planner_wiki_pages(
-            pool,
-            Some(target_user),
-            &course_ids,
-            &[],
-            &group_ids,
-            start_date,
-            end_date,
-            completion_filter,
-        )
-        .await?
-    };
-
-    let disc_rows: Vec<PlannerDiscussionRow> = if !presence.has_discussion_topics {
-        vec![]
-    } else {
-        db::planner_discussions(
-            pool,
-            Some(target_user),
-            &course_ids,
-            &[],
-            &group_ids,
-            start_date,
-            end_date,
-            completion_filter,
-            ungraded_only,
-        )
-        .await?
-    };
-
-    let include_null_course = !user_ids.is_empty();
-    let note_rows: Vec<PlannerNoteRow> = if ungraded_only {
-        vec![]
-    } else {
-        db::planner_notes_for_planner(
-            pool,
-            target_user,
-            &course_ids,
-            include_null_course,
-            start_date,
-            end_date,
-            filter.as_deref(),
-        )
-        .await?
-    };
-
-    // Build unified sortable entries
+    // Build unified sortable entries matching `BookmarkedCollection::MergeProxy`
     enum Entry {
         Asg(PlannerAssignmentRow),
+        Quiz(PlannerUngradedQuizRow),
         Cal(CalendarEventRow),
         Page(PlannerWikiPageRow),
         Disc(PlannerDiscussionRow),
         Note(PlannerNoteRow),
+        SubAsg(PlannerSubAssignmentRow),
     }
 
-    let sort_key = |e: &Entry| -> (Option<NaiveDateTime>, i64) {
-        match e {
-            Entry::Asg(a) => (a.cached_due_date.or(a.due_at).or(a.created_at), a.id),
-            Entry::Cal(c) => (c.start_at.or(Some(c.created_at)), c.id),
-            Entry::Page(p) => (p.todo_date.or(Some(p.created_at)), p.id),
-            Entry::Disc(d) => (d.todo_date.or(d.posted_at).or(d.delayed_post_at).or(Some(d.created_at)), d.id),
-            Entry::Note(n) => (n.todo_date.or(Some(n.created_at)), n.id),
+    let entry_meta = |e: &Entry| -> (&'static str, usize, Option<NaiveDateTime>, i64) {
+        if is_new_activity {
+            match e {
+                Entry::Disc(d) => (
+                    "unread_discussion_topics",
+                    0,
+                    d.todo_date
+                        .or(d.posted_at)
+                        .or(d.delayed_post_at)
+                        .or(Some(d.created_at)),
+                    d.id,
+                ),
+                Entry::Asg(a) => (
+                    "unread_assignment_submissions",
+                    1,
+                    a.cached_due_date.or(a.due_at).or(a.created_at),
+                    a.id,
+                ),
+                Entry::SubAsg(sa) => (
+                    "unread_sub_assignment_submissions",
+                    2,
+                    sa.cached_due_date.or(sa.due_at).or(sa.created_at),
+                    sa.id,
+                ),
+                _ => ("", 99, None, 0),
+            }
+        } else if ungraded_only {
+            match e {
+                Entry::Page(p) => ("pages", 0, p.todo_date.or(Some(p.created_at)), p.id),
+                Entry::Disc(d) => (
+                    "ungraded_discussions",
+                    1,
+                    d.todo_date.or(d.posted_at).or(Some(d.created_at)),
+                    d.id,
+                ),
+                _ => ("", 99, None, 0),
+            }
+        } else {
+            match e {
+                Entry::Asg(a) => (
+                    "viewing",
+                    0,
+                    a.cached_due_date.or(a.due_at).or(a.created_at),
+                    a.id,
+                ),
+                Entry::Quiz(q) => (
+                    "ungraded_quizzes",
+                    1,
+                    q.user_due_date.or(q.due_at).or(q.created_at),
+                    q.id,
+                ),
+                Entry::Note(n) => ("planner_notes", 2, n.todo_date.or(Some(n.created_at)), n.id),
+                Entry::Page(p) => ("pages", 3, p.todo_date.or(Some(p.created_at)), p.id),
+                Entry::Disc(d) => (
+                    "ungraded_discussions",
+                    4,
+                    d.todo_date.or(d.posted_at).or(Some(d.created_at)),
+                    d.id,
+                ),
+                Entry::Cal(c) => (
+                    "calendar_events",
+                    5,
+                    c.start_at.or(Some(c.created_at)),
+                    c.id,
+                ),
+                Entry::SubAsg(sa) if !sa.is_peer_review => (
+                    "sub_assignment_viewing",
+                    7,
+                    sa.cached_due_date.or(sa.due_at).or(sa.created_at),
+                    sa.id,
+                ),
+                Entry::SubAsg(sa) => (
+                    "peer_review_sub_assignment_viewing",
+                    8,
+                    sa.cached_due_date.or(sa.due_at).or(sa.created_at),
+                    sa.id,
+                ),
+            }
         }
     };
 
+    let labels: &[&str] = if is_new_activity {
+        &[
+            "unread_discussion_topics",
+            "unread_assignment_submissions",
+            "unread_sub_assignment_submissions",
+        ]
+    } else if ungraded_only {
+        &["pages", "ungraded_discussions"]
+    } else {
+        &[
+            "viewing",
+            "ungraded_quizzes",
+            "planner_notes",
+            "pages",
+            "ungraded_discussions",
+            "calendar_events",
+            "peer_reviews",
+            "sub_assignment_viewing",
+            "peer_review_sub_assignment_viewing",
+        ]
+    };
+
     let mut entries: Vec<Entry> = Vec::with_capacity(
-        asg_rows.len() + cal_rows.len() + page_rows.len() + disc_rows.len() + note_rows.len(),
+        asg_rows.len()
+            + quiz_rows.len()
+            + cal_rows.len()
+            + page_rows.len()
+            + disc_rows.len()
+            + note_rows.len()
+            + sub_asg_rows.len(),
     );
     entries.extend(asg_rows.into_iter().map(Entry::Asg));
+    entries.extend(quiz_rows.into_iter().map(Entry::Quiz));
     entries.extend(cal_rows.into_iter().map(Entry::Cal));
     entries.extend(page_rows.into_iter().map(Entry::Page));
     entries.extend(disc_rows.into_iter().map(Entry::Disc));
     entries.extend(note_rows.into_iter().map(Entry::Note));
+    entries.extend(sub_asg_rows.into_iter().map(Entry::SubAsg));
 
-    entries.sort_by_key(|e| sort_key(e));
-    if descending {
-        entries.reverse();
-    }
-    if entries.len() > per_page {
-        return Err(Fallback("planner items multi-page bookmark"));
-    }
+    // Apply current bookmark filter (matches `BookmarkedCollection::MergeProxy#execute_pager`)
+    let effective_bm = if let Some(ref bm) = current_bm {
+        if let Some(bm_idx) = labels.iter().position(|&l| l == bm.label) {
+            entries.retain(|e| {
+                let (_, idx, dt, id) = entry_meta(e);
+                let dt_str = dt.map(fmt_bookmark_dt);
+                let ord = cmp_leaf(dt_str.as_deref(), id, bm.dt.as_deref(), bm.id, descending);
+                if idx <= bm_idx {
+                    ord == std::cmp::Ordering::Greater
+                } else {
+                    ord != std::cmp::Ordering::Less
+                }
+            });
+            Some(bm)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    entries.sort_by(|a, b| {
+        let (_, ai, adt, aid) = entry_meta(a);
+        let (_, bi, bdt, bid) = entry_meta(b);
+        let adt_s = adt.map(fmt_bookmark_dt);
+        let bdt_s = bdt.map(fmt_bookmark_dt);
+        cmp_leaf(adt_s.as_deref(), aid, bdt_s.as_deref(), bid, descending)
+            .then_with(|| ai.cmp(&bi))
+    });
+
+    let has_more = entries.len() > per_page;
+    entries.truncate(per_page);
+
+    let current_page_str = match effective_bm {
+        None => "first".to_string(),
+        Some(bm) => {
+            let dt_val = match &bm.dt {
+                Some(s) => Value::String(s.clone()),
+                None => Value::Null,
+            };
+            let json_str = serde_json::to_string(&json!([bm.label, [dt_val, bm.id]])).unwrap();
+            format!("bookmark:{}", URL_SAFE_NO_PAD.encode(json_str.as_bytes()))
+        }
+    };
+    let next_page_str = if has_more {
+        entries.last().map(|last| {
+            let (lbl, _, dt, id) = entry_meta(last);
+            encode_planner_bookmark(lbl, dt, id)
+        })
+    } else {
+        None
+    };
+    let link_header = build_planner_link(
+        &base_url,
+        &call.params,
+        &current_page_str,
+        next_page_str.as_deref(),
+        per_page,
+    );
+
     if entries.is_empty() {
-        return Ok(api::with_link(call.json(json!([])), &build_single_page_link()));
+        return Ok(api::with_link(call.json(json!([])), &link_header));
     }
 
     // Batch-load planner overrides, submission statuses, discussion topic statuses, and context metadata
@@ -706,15 +1162,42 @@ async fn planner_items_action(
             .map(|o| ((o.plannable_type.clone(), o.plannable_id), o))
             .collect();
 
-    let asg_ids_in_entries: Vec<i64> = entries
-        .iter()
-        .filter_map(|e| match e {
-            Entry::Asg(a) => Some(a.id),
-            _ => None,
-        })
-        .collect();
+    let mut asg_ids_in_entries: BTreeSet<i64> = BTreeSet::new();
+    let mut sub_quiz_ids: Vec<i64> = Vec::new();
+    let mut sub_disc_ids: Vec<i64> = Vec::new();
+    let mut sub_page_ids: Vec<i64> = Vec::new();
+    for e in &entries {
+        match e {
+            Entry::Asg(a) => {
+                asg_ids_in_entries.insert(a.id);
+                if a.submission_types.as_deref() == Some("online_quiz") {
+                    if let Some(qid) = a.quiz_id {
+                        sub_quiz_ids.push(qid);
+                    }
+                } else if a.submission_types.as_deref() == Some("discussion_topic") {
+                    if let Some(tid) = a.discussion_topic_id {
+                        sub_disc_ids.push(tid);
+                    }
+                } else if a.submission_types.as_deref() == Some("wiki_page") {
+                    if let Some(pid) = a.wiki_page_id {
+                        sub_page_ids.push(pid);
+                    }
+                }
+            }
+            Entry::SubAsg(sa) => {
+                asg_ids_in_entries.insert(sa.id);
+                if !sa.is_peer_review {
+                    if let Some(pid) = sa.parent_assignment_id {
+                        asg_ids_in_entries.insert(pid);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let asg_ids_vec: Vec<i64> = asg_ids_in_entries.into_iter().collect();
     let sub_statuses: HashMap<i64, PlannerSubStatusRow> =
-        db::planner_submission_statuses(pool, target_user, &asg_ids_in_entries)
+        db::planner_submission_statuses(pool, target_user, &asg_ids_vec)
             .await?
             .into_iter()
             .map(|s| (s.assignment_id, s))
@@ -724,13 +1207,44 @@ async fn planner_items_action(
         return Err(Fallback("planner submission feedback_data"));
     }
 
-    let disc_ids_in_entries: Vec<i64> = entries
-        .iter()
-        .filter_map(|e| match e {
-            Entry::Disc(d) => Some(d.id),
-            _ => None,
-        })
+    let sub_quizzes: HashMap<i64, PlannerQuizRow> = db::planner_submittable_quizzes(pool, &sub_quiz_ids)
+        .await?
+        .into_iter()
+        .map(|q| (q.id, q))
         .collect();
+    let sub_discs: HashMap<i64, PlannerSubmittableDiscussionRow> =
+        db::planner_submittable_discussions(pool, &sub_disc_ids)
+            .await?
+            .into_iter()
+            .map(|d| (d.id, d))
+            .collect();
+    let sub_pages: HashMap<i64, PlannerWikiPageRow> =
+        db::planner_submittable_wiki_pages(pool, &sub_page_ids)
+            .await?
+            .into_iter()
+            .map(|p| (p.id, p))
+            .collect();
+
+    let mut disc_ids_set: BTreeSet<i64> = BTreeSet::new();
+    for e in &entries {
+        match e {
+            Entry::Disc(d) => {
+                disc_ids_set.insert(d.id);
+            }
+            Entry::Asg(a) if a.submission_types.as_deref() == Some("discussion_topic") => {
+                if let Some(tid) = a.discussion_topic_id {
+                    disc_ids_set.insert(tid);
+                }
+            }
+            Entry::SubAsg(sa) if !sa.is_peer_review => {
+                if let Some(tid) = sa.parent_discussion_topic_id {
+                    disc_ids_set.insert(tid);
+                }
+            }
+            _ => {}
+        }
+    }
+    let disc_ids_in_entries: Vec<i64> = disc_ids_set.into_iter().collect();
     let topic_statuses: HashMap<i64, (i64, String)> =
         db::planner_topic_statuses(pool, Some(target_user), &disc_ids_in_entries)
             .await?
@@ -738,14 +1252,21 @@ async fn planner_items_action(
             .map(|(tid, cnt, st)| (tid, (cnt, st)))
             .collect();
 
-    // Collect referenced courses & groups for context_name / context_image
+    // Collect referenced courses, groups, users & accounts for context_name / context_image
     let mut ref_cids: BTreeSet<i64> = BTreeSet::new();
     let mut ref_gids: BTreeSet<i64> = BTreeSet::new();
     let mut ref_uids: BTreeSet<i64> = BTreeSet::new();
+    let mut ref_aids: BTreeSet<i64> = BTreeSet::new();
     for e in &entries {
         match e {
             Entry::Asg(a) => {
                 ref_cids.insert(a.context_id);
+            }
+            Entry::Quiz(q) => {
+                ref_cids.insert(q.context_id);
+            }
+            Entry::SubAsg(sa) => {
+                ref_cids.insert(sa.context_id);
             }
             Entry::Page(p) => {
                 if p.context_type == "Course" {
@@ -776,6 +1297,9 @@ async fn planner_items_action(
                 "User" => {
                     ref_uids.insert(c.context_id);
                 }
+                "Account" => {
+                    ref_aids.insert(c.context_id);
+                }
                 _ => {}
             },
         }
@@ -784,6 +1308,7 @@ async fn planner_items_action(
     let cids_vec: Vec<i64> = ref_cids.into_iter().collect();
     let gids_vec: Vec<i64> = ref_gids.into_iter().collect();
     let uids_vec: Vec<i64> = ref_uids.into_iter().collect();
+    let aids_vec: Vec<i64> = ref_aids.into_iter().collect();
     let cinfo_map: HashMap<i64, (Option<String>, Option<String>)> = db::course_basic_info(pool, &cids_vec)
         .await?
         .into_iter()
@@ -791,6 +1316,7 @@ async fn planner_items_action(
         .collect();
     let gnames: HashMap<i64, Option<String>> = db::group_names(pool, &gids_vec).await?.into_iter().collect();
     let unames: HashMap<i64, Option<String>> = db::user_names(pool, &uids_vec).await?.into_iter().collect();
+    let anames: HashMap<i64, Option<String>> = db::account_names(pool, &aids_vec).await?.into_iter().collect();
 
     // Check for Horizon courses or restrict_quantitative_data
     for (cid, (_, csettings)) in &cinfo_map {
@@ -850,45 +1376,346 @@ async fn planner_items_action(
             }
             Entry::Asg(a) => {
                 let sub_opt = sub_statuses.get(&a.id);
-                let (subs_json, new_act, has_feedback_url) = build_planner_sub_status(a, sub_opt, now)?;
+                let (subs_json, sub_new_act, has_feedback_url) =
+                    build_planner_sub_status(a, sub_opt, now)?;
+                let quiz_opt = if a.submission_types.as_deref() == Some("online_quiz") {
+                    a.quiz_id.and_then(|qid| sub_quizzes.get(&qid))
+                } else {
+                    None
+                };
+                let disc_opt = if a.submission_types.as_deref() == Some("discussion_topic") {
+                    a.discussion_topic_id.and_then(|tid| sub_discs.get(&tid))
+                } else {
+                    None
+                };
+                let page_opt = if a.submission_types.as_deref() == Some("wiki_page") {
+                    a.wiki_page_id.and_then(|pid| sub_pages.get(&pid))
+                } else {
+                    None
+                };
+
+                // `Plannable#planner_override_for(user)` checks submittable_object first, then Assignment
+                let ov_opt = if let Some(q) = quiz_opt {
+                    all_overrides
+                        .get(&("Quizzes::Quiz".into(), q.id))
+                        .or_else(|| all_overrides.get(&("Assignment".into(), a.id)))
+                } else if let Some(d) = disc_opt {
+                    let is_ann = d.kind.as_deref() == Some("Announcement");
+                    let cls = if is_ann { "Announcement" } else { "DiscussionTopic" };
+                    all_overrides
+                        .get(&(cls.into(), d.id))
+                        .or_else(|| all_overrides.get(&("DiscussionTopic".into(), d.id)))
+                        .or_else(|| all_overrides.get(&("Assignment".into(), a.id)))
+                } else if let Some(p) = page_opt {
+                    all_overrides
+                        .get(&("WikiPage".into(), p.id))
+                        .or_else(|| all_overrides.get(&("Assignment".into(), a.id)))
+                } else {
+                    all_overrides.get(&("Assignment".into(), a.id))
+                };
+                let ov_val = ov_opt
+                    .map(|ov| {
+                        let assoc_aid = if ov.plannable_type == "Assignment" {
+                            Some(a.id)
+                        } else {
+                            None
+                        };
+                        planner_override_json(ov, Some("Assignment"), assoc_aid)
+                    })
+                    .unwrap_or(Value::Null);
+
                 let mut item = Map::new();
                 item.insert("context_type".into(), json!("Course"));
                 item.insert("course_id".into(), json!(a.context_id));
-                item.insert("plannable_id".into(), json!(a.id));
-                let ov_val = all_overrides
-                    .get(&("Assignment".into(), a.id))
-                    .map(|ov| planner_override_json(ov, Some("Assignment"), Some(a.id)))
-                    .unwrap_or(Value::Null);
-                item.insert("planner_override".into(), ov_val);
-                item.insert("plannable_type".into(), json!("assignment"));
-                item.insert("new_activity".into(), json!(new_act));
-                item.insert("submissions".into(), subs_json);
-                item.insert("plannable_date".into(), opt_time(a.cached_due_date.or(a.due_at)));
 
-                let mut plannable = Map::new();
-                plannable.insert("id".into(), json!(a.id));
-                plannable.insert("title".into(), json!(a.title));
-                plannable.insert("created_at".into(), opt_time(a.created_at));
-                plannable.insert("updated_at".into(), opt_time(a.updated_at));
-                plannable.insert("points_possible".into(), json!(a.points_possible));
-                plannable.insert("due_at".into(), opt_time(a.due_at));
-                item.insert("plannable".into(), Value::Object(plannable));
+                if let Some(q) = quiz_opt {
+                    if contains_meeting_url(q.description.as_deref()) {
+                        return Err(Fallback("planner quiz online_meeting_url"));
+                    }
+                    item.insert("plannable_id".into(), json!(q.id));
+                    item.insert("planner_override".into(), ov_val);
+                    item.insert("plannable_type".into(), json!("quiz"));
+                    item.insert("new_activity".into(), json!(sub_new_act));
+                    item.insert("submissions".into(), subs_json);
+                    item.insert("plannable_date".into(), opt_time(a.cached_due_date.or(a.due_at)));
 
-                let html_url = if has_feedback_url {
-                    format!(
-                        "/courses/{}/assignments/{}/submissions/{target_user}",
-                        a.context_id, a.id
-                    )
+                    let mut plannable = Map::new();
+                    plannable.insert("id".into(), json!(q.id));
+                    plannable.insert("title".into(), json!(q.title));
+                    plannable.insert("created_at".into(), opt_time(q.created_at));
+                    plannable.insert("updated_at".into(), opt_time(q.updated_at));
+                    plannable.insert("assignment_id".into(), json!(q.assignment_id));
+                    plannable.insert("points_possible".into(), json!(q.points_possible));
+                    plannable.insert("due_at".into(), opt_time(q.due_at));
+                    item.insert("plannable".into(), Value::Object(plannable));
+                    item.insert(
+                        "html_url".into(),
+                        json!(format!("/courses/{}/quizzes/{}", q.context_id, q.id)),
+                    );
+                } else if let Some(p) = page_opt {
+                    // Notice `lib/api/v1/planner_item.rb:94-100`: `plannable_id` stays `a.id`!
+                    item.insert("plannable_id".into(), json!(a.id));
+                    item.insert("planner_override".into(), ov_val);
+                    item.insert("plannable_type".into(), json!("wiki_page"));
+                    item.insert("new_activity".into(), json!(sub_new_act));
+                    item.insert("submissions".into(), subs_json);
+                    item.insert("plannable_date".into(), opt_time(p.todo_date.or(Some(p.created_at))));
+
+                    let mut plannable = Map::new();
+                    plannable.insert("id".into(), json!(p.id));
+                    plannable.insert("title".into(), json!(p.title));
+                    plannable.insert("todo_date".into(), opt_time(p.todo_date));
+                    plannable.insert("url".into(), json!(p.url));
+                    plannable.insert("created_at".into(), json!(fmt_time(p.created_at)));
+                    plannable.insert("updated_at".into(), json!(fmt_time(p.updated_at)));
+                    item.insert("plannable".into(), Value::Object(plannable));
+
+                    let slug = p.url.as_deref().unwrap_or("");
+                    item.insert(
+                        "html_url".into(),
+                        json!(format!("/courses/{}/pages/{slug}", p.context_id)),
+                    );
+                } else if let Some(d) = disc_opt {
+                    let (unread_count, read_state) = match topic_statuses.get(&d.id) {
+                        Some((c, s)) => (*c, s.as_str()),
+                        None => (0, "unread"),
+                    };
+                    let new_act = sub_new_act || read_state == "unread" || unread_count > 0;
+                    let is_ann = d.kind.as_deref() == Some("Announcement");
+                    item.insert("plannable_id".into(), json!(d.id));
+                    item.insert("planner_override".into(), ov_val);
+                    item.insert(
+                        "plannable_type".into(),
+                        json!(if is_ann { "announcement" } else { "discussion_topic" }),
+                    );
+                    item.insert("new_activity".into(), json!(new_act));
+                    item.insert("submissions".into(), subs_json);
+                    item.insert(
+                        "plannable_date".into(),
+                        opt_time(a.cached_due_date.or(d.todo_date).or(d.posted_at).or(Some(d.created_at))),
+                    );
+
+                    let mut plannable = Map::new();
+                    plannable.insert("id".into(), json!(d.id));
+                    plannable.insert("title".into(), json!(d.title));
+                    plannable.insert("todo_date".into(), opt_time(d.todo_date));
+                    plannable.insert("unread_count".into(), json!(unread_count));
+                    plannable.insert("read_state".into(), json!(read_state));
+                    plannable.insert("created_at".into(), json!(fmt_time(d.created_at)));
+                    plannable.insert("updated_at".into(), json!(fmt_time(d.updated_at)));
+                    plannable.insert("assignment_id".into(), json!(d.assignment_id));
+                    plannable.insert("points_possible".into(), json!(a.points_possible));
+                    plannable.insert("due_at".into(), opt_time(a.due_at));
+                    item.insert("plannable".into(), Value::Object(plannable));
+
+                    let html_url = if has_feedback_url {
+                        format!(
+                            "/courses/{}/assignments/{}/submissions/{target_user}",
+                            a.context_id, a.id
+                        )
+                    } else {
+                        format!("/courses/{}/discussion_topics/{}", d.context_id, d.id)
+                    };
+                    item.insert("html_url".into(), json!(html_url));
                 } else {
-                    format!("/courses/{}/assignments/{}", a.context_id, a.id)
-                };
-                item.insert("html_url".into(), json!(html_url));
+                    if contains_meeting_url(a.description.as_deref()) {
+                        return Err(Fallback("planner assignment online_meeting_url"));
+                    }
+                    item.insert("plannable_id".into(), json!(a.id));
+                    item.insert("planner_override".into(), ov_val);
+                    item.insert("plannable_type".into(), json!("assignment"));
+                    item.insert("new_activity".into(), json!(sub_new_act));
+                    item.insert("submissions".into(), subs_json);
+                    item.insert("plannable_date".into(), opt_time(a.cached_due_date.or(a.due_at)));
+
+                    let mut plannable = Map::new();
+                    plannable.insert("id".into(), json!(a.id));
+                    plannable.insert("title".into(), json!(a.title));
+                    plannable.insert("created_at".into(), opt_time(a.created_at));
+                    plannable.insert("updated_at".into(), opt_time(a.updated_at));
+                    plannable.insert("points_possible".into(), json!(a.points_possible));
+                    plannable.insert("due_at".into(), opt_time(a.due_at));
+                    item.insert("plannable".into(), Value::Object(plannable));
+
+                    let html_url = if has_feedback_url {
+                        format!(
+                            "/courses/{}/assignments/{}/submissions/{target_user}",
+                            a.context_id, a.id
+                        )
+                    } else {
+                        format!("/courses/{}/assignments/{}", a.context_id, a.id)
+                    };
+                    item.insert("html_url".into(), json!(html_url));
+                }
                 if let Some((cname, _)) = cinfo_map.get(&a.context_id) {
                     let display_name = nicks.get(&a.context_id).cloned().or_else(|| cname.clone());
                     item.insert("context_name".into(), json!(display_name));
                     item.insert(
                         "context_image".into(),
                         json!(course_images.get(&a.context_id).cloned().flatten()),
+                    );
+                }
+                Value::Object(item)
+            }
+            Entry::Quiz(q) => {
+                if contains_meeting_url(q.description.as_deref()) {
+                    return Err(Fallback("planner quiz online_meeting_url"));
+                }
+                let mut item = Map::new();
+                item.insert("context_type".into(), json!("Course"));
+                item.insert("course_id".into(), json!(q.context_id));
+                item.insert("plannable_id".into(), json!(q.id));
+                let ov_val = all_overrides
+                    .get(&("Quizzes::Quiz".into(), q.id))
+                    .map(|ov| planner_override_json(ov, Some("Quizzes::Quiz"), None))
+                    .unwrap_or(Value::Null);
+                item.insert("planner_override".into(), ov_val);
+                item.insert("plannable_type".into(), json!("quiz"));
+                item.insert("new_activity".into(), json!(false));
+                item.insert("submissions".into(), json!(false));
+                item.insert("plannable_date".into(), opt_time(q.user_due_date.or(q.due_at)));
+
+                let mut plannable = Map::new();
+                plannable.insert("id".into(), json!(q.id));
+                plannable.insert("title".into(), json!(q.title));
+                plannable.insert("created_at".into(), opt_time(q.created_at));
+                plannable.insert("updated_at".into(), opt_time(q.updated_at));
+                plannable.insert("assignment_id".into(), json!(q.assignment_id));
+                plannable.insert("points_possible".into(), json!(q.points_possible));
+                plannable.insert("due_at".into(), opt_time(q.user_due_date.or(q.due_at)));
+                item.insert("plannable".into(), Value::Object(plannable));
+                item.insert(
+                    "html_url".into(),
+                    json!(format!("/courses/{}/quizzes/{}", q.context_id, q.id)),
+                );
+                if let Some((cname, _)) = cinfo_map.get(&q.context_id) {
+                    let display_name = nicks.get(&q.context_id).cloned().or_else(|| cname.clone());
+                    item.insert("context_name".into(), json!(display_name));
+                    item.insert(
+                        "context_image".into(),
+                        json!(course_images.get(&q.context_id).cloned().flatten()),
+                    );
+                }
+                Value::Object(item)
+            }
+            Entry::SubAsg(sa) => {
+                if contains_meeting_url(sa.description.as_deref()) {
+                    return Err(Fallback("planner sub_assignment online_meeting_url"));
+                }
+                let sub_opt = sub_statuses.get(&sa.id);
+                let parent_sub_opt = if !sa.is_peer_review {
+                    sa.parent_assignment_id.and_then(|pid| sub_statuses.get(&pid))
+                } else {
+                    sub_opt
+                };
+                let (subs_json, sub_new_act, has_feedback_url) =
+                    build_planner_sub_status_for_sub_asg(sa, sub_opt, parent_sub_opt, now)?;
+                let mut item = Map::new();
+                item.insert("context_type".into(), json!("Course"));
+                item.insert("course_id".into(), json!(sa.context_id));
+                item.insert("plannable_id".into(), json!(sa.id));
+                let cls = if sa.is_peer_review {
+                    "PeerReviewSubAssignment"
+                } else {
+                    "SubAssignment"
+                };
+                let ov_val = all_overrides
+                    .get(&(cls.into(), sa.id))
+                    .map(|ov| planner_override_json(ov, Some(cls), None))
+                    .unwrap_or(Value::Null);
+                item.insert("planner_override".into(), ov_val);
+                let api_type = if sa.is_peer_review {
+                    "peer_review_sub_assignment"
+                } else {
+                    "sub_assignment"
+                };
+                item.insert("plannable_type".into(), json!(api_type));
+
+                if !sa.is_peer_review {
+                    if let Some(tid) = sa.parent_discussion_topic_id {
+                        let (unread_count, read_state) = match topic_statuses.get(&tid) {
+                            Some((c, s)) => (*c, s.as_str()),
+                            None => (0, "unread"),
+                        };
+                        let new_act = sub_new_act || read_state == "unread" || unread_count > 0;
+                        item.insert("new_activity".into(), json!(new_act));
+                        item.insert("submissions".into(), subs_json);
+                        item.insert(
+                            "details".into(),
+                            json!({
+                                "reply_to_entry_required_count": sa.parent_reply_to_entry_required_count.unwrap_or(1)
+                            }),
+                        );
+                        item.insert("plannable_date".into(), opt_time(sa.cached_due_date.or(sa.due_at)));
+
+                        let mut plannable = Map::new();
+                        plannable.insert("id".into(), json!(sa.id));
+                        plannable.insert("title".into(), json!(sa.title));
+                        plannable.insert("unread_count".into(), json!(unread_count));
+                        plannable.insert("read_state".into(), json!(read_state));
+                        plannable.insert("created_at".into(), opt_time(sa.created_at));
+                        plannable.insert("updated_at".into(), opt_time(sa.updated_at));
+                        plannable.insert("sub_assignment_tag".into(), json!(sa.sub_assignment_tag));
+                        plannable.insert("points_possible".into(), json!(sa.points_possible));
+                        plannable.insert("due_at".into(), opt_time(sa.due_at));
+                        item.insert("plannable".into(), Value::Object(plannable));
+
+                        let pid = sa.parent_assignment_id.unwrap_or(sa.id);
+                        let html_url = if has_feedback_url {
+                            format!(
+                                "/courses/{}/assignments/{pid}/submissions/{target_user}",
+                                sa.context_id
+                            )
+                        } else {
+                            format!("/courses/{}/assignments/{pid}", sa.context_id)
+                        };
+                        item.insert("html_url".into(), json!(html_url));
+                    } else {
+                        item.insert("new_activity".into(), json!(false));
+                        item.insert("submissions".into(), subs_json);
+                        item.insert("plannable_date".into(), opt_time(sa.cached_due_date.or(sa.due_at)));
+                        let mut plannable = Map::new();
+                        plannable.insert("id".into(), json!(sa.id));
+                        plannable.insert("title".into(), json!(sa.title));
+                        plannable.insert("created_at".into(), opt_time(sa.created_at));
+                        plannable.insert("updated_at".into(), opt_time(sa.updated_at));
+                        plannable.insert("points_possible".into(), json!(sa.points_possible));
+                        plannable.insert("due_at".into(), opt_time(sa.due_at));
+                        item.insert("plannable".into(), Value::Object(plannable));
+                        let html_url = if has_feedback_url {
+                            format!(
+                                "/courses/{}/assignments/{}/submissions/{target_user}",
+                                sa.context_id, sa.id
+                            )
+                        } else {
+                            format!("/courses/{}/assignments/{}", sa.context_id, sa.id)
+                        };
+                        item.insert("html_url".into(), json!(html_url));
+                    }
+                } else {
+                    item.insert("new_activity".into(), json!(sub_new_act));
+                    item.insert("submissions".into(), subs_json);
+                    item.insert("plannable_date".into(), opt_time(sa.cached_due_date.or(sa.due_at)));
+                    let mut plannable = Map::new();
+                    plannable.insert("id".into(), json!(sa.id));
+                    plannable.insert("title".into(), json!(sa.title));
+                    plannable.insert("created_at".into(), opt_time(sa.created_at));
+                    plannable.insert("updated_at".into(), opt_time(sa.updated_at));
+                    plannable.insert("points_possible".into(), json!(sa.points_possible));
+                    plannable.insert("due_at".into(), opt_time(sa.due_at));
+                    item.insert("plannable".into(), Value::Object(plannable));
+                    let pid = sa.parent_assignment_id.unwrap_or(sa.id);
+                    item.insert(
+                        "html_url".into(),
+                        json!(format!("/courses/{}/assignments/{pid}/peer_reviews", sa.context_id)),
+                    );
+                }
+                if let Some((cname, _)) = cinfo_map.get(&sa.context_id) {
+                    let display_name = nicks.get(&sa.context_id).cloned().or_else(|| cname.clone());
+                    item.insert("context_name".into(), json!(display_name));
+                    item.insert(
+                        "context_image".into(),
+                        json!(course_images.get(&sa.context_id).cloned().flatten()),
                     );
                 }
                 Value::Object(item)
@@ -969,6 +1796,11 @@ async fn planner_items_action(
                             item.insert("context_name".into(), json!(un));
                         }
                     }
+                    "Account" => {
+                        if let Some(an) = anames.get(&c.context_id) {
+                            item.insert("context_name".into(), json!(an));
+                        }
+                    }
                     _ => {}
                 }
                 Value::Object(item)
@@ -1003,7 +1835,7 @@ async fn planner_items_action(
         out.push(obj);
     }
 
-    Ok(api::with_link(call.json(Value::Array(out)), &build_single_page_link()))
+    Ok(api::with_link(call.json(Value::Array(out)), &link_header))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1355,6 +2187,40 @@ fn build_planner_sub_status(
     sub_opt: Option<&PlannerSubStatusRow>,
     now: NaiveDateTime,
 ) -> Result<(Value, bool, bool), Fallback> {
+    build_planner_sub_status_raw(
+        a.muted,
+        a.submission_types.as_deref(),
+        sub_opt,
+        sub_opt,
+        now,
+    )
+}
+
+fn build_planner_sub_status_for_sub_asg(
+    sa: &PlannerSubAssignmentRow,
+    sub_opt: Option<&PlannerSubStatusRow>,
+    parent_sub_opt: Option<&PlannerSubStatusRow>,
+    now: NaiveDateTime,
+) -> Result<(Value, bool, bool), Fallback> {
+    build_planner_sub_status_raw(
+        sa.muted,
+        sa.submission_types.as_deref(),
+        sub_opt,
+        parent_sub_opt,
+        now,
+    )
+}
+
+fn build_planner_sub_status_raw(
+    muted: bool,
+    submission_types: Option<&str>,
+    sub_opt: Option<&PlannerSubStatusRow>,
+    feedback_sub_opt: Option<&PlannerSubStatusRow>,
+    now: NaiveDateTime,
+) -> Result<(Value, bool, bool), Fallback> {
+    if feedback_sub_opt.is_some_and(|s| s.has_teacher_comment) {
+        return Err(Fallback("planner submission feedback"));
+    }
     let Some(s) = sub_opt else {
         let mut m = Map::new();
         m.insert("submitted".into(), Value::Null);
@@ -1366,14 +2232,12 @@ fn build_planner_sub_status(
         m.insert("needs_grading".into(), Value::Null);
         m.insert("has_feedback".into(), Value::Bool(false));
         m.insert("redo_request".into(), Value::Null);
-        return Ok((Value::Object(m), false, false));
+        let new_activity = !muted && feedback_sub_opt.is_some_and(|fs| fs.has_unread_participation);
+        return Ok((Value::Object(m), new_activity, false));
     };
-    if s.has_teacher_comment {
-        return Err(Fallback("planner submission feedback"));
-    }
     let submitted = s.submission_type.is_some();
     let excused = s.excused.unwrap_or(false);
-    let graded = s.workflow_state == "graded" && !a.muted && s.posted_at.is_some();
+    let graded = s.workflow_state == "graded" && !muted && s.posted_at.is_some();
     let late = if excused || s.custom_grade_status_id.is_some() {
         false
     } else if let Some(lps) = s.late_policy_status.as_deref().filter(|v| !v.is_empty()) {
@@ -1389,14 +2253,14 @@ fn build_planner_sub_status(
     } else {
         false
     };
-    let missing = compute_submission_missing(a, s, now);
+    let missing = compute_submission_missing(submission_types, s, now);
     let needs_grading = submitted
         && (s.workflow_state == "pending_review"
             || (matches!(s.workflow_state.as_str(), "submitted" | "graded")
                 && (s.score.is_none() || !s.grade_matches_current_submission.unwrap_or(true))));
     let has_feedback = false;
     let redo_request = s.redo_request.unwrap_or(false);
-    let new_activity = !a.muted && s.has_unread_participation;
+    let new_activity = !muted && feedback_sub_opt.is_some_and(|fs| fs.has_unread_participation);
     let has_feedback_url = submitted || graded || has_feedback;
 
     let mut m = Map::new();
@@ -1413,7 +2277,7 @@ fn build_planner_sub_status(
 }
 
 fn compute_submission_missing(
-    a: &PlannerAssignmentRow,
+    submission_types: Option<&str>,
     s: &PlannerSubStatusRow,
     now: NaiveDateTime,
 ) -> bool {
@@ -1437,7 +2301,7 @@ fn compute_submission_missing(
     let Some(due) = s.cached_due_date else {
         return false;
     };
-    let Some(st) = a.submission_types.as_deref() else {
+    let Some(st) = submission_types else {
         return false;
     };
     let non_digital = matches!(
