@@ -1225,8 +1225,15 @@ pub async fn attachments_by_ids(
         return Ok(HashMap::new());
     }
     let rows: Vec<AttachmentFullRow> = sqlx::query_as(
-        "SELECT id, display_name, filename, uuid, context_id, context_type, locked, \
-                lock_at, unlock_at, could_be_locked, file_state, workflow_state, usage_rights_id \
+        "SELECT id, display_name, filename, uuid, \
+                COALESCE(context_id, 0) AS context_id, \
+                COALESCE(context_type, '') AS context_type, \
+                COALESCE(locked, false) AS locked, \
+                lock_at, unlock_at, \
+                COALESCE(could_be_locked, false) AS could_be_locked, \
+                file_state, \
+                COALESCE(workflow_state, '') AS workflow_state, \
+                usage_rights_id \
          FROM public.attachments WHERE id = ANY($1)",
     )
     .bind(attachment_ids)
@@ -1389,7 +1396,7 @@ pub async fn assessment_requests_for_assignment_and_user(
     assessor_id: i64,
 ) -> Result<Vec<AssessmentRequestRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT ar.id, ar.user_id, u.short_name AS user_short_name, ar.workflow_state, \
+        "SELECT ar.id, ar.user_id, COALESCE(NULLIF(u.short_name, ''), u.name) AS user_short_name, ar.workflow_state, \
                 ar.created_at, ar.updated_at \
          FROM public.assessment_requests ar \
          INNER JOIN public.submissions s \
@@ -1497,7 +1504,7 @@ pub async fn context_modules_by_ids(
 pub async fn topic_module_ids_without_overrides(
     pool: &PgPool,
     topic_id: i64,
-) -> Result<(Vec<i64>, bool), sqlx::Error> {
+) -> Result<(Vec<i64>, bool, bool), sqlx::Error> {
     let mod_rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT cm.id \
          FROM public.content_tags ct \
@@ -1512,7 +1519,7 @@ pub async fn topic_module_ids_without_overrides(
     .await?;
     let mod_ids: Vec<i64> = mod_rows.into_iter().map(|r| r.0).collect();
     if mod_ids.is_empty() {
-        return Ok((mod_ids, false));
+        return Ok((mod_ids, false, false));
     }
     let ov_rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT context_module_id \
@@ -1524,14 +1531,14 @@ pub async fn topic_module_ids_without_overrides(
     .await?;
     let ov_set: HashSet<i64> = ov_rows.into_iter().map(|r| r.0).collect();
     let has_mod_without_ov = mod_ids.iter().any(|id| !ov_set.contains(id));
-    Ok((mod_ids, has_mod_without_ov))
+    Ok((mod_ids, has_mod_without_ov, !ov_set.is_empty()))
 }
 
 pub async fn assignment_module_ids_without_overrides(
     pool: &PgPool,
     assignment_id: i64,
     topic_id: i64,
-) -> Result<(Vec<i64>, bool), sqlx::Error> {
+) -> Result<(Vec<i64>, bool, bool), sqlx::Error> {
     let mod_rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT cm.id \
          FROM public.content_tags ct \
@@ -1547,7 +1554,7 @@ pub async fn assignment_module_ids_without_overrides(
     .await?;
     let mod_ids: Vec<i64> = mod_rows.into_iter().map(|r| r.0).collect();
     if mod_ids.is_empty() {
-        return Ok((mod_ids, false));
+        return Ok((mod_ids, false, false));
     }
     let ov_rows: Vec<(i64,)> = sqlx::query_as(
         "SELECT DISTINCT context_module_id \
@@ -1559,7 +1566,7 @@ pub async fn assignment_module_ids_without_overrides(
     .await?;
     let ov_set: HashSet<i64> = ov_rows.into_iter().map(|r| r.0).collect();
     let has_mod_without_ov = mod_ids.iter().any(|id| !ov_set.contains(id));
-    Ok((mod_ids, has_mod_without_ov))
+    Ok((mod_ids, has_mod_without_ov, !ov_set.is_empty()))
 }
 
 pub async fn course_has_grading_periods(
@@ -1605,4 +1612,19 @@ pub async fn account_settings_by_id(
             .fetch_optional(pool)
             .await?;
     Ok(row.and_then(|r| r.0))
+}
+
+pub async fn topic_has_non_deleted_threaded_replies(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.discussion_entries \
+           WHERE discussion_topic_id = $1 AND parent_id IS NOT NULL AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await
 }
