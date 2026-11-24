@@ -1,0 +1,1685 @@
+//! Shared helpers for the `quizzes` route group: policy evaluation for
+//! `Quizzes::Quiz` and `Quizzes::QuizSubmission`, date overrides & visibility
+//! (`DatesOverridable`, `DifferentiableAssignment`), YAML <-> JSON codecs, and
+//! API serializers (`QuizSerializer`, `QuizQuestion`, `QuizGroup`,
+//! `QuizSubmission`).
+
+use std::collections::{HashMap, HashSet};
+
+use axum::http::HeaderMap;
+use canvas_core::id::GlobalId;
+use canvas_core::yaml::{self, Value as YamlValue};
+use canvas_db::quizzes_store::{
+    self as qdb, QuizAssignmentMeta, QuizGroupRow, QuizOverrideRow, QuizQuestionRow, QuizRow,
+    QuizSubmissionRow,
+};
+use canvas_db::serializer_rows::Course;
+use canvas_db::feature_flags::ContextRef;
+use canvas_flags::{Env, Target};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::locked_for::{LockInfo, locked_json};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Number, Value, json};
+
+use super::super::courses::{Perm, strip_json};
+use crate::api::{Call, Fallback};
+
+pub const GRANULAR_MANAGE_ASSIGNMENT_PERMISSIONS: &[&str] = &[
+    "manage_assignments_add",
+    "manage_assignments_edit",
+    "manage_assignments_delete",
+];
+
+/// Whether the client requested JSON-API (`Accept: application/vnd.api+json`).
+pub fn accepts_jsonapi(headers: &HeaderMap) -> bool {
+    headers
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/vnd.api+json"))
+}
+
+pub fn parse_id(raw: &str) -> Result<Option<i64>, Fallback> {
+    let s = strip_json(raw);
+    let Some(gid) = GlobalId::parse(s) else {
+        return Ok(None);
+    };
+    if gid.shard() != 0 {
+        return Err(Fallback("cross-shard id"));
+    }
+    Ok(Some(gid.0))
+}
+
+pub fn fmt_time(dt: Option<NaiveDateTime>) -> Value {
+    match dt {
+        Some(t) => Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+        None => Value::Null,
+    }
+}
+
+pub fn fmt_opt_str(s: Option<&str>) -> Value {
+    match s {
+        Some(v) => Value::String(v.to_string()),
+        None => Value::Null,
+    }
+}
+
+pub fn fmt_opt_f64(v: Option<f64>) -> Value {
+    match v {
+        Some(f) => Number::from_f64(f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        None => Value::Null,
+    }
+}
+
+/// Parse an ISO-8601 timestamp string into naive UTC.
+pub fn parse_iso8601_utc(s: &str) -> Option<NaiveDateTime> {
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.naive_utc());
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
+        return Some(ndt);
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Some(ndt);
+    }
+    None
+}
+
+/// Load `Perm` for a course and optional viewer user.
+pub async fn load_course_perm<'a>(
+    call: &'a Call,
+    course_id: i64,
+    extra_users: &[i64],
+) -> Result<Perm<'a>, Fallback> {
+    let mut users = Vec::new();
+    if let Some(l) = &call.ctx.login {
+        users.push(UserId(l.user.id));
+    }
+    for &uid in extra_users {
+        if !users.contains(&UserId(uid)) {
+            users.push(UserId(uid));
+        }
+    }
+    let scope = GroupScope {
+        users,
+        accounts: vec![AccountId(call.ctx.domain_root_account.id)],
+        courses: vec![CourseId(course_id)],
+        ..GroupScope::default()
+    };
+    Perm::load(call, &scope).await
+}
+
+/// Evaluate a feature flag on a course or account via `canvas_flags`.
+pub async fn feature_enabled(
+    call: &Call,
+    ctx: ContextRef,
+    flag: &str,
+) -> Result<bool, Fallback> {
+    let app = &call.ctx.app;
+    let pool = app.db.default_pool();
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+    let env = Env {
+        pool,
+        registry: &app.flags,
+        site_admin_id,
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: app.test_mode,
+    };
+    let Some(target) = Target::load(&env, ctx).await? else {
+        return Ok(false);
+    };
+    env.feature_enabled(&target, flag)
+        .await
+        .map_err(|_| Fallback("feature flag eval"))
+}
+
+pub async fn site_admin_feature_enabled(call: &Call, flag: &str) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let Some(sa) = canvas_db::accounts::special(pool, "site_admin").await? else {
+        return Ok(false);
+    };
+    feature_enabled(call, ContextRef::Account(sa.id), flag).await
+}
+
+/// Check if the `quizzes` navigation tab is enabled for this course and user.
+pub async fn quizzes_tab_enabled(
+    call: &Call,
+    perm: &mut Perm<'_>,
+    course: &Course,
+    me: Option<i64>,
+) -> Result<bool, Fallback> {
+    // Teachers / admins can always see hidden tabs.
+    let can_manage = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            p.grants(c, me.map(UserId), "manage_content")
+                || p.grants(c, me.map(UserId), "read_as_admin")
+        })
+        .await?;
+    if can_manage {
+        return Ok(true);
+    }
+    // Check course.tab_configuration for quizzes hidden flag.
+    let pool = call.ctx.app.db.default_pool();
+    if let Some(raw_tc) = qdb::course_tab_configuration(pool, course.id).await? {
+        if let Ok(YamlValue::Array(items)) = yaml::decode(&raw_tc) {
+            for item in items {
+                if item.get("id").and_then(YamlValue::as_str) == Some("quizzes") {
+                    if item.get("hidden").and_then(YamlValue::as_bool) == Some(true) {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+// ============================================================================
+// YAML <-> JSON codecs (using `canvas_core::yaml`)
+// ============================================================================
+
+pub fn yaml_to_json(v: &YamlValue) -> Value {
+    match v {
+        YamlValue::Nil => Value::Null,
+        YamlValue::Bool(b) => Value::Bool(*b),
+        YamlValue::Int(i) => Value::Number((*i).into()),
+        YamlValue::Float(f) => Number::from_f64(*f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        YamlValue::BigDecimal(s) => yaml::parse_bigdecimal(s)
+            .ok()
+            .and_then(Number::from_f64)
+            .map(Value::Number)
+            .unwrap_or_else(|| Value::String(s.clone())),
+        YamlValue::Str(s) | YamlValue::Symbol(s) => Value::String(s.clone()),
+        YamlValue::Binary(b) => Value::String(String::from_utf8_lossy(b).into_owned()),
+        YamlValue::Date(d) => Value::String(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)),
+        YamlValue::Time(t) | YamlValue::DateTime(t) => Value::String(format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            t.year, t.month, t.day, t.hour, t.min, t.sec
+        )),
+        YamlValue::Array(items) => Value::Array(items.iter().map(yaml_to_json).collect()),
+        YamlValue::Hash(entries) | YamlValue::HashWithIndifferentAccess(entries) => {
+            let mut m = Map::new();
+            for (k, val) in entries {
+                let key = match k {
+                    YamlValue::Str(s) | YamlValue::Symbol(s) => s.clone(),
+                    YamlValue::Int(i) => i.to_string(),
+                    other => yaml_to_json(other).to_string(),
+                };
+                m.insert(key, yaml_to_json(val));
+            }
+            Value::Object(m)
+        }
+        YamlValue::Object { ivars, .. } => {
+            let mut m = Map::new();
+            for (k, val) in ivars {
+                let key = match k {
+                    YamlValue::Str(s) | YamlValue::Symbol(s) => s.clone(),
+                    other => yaml_to_json(other).to_string(),
+                };
+                m.insert(key, yaml_to_json(val));
+            }
+            Value::Object(m)
+        }
+    }
+}
+
+pub fn json_to_yaml(v: &Value) -> YamlValue {
+    match v {
+        Value::Null => YamlValue::Nil,
+        Value::Bool(b) => YamlValue::Bool(*b),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                YamlValue::Int(i)
+            } else {
+                YamlValue::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => YamlValue::Str(s.clone()),
+        Value::Array(arr) => YamlValue::Array(arr.iter().map(json_to_yaml).collect()),
+        Value::Object(map) => YamlValue::HashWithIndifferentAccess(
+            map.iter()
+                .map(|(k, val)| (YamlValue::Str(k.clone()), json_to_yaml(val)))
+                .collect(),
+        ),
+    }
+}
+
+pub fn decode_yaml_json(raw: Option<&str>) -> Result<Option<Value>, Fallback> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.trim().is_empty() {
+        return Ok(None);
+    }
+    let y = yaml::decode(s).map_err(|_| Fallback("quiz YAML decode"))?;
+    Ok(Some(yaml_to_json(&y)))
+}
+
+// ============================================================================
+// Course & Quiz policy (`Quizzes::Quiz#set_policy` & `QuizSubmission#set_policy`)
+// ============================================================================
+
+/// Pre-evaluated course-level permissions for the current user.
+#[derive(Clone, Debug, Default)]
+pub struct CoursePerms {
+    pub read: bool,
+    pub read_as_admin: bool,
+    pub manage_assignments_add: bool,
+    pub manage_assignments_edit: bool,
+    pub manage_assignments_delete: bool,
+    pub manage_grades: bool,
+    pub view_all_grades: bool,
+    pub participate_as_student: bool,
+    pub view_quiz_answer_audits: bool,
+    pub read_sis: bool,
+    pub manage_sis: bool,
+    pub account_membership_allows: bool,
+    pub course_is_public: bool,
+    pub user_is_student: bool,
+    pub user_has_been_student: bool,
+    pub user_has_been_admin: bool,
+    pub user_is_observer: bool,
+    pub has_limited_section_visibility: bool,
+    pub visible_section_ids: Vec<i64>,
+}
+
+impl CoursePerms {
+    pub fn may_manage_assignments(&self) -> bool {
+        self.manage_assignments_add
+            || self.manage_assignments_edit
+            || self.manage_assignments_delete
+    }
+
+    pub fn is_teacher_or_admin_for_da(&self) -> bool {
+        self.read_as_admin || self.manage_grades || self.may_manage_assignments()
+    }
+}
+
+pub async fn eval_course_perms(
+    perm: &mut Perm<'_>,
+    course: &Course,
+    me: Option<i64>,
+) -> Result<CoursePerms, Fallback> {
+    let u = me.map(UserId);
+    let cid = CourseId(course.id);
+    let cp = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&cid];
+            let mut cp = CoursePerms {
+                read: p.grants(c, u, "read"),
+                read_as_admin: p.grants(c, u, "read_as_admin"),
+                manage_assignments_add: p.grants(c, u, "manage_assignments_add"),
+                manage_assignments_edit: p.grants(c, u, "manage_assignments_edit"),
+                manage_assignments_delete: p.grants(c, u, "manage_assignments_delete"),
+                manage_grades: p.grants(c, u, "manage_grades"),
+                view_all_grades: p.grants(c, u, "view_all_grades"),
+                participate_as_student: p.grants(c, u, "participate_as_student"),
+                view_quiz_answer_audits: p.grants(c, u, "view_quiz_answer_audits"),
+                read_sis: p.grants(c, u, "read_sis"),
+                manage_sis: p.grants(c, u, "manage_sis"),
+                account_membership_allows: false,
+                course_is_public: c.is_public,
+                user_is_student: false,
+                user_has_been_student: false,
+                user_has_been_admin: false,
+                user_is_observer: false,
+                has_limited_section_visibility: false,
+                visible_section_ids: Vec::new(),
+            };
+
+            if let Some(uid) = u {
+                for e in p.facts.enrollments.iter().filter(|e| e.course == cid && e.user == uid) {
+                    let is_student = matches!(
+                        e.kind,
+                        canvas_policy::facts::EnrollmentType::Student
+                            | canvas_policy::facts::EnrollmentType::StudentView
+                    );
+                    let is_admin = matches!(
+                        e.kind,
+                        canvas_policy::facts::EnrollmentType::Teacher
+                            | canvas_policy::facts::EnrollmentType::Ta
+                            | canvas_policy::facts::EnrollmentType::Designer
+                    );
+                    let is_obs = matches!(e.kind, canvas_policy::facts::EnrollmentType::Observer);
+                    let not_inactive = !matches!(
+                        e.workflow_state.as_str(),
+                        "deleted" | "rejected" | "inactive"
+                    );
+                    if is_student && e.workflow_state == "active" {
+                        cp.user_is_student = true;
+                    }
+                    if is_student && not_inactive {
+                        cp.user_has_been_student = true;
+                    }
+                    if is_admin && not_inactive {
+                        cp.user_has_been_admin = true;
+                    }
+                    if is_obs && not_inactive {
+                        cp.user_is_observer = true;
+                    }
+                }
+                let chain = p.chain_with_site_admin(c.account);
+                cp.account_membership_allows = p
+                    .facts
+                    .account_users
+                    .iter()
+                    .any(|a| a.user == uid && a.active && chain.contains(&a.account));
+            }
+            cp
+        })
+        .await?;
+
+    Ok(cp)
+}
+
+/// Evaluate `Quizzes::Quiz#visible_to_user?(user)` for a single quiz.
+pub fn quiz_visible_to_user(
+    quiz: &QuizRow,
+    cp: &CoursePerms,
+    me: Option<i64>,
+    overrides: &[&QuizOverrideRow],
+    override_students: &HashMap<i64, Vec<i64>>,
+    student_section_ids: &[i64],
+) -> Result<bool, Fallback> {
+    if cp.is_teacher_or_admin_for_da() {
+        return Ok(true);
+    }
+    if overrides.iter().any(|o| o.context_module_id.is_some()) {
+        return Err(Fallback("quiz module overrides visibility"));
+    }
+    if cp.user_is_observer {
+        if quiz.only_visible_to_overrides || !overrides.is_empty() {
+            return Err(Fallback("observer differentiated quiz visibility"));
+        }
+    }
+    if !quiz.only_visible_to_overrides {
+        return Ok(true);
+    }
+    let Some(uid) = me else {
+        return Ok(false);
+    };
+    if !quiz.is_published() {
+        return Ok(false);
+    }
+    for o in overrides {
+        if o.unassign_item {
+            continue;
+        }
+        match o.set_type.as_str() {
+            "Course" => return Ok(true),
+            "CourseSection" => {
+                if let Some(sid) = o.set_id {
+                    if student_section_ids.contains(&sid) {
+                        return Ok(true);
+                    }
+                }
+            }
+            "ADHOC" => {
+                if override_students
+                    .get(&o.id)
+                    .is_some_and(|uids| uids.contains(&uid))
+                {
+                    return Ok(true);
+                }
+            }
+            "Group" | "GroupCategory" | "Noop" => {
+                return Err(Fallback("quiz group override visibility"));
+            }
+            _ => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Exact port of `Quizzes::Quiz#set_policy` (`app/models/quizzes/quiz.rb:1135-1189`).
+#[derive(Clone, Debug)]
+pub struct QuizRights {
+    pub read: bool,
+    pub create: bool,
+    pub manage: bool,
+    pub update: bool,
+    pub delete: bool,
+    pub submit: bool,
+    pub preview: bool,
+    pub read_statistics: bool,
+    pub grade: bool,
+    pub review_grades: bool,
+    pub view_answer_audits: bool,
+    pub manage_assign_to: bool,
+}
+
+impl QuizRights {
+    pub fn grants(&self, right: &str) -> bool {
+        match right {
+            "read" => self.read,
+            "create" => self.create,
+            "manage" => self.manage,
+            "update" => self.update,
+            "delete" => self.delete,
+            "submit" => self.submit,
+            "preview" => self.preview,
+            "read_statistics" => self.read_statistics,
+            "grade" => self.grade,
+            "review_grades" => self.review_grades,
+            "view_answer_audits" => self.view_answer_audits,
+            "manage_assign_to" => self.manage_assign_to,
+            _ => false,
+        }
+    }
+
+    /// `quiz.rights_status(current_user, session)` — exact keys for `PermissionsSerializer`.
+    pub fn to_json(&self) -> Value {
+        json!({
+            "read": self.read,
+            "create": self.create,
+            "manage": self.manage,
+            "update": self.update,
+            "submit": self.submit,
+            "preview": self.preview,
+            "delete": self.delete,
+            "read_statistics": self.read_statistics,
+            "grade": self.grade,
+            "review_grades": self.review_grades,
+            "view_answer_audits": self.view_answer_audits,
+            "manage_assign_to": self.manage_assign_to,
+        })
+    }
+}
+
+pub async fn eval_quiz_rights(
+    pool: &canvas_db::PgPool,
+    _course: &Course,
+    quiz: &QuizRow,
+    cp: &CoursePerms,
+    me: Option<i64>,
+    visible_to_user: bool,
+    course_has_grading_periods: bool,
+) -> Result<QuizRights, Fallback> {
+    let available = quiz.is_published();
+    let excused = if available && cp.participate_as_student && visible_to_user {
+        if let (Some(aid), Some(uid)) = (quiz.assignment_id, me) {
+            qdb::submission_excused_for_student(pool, aid, uid).await?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let delete = if cp.manage_assignments_delete {
+        if cp.account_membership_allows || !course_has_grading_periods {
+            true
+        } else {
+            // Closed grading period check needed for non-admin with grading periods
+            return Err(Fallback("quiz delete closed grading period check"));
+        }
+    } else {
+        false
+    };
+
+    let read = cp.manage_assignments_add
+        || cp.manage_assignments_edit
+        || cp.manage_grades
+        || cp.read_as_admin
+        || (available && cp.read)
+        || (available && cp.participate_as_student && visible_to_user);
+
+    let submit = cp.manage_assignments_edit
+        || cp.manage_grades
+        || (available && cp.course_is_public && !quiz.is_graded() && visible_to_user)
+        || cp.read_as_admin
+        || (available && cp.participate_as_student && visible_to_user && !excused);
+
+    Ok(QuizRights {
+        read,
+        create: cp.manage_assignments_add,
+        manage: cp.manage_assignments_edit,
+        update: cp.manage_assignments_edit,
+        delete,
+        submit,
+        preview: cp.manage_assignments_edit || cp.read_as_admin,
+        read_statistics: cp.manage_grades || cp.view_all_grades,
+        grade: cp.manage_grades,
+        review_grades: cp.manage_grades || cp.view_all_grades,
+        view_answer_audits: cp.view_quiz_answer_audits,
+        manage_assign_to: me.is_some() && cp.manage_assignments_edit,
+    })
+}
+
+/// Exact port of `Quizzes::QuizSubmission#set_policy` (`app/models/quizzes/quiz_submission.rb:160-185`).
+pub async fn quiz_submission_grants_right(
+    pool: &canvas_db::PgPool,
+    course: &Course,
+    quiz: &QuizRow,
+    qs: &QuizSubmissionRow,
+    quiz_rights: &QuizRights,
+    cp: &CoursePerms,
+    me: Option<i64>,
+    now: NaiveDateTime,
+    timer_autosubmit_disabled: bool,
+    right: &str,
+) -> Result<bool, Fallback> {
+    let is_owner = me.is_some() && me == qs.user_id;
+    match right {
+        "read" => {
+            if is_owner || quiz_rights.review_grades {
+                return Ok(true);
+            }
+            if let (Some(obs), Some(stu)) = (me, qs.user_id) {
+                if qdb::has_active_observer_enrollment(pool, course.id, obs, stu).await? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "update" => Ok(is_owner && qs.is_untaken()),
+        "record_events" => {
+            if !quiz.is_graded() && cp.course_is_public {
+                return Ok(true);
+            }
+            if is_owner {
+                // `end_date_is_valid?`:
+                // quiz.grants_right?(user, :submit) && !overdue_and_needs_submission?(strict: true) && !end_date_needs_recalculated?
+                let end_date_needs_recalc = qs.end_at.is_none() && quiz.time_limit.is_some();
+                let overdue_strict = if qs.is_untaken() {
+                    if let Some(end_at) = qs.end_at {
+                        let threshold = now - chrono::TimeDelta::minutes(1);
+                        if end_at < threshold {
+                            !timer_autosubmit_disabled
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if quiz_rights.submit && !overdue_strict && !end_date_needs_recalc {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        "update_scores" | "add_attempts" | "view_log" => Ok(cp.manage_grades),
+        _ => Ok(false),
+    }
+}
+
+// ============================================================================
+// DatesOverridable (`dates_hash_visible_to`) for Quizzes & New Quizzes
+// ============================================================================
+
+pub struct BaseDates {
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ResolvedDate {
+    pub id: Option<i64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub title: String,
+    pub base: bool,
+    pub set_type: Option<String>,
+    pub set_id: Option<i64>,
+}
+
+impl ResolvedDate {
+    pub fn to_json(&self) -> Value {
+        let mut m = Map::new();
+        if let Some(id) = self.id {
+            m.insert("id".into(), Value::Number(id.into()));
+        }
+        m.insert("due_at".into(), fmt_time(self.due_at));
+        m.insert("unlock_at".into(), fmt_time(self.unlock_at));
+        m.insert("lock_at".into(), fmt_time(self.lock_at));
+        m.insert("title".into(), Value::String(self.title.clone()));
+        if self.base {
+            m.insert("base".into(), Value::Bool(true));
+        }
+        if let Some(st) = &self.set_type {
+            m.insert("set_type".into(), Value::String(st.clone()));
+        }
+        if let Some(sid) = self.set_id {
+            m.insert("set_id".into(), Value::Number(sid.into()));
+        }
+        Value::Object(m)
+    }
+}
+
+/// Port of `DatesOverridable#dates_hash_visible_to(user, include_all_dates:)`.
+pub fn resolve_dates_visible_to(
+    base: &BaseDates,
+    all_ovs: &[&QuizOverrideRow],
+    override_students: &HashMap<i64, Vec<i64>>,
+    cp: &CoursePerms,
+    me: Option<i64>,
+    student_section_ids: &[i64],
+    active_sections_count: i64,
+    include_all_dates: bool,
+) -> Result<Vec<ResolvedDate>, Fallback> {
+    if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
+        return Err(Fallback("dates_hash_visible_to with module overrides"));
+    }
+    if all_ovs
+        .iter()
+        .any(|o| !matches!(o.set_type.as_str(), "CourseSection" | "ADHOC" | "Course"))
+    {
+        return Err(Fallback("dates_hash_visible_to with group/noop overrides"));
+    }
+    if cp.user_is_observer && !cp.user_has_been_admin && !all_ovs.is_empty() {
+        return Err(Fallback("dates_hash_visible_to for observer with overrides"));
+    }
+
+    let selected_ovs: Vec<&QuizOverrideRow> = if include_all_dates || cp.user_has_been_admin || me.is_none() {
+        all_ovs.to_vec()
+    } else if cp.user_has_been_student {
+        let uid = me.unwrap();
+        let mut matched = Vec::new();
+        for &o in all_ovs {
+            if o.unassign_item {
+                continue;
+            }
+            let applies = match o.set_type.as_str() {
+                "Course" => true,
+                "CourseSection" => o.set_id.is_some_and(|sid| student_section_ids.contains(&sid)),
+                "ADHOC" => override_students
+                    .get(&o.id)
+                    .is_some_and(|uids| uids.contains(&uid)),
+                _ => false,
+            };
+            if applies {
+                matched.push(o);
+            }
+        }
+        matched
+    } else {
+        all_ovs.to_vec()
+    };
+
+    let is_admin = include_all_dates
+        || me.is_none()
+        || cp.user_has_been_admin
+        || (!cp.user_has_been_student && !cp.user_is_observer);
+    let include_base = !base.only_visible_to_overrides && (selected_ovs.is_empty() || is_admin);
+
+    let mut result: Vec<ResolvedDate> = Vec::new();
+    let mut section_override_ids: Vec<i64> = Vec::new();
+    let mut everyone_overrides: Vec<ResolvedDate> = Vec::new();
+
+    if include_base {
+        everyone_overrides.push(ResolvedDate {
+            id: None,
+            due_at: base.due_at,
+            unlock_at: base.unlock_at,
+            lock_at: base.lock_at,
+            title: "Everyone".into(),
+            base: true,
+            set_type: None,
+            set_id: None,
+        });
+    }
+
+    for &o in &selected_ovs {
+        if o.unassign_item {
+            continue;
+        }
+        let rd = ResolvedDate {
+            id: Some(o.id),
+            due_at: o.due_at,
+            unlock_at: o.unlock_at,
+            lock_at: o.lock_at,
+            title: o.title.clone().unwrap_or_default(),
+            base: false,
+            set_type: Some(o.set_type.clone()),
+            set_id: o.set_id,
+        };
+        if o.set_type == "CourseSection" {
+            if let Some(sid) = o.set_id {
+                section_override_ids.push(sid);
+            }
+        }
+        if o.set_type == "Course" {
+            everyone_overrides.push(rd);
+        } else {
+            result.push(rd);
+        }
+    }
+
+    let include_everyone = if active_sections_count > 0 {
+        !everyone_overrides.is_empty()
+            && (section_override_ids.len() as i64) != active_sections_count
+    } else {
+        !everyone_overrides.is_empty()
+    };
+
+    if include_everyone {
+        if everyone_overrides.len() > 1 {
+            everyone_overrides.retain(|o| !o.base);
+        }
+        if let Some(mut ev) = everyone_overrides.into_iter().next() {
+            ev.title = if result.is_empty() {
+                "Everyone".into()
+            } else {
+                "Everyone else".into()
+            };
+            result.push(ev);
+        }
+    }
+
+    // Sort: non-null due_at ascending first, then null due_at
+    result.sort_by(|a, b| match (a.due_at, b.due_at) {
+        (Some(da), Some(db)) => da.cmp(&db),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+
+    Ok(result)
+}
+
+// ============================================================================
+// Serializers
+// ============================================================================
+
+/// Options for `serialize_quiz_json`.
+pub struct QuizJsonOpts {
+    pub include_question_types: bool,
+    pub jsonapi: bool,
+    pub skip_date_overrides: bool,
+    pub skip_lock_tests: bool,
+    pub skip_description: bool,
+    pub skip_permissions: bool,
+}
+
+impl Default for QuizJsonOpts {
+    fn default() -> Self {
+        Self {
+            include_question_types: false,
+            jsonapi: false,
+            skip_date_overrides: false,
+            skip_lock_tests: false,
+            skip_description: false,
+            skip_permissions: false,
+        }
+    }
+}
+
+/// Port of `Quizzes::QuizSerializer` / `Quizzes::QuizApiSerializer`.
+#[allow(clippy::too_many_arguments)]
+pub async fn serialize_quiz_json(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    course: &Course,
+    quiz: &QuizRow,
+    asg_meta: Option<&QuizAssignmentMeta>,
+    cp: &CoursePerms,
+    rights: &QuizRights,
+    overrides: &[&QuizOverrideRow],
+    override_students: &HashMap<i64, Vec<i64>>,
+    student_section_ids: &[i64],
+    active_sections_count: i64,
+    version_number: i64,
+    can_unpublish: bool,
+    in_module: bool,
+    in_paced_course: bool,
+    opts: &QuizJsonOpts,
+) -> Result<Value, Fallback> {
+    let origin = &call.origin;
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let now = call.ctx.clock.now_naive();
+    let timer_autosubmit_flag = if quiz.disable_timer_autosubmission {
+        feature_enabled(
+            call,
+            ContextRef::Account(course.root_account_id),
+            "timer_without_autosubmission",
+        )
+        .await?
+    } else {
+        false
+    };
+    serialize_quiz_json_parts(
+        origin,
+        me,
+        now,
+        timer_autosubmit_flag,
+        pool,
+        course,
+        quiz,
+        asg_meta,
+        cp,
+        rights,
+        overrides,
+        override_students,
+        student_section_ids,
+        active_sections_count,
+        version_number,
+        can_unpublish,
+        in_module,
+        in_paced_course,
+        opts,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serialize_quiz_json_parts(
+    origin: &str,
+    me: Option<i64>,
+    now: NaiveDateTime,
+    timer_autosubmit_flag: bool,
+    pool: &canvas_db::PgPool,
+    course: &Course,
+    quiz: &QuizRow,
+    asg_meta: Option<&QuizAssignmentMeta>,
+    cp: &CoursePerms,
+    rights: &QuizRights,
+    overrides: &[&QuizOverrideRow],
+    override_students: &HashMap<i64, Vec<i64>>,
+    student_section_ids: &[i64],
+    active_sections_count: i64,
+    version_number: i64,
+    can_unpublish: bool,
+    in_module: bool,
+    in_paced_course: bool,
+    opts: &QuizJsonOpts,
+) -> Result<Value, Fallback> {
+
+    // Description rewriting: if description contains Canvas user-content URLs that
+    // need verifiers (`api_user_content`), fall back to Rails.
+    if !opts.skip_description {
+        if let Some(desc) = &quiz.description {
+            if desc.contains("/files/") || desc.contains("$CANVAS_") || desc.contains("instructure_file_link") {
+                return Err(Fallback("quiz description user_content rewrite"));
+            }
+        }
+    }
+
+    let base_dates = BaseDates {
+        due_at: quiz.due_at,
+        unlock_at: quiz.unlock_at,
+        lock_at: quiz.lock_at,
+        only_visible_to_overrides: quiz.only_visible_to_overrides,
+    };
+    let due_dates = if opts.skip_date_overrides {
+        Vec::new()
+    } else {
+        resolve_dates_visible_to(
+            &base_dates,
+            overrides,
+            override_students,
+            cp,
+            me,
+            student_section_ids,
+            active_sections_count,
+            false,
+        )?
+    };
+    let all_dates = if opts.skip_date_overrides {
+        Vec::new()
+    } else {
+        resolve_dates_visible_to(
+            &base_dates,
+            overrides,
+            override_students,
+            cp,
+            me,
+            student_section_ids,
+            active_sections_count,
+            true,
+        )?
+    };
+
+    let (eff_due, eff_lock, eff_unlock) = if !opts.skip_date_overrides
+        && cp.user_has_been_student
+        && !due_dates.is_empty()
+    {
+        (due_dates[0].due_at, due_dates[0].lock_at, due_dates[0].unlock_at)
+    } else {
+        (quiz.due_at, quiz.lock_at, quiz.unlock_at)
+    };
+
+    // Lock check (`LockedFor#locked_for?`)
+    let lock_info: Option<LockInfo> = if opts.skip_lock_tests || me.is_none() {
+        None
+    } else if cp.may_manage_assignments() || cp.read_as_admin || cp.manage_grades {
+        None
+    } else {
+        if in_module {
+            return Err(Fallback("quiz locked_for module check"));
+        }
+        // Check manually_unlocked on student's quiz_submission before declaring date lock
+        let unlocked_manually = if let Some(uid) = me {
+            qdb::find_quiz_submission_for_user(pool, quiz.id, uid, false)
+                .await?
+                .and_then(|qs| qs.manually_unlocked)
+                .unwrap_or(false)
+        } else {
+            false
+        };
+        if unlocked_manually {
+            None
+        } else if eff_unlock.is_some_and(|u| u > now) {
+            Some(LockInfo {
+                asset_string: format!("quizzes:quiz_{}", quiz.id),
+                unlock_at: eff_unlock,
+                lock_at: None,
+                can_view: None,
+                context_module: None,
+                manually_locked: None,
+                missing_permission: None,
+            })
+        } else if eff_lock.is_some_and(|l| l < now) {
+            Some(LockInfo {
+                asset_string: format!("quizzes:quiz_{}", quiz.id),
+                unlock_at: None,
+                lock_at: eff_lock,
+                can_view: None,
+                context_module: None,
+                manually_locked: None,
+                missing_permission: None,
+            })
+        } else {
+            None
+        }
+    };
+
+    let user_may_grade = cp.manage_grades;
+    let user_may_manage = cp.may_manage_assignments();
+    let timer_autosubmit_disabled = quiz.disable_timer_autosubmission && timer_autosubmit_flag;
+
+    let id_val = |id: i64| -> Value {
+        if opts.jsonapi {
+            Value::String(id.to_string())
+        } else {
+            Value::Number(id.into())
+        }
+    };
+
+    let mut m = Map::new();
+    m.insert("id".into(), id_val(quiz.id));
+    m.insert("title".into(), fmt_opt_str(quiz.title.as_deref()));
+    m.insert(
+        "html_url".into(),
+        Value::String(format!("{origin}/courses/{}/quizzes/{}", course.id, quiz.id)),
+    );
+    m.insert(
+        "mobile_url".into(),
+        Value::String(format!(
+            "{origin}/courses/{}/quizzes/{}?force_user=1&persist_headless=1",
+            course.id, quiz.id
+        )),
+    );
+    if !opts.skip_description {
+        let hide_desc = cp.user_is_student && lock_info.is_some();
+        let desc = if hide_desc {
+            Value::String(String::new())
+        } else {
+            fmt_opt_str(quiz.description.as_deref())
+        };
+        m.insert("description".into(), desc);
+    }
+    m.insert("quiz_type".into(), fmt_opt_str(quiz.quiz_type.as_deref()));
+    m.insert(
+        "time_limit".into(),
+        quiz.time_limit
+            .map(|t| Value::Number(t.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "timer_autosubmit_disabled".into(),
+        Value::Bool(timer_autosubmit_disabled),
+    );
+    m.insert("shuffle_answers".into(), Value::Bool(quiz.shuffle_answers));
+    m.insert(
+        "show_correct_answers".into(),
+        Value::Bool(quiz.show_correct_answers),
+    );
+    m.insert(
+        "scoring_policy".into(),
+        fmt_opt_str(quiz.scoring_policy.as_deref()),
+    );
+    m.insert(
+        "allowed_attempts".into(),
+        quiz.allowed_attempts
+            .map(|a| Value::Number(a.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "one_question_at_a_time".into(),
+        Value::Bool(quiz.one_question_at_a_time),
+    );
+    m.insert(
+        "question_count".into(),
+        Value::Number(quiz.available_question_count().into()),
+    );
+    m.insert("points_possible".into(), fmt_opt_f64(quiz.points_possible));
+    m.insert("cant_go_back".into(), Value::Bool(quiz.cant_go_back));
+    if user_may_grade || user_may_manage {
+        m.insert("access_code".into(), fmt_opt_str(quiz.access_code.as_deref()));
+    }
+    m.insert("ip_filter".into(), fmt_opt_str(quiz.ip_filter.as_deref()));
+    m.insert("due_at".into(), fmt_time(eff_due));
+    m.insert("lock_at".into(), fmt_time(eff_lock));
+    m.insert("unlock_at".into(), fmt_time(eff_unlock));
+    m.insert("published".into(), Value::Bool(quiz.is_published()));
+    if opts.jsonapi && user_may_manage {
+        m.insert("deleted".into(), Value::Bool(quiz.is_deleted()));
+    }
+    if user_may_manage {
+        m.insert("unpublishable".into(), Value::Bool(can_unpublish));
+    }
+    if !opts.skip_lock_tests {
+        locked_json(&mut m, lock_info.as_ref(), "quiz", Some(course.id), origin, now)
+            .map_err(|e| Fallback(e.0))?;
+    }
+    m.insert("hide_results".into(), fmt_opt_str(quiz.hide_results.as_deref()));
+    m.insert(
+        "show_correct_answers_at".into(),
+        fmt_time(quiz.show_correct_answers_at),
+    );
+    m.insert(
+        "hide_correct_answers_at".into(),
+        fmt_time(quiz.hide_correct_answers_at),
+    );
+
+    // `include_all_dates?`: `!skip_date_overrides && due_dates == all_dates`
+    if !opts.skip_date_overrides {
+        let due_json: Vec<Value> = due_dates.iter().map(ResolvedDate::to_json).collect();
+        let all_json: Vec<Value> = all_dates.iter().map(ResolvedDate::to_json).collect();
+        if due_json == all_json {
+            m.insert("all_dates".into(), Value::Array(all_json));
+        }
+    }
+
+    if user_may_manage {
+        m.insert("can_unpublish".into(), Value::Bool(can_unpublish));
+    }
+    m.insert("can_update".into(), Value::Bool(rights.update));
+    m.insert(
+        "require_lockdown_browser".into(),
+        Value::Bool(quiz.require_lockdown_browser),
+    );
+    m.insert(
+        "require_lockdown_browser_for_results".into(),
+        Value::Bool(quiz.require_lockdown_browser_for_results),
+    );
+    m.insert(
+        "require_lockdown_browser_monitor".into(),
+        Value::Bool(quiz.require_lockdown_browser_monitor),
+    );
+    m.insert(
+        "lockdown_browser_monitor_data".into(),
+        fmt_opt_str(quiz.lockdown_browser_monitor_data.as_deref()),
+    );
+    if user_may_grade {
+        let sg_url = match asg_meta {
+            Some(a) if quiz.is_published() && (cp.manage_grades || cp.view_all_grades) => {
+                Value::String(format!(
+                    "{origin}/courses/{}/gradebook/speed_grader?assignment_id={}",
+                    course.id, a.id
+                ))
+            }
+            _ => Value::Null,
+        };
+        m.insert("speed_grader_url".into(), sg_url);
+    }
+    if !opts.skip_permissions {
+        m.insert("permissions".into(), rights.to_json());
+    }
+    let reports_url = format!("{origin}/api/v1/courses/{}/quizzes/{}/reports", course.id, quiz.id);
+    let stats_url = format!(
+        "{origin}/api/v1/courses/{}/quizzes/{}/statistics",
+        course.id, quiz.id
+    );
+    if !opts.jsonapi {
+        m.insert("quiz_reports_url".into(), Value::String(reports_url.clone()));
+        m.insert("quiz_statistics_url".into(), Value::String(stats_url.clone()));
+    }
+    if user_may_grade {
+        m.insert(
+            "message_students_url".into(),
+            Value::String(format!(
+                "{origin}/api/v1/courses/{}/quizzes/{}/submission_users/message",
+                course.id, quiz.id
+            )),
+        );
+    }
+    if opts.jsonapi {
+        m.insert(
+            "quiz_submission_html_url".into(),
+            Value::String(format!(
+                "{origin}/courses/{}/quizzes/{}/submission_html",
+                course.id, quiz.id
+            )),
+        );
+    }
+    if user_may_grade {
+        m.insert(
+            "section_count".into(),
+            Value::Number(active_sections_count.into()),
+        );
+    }
+    if opts.jsonapi && user_may_manage {
+        m.insert(
+            "moderate_url".into(),
+            Value::String(format!(
+                "{origin}/courses/{}/quizzes/{}/moderate",
+                course.id, quiz.id
+            )),
+        );
+    }
+    if opts.jsonapi {
+        if let Some(uid) = me {
+            m.insert(
+                "take_quiz_url".into(),
+                Value::String(format!(
+                    "{origin}/courses/{}/quizzes/{}/take?user_id={uid}",
+                    course.id, quiz.id
+                )),
+            );
+        }
+    }
+    if opts.jsonapi && user_may_manage {
+        m.insert(
+            "quiz_extensions_url".into(),
+            Value::String(format!(
+                "{origin}/api/v1/courses/{}/quizzes/{}/extensions",
+                course.id, quiz.id
+            )),
+        );
+    }
+    m.insert(
+        "important_dates".into(),
+        Value::Bool(asg_meta.is_some_and(|a| a.important_dates)),
+    );
+
+    let parsed_qd = decode_yaml_json(quiz.quiz_data.as_deref())?;
+    let has_file_uploads = parsed_qd
+        .as_ref()
+        .and_then(Value::as_array)
+        .is_some_and(|arr| {
+            arr.iter()
+                .any(|d| d.get("question_type").and_then(Value::as_str) == Some("file_upload_question"))
+        });
+
+    if opts.jsonapi && user_may_grade && has_file_uploads {
+        m.insert(
+            "quiz_submissions_zip_url".into(),
+            Value::String(format!(
+                "{origin}/courses/{}/quizzes/{}/submissions?zip=1",
+                course.id, quiz.id
+            )),
+        );
+    }
+    if opts.jsonapi && user_may_grade && user_may_manage {
+        m.insert(
+            "preview_url".into(),
+            Value::String(format!(
+                "{origin}/courses/{}/quizzes/{}/take?preview=1",
+                course.id, quiz.id
+            )),
+        );
+    }
+    m.insert(
+        "quiz_submission_versions_html_url".into(),
+        Value::String(format!(
+            "{origin}/courses/{}/quizzes/{}/submission_versions",
+            course.id, quiz.id
+        )),
+    );
+    m.insert(
+        "assignment_id".into(),
+        quiz.assignment_id.map(id_val).unwrap_or(Value::Null),
+    );
+    m.insert("one_time_results".into(), Value::Bool(quiz.one_time_results));
+    if user_may_grade {
+        m.insert(
+            "only_visible_to_overrides".into(),
+            Value::Bool(quiz.only_visible_to_overrides),
+        );
+    }
+    m.insert(
+        "visible_to_everyone".into(),
+        Value::Bool(!quiz.only_visible_to_overrides),
+    );
+    m.insert(
+        "assignment_group_id".into(),
+        quiz.assignment_group_id.map(id_val).unwrap_or(Value::Null),
+    );
+    m.insert(
+        "show_correct_answers_last_attempt".into(),
+        Value::Bool(quiz.show_correct_answers_last_attempt),
+    );
+    m.insert("version_number".into(), Value::Number(version_number.into()));
+    m.insert(
+        "has_access_code".into(),
+        Value::Bool(quiz.access_code.as_deref().is_some_and(|s| !s.trim().is_empty())),
+    );
+    m.insert(
+        "post_to_sis".into(),
+        match asg_meta.and_then(|a| a.post_to_sis) {
+            Some(b) => Value::Bool(b),
+            None => Value::Null,
+        },
+    );
+    if quiz.is_survey() {
+        m.insert(
+            "anonymous_submissions".into(),
+            Value::Bool(quiz.anonymous_submissions),
+        );
+    }
+    m.insert("migration_id".into(), fmt_opt_str(quiz.migration_id.as_deref()));
+    m.insert("in_paced_course".into(), Value::Bool(in_paced_course));
+
+    if opts.include_question_types {
+        let mut qtypes: Vec<String> = Vec::new();
+        if let Some(arr) = parsed_qd.as_ref().and_then(Value::as_array) {
+            for datum in arr {
+                if datum.get("entry_type").and_then(Value::as_str) == Some("quiz_group") {
+                    if let Some(bank_id) = datum.get("assessment_question_bank_id").and_then(Value::as_i64) {
+                        for raw_aq in qdb::bank_assessment_question_data(pool, bank_id).await? {
+                            if let Some(v) = decode_yaml_json(raw_aq.as_deref())? {
+                                if let Some(qt) = v.get("question_type").and_then(Value::as_str) {
+                                    if !qtypes.iter().any(|x| x == qt) {
+                                        qtypes.push(qt.to_string());
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Some(qs) = datum.get("questions").and_then(Value::as_array) {
+                        for q in qs {
+                            if let Some(qt) = q.get("question_type").and_then(Value::as_str) {
+                                if !qtypes.iter().any(|x| x == qt) {
+                                    qtypes.push(qt.to_string());
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(qt) = datum.get("question_type").and_then(Value::as_str) {
+                    if !qtypes.iter().any(|x| x == qt) {
+                        qtypes.push(qt.to_string());
+                    }
+                }
+            }
+        }
+        m.insert(
+            "question_types".into(),
+            Value::Array(qtypes.into_iter().map(Value::String).collect()),
+        );
+    }
+
+    if opts.jsonapi {
+        let mut links = Map::new();
+        links.insert("quiz_statistics".into(), Value::String(stats_url));
+        links.insert("quiz_reports".into(), Value::String(reports_url));
+        m.insert("links".into(), Value::Object(links));
+    }
+
+    Ok(Value::Object(m))
+}
+
+/// Port of `Api::V1::QuizGroup#quiz_group_json`.
+pub fn serialize_quiz_group_json(g: &QuizGroupRow) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), Value::Number(g.id.into()));
+    m.insert("quiz_id".into(), Value::Number(g.quiz_id.into()));
+    m.insert("name".into(), fmt_opt_str(g.name.as_deref()));
+    m.insert(
+        "pick_count".into(),
+        g.pick_count.map(|v| Value::Number(v.into())).unwrap_or(Value::Null),
+    );
+    m.insert("question_points".into(), fmt_opt_f64(g.question_points));
+    m.insert(
+        "assessment_question_bank_id".into(),
+        g.assessment_question_bank_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "position".into(),
+        g.position.map(|v| Value::Number(v.into())).unwrap_or(Value::Null),
+    );
+    Value::Object(m)
+}
+
+const QUESTION_DATA_OUTPUT_FIELDS: &[&str] = &[
+    "question_name",
+    "question_type",
+    "question_text",
+    "position",
+    "points_possible",
+    "correct_comments",
+    "incorrect_comments",
+    "neutral_comments",
+    "correct_comments_html",
+    "incorrect_comments_html",
+    "neutral_comments_html",
+    "answers",
+    "variables",
+    "formulas",
+    "answer_tolerance",
+    "formula_decimal_places",
+    "matches",
+    "matching_answer_incorrect_matches",
+];
+
+const CENSOR_ATTR_ALLOWLIST: &[&str] = &[
+    "id",
+    "position",
+    "quiz_group_id",
+    "quiz_id",
+    "assessment_question_id",
+    "assessment_question",
+    "question_name",
+    "question_type",
+    "question_text",
+    "answers",
+    "matches",
+    "formulas",
+    "variables",
+    "answer_tolerance",
+    "formula_decimal_places",
+];
+
+const CENSOR_QUESTION_TYPE_ANSWERS_ALLOWLIST: &[&str] = &[
+    "multiple_choice_question",
+    "true_false_question",
+    "multiple_answers_question",
+    "matching_question",
+    "multiple_dropdowns_question",
+    "calculated_question",
+];
+
+const CENSOR_ANSWER_ATTRS_ALLOWLIST: &[&str] = &["id", "text", "html", "blank_id", "variables"];
+
+const QUESTION_HTML_FIELDS: &[&str] = &[
+    "question_text",
+    "comments_html",
+    "correct_comments_html",
+    "incorrect_comments_html",
+    "neutral_comments_html",
+    "text_after_answers",
+];
+
+/// Port of `Api::V1::QuizQuestion#question_json` including strict student censoring.
+pub fn serialize_question_json(
+    q: &QuizQuestionRow,
+    override_qdata: Option<&Value>,
+    censored: bool,
+    include_bank_id: bool,
+    bank_id: Option<i64>,
+    plain_html: bool,
+) -> Result<Value, Fallback> {
+    let qdata = match override_qdata {
+        Some(v) => v.clone(),
+        None => decode_yaml_json(q.question_data.as_deref())?.unwrap_or_else(|| json!({})),
+    };
+
+    if !plain_html {
+        // Check if any HTML field contains Canvas file links that need `api_user_content` rewriting.
+        if let Some(obj) = qdata.as_object() {
+            for &field in QUESTION_HTML_FIELDS {
+                if let Some(s) = obj.get(field).and_then(Value::as_str) {
+                    if s.contains("/files/") || s.contains("$CANVAS_") || s.contains("instructure_file_link") {
+                        return Err(Fallback("quiz question html user_content rewrite"));
+                    }
+                }
+            }
+            if let Some(arr) = obj.get("answers").and_then(Value::as_array) {
+                for a in arr {
+                    for &af in &["html", "comments_html"] {
+                        if let Some(s) = a.get(af).and_then(Value::as_str) {
+                            if s.contains("/files/") || s.contains("$CANVAS_") || s.contains("instructure_file_link") {
+                                return Err(Fallback("quiz answer html user_content rewrite"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut m = Map::new();
+    m.insert("id".into(), Value::Number(q.id.into()));
+    m.insert(
+        "quiz_id".into(),
+        q.quiz_id.map(|v| Value::Number(v.into())).unwrap_or(Value::Null),
+    );
+    m.insert(
+        "quiz_group_id".into(),
+        q.quiz_group_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "assessment_question_id".into(),
+        q.assessment_question_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "position".into(),
+        q.position.map(|v| Value::Number(v.into())).unwrap_or(Value::Null),
+    );
+    m.insert("created_at".into(), fmt_time(q.created_at));
+
+    let qobj = qdata.as_object();
+    for &field in QUESTION_DATA_OUTPUT_FIELDS {
+        let val = qobj.and_then(|o| o.get(field)).cloned().unwrap_or(Value::Null);
+        m.insert(field.into(), val);
+    }
+
+    if include_bank_id {
+        m.insert(
+            "assessment_question_bank_id".into(),
+            bank_id.map(|v| Value::Number(v.into())).unwrap_or(Value::Null),
+        );
+    }
+
+    if censored {
+        Ok(Value::Object(censor_question_map(m)))
+    } else {
+        Ok(Value::Object(m))
+    }
+}
+
+/// Strictly censor sensitive question fields (answer weights, comments, correct answers)
+/// so students NEVER see answers (`Api::V1::QuizQuestion#censor`).
+pub fn censor_question_map(mut m: Map<String, Value>) -> Map<String, Value> {
+    m.retain(|k, _| CENSOR_ATTR_ALLOWLIST.contains(&k.as_str()));
+    let qtype = m
+        .get("question_type")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if !CENSOR_QUESTION_TYPE_ANSWERS_ALLOWLIST.contains(&qtype.as_str()) {
+        m.remove("answers");
+    } else if let Some(Value::Array(arr)) = m.get_mut("answers") {
+        for rec in arr.iter_mut() {
+            if let Some(obj) = rec.as_object_mut() {
+                obj.retain(|k, _| CENSOR_ANSWER_ATTRS_ALLOWLIST.contains(&k.as_str()));
+            }
+        }
+    }
+    m
+}
+
+/// Port of `Api::V1::QuizSubmission#quiz_submission_json`.
+pub fn serialize_quiz_submission_json(
+    origin: &str,
+    course_id: i64,
+    quiz: &QuizRow,
+    qs: &QuizSubmissionRow,
+    excused: bool,
+    version_number: i64,
+    now: NaiveDateTime,
+    timer_autosubmit_disabled: bool,
+) -> Value {
+    let time_spent: Value = match (qs.started_at, qs.finished_at) {
+        (Some(st), Some(fin)) => {
+            let secs = (fin - st).num_seconds() + i64::from(qs.extra_time.unwrap_or(0));
+            Value::Number(secs.into())
+        }
+        _ => Value::Null,
+    };
+
+    let allowed = quiz.allowed_attempts.unwrap_or(1);
+    let attempts_left = if allowed < 0 {
+        -1
+    } else {
+        (allowed - qs.attempt.unwrap_or(0) + qs.extra_attempts.unwrap_or(0)).max(0)
+    };
+
+    let overdue_and_needs = if qs.is_untaken() {
+        qs.end_at.is_some_and(|e| e < now) && !timer_autosubmit_disabled
+    } else {
+        false
+    };
+
+    let mut m = Map::new();
+    m.insert("id".into(), Value::Number(qs.id.into()));
+    m.insert(
+        "quiz_id".into(),
+        Value::Number(qs.quiz_id.into()),
+    );
+    m.insert(
+        "quiz_version".into(),
+        qs.quiz_version
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "user_id".into(),
+        qs.user_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "submission_id".into(),
+        qs.submission_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert("score".into(), fmt_opt_f64(qs.score));
+    m.insert("kept_score".into(), fmt_opt_f64(qs.kept_score));
+    m.insert("started_at".into(), fmt_time(qs.started_at));
+    m.insert("end_at".into(), fmt_time(qs.end_at));
+    m.insert("finished_at".into(), fmt_time(qs.finished_at));
+    m.insert(
+        "attempt".into(),
+        qs.attempt
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "workflow_state".into(),
+        Value::String(qs.workflow_state.clone()),
+    );
+    m.insert("fudge_points".into(), fmt_opt_f64(qs.fudge_points));
+    m.insert(
+        "quiz_points_possible".into(),
+        fmt_opt_f64(qs.quiz_points_possible),
+    );
+    m.insert(
+        "extra_attempts".into(),
+        qs.extra_attempts
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "extra_time".into(),
+        qs.extra_time
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "manually_unlocked".into(),
+        qs.manually_unlocked
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "validation_token".into(),
+        fmt_opt_str(qs.validation_token.as_deref()),
+    );
+    m.insert(
+        "score_before_regrade".into(),
+        fmt_opt_f64(qs.score_before_regrade),
+    );
+    m.insert(
+        "has_seen_results".into(),
+        qs.has_seen_results.map(Value::Bool).unwrap_or(Value::Null),
+    );
+    m.insert("time_spent".into(), time_spent);
+    m.insert("attempts_left".into(), Value::Number(attempts_left.into()));
+    m.insert(
+        "overdue_and_needs_submission".into(),
+        Value::Bool(overdue_and_needs),
+    );
+    m.insert("excused?".into(), Value::Bool(excused));
+    m.insert(
+        "html_url".into(),
+        Value::String(format!(
+            "{origin}/courses/{course_id}/quizzes/{}/submissions/{}",
+            quiz.id, qs.id
+        )),
+    );
+    if qs.is_completed() || overdue_and_needs {
+        m.insert(
+            "result_url".into(),
+            Value::String(format!(
+                "{origin}/courses/{course_id}/quizzes/{}/history?quiz_submission_id={}&version={version_number}",
+                quiz.id, qs.id
+            )),
+        );
+    }
+    Value::Object(m)
+}
+
+/// Group overrides by `quiz_id` or `assignment_id` for batch serialization.
+pub fn group_overrides_by_quiz(
+    quizzes: &[QuizRow],
+    overrides: &[QuizOverrideRow],
+) -> HashMap<i64, Vec<usize>> {
+    let mut asg_to_quiz: HashMap<i64, i64> = HashMap::new();
+    let mut quiz_ids: HashSet<i64> = HashSet::new();
+    for q in quizzes {
+        quiz_ids.insert(q.id);
+        if let Some(aid) = q.assignment_id {
+            asg_to_quiz.insert(aid, q.id);
+        }
+    }
+    let mut map: HashMap<i64, Vec<usize>> = HashMap::new();
+    for (idx, o) in overrides.iter().enumerate() {
+        let mut target_qid = None;
+        if let Some(qid) = o.quiz_id {
+            if quiz_ids.contains(&qid) {
+                target_qid = Some(qid);
+            }
+        }
+        if target_qid.is_none() {
+            if let Some(aid) = o.assignment_id {
+                if let Some(&qid) = asg_to_quiz.get(&aid) {
+                    target_qid = Some(qid);
+                }
+            }
+        }
+        if let Some(qid) = target_qid {
+            map.entry(qid).or_default().push(idx);
+        }
+    }
+    map
+}

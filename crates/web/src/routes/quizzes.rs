@@ -1,0 +1,272 @@
+//! Route group `quizzes`: classic quizzes, question groups, quiz questions,
+//! quiz submissions, quiz submission questions, events, statistics, reports,
+//! extensions, IP filters, assignment overrides, and quiz HTML pages.
+
+pub mod common;
+pub mod grader;
+mod groups_questions_api;
+mod index_page;
+mod overrides_api;
+mod quizzes_api;
+mod stats_reports_api;
+mod submissions_api;
+
+use axum::Router;
+use axum::routing::{delete, get, post, put};
+
+use super::ported;
+use crate::AppState;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // Quiz Assignment Overrides (Classic + New Quizzes)
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/assignment_overrides",
+            ported(get(overrides_api::classic_overrides_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/assignment_overrides.json",
+            ported(get(overrides_api::classic_overrides_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/new_quizzes/assignment_overrides",
+            ported(get(overrides_api::new_quizzes_overrides_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/new_quizzes/assignment_overrides.json",
+            ported(get(overrides_api::new_quizzes_overrides_index)),
+        )
+        // Quizzes Next / All Quizzes API
+        .route(
+            "/api/v1/courses/{course_id}/all_quizzes",
+            ported(get(overrides_api::all_quizzes_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/all_quizzes.json",
+            ported(get(overrides_api::all_quizzes_index)),
+        )
+        // Quizzes API (note: bare `/api/v1/courses/{id}/quizzes` is registered by `courses.rs`)
+        .route(
+            "/api/v1/courses/{course_id}/quizzes.json",
+            ported(get(quizzes_api::index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{id}",
+            ported(
+                get(quizzes_api::show)
+                    .put(quizzes_api::update)
+                    .delete(quizzes_api::destroy),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{id}/reorder",
+            ported(post(quizzes_api::reorder)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{id}/validate_access_code",
+            ported(post(quizzes_api::validate_access_code)),
+        )
+        // Quiz IP Filters
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/ip_filters",
+            ported(get(quizzes_api::ip_filters_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/ip_filters.json",
+            ported(get(quizzes_api::ip_filters_index)),
+        )
+        // Quiz Groups (API + HTML JSON endpoints)
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/groups",
+            ported(
+                get(groups_questions_api::groups_index).post(groups_questions_api::groups_create),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/groups.json",
+            ported(
+                get(groups_questions_api::groups_index).post(groups_questions_api::groups_create),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/groups/{id}",
+            ported(
+                get(groups_questions_api::groups_show)
+                    .put(groups_questions_api::groups_update)
+                    .delete(groups_questions_api::groups_destroy),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/groups/{id}/reorder",
+            ported(post(groups_questions_api::groups_reorder)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/groups",
+            ported(post(groups_questions_api::groups_create)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/groups/{id}",
+            ported(put(groups_questions_api::groups_update)),
+        )
+        // Quiz Questions
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/questions",
+            ported(get(groups_questions_api::questions_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/questions.json",
+            ported(get(groups_questions_api::questions_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/questions/{id}",
+            ported(
+                get(groups_questions_api::questions_show)
+                    .delete(groups_questions_api::questions_destroy),
+            ),
+        )
+        // Quiz Submission Events
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/events",
+            ported(
+                get(submissions_api::events_index).post(submissions_api::events_create),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/events.json",
+            ported(
+                get(submissions_api::events_index).post(submissions_api::events_create),
+            ),
+        )
+        // Quiz Submissions API
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions",
+            ported(get(submissions_api::submissions_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions.json",
+            ported(get(submissions_api::submissions_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submission",
+            ported(get(submissions_api::submission_self)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submission.json",
+            ported(get(submissions_api::submission_self)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}",
+            ported(get(submissions_api::submissions_show)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/time",
+            ported(get(submissions_api::submissions_time)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/complete",
+            ported(post(submissions_api::submissions_complete)),
+        )
+        // Quiz Extensions
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/extensions",
+            ported(post(submissions_api::quiz_extensions_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/extensions.json",
+            ported(post(submissions_api::quiz_extensions_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quiz_extensions",
+            ported(post(submissions_api::course_quiz_extensions_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quiz_extensions.json",
+            ported(post(submissions_api::course_quiz_extensions_create)),
+        )
+        // Quiz Submission Questions
+        .route(
+            "/api/v1/quiz_submissions/{quiz_submission_id}/questions",
+            ported(get(submissions_api::submission_questions_index)),
+        )
+        .route(
+            "/api/v1/quiz_submissions/{quiz_submission_id}/questions.json",
+            ported(get(submissions_api::submission_questions_index)),
+        )
+        .route(
+            "/api/v1/quiz_submissions/{quiz_submission_id}/questions/{id}/formatted_answer",
+            ported(get(submissions_api::submission_questions_formatted_answer)),
+        )
+        .route(
+            "/api/v1/quiz_submissions/{quiz_submission_id}/questions/{id}/flag",
+            ported(put(submissions_api::submission_questions_flag)),
+        )
+        .route(
+            "/api/v1/quiz_submissions/{quiz_submission_id}/questions/{id}/unflag",
+            ported(put(submissions_api::submission_questions_unflag)),
+        )
+        // Quiz Reports
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/reports",
+            ported(
+                get(stats_reports_api::reports_index).post(stats_reports_api::reports_create),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/reports.json",
+            ported(
+                get(stats_reports_api::reports_index).post(stats_reports_api::reports_create),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/reports/{id}",
+            ported(
+                get(stats_reports_api::reports_show).delete(stats_reports_api::reports_abort),
+            ),
+        )
+        // Quiz Statistics
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/statistics",
+            ported(get(stats_reports_api::statistics_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/statistics.json",
+            ported(get(stats_reports_api::statistics_index)),
+        )
+        // Outstanding Quiz Submissions
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/outstanding_quiz_submissions",
+            ported(
+                get(stats_reports_api::outstanding_index)
+                    .post(stats_reports_api::outstanding_grade),
+            ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/outstanding_quiz_submissions.json",
+            ported(
+                get(stats_reports_api::outstanding_index)
+                    .post(stats_reports_api::outstanding_grade),
+            ),
+        )
+        // Quiz Submission Users
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submission_users",
+            ported(get(stats_reports_api::submission_users_index)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submission_users.json",
+            ported(get(stats_reports_api::submission_users_index)),
+        )
+        // HTML Pages & Web Actions (`Quizzes::QuizzesController`)
+        .route(
+            "/courses/{course_id}/quizzes",
+            ported(get(index_page::quizzes_index)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/new",
+            ported(post(index_page::quizzes_new)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}",
+            ported(delete(index_page::quizzes_web_destroy)),
+        )
+}

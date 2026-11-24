@@ -1,0 +1,1807 @@
+//! Database row types and queries for the `quizzes` route group.
+//!
+//! Reads and writes quiz tables (`quizzes`, `quiz_groups`, `quiz_questions`,
+//! `quiz_submissions`, `quiz_submission_events`, `quiz_statistics`,
+//! `assessment_question_banks`, `assessment_questions`) and reads supporting
+//! core tables without modifying other groups' db files.
+
+use std::collections::{HashMap, HashSet};
+
+use chrono::NaiveDateTime;
+use sqlx::{FromRow, PgPool};
+
+/// Full row from `public.quizzes`.
+#[derive(Debug, Clone, FromRow)]
+pub struct QuizRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub quiz_data: Option<String>,
+    pub points_possible: Option<f64>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub assignment_id: Option<i64>,
+    pub workflow_state: String,
+    pub shuffle_answers: bool,
+    pub show_correct_answers: bool,
+    pub time_limit: Option<i32>,
+    pub allowed_attempts: Option<i32>,
+    pub scoring_policy: Option<String>,
+    pub quiz_type: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub could_be_locked: bool,
+    pub cloned_item_id: Option<i64>,
+    pub access_code: Option<String>,
+    pub migration_id: Option<String>,
+    pub unpublished_question_count: Option<i32>,
+    pub due_at: Option<NaiveDateTime>,
+    pub question_count: Option<i32>,
+    pub last_assignment_id: Option<i64>,
+    pub published_at: Option<NaiveDateTime>,
+    pub last_edited_at: Option<NaiveDateTime>,
+    pub anonymous_submissions: bool,
+    pub assignment_group_id: Option<i64>,
+    pub hide_results: Option<String>,
+    pub ip_filter: Option<String>,
+    pub require_lockdown_browser: bool,
+    pub require_lockdown_browser_for_results: bool,
+    pub one_question_at_a_time: bool,
+    pub cant_go_back: bool,
+    pub show_correct_answers_at: Option<NaiveDateTime>,
+    pub hide_correct_answers_at: Option<NaiveDateTime>,
+    pub require_lockdown_browser_monitor: bool,
+    pub lockdown_browser_monitor_data: Option<String>,
+    pub only_visible_to_overrides: bool,
+    pub one_time_results: bool,
+    pub show_correct_answers_last_attempt: bool,
+    pub root_account_id: Option<i64>,
+    pub disable_timer_autosubmission: bool,
+}
+
+impl QuizRow {
+    pub fn is_published(&self) -> bool {
+        self.workflow_state == "available"
+    }
+
+    pub fn is_deleted(&self) -> bool {
+        self.workflow_state == "deleted"
+    }
+
+    pub fn is_survey(&self) -> bool {
+        matches!(self.quiz_type.as_deref(), Some("survey" | "graded_survey"))
+    }
+
+    pub fn is_graded_survey(&self) -> bool {
+        self.quiz_type.as_deref() == Some("graded_survey")
+    }
+
+    pub fn is_assignment(&self) -> bool {
+        self.quiz_type.as_deref() == Some("assignment")
+    }
+
+    pub fn is_graded(&self) -> bool {
+        matches!(
+            self.quiz_type.as_deref(),
+            Some("assignment" | "graded_survey")
+        )
+    }
+
+    pub fn available_question_count(&self) -> i32 {
+        if self.is_published() {
+            self.question_count.unwrap_or(0)
+        } else {
+            self.unpublished_question_count.unwrap_or(0)
+        }
+    }
+}
+
+const QUIZ_COLS: &str = "\
+    id, title, description, quiz_data, points_possible, context_id, context_type, \
+    assignment_id, workflow_state, shuffle_answers, show_correct_answers, time_limit, \
+    allowed_attempts, scoring_policy, quiz_type, created_at, updated_at, lock_at, \
+    unlock_at, deleted_at, could_be_locked, cloned_item_id, access_code, migration_id, \
+    unpublished_question_count, due_at, question_count, last_assignment_id, published_at, \
+    last_edited_at, anonymous_submissions, assignment_group_id, hide_results, ip_filter, \
+    require_lockdown_browser, require_lockdown_browser_for_results, one_question_at_a_time, \
+    cant_go_back, show_correct_answers_at, hide_correct_answers_at, \
+    require_lockdown_browser_monitor, lockdown_browser_monitor_data, \
+    only_visible_to_overrides, one_time_results, show_correct_answers_last_attempt, \
+    root_account_id, disable_timer_autosubmission";
+
+/// `@context.quizzes.find(id)` — includes deleted quizzes (matches Rails `require_quiz`).
+pub async fn find_course_quiz(
+    pool: &PgPool,
+    course_id: i64,
+    quiz_id: i64,
+) -> Result<Option<QuizRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {QUIZ_COLS} FROM public.quizzes \
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course'"
+    );
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// `Quizzes::Quiz.find(id)` (used when quiz is resolved from a quiz_submission).
+pub async fn find_quiz_by_id(pool: &PgPool, quiz_id: i64) -> Result<Option<QuizRow>, sqlx::Error> {
+    let sql = format!("SELECT {QUIZ_COLS} FROM public.quizzes WHERE id = $1");
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Active quizzes in a course, optionally filtered to available-only and/or search_term and/or ids.
+pub async fn list_course_quizzes(
+    pool: &PgPool,
+    course_id: i64,
+    only_available: bool,
+    search_term: Option<&str>,
+    ids: Option<&[i64]>,
+) -> Result<Vec<QuizRow>, sqlx::Error> {
+    let mut sql = format!(
+        "SELECT {QUIZ_COLS} FROM public.quizzes \
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted'"
+    );
+    if only_available {
+        sql.push_str(" AND workflow_state = 'available'");
+    }
+    if search_term.is_some() {
+        sql.push_str(" AND LOWER(COALESCE(title, '')) LIKE $2");
+    }
+    if ids.is_some() {
+        let param_idx = if search_term.is_some() { 3 } else { 2 };
+        sql.push_str(&format!(" AND id = ANY(${param_idx})"));
+    }
+    sql.push_str(" ORDER BY id ASC");
+
+    let mut q = sqlx::query_as::<_, QuizRow>(&sql).bind(course_id);
+    if let Some(term) = search_term {
+        let escaped = escape_like(&term.to_lowercase());
+        q = q.bind(format!("%{escaped}%"));
+    }
+    if let Some(id_list) = ids {
+        q = q.bind(id_list);
+    }
+    q.fetch_all(pool).await
+}
+
+fn escape_like(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `Quizzes::Quiz.mark_quiz_edited(quiz_id)`
+pub async fn mark_quiz_edited(
+    pool: &PgPool,
+    quiz_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quizzes SET last_edited_at = $2, updated_at = $2 WHERE id = $1",
+    )
+    .bind(quiz_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn insert_quiz_version(
+    pool: &PgPool,
+    quiz_id: i64,
+    yaml_body: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at) \
+         VALUES ($1, 'Quizzes::Quiz', \
+                 COALESCE((SELECT MAX(number) FROM public.versions \
+                           WHERE versionable_id = $1 AND versionable_type = 'Quizzes::Quiz'), 0) + 1, \
+                 $2, $3)",
+    )
+    .bind(quiz_id)
+    .bind(yaml_body)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// Soft-delete a quiz (`workflow_state = 'deleted'`, `deleted_at = now`).
+pub async fn soft_delete_quiz(
+    pool: &PgPool,
+    quiz_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quizzes \
+         SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
+         WHERE id = $1",
+    )
+    .bind(quiz_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    let yaml = format!("---\nid: {quiz_id}\nworkflow_state: deleted\n");
+    let _ = insert_quiz_version(pool, quiz_id, &yaml, now).await;
+    Ok(())
+}
+
+/// Row from `public.quiz_groups`.
+#[derive(Debug, Clone, FromRow)]
+pub struct QuizGroupRow {
+    pub id: i64,
+    pub quiz_id: i64,
+    pub name: Option<String>,
+    pub pick_count: Option<i32>,
+    pub question_points: Option<f64>,
+    pub position: Option<i32>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub migration_id: Option<String>,
+    pub assessment_question_bank_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+}
+
+const GROUP_COLS: &str = "\
+    id, quiz_id, name, pick_count, question_points, position, \
+    created_at, updated_at, migration_id, assessment_question_bank_id, root_account_id";
+
+pub async fn list_quiz_groups(
+    pool: &PgPool,
+    quiz_id: i64,
+) -> Result<Vec<QuizGroupRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {GROUP_COLS} FROM public.quiz_groups WHERE quiz_id = $1 ORDER BY position ASC NULLS LAST, id ASC"
+    );
+    sqlx::query_as(&sql).bind(quiz_id).fetch_all(pool).await
+}
+
+pub async fn find_quiz_group(
+    pool: &PgPool,
+    quiz_id: i64,
+    group_id: i64,
+) -> Result<Option<QuizGroupRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {GROUP_COLS} FROM public.quiz_groups WHERE id = $1 AND quiz_id = $2"
+    );
+    sqlx::query_as(&sql)
+        .bind(group_id)
+        .bind(quiz_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn root_entries_max_position(pool: &PgPool, quiz_id: i64) -> Result<i32, sqlx::Error> {
+    let q_max: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.quiz_questions \
+         WHERE quiz_id = $1 AND quiz_group_id IS NULL \
+           AND (workflow_state = 'active' OR workflow_state IS NULL)",
+    )
+    .bind(quiz_id)
+    .fetch_one(pool)
+    .await?;
+    let g_max: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.quiz_groups WHERE quiz_id = $1",
+    )
+    .bind(quiz_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(q_max.unwrap_or(0).max(g_max.unwrap_or(0)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_quiz_group(
+    pool: &PgPool,
+    quiz_id: i64,
+    name: Option<&str>,
+    pick_count: Option<i32>,
+    question_points: Option<f64>,
+    position: i32,
+    assessment_question_bank_id: Option<i64>,
+    root_account_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<QuizGroupRow, sqlx::Error> {
+    let sql = format!(
+        "INSERT INTO public.quiz_groups \
+         (quiz_id, name, pick_count, question_points, position, \
+          assessment_question_bank_id, root_account_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8) \
+         RETURNING {GROUP_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .bind(name)
+        .bind(pick_count)
+        .bind(question_points)
+        .bind(position)
+        .bind(assessment_question_bank_id)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn update_quiz_group(
+    pool: &PgPool,
+    group_id: i64,
+    name: Option<&str>,
+    pick_count: Option<i32>,
+    question_points: Option<f64>,
+    now: NaiveDateTime,
+) -> Result<QuizGroupRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.quiz_groups \
+         SET name = $2, pick_count = $3, question_points = $4, updated_at = $5 \
+         WHERE id = $1 \
+         RETURNING {GROUP_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(group_id)
+        .bind(name)
+        .bind(pick_count)
+        .bind(question_points)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn delete_quiz_group(pool: &PgPool, group_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.quiz_groups WHERE id = $1")
+        .bind(group_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn update_quiz_group_positions(
+    pool: &PgPool,
+    updates: &[(i64, i32)],
+) -> Result<(), sqlx::Error> {
+    for &(id, pos) in updates {
+        sqlx::query("UPDATE public.quiz_groups SET position = $2 WHERE id = $1")
+            .bind(id)
+            .bind(pos)
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn count_active_questions_in_group(
+    pool: &PgPool,
+    group_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.quiz_questions \
+         WHERE quiz_group_id = $1 AND (workflow_state = 'active' OR workflow_state IS NULL)",
+    )
+    .bind(group_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(cnt)
+}
+
+pub async fn count_active_questions_in_bank(
+    pool: &PgPool,
+    bank_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.assessment_questions \
+         WHERE assessment_question_bank_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(bank_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(cnt)
+}
+
+/// Row from `public.quiz_questions`.
+#[derive(Debug, Clone, FromRow)]
+pub struct QuizQuestionRow {
+    pub id: i64,
+    pub quiz_id: Option<i64>,
+    pub quiz_group_id: Option<i64>,
+    pub assessment_question_id: Option<i64>,
+    pub question_data: Option<String>,
+    pub assessment_question_version: Option<i32>,
+    pub position: Option<i32>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub migration_id: Option<String>,
+    pub workflow_state: Option<String>,
+    pub duplicate_index: Option<i32>,
+    pub root_account_id: Option<i64>,
+}
+
+const QUESTION_COLS: &str = "\
+    id, quiz_id, quiz_group_id, assessment_question_id, question_data, \
+    assessment_question_version, position, created_at, updated_at, \
+    migration_id, workflow_state, duplicate_index, root_account_id";
+
+/// `@quiz.active_quiz_questions.order(:id)` (`ORDER BY position ASC, id ASC`).
+pub async fn list_active_quiz_questions(
+    pool: &PgPool,
+    quiz_id: i64,
+) -> Result<Vec<QuizQuestionRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {QUESTION_COLS} FROM public.quiz_questions \
+         WHERE quiz_id = $1 AND (workflow_state = 'active' OR workflow_state IS NULL) \
+         ORDER BY position ASC NULLS LAST, id ASC"
+    );
+    sqlx::query_as(&sql).bind(quiz_id).fetch_all(pool).await
+}
+
+pub async fn find_active_quiz_question(
+    pool: &PgPool,
+    quiz_id: i64,
+    question_id: i64,
+) -> Result<Option<QuizQuestionRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {QUESTION_COLS} FROM public.quiz_questions \
+         WHERE id = $1 AND quiz_id = $2 \
+           AND (workflow_state = 'active' OR workflow_state IS NULL)"
+    );
+    sqlx::query_as(&sql)
+        .bind(question_id)
+        .bind(quiz_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn find_quiz_question_any_state(
+    pool: &PgPool,
+    quiz_id: i64,
+    question_id: i64,
+) -> Result<Option<QuizQuestionRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {QUESTION_COLS} FROM public.quiz_questions \
+         WHERE id = $1 AND quiz_id = $2"
+    );
+    sqlx::query_as(&sql)
+        .bind(question_id)
+        .bind(quiz_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn list_quiz_questions_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<QuizQuestionRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {QUESTION_COLS} FROM public.quiz_questions WHERE id = ANY($1) ORDER BY id ASC"
+    );
+    sqlx::query_as(&sql).bind(ids).fetch_all(pool).await
+}
+
+pub async fn update_quiz_question_positions(
+    pool: &PgPool,
+    updates: &[(i64, i32)],
+    quiz_group_id: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    for &(id, pos) in updates {
+        sqlx::query(
+            "UPDATE public.quiz_questions SET quiz_group_id = $2, position = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(quiz_group_id)
+        .bind(pos)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn soft_delete_quiz_question(
+    pool: &PgPool,
+    question_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quiz_questions SET workflow_state = 'deleted', updated_at = $2 WHERE id = $1",
+    )
+    .bind(question_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn soft_delete_quiz_questions_in_group(
+    pool: &PgPool,
+    group_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quiz_questions SET workflow_state = 'deleted', updated_at = $2 \
+         WHERE quiz_group_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(group_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Map `assessment_question_id -> assessment_question_bank_id` for `ams_add_question_bank_to_quiz_question`.
+pub async fn assessment_question_bank_ids(
+    pool: &PgPool,
+    aq_ids: &[i64],
+) -> Result<HashMap<i64, i64>, sqlx::Error> {
+    if aq_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, assessment_question_bank_id FROM public.assessment_questions WHERE id = ANY($1)",
+    )
+    .bind(aq_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|(id, bid)| bid.map(|b| (id, b)))
+        .collect())
+}
+
+/// Fetch `question_data` YAML strings for all assessment questions in a bank (for `Quiz#question_types`).
+pub async fn bank_assessment_question_data(
+    pool: &PgPool,
+    bank_id: i64,
+) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT question_data FROM public.assessment_questions \
+         WHERE assessment_question_bank_id = $1",
+    )
+    .bind(bank_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Row from `public.quiz_submissions`.
+#[derive(Debug, Clone, FromRow)]
+pub struct QuizSubmissionRow {
+    pub id: i64,
+    pub quiz_id: i64,
+    pub quiz_version: Option<i32>,
+    pub user_id: Option<i64>,
+    pub submission_data: Option<String>,
+    pub submission_id: Option<i64>,
+    pub score: Option<f64>,
+    pub kept_score: Option<f64>,
+    pub quiz_data: Option<String>,
+    pub started_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub finished_at: Option<NaiveDateTime>,
+    pub attempt: Option<i32>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub fudge_points: Option<f64>,
+    pub quiz_points_possible: Option<f64>,
+    pub extra_attempts: Option<i32>,
+    pub temporary_user_code: Option<String>,
+    pub extra_time: Option<i32>,
+    pub manually_unlocked: Option<bool>,
+    pub manually_scored: Option<bool>,
+    pub validation_token: Option<String>,
+    pub score_before_regrade: Option<f64>,
+    pub was_preview: Option<bool>,
+    pub has_seen_results: Option<bool>,
+    pub question_references_fixed: Option<bool>,
+    pub root_account_id: Option<i64>,
+}
+
+impl QuizSubmissionRow {
+    pub fn is_completed(&self) -> bool {
+        matches!(self.workflow_state.as_str(), "complete" | "pending_review")
+    }
+
+    pub fn is_untaken(&self) -> bool {
+        self.workflow_state == "untaken"
+    }
+
+    pub fn is_preview(&self) -> bool {
+        self.workflow_state == "preview"
+    }
+
+    pub fn is_settings_only(&self) -> bool {
+        self.workflow_state == "settings_only"
+    }
+}
+
+const QS_COLS: &str = "\
+    id, quiz_id, quiz_version, user_id, submission_data, submission_id, \
+    score, kept_score, quiz_data, started_at, end_at, finished_at, attempt, \
+    workflow_state, created_at, updated_at, fudge_points, quiz_points_possible, \
+    extra_attempts, temporary_user_code, extra_time, manually_unlocked, \
+    manually_scored, validation_token, score_before_regrade, was_preview, \
+    has_seen_results, question_references_fixed, root_account_id";
+
+pub async fn find_quiz_submission(
+    pool: &PgPool,
+    quiz_id: Option<i64>,
+    id: i64,
+    exclude_settings_only: bool,
+) -> Result<Option<QuizSubmissionRow>, sqlx::Error> {
+    let mut sql = format!("SELECT {QS_COLS} FROM public.quiz_submissions WHERE id = $1");
+    if quiz_id.is_some() {
+        sql.push_str(" AND quiz_id = $2");
+    }
+    if exclude_settings_only {
+        sql.push_str(" AND workflow_state <> 'settings_only'");
+    }
+    let mut q = sqlx::query_as::<_, QuizSubmissionRow>(&sql).bind(id);
+    if let Some(qid) = quiz_id {
+        q = q.bind(qid);
+    }
+    q.fetch_optional(pool).await
+}
+
+pub async fn find_quiz_submission_for_user(
+    pool: &PgPool,
+    quiz_id: i64,
+    user_id: i64,
+    exclude_settings_only: bool,
+) -> Result<Option<QuizSubmissionRow>, sqlx::Error> {
+    let mut sql = format!(
+        "SELECT {QS_COLS} FROM public.quiz_submissions WHERE quiz_id = $1 AND user_id = $2"
+    );
+    if exclude_settings_only {
+        sql.push_str(" AND workflow_state <> 'settings_only'");
+    }
+    sql.push_str(" ORDER BY id ASC LIMIT 1");
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn list_quiz_submissions_for_users(
+    pool: &PgPool,
+    quiz_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<QuizSubmissionRow>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {QS_COLS} FROM public.quiz_submissions \
+         WHERE quiz_id = $1 AND user_id = ANY($2) ORDER BY id ASC"
+    );
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .bind(user_ids)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn list_outstanding_quiz_submissions(
+    pool: &PgPool,
+    quiz_id: i64,
+    now: NaiveDateTime,
+) -> Result<Vec<QuizSubmissionRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {QS_COLS} FROM public.quiz_submissions \
+         WHERE quiz_id = $1 \
+           AND ((workflow_state = 'untaken' AND end_at < $2) \
+             OR (workflow_state = 'completed' AND submission_data IS NOT NULL)) \
+         ORDER BY id ASC"
+    );
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .bind(now)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn quiz_has_student_submissions(
+    pool: &PgPool,
+    quiz_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.quiz_submissions \
+           WHERE quiz_id = $1 AND workflow_state <> 'settings_only' AND user_id IS NOT NULL \
+         )",
+    )
+    .bind(quiz_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+pub async fn quiz_ids_with_student_submissions(
+    pool: &PgPool,
+    quiz_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if quiz_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT quiz_id FROM public.quiz_submissions \
+         WHERE quiz_id = ANY($1) AND workflow_state <> 'settings_only' AND user_id IS NOT NULL",
+    )
+    .bind(quiz_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn update_quiz_submission_data(
+    pool: &PgPool,
+    id: i64,
+    user_id: Option<i64>,
+    submission_data_yaml: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quiz_submissions \
+         SET user_id = $2, submission_data = $3 \
+         WHERE id = $1 AND workflow_state NOT IN ('complete', 'pending_review')",
+    )
+    .bind(id)
+    .bind(user_id)
+    .bind(submission_data_yaml)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_quiz_extension_submission(
+    pool: &PgPool,
+    quiz_id: i64,
+    user_id: i64,
+    quiz_points_possible: Option<f64>,
+    root_account_id: Option<i64>,
+    validation_token: &str,
+    extra_attempts: Option<i32>,
+    extra_time: Option<i32>,
+    manually_unlocked: Option<bool>,
+    end_at: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> Result<QuizSubmissionRow, sqlx::Error> {
+    if let Some(existing) = find_quiz_submission_for_user(pool, quiz_id, user_id, false).await? {
+        let sql = format!(
+            "UPDATE public.quiz_submissions \
+             SET extra_attempts = $2, extra_time = $3, manually_unlocked = $4, \
+                 end_at = $5, quiz_points_possible = $6, updated_at = $7 \
+             WHERE id = $1 \
+             RETURNING {QS_COLS}"
+        );
+        return sqlx::query_as(&sql)
+            .bind(existing.id)
+            .bind(extra_attempts)
+            .bind(extra_time)
+            .bind(manually_unlocked)
+            .bind(end_at)
+            .bind(quiz_points_possible)
+            .bind(now)
+            .fetch_one(pool)
+            .await;
+    }
+
+    let sql = format!(
+        "INSERT INTO public.quiz_submissions \
+         (quiz_id, user_id, workflow_state, extra_attempts, extra_time, manually_unlocked, \
+          end_at, quiz_points_possible, validation_token, root_account_id, created_at, updated_at) \
+         VALUES ($1, $2, 'settings_only', $3, $4, $5, $6, $7, $8, $9, $10, $10) \
+         RETURNING {QS_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .bind(user_id)
+        .bind(extra_attempts)
+        .bind(extra_time)
+        .bind(manually_unlocked)
+        .bind(end_at)
+        .bind(quiz_points_possible)
+        .bind(validation_token)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+/// Row from `public.quiz_submission_events`.
+#[derive(Debug, Clone, FromRow)]
+pub struct QuizSubmissionEventRow {
+    pub id: i64,
+    pub attempt: i32,
+    pub event_type: String,
+    pub quiz_submission_id: i64,
+    pub event_data: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub client_timestamp: Option<NaiveDateTime>,
+    pub root_account_id: Option<i64>,
+}
+
+pub async fn insert_quiz_submission_event(
+    pool: &PgPool,
+    quiz_submission_id: i64,
+    attempt: i32,
+    event_type: &str,
+    event_data: Option<&str>,
+    client_timestamp: Option<NaiveDateTime>,
+    root_account_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    use chrono::Datelike as _;
+    let part = format!("public.quiz_submission_events_{}_{}", now.year(), now.month());
+    let has_part: bool = sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
+        .bind(&part)
+        .fetch_one(pool)
+        .await?;
+    let table = if has_part {
+        part.as_str()
+    } else {
+        "public.quiz_submission_events"
+    };
+    let sql = format!(
+        "INSERT INTO {table} \
+         (quiz_submission_id, attempt, event_type, event_data, client_timestamp, root_account_id, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7) \
+         RETURNING id"
+    );
+    let id: i64 = sqlx::query_scalar(&sql)
+        .bind(quiz_submission_id)
+        .bind(attempt)
+        .bind(event_type)
+        .bind(event_data)
+        .bind(client_timestamp)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await?;
+    Ok(id)
+}
+
+pub async fn list_quiz_submission_events(
+    pool: &PgPool,
+    quiz_submission_id: i64,
+    attempt: i32,
+    started_at: NaiveDateTime,
+) -> Result<Vec<QuizSubmissionEventRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, attempt, event_type, quiz_submission_id, event_data, \
+                created_at, client_timestamp, root_account_id \
+         FROM public.quiz_submission_events \
+         WHERE quiz_submission_id = $1 AND attempt = $2 AND created_at > $3 \
+         ORDER BY created_at ASC",
+    )
+    .bind(quiz_submission_id)
+    .bind(attempt)
+    .bind(started_at)
+    .fetch_all(pool)
+    .await
+}
+
+/// Row from `public.quiz_statistics`.
+#[derive(Debug, Clone, FromRow)]
+pub struct QuizStatisticsRow {
+    pub id: i64,
+    pub quiz_id: Option<i64>,
+    pub includes_all_versions: Option<bool>,
+    pub anonymous: Option<bool>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub report_type: Option<String>,
+    pub includes_sis_ids: Option<bool>,
+}
+
+pub async fn find_quiz_statistics_by_id(
+    pool: &PgPool,
+    quiz_id: i64,
+    stats_id: i64,
+) -> Result<Option<QuizStatisticsRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, quiz_id, includes_all_versions, anonymous, created_at, updated_at, \
+                report_type, includes_sis_ids \
+         FROM public.quiz_statistics \
+         WHERE id = $1 AND quiz_id = $2",
+    )
+    .bind(stats_id)
+    .bind(quiz_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Latest `versions` row number for a `versionable_type` + `versionable_id`.
+pub async fn version_number(
+    pool: &PgPool,
+    versionable_type: &str,
+    versionable_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let n: Option<i64> = sqlx::query_scalar(
+        "SELECT MAX(number) FROM public.versions \
+         WHERE versionable_type = $1 AND versionable_id = $2",
+    )
+    .bind(versionable_type)
+    .bind(versionable_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(n.unwrap_or(0))
+}
+
+pub async fn version_numbers_batch(
+    pool: &PgPool,
+    versionable_type: &str,
+    ids: &[i64],
+) -> Result<HashMap<i64, i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT versionable_id, COALESCE(MAX(number), 0) \
+         FROM public.versions \
+         WHERE versionable_type = $1 AND versionable_id = ANY($2) \
+         GROUP BY versionable_id",
+    )
+    .bind(versionable_type)
+    .bind(ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Active section count in a course (`Course#active_section_count`).
+pub async fn course_active_section_count(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.course_sections \
+         WHERE course_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(cnt)
+}
+
+/// Minimal linked assignment metadata needed by `QuizSerializer` & `Quiz#set_policy`.
+#[derive(Debug, Clone, FromRow)]
+pub struct QuizAssignmentMeta {
+    pub id: i64,
+    pub workflow_state: String,
+    pub points_possible: Option<f64>,
+    pub important_dates: bool,
+    pub post_to_sis: Option<bool>,
+    pub anonymous_grading: Option<bool>,
+    pub moderated_grading: bool,
+    pub final_grader_id: Option<i64>,
+    pub grader_count: i32,
+    pub assignment_group_id: Option<i64>,
+    pub group_category_id: Option<i64>,
+}
+
+pub async fn quiz_assignments_meta(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<HashMap<i64, QuizAssignmentMeta>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<QuizAssignmentMeta> = sqlx::query_as(
+        "SELECT id, workflow_state, points_possible, important_dates, post_to_sis, \
+                anonymous_grading, moderated_grading, final_grader_id, grader_count, \
+                assignment_group_id, group_category_id \
+         FROM public.assignments WHERE id = ANY($1)",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().map(|r| (r.id, r)).collect())
+}
+
+/// Whether an assignment has student submissions that prevent unpublishing (`Assignment#can_unpublish?`).
+pub async fn assignment_ids_with_submissions(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT s.assignment_id \
+         FROM public.submissions s \
+         WHERE s.assignment_id = ANY($1) \
+           AND (s.workflow_state <> 'unsubmitted' OR s.score IS NOT NULL OR s.grade IS NOT NULL)",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Whether `user_id` has an excused submission on `assignment_id`.
+pub async fn submission_excused_for_student(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let excused: Option<bool> = sqlx::query_scalar(
+        "SELECT excused FROM public.submissions \
+         WHERE assignment_id = $1 AND user_id = $2 LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(excused.unwrap_or(false))
+}
+
+/// Whether `submission_id` is excused.
+pub async fn submission_is_excused(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let excused: Option<bool> = sqlx::query_scalar(
+        "SELECT excused FROM public.submissions WHERE id = $1",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(excused.unwrap_or(false))
+}
+
+/// Whether `observer_id` has an active observer enrollment in `course_id` for `student_id`.
+pub async fn has_active_observer_enrollment(
+    pool: &PgPool,
+    course_id: i64,
+    observer_id: i64,
+    student_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.enrollments \
+           WHERE course_id = $1 AND type = 'ObserverEnrollment' \
+             AND user_id = $2 AND associated_user_id = $3 \
+             AND workflow_state = 'active' \
+         )",
+    )
+    .bind(course_id)
+    .bind(observer_id)
+    .bind(student_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Account row for `Quiz#available_ip_filters` (account chain id, name, parent_account_id, settings).
+#[derive(Debug, Clone, FromRow)]
+pub struct AccountIpFilterRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub parent_account_id: Option<i64>,
+    pub settings: Option<String>,
+}
+
+/// Walk `context.account.account_chain` from `account_id` up to root.
+pub async fn account_chain_for_ip_filters(
+    pool: &PgPool,
+    start_account_id: i64,
+) -> Result<Vec<AccountIpFilterRow>, sqlx::Error> {
+    let mut chain = Vec::new();
+    let mut cur = Some(start_account_id);
+    let mut seen = HashSet::new();
+    while let Some(id) = cur {
+        if !seen.insert(id) {
+            break;
+        }
+        let row: Option<AccountIpFilterRow> = sqlx::query_as(
+            "SELECT id, name, parent_account_id, settings FROM public.accounts WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(pool)
+        .await?;
+        let Some(r) = row else { break };
+        cur = r.parent_account_id;
+        chain.push(r);
+    }
+    Ok(chain)
+}
+
+/// Minimal `AssignmentOverride` row for quizzes and new quizzes.
+#[derive(Debug, Clone, FromRow)]
+pub struct QuizOverrideRow {
+    pub id: i64,
+    pub assignment_id: Option<i64>,
+    pub quiz_id: Option<i64>,
+    pub set_type: String,
+    pub set_id: Option<i64>,
+    pub title: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub due_at_overridden: bool,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub unlock_at_overridden: bool,
+    pub lock_at: Option<NaiveDateTime>,
+    pub lock_at_overridden: bool,
+    pub workflow_state: String,
+    pub unassign_item: bool,
+    pub context_module_id: Option<i64>,
+}
+
+pub async fn active_overrides_for_quizzes(
+    pool: &PgPool,
+    quiz_ids: &[i64],
+    assignment_ids: &[i64],
+) -> Result<Vec<QuizOverrideRow>, sqlx::Error> {
+    if quiz_ids.is_empty() && assignment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_id, quiz_id, set_type, set_id, title, \
+                due_at, due_at_overridden, unlock_at, unlock_at_overridden, \
+                lock_at, lock_at_overridden, workflow_state, unassign_item, context_module_id \
+         FROM public.assignment_overrides \
+         WHERE workflow_state = 'active' \
+           AND (quiz_id = ANY($1) OR assignment_id = ANY($2)) \
+         ORDER BY id ASC",
+    )
+    .bind(quiz_ids)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Student override links (`assignment_override_students`) for a set of override IDs.
+pub async fn override_student_ids(
+    pool: &PgPool,
+    override_ids: &[i64],
+) -> Result<HashMap<i64, Vec<i64>>, sqlx::Error> {
+    if override_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT assignment_override_id, user_id \
+         FROM public.assignment_override_students \
+         WHERE assignment_override_id = ANY($1) AND workflow_state = 'active'",
+    )
+    .bind(override_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for (oid, uid) in rows {
+        map.entry(oid).or_default().push(uid);
+    }
+    Ok(map)
+}
+
+/// Course sections for a user in a course (non-deleted/non-rejected/non-inactive student enrollments).
+pub async fn user_student_section_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT course_section_id FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+           AND course_section_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Visible student IDs in a course for `QuizSubmissionsApiController#index` & `QuizUserFinder`.
+pub async fn course_student_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+    limit_section_ids: Option<&[i64]>,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if let Some(secs) = limit_section_ids {
+        sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM public.enrollments \
+             WHERE course_id = $1 \
+               AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+               AND workflow_state IN ('active', 'completed', 'invited', 'creation_pending') \
+               AND course_section_id = ANY($2) \
+             ORDER BY user_id ASC",
+        )
+        .bind(course_id)
+        .bind(secs)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT user_id FROM public.enrollments \
+             WHERE course_id = $1 \
+               AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+               AND workflow_state IN ('active', 'completed', 'invited', 'creation_pending') \
+             ORDER BY user_id ASC",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+/// Check if course has a blueprint/master course template or child subscription.
+pub async fn course_has_master_course(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.master_courses_master_templates \
+           WHERE course_id = $1 AND workflow_state = 'active' \
+         ) OR EXISTS( \
+           SELECT 1 FROM public.master_courses_child_subscriptions \
+           WHERE child_course_id = $1 AND workflow_state = 'active' \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Check whether a quiz is a module item (`context_module_tags.present?`).
+pub async fn quiz_ids_in_modules(
+    pool: &PgPool,
+    course_id: i64,
+    quiz_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if quiz_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT ct.content_id \
+         FROM public.content_tags ct \
+         JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+         WHERE ct.context_id = $1 AND ct.context_type = 'Course' \
+           AND ct.tag_type = 'context_module' \
+           AND ct.content_type = 'Quizzes::Quiz' \
+           AND ct.content_id = ANY($2) \
+           AND ct.workflow_state <> 'deleted' \
+           AND cm.workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(quiz_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// Whether the course has `enable_course_paces` enabled.
+pub async fn course_enable_paces(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    let val: Option<bool> = sqlx::query_scalar(
+        "SELECT enable_course_paces FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten();
+    Ok(val.unwrap_or(false))
+}
+
+/// Check if a course has `quiz_lti` assignments (for `new_quizzes/assignment_overrides` and `all_quizzes`).
+#[derive(Debug, Clone, FromRow)]
+pub struct NewQuizAssignmentRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub workflow_state: String,
+    pub points_possible: Option<f64>,
+    pub assignment_group_id: Option<i64>,
+    pub migration_id: Option<String>,
+    pub only_visible_to_overrides: bool,
+    pub post_to_sis: Option<bool>,
+    pub allowed_attempts: Option<i32>,
+    pub duplicate_of_id: Option<i64>,
+    pub migrate_from_id: Option<i64>,
+    pub settings: Option<String>,
+}
+
+pub async fn list_course_new_quiz_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    only_published: bool,
+    search_term: Option<&str>,
+    ids: Option<&[i64]>,
+) -> Result<Vec<NewQuizAssignmentRow>, sqlx::Error> {
+    let mut sql = String::from(
+        "SELECT id, context_id, title, description, due_at, lock_at, unlock_at, \
+                workflow_state, points_possible, assignment_group_id, migration_id, \
+                only_visible_to_overrides, post_to_sis, allowed_attempts, \
+                duplicate_of_id, migrate_from_id, settings \
+         FROM public.assignments \
+         WHERE context_id = $1 AND context_type = 'Course' \
+           AND workflow_state <> 'deleted' \
+           AND submission_types = 'external_tool' \
+           AND quiz_lti = true",
+    );
+    if only_published {
+        sql.push_str(" AND workflow_state = 'published'");
+    }
+    if search_term.is_some() {
+        sql.push_str(" AND LOWER(COALESCE(title, '')) LIKE $2");
+    }
+    if ids.is_some() {
+        let param_idx = if search_term.is_some() { 3 } else { 2 };
+        sql.push_str(&format!(" AND id = ANY(${param_idx})"));
+    }
+    sql.push_str(" ORDER BY id ASC");
+
+    let mut q = sqlx::query_as::<_, NewQuizAssignmentRow>(&sql).bind(course_id);
+    if let Some(term) = search_term {
+        let escaped = escape_like(&term.to_lowercase());
+        q = q.bind(format!("%{escaped}%"));
+    }
+    if let Some(id_list) = ids {
+        q = q.bind(id_list);
+    }
+    q.fetch_all(pool).await
+}
+
+/// Find a non-deleted question bank by ID (for quiz_groups#create).
+pub async fn find_active_question_bank(
+    pool: &PgPool,
+    bank_id: i64,
+) -> Result<Option<(i64, Option<i64>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, context_type FROM public.assessment_question_banks \
+         WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(bank_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Check if any grading periods exist for this course (to guard closed grading period checks).
+pub async fn course_has_grading_periods(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.grading_periods gp \
+           JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id \
+           WHERE gp.workflow_state <> 'deleted' AND gpg.workflow_state <> 'deleted' \
+             AND (gpg.course_id = $1 OR gpg.id = ( \
+               SELECT et.grading_period_group_id FROM public.courses c \
+               JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id \
+               WHERE c.id = $1 \
+             )) \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+pub async fn course_tab_configuration(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let val: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT tab_configuration FROM public.courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(val.flatten())
+}
+
+pub async fn user_admin_section_limits(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<(bool, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT COALESCE(limit_privileges_to_course_section, false), course_section_id \
+         FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn latest_completed_submission_updated_at(
+    pool: &PgPool,
+    quiz_id: i64,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    let ts: Option<Option<NaiveDateTime>> = sqlx::query_scalar(
+        "SELECT updated_at FROM public.quiz_submissions \
+         WHERE quiz_id = $1 AND workflow_state IN ('complete', 'pending_review') \
+         ORDER BY updated_at DESC NULLS LAST LIMIT 1",
+    )
+    .bind(quiz_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(ts.flatten())
+}
+
+pub async fn find_current_quiz_statistics(
+    pool: &PgPool,
+    quiz_id: i64,
+    report_type: &str,
+    includes_all_versions: bool,
+    includes_sis_ids: bool,
+    anonymous: bool,
+) -> Result<Option<QuizStatisticsRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, quiz_id, includes_all_versions, anonymous, created_at, updated_at, \
+                report_type, includes_sis_ids \
+         FROM public.quiz_statistics \
+         WHERE quiz_id = $1 AND report_type = $2 \
+           AND COALESCE(includes_all_versions, false) = $3 \
+           AND COALESCE(includes_sis_ids, false) = $4 \
+           AND COALESCE(anonymous, false) = $5 \
+         ORDER BY id DESC LIMIT 1",
+    )
+    .bind(quiz_id)
+    .bind(report_type)
+    .bind(includes_all_versions)
+    .bind(includes_sis_ids)
+    .bind(anonymous)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn insert_quiz_statistics(
+    pool: &PgPool,
+    quiz_id: i64,
+    report_type: &str,
+    includes_all_versions: bool,
+    includes_sis_ids: bool,
+    anonymous: bool,
+    now: NaiveDateTime,
+) -> Result<QuizStatisticsRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.quiz_statistics \
+           (quiz_id, report_type, includes_all_versions, includes_sis_ids, anonymous, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $6) \
+         RETURNING id, quiz_id, includes_all_versions, anonymous, created_at, updated_at, \
+                   report_type, includes_sis_ids",
+    )
+    .bind(quiz_id)
+    .bind(report_type)
+    .bind(includes_all_versions)
+    .bind(includes_sis_ids)
+    .bind(anonymous)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn find_quiz_statistics_attachment_id(
+    pool: &PgPool,
+    stats_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.attachments \
+         WHERE context_type = 'Quizzes::QuizStatistics' AND context_id = $1 \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(stats_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn set_progress_completion_zero(
+    pool: &PgPool,
+    progress_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.progresses SET completion = 0.0 WHERE id = $1")
+        .bind(progress_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn delete_progress_and_strand_jobs(
+    pool: &PgPool,
+    progress_id: i64,
+    strand: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.progresses WHERE id = $1")
+        .bind(progress_id)
+        .execute(pool)
+        .await?;
+    sqlx::query("DELETE FROM public.delayed_jobs WHERE strand = $1")
+        .bind(strand)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn get_setting_i64(
+    pool: &PgPool,
+    name: &str,
+    default: i64,
+) -> Result<i64, sqlx::Error> {
+    let val: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT value FROM public.settings WHERE name = $1 ORDER BY id DESC LIMIT 1",
+    )
+    .bind(name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(val
+        .flatten()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .unwrap_or(default))
+}
+
+pub async fn count_active_quiz_questions(
+    pool: &PgPool,
+    quiz_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.quiz_questions \
+         WHERE quiz_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(quiz_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn count_quiz_submissions(pool: &PgPool, quiz_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM public.quiz_submissions WHERE quiz_id = $1")
+        .bind(quiz_id)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn course_has_outstanding_quiz_submissions(
+    pool: &PgPool,
+    course_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.quiz_submissions qs \
+           JOIN public.quizzes q ON q.id = qs.quiz_id \
+           WHERE q.context_id = $1 AND q.context_type = 'Course' \
+             AND qs.workflow_state = 'untaken' \
+             AND qs.end_at IS NOT NULL AND qs.end_at < $2 \
+         )",
+    )
+    .bind(course_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn quiz_lti_tool_url(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+) -> Result<Option<String>, sqlx::Error> {
+    let url: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT url FROM public.context_external_tools \
+         WHERE workflow_state <> 'deleted' \
+           AND ((context_type = 'Course' AND context_id = $1) \
+                OR (context_type = 'Account' AND context_id = ANY($2))) \
+           AND (tool_id = 'Quizzes 2' OR settings LIKE '%quiz_lti%') \
+         ORDER BY CASE WHEN context_type = 'Course' THEN 0 ELSE 1 END, id ASC \
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_optional(pool)
+    .await?;
+    Ok(url.flatten())
+}
+
+pub async fn has_post_grades_lti_tool(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.context_external_tools \
+           WHERE workflow_state <> 'deleted' \
+             AND ((context_type = 'Course' AND context_id = $1) \
+                  OR (context_type = 'Account' AND context_id = ANY($2))) \
+             AND settings LIKE '%post_grades%' \
+         )",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn insert_draft_quiz(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.quizzes \
+           (title, context_id, context_type, root_account_id, quiz_type, \
+            workflow_state, scoring_policy, allowed_attempts, show_correct_answers, \
+            shuffle_answers, one_question_at_a_time, cant_go_back, anonymous_submissions, \
+            require_lockdown_browser, require_lockdown_browser_for_results, \
+            require_lockdown_browser_monitor, one_time_results, only_visible_to_overrides, \
+            created_at, updated_at) \
+         VALUES ($1, $2, 'Course', $3, 'assignment', \
+                 'unpublished', 'keep_highest', 1, true, \
+                 false, false, false, false, \
+                 false, false, false, false, false, \
+                 $4, $4) \
+         RETURNING id",
+    )
+    .bind(title)
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn log_asset_user_access(
+    pool: &PgPool,
+    user_id: i64,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    asset_code: &str,
+    asset_category: &str,
+    asset_group_code: &str,
+    display_name: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<(i64, Option<f64>)> = sqlx::query_as(
+        "SELECT id, view_score FROM public.asset_user_accesses \
+         WHERE user_id = $1 AND context_id = $2 AND context_type = $3 AND asset_code = $4 \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(context_id)
+    .bind(context_type)
+    .bind(asset_code)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some((id, view_score)) = existing {
+        sqlx::query(
+            "UPDATE public.asset_user_accesses \
+             SET view_score = $2, last_access = $3, updated_at = $3 \
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(view_score.unwrap_or(0.0) + 1.0)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+    } else {
+        sqlx::query(
+            "INSERT INTO public.asset_user_accesses \
+             (asset_code, asset_group_code, user_id, context_id, context_type, \
+              last_access, created_at, updated_at, asset_category, view_score, \
+              action_level, display_name, root_account_id) \
+             VALUES ($1, $2, $3, $4, $5, $6, $6, $6, $7, 1.0, 'view', $8, $9)",
+        )
+        .bind(asset_code)
+        .bind(asset_group_code)
+        .bind(user_id)
+        .bind(context_id)
+        .bind(context_type)
+        .bind(now)
+        .bind(asset_category)
+        .bind(display_name)
+        .bind(root_account_id)
+        .execute(pool)
+        .await
+        .map(drop)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_quiz_simple_fields(
+    pool: &PgPool,
+    quiz_id: i64,
+    title: Option<&str>,
+    description: Option<&str>,
+    time_limit: Option<i32>,
+    disable_timer_autosubmission: bool,
+    shuffle_answers: bool,
+    hide_results: Option<&str>,
+    show_correct_answers: bool,
+    show_correct_answers_last_attempt: bool,
+    show_correct_answers_at: Option<NaiveDateTime>,
+    hide_correct_answers_at: Option<NaiveDateTime>,
+    allowed_attempts: Option<i32>,
+    scoring_policy: Option<&str>,
+    one_question_at_a_time: bool,
+    cant_go_back: bool,
+    access_code: Option<&str>,
+    ip_filter: Option<&str>,
+    one_time_results: bool,
+    only_visible_to_overrides: bool,
+    anonymous_submissions: bool,
+    require_lockdown_browser: bool,
+    require_lockdown_browser_for_results: bool,
+    require_lockdown_browser_monitor: bool,
+    lockdown_browser_monitor_data: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quizzes SET \
+           title = $2, description = $3, time_limit = $4, \
+           disable_timer_autosubmission = $5, shuffle_answers = $6, \
+           hide_results = $7, show_correct_answers = $8, \
+           show_correct_answers_last_attempt = $9, \
+           show_correct_answers_at = $10, hide_correct_answers_at = $11, \
+           allowed_attempts = $12, scoring_policy = $13, \
+           one_question_at_a_time = $14, cant_go_back = $15, \
+           access_code = $16, ip_filter = $17, one_time_results = $18, \
+           only_visible_to_overrides = $19, anonymous_submissions = $20, \
+           require_lockdown_browser = $21, \
+           require_lockdown_browser_for_results = $22, \
+           require_lockdown_browser_monitor = $23, \
+           lockdown_browser_monitor_data = $24, \
+           updated_at = $25 \
+         WHERE id = $1",
+    )
+    .bind(quiz_id)
+    .bind(title)
+    .bind(description)
+    .bind(time_limit)
+    .bind(disable_timer_autosubmission)
+    .bind(shuffle_answers)
+    .bind(hide_results)
+    .bind(show_correct_answers)
+    .bind(show_correct_answers_last_attempt)
+    .bind(show_correct_answers_at)
+    .bind(hide_correct_answers_at)
+    .bind(allowed_attempts)
+    .bind(scoring_policy)
+    .bind(one_question_at_a_time)
+    .bind(cant_go_back)
+    .bind(access_code)
+    .bind(ip_filter)
+    .bind(one_time_results)
+    .bind(only_visible_to_overrides)
+    .bind(anonymous_submissions)
+    .bind(require_lockdown_browser)
+    .bind(require_lockdown_browser_for_results)
+    .bind(require_lockdown_browser_monitor)
+    .bind(lockdown_browser_monitor_data)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    let yaml = format!("---\nid: {quiz_id}\n");
+    let _ = insert_quiz_version(pool, quiz_id, &yaml, now).await;
+    Ok(())
+}

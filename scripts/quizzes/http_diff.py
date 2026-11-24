@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""HTTP parity + security negative gate for the `quizzes` route group.
+Usage: http_diff.py RAILS_URL RUST_URL FIXTURES_JSON"""
+import datetime, json, re, sys, urllib.error, urllib.request
+
+rails, rust = sys.argv[1], sys.argv[2]
+fx = json.load(sys.stdin if sys.argv[3] == "-" else open(sys.argv[3]))
+
+NOW = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate", "location"]
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect())
+
+
+def send(base, method, path, pseudonym=None, accept="application/json", json_body=None, xhr=False):
+    h = {
+        "Host": "www.example.com",
+        "X-Canvas-Test-Reset": "1",
+        "X-Canvas-Test-Now": NOW,
+        "X-Canvas-Test-Time-Frozen": "1",
+        "Accept": accept,
+    }
+    if pseudonym is not None:
+        h["X-Canvas-Test-Pseudonym"] = str(pseudonym)
+    if xhr:
+        h["X-Requested-With"] = "XMLHttpRequest"
+    data = None
+    if json_body is not None:
+        data = json.dumps(json_body).encode("utf-8")
+        h["Content-Type"] = "application/json"
+    req = urllib.request.Request(base + path, data=data, headers=h, method=method)
+    try:
+        r = OPENER.open(req)
+        return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read()
+
+
+def norm_json(val, strip_ids=False):
+    if isinstance(val, list):
+        return [norm_json(x, strip_ids) for x in val]
+    if isinstance(val, dict):
+        out = {}
+        for k, v in val.items():
+            if strip_ids and k in ("id", "quiz_id", "quiz_submission_id", "course_id", "assessment_question_id", "asset_string", "created_at", "updated_at", "url", "progress_url", "html_url", "mobile_url", "preview_url", "speed_grader_url", "message_students_url", "quiz_reports_url", "quiz_statistics_url", "quiz_submission_versions_html_url", "validation_token", "client_timestamp", "end_at", "started_at", "time_left"):
+                out[k] = "<NORM>"
+            else:
+                out[k] = norm_json(v, strip_ids)
+        return out
+    return val
+
+
+def compare_resp(label, a, b, strip_ids=False, html=False):
+    problems = []
+    if a[0] != b[0]:
+        problems.append(f"status rails={a[0]} rust={b[0]}")
+    if html:
+        ct_a = (a[1].get("content-type") or "").split(";")[0]
+        ct_b = (b[1].get("content-type") or "").split(";")[0]
+        if ct_a != ct_b:
+            problems.append(f"content-type rails={ct_a!r} rust={ct_b!r}")
+        if a[0] == 200:
+            for marker in [b"ENV = ", b"QUIZZES", b"quizzes_index", b"with_item_groups"]:
+                if (marker in a[2]) != (marker in b[2]):
+                    problems.append(f"html marker {marker!r} mismatch")
+        elif a[0] in (301, 302, 303):
+            la = re.sub(r"/\d+", "/<ID>", a[1].get("location", ""))
+            lb = re.sub(r"/\d+", "/<ID>", b[1].get("location", ""))
+            if la != lb:
+                problems.append(f"location rails={la!r} rust={lb!r}")
+        return problems
+
+    for h in HEADERS:
+        va, vb = a[1].get(h), b[1].get(h)
+        if strip_ids and h in ("location", "link") and va and vb:
+            va = re.sub(r"\d+", "<N>", va)
+            vb = re.sub(r"\d+", "<N>", vb)
+        if va != vb:
+            problems.append(f"{h}: rails={va!r} rust={vb!r}")
+    if a[0] == 200 and ("etag" in a[1]) != ("etag" in b[1]):
+        problems.append(f"etag presence rails={'etag' in a[1]} rust={'etag' in b[1]}")
+    try:
+        ja = json.loads(a[2]) if a[2] else None
+        jb = json.loads(b[2]) if b[2] else None
+        na, nb = norm_json(ja, strip_ids), norm_json(jb, strip_ids)
+        if na != nb:
+            if isinstance(na, dict) and isinstance(nb, dict):
+                diffs = [f"{k}: rails={na.get(k)!r} rust={nb.get(k)!r}" for k in sorted(set(na) | set(nb)) if na.get(k) != nb.get(k)]
+                problems.append("json key diffs:\n  " + "\n  ".join(diffs[:10]))
+            else:
+                problems.append(
+                    f"json differs:\n  rails={json.dumps(na, sort_keys=True)[:600]}\n  rust ={json.dumps(nb, sort_keys=True)[:600]}"
+                )
+    except Exception:
+        if a[2] != b[2]:
+            problems.append(f"raw body differs:\n  rails={a[2][:400]!r}\n  rust ={b[2][:400]!r}")
+    return problems
+
+
+c = fx["course_id"]
+qp = fx["quiz_pub_id"]
+qd = fx["quiz_draft_id"]
+qs = fx["quiz_survey_id"]
+g1 = fx["group1_id"]
+qmc = fx["q_mc_id"]
+qnum = fx["q_num_id"]
+qs1 = fx["qs1_id"]
+qs2 = fx["qs2_id"]
+tp = fx["teacher_p"]
+s1p = fx["student1_p"]
+s2p = fx["student2_p"]
+op = fx["outsider_p"]
+
+cases = []
+
+# 1. Read parity across teacher, student1, student2, outsider, anon
+read_specs = [
+    ("overrides_classic_teacher", tp, f"/api/v1/courses/{c}/quizzes/assignment_overrides?quiz_assignment_overrides[][quiz_ids][]={qp}"),
+    ("overrides_classic_student1", s1p, f"/api/v1/courses/{c}/quizzes/assignment_overrides?quiz_assignment_overrides[][quiz_ids][]={qp}"),
+    ("overrides_classic_anon", None, f"/api/v1/courses/{c}/quizzes/assignment_overrides?quiz_assignment_overrides[][quiz_ids][]={qp}"),
+    ("overrides_nq_teacher", tp, f"/api/v1/courses/{c}/new_quizzes/assignment_overrides?quiz_assignment_overrides[][quiz_ids][]={qp}"),
+    ("all_quizzes_teacher", tp, f"/api/v1/courses/{c}/all_quizzes"),
+    ("all_quizzes_student1", s1p, f"/api/v1/courses/{c}/all_quizzes"),
+    ("quizzes_index_json_teacher", tp, f"/api/v1/courses/{c}/quizzes.json"),
+    ("quizzes_index_json_student1", s1p, f"/api/v1/courses/{c}/quizzes.json"),
+    ("quizzes_index_json_outsider", op, f"/api/v1/courses/{c}/quizzes.json"),
+    ("quizzes_show_pub_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}"),
+    ("quizzes_show_pub_student1", s1p, f"/api/v1/courses/{c}/quizzes/{qp}"),
+    ("quizzes_show_draft_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qd}"),
+    ("quizzes_show_draft_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qd}"),
+    ("ip_filters_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/ip_filters"),
+    ("ip_filters_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/ip_filters"),
+    ("groups_index_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/groups"),
+    ("groups_show_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/groups/{g1}"),
+    ("groups_show_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/groups/{g1}"),
+    ("questions_index_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/questions"),
+    ("questions_index_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/questions"),
+    ("questions_show_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/questions/{qmc}"),
+    ("questions_show_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/questions/{qmc}"),
+    ("submissions_index_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/submissions"),
+    ("submissions_index_student1", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submissions"),
+    ("submission_self_student1", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submission"),
+    ("submission_show_own_student1", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs1}"),
+    ("submission_show_other_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs2}"),
+    ("submission_show_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs2}"),
+    ("submission_time_student2", s2p, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs2}/time"),
+    ("submission_time_other_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs2}/time"),
+    ("events_index_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs1}/events"),
+    ("events_index_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs1}/events"),
+    ("sub_questions_index_student2_censored", s2p, f"/api/v1/quiz_submissions/{qs2}/questions"),
+    ("sub_questions_index_other_student1_refused", s1p, f"/api/v1/quiz_submissions/{qs2}/questions"),
+    ("sub_questions_formatted_answer", s2p, f"/api/v1/quiz_submissions/{qs2}/questions/{qnum}/formatted_answer?answer=3.14159"),
+    ("reports_index_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qs}/reports"),
+    ("reports_index_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qs}/reports"),
+    ("statistics_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/statistics"),
+    ("outstanding_index_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/outstanding_quiz_submissions"),
+    ("outstanding_index_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/outstanding_quiz_submissions"),
+    ("submission_users_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submission_users"),
+]
+
+passed = 0
+failed = []
+
+for label, who, path in read_specs:
+    ra = send(rails, "GET", path, pseudonym=who)
+    rb = send(rust, "GET", path, pseudonym=who)
+    probs = compare_resp(label, ra, rb)
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+# 2. Explicit security assertions on Rust responses
+sec_checks = [
+    ("SEC student1 refused quiz_questions index", send(rust, "GET", f"/api/v1/courses/{c}/quizzes/{qp}/questions", pseudonym=s1p), (401, 403)),
+    ("SEC student1 refused quiz_questions show", send(rust, "GET", f"/api/v1/courses/{c}/quizzes/{qp}/questions/{qmc}", pseudonym=s1p), (401, 403)),
+    ("SEC student1 refused student2 submission", send(rust, "GET", f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs2}", pseudonym=s1p), (401, 403)),
+    ("SEC student1 refused student2 submission questions", send(rust, "GET", f"/api/v1/quiz_submissions/{qs2}/questions", pseudonym=s1p), (401, 403)),
+    ("SEC student1 refused audit events", send(rust, "GET", f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs1}/events", pseudonym=s1p), (401, 403)),
+    ("SEC student1 refused ip_filters", send(rust, "GET", f"/api/v1/courses/{c}/quizzes/{qp}/ip_filters", pseudonym=s1p), (401, 403)),
+    ("SEC student1 refused draft quiz", send(rust, "GET", f"/api/v1/courses/{c}/quizzes/{qd}", pseudonym=s1p), (401, 403)),
+    ("SEC student1 refused quiz reports", send(rust, "GET", f"/api/v1/courses/{c}/quizzes/{qp}/reports", pseudonym=s1p), (401, 403)),
+    ("SEC student1 refused quiz statistics", send(rust, "GET", f"/api/v1/courses/{c}/quizzes/{qp}/statistics", pseudonym=s1p), (401, 403)),
+    ("SEC student1 refused extensions POST", send(rust, "POST", f"/api/v1/courses/{c}/quizzes/{qp}/extensions", pseudonym=s1p, json_body={"quiz_extensions": [{"user_id": fx["student1_id"], "extra_time": 10}]}), (401, 403)),
+    ("SEC student1 refused course_quiz_extensions POST", send(rust, "POST", f"/api/v1/courses/{c}/quiz_extensions", pseudonym=s1p, json_body={"quiz_extensions": [{"user_id": fx["student1_id"], "extra_time": 10}]}), (401, 403)),
+]
+for label, resp, allowed_codes in sec_checks:
+    if resp[0] not in allowed_codes:
+        failed.append((label, [f"expected {allowed_codes}, got {resp[0]} body={resp[2][:200]!r}"]))
+    else:
+        passed += 1
+
+# Verify student2's submission questions NEVER leak answer weights or secret comments
+sq2 = send(rust, "GET", f"/api/v1/quiz_submissions/{qs2}/questions", pseudonym=s2p)
+body_str = sq2[2].decode("utf-8", errors="replace")
+leaks = [tok for tok in ("Correct secret!", "Wrong secret!", "Yes Paris", '"weight"') if tok in body_str]
+if sq2[0] != 200 or leaks:
+    failed.append(("SEC student2 submission questions censoring", [f"status={sq2[0]} leaks={leaks}"]))
+else:
+    passed += 1
+
+# 3. HTML page parity: GET /courses/:c/quizzes
+for label, who in [("html_quizzes_index_teacher", tp), ("html_quizzes_index_student1", s1p)]:
+    ra = send(rails, "GET", f"/courses/{c}/quizzes", pseudonym=who, accept="text/html")
+    rb = send(rust, "GET", f"/courses/{c}/quizzes", pseudonym=who, accept="text/html")
+    probs = compare_resp(label, ra, rb, html=True)
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+# 4. Write parity on twin fixtures (Rails hits twin_rails, Rust hits twin_rust)
+tr, tu = fx["twin_rails"], fx["twin_rust"]
+write_specs = [
+    ("validate_access_code_ok", "POST", tp,
+     f"/api/v1/courses/{c}/quizzes/{qp}/validate_access_code",
+     f"/api/v1/courses/{c}/quizzes/{qp}/validate_access_code",
+     {"access_code": "secret123"}, False, False),
+    ("validate_access_code_wrong", "POST", tp,
+     f"/api/v1/courses/{c}/quizzes/{qp}/validate_access_code",
+     f"/api/v1/courses/{c}/quizzes/{qp}/validate_access_code",
+     {"access_code": "nope"}, False, False),
+    ("groups_create", "POST", tp,
+     f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/groups",
+     f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/groups",
+     {"quiz_groups": [{"name": "New Grp", "pick_count": 1, "question_points": 3}]}, True, False),
+    ("groups_update", "PUT", tp,
+     f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/groups/{tr['group_id']}",
+     f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/groups/{tu['group_id']}",
+     {"quiz_groups": [{"name": "Renamed Grp", "pick_count": 2, "question_points": 5}]}, True, False),
+    ("quiz_reorder", "POST", tp,
+     f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/reorder",
+     f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/reorder",
+     {"order": [{"id": tr["q2_id"], "type": "question"}, {"id": tr["q1_id"], "type": "question"}]}, True, False),
+    ("events_create", "POST", s1p,
+     f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/submissions/{tr['qs_id']}/events",
+     f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/submissions/{tu['qs_id']}/events",
+     {"quiz_submission_events": [{"event_type": "page_blurred", "event_data": {"x": 1}}]}, True, False),
+    ("sub_question_flag", "PUT", s1p,
+     f"/api/v1/quiz_submissions/{tr['qs_id']}/questions/{tr['q1_id']}/flag",
+     f"/api/v1/quiz_submissions/{tu['qs_id']}/questions/{tu['q1_id']}/flag",
+     {"attempt": 1, "validation_token": tr["qs_token"]}, True, False),
+    ("sub_question_unflag", "PUT", s1p,
+     f"/api/v1/quiz_submissions/{tr['qs_id']}/questions/{tr['q1_id']}/unflag",
+     f"/api/v1/quiz_submissions/{tu['qs_id']}/questions/{tu['q1_id']}/unflag",
+     {"attempt": 1, "validation_token": tr["qs_token"]}, True, False),
+    ("extensions_create", "POST", tp,
+     f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/extensions",
+     f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/extensions",
+     {"quiz_extensions": [{"user_id": fx["student1_id"], "extra_attempts": 1, "extra_time": 15}]}, True, False),
+    ("reports_create_bad_type", "POST", tp,
+     f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/reports",
+     f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/reports",
+     {"quiz_report": {"report_type": "bogus"}}, False, False),
+    ("quiz_update_simple", "PUT", tp,
+     f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}",
+     f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}",
+     {"quiz": {"title": "Updated Twin Title", "shuffle_answers": True, "access_code": "newcode"}}, True, False),
+    ("quiz_destroy", "DELETE", tp,
+     f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['q_del_id']}",
+     f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['q_del_id']}",
+     None, True, False),
+    ("quizzes_new_xhr", "POST", tp,
+     f"/courses/{tr['course_id']}/quizzes/new",
+     f"/courses/{tu['course_id']}/quizzes/new",
+     {"title": "Created Via XHR"}, True, True),
+]
+
+for label, method, who, p_rails, p_rust, body, strip, xhr in write_specs:
+    # Fix token/ids for Rust twin where needed
+    b_rails = body
+    b_rust = json.loads(json.dumps(body)) if body is not None else None
+    if label == "quiz_reorder":
+        b_rust = {"order": [{"id": tu["q2_id"], "type": "question"}, {"id": tu["q1_id"], "type": "question"}]}
+    elif label in ("sub_question_flag", "sub_question_unflag"):
+        b_rust["validation_token"] = tu["qs_token"]
+    ra = send(rails, method, p_rails, pseudonym=who, json_body=b_rails, xhr=xhr)
+    rb = send(rust, method, p_rust, pseudonym=who, json_body=b_rust, xhr=xhr)
+    probs = compare_resp(label, ra, rb, strip_ids=strip)
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+total = passed + len(failed)
+print(f"quizzes http_diff: {passed}/{total} identical")
+if failed:
+    for label, probs in failed:
+        print(f"FAIL {label}:")
+        for p in probs:
+            print(f"  - {p}")
+    sys.exit(1)

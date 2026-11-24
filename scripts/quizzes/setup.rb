@@ -1,0 +1,173 @@
+# frozen_string_literal: true
+# Seeds deterministic fixtures for the `quizzes` HTTP parity gate on canvas_test_$SLOT.
+
+account = Account.default
+account.settings[:ip_filters] = { "campus" => "127.0.0.1" }
+account.save!
+
+course = Course.create!(name: "Quizzes Parity Course", account:, workflow_state: "available")
+course.enable_feature!(:quiz_log_auditing)
+section_a = course.course_sections.create!(name: "Section A")
+section_b = course.course_sections.create!(name: "Section B")
+
+def make_user(account, name, email)
+  u = User.create!(name:, short_name: name, sortable_name: name)
+  p = u.pseudonyms.create!(unique_id: email, account:, password: "password123", password_confirmation: "password123")
+  [u, p]
+end
+
+teacher, teacher_p = make_user(account, "Quiz Teacher", "quiz_teacher_#{SecureRandom.hex(4)}@example.com")
+student1, student1_p = make_user(account, "Quiz Student One", "quiz_stu1_#{SecureRandom.hex(4)}@example.com")
+student2, student2_p = make_user(account, "Quiz Student Two", "quiz_stu2_#{SecureRandom.hex(4)}@example.com")
+outsider, outsider_p = make_user(account, "Quiz Outsider", "quiz_out_#{SecureRandom.hex(4)}@example.com")
+
+course.enroll_teacher(teacher, enrollment_state: "active")
+course.enroll_student(student1, enrollment_state: "active", section: section_a)
+course.enroll_student(student2, enrollment_state: "active", section: section_b)
+
+# Published graded quiz with groups, questions, overrides, submissions, events
+quiz_pub = course.quizzes.create!(
+  title: "Published Graded Quiz",
+  description: "<p>Welcome to the quiz</p>",
+  quiz_type: "assignment",
+  time_limit: 30,
+  allowed_attempts: 2,
+  scoring_policy: "keep_highest",
+  shuffle_answers: false,
+  show_correct_answers: true,
+  access_code: "secret123",
+  due_at: 2.days.from_now.change(usec: 0),
+  unlock_at: 1.day.ago.change(usec: 0),
+  lock_at: 3.days.from_now.change(usec: 0)
+)
+group1 = quiz_pub.quiz_groups.create!(name: "Group One", pick_count: 1, question_points: 2.0, position: 1)
+q_mc = quiz_pub.quiz_questions.create!(
+  position: 1,
+  quiz_group: group1,
+  question_data: {
+    question_name: "Capital of France",
+    question_type: "multiple_choice_question",
+    question_text: "<p>What is the capital of France?</p>",
+    points_possible: 2.0,
+    correct_comments: "Correct secret!",
+    incorrect_comments: "Wrong secret!",
+    answers: [
+      { id: 1001, text: "Paris", weight: 100, comments: "Yes Paris" },
+      { id: 1002, text: "Lyon", weight: 0, comments: "No Lyon" }
+    ]
+  }
+)
+q_num = quiz_pub.quiz_questions.create!(
+  position: 2,
+  question_data: {
+    question_name: "Pi approx",
+    question_type: "numerical_question",
+    question_text: "<p>Enter pi</p>",
+    points_possible: 1.0,
+    answers: [
+      { id: 2001, numerical_answer_type: "precision_answer", approximate: 3.14, precision: 3, weight: 100 }
+    ]
+  }
+)
+quiz_pub.publish!
+
+# Assignment override for section_a
+ov_sec = quiz_pub.assignment.assignment_overrides.create!(
+  set: section_a,
+  due_at: 4.days.from_now.change(usec: 0),
+  due_at_overridden: true
+)
+
+# Student1 completed submission + event
+qs1 = quiz_pub.generate_submission(student1)
+qs1.update_attribute(:workflow_state, "complete")
+qs1.update_columns(finished_at: Time.zone.now.change(usec: 0), score: 2.0, kept_score: 2.0, quiz_points_possible: 3.0)
+qs1.events.create!(attempt: qs1.attempt || 1, event_type: "session_started", event_data: { "user_agent" => "parity-test" }, created_at: Time.zone.now.change(usec: 0))
+
+# Student2 active untaken submission (for submission_questions censoring, flag/unflag, time, events)
+qs2 = quiz_pub.generate_submission(student2)
+
+# Unpublished draft quiz (students must be refused)
+quiz_draft = course.quizzes.create!(
+  title: "Draft Unpublished Quiz",
+  quiz_type: "practice_quiz"
+)
+
+# Survey quiz (for quizzes#index buckets + item_analysis generatable: false)
+quiz_survey = course.quizzes.create!(
+  title: "Course Survey",
+  quiz_type: "survey"
+)
+quiz_survey.publish!
+
+# Twin courses/quizzes for mutating parity tests (Rails vs Rust)
+def make_write_twin(account, teacher, student1, label)
+  c = Course.create!(name: "Quiz Write Twin #{label}", account:, workflow_state: "available")
+  c.enroll_teacher(teacher, enrollment_state: "active")
+  c.enroll_student(student1, enrollment_state: "active")
+  q = c.quizzes.create!(
+    title: "Twin Quiz #{label}",
+    quiz_type: "practice_quiz",
+    time_limit: 20,
+    allowed_attempts: 2
+  )
+  g = q.quiz_groups.create!(name: "Twin Group", pick_count: 1, question_points: 1.0, position: 1)
+  qq1 = q.quiz_questions.create!(
+    position: 1,
+    question_data: {
+      question_name: "Twin Q1",
+      question_type: "short_answer_question",
+      question_text: "<p>Say hi</p>",
+      points_possible: 1.0,
+      answers: [{ id: 3001, text: "hi", weight: 100 }]
+    }
+  )
+  qq2 = q.quiz_questions.create!(
+    position: 2,
+    question_data: {
+      question_name: "Twin Q2",
+      question_type: "essay_question",
+      question_text: "<p>Write</p>",
+      points_possible: 1.0
+    }
+  )
+  q.publish!
+  qs = q.generate_submission(student1)
+  q_del = c.quizzes.create!(title: "Disposable Quiz", quiz_type: "practice_quiz")
+  {
+    course_id: c.id,
+    quiz_id: q.id,
+    group_id: g.id,
+    q1_id: qq1.id,
+    q2_id: qq2.id,
+    qs_id: qs.id,
+    qs_token: qs.validation_token,
+    q_del_id: q_del.id
+  }
+end
+
+twin_rails = make_write_twin(account, teacher, student1, "Rails")
+twin_rust = make_write_twin(account, teacher, student1, "Rust")
+
+puts JSON.generate(
+  course_id: course.id,
+  quiz_pub_id: quiz_pub.id,
+  quiz_draft_id: quiz_draft.id,
+  quiz_survey_id: quiz_survey.id,
+  group1_id: group1.id,
+  q_mc_id: q_mc.id,
+  q_num_id: q_num.id,
+  ov_sec_id: ov_sec.id,
+  qs1_id: qs1.id,
+  qs2_id: qs2.id,
+  qs2_token: qs2.validation_token,
+  teacher_p: teacher_p.id,
+  teacher_id: teacher.id,
+  student1_p: student1_p.id,
+  student1_id: student1.id,
+  student2_p: student2_p.id,
+  student2_id: student2.id,
+  outsider_p: outsider_p.id,
+  twin_rails:,
+  twin_rust:
+)
