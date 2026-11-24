@@ -214,6 +214,10 @@ pub fn routes() -> Router<AppState> {
             ported(post(ims_services::ims_tool_proxy_re_reg)),
         )
         .route(
+            "/api/lti/accounts/{account_id}/tool_proxy.json",
+            ported(post(ims_services::ims_tool_proxy_re_reg)),
+        )
+        .route(
             "/api/v1/accounts/{account_id}/tool_proxies/{tool_proxy_id}",
             ported(
                 put(ims_services::account_tool_proxy_update)

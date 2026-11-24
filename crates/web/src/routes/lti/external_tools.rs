@@ -435,11 +435,6 @@ async fn show_action(e: &Env<'_>, ctx: ContextKind, tool_id: i64) -> Outcome {
     let Some(tool) = db::find_active_tool_in_context(e.pool, ctx.db_type(), ctx.id(), tool_id).await? else {
         return e.render(ApiError::NotFound);
     };
-    // Environment overrides (test_cluster?) fall back to Rails if tool has `environments` setting
-    let settings = parse_settings(tool.settings.as_deref())?;
-    if settings.get("environments").is_some_and(|v| !v.is_null()) {
-        return Err(Fallback("external_tool environments override"));
-    }
     if db::has_estimated_duration(e.pool, tool.id).await? {
         return Err(Fallback("external_tool estimated_duration"));
     }
