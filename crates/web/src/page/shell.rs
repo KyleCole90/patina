@@ -122,6 +122,8 @@ const KNOWN_PREFERENCES: &[&str] = &[
     "selected_calendar_contexts", "viewed_auto_subscribed_account_calendars",
     "account_calendar_events_seen", "enabled_account_calendars",
     "widget_dashboard_user_preference", "widget_dashboard_config",
+    "gradebook_version", "gradebook_settings", "gradebook_column_order",
+    "gradebook_column_size", "course_grades_assignment_order",
 ];
 
 /// `params` that switch layout modes the port doesn't render.

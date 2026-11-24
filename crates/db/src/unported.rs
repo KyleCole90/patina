@@ -34,11 +34,20 @@ pub async fn group_memberships(pool: &PgPool, user_id: i64) -> Result<bool, sqlx
 }
 
 /// `user_preference_values` rows, which `get_preference` reads for keys
-/// stored outside `users.preferences`.
+/// stored outside `users.preferences`. Gradebook preferences are read by
+/// the gradebook routes and do not affect the shared page layout shell.
 pub async fn user_preference_values(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
     exists(
         pool,
-        "SELECT EXISTS (SELECT 1 FROM public.user_preference_values WHERE user_id = $1)",
+        "SELECT EXISTS (
+            SELECT 1 FROM public.user_preference_values
+            WHERE user_id = $1
+              AND key NOT IN (
+                'gradebook_version', 'gradebook_settings',
+                'gradebook_column_order', 'gradebook_column_size',
+                'course_grades_assignment_order'
+              )
+        )",
         Some(user_id),
     )
     .await
