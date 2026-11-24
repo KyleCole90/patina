@@ -158,7 +158,7 @@ fn yaml_to_json(v: &Yaml) -> Result<Value, Fallback> {
     }
 }
 
-fn decode_rubric_data(raw: Option<&str>) -> Result<Value, Fallback> {
+pub(super) fn decode_rubric_data(raw: Option<&str>) -> Result<Value, Fallback> {
     match raw.filter(|s| !s.trim().is_empty()) {
         None => Ok(Value::Array(vec![])),
         Some(s) => {
@@ -712,10 +712,11 @@ async fn download_rubrics(call: Call, scope: ScopeKind, raw_ctx_id: String) -> O
     };
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = Perm::load(&call, scope_for_context(&ctx, me), &OutcomesRubricsScope::default()).await?;
-    if !perm
-        .context_grants_any(&ctx, me, &["read_rubrics", "manage_rubrics"])
-        .await?
-    {
+    let rights: &[&str] = match ctx.context_pair() {
+        Some(("Account", _)) => &["manage_rubrics"],
+        _ => &["read_rubrics", "manage_rubrics"],
+    };
+    if !perm.context_grants_any(&ctx, me, rights).await? {
         return Ok(unauthorized(&call));
     }
 

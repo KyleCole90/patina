@@ -42,11 +42,16 @@ def strip_volatile(env):
 
 s = setup
 c1, root, r1 = s["c1_id"], s["root_id"], s["rubric1_id"]
+oa, u1 = s["o_acct_id"], s["student1_id"]
 cases = [
     ("teacher", s["teacher_pid"], f"/courses/{c1}/outcomes"),
     ("student1", s["student1_pid"], f"/courses/{c1}/outcomes"),
     ("admin", s["admin_pid"], f"/courses/{c1}/outcomes"),
     ("outsider", s["outsider_pid"], f"/courses/{c1}/outcomes"),
+    ("teacher", s["teacher_pid"], f"/courses/{c1}/outcomes/{oa}"),
+    ("outsider", s["outsider_pid"], f"/courses/{c1}/outcomes/{oa}"),
+    ("teacher", s["teacher_pid"], f"/courses/{c1}/outcomes/users/{u1}"),
+    ("outsider", s["outsider_pid"], f"/courses/{c1}/outcomes/users/{u1}"),
     ("admin", s["admin_pid"], f"/accounts/{root}/outcomes"),
     ("outsider", s["outsider_pid"], f"/accounts/{root}/outcomes"),
     ("teacher", s["teacher_pid"], f"/courses/{c1}/rubrics"),

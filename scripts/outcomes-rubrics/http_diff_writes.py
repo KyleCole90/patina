@@ -33,12 +33,20 @@ def normalize(obj, id_map, parent_key=None):
         for k, v in obj.items():
             if k in ("created_at", "updated_at", "assessed_at"):
                 out[k] = "<TS>"
-            elif k == "id" and isinstance(v, (int, str)) and str(v).isdigit():
-                out[k] = id_map.setdefault((parent_key, str(v)), f"<{parent_key or 'ID'}{len(id_map)+1}>")
-            elif isinstance(v, str) and any(p in v for p in ("/outcome_groups/", "/outcomes/", "/live_assessments/")):
+            elif k in ("id", "rubric_id", "criterion_id", "outcome_import_id", "attachment_id") and (
+                isinstance(v, int) or (isinstance(v, str) and (v.isdigit() or re.fullmatch(r'\d+_\d+', v)))
+            ):
+                key_scope = (parent_key, k)
+                if key_scope not in id_map:
+                    id_map[key_scope] = {}
+                scope_map = id_map[key_scope]
+                out[k] = scope_map.setdefault(str(v), f"<{parent_key or 'root'}.{k}#{len(scope_map)+1}>")
+            elif isinstance(v, str) and any(p in v for p in ("/outcome_groups/", "/outcomes/", "/live_assessments/", "/progress/", "/outcome_imports/")):
                 s = re.sub(r'/outcome_groups/\d+', '/outcome_groups/<ID>', v)
                 s = re.sub(r'/outcomes/\d+', '/outcomes/<ID>', s)
                 s = re.sub(r'/live_assessments/\d+', '/live_assessments/<ID>', s)
+                s = re.sub(r'/progress/\d+', '/progress/<ID>', s)
+                s = re.sub(r'/outcome_imports/\d+', '/outcome_imports/<ID>', s)
                 out[k] = s
             else:
                 out[k] = normalize(v, id_map, k)
@@ -183,6 +191,102 @@ dl_body = json.dumps({"rubric_ids": [s["rubric1_id"]]})
 check("rubrics download_rubrics",
       req(rails, "POST", f"/api/v1/courses/{c1}/rubrics/download_rubrics", "teacher", dl_body),
       req(rust, "POST", f"/api/v1/courses/{c1}/rubrics/download_rubrics", "teacher", dl_body),
+      norm=False)
+
+# 9. outcomes_academic_benchmark_import_api#create
+ab_body = json.dumps({"guid": "test-guid"})
+check("academic_benchmark create",
+      req(rails, "POST", "/api/v1/global/outcomes_import", "site_admin", ab_body),
+      req(rust, "POST", "/api/v1/global/outcomes_import", "site_admin", ab_body),
+      norm=False)
+check("academic_benchmark create unauthorized",
+      req(rails, "POST", "/api/v1/global/outcomes_import", "outsider", ab_body),
+      req(rust, "POST", "/api/v1/global/outcomes_import", "outsider", ab_body),
+      norm=False)
+
+# 10. outcome_imports_api#create (raw CSV + unauthorized)
+csv_body = "vendor_guid,object_type,title\npg1,group,Parity CSV Group\n"
+check("outcome_imports account create raw csv",
+      req(rails, "POST", f"/api/v1/accounts/{root}/outcome_imports?import_type=instructure_csv", "admin", csv_body, "text/csv; charset=utf-8"),
+      req(rust, "POST", f"/api/v1/accounts/{root}/outcome_imports?import_type=instructure_csv", "admin", csv_body, "text/csv; charset=utf-8"))
+check("outcome_imports account create unauthorized",
+      req(rails, "POST", f"/api/v1/accounts/{root}/outcome_imports?import_type=instructure_csv", "outsider", csv_body, "text/csv; charset=utf-8"),
+      req(rust, "POST", f"/api/v1/accounts/{root}/outcome_imports?import_type=instructure_csv", "outsider", csv_body, "text/csv; charset=utf-8"),
+      norm=False)
+
+# 11. outcome_groups#import async=true (job enqueue)
+imp_async = json.dumps({"source_outcome_group_id": asub, "async": True})
+check("outcome_group import async",
+      req(rails, "POST", f"/api/v1/courses/{c1}/outcome_groups/{cr}/import", "teacher", imp_async),
+      req(rust, "POST", f"/api/v1/courses/{c1}/outcome_groups/{cr}/import", "teacher", imp_async))
+
+# 12. rubrics create, update, destroy & rubric_associations create
+rubric_create_body = json.dumps({
+    "rubric": {
+        "title": "Parity Rubric",
+        "free_form_criterion_comments": "0",
+        "criteria": {
+            "0": {
+                "description": "Quality",
+                "long_description": "Overall quality",
+                "points": 5,
+                "ratings": {
+                    "0": {"description": "Full", "points": 5},
+                    "1": {"description": "Zero", "points": 0},
+                },
+            }
+        },
+    },
+    "rubric_association": {
+        "association_type": "Course",
+        "association_id": c1,
+        "purpose": "bookmark",
+    },
+})
+check("rubrics create unauthorized",
+      req(rails, "POST", f"/api/v1/courses/{c1}/rubrics", "outsider", rubric_create_body),
+      req(rust, "POST", f"/api/v1/courses/{c1}/rubrics", "outsider", rubric_create_body),
+      norm=False)
+# Run Rails create->update->destroy before Rust so title deduplication sees identical DB state
+upd_body = json.dumps({
+    "rubric": {
+        "title": "Parity Rubric Edited",
+        "criteria": {
+            "0": {
+                "description": "Quality Edited",
+                "points": 10,
+                "ratings": {
+                    "0": {"description": "Full", "points": 10},
+                    "1": {"description": "None", "points": 0},
+                },
+            }
+        },
+    },
+})
+ra_create = req(rails, "POST", f"/api/v1/courses/{c1}/rubrics", "teacher", rubric_create_body)
+rr_id = json.loads(ra_create[2])["rubric"]["id"] if ra_create[0] == 200 else 0
+ra_update = req(rails, "PUT", f"/api/v1/courses/{c1}/rubrics/{rr_id}", "teacher", upd_body)
+ra_destroy = req(rails, "DELETE", f"/api/v1/courses/{c1}/rubrics/{rr_id}", "teacher")
+
+ru_create = req(rust, "POST", f"/api/v1/courses/{c1}/rubrics", "teacher", rubric_create_body)
+ur_id = json.loads(ru_create[2])["rubric"]["id"] if ru_create[0] == 200 else 0
+ru_update = req(rust, "PUT", f"/api/v1/courses/{c1}/rubrics/{ur_id}", "teacher", upd_body)
+ru_destroy = req(rust, "DELETE", f"/api/v1/courses/{c1}/rubrics/{ur_id}", "teacher")
+
+check("rubrics create", ra_create, ru_create)
+check("rubrics update", ra_update, ru_update)
+check("rubrics destroy", ra_destroy, ru_destroy)
+
+# 13. rubric_associations create (404 + unauthorized)
+ra_404 = json.dumps({"rubric_association": {"rubric_id": 9999999, "association_type": "Assignment", "association_id": s["a1_id"], "purpose": "grading"}})
+check("rubric_associations create 404",
+      req(rails, "POST", f"/api/v1/courses/{c1}/rubric_associations", "teacher", ra_404),
+      req(rust, "POST", f"/api/v1/courses/{c1}/rubric_associations", "teacher", ra_404),
+      norm=False)
+ra_unauth = json.dumps({"rubric_association": {"rubric_id": s["rubric1_id"], "association_type": "Assignment", "association_id": s["a1_id"], "purpose": "grading"}})
+check("rubric_associations create unauthorized",
+      req(rails, "POST", f"/api/v1/courses/{c1}/rubric_associations", "outsider", ra_unauth),
+      req(rust, "POST", f"/api/v1/courses/{c1}/rubric_associations", "outsider", ra_unauth),
       norm=False)
 
 print(f"{same} same, {diffs} differ (total {same + diffs})")

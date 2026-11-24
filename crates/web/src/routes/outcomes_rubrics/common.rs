@@ -308,6 +308,13 @@ impl<'a> Perm<'a> {
     pub async fn site_admin_feature_enabled(&self, flag: &str) -> Result<bool, Fallback> {
         self.account_feature_enabled(self.facts.site_admin.0, flag).await
     }
+
+    pub async fn user_feature_enabled(&self, user_id: i64, flag: &str) -> Result<bool, Fallback> {
+        let target = Target::load(&self.env, canvas_db::feature_flags::ContextRef::User(user_id))
+            .await?
+            .ok_or(Fallback("user target missing for feature flag"))?;
+        Ok(self.env.feature_enabled(&target, flag).await?)
+    }
 }
 
 pub fn scope_for_context(ctx: &ContextObj, user: Option<UserId>) -> GroupScope {
@@ -814,7 +821,15 @@ pub async fn resolved_outcome_proficiency(
             .account_feature_enabled(root_id, "account_level_mastery_scales")
             .await?
         {
-            return Err(Fallback("OutcomeProficiency.find_or_create_default!"));
+            let (p, ratings) = canvas_db::outcomes_rubrics_writes::find_or_create_default_outcome_proficiency(
+                pool,
+                "Account",
+                root_id,
+                root_id,
+                call.ctx.clock.now_naive(),
+            )
+            .await?;
+            return Ok(Some(ResolvedProficiency { row: p, ratings }));
         }
     }
     Ok(None)
@@ -849,7 +864,15 @@ pub async fn resolved_outcome_calculation_method(
             .account_feature_enabled(root_id, "account_level_mastery_scales")
             .await?
         {
-            return Err(Fallback("OutcomeCalculationMethod.find_or_create_default!"));
+            let cm = canvas_db::outcomes_rubrics_writes::find_or_create_default_outcome_calculation_method(
+                pool,
+                "Account",
+                root_id,
+                root_id,
+                call.ctx.clock.now_naive(),
+            )
+            .await?;
+            return Ok(Some(cm));
         }
     }
     Ok(None)

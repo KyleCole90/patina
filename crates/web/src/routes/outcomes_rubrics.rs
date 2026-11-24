@@ -11,6 +11,7 @@
 //! - `LmgbUserDetailsController` (`show`)
 //! - `LiveAssessments::{Assessments,Results}Controller` (`index`, `create`)
 
+mod academic_benchmark;
 mod common;
 mod html;
 mod live_assessments;
@@ -21,6 +22,7 @@ mod outcome_proficiency;
 mod outcome_results;
 mod outcomes_api;
 mod rubrics_api;
+mod rubrics_writes;
 
 use axum::Router;
 use axum::routing::{get, post, put};
@@ -29,6 +31,7 @@ use super::ported;
 use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
+    use academic_benchmark as ab;
     use live_assessments as la;
     use outcome_groups as og;
     use outcome_imports as oi;
@@ -36,11 +39,13 @@ pub fn routes() -> Router<AppState> {
     use outcome_results as or;
     use outcomes_api as oa;
     use rubrics_api as ra;
+    use rubrics_writes as rw;
 
     Router::new()
-        // OutcomeResultsController (6 actions, 390 reqs)
+        // OutcomeResultsController (6 actions + CSV format route, 390 reqs)
         .route("/api/v1/courses/{course_id}/outcome_rollups", ported(get(or::rollups_api)))
         .route("/courses/{course_id}/outcome_rollups", ported(get(or::rollups_html_route)))
+        .route("/courses/{course_id}/outcome_rollups.csv", ported(get(or::rollups_csv_route)))
         .route("/api/v1/courses/{course_id}/outcome_mastery_distribution", ported(get(or::mastery_distribution)))
         .route("/api/v1/courses/{course_id}/outcome_results", ported(get(or::index)))
         .route("/api/v1/courses/{course_id}/outcomes/{outcome_id}/contributing_scores", ported(get(or::contributing_scores)))
@@ -107,11 +112,25 @@ pub fn routes() -> Router<AppState> {
         // OutcomesApiController (3 actions, 95 reqs)
         .route("/api/v1/outcomes/{id}", ported(get(oa::show).put(oa::update)))
         .route("/api/v1/courses/{course_id}/outcome_alignments", ported(get(oa::outcome_alignments)))
-        // OutcomeImportsApiController (3 actions, 84 reqs)
+        // OutcomeImportsApiController (create + show + created_group_ids)
+        .route("/api/v1/accounts/{account_id}/outcome_imports", ported(post(oi::account_create)))
+        .route(
+            "/api/v1/accounts/{account_id}/outcome_imports/group/{learning_outcome_group_id}",
+            ported(post(oi::account_create_group)),
+        )
+        .route("/api/v1/courses/{course_id}/outcome_imports", ported(post(oi::course_create)))
+        .route(
+            "/api/v1/courses/{course_id}/outcome_imports/group/{learning_outcome_group_id}",
+            ported(post(oi::course_create_group)),
+        )
         .route("/api/v1/courses/{course_id}/outcome_imports/{id}", ported(get(oi::course_show)))
         .route("/api/v1/accounts/{account_id}/outcome_imports/{id}", ported(get(oi::account_show)))
         .route("/api/v1/accounts/{account_id}/outcome_imports/{id}/created_group_ids", ported(get(oi::account_created_group_ids)))
         .route("/api/v1/courses/{course_id}/outcome_imports/{id}/created_group_ids", ported(get(oi::course_created_group_ids)))
+        // OutcomesAcademicBenchmarkImportApiController (3 actions, 57 reqs)
+        .route("/api/v1/global/outcomes_import", ported(post(ab::create)))
+        .route("/api/v1/global/outcomes_import/available", ported(get(ab::available)))
+        .route("/api/v1/global/outcomes_import/migration_status/{migration_id}", ported(get(ab::migration_status)))
         // OutcomeProficiencyApiController (4 actions, 72 reqs)
         .route(
             "/api/v1/accounts/{account_id}/outcome_proficiency",
@@ -121,10 +140,13 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/outcome_proficiency",
             ported(get(op::course_show).post(op::course_create)),
         )
-        // RubricsApiController (10 actions, 65 reqs)
-        .route("/api/v1/courses/{course_id}/rubrics", ported(get(ra::course_index)))
+        // RubricsApiController (10 actions, 65 reqs) + RubricsController & RubricAssociationsController writes
+        .route("/api/v1/courses/{course_id}/rubrics", ported(get(ra::course_index).post(rw::course_api_create)))
         .route("/api/v1/accounts/{account_id}/rubrics", ported(get(ra::account_index)))
-        .route("/api/v1/courses/{course_id}/rubrics/{id}", ported(get(ra::course_show)))
+        .route(
+            "/api/v1/courses/{course_id}/rubrics/{id}",
+            ported(get(ra::course_show).put(rw::course_api_update).delete(rw::course_api_destroy)),
+        )
         .route("/api/v1/accounts/{account_id}/rubrics/{id}", ported(get(ra::account_show)))
         .route("/api/v1/courses/{course_id}/rubrics/{id}/used_locations", ported(get(ra::course_used_locations)))
         .route("/api/v1/accounts/{account_id}/rubrics/{id}/used_locations", ported(get(ra::account_used_locations)))
@@ -132,6 +154,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/accounts/{account_id}/rubrics/upload/{id}", ported(get(ra::account_upload_status)))
         .route("/api/v1/courses/{course_id}/rubrics/download_rubrics", ported(post(ra::course_download_rubrics)))
         .route("/api/v1/accounts/{account_id}/rubrics/download_rubrics", ported(post(ra::account_download_rubrics)))
+        .route("/api/v1/courses/{course_id}/rubric_associations", ported(post(rw::course_api_assoc_create)))
+        .route("/courses/{course_id}/rubric_associations", ported(post(rw::course_assoc_create)))
         // LearningMasteryGradebookSettingsApiController & LmgbUserDetailsController (3 actions, 42 reqs)
         .route(
             "/api/v1/courses/{course_id}/learning_mastery_gradebook_settings",
@@ -147,10 +171,34 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/live_assessments/{assessment_id}/results",
             ported(get(la::results_index).post(la::results_create)),
         )
-        // HTML pages: OutcomesController#index & RubricsController#{index,show} (5 routes, 154 reqs)
+        // HTML pages & web writes: OutcomesController & RubricsController
         .route("/courses/{course_id}/outcomes", ported(get(html::course_outcomes_index)))
         .route("/accounts/{account_id}/outcomes", ported(get(html::account_outcomes_index)))
-        .route("/courses/{course_id}/rubrics", ported(get(html::course_rubrics_index)))
-        .route("/accounts/{account_id}/rubrics", ported(get(html::account_rubrics_index)))
-        .route("/courses/{course_id}/rubrics/{id}", ported(get(html::course_rubrics_show)))
+        .route("/courses/{course_id}/outcomes/users/{user_id}", ported(get(html::course_user_outcome_results)))
+        .route("/courses/{course_id}/outcomes/{id}", ported(get(html::course_outcomes_show)))
+        .route(
+            "/courses/{course_id}/rubrics",
+            ported(get(html::course_rubrics_index).post(rw::course_create)),
+        )
+        .route(
+            "/accounts/{account_id}/rubrics",
+            ported(get(html::account_rubrics_index).post(rw::account_create)),
+        )
+        .route(
+            "/courses/{course_id}/rubrics/{id}",
+            ported(
+                get(html::course_rubrics_show)
+                    .put(rw::course_update)
+                    .patch(rw::course_update)
+                    .delete(rw::course_destroy),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/rubrics/{id}",
+            ported(
+                put(rw::account_update)
+                    .patch(rw::account_update)
+                    .delete(rw::account_destroy),
+            ),
+        )
 }

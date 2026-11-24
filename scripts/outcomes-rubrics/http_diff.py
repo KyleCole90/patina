@@ -61,9 +61,12 @@ cases = [
     (None, f"/api/v1/courses/{c1}/outcome_rollups"),
     ("teacher", f"/courses/{c1}/outcome_rollups"),
     ("teacher", f"/courses/{c1}/outcome_rollups?include[]=outcomes&include[]=users"),
+    ("teacher", f"/courses/{c1}/outcome_rollups.csv"),
+    ("outsider", f"/courses/{c1}/outcome_rollups.csv"),
     # 2. outcome_results#mastery_distribution
     ("teacher", f"/api/v1/courses/{c1}/outcome_mastery_distribution"),
     ("teacher", f"/api/v1/courses/{c1}/outcome_mastery_distribution?section_id={sec1}"),
+    ("teacher", f"/api/v1/courses/{c1}/outcome_mastery_distribution?include[]=alignment_distributions"),
     ("student1", f"/api/v1/courses/{c1}/outcome_mastery_distribution"),
     ("outsider", f"/api/v1/courses/{c1}/outcome_mastery_distribution"),
     # 3. outcome_results#index
@@ -160,6 +163,11 @@ cases = [
     ("student1", f"/api/v1/courses/{c1}/live_assessments"),
     ("teacher", f"/api/v1/courses/{c1}/live_assessments/{la1}/results"),
     ("student1", f"/api/v1/courses/{c1}/live_assessments/{la1}/results"),
+    # 14. outcomes_academic_benchmark_import_api
+    ("site_admin", "/api/v1/global/outcomes_import/available"),
+    ("outsider", "/api/v1/global/outcomes_import/available"),
+    ("site_admin", "/api/v1/global/outcomes_import/migration_status/999999"),
+    ("outsider", "/api/v1/global/outcomes_import/migration_status/999999"),
 ]
 
 diffs = same = 0

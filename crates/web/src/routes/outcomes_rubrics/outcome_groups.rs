@@ -1382,7 +1382,61 @@ async fn import_group(
     }
 
     if call.params.boolean("async") {
-        return Err(Fallback("async outcome_group import job"));
+        let Some((ct, cid)) = ctx.context_pair() else {
+            return Err(Fallback("async global outcome_group import"));
+        };
+        let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+            .await?
+            .map(|a| a.id);
+        let partial_path = match &ctx {
+            ContextObj::Account(a) => {
+                if Some(a.id) == site_admin_id {
+                    "/api/v1/accounts/site_admin/outcome_groups".to_string()
+                } else {
+                    format!("/api/v1/accounts/{}/outcome_groups", a.id)
+                }
+            }
+            ContextObj::Course(c) => format!("/api/v1/courses/{}/outcome_groups", c.id),
+            ContextObj::Global => "/api/v1/global/outcome_groups".to_string(),
+        };
+        let now = call.ctx.clock.now_naive();
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+        let mut conn = pool.acquire().await?;
+        let progress = canvas_jobs::progress::create(
+            &mut conn,
+            "import_outcome_group",
+            ct,
+            cid,
+            call.ctx.login.as_ref().map(|l| l.user.id),
+            now,
+        )
+        .await?;
+        let opts = canvas_jobs::ruby::progress_job_options(shard_id);
+        canvas_jobs::ruby::progress_process_job(
+            &mut conn,
+            &progress,
+            canvas_jobs::ruby::Target::Class("OutcomeGroupsApiController".into()),
+            "add_outcome_group_async",
+            vec![
+                canvas_jobs::ruby::RubyValue::ActiveRecord {
+                    class: "LearningOutcomeGroup".into(),
+                    id: target_group.id,
+                },
+                canvas_jobs::ruby::RubyValue::ActiveRecord {
+                    class: "LearningOutcomeGroup".into(),
+                    id: source_group.id,
+                },
+                canvas_jobs::ruby::RubyValue::Str(partial_path),
+            ],
+            vec![],
+            opts,
+            false,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("async outcome_group progress_process_job"))?;
+        return Ok(call.json(progress.json(None, &call.origin)));
     }
 
     let root_acct = match &ctx {

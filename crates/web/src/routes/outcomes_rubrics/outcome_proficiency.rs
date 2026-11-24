@@ -9,6 +9,10 @@ use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::outcomes_rubrics_rows::{self as db, OutcomeProficiencyRatingRow};
 use canvas_db::outcomes_rubrics_writes::{self as writes, RatingInput};
+use canvas_jobs::queue::Strand;
+use canvas_jobs::ruby::{
+    PerformableMethod, RubyJob, RubyOptions, enqueue as enqueue_ruby_job, shard_id_from_default,
+};
 use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
 use serde_json::{Map, Value, json};
@@ -95,6 +99,21 @@ fn valid_hex_color(s: &str) -> bool {
     s.len() == 6 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn unprocessable(call: &Call, errors: Vec<Value>) -> Response {
+    call.error(ApiError::Json(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        json!({ "errors": errors }),
+    ))
+}
+
+fn format_ruby_points(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{:.1}", v)
+    } else {
+        v.to_string()
+    }
+}
+
 async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
     let ctx = match load_context(&call, scope, Some(&raw_id)).await? {
         Ok(c) => c,
@@ -107,11 +126,17 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
     }
 
     let root_id = ctx.root_account_id(call.ctx.domain_root_account.id);
-    // If account_level_mastery_scales is enabled, saving propagates changes to aligned rubrics
-    // via a delayed job; if outcomes_rollup_propagation is enabled on a course, it enqueues rollups.
-    if perm
+    let (ct, cid) = ctx.context_pair().ok_or(Fallback("global outcome_proficiency"))?;
+    let pool = call.ctx.app.db.default_pool();
+
+    let mastery_scales_on = perm
         .account_feature_enabled(root_id, "account_level_mastery_scales")
-        .await?
+        .await?;
+    // In test mode `delay_if_production` runs `update_associated_rubrics` inline;
+    // only fall back if there actually are aligned rubrics in scope.
+    if mastery_scales_on
+        && call.ctx.app.test_mode
+        && db::has_aligned_rubrics_for_proficiency(pool, ct, cid).await?
     {
         return Err(Fallback("outcome_proficiency propagate_changes_to_rubrics"));
     }
@@ -125,19 +150,63 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
 
     let raw_ratings = match call.params.value("ratings") {
         Some(Param::List(items)) => items,
-        _ => return Err(Fallback("outcome_proficiency missing/non-array ratings validation")),
+        None | Some(Param::Null) => {
+            return Ok(unprocessable(
+                &call,
+                vec![json!({
+                    "field": "outcome_proficiency_ratings",
+                    "message": "Missing required ratings",
+                    "error_code": "blank"
+                })],
+            ));
+        }
+        _ => return Err(Fallback("outcome_proficiency non-array ratings")),
     };
 
     let mut inputs = Vec::with_capacity(raw_ratings.len());
+    let mut rating_errors: Vec<Value> = Vec::new();
     for item in raw_ratings {
+        if !matches!(item, Param::Hash(_)) {
+            continue;
+        }
         let description = item
             .get("description")
             .and_then(Param::text)
             .unwrap_or("")
             .to_string();
-        let points = match parse_f64_param(item.get("points")) {
+        if description.trim().is_empty() {
+            rating_errors.push(json!({
+                "field": "outcome_proficiency_ratings.description",
+                "message": "can't be blank",
+                "error_code": "blank"
+            }));
+        }
+        let points_raw = item.get("points");
+        let points = match parse_f64_param(points_raw) {
             Some(v) if v >= 0.0 => v,
-            _ => return Err(Fallback("outcome_proficiency invalid rating points")),
+            Some(_) => {
+                rating_errors.push(json!({
+                    "field": "outcome_proficiency_ratings.points",
+                    "message": "must be greater than or equal to 0",
+                    "error_code": "greater_than_or_equal_to"
+                }));
+                -1.0
+            }
+            None => {
+                if points_raw.and_then(Param::text).is_none_or(|s| s.trim().is_empty()) {
+                    rating_errors.push(json!({
+                        "field": "outcome_proficiency_ratings.points",
+                        "message": "can't be blank",
+                        "error_code": "blank"
+                    }));
+                }
+                rating_errors.push(json!({
+                    "field": "outcome_proficiency_ratings.points",
+                    "message": "is not a number",
+                    "error_code": "not_a_number"
+                }));
+                0.0
+            }
         };
         let mastery = parse_bool_param(item.get("mastery"));
         let color = item
@@ -145,8 +214,19 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
             .and_then(Param::text)
             .unwrap_or("")
             .to_string();
-        if description.trim().is_empty() || !valid_hex_color(&color) {
-            return Err(Fallback("outcome_proficiency rating validation error"));
+        if color.trim().is_empty() {
+            rating_errors.push(json!({
+                "field": "outcome_proficiency_ratings.color",
+                "message": "can't be blank",
+                "error_code": "blank"
+            }));
+        }
+        if !valid_hex_color(&color) {
+            rating_errors.push(json!({
+                "field": "outcome_proficiency_ratings.color",
+                "message": "is invalid",
+                "error_code": "invalid"
+            }));
         }
         inputs.push(RatingInput {
             description,
@@ -156,25 +236,63 @@ async fn create(call: Call, scope: ScopeKind, raw_id: String) -> Outcome {
         });
     }
 
-    // Validate model rules: non-empty, exactly 1 mastery, strictly decreasing points
+    let mut errors = rating_errors;
     if inputs.is_empty() {
-        return Err(Fallback("outcome_proficiency empty ratings validation"));
+        errors.push(json!({
+            "field": "outcome_proficiency_ratings",
+            "message": "Missing required ratings",
+            "error_code": "blank"
+        }));
     }
     if inputs.iter().filter(|r| r.mastery).count() != 1 {
-        return Err(Fallback("outcome_proficiency single_mastery_rating validation"));
+        let msg = "Exactly one rating can have mastery";
+        errors.push(json!({
+            "field": "outcome_proficiency_ratings",
+            "message": msg,
+            "error_code": msg
+        }));
     }
-    if inputs.windows(2).any(|w| w[0].points <= w[1].points) {
-        return Err(Fallback("outcome_proficiency strictly_decreasing_points validation"));
+    for w in inputs.windows(2) {
+        if w[0].points <= w[1].points {
+            let msg = format!(
+                "Points should be strictly decreasing: {} <= {}",
+                format_ruby_points(w[0].points),
+                format_ruby_points(w[1].points)
+            );
+            errors.push(json!({
+                "field": "outcome_proficiency_ratings",
+                "message": msg,
+                "error_code": msg
+            }));
+        }
+    }
+    if !errors.is_empty() {
+        return Ok(unprocessable(&call, errors));
     }
 
-    let (ct, cid) = ctx.context_pair().ok_or(Fallback("global outcome_proficiency"))?;
-    let pool = call.ctx.app.db.default_pool();
-    let (_prof, final_ratings) =
-        writes::upsert_outcome_proficiency(pool, ct, cid, root_id, &inputs, call.ctx.clock.now_naive())
-            .await?;
+    let now = call.ctx.clock.now_naive();
+    let (prof, final_ratings) =
+        writes::upsert_outcome_proficiency(pool, ct, cid, root_id, &inputs, now).await?;
 
-    // Note: in Rails, Account#clear_downstream_caches clears Redis cache keys; test mode flushes
-    // Redis between examples, and we check if Redis cache might have stale entry in same example.
-    let _ = db::find_outcome_proficiency; // keep import clean
+    if mastery_scales_on && !call.ctx.app.test_mode {
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let prof_gid = default_shard * 10_000_000_000_000 + prof.id;
+        let shard_id = shard_id_from_default(default_shard);
+        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
+            "OutcomeProficiency",
+            prof.id,
+            "update_associated_rubrics",
+        ));
+        let opts = RubyOptions {
+            strand: Strand::One(format!("update_rubrics_from_mastery_scales_{prof_gid}")),
+            shard_id,
+            ..RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await?;
+        enqueue_ruby_job(&mut conn, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("outcome_proficiency enqueue update_associated_rubrics"))?;
+    }
+
     Ok(call.json(ratings_json(&final_ratings)))
 }

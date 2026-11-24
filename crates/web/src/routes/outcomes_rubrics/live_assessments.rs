@@ -8,14 +8,19 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::outcomes_rubrics_rows::{self as db, LiveAssessmentResultRow, LiveAssessmentRow};
-use canvas_db::outcomes_rubrics_writes as writes;
+use canvas_db::outcomes_rubrics_writes::{self as writes, LiveAssessmentOutcomeResult};
+use canvas_jobs::ruby::{
+    PerformableMethod, RubyJob, RubyOptions, RubyValue, enqueue as enqueue_ruby_job,
+    shard_id_from_default,
+};
 use canvas_policy::ids::UserId;
 use canvas_policy::outcomes_rubrics_facts::OutcomesRubricsScope;
+use chrono::{DateTime, NaiveDateTime};
 use serde_json::{Value, json};
 
 use super::common::{
-    Outcome, Perm, ScopeKind, iso8601_utc, jsonapi_meta, load_context, parse_id, reject,
-    scope_for_context, unauthorized,
+    Outcome, OutcomeCriterion, Perm, ScopeKind, iso8601_utc, jsonapi_meta, load_context, parse_id,
+    reject, scope_for_context, unauthorized,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -223,6 +228,44 @@ async fn index_results(
     Ok(api::with_link(call.json(body), &link))
 }
 
+fn parse_bool_param(p: Option<&Param>) -> Option<bool> {
+    match p {
+        Some(Param::Bool(b)) => Some(*b),
+        Some(Param::Str(s)) | Some(Param::Num(s)) => match s.to_ascii_lowercase().as_str() {
+            "true" | "t" | "1" | "yes" | "y" | "on" => Some(true),
+            "false" | "f" | "0" | "no" | "n" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_assessed_at(p: Option<&Param>) -> Option<NaiveDateTime> {
+    let raw = p.and_then(Param::text)?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Ok(dt) = DateTime::parse_from_rfc3339(raw) {
+        return Some(dt.naive_utc());
+    }
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S %z",
+        "%Y-%m-%d %H:%M:%S%.f %z",
+        "%Y-%m-%d %H:%M:%S UTC",
+        "%Y-%m-%d %H:%M:%S%.f UTC",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+    ] {
+        if let Ok(dt) = DateTime::parse_from_str(raw, fmt) {
+            return Some(dt.naive_utc());
+        }
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(raw, fmt) {
+            return Some(ndt);
+        }
+    }
+    None
+}
+
 async fn create_results(
     call: Call,
     raw_course_id: String,
@@ -235,7 +278,7 @@ async fn create_results(
     let course = ctx.course().unwrap();
     let assessment_id = parse_id(&raw_assessment_id)?;
     let pool = call.ctx.app.db.default_pool();
-    let Some(_assessment) = db::find_live_assessment(pool, "Course", course.id, assessment_id).await? else {
+    let Some(assessment) = db::find_live_assessment(pool, "Course", course.id, assessment_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
@@ -254,6 +297,9 @@ async fn create_results(
         ));
     };
 
+    let mut grouped_order: Vec<i64> = Vec::new();
+    let mut grouped: std::collections::HashMap<i64, Vec<(bool, NaiveDateTime)>> =
+        std::collections::HashMap::new();
     for item in items {
         let Some(uid_str) = item
             .get("links")
@@ -270,9 +316,139 @@ async fn create_results(
                 "user must be in the context",
             ));
         }
+        let Some(passed) = parse_bool_param(item.get("passed")) else {
+            return Err(Fallback("live_assessments_results invalid passed"));
+        };
+        let Some(assessed_at) = parse_assessed_at(item.get("assessed_at")) else {
+            return Err(Fallback("live_assessments_results unparseable assessed_at"));
+        };
+        if !grouped.contains_key(&uid) {
+            grouped_order.push(uid);
+        }
+        grouped.entry(uid).or_default().push((passed, assessed_at));
     }
 
-    // Valid live_assessment_results creation triggers inline `generate_submissions_for`
-    // which creates `live_assessments_submissions` + `learning_outcome_results` + versions.
-    Err(Fallback("LiveAssessments::Assessment#generate_submissions_for"))
+    let assessor_id = call
+        .ctx
+        .login
+        .as_ref()
+        .map(|l| l.user.id)
+        .ok_or(Fallback("live_assessments_results without login"))?;
+    let now = call.ctx.clock.now_naive();
+
+    let mut saved = Vec::with_capacity(items.len());
+    for &uid in &grouped_order {
+        if let Some(entries) = grouped.get(&uid) {
+            for &(passed, assessed_at) in entries {
+                let row = writes::insert_live_assessment_result(
+                    pool,
+                    assessment.id,
+                    uid,
+                    assessor_id,
+                    passed,
+                    assessed_at,
+                )
+                .await?;
+                saved.push(row);
+            }
+        }
+    }
+
+    if !grouped_order.is_empty() {
+        let alignments = writes::live_assessment_alignments(pool, assessment.id).await?;
+        if !alignments.is_empty() {
+            if !call.ctx.app.test_mode {
+                let default_shard = canvas_db::default_shard_id(pool).await?;
+                let shard_id = shard_id_from_default(default_shard);
+                let users_arg = RubyValue::Array(
+                    grouped_order
+                        .iter()
+                        .map(|&uid| RubyValue::ActiveRecord {
+                            class: "User".into(),
+                            id: uid,
+                        })
+                        .collect(),
+                );
+                let job = RubyJob::PerformableMethod(
+                    PerformableMethod::on_record(
+                        "LiveAssessments::Assessment",
+                        assessment.id,
+                        "generate_submissions_for",
+                    )
+                    .arg(users_arg),
+                );
+                let opts = RubyOptions {
+                    shard_id,
+                    ..RubyOptions::default()
+                };
+                let mut conn = pool.acquire().await?;
+                enqueue_ruby_job(&mut conn, &job, &opts, now)
+                    .await
+                    .map_err(|_| Fallback("live_assessments enqueue generate_submissions_for"))?;
+            } else {
+                for &uid in &grouped_order {
+                    let user_results =
+                        db::list_live_assessment_results(pool, assessment.id, Some(uid)).await?;
+                    if user_results.is_empty() {
+                        continue;
+                    }
+                    let possible = user_results.len() as f64;
+                    let score = user_results.iter().filter(|r| r.passed).count() as f64;
+                    let max_assessed = user_results
+                        .iter()
+                        .map(|r| r.assessed_at)
+                        .max()
+                        .unwrap_or(now);
+                    let sub_id = writes::upsert_live_assessment_submission(
+                        pool,
+                        assessment.id,
+                        uid,
+                        possible,
+                        score,
+                        max_assessed,
+                        now,
+                    )
+                    .await?;
+                    let (uname, uuuid) = writes::user_name_and_uuid(pool, uid)
+                        .await?
+                        .unwrap_or((None, None));
+                    let title = format!("{}, {}", uname.as_deref().unwrap_or(""), assessment.title);
+                    let percent = score / possible;
+                    for &(tag_id, outcome_id, mastery_score, ref lo_data) in &alignments {
+                        let mastery = mastery_score.map(|ms| percent >= ms);
+                        let (mut out_possible, mut out_score) = (possible, score);
+                        if let Ok(crit) = OutcomeCriterion::from_yaml(lo_data.as_deref()) {
+                            if let Some(pp) = crit.points_possible {
+                                out_possible = pp;
+                                out_score = percent * pp;
+                            }
+                        }
+                        writes::upsert_live_assessment_outcome_result(
+                            pool,
+                            &LiveAssessmentOutcomeResult {
+                                content_tag_id: tag_id,
+                                learning_outcome_id: outcome_id,
+                                user_id: uid,
+                                user_uuid: uuuid.as_deref(),
+                                title: &title,
+                                course_id: course.id,
+                                root_account_id: course.root_account_id,
+                                assessment_id: assessment.id,
+                                submission_id: sub_id,
+                                assessed_at: max_assessed,
+                                score: out_score,
+                                possible: out_possible,
+                                percent,
+                                mastery,
+                                now,
+                            },
+                        )
+                        .await?;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(call.json(serialize_results(&saved)))
 }

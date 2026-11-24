@@ -52,7 +52,7 @@ pub async fn rollups_api(
     let path_csv = req.uri().path().ends_with(".csv");
     api::serve(app, req, move |call| async move {
         if wants_csv || path_csv || call.params.get("format") == Some("csv") {
-            return Err(Fallback("outcome_rollups CSV export"));
+            return rollups_csv(call, course_id).await;
         }
         rollups(call, course_id).await
     })
@@ -79,9 +79,26 @@ pub async fn rollups_html_route(
             return Err(Fallback("web outcome_rollups non-session auth"));
         }
         if wants_csv || call.params.get("format") == Some("csv") {
-            return Err(Fallback("outcome_rollups CSV export"));
+            return rollups_csv(call, course_id).await;
         }
         rollups(call, course_id).await
+    })
+    .await
+}
+
+pub async fn rollups_csv_route(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| async move {
+        if !matches!(
+            call.ctx.login.as_ref().map(|l| &l.source),
+            Some(crate::Source::Session)
+        ) {
+            return Err(Fallback("web outcome_rollups non-session auth"));
+        }
+        rollups_csv(call, course_id).await
     })
     .await
 }
@@ -2128,6 +2145,168 @@ fn asset_string(class_name: &str, id: i64) -> String {
     format!("{prefix}_{id}")
 }
 
+fn csv_escape_field(field: &str, sep: char) -> String {
+    if field.contains(sep) || field.contains('"') || field.contains('\n') || field.contains('\r') {
+        format!("\"{}\"", field.replace('"', "\"\""))
+    } else {
+        field.to_string()
+    }
+}
+
+fn format_csv_row(fields: &[String], sep: char) -> String {
+    let mut line = String::new();
+    for (i, f) in fields.iter().enumerate() {
+        if i > 0 {
+            line.push(sep);
+        }
+        line.push_str(&csv_escape_field(f, sep));
+    }
+    line.push('\n');
+    line
+}
+
+fn format_csv_float(v: f64) -> String {
+    if v.fract() == 0.0 {
+        format!("{:.1}", v)
+    } else {
+        v.to_string()
+    }
+}
+
+async fn rollups_csv(call: Call, raw_course_id: String) -> Outcome {
+    let mut setup = match setup_outcome_results(&call, &raw_course_id, None, true).await? {
+        Ok(s) => s,
+        Err(res) => return Ok(res),
+    };
+    let (rollups, _) = compute_user_rollups(&call, &mut setup, false).await?;
+    let pool = call.ctx.app.db.default_pool();
+
+    let gmap: HashMap<i64, &LearningOutcomeGroupRow> =
+        setup.outcome_groups.iter().map(|g| (g.id, g)).collect();
+    let omap: HashMap<i64, &LearningOutcomeRow> =
+        setup.outcomes.iter().map(|o| (o.id, o)).collect();
+    let mut path_by_outcome: HashMap<i64, String> = HashMap::new();
+    for link in &setup.outcome_links {
+        let Some(oid) = link.content_id else { continue };
+        if path_by_outcome.contains_key(&oid) {
+            continue;
+        }
+        let Some(outcome) = omap.get(&oid) else { continue };
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(gid) = link.associated_asset_id {
+            let mut chain = Vec::new();
+            let mut cur = gmap.get(&gid).copied();
+            let mut seen = HashSet::new();
+            while let Some(g) = cur {
+                if g.learning_outcome_group_id.is_none() || !seen.insert(g.id) {
+                    break;
+                }
+                chain.push(g.title.clone());
+                cur = g
+                    .learning_outcome_group_id
+                    .and_then(|pid| gmap.get(&pid).copied());
+            }
+            chain.reverse();
+            parts.extend(chain);
+        }
+        parts.push(outcome.short_description.clone());
+        path_by_outcome.insert(oid, parts.join(" > "));
+    }
+
+    let me_id = call
+        .ctx
+        .login
+        .as_ref()
+        .map(|l| l.user.id)
+        .ok_or(Fallback("rollups CSV without login"))?;
+    let perm = Perm::load(
+        &call,
+        scope_for_context(&setup.ctx, Some(UserId(me_id))),
+        &OutcomesRubricsScope::default(),
+    )
+    .await?;
+    let include_bom = perm
+        .user_feature_enabled(me_id, "include_byte_order_mark_in_gradebook_exports")
+        .await?;
+    let use_semicolon = perm
+        .user_feature_enabled(me_id, "use_semi_colon_field_separators_in_gradebook_exports")
+        .await?;
+    let sep = if use_semicolon { ';' } else { ',' };
+
+    let rollup_user_ids: Vec<i64> = rollups.iter().map(|r| r.user_id).collect();
+    let sis_map =
+        db::active_sis_user_ids(pool, setup.course.root_account_id, &rollup_user_ids).await?;
+    let user_map: HashMap<i64, &StudentRow> =
+        setup.users.iter().map(|u| (u.id, u)).collect();
+
+    let prof_mastery_points: Option<f64> = setup
+        .scale_opts
+        .as_ref()
+        .and_then(|s| s.proficiency.as_ref())
+        .and_then(|p| p.mastery_points());
+    let mut outcome_mastery: HashMap<i64, Option<f64>> = HashMap::new();
+    for o in &setup.outcomes {
+        let mp = match prof_mastery_points {
+            Some(v) => Some(v),
+            None => OutcomeCriterion::from_yaml(o.data.as_deref())?.mastery_points,
+        };
+        outcome_mastery.insert(o.id, mp);
+    }
+
+    let mut csv_out = String::new();
+    if include_bom {
+        csv_out.push('\u{FEFF}');
+    }
+    let mut header_row = vec![
+        "Student name".to_string(),
+        "Student ID".to_string(),
+        "Student SIS ID".to_string(),
+    ];
+    for o in &setup.outcomes {
+        let path = path_by_outcome
+            .get(&o.id)
+            .cloned()
+            .unwrap_or_else(|| o.short_description.clone());
+        header_row.push(format!("{path} result"));
+        header_row.push(format!("{path} mastery points"));
+    }
+    csv_out.push_str(&format_csv_row(&header_row, sep));
+
+    for r in &rollups {
+        let uname = user_map
+            .get(&r.user_id)
+            .and_then(|u| u.name.clone())
+            .unwrap_or_default();
+        let sis = sis_map
+            .get(&r.user_id)
+            .cloned()
+            .unwrap_or_else(|| "N/A".to_string());
+        let mut row = vec![uname, r.user_id.to_string(), sis];
+        for o in &setup.outcomes {
+            let score = r.scores.iter().find(|s| s.outcome_id == o.id).and_then(|s| s.score);
+            row.push(score.map(format_csv_float).unwrap_or_default());
+            let mp = outcome_mastery.get(&o.id).copied().flatten();
+            row.push(mp.map(format_csv_float).unwrap_or_default());
+        }
+        csv_out.push_str(&format_csv_row(&row, sep));
+    }
+
+    let course_name = setup.course.name.as_deref().unwrap_or("").replace(' ', "_");
+    let filename = format!("Outcomes-{course_name}.csv");
+    let mut resp = (StatusCode::OK, csv_out).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        axum::http::HeaderValue::from_static("text/csv"),
+    );
+    if let Ok(cd) = axum::http::HeaderValue::from_str(&format!(
+        "attachment; filename=\"{}\"",
+        filename.replace('"', "")
+    )) {
+        resp.headers_mut().insert(header::CONTENT_DISPOSITION, cd);
+    }
+    Ok(resp)
+}
+
 async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outcome {
     let mut setup = match setup_outcome_results(&call, &raw_course_id, None, false).await? {
         Ok(s) => s,
@@ -2141,9 +2320,7 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
         ));
     }
     let includes = call.params.array("include");
-    if includes.iter().any(|i| i == "alignment_distributions") {
-        return Err(Fallback("mastery_distribution include[]=alignment_distributions"));
-    }
+    let want_alignment_dists = includes.iter().any(|i| i == "alignment_distributions");
 
     let (mut rollups, _) = compute_user_rollups(&call, &mut setup, true).await?;
     if call.params.has("student_ids") {
@@ -2164,7 +2341,7 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
         .map(|p| p.ratings_as_outcome_ratings());
     let add_defaults = call.params.get("add_defaults") == Some("true");
 
-    let mut distributions = Map::new();
+    let mut distributions: Map<String, Value> = Map::new();
     for outcome in &setup.outcomes {
         let crit = OutcomeCriterion::from_yaml(outcome.data.as_deref())?;
         let mut ratings = match &prof_ratings {
@@ -2223,6 +2400,213 @@ async fn mastery_distribution_action(call: Call, raw_course_id: String) -> Outco
                 "total_students": total_students,
             }),
         );
+    }
+
+    if want_alignment_dists {
+        let pool = call.ctx.app.db.default_pool();
+        let perm = Perm::load(
+            &call,
+            scope_for_context(&setup.ctx, setup.me),
+            &OutcomesRubricsScope::default(),
+        )
+        .await?;
+        if perm
+            .account_feature_enabled(
+                setup.course.root_account_id,
+                "outcome_alignment_summary_with_new_quizzes",
+            )
+            .await?
+            && db::course_has_quiz_lti_assignments(pool, setup.course.id).await?
+        {
+            return Err(Fallback("external new quiz outcome alignments"));
+        }
+
+        let only_assign = call.params.boolean("only_assignment_alignments");
+        let show_unpublished = call.params.boolean("show_unpublished_assignments");
+        let outcome_ids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
+        let direct_tags = db::direct_outcome_alignments(pool, setup.course.id, &outcome_ids).await?;
+
+        let mut assign_ids: Vec<i64> = Vec::new();
+        let mut bank_ids_by_outcome: HashMap<i64, Vec<i64>> = HashMap::new();
+        for t in &direct_tags {
+            match (t.content_type.as_deref(), t.content_id) {
+                (Some("Assignment"), Some(cid)) => assign_ids.push(cid),
+                (Some("AssessmentQuestionBank"), Some(cid)) => {
+                    if let Some(oid) = t.learning_outcome_id {
+                        bank_ids_by_outcome.entry(oid).or_default().push(cid);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let assigns: HashMap<i64, AssignmentBriefRow> = db::assignments_by_ids(pool, &assign_ids)
+            .await?
+            .into_iter()
+            .map(|a| (a.id, a))
+            .collect();
+
+        let all_user_ids: Vec<i64> = setup.all_users.iter().map(|u| u.id).collect();
+        let all_results = db::find_outcome_results_for_course(
+            pool,
+            setup.course.id,
+            &all_user_ids,
+            &outcome_ids,
+            false,
+            false,
+        )
+        .await?;
+        let quiz_ids: Vec<i64> = all_results
+            .iter()
+            .filter(|r| r.associated_asset_type.as_deref() == Some("Quizzes::Quiz"))
+            .filter_map(|r| r.associated_asset_id)
+            .collect();
+        let quizzes: HashMap<i64, _> = db::quizzes_by_ids(pool, &quiz_ids)
+            .await?
+            .into_iter()
+            .map(|q| (q.id, q))
+            .collect();
+
+        struct AlignMeta {
+            prefixed_id: String,
+            tag_id: Option<i64>,
+            content_type: &'static str,
+            content_id: i64,
+        }
+
+        for outcome in &setup.outcomes {
+            let mut alignments: Vec<AlignMeta> = Vec::new();
+            let mut seen_keys: HashSet<(String, &'static str, i64)> = HashSet::new();
+            for t in direct_tags
+                .iter()
+                .filter(|t| t.learning_outcome_id == Some(outcome.id))
+            {
+                let (Some(ct), Some(cid)) = (t.content_type.as_deref(), t.content_id) else {
+                    continue;
+                };
+                if only_assign && ct != "Assignment" {
+                    continue;
+                }
+                let ct_static = match ct {
+                    "Assignment" => {
+                        if !show_unpublished
+                            && assigns
+                                .get(&cid)
+                                .is_some_and(|a| a.workflow_state == "unpublished")
+                        {
+                            continue;
+                        }
+                        "Assignment"
+                    }
+                    "Rubric" => "Rubric",
+                    "AssessmentQuestionBank" => "AssessmentQuestionBank",
+                    _ => continue,
+                };
+                let pid = format!("D_{}", t.id);
+                if seen_keys.insert((pid.clone(), ct_static, cid)) {
+                    alignments.push(AlignMeta {
+                        prefixed_id: pid,
+                        tag_id: Some(t.id),
+                        content_type: ct_static,
+                        content_id: cid,
+                    });
+                }
+            }
+
+            if let Some(bids) = bank_ids_by_outcome.get(&outcome.id) {
+                let indirect_assigns =
+                    db::indirect_quiz_assignments_for_banks(pool, setup.course.id, bids).await?;
+                for a in indirect_assigns {
+                    if !show_unpublished && a.workflow_state == "unpublished" {
+                        continue;
+                    }
+                    let pid = format!("I_{}", a.id);
+                    if seen_keys.insert((pid.clone(), "Assignment", a.id)) {
+                        alignments.push(AlignMeta {
+                            prefixed_id: pid,
+                            tag_id: None,
+                            content_type: "Assignment",
+                            content_id: a.id,
+                        });
+                    }
+                }
+            }
+
+            if alignments.is_empty() {
+                continue;
+            }
+            let crit = OutcomeCriterion::from_yaml(outcome.data.as_deref())?;
+            let mut ratings = match &prof_ratings {
+                Some(pr) => pr.clone(),
+                None => crit.ratings.clone(),
+            };
+            if ratings.is_empty() {
+                continue;
+            }
+            ratings.sort_by(|a, b| {
+                b.points
+                    .partial_cmp(&a.points)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            let mut align_dists = Map::new();
+            for al in &alignments {
+                let mut counts: Vec<(i64, Vec<String>)> = vec![(0, Vec::new()); ratings.len()];
+                let mut total_students = 0i64;
+                for r in &all_results {
+                    if r.learning_outcome_id != Some(outcome.id) {
+                        continue;
+                    }
+                    let matched = (al.tag_id.is_some() && r.content_tag_id == al.tag_id)
+                        || (al.content_type == "Assignment"
+                            && r.associated_asset_type.as_deref() == Some("Assignment")
+                            && r.associated_asset_id == Some(al.content_id))
+                        || (al.content_type == "Assignment"
+                            && r.associated_asset_type.as_deref() == Some("Quizzes::Quiz")
+                            && r.associated_asset_id
+                                .and_then(|qid| quizzes.get(&qid))
+                                .and_then(|q| q.assignment_id)
+                                == Some(al.content_id));
+                    if !matched {
+                        continue;
+                    }
+                    let Some(score) = r.score else { continue };
+                    total_students += 1;
+                    if let Some(idx) = ratings.iter().position(|rt| rt.points <= score) {
+                        counts[idx].0 += 1;
+                        if let Some(uid) = r.user_id {
+                            counts[idx].1.push(uid.to_string());
+                        }
+                    }
+                }
+                let r_json: Vec<Value> = ratings
+                    .iter()
+                    .zip(counts.into_iter())
+                    .map(|(rt, (count, sids))| {
+                        json!({
+                            "description": rt.description,
+                            "points": json_number_f64(rt.points),
+                            "color": rt.color.as_deref().unwrap_or("#666666"),
+                            "count": count,
+                            "student_ids": sids,
+                        })
+                    })
+                    .collect();
+                align_dists.insert(
+                    al.prefixed_id.clone(),
+                    json!({
+                        "alignment_id": al.prefixed_id,
+                        "ratings": r_json,
+                        "total_students": total_students,
+                    }),
+                );
+            }
+
+            if !align_dists.is_empty() {
+                if let Some(Value::Object(obj)) = distributions.get_mut(&outcome.id.to_string()) {
+                    obj.insert("alignment_distributions".into(), Value::Object(align_dists));
+                }
+            }
+        }
     }
 
     let students = build_linked_users_json(&call, setup.course.id, &setup.all_users).await?;

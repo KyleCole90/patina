@@ -2090,3 +2090,94 @@ pub async fn user_in_course(pool: &PgPool, course_id: i64, user_id: i64) -> Resu
     .fetch_one(pool)
     .await
 }
+
+/// Active pseudonym `sis_user_id` per user in a root account (`pseudonyms.active`).
+pub async fn active_sis_user_ids(
+    pool: &PgPool,
+    root_account_id: i64,
+    user_ids: &[i64],
+) -> Result<HashMap<i64, String>, Error> {
+    if user_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT DISTINCT ON (user_id) user_id, sis_user_id \
+         FROM public.pseudonyms \
+         WHERE account_id = $1 AND workflow_state = 'active' \
+           AND sis_user_id IS NOT NULL AND user_id = ANY($2) \
+         ORDER BY user_id, id ASC",
+    )
+    .bind(root_account_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+/// `plugin_settings` row for a named plugin (`AcademicBenchmark.config`).
+pub async fn plugin_settings_by_name(
+    pool: &PgPool,
+    name: &str,
+) -> Result<Option<(Option<String>, Option<bool>)>, Error> {
+    sqlx::query_as("SELECT settings, disabled FROM public.plugin_settings WHERE name = $1 LIMIT 1")
+        .bind(name)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Whether a `content_migrations` row exists with `id`.
+pub async fn content_migration_exists(pool: &PgPool, id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM public.content_migrations WHERE id = $1)")
+        .bind(id)
+        .fetch_one(pool)
+        .await
+}
+
+/// Whether any active rubric aligned to outcomes exists in the scope of a proficiency update.
+pub async fn has_aligned_rubrics_for_proficiency(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<bool, Error> {
+    if context_type == "Course" {
+        sqlx::query_scalar(
+            "SELECT EXISTS( \
+               SELECT 1 FROM public.rubrics r \
+               WHERE r.context_type = 'Course' AND r.context_id = $1 \
+                 AND r.workflow_state <> 'deleted' \
+                 AND EXISTS( \
+                   SELECT 1 FROM public.content_tags ct \
+                   WHERE ct.content_type = 'Rubric' AND ct.content_id = r.id \
+                     AND ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted' \
+                 ) \
+             )",
+        )
+        .bind(context_id)
+        .fetch_one(pool)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "WITH RECURSIVE sub AS ( \
+               SELECT id FROM public.accounts WHERE id = $1 \
+               UNION ALL \
+               SELECT a.id FROM public.accounts a JOIN sub s ON a.parent_account_id = s.id \
+             ) \
+             SELECT EXISTS( \
+               SELECT 1 FROM public.rubrics r \
+               WHERE r.workflow_state <> 'deleted' \
+                 AND ( \
+                   (r.context_type = 'Account' AND r.context_id IN (SELECT id FROM sub)) \
+                   OR (r.context_type = 'Course' AND r.context_id IN (SELECT id FROM public.courses WHERE account_id IN (SELECT id FROM sub))) \
+                 ) \
+                 AND EXISTS( \
+                   SELECT 1 FROM public.content_tags ct \
+                   WHERE ct.content_type = 'Rubric' AND ct.content_id = r.id \
+                     AND ct.tag_type = 'learning_outcome' AND ct.workflow_state <> 'deleted' \
+                 ) \
+             )",
+        )
+        .bind(context_id)
+        .fetch_one(pool)
+        .await
+    }
+}
