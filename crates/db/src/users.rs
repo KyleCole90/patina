@@ -136,7 +136,39 @@ pub async fn set_browser_locale(
     .bind(now)
     .execute(pool)
     .await?;
-    Ok(renamed.rows_affected() == 1)
+    if renamed.rows_affected() == 1 {
+        return Ok(true);
+    }
+    // Bulk-created users (e.g. `create_users` factory) skip `before_save :infer_defaults`,
+    // leaving `short_name`, `sortable_name`, `lti_id`, and reminder defaults NULL while
+    // `name` and `uuid` are populated. Fill the exact `infer_defaults` values for clean names.
+    let inferred = sqlx::query(
+        "UPDATE public.users SET
+           browser_locale = $2,
+           updated_at = $3,
+           short_name = COALESCE(NULLIF(short_name, ''), name),
+           sortable_name = COALESCE(NULLIF(sortable_name, ''),
+             CASE WHEN position(' ' in btrim(name)) > 0
+                  THEN regexp_replace(btrim(name), '^(.*)[[:space:]]+([^[:space:]]+)$', '\\2, \\1')
+                  ELSE btrim(name)
+             END),
+           reminder_time_for_due_dates = COALESCE(reminder_time_for_due_dates, 172800),
+           reminder_time_for_grading = COALESCE(reminder_time_for_grading, 0),
+           lti_id = COALESCE(lti_id, gen_random_uuid()::text)
+         WHERE id = $1
+           AND uuid IS NOT NULL
+           AND name IS NOT NULL AND btrim(name) <> '' AND name <> 'User'
+           AND name !~ ','
+           AND btrim(name) !~ '[[:space:]]{2,}'
+           AND btrim(name) !~* '[[:space:]](sn?r\\.?|senior|jn?r\\.?|junior|ii|iii|iv|v|vi|esq\\.?|esquire)$'
+           AND initial_enrollment_type IN ('student', 'teacher', 'ta', 'observer') IS NOT FALSE",
+    )
+    .bind(id)
+    .bind(locale)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(inferred.rows_affected() == 1)
 }
 
 /// `user.used_feature(feature)` with `features_used` as read: the list with
