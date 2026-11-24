@@ -198,7 +198,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
         user_is_student: ctx.can("participate_as_student") && !read_as_admin,
         user_has_been_student: ctx.can("participate_as_student"),
         user_has_been_admin: read_as_admin,
-        user_is_observer: false,
+        user_is_observer: qdb::is_course_observer(pool, course_id, me).await?,
         has_limited_section_visibility: false,
         visible_section_ids: Vec::new(),
     };

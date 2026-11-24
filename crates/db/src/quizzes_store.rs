@@ -1088,6 +1088,21 @@ pub async fn has_active_observer_enrollment(
     Ok(exists)
 }
 
+/// Whether `user_id` has a non-deleted observer enrollment in `course_id`.
+pub async fn is_course_observer(pool: &PgPool, course_id: i64, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.enrollments \
+           WHERE course_id = $1 AND user_id = $2 AND type = 'ObserverEnrollment' \
+             AND workflow_state NOT IN ('deleted', 'rejected', 'inactive') \
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Account row for `Quiz#available_ip_filters` (account chain id, name, parent_account_id, settings).
 #[derive(Debug, Clone, FromRow)]
 pub struct AccountIpFilterRow {
