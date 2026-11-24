@@ -149,7 +149,9 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/wiki", ported(get(html::course_front_page)))
         .route("/courses/{course_id}/wiki/{id}", ported(get(html::course_show_redirect)))
         .route("/courses/{course_id}/pages", ported(get(html::course_index)))
+        .route("/courses/{course_id}/pages/", ported(get(html::course_index)))
         .route("/courses/{course_id}/pages/{id}", ported(get(html::course_show)))
+        .route("/courses/{course_id}/pages/{id}/", ported(get(html::course_show)))
         .route("/courses/{course_id}/pages/{id}/edit", ported(get(html::course_edit)))
         .route(
             "/courses/{course_id}/pages/{wiki_page_id}/revisions",

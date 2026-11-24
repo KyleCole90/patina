@@ -3059,3 +3059,148 @@ pub async fn course_visible_section_ids(
     }
     Ok(Some(rows.into_iter().filter_map(|(_, sid)| sid).collect()))
 }
+
+/// Child group topics matching `DiscussionTopicsController#groups_and_group_topics`.
+/// Returns `(child_topic_id, group_id)` pairs.
+pub async fn user_group_child_topics_for_redirect(
+    pool: &PgPool,
+    root_topic_id: i64,
+    group_category_id: i64,
+    assignment_id: Option<i64>,
+    user_id: i64,
+    read_as_admin: bool,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    let mut override_group_ids: Option<Vec<i64>> = None;
+    if let Some(aid) = assignment_id {
+        let ov_only: Option<bool> = sqlx::query_scalar(
+            "SELECT only_visible_to_overrides FROM public.assignments \
+             WHERE id = $1 AND workflow_state <> 'deleted'",
+        )
+        .bind(aid)
+        .fetch_optional(pool)
+        .await?;
+        if ov_only == Some(true) {
+            let ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT DISTINCT g.id FROM public.groups g \
+                 INNER JOIN public.assignment_overrides ao \
+                   ON ao.set_type = 'Group' AND ao.set_id = g.id \
+                 WHERE g.group_category_id = $1 AND g.workflow_state <> 'deleted' \
+                   AND ao.workflow_state = 'active' AND ao.assignment_id = $2",
+            )
+            .bind(group_category_id)
+            .bind(aid)
+            .fetch_all(pool)
+            .await?;
+            if !ids.is_empty() {
+                override_group_ids = Some(ids);
+            }
+        }
+    }
+
+    if read_as_admin {
+        sqlx::query_as(
+            "SELECT dt.id, dt.context_id \
+             FROM public.discussion_topics dt \
+             WHERE dt.root_topic_id = $1 AND dt.workflow_state <> 'deleted' \
+               AND dt.context_type = 'Group' \
+               AND ($2::bigint[] IS NULL OR dt.context_id = ANY($2)) \
+             ORDER BY dt.id ASC",
+        )
+        .bind(root_topic_id)
+        .bind(override_group_ids.as_deref())
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT dt.id, dt.context_id \
+             FROM public.discussion_topics dt \
+             INNER JOIN public.groups g ON g.id = dt.context_id \
+             INNER JOIN public.group_memberships gm ON gm.group_id = g.id \
+             WHERE dt.root_topic_id = $1 AND dt.workflow_state <> 'deleted' \
+               AND dt.context_type = 'Group' \
+               AND g.group_category_id = $2 AND g.workflow_state <> 'deleted' \
+               AND gm.user_id = $3 AND gm.workflow_state <> 'deleted' \
+               AND ($4::bigint[] IS NULL OR g.id = ANY($4)) \
+             ORDER BY dt.id ASC",
+        )
+        .bind(root_topic_id)
+        .bind(group_category_id)
+        .bind(user_id)
+        .bind(override_group_ids.as_deref())
+        .fetch_all(pool)
+        .await
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DeepLinkEntryRow {
+    pub id: i64,
+    pub root_entry_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub created_at: NaiveDateTime,
+}
+
+pub async fn find_entry_for_deep_link(
+    pool: &PgPool,
+    topic_id: i64,
+    entry_id: i64,
+) -> Result<Option<(DeepLinkEntryRow, NaiveDateTime)>, sqlx::Error> {
+    let Some(entry) = sqlx::query_as::<_, DeepLinkEntryRow>(
+        "SELECT id, root_entry_id, parent_id, created_at \
+         FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND id = $2 \
+         LIMIT 1",
+    )
+    .bind(topic_id)
+    .bind(entry_id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let mut top_created_at = entry.created_at;
+    let mut cur_parent = entry.parent_id;
+    let mut hops = 0;
+    while let Some(pid) = cur_parent {
+        if hops >= 64 {
+            break;
+        }
+        hops += 1;
+        let next: Option<(Option<i64>, NaiveDateTime)> = sqlx::query_as(
+            "SELECT parent_id, created_at FROM public.discussion_entries WHERE id = $1 LIMIT 1",
+        )
+        .bind(pid)
+        .fetch_optional(pool)
+        .await?;
+        match next {
+            Some((next_pid, ca)) => {
+                top_created_at = ca;
+                cur_parent = next_pid;
+            }
+            None => break,
+        }
+    }
+    Ok(Some((entry, top_created_at)))
+}
+
+pub async fn count_root_entries_before(
+    pool: &PgPool,
+    topic_id: i64,
+    created_at: NaiveDateTime,
+    desc: bool,
+) -> Result<i64, sqlx::Error> {
+    let sql = if desc {
+        "SELECT COUNT(*) FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND parent_id IS NULL \
+           AND workflow_state <> 'deleted' AND created_at > $2"
+    } else {
+        "SELECT COUNT(*) FROM public.discussion_entries \
+         WHERE discussion_topic_id = $1 AND parent_id IS NULL \
+           AND workflow_state <> 'deleted' AND created_at < $2"
+    };
+    sqlx::query_scalar(sql)
+        .bind(topic_id)
+        .bind(created_at)
+        .fetch_one(pool)
+        .await
+}

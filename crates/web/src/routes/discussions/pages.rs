@@ -704,8 +704,8 @@ async fn course_topic_show_inner(
     if raw_course.contains('.') || raw_id.contains('.') {
         return Err(Fallback("discussion_topics#show format suffix"));
     }
-    if req.params.has("entry_id") || req.params.get("embed").is_some() {
-        return Err(Fallback("discussion_topics#show deep_link or embed"));
+    if req.params.get("embed") == Some("true") {
+        return Err(Fallback("discussion_topics#show mobile_embed"));
     }
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
@@ -724,14 +724,8 @@ async fn course_topic_show_inner(
     if topic.workflow_state == "deleted" {
         return Err(Fallback("discussion_topics#show deleted topic redirect"));
     }
-    if topic.group_category_id.is_some() && topic.root_topic_id.is_none() {
-        return Err(Fallback("discussion_topics#show group discussion redirect check"));
-    }
     if topic.is_section_specific || topic.only_visible_to_overrides {
         return Err(Fallback("discussion_topics#show section/override visibility"));
-    }
-    if topic.lock_at.is_some() || topic.delayed_post_at.is_some() || topic.unlock_at.is_some() {
-        return Err(Fallback("discussion_topics#show date lock check"));
     }
     if ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
         // Module lock / `context_module_action(:read)` progression update
@@ -748,24 +742,62 @@ async fn course_topic_show_inner(
     )
     .await?;
     let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
-    let (can_read, can_attach_topic, can_update_asg, can_manage_rubrics, can_reply) = pflags
-        .settle(&fenv, |features| {
-            let p = Policy::new(&facts, features, now);
-            let u = Some(UserId(me));
-            let dt = &facts.coursework.discussion_topics[&topic.id];
-            let asg = topic
-                .assignment_id
-                .and_then(|aid| facts.coursework.assignments.get(&aid));
-            (
-                p.grants(dt, u, "read"),
-                p.grants(dt, u, "attach"),
-                asg.is_some_and(|a| p.grants(a, u, "update")),
-                asg.is_some_and(|a| p.grants(a, u, "update")),
-                p.grants(dt, u, "reply"),
+    let (can_read, can_update_topic, can_attach_topic, can_update_asg, can_manage_rubrics, can_reply) =
+        pflags
+            .settle(&fenv, |features| {
+                let p = Policy::new(&facts, features, now);
+                let u = Some(UserId(me));
+                let dt = &facts.coursework.discussion_topics[&topic.id];
+                let asg = topic
+                    .assignment_id
+                    .and_then(|aid| facts.coursework.assignments.get(&aid));
+                (
+                    p.grants(dt, u, "read"),
+                    p.grants(dt, u, "update"),
+                    p.grants(dt, u, "attach"),
+                    asg.is_some_and(|a| p.grants(a, u, "update")),
+                    asg.is_some_and(|a| p.grants(a, u, "update")),
+                    p.grants(dt, u, "reply"),
+                )
+            })
+            .await?;
+
+    // Group discussion redirect check (`DiscussionTopicsController#show` lines 849-857).
+    // Runs before the unauthorized redirect in Rails, and redirects non-updaters
+    // who have exactly one child group topic.
+    if let (Some(gc_id), None) = (topic.group_category_id, topic.root_topic_id) {
+        if !can_update_topic {
+            let child_topics = ddb::user_group_child_topics_for_redirect(
+                pool,
+                topic.id,
+                gc_id,
+                topic.assignment_id,
+                me,
+                ctx.can("read_as_admin"),
             )
-        })
-        .await?;
-    if !can_read {
+            .await?;
+            if child_topics.len() == 1 {
+                let group_id = child_topics[0].1;
+                let mut qs = format!("root_discussion_topic_id={}", topic.id);
+                if let Some(raw_q) = req.fullpath.split_once('?').map(|(_, q)| q) {
+                    if !raw_q.is_empty() {
+                        qs.push('&');
+                        qs.push_str(raw_q);
+                    }
+                }
+                let loc = format!("{}/groups/{group_id}/discussion_topics?{qs}", shell.base_url);
+                return Ok(crate::redirect::found(&loc));
+            }
+        }
+    }
+
+    // `DiscussionTopic#visible_for?` announcement date checks (non-author, non-manager).
+    let ann_hidden_by_date = topic.is_announcement()
+        && topic.user_id != Some(me)
+        && !ctx.can("manage")
+        && !ctx.can("read_as_admin")
+        && (topic.lock_at.is_some_and(|t| now > t) || topic.unlock_at.is_some_and(|t| t > now));
+    if !can_read || ann_hidden_by_date {
         return Err(Fallback("discussion_topics#show unauthorized redirect"));
     }
 
@@ -775,6 +807,24 @@ async fn course_topic_show_inner(
     let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
     let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
     let course_settings = Settings::parse(course_env.settings.as_deref());
+
+    let has_dates =
+        topic.lock_at.is_some() || topic.delayed_post_at.is_some() || topic.unlock_at.is_some();
+    if has_dates
+        && topic.assignment_id.is_some()
+        && (!ctx.can("read_as_admin") || !can_attach_topic)
+    {
+        return Err(Fallback("discussion_topics#show graded date lock check"));
+    }
+    let course_paces = course_settings.truthy("enable_course_paces");
+    let raw_date_locked = !course_paces
+        && (topic.effective_delayed_post_at().is_some_and(|t| t > now)
+            || topic.lock_at.is_some_and(|t| t < now));
+    // `low_level_locked_for?` sets `can_view: true` for `lock_at < now` and `locked?`,
+    // only omitting `can_view` when `unlock_at`/`delayed_post_at > now`.
+    let locked_blocks_read_state = !ctx.can("read_as_admin")
+        && !course_paces
+        && topic.effective_delayed_post_at().is_some_and(|t| t > now);
 
     let course_target = Target::load(&fenv, ContextRef::Course(course_id))
         .await?
@@ -800,12 +850,14 @@ async fn course_topic_show_inner(
         return Err(Fallback("discussion_topics#show lti_asset_processor_discussions"));
     }
 
-    let Some(unfiled_folder_id) = ddb::user_unfiled_folder_id(pool, me).await? else {
-        return Err(Fallback("discussion_topics#show create user unfiled folder"));
-    };
+    let unfiled_folder_id = canvas_db::files_store::get_or_create_unfiled_folder(
+        pool, "User", me, 0, now,
+    )
+    .await?
+    .id;
 
     // Side effects matching Rails `#show`:
-    // 1. `@topic.change_read_state("read", @current_user)`
+    // 1. `@topic.change_read_state("read", @current_user)` (unless `@locked` with `!can_view`)
     let existing_part = ddb::topic_participants_for_user(pool, &[topic.id], me)
         .await?
         .into_iter()
@@ -814,7 +866,7 @@ async fn course_topic_show_inner(
         .as_ref()
         .map(|p| p.workflow_state.as_str())
         .unwrap_or("unread");
-    if cur_state != "read" {
+    if cur_state != "read" && !locked_blocks_read_state {
         let asset_type = if topic.is_announcement() {
             "Announcement"
         } else {
@@ -917,9 +969,42 @@ async fn course_topic_show_inner(
             .collect(),
     };
 
+    let mut current_page: i64 = 0;
+    let mut deep_link_val: Option<Value> = None;
+    if let Some(raw_eid) = req.params.get("entry_id") {
+        if let Ok(eid) = raw_eid.parse::<i64>() {
+            if let Some((entry, top_created_at)) =
+                ddb::find_entry_for_deep_link(pool, topic.id, eid).await?
+            {
+                deep_link_val = Some(json!({
+                    "root_entry_id": entry.root_entry_id,
+                    "parent_id": entry.parent_id,
+                    "entry_id": entry.id,
+                }));
+                let sort_order = if topic.sort_order_locked {
+                    topic.sort_order.as_str()
+                } else {
+                    match existing_part.as_ref().map(|p| p.sort_order.as_str()) {
+                        Some("inherit") => topic.sort_order.as_str(),
+                        Some(other) => other,
+                        None => "asc",
+                    }
+                };
+                let count_before = ddb::count_root_entries_before(
+                    pool,
+                    topic.id,
+                    top_created_at,
+                    sort_order == "desc",
+                )
+                .await?;
+                current_page = count_before / 20;
+            }
+        }
+    }
+
     env.insert("per_page".into(), json!(20));
     env.insert("split_screen_view_initial_page_size".into(), json!(5));
-    env.insert("current_page".into(), json!(0));
+    env.insert("current_page".into(), json!(current_page));
     env.insert(
         "context_rubric_associations_url".into(),
         json!(format!("/courses/{course_id}/rubric_associations")),
@@ -927,6 +1012,9 @@ async fn course_topic_show_inner(
     env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
     env.insert("HAS_GRADING_PERIODS".into(), json!(has_grading_periods));
     env.insert("SECTION_LIST".into(), section_list_json(&filtered_sections, true));
+    if let Some(dl) = deep_link_val {
+        env.insert("discussions_deep_link".into(), dl);
+    }
 
     // SpeedGrader URL template if graded discussion
     let asg_meta = match topic.assignment_id {
@@ -947,8 +1035,9 @@ async fn course_topic_show_inner(
     }
 
     let allow_student_att = course_settings.not_false("allow_student_forum_attachments");
-    let can_attach_entries =
-        can_attach_topic || (allow_student_att && ctx.can("post_to_forum"));
+    let available_for = topic.published() && !topic.locked && !raw_date_locked;
+    let can_attach_entries = can_attach_topic
+        || (allow_student_att && ctx.can("post_to_forum") && available_for);
     let assign_to_tags =
         account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
     let can_manage_tags = ctx.can("manage_tags_add")

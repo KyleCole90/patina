@@ -66,7 +66,15 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::course_announcements_index)),
         )
         .route(
+            "/courses/{course_id}/announcements/",
+            ported(get(pages::course_announcements_index)),
+        )
+        .route(
             "/groups/{group_id}/announcements",
+            ported(get(pages::group_announcements_index)),
+        )
+        .route(
+            "/groups/{group_id}/announcements/",
             ported(get(pages::group_announcements_index)),
         )
         .route(
@@ -78,7 +86,15 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::course_topics_index)),
         )
         .route(
+            "/courses/{course_id}/discussion_topics/",
+            ported(get(pages::course_topics_index)),
+        )
+        .route(
             "/groups/{group_id}/discussion_topics",
+            ported(get(pages::group_topics_index)),
+        )
+        .route(
+            "/groups/{group_id}/discussion_topics/",
             ported(get(pages::group_topics_index)),
         )
         .route(
@@ -91,6 +107,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/discussion_topics/{id}",
+            ported(get(pages::course_topic_show)),
+        )
+        .route(
+            "/courses/{course_id}/discussion_topics/{id}/",
             ported(get(pages::course_topic_show)),
         )
         .route(
