@@ -526,7 +526,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     }
     if ctx.can("read_roster") {
         menu.push_str(&format!(
-            "      <li role=\"presentation\">\n      <a href=\"{base_url}/courses/{cid}/user_services\"><i class=\"icon-link\"></i>View Registered Services</a>\n      </li>\n"
+            "      <li role=\"presentation\">\n      <a href=\"/courses/{cid}/user_services\"><i class=\"icon-link\"></i>View Registered Services</a>\n      </li>\n"
         ));
     }
     if self_registration && ctx.can("generate_observer_pairing_code") {
