@@ -744,6 +744,11 @@ pub struct SgSubmission {
     pub sticker: Option<String>,
     pub body_word_count: Option<i32>,
     pub extra_attempts: Option<i32>,
+    pub lti_user_id: Option<String>,
+    pub last_comment_at: Option<NaiveDateTime>,
+    pub root_account_id: Option<i64>,
+    pub lti_id: Option<String>,
+    pub real_submitter_id: Option<i64>,
 }
 
 const SG_SUBMISSION_COLS: &str = "
@@ -756,7 +761,8 @@ const SG_SUBMISSION_COLS: &str = "
     points_deducted::float8 AS points_deducted, grading_period_id, seconds_late_override,
     anonymous_id, posted_at, posted_comments_at, cached_quiz_lti, cached_tardiness,
     redo_request, resource_link_lookup_uuid::text AS resource_link_lookup_uuid,
-    proxy_submitter_id, custom_grade_status_id, sticker, body_word_count, extra_attempts
+    proxy_submitter_id, custom_grade_status_id, sticker, body_word_count, extra_attempts,
+    lti_user_id, last_comment_at, root_account_id, lti_id::text AS lti_id, real_submitter_id
 ";
 
 pub async fn find_submission_by_user(
@@ -1855,6 +1861,88 @@ pub async fn canvadoc_exists_for_attachments(
         )",
     )
     .bind(attachment_ids)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn has_active_outcome_proficiency(
+    pool: &PgPool,
+    course_id: i64,
+    account_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "WITH RECURSIVE chain AS (
+            SELECT id, parent_account_id FROM public.accounts WHERE id = $2
+            UNION ALL
+            SELECT a.id, a.parent_account_id FROM public.accounts a
+            INNER JOIN chain c ON a.id = c.parent_account_id
+        )
+        SELECT EXISTS(
+            SELECT 1 FROM public.outcome_proficiencies
+            WHERE workflow_state = 'active'
+              AND (
+                (context_type = 'Course' AND context_id = $1)
+                OR (context_type = 'Account' AND context_id IN (SELECT id FROM chain))
+              )
+        )",
+    )
+    .bind(course_id)
+    .bind(account_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn active_instructor_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT DISTINCT user_id
+         FROM public.enrollments
+         WHERE course_id = $1
+           AND type IN ('TaEnrollment', 'TeacherEnrollment')
+           AND workflow_state NOT IN ('inactive', 'completed', 'deleted', 'invited')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn rubric_assessments_count_for_association(
+    pool: &PgPool,
+    rubric_association_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM public.rubric_assessments WHERE rubric_association_id = $1",
+    )
+    .bind(rubric_association_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn rubric_assessments_for_submission(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<SgRubricAssessment>, sqlx::Error> {
+    sqlx::query_as::<_, SgRubricAssessment>(
+        "SELECT id, user_id, rubric_id, rubric_association_id, score, data, created_at,
+                updated_at, artifact_id, artifact_type, assessment_type, assessor_id,
+                artifact_attempt, hide_points, root_account_id
+         FROM public.rubric_assessments
+         WHERE artifact_type = 'Submission'
+           AND artifact_id = $1
+           AND rubric_association_id IS NOT NULL
+         ORDER BY id ASC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn has_active_grading_periods(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT 1 FROM public.grading_periods WHERE workflow_state = 'active')",
+    )
     .fetch_one(pool)
     .await
 }

@@ -5,7 +5,7 @@
 //! - `anonymous_moderated_submission_comments_json` & `provisional_grade_json`
 //! - `students_visible_to` & `sections_visible_to`
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use axum::response::Response;
 use canvas_core::yaml::{self, RubyValue, Value as Yaml};
@@ -31,14 +31,6 @@ pub(crate) const DEFAULT_AVATAR_FALLBACK: &str = "/images/messages/avatar-50.png
 // ============================================================================
 // Parsing, time, and response helpers
 // ============================================================================
-
-pub(crate) fn parse_id(raw: &str, name: &'static str) -> Result<i64, Fallback> {
-    let s = raw.split('.').next().unwrap_or(raw);
-    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Fallback(name));
-    }
-    s.parse::<i64>().map_err(|_| Fallback(name))
-}
 
 pub(crate) fn parse_id_or_404(raw: &str) -> Option<i64> {
     let s = raw.split('.').next().unwrap_or(raw);
@@ -76,12 +68,6 @@ pub(crate) fn opt_time(t: Option<NaiveDateTime>) -> Value {
     t.map_or(Value::Null, |dt| Value::String(fmt_time(dt)))
 }
 
-pub(crate) fn fmt_time_millis(t: NaiveDateTime) -> String {
-    // ActiveSupport `Time#as_json` uses ISO8601 with 3 decimal places when needed,
-    // or standard seconds in Canvas (`ActiveSupport::JSON::Encoding.time_precision = 0`).
-    t.format("%Y-%m-%dT%H:%M:%SZ").to_string()
-}
-
 /// Parse Ruby `Time.zone.parse(str)` formats seen in check-suite traffic.
 pub(crate) fn parse_ruby_time(raw: &str) -> Option<NaiveDateTime> {
     let s = raw.trim();
@@ -101,8 +87,12 @@ pub(crate) fn parse_ruby_time(raw: &str) -> Option<NaiveDateTime> {
             return Some(dt.with_timezone(&Utc).naive_utc());
         }
     }
-    // Strip trailing " UTC" if present
-    let stripped = s.strip_suffix(" UTC").unwrap_or(s);
+    // Strip trailing " UTC", " Z", or "Z" if present
+    let stripped = s
+        .strip_suffix(" UTC")
+        .or_else(|| s.strip_suffix(" Z"))
+        .or_else(|| s.strip_suffix('Z'))
+        .unwrap_or(s);
     for fmt in [
         "%Y-%m-%d %H:%M:%S",
         "%Y-%m-%d %H:%M:%S%.f",
@@ -200,7 +190,14 @@ pub(crate) struct SgPerm<'a> {
 
 impl<'a> SgPerm<'a> {
     pub async fn load(call: &'a Call, scope: &GroupScope) -> Result<SgPerm<'a>, Fallback> {
-        let app = &call.ctx.app;
+        Self::load_from_ctx(&call.ctx, scope).await
+    }
+
+    pub async fn load_from_ctx(
+        ctx: &'a crate::ctx::Ctx,
+        scope: &GroupScope,
+    ) -> Result<SgPerm<'a>, Fallback> {
+        let app = &ctx.app;
         let pool = app.db.default_pool();
         let site_admin = canvas_db::accounts::special(pool, "site_admin")
             .await?
@@ -209,7 +206,7 @@ impl<'a> SgPerm<'a> {
         let mut scope = scope.clone();
         scope
             .accounts
-            .extend([AccountId(site_admin), AccountId(call.ctx.domain_root_account.id)]);
+            .extend([AccountId(site_admin), AccountId(ctx.domain_root_account.id)]);
         Ok(SgPerm {
             facts: load_groups(pool, &scope).await?,
             flags: PolicyFlags::new(&app.flags),
@@ -217,10 +214,10 @@ impl<'a> SgPerm<'a> {
                 pool,
                 registry: &app.flags,
                 site_admin_id: Some(site_admin),
-                domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                domain_root_account_id: Some(ctx.domain_root_account.id),
                 local: app.test_mode,
             },
-            now: call.ctx.clock.now_naive(),
+            now: ctx.clock.now_naive(),
             site_admin,
         })
     }
@@ -521,28 +518,6 @@ pub(crate) fn grader_ids_to_anonymous_ids(
         .collect()
 }
 
-/// `Assignments::GraderIdentities#anonymous_grader_identities_by_anonymous_id`
-pub(crate) fn anonymous_grader_identities_by_anonymous_id(
-    a: &SgAssignment,
-    graders: &[ModerationGraderRow],
-) -> Map<String, Value> {
-    if !a.moderated_grading {
-        return Map::new();
-    }
-    // `ordered_moderation_graders_with_slot_taken` = `slot_taken = true`, `ORDER BY anonymous_id ASC`
-    let mut taken: Vec<&ModerationGraderRow> = graders.iter().filter(|g| g.slot_taken).collect();
-    taken.sort_by(|x, y| x.anonymous_id.cmp(&y.anonymous_id));
-    let mut map = Map::new();
-    for (idx, g) in taken.into_iter().enumerate() {
-        let position = idx + 1;
-        let mut entry = Map::new();
-        entry.insert("name".into(), json!(format!("Grader {position}")));
-        entry.insert("id".into(), json!(g.anonymous_id));
-        map.insert(g.anonymous_id.clone(), Value::Object(entry));
-    }
-    map
-}
-
 /// `AbstractAssignment#anonymous_student_identities`:
 /// returns `user_id -> (name: "Student N", position: N, anonymous_id)`
 pub(crate) async fn anonymous_student_identities(
@@ -556,21 +531,6 @@ pub(crate) async fn anonymous_student_identities(
         map.insert(row.user_id, (format!("Student {pos}"), pos, row.anonymous_id));
     }
     Ok(map)
-}
-
-/// `AbstractAssignment#can_view_audit_trail?(user)`
-pub(crate) fn can_view_audit_trail(p: &Policy, a: &SgAssignment, user_id: i64) -> bool {
-    let auditable = a.anonymous_grading || a.moderated_grading;
-    auditable
-        && !a.muted.unwrap_or(false)
-        && grades_published(a)
-        && course_grants(p, a.context_id, user_id, "view_audit_trail")
-}
-
-/// `AbstractAssignment#can_reassign?(grader)`
-pub(crate) fn can_reassign(p: &Policy, a: &SgAssignment, user_id: i64) -> bool {
-    (a.final_grader_id.is_none() || a.final_grader_id == Some(user_id))
-        && course_grants(p, a.context_id, user_id, "manage_grades")
 }
 
 /// `AbstractAssignment#anonymous_participants?`
@@ -954,9 +914,10 @@ pub(crate) fn anonymous_moderated_submission_comments_json(
     viewer_id: i64,
     avatars_enabled: bool,
     anonymize_students_flag: bool,
+    enc_key: &str,
     student_ids_to_anon: &HashMap<i64, Option<String>>,
     grader_ids_to_anon: &HashMap<i64, String>,
-    users_by_id: &HashMap<i64, SgUserRow>,
+    _users_by_id: &HashMap<i64, SgUserRow>,
 ) -> Vec<Value> {
     let display_avatars = avatars_enabled && !grade_as_group(a);
     let anon_students = !can_view_student_names(p, a, viewer_id, anonymize_students_flag);
@@ -966,24 +927,25 @@ pub(crate) fn anonymous_moderated_submission_comments_json(
         .iter()
         .map(|c| {
             let mut obj = Map::new();
-            obj.insert("id".into(), json!(c.id));
-            obj.insert("comment".into(), json!(c.comment));
+            obj.insert("attempt".into(), json!(c.attempt));
             obj.insert("author_id".into(), json!(c.author_id));
             obj.insert("author_name".into(), json!(c.author_name));
-            obj.insert("group_comment_id".into(), json!(c.group_comment_id));
+            obj.insert(
+                "cached_attachments".into(),
+                parse_cached_attachments(c.cached_attachments.as_deref()),
+            );
+            obj.insert("comment".into(), json!(c.comment));
             obj.insert("created_at".into(), opt_time(c.created_at));
+            obj.insert("draft".into(), json!(c.draft));
+            obj.insert("group_comment_id".into(), json!(c.group_comment_id));
+            obj.insert("id".into(), json!(c.id));
             obj.insert("media_comment_id".into(), json!(c.media_comment_id));
             obj.insert("media_comment_type".into(), json!(c.media_comment_type));
-            obj.insert("cached_attachments".into(), parse_cached_attachments(c.cached_attachments.as_deref()));
-            obj.insert("draft".into(), json!(c.draft));
-            obj.insert("attempt".into(), json!(c.attempt));
             if display_avatars {
                 let av = c
                     .author_id
-                    .and_then(|uid| users_by_id.get(&uid))
-                    .and_then(|u| u.avatar_image_url.as_deref())
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(DEFAULT_AVATAR_FALLBACK);
+                    .map(|uid| super::json::avatar_path(enc_key, uid))
+                    .unwrap_or_else(|| DEFAULT_AVATAR_FALLBACK.to_string());
                 obj.insert("avatar_path".into(), json!(av));
             }
             let publishable = c.draft && c.author_id == Some(viewer_id);
@@ -1081,6 +1043,8 @@ pub(crate) fn rubric_assessment_as_json(
     obj.insert("assessor_id".into(), json!(ra.assessor_id));
     obj.insert("artifact_attempt".into(), json!(ra.artifact_attempt));
     obj.insert("hide_points".into(), json!(ra.hide_points));
+    obj.insert("root_account_id".into(), json!(ra.root_account_id));
+    obj.insert("rubric_assessment_imports_id".into(), Value::Null);
     obj.insert("assessor_name".into(), json!(assessor_name));
     obj
 }
@@ -1096,6 +1060,7 @@ pub(crate) fn provisional_grade_json(
     viewer_id: i64,
     avatars_enabled: bool,
     anonymize_students_flag: bool,
+    enc_key: &str,
     comments: &[&SgCommentRow],
     rubric_assessments: &[SgRubricAssessment],
     student_ids_to_anon: &HashMap<i64, Option<String>>,
@@ -1125,6 +1090,7 @@ pub(crate) fn provisional_grade_json(
         viewer_id,
         avatars_enabled,
         anonymize_students_flag,
+        enc_key,
         student_ids_to_anon,
         grader_ids_to_anon,
         users_by_id,
@@ -1153,10 +1119,43 @@ pub(crate) fn map_by_id<T>(items: Vec<T>, id_fn: impl Fn(&T) -> i64) -> HashMap<
     items.into_iter().map(|x| (id_fn(&x), x)).collect()
 }
 
-pub(crate) fn group_by_key<T>(items: Vec<T>, key_fn: impl Fn(&T) -> i64) -> BTreeMap<i64, Vec<T>> {
-    let mut map: BTreeMap<i64, Vec<T>> = BTreeMap::new();
-    for item in items {
-        map.entry(key_fn(&item)).or_default().push(item);
+/// Parse Ruby/Psych YAML (including `!ruby/object:ActiveSupport::TimeWithZone`
+/// and `&1` anchors in `versions.yaml`) into a JSON object via `yaml_rust2`.
+pub(crate) fn parse_yaml_object(raw: &str) -> Map<String, Value> {
+    let Ok(docs) = yaml_rust2::YamlLoader::load_from_str(raw) else {
+        return Map::new();
+    };
+    let Some(doc) = docs.first() else {
+        return Map::new();
+    };
+    match ryaml_to_json(doc) {
+        Value::Object(m) => m,
+        _ => Map::new(),
     }
-    map
+}
+
+fn ryaml_to_json(y: &yaml_rust2::Yaml) -> Value {
+    match y {
+        yaml_rust2::Yaml::Real(s) => s.parse::<f64>().map(json_f64).unwrap_or(Value::Null),
+        yaml_rust2::Yaml::Integer(i) => json!(i),
+        yaml_rust2::Yaml::String(s) => json!(s),
+        yaml_rust2::Yaml::Boolean(b) => json!(b),
+        yaml_rust2::Yaml::Array(arr) => Value::Array(arr.iter().map(ryaml_to_json).collect()),
+        yaml_rust2::Yaml::Hash(h) => {
+            let mut m = Map::new();
+            for (k, v) in h {
+                let key = match k {
+                    yaml_rust2::Yaml::String(s) => s.clone(),
+                    yaml_rust2::Yaml::Integer(i) => i.to_string(),
+                    yaml_rust2::Yaml::Boolean(b) => b.to_string(),
+                    _ => continue,
+                };
+                m.insert(key, ryaml_to_json(v));
+            }
+            Value::Object(m)
+        }
+        yaml_rust2::Yaml::Null
+        | yaml_rust2::Yaml::BadValue
+        | yaml_rust2::Yaml::Alias(_) => Value::Null,
+    }
 }

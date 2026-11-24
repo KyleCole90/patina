@@ -156,21 +156,29 @@ async fn status_action(
         };
     let pool = call.ctx.app.db.default_pool();
 
-    // Matches Rails subclass `status`: resolves `@student` via `find_by!` BEFORE `super`'s `authorized_action`.
+    // Matches Rails subclass `status`: `params.require(...)` -> 400, then `find_by!` -> 404 BEFORE `super`'s `authorized_action`.
     let submission = if anonymous {
-        let Some(anon_id) = call.params.get("anonymous_id").filter(|s| !s.is_empty()) else {
-            return Ok(not_found(&call));
+        let Some(anon_id) = call.params.get("anonymous_id") else {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": [{ "message": "anonymous_id is missing" }] }),
+            ));
         };
+        if anon_id.is_empty() {
+            return Ok(not_found(&call));
+        }
         match db::find_submission_by_anonymous_id(pool, assignment.id, anon_id).await? {
             Some(s) => s,
             None => return Ok(not_found(&call)),
         }
     } else {
-        let Some(student_id) = call
-            .params
-            .get("student_id")
-            .and_then(parse_id_or_404)
-        else {
+        let Some(student_raw) = call.params.get("student_id") else {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": [{ "message": "student_id is missing" }] }),
+            ));
+        };
+        let Some(student_id) = parse_id_or_404(student_raw) else {
             return Ok(not_found(&call));
         };
         match db::find_submission_by_user(pool, assignment.id, student_id).await? {
@@ -268,6 +276,14 @@ async fn status_action(
     let mut student_ids_to_anon: HashMap<i64, Option<String>> = HashMap::new();
     student_ids_to_anon.insert(submission.user_id, submission.anonymous_id.clone());
 
+    let enc_key = call
+        .ctx
+        .app
+        .encryption_keys
+        .first()
+        .map(String::as_str)
+        .unwrap_or("");
+
     let mut pg_list: Vec<Value> = Vec::new();
     let mut final_pg_val: Option<Value> = None;
 
@@ -287,6 +303,7 @@ async fn status_action(
                 me,
                 avatars_enabled,
                 anon_students_flag,
+                enc_key,
                 &pg_comments,
                 pg_ras,
                 &student_ids_to_anon,
@@ -800,7 +817,7 @@ async fn serialize_users(
                 match v.user_json(&canvas_serializers::user::UserArgs {
                     user: uid,
                     includes: &[],
-                    course: None,
+                    course: Some(course_id),
                     enrollments: None,
                     excludes: &[],
                 }) {

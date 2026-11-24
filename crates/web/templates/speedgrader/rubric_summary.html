@@ -1,0 +1,75 @@
+<div class="rubric_container rubric rubric_summary {% if free_form %}free_form{% endif %}" id="rubric_summary_{{ rubric_id }}" style="hidden">
+  <div class="screenreader-only"><h3>Rubric</h3></div>
+  <div class="rubric_title" style="">
+    <span class="title">{{ rubric_title }}</span>
+    <span class="id" style="display: none;">{{ rubric_id }}</span>
+  </div>
+<table class="rubric_table">
+<caption>
+  <div class="screenreader-only">
+    <span class="title">{{ rubric_title }}</span>
+  </div>
+</caption>
+<thead>
+  <tr>
+    <th>Criteria</th>
+    <th>Assessment</th>
+  </tr>
+</thead>
+<tbody>
+{%- for c in criteria %}
+<tr id="criterion_{{ c.id }}" class="criterion  criterion_{{ c.id }} {% if c.ignore_for_scoring %}ignore_criterion_for_scoring{% endif %} {% if c.learning_outcome_id %}learning_outcome_criterion{% endif %}">
+  <td class="criterion_description">
+{%- if c.learning_outcome_id %}
+      <i class="learning_outcome_flag icon-outcomes" aria-hidden="true"></i>
+      <span class="screenreader-only">This criterion is linked to a Learning Outcome</span>
+{%- endif %}
+    <span class="description_title">{{ c.truncated_description }}</span>
+    <span class="learning_outcome_id" style="display: none;">{{ c.learning_outcome_id_str }}</span>
+    <span class="criterion_id" style="display: none;">{{ c.id }}</span>
+    <div class="long_description_holder editing {% if not c.long_description %}empty{% endif %}">
+      <a href="#" class="long_description_link">view longer description</a>
+      <textarea aria-label="Long Description" class="long_description" style="display: none;">{{ c.long_description }}</textarea>
+    </div>
+  </td>
+  <td class="points_form">
+      <div class="ratings">
+{%- for r in c.ratings %}
+        <div class="rating_holder"><span id="rating_{{ r.id }}" class="rating {% if r.edge %}edge_rating{% endif %}">{{ r.description }}</span></div>
+{%- endfor %}
+      </div>
+      <div class="rating description" style=""></div>
+      <a
+        href="#"
+        class="rating_comments_dialog_link"
+        title="Click to see full comments"
+        style="margin-top: 5px;"
+      ><span class="rating rating_custom"></span></a>
+      <div class="displaying">
+        <span class="nobr x_out_of_x">
+            <span class="criterion_points" style=""></span>/
+            <span class="criterion_points_possible">{{ c.points_str }}</span> pts
+        </span>
+      </div>
+      <div class="ignoring">
+        <span class="x_out_of_x"> -- </span>
+      </div>
+  </td>
+</tr>
+{%- endfor %}
+  <tr class="summary" style="">
+    <td colspan="2" style="padding-right: 10px; text-align: right;">
+      Total Points:
+      <span class='rubric_total' style=''>0</span> out of <span class='points_possible'>{{ points_possible_str }}</span>
+    </td>
+  </tr>
+</tbody>
+</table>
+</div>
+<div class="button-container" style="">
+  <button class="toggle_full_rubric edit btn">Edit Assessment</button>
+{%- if checkpointed %}
+    <div id="rubrics_checkpoints_info">
+    </div>
+{%- endif %}
+</div>

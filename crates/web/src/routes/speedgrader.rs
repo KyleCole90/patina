@@ -7,7 +7,10 @@
 //! - `rubric_assessments#create`
 
 pub(crate) mod common;
+mod json;
 mod moderation;
+mod page;
+mod rubric_assessments;
 mod settings;
 
 use axum::Router;
@@ -18,10 +21,24 @@ use crate::AppState;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        // SpeedGrader page (HTML + Accept: application/json) and .json
+        .route(
+            "/courses/{course_id}/gradebook/speed_grader",
+            ported(get(page::speed_grader_route)),
+        )
+        .route(
+            "/courses/{course_id}/gradebook/speed_grader.json",
+            ported(get(json::speed_grader_json_route)),
+        )
         // SpeedGrader settings
         .route(
             "/courses/{course_id}/gradebook/speed_grader_settings",
             ported(post(settings::speed_grader_settings)),
+        )
+        // Rubric assessments
+        .route(
+            "/courses/{course_id}/rubric_associations/{rubric_association_id}/assessments",
+            ported(post(rubric_assessments::create_rubric_assessment)),
         )
         // Provisional Grades API
         .route(

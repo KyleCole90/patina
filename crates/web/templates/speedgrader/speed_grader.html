@@ -1,0 +1,502 @@
+<div style="position: absolute; top: 0; left: 0; right: 0; bottom: 0;display: flex;flex-direction: column;" id="classic_speedgrader_container">
+  <figure id="speed_grader_timeout_alert"></figure>
+  <figure id="speed_grader_loading"></figure>
+  <h1 class="screenreader-only">SpeedGrader</h1>
+  <nav id="gradebook_header_container">
+    <form class="speed_grader_nav_form" action="/courses/{{ course_id }}/gradebook/update_submission" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />
+    <div id="gradebook_header" class="subheadContent" style="display:none;">
+      <div id="speedgrader-icons" class="gradebookActions subheadContent subheadContent--flex-start">
+        <a href="{{ base_url }}/courses/{{ course_id }}/gradebook" id="speed_grader_gradebook_link" class="Button Button--icon-action-rev gradebookActions__Button gradebook-icon-link" title="Gradebook">
+          <i class="icon-gradebook" aria-hidden="true"></i>
+          <span class="screenreader-only" aria-hidden="true">Gradebook</span>
+        </a>
+        <span id="speed_grader_post_grades_menu_mount_point"></span>
+        <span id="speed_grader_settings_mount_point"></span>
+      </div>
+
+      <div class="assignmentDetails">
+        <a id="assignment_url" role="button" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}">
+          <h2 class="assignmentDetails__Title">{{ assignment_title }}</h2>
+        </a>
+        <p class="assignmentDetails__Info">
+          <span>{{ due_date_text }}</span>
+          - <a id="context_title" href="/courses/{{ course_id }}">{{ course_short_name }}</a>
+        </p>
+      </div>
+
+      <div class="statsMetric subheadContent">
+        <div class="statsMetric__Item">
+          <div class="statsMetric__Item-value" id="x_of_x_graded"></div>
+          <div class="statsMetric__Item-label">Graded</div>
+        </div>
+        <div id="average-score-wrapper" class="statsMetric__Item" tabindex="0">
+          <div class="statsMetric__Item-value" id='average_score'>0.0</div>
+          <div class="statsMetric__Item-label">Average</div>
+        </div>
+        <div class="statsMetric__Item">
+          <div class="statsMetric__Item-value" id="x_of_x_students_frd"></div>
+          <div class="statsMetric__Item-label" id="gradee"></div>
+        </div>
+      </div>
+
+      <div class="studentSelection subheadContent--flex-end">
+        <button id="prev-student-button" class="Button Button--icon-action-rev gradebookMoveToNext prev" type="button" aria-label="Previous">
+          <i class="icon-arrow-left prev" aria-hidden="true"></i>
+        </button>
+{%- if avatars_enabled %}
+          <div id="avatar" class="gradebookAvatar">
+            <img src="/images/blank.png" id="avatar_image" alt=""/>
+          </div>
+{%- endif %}
+        <div id="combo_box_container"></div>
+        <button id="next-student-button" class="Button Button--icon-action-rev gradebookMoveToNext next" type="button" aria-label="Next">
+          <i class="icon-arrow-right next" aria-hidden="true"></i>
+        </button>
+      </div>
+</form>    </div>
+  </nav>
+  <figure id="enrollment_inactive_notice" class="alert alert-info" style="display: none;">
+    <span>Notice: Inactive Student</span>
+  </figure>
+  <figure id="enrollment_concluded_notice" class="alert alert-info" style="display: none;">
+    <span>Notice: Concluded Student</span>
+  </figure>
+  <figure id="closed_gp_notice" class="alert alert-info" style="display:none">
+    <span>Notice: The grading period is closed for this student</span>
+  </figure>
+  <section id="full_width_container" style="display:none; flex: 1;">
+    <div id="left_side">
+    <div id="screen-capture-indicator-mount-point"></div>
+      <div id="left_side_inner">
+        <div id="no_annotation_warning" class="alert speedgrader_alert">
+          <a class="dismiss_alert close" href="#">×</a>
+          Annotations are not available for this document
+        </div>
+        <div id="comment_saved" class="alert alert-success speedgrader_alert">
+          <button aria-label="Close" class="dismiss_alert close">×</button>
+          <div id="comment_saved_message">
+            Your comment was auto-saved as a draft.
+          </div>
+        </div>
+        <div id="comment_submitted" class="alert alert-success speedgrader_alert">
+          <button aria-label="Close" class="dismiss_alert close">×</button>
+          <div id="comment_submitted_message">
+            Your comment has been submitted.
+          </div>
+        </div>
+        <div id="reassignment_complete" class="alert alert-success speedgrader_alert">
+          <button aria-label="Close" class="dismiss_alert close">×</button>
+          <div id="reassignment_complete_message">
+            The assignment has been reassigned.
+          </div>
+        </div>
+        <div id='submissions_container'>
+          <div id="this_student_does_not_have_a_submission">
+            <h3>
+              {% if grade_as_group %}
+                This group does not have a submission for this assignment
+              {% else %}
+                This student does not have a submission for this assignment
+              {% endif %}
+            </h3>
+          </div>
+          <div id="this_student_has_a_submission">
+            <h3>
+              This student has submitted the assignment
+              <span class="subheader">This student&#39;s responses are hidden because this assignment is anonymous.</span>
+            </h3>
+          </div>
+          <div id="iframe_holder" style="display:none;"></div>
+          <div id="ams_grading_container" style="display:none; height: 100%; width: 100%; overflow: auto;"></div>
+          <div id="resize_overlay" style="display:none;"></div>
+        </div>
+      </div>
+    </div>
+    <div id="speed_grader_rubric_assessment_tray_wrapper"></div>
+    <div id="right_side">
+      <div id="not_gradeable_message">This submission has already been graded and is ready for moderation.</div>
+      <div class="width_resizer full_height" id="width_resizer_ew"></div>
+      <div class="width_resizer full_height" id="width_resizer_ns"></div>
+      <div class=right_side_content>
+        <div id="rightside_inner" class="full_height">
+          <div class="secondary_mount_point_container">
+            <div id="speed_grader_edit_status_secondary_mount_point"></div>
+          </div>
+          <div id="submission_details" class="content_box">
+            <div style="display: flex;">
+              <div id="multiple_submissions" style="display:flex; flex: 1; gap: 3px;"></div>
+              <div id="speed_grader_edit_status_mount_point"></div>
+            </div>
+            <div id="submission_not_newest_notice" title='use the dropdown above to change which submission to look at'>Note: This is not the most recent submission</div>
+            <div id="submission_attachment_viewed_at_container"></div>
+            <div id="submission_word_count"></div>
+            <div id="submission_files_container">
+              <label>Submitted Files: <span class="labelText--not-bold">(click to load)</span>&nbsp;</label>
+              <div id="submission_files_list">
+                <div id="submission_file_hidden"  class="submission-file" style='display:none;'>
+                  <span class="turnitin_score_container"></span>
+                  <a class="display_name no-hover" href="{{ preview_url }}" title="Preview this File">???</a>
+                  <span id="react_pill_container"></span>
+                  <a role="button" class="submission-file-delete icon-trash" href="/api/v1/files/{{ '{{' }}attachmentId{{ '}}' }}?replace=1" style="display:none;">
+                    <span class="screenreader-only">Delete this file</span>
+                  </a>
+                  <a role="button" class="submission-file-download icon-download" href="{{ download_url }}" download>
+                    <span class="screenreader-only">Download this file</span>
+                  </a>
+                </div>
+              </div>
+              <div class="turnitin_info_container"></div>
+            </div>
+          </div>
+
+          <div class="content_box">
+{%- if show_discussions_nav %}
+              <div id="speed_grader_discussions_navigation_mount_point"></div>
+{%- endif %}
+            <div id="speed_grader_lti_asset_reports_mount_point"></div>
+{%- if has_active_rubric %}
+            <div id="rubric_full" style="display: none;">
+                <h2>Grading</h2>
+                <div id="rubric_holder">
+{{ rubric_full_html }}
+                  <div class="button-container">
+{%- if manage_grades %}
+                      <button type="button" class="save_rubric_button Button Button--primary">Save</button>
+{%- endif %}
+                    <button type="button" class="hide_rubric_link Button">Cancel</button>
+                  </div>
+                  <a href="{{ update_rubric_assessment_url }}" class="update_rubric_assessment_url" style="display: none;">&nbsp;</a>
+{{ rubric_dialog_html }}
+                </div>
+            </div>
+{%- endif %}
+
+{%- if show_grading_section %}
+            <div id="grades-loading-spinner"></div>
+
+            <div style="display: flex;">
+              <div id="grading" style="flex: 1;">
+                <div style="display: flex;">
+                  <div style="flex: 1">
+                    <h2 class="gradebookHeader--rightside">Assessment</h2>
+{%- if show_grade_container %}
+                    <div id="grade_container">
+<label class="bold" for="grading-box-extended">
+{%- if not has_sub_assignments %}
+    <div id="grading-box-points-possible">
+      Grade
+{%- if grading_type == "points" %}
+        out of {{ points_possible_rounded }}
+{%- elif grading_type != "gpa_scale" %}
+        (<span class="score"></span> / {{ points_possible_rounded }})
+{%- endif %}
+    </div>
+{%- endif %}
+
+  <div id="speed_grader_hidden_submission_pill_mount_point"></div>
+
+{%- if checkpoints_parent %}
+    <div id="speed_grader_checkpoints_mount_point"></div>
+{%- elif grading_type == "pass_fail" %}
+      <select id="grading-box-extended" class="pass_fail_grading_type">
+        <option value="">---</option>
+        <option value="complete">Complete</option>
+        <option value="incomplete">Incomplete</option>
+        <option value="EX">Excused</option>
+      </select>
+{%- elif grading_type in ["points", "percent", "letter_grade", "gpa_scale"] %}
+      <input type="text" id="grading-box-extended" autocomplete="off" maxlength="254"/>
+{%- endif %}
+
+  <span id="grading-box-selected-grader"></span>
+</label>
+
+<div id="deduction-box" class="hidden">
+  <div class="deduction-box-labels">
+    <div class="error">
+      Late Penalty:
+    </div>
+    <div class="primary">
+      Final Grade:
+    </div>
+  </div>
+  <div class="deduction-box-values">
+    <div id="points-deducted" class="error bold"></div>
+    <div id="final-grade" class="primary bold"></div>
+  </div>
+</div>
+
+                      <span class="turnitin_score_container"></span>
+                      <a href="#" id="submit_same_score"><br>Use this same grade for the resubmission</a>
+                      <div class="turnitin_info_container"></div>
+                    </div>
+                  </div>
+{%- if stickers_enabled %}
+                  <div id="submission_sticker_mount_point"></div>
+{%- endif %}
+                </div>
+
+                <div id="grading_details_mount_point"></div>
+{%- else %}
+                  </div>
+                </div>
+{%- endif %}
+
+{%- if has_active_rubric %}
+                  <div id="rubric_summary_holder">
+                    <div id="rubric_assessments_list_and_edit_button_holder">
+                      <span id="rubric_assessments_list">
+                        <h2>Select Rubric</h2>
+                        <select id="rubric_assessments_select"></select>
+                      </span>
+                    </div>
+                    <div id="rubric_summary_container">
+{{ rubric_summary_html }}
+                    </div>
+                  </div>
+{%- endif %}
+
+                <div id="speed_grader_assessment_audit_button_mount_point"></div>
+              </div><!-- end #grading -->
+              <div id="enhanced-rubric-assessment-container"></div>
+            </div>
+{%- endif %}
+          </div>
+
+          <div class="content_box">
+            <h2>
+{%- if a2_enabled %}
+                Comments for this Attempt
+{%- else %}
+                Assignment Comments
+{%- endif %}
+            </h2>
+            <div id="discussion">
+              <div id="comments">
+                <div class="comment" id="comment_blank" style="display: none;">
+                  <div class="comment_flex">
+                    <img src="data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=" class="avatar" alt="" style="display: none;"/>
+                    <span class="draft-marker" aria-label="Draft comment">DRAFT</span>
+                    <span class="comment"></span>
+                    <a href="javascript:void 0;" class="edit_comment_link icon-edit">
+                      <span class="screenreader-only">Edit Draft comment</span>
+                    </a>
+                    <button class="submit_comment_button">
+                      <span>Submit</span>
+                    </button>
+                    <a href="javascript:void 0;" class="delete_comment_link icon-x">
+                      <span class="screenreader-only">Delete comment</span>
+                    </a>
+                  </div>
+                  <a href="#" class="play_comment_link media-comment" style="display:none;">
+                    click here to view
+                  </a>
+                  <div class="media_comment_content" style="display:none"></div>
+                  <div class="comment_attachments"></div>
+                  <div class="comment_citation">
+                    <span class="author_name">&nbsp;</span>,
+                    <span class="posted_at">&nbsp;</span>
+                  </div>
+                </div>
+                <div class="comment_attachment" id="comment_attachment_blank" style="display: none;">
+                  <a href="{{ comment_attachment_url }}"><span class="display_name">&nbsp;</span></a>
+                </div>
+              </div>
+            </div>
+
+{%- if can_comment_on_submission %}
+              <form id="add_a_comment">
+                <div id="speed_grader_comment_textarea_mount_point"></div>
+                <div id="media_media_recording" style="display: none;">
+                  <div class="media_recording"></div>
+                </div>
+{%- if has_group_category %}
+                  <div id="group_comment_wrapper">
+{%- if grade_as_group %}
+                      All comments are sent to the whole group
+                      <input type="checkbox" name="submission[group_comment]" id="submission_group_comment" style="display:none" checked />
+{%- else %}
+                      <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
+                        <div class="ic-Form-control ic-Form-control--radio">
+                          <div class="ic-Radio">
+                            <input type="radio" name="submission[group_comment]" id="not_submission_group_comment" checked />
+                            <label for="not_submission_group_comment" class="ic-Label">Send comment to this student only</label>
+                          </div>
+                          <div class="ic-Radio">
+                            <input type="radio" name="submission[group_comment]" id="submission_group_comment" />
+                            <label for="submission_group_comment" class="ic-Label">Send comment to the whole group</label>
+                          </div>
+                        </div>
+                      </fieldset>
+{%- endif %}
+                  </div>
+{%- endif %}
+
+                <div id="comment_attachments"></div>
+                <div class="comment_attachment_input" id="comment_attachment_input_blank" style="display: none;">
+                  <input type="file" name="attachments[-1][uploaded_data]"/>
+                  <a href="#">
+                    <i class="icon-end text-error"></i>
+                    <span class="screenreader-only">
+                      Remove Attachment
+                    </span>
+                  </a>
+                </div>
+{%- if studio_media_capture_enabled %}
+                  <div class="ic-Action-header flex-wrap">
+                  <div id="emojis-attachments-container">
+                    <span id="emoji-quick-picker-container"></span>
+                    <div class="ic-Action-header__Primary attach_things{% if emojis_enabled %} emojis{% endif %}" role="group">
+                    <div class="speech-recognition" style="display:none">
+                        <a id="speech_recognition_button" title="Speech Recognition" href="#" class="Button Button--small speech_recognition_link transparent-bg borderless">
+                          <i class="icon-audio"></i>
+                          <span class="screenreader-only">
+                            Speech Recognition
+                          </span>
+                        </a>
+                      </div>
+                      <div style="display:flex; align-items: center; justify-content: center; flex: 0 0;">
+                        <button class="Button Button--small transparent-bg borderless" id="add_attachment" title="File Attachment" type="button">
+                          <i class="icon-paperclip" aria-hidden="true"></i>
+                          <span class="screenreader-only">
+                            File Attachment
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="ic-Action-header__Secondary m-left-auto">
+                    <button id="comment_submit_button" class="Button Button--primary" type="submit">Submit</button>
+                  </div>
+                </div>
+{%- else %}
+                  <div class="ic-Action-header">
+                    <div id="emojis-attachments-container">
+                      <span id="emoji-quick-picker-container"></span>
+                      <div class="ic-Action-header__Primary attach_things{% if emojis_enabled %} emojis{% endif %}" role="group">
+                        <button class="Button Button--small" id="add_attachment" title="File Attachment" type="button">
+                          <i class="icon-paperclip" aria-hidden="true"></i>
+                          <span class="screenreader-only">
+                            File Attachment
+                          </span>
+                        </button>
+                        <div class="speech-recognition" style="display:none">
+                          <a id="speech_recognition_button" title="Speech Recognition" href="#" class="Button Button--small speech_recognition_link">
+                            <i class="icon-audio"></i>
+                            <span class="screenreader-only">
+                              Speech Recognition
+                            </span>
+                          </a>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="ic-Action-header__Secondary">
+                      <button id="comment_submit_button" class="Button Button--primary" type="submit">Submit</button>
+                    </div>
+                  </div>
+{%- endif %}
+              </form>
+
+{%- if can_reassign_submissions %}
+                <div id="reassign_assignment_wrapper">
+                  <button id="reassign_assignment" disabled class="Button">Reassign Assignment</button>
+                </div>
+{%- endif %}
+{%- endif %}
+
+            <div id="speed_grader_submission_comments_download_mount_point"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+{%- if anonymize_students %}
+    <a style="display:none;" id="assignment_submission_turnitin_report_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/anonymous_submissions/%7B%7B%20anonymous_id%20%7D%7D/turnitin/%7B%7B%20asset_string%20%7D%7D"></a>
+    <a style="display:none;" id="assignment_submission_originality_report_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/anonymous_submissions/%7B%7B%20anonymous_id%20%7D%7D/originality_report/%7B%7B%20asset_string%20%7D%7D"></a>
+    <a style="display:none;" id="assignment_submission_resubmit_to_turnitin_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/anonymous_submissions/%7B%7B%20anonymous_id%20%7D%7D/turnitin/resubmit"></a>
+    <a style="display:none;" id="assignment_submission_vericite_report_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/anonymous_submissions/%7B%7B%20anonymous_id%20%7D%7D/vericite/%7B%7B%20asset_string%20%7D%7D"></a>
+    <a style="display:none;" id="assignment_submission_resubmit_to_vericite_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/anonymous_submissions/%7B%7B%20anonymous_id%20%7D%7D/vericite/resubmit"></a>
+{%- else %}
+    <a style="display:none;" id="assignment_submission_turnitin_report_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/%7B%7B%20user_id%20%7D%7D/turnitin/%7B%7B%20asset_string%20%7D%7D"></a>
+    <a style="display:none;" id="assignment_submission_originality_report_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/%7B%7B%20user_id%20%7D%7D/originality_report/%7B%7B%20asset_string%20%7D%7D"></a>
+    <a style="display:none;" id="assignment_submission_resubmit_to_turnitin_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/%7B%7B%20user_id%20%7D%7D/turnitin/resubmit"></a>
+    <a style="display:none;" id="assignment_submission_vericite_report_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/%7B%7B%20user_id%20%7D%7D/vericite/%7B%7B%20asset_string%20%7D%7D"></a>
+    <a style="display:none;" id="assignment_submission_resubmit_to_vericite_url" href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/%7B%7B%20user_id%20%7D%7D/vericite/resubmit"></a>
+{%- endif %}
+
+  <form id="settings_form" style="display:none; width:400px;" title="SpeedGrader Options">
+    <p>
+      <label for="eg_sort_by">Sort student list</label>
+      <select name="eg_sort_by" id="eg_sort_by"><option value="alphabetically"{% if eg_sort_by == "alphabetically" %} selected="selected"{% endif %}>by student name (alphabetically)</option>
+<option value="submitted_at"{% if eg_sort_by == "submitted_at" %} selected="selected"{% endif %}>the date they submitted the assignment</option>
+<option value="submission_status"{% if eg_sort_by == "submission_status" %} selected="selected"{% endif %}>by submission status (needs grading, not submitted, etc)</option>
+<option value="randomize"{% if eg_sort_by == "randomize" %} selected="selected"{% endif %}>randomize students</option>
+<option value="submission_status_randomize"{% if eg_sort_by == "submission_status_randomize" %} selected="selected"{% endif %}>randomize students within submission status</option></select>
+    </p>
+
+{%- if not anonymous_grading %}
+      <p>
+        <input type="checkbox" id="hide_student_names" name="hide_student_names"{% if force_anonymous_grading %} disabled{% endif %} />
+        <label for="hide_student_names">
+          Hide student names in SpeedGrader
+        </label>
+{%- if force_anonymous_grading %}
+          <i class="icon-info" aria-hidden="true"
+            data-tooltip='{"tooltipClass":"popover popover-padded", "position":"top"}'
+            title="{{ force_anonymous_grading_reason }}"></i>
+          <span class="screenreader-only">{{ force_anonymous_grading_reason }}</span>
+{%- endif %}
+      </p>
+{%- endif %}
+
+    <p {% if not supports_grade_by_question %}class=hidden{% endif %}>
+      <input type="checkbox" name="enable_speedgrader_grade_by_question" id="enable_speedgrader_grade_by_question" value="1"{% if grade_by_question %} checked="checked"{% endif %} />
+      <label for="enable_speedgrader_grade_by_question">Grade by question</label>
+    </p>
+
+{%- if discussion_checkpoints_enabled %}
+      <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
+        <legend class="ic-Legend">Default Discussion View Options</legend>
+          <div class="ic-Form-control ic-Form-control--radio">
+          <div class="ic-Radio">
+            <input type="radio" id="discussion_view_no_context" name="default_discussion_view" value="discussion_view_no_context">
+            <label class="ic-Label" for="discussion_view_no_context">Show replies without discussion context</label>
+          </div>
+          <div class="ic-Radio">
+            <input type="radio" id="discussion_view_with_context" name="default_discussion_view" value="discussion_view_with_context">
+            <label class="ic-Label" for="discussion_view_with_context">Show replies in context</label>
+          </div>
+        </div>
+      </fieldset>
+{%- endif %}
+
+    <div class="button-container">
+      <button class="btn dialog_closer">Cancel</button>
+      <button type="submit" class="btn btn-primary submit_button">Save Settings</button>
+    </div>
+  </form>
+
+  <ul id="section-menu" class="ui-selectmenu-menu ui-widget ui-widget-content ui-selectmenu-menu-dropdown ui-selectmenu-open" style="display:none;" role="listbox" aria-activedescendant="section-menu-link">
+    <li role="presentation" class="ui-selectmenu-item">
+      <a href="#" tabindex="-1" role="option" aria-selected="true" id="section-menu-link">
+        <span>Showing: <span id="section_currently_showing">All Sections</span></span>
+      </a>
+      <ul>
+        <li>
+          <div class="sg-sections-menu-item">
+            <input type="checkbox" id="section-menu-box" name="section-menu" value="all" checked style="display:none;">
+            <a class="selected" data-section-id="all" href="#">Show All Sections</a>
+          </div>
+        </li>
+      </ul>
+    </li>
+  </ul>
+
+  <div id="speed_grader_assessment_audit_tray_mount_point"></div>
+  <div id="hide-assignment-grades-tray"></div>
+  <div id="post-assignment-grades-tray"></div>
+
+  <span id="aria_name_alert" class="screenreader-only" aria-live="polite"></span>
+
+</div>
