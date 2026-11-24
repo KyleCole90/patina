@@ -44,18 +44,25 @@ pub struct Request<'a> {
     pub api: bool,
     pub authorization: Option<&'a str>,
     pub query: &'a str,
+    pub params: Option<&'a crate::api::Params>,
     pub test_pseudonym: Option<i64>,
 }
 
 impl Request<'_> {
     fn param(&self, name: &str) -> Option<String> {
+        if let Some(params) = self.params {
+            return params
+                .get(name)
+                .map(str::to_string)
+                .filter(|v| !v.trim().is_empty());
+        }
         form_urlencoded::parse(self.query.as_bytes())
             .find(|(k, _)| k == name)
             .map(|(_, v)| v.into_owned())
             .filter(|v| !v.is_empty())
     }
 
-    /// `AuthenticationMethods.access_token`. The form-body param is not read.
+    /// `AuthenticationMethods.access_token`.
     fn access_token(&self) -> Option<String> {
         match self.authorization.and_then(|a| a.split_once(' ')) {
             Some(("Bearer", tok)) => Some(tok.to_string()),
@@ -302,4 +309,61 @@ async fn masquerade(
     // `User#can_masquerade?` is a permission check, fake students included
     // (student view rights on one of their courses), and is not ported yet
     Err(CtxError::Unsupported("masquerade permission check"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::Params;
+
+    #[test]
+    fn access_token_reads_bearer_query_form_and_json() {
+        let form = Params::from_query("").with_form(b"user_id=2&access_token=1~bodytok");
+        let req = Request {
+            api: true,
+            authorization: None,
+            query: "",
+            params: Some(&form),
+            test_pseudonym: None,
+        };
+        assert_eq!(req.access_token().as_deref(), Some("1~bodytok"));
+
+        let req_bearer = Request {
+            authorization: Some("Bearer 1~headertok"),
+            ..req
+        };
+        assert_eq!(req_bearer.access_token().as_deref(), Some("1~headertok"));
+
+        let both = Params::from_query("access_token=1~querytok").with_form(b"access_token=1~bodytok");
+        let req_both = Request {
+            api: true,
+            authorization: None,
+            query: "access_token=1~querytok",
+            params: Some(&both),
+            test_pseudonym: None,
+        };
+        assert_eq!(req_both.access_token().as_deref(), Some("1~querytok"));
+
+        let blank = Params::from_query("").with_form(b"access_token=%20");
+        let req_blank = Request {
+            api: true,
+            authorization: None,
+            query: "",
+            params: Some(&blank),
+            test_pseudonym: None,
+        };
+        assert_eq!(req_blank.access_token(), None);
+
+        let body = serde_json::json!({"access_token": "1~jsontok", "as_user_id": "42"});
+        let json_params = Params::from_query("").with_json(body.as_object().unwrap().clone());
+        let req_json = Request {
+            api: true,
+            authorization: None,
+            query: "",
+            params: Some(&json_params),
+            test_pseudonym: None,
+        };
+        assert_eq!(req_json.access_token().as_deref(), Some("1~jsontok"));
+        assert_eq!(req_json.param("as_user_id").as_deref(), Some("42"));
+    }
 }

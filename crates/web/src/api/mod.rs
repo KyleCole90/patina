@@ -89,13 +89,22 @@ where
     let Ok(bytes) = to_bytes(body, MAX_BODY).await else {
         return crate::proxy::forward_parts(&app, parts, Body::empty(), "body too large").await;
     };
-    let outcome = match Ctx::build(&app, &parts).await {
-        Ok(ctx) => match call(ctx, &parts, &bytes, json) {
-            Ok(c) => handler(c).await,
-            Err(f) => Err(f),
-        },
-        Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
-        Err(e) => return e.into_response(),
+    let outcome = match parse_params(&parts, &bytes, json) {
+        Ok(params) => {
+            if params.get("session_token").is_some() {
+                Err(Fallback("initiate_session_from_token"))
+            } else {
+                match Ctx::build_with_params(&app, &parts, Some(&params)).await {
+                    Ok(ctx) => match call(ctx, &parts, params) {
+                        Ok(c) => handler(c).await,
+                        Err(f) => Err(f),
+                    },
+                    Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
+                    Err(e) => return e.into_response(),
+                }
+            }
+        }
+        Err(f) => Err(f),
     };
     match outcome {
         Ok(res) => res,
@@ -103,15 +112,8 @@ where
     }
 }
 
-fn call(ctx: Ctx, parts: &Parts, body: &[u8], json: bool) -> Result<Call, Fallback> {
-    // before_actions every API action runs that the port doesn't
-    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
-        return Err(Fallback("check_pending_otp"));
-    }
+fn parse_params(parts: &Parts, body: &[u8], json: bool) -> Result<Params, Fallback> {
     let mut params = Params::from_query(parts.uri.query().unwrap_or(""));
-    if params.get("session_token").is_some() {
-        return Err(Fallback("initiate_session_from_token"));
-    }
     let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     if !body.is_empty() {
         let content_type = h("content-type").unwrap_or("");
@@ -129,6 +131,15 @@ fn call(ctx: Ctx, parts: &Parts, body: &[u8], json: bool) -> Result<Call, Fallba
     if params.malformed() {
         return Err(Fallback("param shape Rack refuses"));
     }
+    Ok(params)
+}
+
+fn call(ctx: Ctx, parts: &Parts, params: Params) -> Result<Call, Fallback> {
+    // before_actions every API action runs that the port doesn't
+    if ctx.session.as_ref().is_some_and(|s| s.pending_otp) {
+        return Err(Fallback("check_pending_otp"));
+    }
+    let h = |name: &str| parts.headers.get(name).and_then(|v| v.to_str().ok());
     // `verify_authenticity_token`: either token may match; Rails answers a bad one
     let submitted = [params.get("authenticity_token"), h("x-csrf-token")];
     if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {

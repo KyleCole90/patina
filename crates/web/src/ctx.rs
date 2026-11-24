@@ -165,6 +165,14 @@ impl<'a> TestHeaders<'a> {
 
 impl Ctx {
     pub async fn build(app: &AppState, parts: &Parts) -> Result<Ctx, CtxError> {
+        Ctx::build_with_params(app, parts, None).await
+    }
+
+    pub async fn build_with_params(
+        app: &AppState,
+        parts: &Parts,
+        params: Option<&crate::api::Params>,
+    ) -> Result<Ctx, CtxError> {
         let test = if app.test_mode {
             TestHeaders::read(&parts.headers)
         } else {
@@ -193,6 +201,7 @@ impl Ctx {
                 .get(header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok()),
             query: parts.uri.query().unwrap_or(""),
+            params,
             test_pseudonym: test.pseudonym,
         };
         let login = auth::load_user(
