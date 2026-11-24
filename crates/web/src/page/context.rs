@@ -116,7 +116,7 @@ impl CourseShell {
         let account = ContextRef::Account(course.account_id);
         let ctx = ContextRef::Course(id);
         let root = ContextRef::Account(shell.root.id);
-        for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "new_quizzes_native_experience"), (ctx, "canvas_k6_theme"), (ctx, "a11y_checker_eap"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
+        for (c, f) in [(ctx, "smart_search"), (ctx, "youtube_migration"), (ctx, "new_quizzes_native_experience"), (ctx, "canvas_k6_theme"), (root, "ams_root_account_integration"), (root, "allow_limited_access_for_students")] {
             if flags.get(c, f).await? {
                 return Err(Fallback("course navigation flag"));
             }
@@ -125,7 +125,9 @@ impl CourseShell {
             return Err(Fallback("horizon account"));
         }
         let sa = ContextRef::Account(shell.site_admin);
-        let a11y_checker = flags.get(account, "a11y_checker_ga1").await?;
+        let a11y_checker = (flags.get(account, "a11y_checker").await?
+            && flags.get(ctx, "a11y_checker_eap").await?)
+            || flags.get(account, "a11y_checker_ga1").await?;
 
         let mut names = nav::rights::course();
         names.extend_from_slice(&["direct_share", "use_student_view"]);

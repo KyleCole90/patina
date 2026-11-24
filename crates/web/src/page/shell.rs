@@ -119,6 +119,9 @@ const KNOWN_PREFERENCES: &[&str] = &[
     "send_scores_in_emails", "read_notification_privacy_info", "accepted_terms", "disable_inbox",
     "dashboard_view", "hide_dashcard_color_overlays", "recent_activity_dashboard",
     "course_nicknames", "dashboard_positions", "custom_colors",
+    "selected_calendar_contexts", "viewed_auto_subscribed_account_calendars",
+    "account_calendar_events_seen", "enabled_account_calendars",
+    "widget_dashboard_user_preference", "widget_dashboard_config",
 ];
 
 /// `params` that switch layout modes the port doesn't render.
