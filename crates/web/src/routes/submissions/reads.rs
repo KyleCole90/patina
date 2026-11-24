@@ -13,7 +13,7 @@ use axum::response::Response;
 use canvas_db::submissions_rows as sdb;
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
-use canvas_policy::ids::{CourseId, UserId};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
 use canvas_serializers::submission::SubmissionArgs;
 use canvas_serializers::submissions_ext::{
@@ -1082,8 +1082,9 @@ async fn gradeable_students_action(
     let now = call.ctx.clock.now_naive();
 
     let includes = includes_param(&call.params);
-    if has_str(&includes, "provisional_grades") {
-        return Err(Fallback("gradeable_students provisional_grades"));
+    let include_pg = has_str(&includes, "provisional_grades");
+    if include_pg && has_str(&includes, "crocodoc_urls") {
+        return Err(Fallback("gradeable_students provisional_grades crocodoc_urls"));
     }
 
     let gscope = GroupScope {
@@ -1112,6 +1113,37 @@ async fn gradeable_students_action(
     };
     let Some(asg) = sdb::find_active_assignment(pool, ctx.course.id, asg_id, false).await? else {
         return Ok(call.error(ApiError::NotFound));
+    };
+
+    // If `include[]=provisional_grades`, check `Assignment#permits_moderation?(@current_user)`
+    let sg_asg_opt = if include_pg {
+        let Some(sga) =
+            canvas_db::speedgrader_rows::assignment_in_course(pool, ctx.course.id, asg.id, false)
+                .await?
+        else {
+            return Ok(call.error(ApiError::NotFound));
+        };
+        let sg_scope = GroupScope {
+            users: vec![UserId(viewer)],
+            accounts: vec![
+                AccountId(ctx.course.account_id),
+                AccountId(ctx.course.root_account_id),
+                AccountId(domain_root),
+            ],
+            courses: vec![CourseId(ctx.course.id)],
+            ..GroupScope::default()
+        };
+        let mut sg_perm =
+            super::super::speedgrader::common::SgPerm::load_from_ctx(&call.ctx, &sg_scope).await?;
+        let permitted = sg_perm
+            .ask(|p| super::super::speedgrader::common::permits_moderation(p, &sga, viewer))
+            .await?;
+        if !permitted {
+            return Ok(unauthorized(&call));
+        }
+        Some(sga)
+    } else {
+        None
     };
 
     let allow_new_anonymous_id = value_to_boolean(call.params.get("allow_new_anonymous_id"));
@@ -1178,7 +1210,7 @@ async fn gradeable_students_action(
     };
     let slice = page.slice(&sub_rows);
 
-    let out: Vec<Value> = if can_view_student_names {
+    let mut out: Vec<Value> = if can_view_student_names {
         let uids: Vec<i64> = slice.iter().map(|(_, uid, _)| *uid).collect();
         let need = Need {
             course: Some(ctx.course.id),
@@ -1222,6 +1254,205 @@ async fn gradeable_students_action(
         }
         arr
     };
+
+    if let Some(ref sga) = sg_asg_opt {
+        use super::super::speedgrader::common as sgc;
+        use canvas_db::speedgrader_rows as sgdb;
+
+        let slice_uids: Vec<i64> = slice.iter().map(|(_, uid, _)| *uid).collect();
+        let slice_sub_ids: Vec<i64> = slice.iter().map(|(sid, _, _)| *sid).collect();
+        let sg_subs = sgdb::submissions_for_assignment_and_users(pool, asg.id, &slice_uids).await?;
+        let subs_by_id: HashMap<i64, sgdb::SgSubmission> =
+            sg_subs.into_iter().map(|s| (s.id, s)).collect();
+
+        let all_pgs = sgdb::provisional_grades_for_assignment(pool, asg.id).await?;
+        let mut pgs_by_sub: HashMap<i64, Vec<sgdb::ProvisionalGradeRow>> = HashMap::new();
+        for pg in all_pgs {
+            pgs_by_sub.entry(pg.submission_id).or_default().push(pg);
+        }
+
+        let selections = sgdb::selections_for_assignment(pool, asg.id).await?;
+        let selected_pg_ids: HashSet<i64> = selections
+            .into_iter()
+            .filter_map(|sel| sel.selected_provisional_grade_id)
+            .collect();
+
+        let mod_graders = sgdb::moderation_graders_for_assignment(pool, asg.id).await?;
+        let grader_ids_to_anon: HashMap<i64, String> = mod_graders
+            .into_iter()
+            .map(|mg| (mg.user_id, mg.anonymous_id))
+            .collect();
+
+        let include_comments = has_str(&includes, "submission_comments");
+        let include_ra = has_str(&includes, "rubric_assessment");
+
+        let comments_by_sub: HashMap<i64, Vec<sgdb::SgCommentRow>> = if include_comments {
+            let mut m: HashMap<i64, Vec<sgdb::SgCommentRow>> = HashMap::new();
+            for c in sgdb::all_comments_for_submissions(pool, &slice_sub_ids).await? {
+                if let Some(sid) = c.submission_id {
+                    m.entry(sid).or_default().push(c);
+                }
+            }
+            m
+        } else {
+            HashMap::new()
+        };
+
+        let mut ras_by_pg: HashMap<i64, Vec<sgdb::SgRubricAssessment>> = HashMap::new();
+        let mut extra_user_ids: Vec<i64> = Vec::new();
+        if include_ra {
+            if let Some(assoc) = sgdb::active_rubric_association_for_assignment(pool, asg.id).await?
+            {
+                for ra in sgdb::rubric_assessments_for_association(
+                    pool,
+                    assoc.id,
+                    "ModeratedGrading::ProvisionalGrade",
+                    None,
+                )
+                .await?
+                {
+                    extra_user_ids.push(ra.assessor_id);
+                    ras_by_pg.entry(ra.artifact_id).or_default().push(ra);
+                }
+            }
+        }
+        let users_by_id: HashMap<i64, sgdb::SgUserRow> = if extra_user_ids.is_empty() {
+            HashMap::new()
+        } else {
+            sgdb::users_by_ids(pool, &extra_user_ids)
+                .await?
+                .into_iter()
+                .map(|u| (u.id, u))
+                .collect()
+        };
+
+        let avatars_enabled =
+            sgc::account_service_enabled(pool, ctx.course.account_id, "avatars").await?
+                && !sgc::grade_as_group(sga);
+        let anon_students_flag = sgc::anonymize_students(pool, sga).await?;
+        let enc_key = sub_encryption_key(&call)?.to_string();
+
+        let student_ids_to_anon: HashMap<i64, Option<String>> = slice
+            .iter()
+            .map(|(_, uid, anon)| (*uid, anon.clone()))
+            .collect();
+
+        let sg_scope = GroupScope {
+            users: vec![UserId(viewer)],
+            accounts: vec![
+                AccountId(ctx.course.account_id),
+                AccountId(ctx.course.root_account_id),
+                AccountId(domain_root),
+            ],
+            courses: vec![CourseId(ctx.course.id)],
+            ..GroupScope::default()
+        };
+        let mut sg_perm = sgc::SgPerm::load_from_ctx(&call.ctx, &sg_scope).await?;
+        let origin = call.origin.clone();
+
+        sg_perm
+            .ask(|p| {
+                let can_see_names = sgc::can_view_student_names(p, sga, viewer, anon_students_flag);
+                let can_see_graders = sgc::can_view_other_grader_identities(p, sga, viewer);
+
+                for (idx, (sub_id, uid, anon)) in slice.iter().enumerate() {
+                    let Some(obj) = out.get_mut(idx).and_then(Value::as_object_mut) else {
+                        continue;
+                    };
+                    let mut pgs = pgs_by_sub.get(sub_id).cloned().unwrap_or_default();
+                    // `submission.provisional_grades.find(&:selection)`
+                    let selected_pg_id = pgs
+                        .iter()
+                        .find(|pg| selected_pg_ids.contains(&pg.id))
+                        .map(|pg| pg.id);
+                    obj.insert("in_moderation_set".into(), json!(selected_pg_id.is_some()));
+                    obj.insert("selected_provisional_grade_id".into(), json!(selected_pg_id));
+
+                    // `permits_moderation?` is already verified true here:
+                    // `provisional_grades.sort_by { |pg| pg.final ? CanvasSort::Last : pg.created_at }`
+                    pgs.sort_by(|a, b| {
+                        a.r#final
+                            .cmp(&b.r#final)
+                            .then_with(|| a.created_at.cmp(&b.created_at))
+                            .then_with(|| a.id.cmp(&b.id))
+                    });
+
+                    let sg_url = if can_see_names {
+                        format!(
+                            "{origin}/courses/{}/gradebook/speed_grader?assignment_id={}&student_id={uid}",
+                            sga.context_id, sga.id
+                        )
+                    } else {
+                        let a_str = anon.as_deref().unwrap_or("");
+                        format!(
+                            "{origin}/courses/{}/gradebook/speed_grader?anonymous_id={a_str}&assignment_id={}",
+                            sga.context_id, sga.id
+                        )
+                    };
+
+                    let mut pg_vals = Vec::with_capacity(pgs.len());
+                    if let Some(sg_sub) = subs_by_id.get(sub_id) {
+                        for pg in &pgs {
+                            let mut pg_obj = sgc::provisional_grade_attributes(pg, sg_sub);
+                            pg_obj.insert("speedgrader_url".into(), json!(sg_url));
+                            if include_comments {
+                                // `ProvisionalGrade#submission_comments`:
+                                // `submission.all_submission_comments.select { |c| c.provisional_grade_id == id || c.provisional_grade_id.nil? }`
+                                let cmts: Vec<&sgdb::SgCommentRow> = comments_by_sub
+                                    .get(sub_id)
+                                    .map(|v| {
+                                        v.iter()
+                                            .filter(|c| {
+                                                c.provisional_grade_id == Some(pg.id)
+                                                    || c.provisional_grade_id.is_none()
+                                            })
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let c_json = sgc::anonymous_moderated_submission_comments_json(
+                                    p,
+                                    sga,
+                                    &cmts,
+                                    viewer,
+                                    avatars_enabled,
+                                    anon_students_flag,
+                                    &enc_key,
+                                    &student_ids_to_anon,
+                                    &grader_ids_to_anon,
+                                    &users_by_id,
+                                );
+                                pg_obj.insert("submission_comments".into(), Value::Array(c_json));
+                            }
+                            if can_see_graders {
+                                if include_ra {
+                                    let ras: Vec<Value> = ras_by_pg
+                                        .get(&pg.id)
+                                        .map(|v| {
+                                            v.iter()
+                                                .map(|ra| {
+                                                    Value::Object(sgc::rubric_assessment_as_json(
+                                                        ra,
+                                                        &users_by_id,
+                                                    ))
+                                                })
+                                                .collect()
+                                        })
+                                        .unwrap_or_default();
+                                    pg_obj.insert("rubric_assessments".into(), Value::Array(ras));
+                                }
+                            } else {
+                                pg_obj.shift_remove("scorer_id");
+                                let anon_g = grader_ids_to_anon.get(&pg.scorer_id).cloned();
+                                pg_obj.insert("anonymous_grader_id".into(), json!(anon_g));
+                            }
+                            pg_vals.push(Value::Object(pg_obj));
+                        }
+                    }
+                    obj.insert("provisional_grades".into(), Value::Array(pg_vals));
+                }
+            })
+            .await?;
+    }
 
     let base_url = format!(
         "{}/api/v1/courses/{}/assignments/{}/gradeable_students",
