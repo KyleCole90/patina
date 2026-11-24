@@ -1458,6 +1458,7 @@ pub async fn ensure_user_submissions_folder(
     user_id: i64,
     course_id: i64,
     course_name: &str,
+    root_account_id: i64,
     now: NaiveDateTime,
 ) -> Result<Option<i64>, sqlx::Error> {
     // 1. User's root folder (parent_folder_id IS NULL).
@@ -1479,11 +1480,12 @@ pub async fn ensure_user_submissions_folder(
             // Create the default "my files" root folder just like Folder.root_folders(user).
             sqlx::query_scalar(
                 "INSERT INTO public.folders
-                    (name, full_name, context_type, context_id, workflow_state, created_at, updated_at)
-                 VALUES ('my files', 'my files', 'User', $1, 'visible', $2, $2)
+                    (name, full_name, context_type, context_id, root_account_id, workflow_state, created_at, updated_at)
+                 VALUES ('my files', 'my files', 'User', $1, $2, 'visible', $3, $3)
                  RETURNING id",
             )
             .bind(user_id)
+            .bind(root_account_id)
             .bind(now)
             .fetch_one(pool)
             .await?
@@ -1509,13 +1511,14 @@ pub async fn ensure_user_submissions_folder(
         None => {
             sqlx::query_scalar(
                 "INSERT INTO public.folders
-                    (name, full_name, context_type, context_id, parent_folder_id,
+                    (name, full_name, context_type, context_id, parent_folder_id, root_account_id,
                      submission_context_code, workflow_state, created_at, updated_at)
-                 VALUES ('Submissions', 'my files/Submissions', 'User', $1, $2, 'root', 'visible', $3, $3)
+                 VALUES ('Submissions', 'my files/Submissions', 'User', $1, $2, $3, 'root', 'visible', $4, $4)
                  RETURNING id",
             )
             .bind(user_id)
             .bind(root_id)
+            .bind(root_account_id)
             .bind(now)
             .fetch_one(pool)
             .await?
@@ -1544,15 +1547,16 @@ pub async fn ensure_user_submissions_folder(
             let full_name = format!("my files/Submissions/{course_name}");
             sqlx::query_scalar(
                 "INSERT INTO public.folders
-                    (name, full_name, context_type, context_id, parent_folder_id,
+                    (name, full_name, context_type, context_id, parent_folder_id, root_account_id,
                      submission_context_code, workflow_state, created_at, updated_at)
-                 VALUES ($1, $2, 'User', $3, $4, $5, 'visible', $6, $6)
+                 VALUES ($1, $2, 'User', $3, $4, $5, $6, 'visible', $7, $7)
                  RETURNING id",
             )
             .bind(course_name)
             .bind(&full_name)
             .bind(user_id)
             .bind(sub_root_id)
+            .bind(root_account_id)
             .bind(&code)
             .bind(now)
             .fetch_one(pool)

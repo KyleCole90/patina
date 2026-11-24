@@ -433,10 +433,10 @@ pub fn comment_avatar_path(encryption_key: &str, author_id: Option<i64>) -> Stri
     format!("/images/users/{avatar_key}")
 }
 
-/// `Account#service_enabled?(:avatars)`: ON by default unless disabled via `-avatars`
-/// or an explicit allowlist that omits `avatars`.
+/// `Account#service_enabled?(:avatars)`: OFF by default (`lib/account_services.rb`),
+/// enabled via `+avatars` or explicit allowlist containing `avatars`.
 pub fn avatars_service_enabled(allowed_services: Option<&str>) -> bool {
-    let mut on = true;
+    let mut on = false;
     for (i, switch) in allowed_services
         .unwrap_or("")
         .split(',')
@@ -1059,20 +1059,10 @@ pub fn full_submission_json(
         hash.insert("sub_assignment_submissions".into(), json!([]));
     }
 
-    if has_i("peer_review_submissions")
-        && av.view.p.feature_enabled(
-            AccountId(av.course_account_id(course_id)),
-            "peer_review_allocation_and_grading",
-        )
-    {
-        if a.peer_reviews
-            && av.rows.peer_review_subs.contains_key(&a.id)
-            && a.kind != "PeerReviewSubAssignment"
-        {
-            return Err(Unported("submission_json peer_review_submissions"));
-        }
-        hash.insert("has_peer_review_submission".into(), false.into());
-        hash.insert("peer_review_submission".into(), Value::Null);
+    if has_i("peer_review_submissions") {
+        // `peer_review_allocation_and_grading` is a course-level feature flag that
+        // `Policy` only evaluates per-account; hand to Rails when requested.
+        return Err(Unported("submission_json peer_review_submissions"));
     }
 
     // `submission_history`

@@ -32,7 +32,7 @@ use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Facts;
 use canvas_policy::files_facts::{FilesScope, load_files};
-use canvas_policy::ids::AccountId;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
 
 use super::courses::{find_course, ruby_array};
 use super::ported;
@@ -607,9 +607,14 @@ pub(crate) fn visible_student_enrollments<'a>(
         .iter()
         .filter(|e| {
             e.user_id == viewer_id
-                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected")
+                && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
         })
         .collect();
+
+    let visibility_limited = !viewer_enrolls.is_empty()
+        && viewer_enrolls
+            .iter()
+            .all(|e| e.limit_privileges_to_course_section);
 
     let has_full_admin_enroll = viewer_enrolls.iter().any(|e| {
         matches!(
@@ -618,7 +623,7 @@ pub(crate) fn visible_student_enrollments<'a>(
         ) && !e.limit_privileges_to_course_section
             && matches!(e.workflow_state.as_str(), "active" | "invited" | "creation_pending" | "completed")
     });
-    let is_full = viewer_is_account_admin || has_full_admin_enroll;
+    let is_full = !visibility_limited && (viewer_is_account_admin || has_full_admin_enroll);
 
     let admin_sections: HashSet<i64> = viewer_enrolls
         .iter()
@@ -631,7 +636,7 @@ pub(crate) fn visible_student_enrollments<'a>(
         .map(|e| e.course_section_id)
         .collect();
 
-    let is_sections = !is_full && !admin_sections.is_empty();
+    let is_sections = visibility_limited && !admin_sections.is_empty();
     let has_student_view = viewer_enrolls
         .iter()
         .any(|e| e.kind == "StudentViewEnrollment");
@@ -643,6 +648,16 @@ pub(crate) fn visible_student_enrollments<'a>(
     let any_unlimited = viewer_enrolls
         .iter()
         .any(|e| !e.limit_privileges_to_course_section);
+    let only_observer = !is_full
+        && !is_sections
+        && !viewer_enrolls.is_empty()
+        && viewer_enrolls
+            .iter()
+            .all(|e| e.kind == "ObserverEnrollment");
+    let observed_ids: HashSet<i64> = viewer_enrolls
+        .iter()
+        .filter_map(|e| e.associated_user_id)
+        .collect();
 
     let mut out = Vec::new();
     for e in all_enrollments {
@@ -698,11 +713,15 @@ pub(crate) fn visible_student_enrollments<'a>(
         if e.kind == "StudentViewEnrollment" && !(is_full || is_sections || has_student_view) {
             continue;
         }
-        // Section-limited visibility
+        // Section-limited & observer visibility
         if is_full {
             out.push(e);
         } else if is_sections {
             if admin_sections.contains(&e.course_section_id) {
+                out.push(e);
+            }
+        } else if only_observer {
+            if e.user_id == viewer_id || observed_ids.contains(&e.user_id) {
                 out.push(e);
             }
         } else if !any_unlimited && !non_admin_sections.is_empty() {
@@ -756,24 +775,45 @@ pub(crate) fn enrollment_state_rank(e: &CourseEnrollmentRow) -> u8 {
 }
 
 /// `Submissions::ShowHelper#get_user_considering_section`:
-/// Returns `Ok(user_id)` if the user is valid (and in `@section` when section-scoped),
-/// or `Err(404 Response)` if not found.
+/// `students = @context.students_visible_to(@current_user, include: :priors)`
+/// filtered to `@section` when section-scoped, then `api_find(students, user_id)`.
 pub(crate) async fn get_user_considering_section(
     call: &Call,
     ctx: &CourseOrSection,
     raw_user_id: &str,
 ) -> Result<Result<i64, axum::response::Response>, Fallback> {
     let uid = parse_user_id_param(call, raw_user_id)?;
+    let viewer = call
+        .ctx
+        .login
+        .as_ref()
+        .ok_or(Fallback("get_user_considering_section without login"))?
+        .user
+        .id;
     let pool = call.ctx.app.db.default_pool();
-    if let Some(sec_id) = ctx.section_id {
-        let all = sdb::course_enrollments(pool, ctx.course.id).await?;
-        let in_sec = all
-            .iter()
-            .any(|e| e.course_section_id == sec_id && e.user_id == uid);
-        if !in_sec {
-            return Ok(Err(call.error(ApiError::NotFound)));
-        }
-    } else if !sdb::user_exists(pool, uid).await? {
+    let all = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let gscope = GroupScope {
+        users: vec![UserId(viewer)],
+        courses: vec![CourseId(ctx.course.id)],
+        ..GroupScope::default()
+    };
+    let mut perm = SubPerm::load(call, &gscope, &CourseworkScope::default(), None).await?;
+    let is_acct_admin = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(ctx.course.id)];
+            let acct = p.account(c.account);
+            let me = Some(UserId(viewer));
+            p.grants(acct, me, "read_as_admin") || p.grants(acct, me, "manage_admin_users")
+        })
+        .await?;
+    let vis = visible_student_enrollments(
+        &all,
+        viewer,
+        is_acct_admin,
+        ctx.section_id,
+        StudentScopeKind::All,
+    );
+    if !vis.iter().any(|e| e.user_id == uid) {
         return Ok(Err(call.error(ApiError::NotFound)));
     }
     Ok(Ok(uid))
