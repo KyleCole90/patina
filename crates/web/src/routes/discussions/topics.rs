@@ -576,23 +576,78 @@ pub(crate) async fn destroy(
         return Ok(unauthorized(&call));
     }
 
-    // Fall back for graded discussions, group root discussions with child topics, or blueprint child courses.
+    // Fall back for graded discussions, group root discussions with child topics,
+    // blueprint child courses, attachments, module/outcome content_tags, or announcements
+    // whose before_save callbacks mutate title/locked.
+    let class_name = if topic.is_announcement() {
+        "Announcement"
+    } else {
+        "DiscussionTopic"
+    };
     if topic.assignment_id.is_some() {
         return Err(Fallback("discussion_topic#destroy with assignment"));
     }
     if ddb::topic_has_child_topics(pool, topic.id).await? {
         return Err(Fallback("discussion_topic#destroy with child topics"));
     }
+    if topic.attachment_id.is_some() {
+        return Err(Fallback("discussion_topic#destroy with attachment"));
+    }
+    if topic.is_announcement() && topic.title.is_none() {
+        return Err(Fallback("discussion_topic#destroy untitled announcement"));
+    }
+    if ddb::topic_has_content_tags(pool, topic.id, class_name).await? {
+        return Err(Fallback("discussion_topic#destroy with content_tags"));
+    }
     if let ResolvedContext::Course(c) = &ctx {
         if ddb::course_is_blueprint_child(pool, c.id).await? {
             return Err(Fallback("discussion_topic#destroy blueprint child"));
+        }
+        if topic.is_announcement()
+            && !topic.locked
+            && ddb::course_may_lock_all_announcements(pool, c.id).await?
+        {
+            return Err(Fallback("discussion_topic#destroy lock_all_announcements"));
         }
     }
     if ddb::any_active_notifications(pool).await? {
         return Err(Fallback("discussion_topic#destroy notifications"));
     }
 
-    let deleted = ddb::soft_delete_topic(pool, topic.id, now).await?;
+    let deleted = ddb::soft_delete_topic(
+        pool,
+        topic.id,
+        ctx.context_type(),
+        ctx.id(),
+        class_name,
+        call.ctx.app.test_mode,
+        now,
+    )
+    .await?;
+
+    // In production (`!test_mode`), `SendToStream#clear_stream_items` enqueues
+    // `StreamItem.delete_all_for(["DiscussionTopic", id], ["DiscussionTopic", id])`
+    // so Ruby workers delete stream_items/instances and invalidate StreamItemCache in Redis.
+    if !call.ctx.app.test_mode {
+        let pair = canvas_jobs::ruby::RubyValue::Array(vec![
+            canvas_jobs::ruby::RubyValue::Str("DiscussionTopic".into()),
+            canvas_jobs::ruby::RubyValue::Int(topic.id),
+        ]);
+        let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+            canvas_jobs::ruby::PerformableMethod::on_class("StreamItem", "delete_all_for")
+                .args(vec![pair.clone(), pair]),
+        );
+        let default_shard_id = canvas_db::default_shard_id(pool).await?;
+        let opts = canvas_jobs::ruby::RubyOptions {
+            shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+            ..canvas_jobs::ruby::RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await?;
+        canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("discussion_topic#destroy stream_item job enqueue"))?;
+    }
+
     let user_name = match deleted.user_id {
         Some(uid) => ddb::user_name_by_id(pool, uid).await?,
         None => None,
@@ -808,15 +863,10 @@ fn topic_raw_as_json(t: &TopicRow, user_name: Option<String>) -> Value {
     m.insert("expanded_locked".into(), t.expanded_locked.into());
     m.insert("ordered_pinned_posts".into(), Value::Array(vec![]));
     if let Some(name) = user_name {
-        m.insert("user".into(), json!({ "name": name }));
+        m.insert("user".into(), json!({ "user": { "name": name } }));
     }
     let mut outer = Map::new();
-    let root_key = if t.is_announcement() {
-        "announcement"
-    } else {
-        "discussion_topic"
-    };
-    outer.insert(root_key.into(), Value::Object(m));
+    outer.insert("discussion_topic".into(), Value::Object(m));
     let _ = HashMap::<i64, i64>::new;
     Value::Object(outer)
 }

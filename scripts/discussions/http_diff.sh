@@ -20,4 +20,4 @@ docker exec -e RAILS_ENV=test -e DISABLE_SPRING=1 -e PARALLEL_INDEX=$((SLOT + 1)
   canvas-lms-web-1 bash -c "cd /usr/src/app && bin/rails runner rust/scripts/discussions/setup.rb" \
   2>&1 | tee /tmp/discussions-diff-setup-$SLOT.log | grep -v -e 'DEPRECATION WARNING' -e 'level=warning' | grep '^{' > "$setup_json"
 
-docker exec -i canvas-lms-web-1 python3 /usr/src/app/rust/scripts/discussions/http_diff.py "$rails_url" "$rust_url" - < "$setup_json"
+docker exec -i -e CANVAS_DATABASE_TEST="canvas_test_$SLOT" canvas-lms-web-1 python3 /usr/src/app/rust/scripts/discussions/http_diff.py "$rails_url" "$rust_url" - < "$setup_json"

@@ -2244,27 +2244,68 @@ pub async fn soft_delete_entry(
     Ok(())
 }
 
-/// Soft-deletes a non-graded, non-child-having topic cleanly (`DiscussionTopic#destroy`).
+/// Whether the topic has any active `content_tags` (either as `content` or as `context`).
+pub async fn topic_has_content_tags(
+    pool: &PgPool,
+    topic_id: i64,
+    class_name: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 FROM content_tags \
+            WHERE workflow_state <> 'deleted' \
+              AND ((content_type = $2 AND content_id = $1) \
+                OR (context_type = $2 AND context_id = $1)) \
+         )",
+    )
+    .bind(topic_id)
+    .bind(class_name)
+    .fetch_one(pool)
+    .await
+}
+
+/// Conservative check for `Course#lock_all_announcements?` (`homeroom_course` or settings).
+pub async fn course_may_lock_all_announcements(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(homeroom_course, FALSE) \
+             OR COALESCE(settings, '') LIKE '%lock_all_announcements%' \
+         FROM courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+    .map(|o| o.unwrap_or(false))
+}
+
+/// Soft-deletes a non-graded, non-child-having, non-tagged topic (`DiscussionTopic#destroy`).
+///
+/// Mirrors `DiscussionTopic#destroy` + its `after_save` callbacks:
+/// - `discussion_topic_section_visibilities.update_all(workflow_state: "deleted")`
+/// - `discussion_topics.workflow_state = 'deleted'`, `deleted_at = now`, `updated_at = now`
+/// - `PlannerOverride.update_for(self)` (`workflow_state = 'deleted'`)
+/// - `SmartSearchable#delete_embeddings` (`discussion_topic_embeddings`)
+/// - `SendToStream#clear_stream_items_on_destroy` (`stream_item_instances` + `stream_items`,
+///   inline when `delete_stream_items_inline` is true — matching `delay_if_production` in test/dev)
+/// - `after_save :touch_context` (`courses.updated_at` / `groups.updated_at`)
 pub async fn soft_delete_topic(
     pool: &PgPool,
     topic_id: i64,
+    context_type: &str,
+    context_id: i64,
+    class_name: &str,
+    delete_stream_items_inline: bool,
     now: NaiveDateTime,
 ) -> Result<TopicRow, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::query(
-        "UPDATE content_tags SET workflow_state = 'deleted', updated_at = $1 \
-         WHERE content_type = 'DiscussionTopic' AND content_id = $2 AND workflow_state <> 'deleted'",
-    )
-    .bind(now)
-    .bind(topic_id)
-    .execute(&mut *tx)
-    .await?;
 
     sqlx::query(
-        "UPDATE discussion_topic_section_visibilities SET workflow_state = 'deleted', updated_at = $1 \
-         WHERE discussion_topic_id = $2 AND workflow_state <> 'deleted'",
+        "UPDATE discussion_topic_section_visibilities \
+         SET workflow_state = 'deleted' \
+         WHERE discussion_topic_id = $1 AND workflow_state <> 'deleted'",
     )
-    .bind(now)
     .bind(topic_id)
     .execute(&mut *tx)
     .await?;
@@ -2279,6 +2320,60 @@ pub async fn soft_delete_topic(
         .bind(topic_id)
         .fetch_one(&mut *tx)
         .await?;
+
+    sqlx::query(
+        "UPDATE planner_overrides \
+         SET workflow_state = 'deleted' \
+         WHERE plannable_id = $1 AND plannable_type = $2",
+    )
+    .bind(topic_id)
+    .bind(class_name)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM discussion_topic_embeddings WHERE discussion_topic_id = $1")
+        .bind(topic_id)
+        .execute(&mut *tx)
+        .await?;
+
+    if delete_stream_items_inline {
+        sqlx::query(
+            "DELETE FROM stream_item_instances \
+             WHERE stream_item_id IN ( \
+                 SELECT id FROM stream_items \
+                 WHERE asset_type = 'DiscussionTopic' AND asset_id = $1 \
+             )",
+        )
+        .bind(topic_id)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "DELETE FROM stream_items \
+             WHERE asset_type = 'DiscussionTopic' AND asset_id = $1",
+        )
+        .bind(topic_id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    match context_type {
+        "Course" => {
+            sqlx::query("UPDATE courses SET updated_at = $1 WHERE id = $2")
+                .bind(now)
+                .bind(context_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        "Group" => {
+            sqlx::query("UPDATE groups SET updated_at = $1 WHERE id = $2")
+                .bind(now)
+                .bind(context_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        _ => {}
+    }
 
     tx.commit().await?;
     Ok(row)

@@ -3,7 +3,7 @@
 requests to Rails and Rust on identical DB state and compares status, headers, ETag/304,
 and exact JSON body bytes.
 Usage: http_diff.py RAILS_URL RUST_URL SETUP_JSON"""
-import json, sys, urllib.request, urllib.error, urllib.parse
+import json, os, subprocess, sys, urllib.request, urllib.error, urllib.parse
 
 rails, rust = sys.argv[1], sys.argv[2]
 s = json.load(sys.stdin if sys.argv[3] == "-" else open(sys.argv[3]))
@@ -207,6 +207,71 @@ for method, who, path, body in write_cases:
             print(f"  {p}")
     else:
         same += 1
+
+# Destructive write parity with DB-state comparison: DELETE discussion_topics/:id (announcement)
+def psql_json(sql):
+    db = os.environ.get("CANVAS_DATABASE_TEST", "canvas_test_10")
+    env = {**os.environ, "PGPASSWORD": os.environ.get("POSTGRES_PASSWORD", "sekret")}
+    out = subprocess.check_output(
+        ["psql", "-h", os.environ.get("CANVAS_DATABASE_HOST", "postgres"),
+         "-U", os.environ.get("CANVAS_DATABASE_USERNAME", "postgres"),
+         "-d", db, "-t", "-A", "-c", sql],
+        env=env,
+        text=True,
+    ).strip()
+    return json.loads(out) if out else None
+
+def destroy_db_snapshot(topic_id):
+    return psql_json(f"""
+        SELECT json_build_object(
+          'topic_state', (SELECT workflow_state FROM discussion_topics WHERE id = {topic_id}),
+          'topic_deleted_at', (SELECT to_char(deleted_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM discussion_topics WHERE id = {topic_id}),
+          'topic_updated_at', (SELECT to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM discussion_topics WHERE id = {topic_id}),
+          'section_vis_states', COALESCE((SELECT json_agg(workflow_state ORDER BY id) FROM discussion_topic_section_visibilities WHERE discussion_topic_id = {topic_id}), '[]'::json),
+          'stream_items_count', (SELECT count(*) FROM stream_items WHERE asset_type = 'DiscussionTopic' AND asset_id = {topic_id}),
+          'stream_item_instances_count', (SELECT count(*) FROM stream_item_instances sii JOIN stream_items si ON si.id = sii.stream_item_id WHERE si.asset_type = 'DiscussionTopic' AND si.asset_id = {topic_id}),
+          'planner_override_states', COALESCE((SELECT json_agg(workflow_state ORDER BY id) FROM planner_overrides WHERE plannable_type = 'Announcement' AND plannable_id = {topic_id}), '[]'::json),
+          'course_updated_at', (SELECT to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"') FROM courses WHERE id = {c}),
+          'delayed_jobs_count', (SELECT count(*) FROM delayed_jobs)
+        )
+    """)
+
+a_del_rails, a_del_rust = s["a_del_rails"], s["a_del_rust"]
+pre_rails = destroy_db_snapshot(a_del_rails)
+pre_rust = destroy_db_snapshot(a_del_rust)
+assert pre_rails["stream_items_count"] == 1 and pre_rails["stream_item_instances_count"] >= 1, f"pre_rails missing stream item: {pre_rails}"
+assert pre_rust["stream_items_count"] == 1 and pre_rust["stream_item_instances_count"] >= 1, f"pre_rust missing stream item: {pre_rust}"
+
+dr_rails = req(rails, "DELETE", f"/api/v1/courses/{c}/discussion_topics/{a_del_rails}", "teacher")
+post_rails = destroy_db_snapshot(a_del_rails)
+# Reset course.updated_at before Rust delete so touch_context is independently verified
+psql_json(f"UPDATE courses SET updated_at = timestamp '2026-11-22 12:00:00' WHERE id = {c}; SELECT 'null'::json")
+dr_rust = req(rust, "DELETE", f"/api/v1/courses/{c}/discussion_topics/{a_del_rust}", "teacher")
+post_rust = destroy_db_snapshot(a_del_rust)
+
+def norm_destroy_json(raw):
+    obj = json.loads(raw)
+    inner = obj.get("announcement") or obj.get("discussion_topic") or {}
+    for k in ("id", "created_at", "position"):
+        inner.pop(k, None)
+    return obj
+
+d_problems = []
+if dr_rails[0] != dr_rust[0]:
+    d_problems.append(f"status rails={dr_rails[0]} rust={dr_rust[0]}")
+if norm_destroy_json(dr_rails[2]) != norm_destroy_json(dr_rust[2]):
+    d_problems.append(f"body differs:\n    rails: {norm_destroy_json(dr_rails[2])}\n    rust:  {norm_destroy_json(dr_rust[2])}")
+if post_rails != post_rust:
+    d_problems.append(f"DB state differs:\n    rails: {post_rails}\n    rust:  {post_rust}")
+if post_rust["stream_items_count"] != 0 or post_rust["stream_item_instances_count"] != 0:
+    d_problems.append(f"stream items not cleared: {post_rust}")
+if d_problems:
+    diffs += 1
+    print(f"WRITE DIFF DELETE teacher /api/v1/courses/{c}/discussion_topics/:id (with DB state):")
+    for p in d_problems:
+        print(f"  {p}")
+else:
+    same += 1
 
 print(f"\nHTTP parity: {same} identical, {diffs} differ")
 sys.exit(1 if diffs else 0)

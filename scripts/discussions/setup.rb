@@ -168,6 +168,29 @@ a_future = course.announcements.create!(
   position: 3
 )
 
+# Two identical section-specific announcements with stream_items + planner_overrides
+# for destroy write-parity (Rails deletes a_del_rails; Rust deletes a_del_rust).
+a_del_rails = course.announcements.create!(
+  title: "Delete Parity Announcement",
+  message: "Will be deleted by parity test",
+  user: teacher,
+  posted_at: now - 3600,
+  is_section_specific: true,
+  course_sections: [sec1]
+)
+a_del_rust = course.announcements.create!(
+  title: "Delete Parity Announcement",
+  message: "Will be deleted by parity test",
+  user: teacher,
+  posted_at: now - 3600,
+  is_section_specific: true,
+  course_sections: [sec1]
+)
+[a_del_rails, a_del_rust].each do |ann|
+  StreamItem.generate_all(ann, [teacher.id, student1.id]) unless ann.stream_item
+  PlannerOverride.create!(user: student1, plannable: ann, marked_complete: true)
+end
+
 # External feeds
 ef_course = course.external_feeds.create!(
   user: teacher,
@@ -179,6 +202,9 @@ ef_group = group.external_feeds.create!(
   url: "https://example.org/group-feed.xml",
   verbosity: "truncate"
 )
+
+# Backdate course.updated_at so touch_context on destroy is observable
+Course.where(id: course.id).update_all(updated_at: now - 86_400)
 
 puts JSON.generate(
   now: now.iso8601,
@@ -215,6 +241,8 @@ puts JSON.generate(
   a_gen: a_gen.id,
   a_sec: a_sec.id,
   a_future: a_future.id,
+  a_del_rails: a_del_rails.id,
+  a_del_rust: a_del_rust.id,
   ef_course: ef_course.id,
   ef_group: ef_group.id
 )
