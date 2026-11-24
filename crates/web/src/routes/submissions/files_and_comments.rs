@@ -347,7 +347,7 @@ async fn bulk_update_action(
     let shard_id = shard_id_from_default(default_shard);
 
     let mut tx = pool.begin().await?;
-    let mut prog = progress::create(
+    let prog = progress::create(
         &mut tx,
         "submissions_update",
         "Course",
@@ -356,10 +356,6 @@ async fn bulk_update_action(
         now,
     )
     .await?;
-    if prog.completion.is_none() {
-        sdb::set_progress_completion_zero(&mut tx, prog.id).await?;
-        prog.completion = Some(0.0);
-    }
 
     let section_arg = match ctx.section_id {
         Some(sid) => RubyValue::ActiveRecord {
@@ -703,8 +699,8 @@ async fn web_submissions_index_action(
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
-    if let Some(unauth) = require_user(&call)? {
-        return Ok(unauth);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("submissions#index web unauthenticated"));
     }
     english_context(&call, &ctx.course).await?;
 
@@ -755,8 +751,8 @@ async fn web_redo_submission_action(
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
-    if let Some(unauth) = require_user(&call)? {
-        return Ok(unauth);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("submissions#redo_submission web unauthenticated"));
     }
     english_context(&call, &ctx.course).await?;
 
@@ -849,8 +845,8 @@ async fn web_resubmit_to_turnitin_action(
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
-    if let Some(unauth) = require_user(&call)? {
-        return Ok(unauth);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("submissions#index web unauthenticated"));
     }
     english_context(&call, &ctx.course).await?;
 
@@ -1494,8 +1490,8 @@ async fn web_comment_update_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    if let Some(unauth) = require_user(&call)? {
-        return Ok(unauth);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("submission_comments#update web unauthenticated"));
     }
     let Some(_cid) = parse_local_id(&raw_id)? else {
         return Ok(call.error(ApiError::NotFound));
@@ -1511,8 +1507,8 @@ async fn web_comment_destroy_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    if let Some(unauth) = require_user(&call)? {
-        return Ok(unauth);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("submission_comments#destroy web unauthenticated"));
     }
     let Some(_cid) = parse_local_id(&raw_id)? else {
         return Ok(call.error(ApiError::NotFound));

@@ -19,7 +19,7 @@ use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows};
 use serde_json::{Value, json};
 
 use super::super::courses::{
-    Outcome, accept_language, english, english_context, find_course, require_user, unauthorized,
+    Outcome, accept_language, english, english_context, find_course, unauthorized,
 };
 use super::{CwPerm, parse_id, strip_json};
 use crate::AppState;
@@ -99,7 +99,8 @@ pub async fn web_create_assignment_group(
 }
 
 pub async fn selection_test(State(app): State<AppState>, req: Request) -> Response {
-    api::serve_json(app, req, selection_test_action).await
+    let wants_json = wants_json_request(&req);
+    api::serve_json(app, req, move |call| selection_test_action(call, wants_json)).await
 }
 
 pub async fn external_content_success(
@@ -134,8 +135,8 @@ async fn toggle_mute_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("assignments web unauthenticated"));
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -195,8 +196,8 @@ async fn delete_peer_review_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("assignments web unauthenticated"));
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -271,8 +272,8 @@ async fn assign_peer_reviews_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("assignments web unauthenticated"));
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -321,8 +322,8 @@ async fn web_create_assignment_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("assignments web unauthenticated"));
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -368,8 +369,8 @@ async fn web_destroy_assignment_action(
 
     let asg_id = parse_id(strip_json(&raw_asg), "assignment_id")?;
     english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("assignments web unauthenticated"));
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -425,8 +426,8 @@ async fn web_create_assignment_group_action(
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("assignments web unauthenticated"));
     }
     let course = match find_course(&call, &raw_course).await? {
         Ok(c) => c,
@@ -480,7 +481,7 @@ fn cgi_escape(s: &str) -> String {
     form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
 
-async fn selection_test_action(call: Call) -> Outcome {
+async fn selection_test_action(call: Call, wants_json: bool) -> Outcome {
     let return_url = call
         .params
         .get("launch_presentation_return_url")
@@ -489,8 +490,20 @@ async fn selection_test_action(call: Call) -> Outcome {
     let Some(return_url) = return_url else {
         let mut res = Response::new(axum::body::Body::empty());
         *res.status_mut() = StatusCode::BAD_REQUEST;
+        let ct = if wants_json {
+            "application/json"
+        } else {
+            "text/html; charset=utf-8"
+        };
+        res.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static(ct),
+        );
         return Ok(res);
     };
+    if wants_json {
+        return Err(Fallback("selection_test non-html format"));
+    }
 
     let key_esc = html_escape(call.params.get("oauth_consumer_key").unwrap_or(""));
     let ret_esc = html_escape(return_url);

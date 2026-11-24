@@ -1979,6 +1979,20 @@ pub async fn find_active_user_name(
     .await
 }
 
+/// Find an active (non-deleted) user's `short_name` (matching `SubmissionComment#infer_details`).
+pub async fn find_active_user_short_name(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(NULLIF(short_name, ''), NULLIF(name, ''), 'Someone') \
+         FROM public.users WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Find a notification row ID by exact `name`.
 pub async fn notification_id_by_name(
     pool: &PgPool,
@@ -2330,4 +2344,93 @@ pub async fn assign_peer_review_request(
 
     tx.commit().await?;
     Ok((ar, true))
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AllocSubmissionRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub group_id: Option<i64>,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub submission_type: Option<String>,
+}
+
+pub async fn find_assessor_submission_for_allocate(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<AllocSubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, group_id, submitted_at, submission_type
+         FROM public.submissions
+         WHERE assignment_id = $1 AND user_id = $2
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn active_submissions_having_submission(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Vec<AllocSubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, group_id, submitted_at, submission_type
+         FROM public.submissions
+         WHERE assignment_id = $1
+           AND workflow_state <> 'deleted'
+           AND submission_type IS NOT NULL
+         ORDER BY id ASC",
+    )
+    .bind(assignment_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssessorAllocationRuleRow {
+    pub must_review: bool,
+    pub review_permitted: bool,
+    pub assessee_id: i64,
+}
+
+pub async fn active_allocation_rules_for_assessor(
+    pool: &PgPool,
+    assignment_id: i64,
+    assessor_id: i64,
+) -> Result<Vec<AssessorAllocationRuleRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT must_review, review_permitted, assessee_id
+         FROM public.allocation_rules
+         WHERE assignment_id = $1 AND assessor_id = $2
+           AND workflow_state = 'active'
+         ORDER BY id ASC",
+    )
+    .bind(assignment_id)
+    .bind(assessor_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn review_counts_for_submissions(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<std::collections::HashMap<i64, i64>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT asset_id, COUNT(*)::bigint
+         FROM public.assessment_requests
+         WHERE asset_type = 'Submission' AND asset_id = ANY($1)
+         GROUP BY asset_id",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }

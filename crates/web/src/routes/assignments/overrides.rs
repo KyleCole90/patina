@@ -1160,6 +1160,9 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
         Err(errs) => return Ok(call.enc.render(StatusCode::BAD_REQUEST, json!({ "errors": errs }))),
     };
 
+    if store::assignment_in_any_context_module(pool, asg_id).await? {
+        return Err(Fallback("override create module progression relock"));
+    }
     let due_subs_slm =
         parsed.due_at_overridden && store::assignment_has_any_submissions(pool, asg_id).await?;
     if due_subs_slm && store::course_has_graded_submissions(pool, course.id).await? {
@@ -1349,6 +1352,9 @@ async fn update_action(
     let lock_at = parsed.lock_at.map(fancy_midnight);
     let due_changed = parsed.due_at_overridden != existing_ov.due_at_overridden
         || (parsed.due_at_overridden && due_at != existing_ov.due_at);
+    if store::assignment_in_any_context_module(pool, asg_id).await? {
+        return Err(Fallback("override update module progression relock"));
+    }
     let needs_slm = (due_changed || parsed.student_ids.is_some())
         && store::assignment_has_any_submissions(pool, asg_id).await?;
     if needs_slm && store::course_has_graded_submissions(pool, course.id).await? {
@@ -1493,6 +1499,9 @@ async fn destroy_action(
 
     if store::override_has_children(pool, ov_id).await? {
         return Err(Fallback("override destroy children"));
+    }
+    if store::assignment_in_any_context_module(pool, asg_id).await? {
+        return Err(Fallback("override destroy module progression relock"));
     }
     let has_subs = store::assignment_has_any_submissions(pool, asg_id).await?;
     if has_subs && store::course_has_graded_submissions(pool, course.id).await? {

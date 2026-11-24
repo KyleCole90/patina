@@ -173,15 +173,6 @@ pub(super) async fn anonymous_preview_show(
 // 1. `submissions_api#update` & `#update_anonymous`
 // ---------------------------------------------------------------------------
 
-const VALID_STICKERS: &[&str] = &[
-    "apple", "basketball", "bell", "book", "bookbag", "briefcase", "bus", "calendar", "chem",
-    "design", "pencil", "beaker", "paintbrush", "computer", "column", "pen", "tablet", "telescope",
-    "calculator", "paperclip", "composite_notebook", "scissors", "ruler", "clock", "globe", "grad",
-    "gym", "mail", "microscope", "mouse", "music", "notebook", "page", "panda1", "panda2",
-    "panda3", "panda4", "panda5", "panda6", "panda7", "panda8", "panda9", "presentation",
-    "science", "science2", "star", "tag", "tape", "target", "trophy",
-];
-
 fn param_bool(p: Option<&Param>) -> bool {
     match p {
         None | Some(Param::Null) => false,
@@ -383,9 +374,7 @@ async fn api_update_action(
                 })
                 .await?;
             let hidden = post_manually && sub_basic.posted_at.is_none() && is_admin_in_ctx;
-            let author_name = sdb::find_active_user_name(pool, viewer)
-                .await?
-                .map(|(_, n)| n);
+            let author_name = sdb::find_active_user_short_name(pool, viewer).await?;
 
             sdb::insert_submission_comment(
                 pool,
@@ -420,47 +409,6 @@ async fn api_update_action(
                 .await?;
             }
 
-            return render_updated_submission_json(&call, &ctx, asg.id, sub_id, is_anon).await;
-        }
-    }
-
-    // Fast path 2: sticker-only update (no grade, excuse, late_policy_status, rubric, comment, group)
-    if let Some(sp) = sub_param {
-        let only_sticker = !has_rubric
-            && comment_param.is_none()
-            && sp.contains_key("sticker")
-            && !sp.contains_key("posted_grade")
-            && !sp.contains_key("excuse")
-            && !sp.contains_key("late_policy_status")
-            && !sp.contains_key("seconds_late_override")
-            && !sp.contains_key("custom_grade_status_id")
-            && !sp.contains_key("submission_type")
-            && !param_bool(sp.get("provisional"))
-            && asg.group_category_id.is_none()
-            && !asg.moderated_grading
-            && !asg.anonymous_grading.unwrap_or(false)
-            && !call.params.has("sub_assignment_tag");
-        if only_sticker {
-            let sticker_val = match sp.get("sticker") {
-                None | Some(Param::Null) => None,
-                Some(p) => match p.text() {
-                    None | Some("") => None,
-                    Some(s) if VALID_STICKERS.contains(&s) => Some(s),
-                    Some(_) => {
-                        return Err(Fallback("submissions_api#update invalid sticker validation"));
-                    }
-                },
-            };
-            let sub_id = sdb::find_or_create_submission_minimal(
-                pool,
-                ctx.course.id,
-                asg.id,
-                target_uid,
-                asg.root_account_id,
-                now,
-            )
-            .await?;
-            sdb::update_submission_sticker(pool, sub_id, sticker_val, now).await?;
             return render_updated_submission_json(&call, &ctx, asg.id, sub_id, is_anon).await;
         }
     }
@@ -608,6 +556,9 @@ async fn create_submission_action(
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
+    if !is_api && call.ctx.login.is_none() {
+        return Err(Fallback("submissions#create web unauthenticated"));
+    }
     if let Some(unauth) = require_user(&call)? {
         return Ok(unauth);
     }
@@ -733,8 +684,8 @@ async fn web_update_action(
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
-    if let Some(unauth) = require_user(&call)? {
-        return Ok(unauth);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("submissions#update web unauthenticated"));
     }
     english_context(&call, &ctx.course).await?;
 
@@ -772,8 +723,8 @@ async fn preview_show_action(
         Ok(c) => c,
         Err(r) => return Ok(r),
     };
-    if let Some(unauth) = require_user(&call)? {
-        return Ok(unauth);
+    if call.ctx.login.is_none() {
+        return Err(Fallback("submissions/previews#show unauthenticated"));
     }
     english_context(&call, &ctx.course).await?;
 

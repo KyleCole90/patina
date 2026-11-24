@@ -17,21 +17,40 @@ WEB_CONTAINER = os.environ.get("CANVAS_WEB_CONTAINER", f"canvas-test-server-{SLO
 HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate"]
 
 
+_SEED_PROC = None
+
+
 def seed():
-    cmd = [
-        "docker", "exec",
-        "-e", "RAILS_ENV=test",
-        "-e", "DISABLE_SPRING=1",
-        "-e", f"PARALLEL_INDEX={SLOT + 1}",
-        "-e", f"CANVAS_DATABASE_TEST=canvas_test_{SLOT}",
-        WEB_CONTAINER,
-        "bash", "-c", "cd /usr/src/app && bin/rails runner rust/scripts/submissions/http_setup.rb",
-    ]
-    out = subprocess.check_output(cmd, stderr=subprocess.STDOUT, text=True)
-    for line in reversed(out.splitlines()):
-        if line.startswith("{"):
-            return json.loads(line)
-    raise RuntimeError(f"http_setup.rb produced no JSON:\n{out}")
+    global _SEED_PROC
+    if _SEED_PROC is None or _SEED_PROC.poll() is not None:
+        cmd = [
+            "docker", "exec", "-i",
+            "-e", "RAILS_ENV=test",
+            "-e", "DISABLE_SPRING=1",
+            "-e", f"PARALLEL_INDEX={SLOT + 1}",
+            "-e", f"CANVAS_DATABASE_TEST=canvas_test_{SLOT}",
+            WEB_CONTAINER,
+            "bash", "-c",
+            "cd /usr/src/app && bin/rails runner 'STDOUT.sync = true; while STDIN.gets; load \"rust/scripts/submissions/http_setup.rb\"; end'",
+        ]
+        _SEED_PROC = subprocess.Popen(
+            cmd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+        )
+    _SEED_PROC.stdin.write("go\n")
+    _SEED_PROC.stdin.flush()
+    lines = []
+    while True:
+        line = _SEED_PROC.stdout.readline()
+        if not line:
+            raise RuntimeError(f"http_setup.rb exited early:\n{''.join(lines)}")
+        lines.append(line)
+        s = line.strip()
+        if s.startswith("{") and s.endswith("}"):
+            return json.loads(s)
 
 
 def req(base, method, path, token, data=None, extra=None):
@@ -168,6 +187,8 @@ def main():
         ("teacher", f"/api/v1/courses/{c}/assignments/{a2}/peer_reviews"),
         ("teacher", f"/api/v1/courses/{c}/assignments/{a2}/peer_reviews?include[]=user&include[]=submission_comments"),
         ("teacher", f"/api/v1/sections/{sec1}/assignments/{a2}/peer_reviews"),
+        ("teacher", f"/api/v1/sections/sis_section_id:sec1-sis-parity/students/submissions?student_ids[]=all"),
+        ("teacher", f"/api/v1/sections/sis_section_id:sec1-sis-parity/assignments/{a1}/submissions"),
         ("teacher", f"/api/v1/courses/{c}/assignments/{a2}/submissions/{s2_1}/peer_reviews?include[]=user"),
         ("student1", f"/api/v1/courses/{c}/assignments/{a2}/peer_reviews?include[]=user"),
         ("student1", f"/api/v1/courses/{c}/assignments/{a3}/peer_reviews?include[]=user"),
@@ -184,15 +205,27 @@ def main():
     same_r = diff_r = 0
     for who, path in read_cases:
         token = tok.get(who) if who else None
-        # Rails SQL omits a secondary ORDER BY on two read endpoints:
+        # Rails SQL omits a secondary ORDER BY on three read endpoints:
         # 1) `order=graded_at&order_direction=descending` (`ORDER BY graded_at desc nulls last` -> NULL rows unordered)
         # 2) `multiple_gradeable_students` (`AssignmentVisibilityService` UNION -> per-user `assignment_ids` unordered)
+        # 3) `grouped=true` (per-student `submissions` array comes from unordered SQL `WHERE ...`)
         norm = None
         if "order=graded_at&order_direction=descending" in path:
             def norm(arr):
                 if not isinstance(arr, list):
                     return arr
                 return sorted(arr, key=lambda x: (x.get("graded_at") is None, x.get("graded_at") or "", str(x.get("id"))))
+        elif "grouped=true" in path:
+            def norm(arr):
+                if not isinstance(arr, list):
+                    return arr
+                out = []
+                for item in arr:
+                    d = dict(item)
+                    if isinstance(d.get("submissions"), list):
+                        d["submissions"] = sorted(d["submissions"], key=lambda s: str(s.get("id")))
+                    out.append(d)
+                return out
         elif "/assignments/gradeable_students?" in path:
             def norm(arr):
                 if not isinstance(arr, list):
@@ -247,28 +280,41 @@ def main():
         ("comment_api_update_403", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/comments/{x['c1_id']}", "student1", {"comment": "Nope"}, None),
         ("comment_api_destroy", "DELETE", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/comments/{x['c1_id']}", "teacher", {}, None),
         ("comment_api_destroy_403", "DELETE", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/comments/{x['c1_id']}", "student1", {}, None),
+        ("peer_review_create_ok", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a2_id']}/submissions/{x['s2_2_id']}/peer_reviews", "teacher", {"user_id": lambda x: str(x["student1_id"])}, lambda o: {k: ("<new_id>" if k == "id" else v) for k, v in o.items()}),
+        ("bulk_update_ok", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/update_grades", "teacher", lambda x: {f"grade_data[{x['student1_id']}][posted_grade]": "19"}, lambda o: {k: ("<prog_id>" if k == "id" else ("<prog_url>" if k == "url" else v)) for k, v in o.items()}),
+        ("bulk_update_403", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/update_grades", "student1", lambda x: {f"grade_data[{x['student1_id']}][posted_grade]": "19"}, None),
+        ("bulk_update_missing_400", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/update_grades", "teacher", {}, None),
+        ("sub_update_comment_teacher", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}", "teacher", {"comment[text_comment]": "Nice work!"}, lambda o: {**o, "submission_comments": [{**c, "id": "<cid>"} for c in o.get("submission_comments", [])]} if isinstance(o, dict) else o),
+        ("sub_update_comment_student", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}", "student1", {"comment[text_comment]": "Question here"}, lambda o: {**o, "submission_comments": [{**c, "id": "<cid>"} for c in o.get("submission_comments", [])]} if isinstance(o, dict) else o),
+        ("sub_update_grade_403", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}", "student1", {"submission[posted_grade]": "20"}, None),
+        ("sub_update_grade_excuse_400", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}", "teacher", {"submission[posted_grade]": "20", "submission[excuse]": "true"}, None),
+        ("sub_update_sticker", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}", "teacher", {"submission[sticker]": "apple"}, None),
+        ("peer_review_allocate_ok", "POST", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_alloc_id']}/allocate", "student1", {}, lambda o: [{**r, "id": "<ar_id>", "asset_id": "<asset_id>"} for r in o] if isinstance(o, list) else o),
+        ("peer_review_allocate_teacher_403", "POST", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_alloc_id']}/allocate", "teacher", {}, None),
     ]
 
     same_w = diff_w = 0
     for name, method, path_fn, who, data_spec, norm in write_tests:
         sx = seed()
-        d_a = {k: (v(sx) if callable(v) else v) for k, v in data_spec.items()}
+        d_a = data_spec(sx) if callable(data_spec) else {k: (v(sx) if callable(v) else v) for k, v in data_spec.items()}
         a = req(RAILS_URL, method, path_fn(sx), sx["tokens"][who], data=d_a)
 
         sy = seed()
-        d_b = {k: (v(sy) if callable(v) else v) for k, v in data_spec.items()}
+        d_b = data_spec(sy) if callable(data_spec) else {k: (v(sy) if callable(v) else v) for k, v in data_spec.items()}
         b = req(RUST_URL, method, path_fn(sy), sy["tokens"][who], data=d_b)
         if a[0] == 401 or b[0] == 401:
             raise RuntimeError(f"Unexpected 401 for write {name}: rails={a[0]} rust={b[0]}")
 
         # Normalize generated IDs across separate seeds
         def norm_ids(val, base_seed):
-            id_keys = ("course_id", "sec1_id", "sec2_id", "teacher_id", "student1_id", "student2_id",
+            id_keys = ("course_id", "course_alloc_id", "a_alloc_id", "sec1_id", "sec2_id",
+                       "teacher_id", "student1_id", "student2_id",
                        "student3_id", "observer_id", "admin_id", "a1_id", "a2_id", "a3_id",
-                       "s1_id", "s1_2_id", "s2_1_id", "s2_2_id", "s3_1_id", "c1_id", "c2_id",
+                       "s1_id", "s1_2_id", "s2_1_id", "s2_2_id", "s3_1_id",
+                       "att_sub_id", "att_sub_folder_id", "c1_id", "c2_id", "c_hidden_id",
                        "c_draft_id", "ar1_id", "ar2_id")
-            by_int = {base_seed[k]: f"<{k}>" for k in id_keys}
-            by_str = [(str(base_seed[k]), f"<{k}>") for k in id_keys]
+            by_int = {base_seed[k]: f"<{k}>" for k in id_keys if base_seed.get(k) is not None}
+            by_str = [(str(base_seed[k]), f"<{k}>") for k in id_keys if base_seed.get(k) is not None]
 
             def walk(x):
                 if isinstance(x, bool) or x is None:
@@ -285,12 +331,14 @@ def main():
                 if isinstance(x, dict):
                     d = {}
                     for k, v in x.items():
-                        if k in ("created_at", "updated_at", "edited_at") and v:
+                        if k in ("created_at", "updated_at", "edited_at", "submitted_at", "graded_at", "posted_at", "cached_due_date", "modified_at") and v:
                             d[k] = "<ts>"
                         elif k == "avatar_path" and isinstance(v, str) and v.startswith("/images/users/"):
                             d[k] = "/images/users/<avatar>"
                         elif k == "anonymous_id" and isinstance(v, str):
                             d[k] = "<anon>"
+                        elif k == "uuid" and isinstance(v, str):
+                            d[k] = "<uuid>"
                         else:
                             d[k] = walk(v)
                     return d

@@ -332,13 +332,41 @@ async fn create_action(
         return Ok(unauthorized(&call));
     }
 
-    // Create/find AssessmentRequest matching `AbstractAssignment#assign_peer_review`
-    // + `Submission#assign_assessor`, enqueueing stream & reminder jobs via `canvas_jobs::ruby`.
-    let reviewer_sub_id = sdb::find_or_create_submission_minimal(
+    let ar = assign_peer_review_with_jobs(
         pool,
         ctx.course.id,
-        asg.id,
+        &ctx.course.workflow_state,
+        &asg,
+        sub_id,
+        student_id,
         reviewer_id,
+        now,
+    )
+    .await?;
+
+    let includes = includes_param(&call.params);
+    let rendered =
+        render_assessment_requests(&call, ctx.course.id, asg.id, &[ar], &includes, domain_root, now)
+            .await?;
+    Ok(call.json(rendered.into_iter().next().unwrap_or(Value::Null)))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn assign_peer_review_with_jobs(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    course_workflow_state: &str,
+    asg: &sdb::AssignmentLookup,
+    reviewee_sub_id: i64,
+    reviewee_user_id: i64,
+    reviewer_user_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<sdb::AssessmentRequestRow, Fallback> {
+    let reviewer_sub_id = sdb::find_or_create_submission_minimal(
+        pool,
+        course_id,
+        asg.id,
+        reviewer_user_id,
         asg.root_account_id,
         now,
     )
@@ -365,10 +393,10 @@ async fn create_action(
 
     let (ar, is_new) = sdb::assign_peer_review_request(
         pool,
-        sub_id,
-        student_id,
+        reviewee_sub_id,
+        reviewee_user_id,
         reviewer_sub_id,
-        reviewer_id,
+        reviewer_user_id,
         rubric_assoc_id,
         pr_sub_id,
         &uuid,
@@ -398,7 +426,7 @@ async fn create_action(
             .map_err(|_| Fallback("enqueue peer_review create_stream_items"))?;
     }
 
-    if ctx.course.workflow_state == "available"
+    if course_workflow_state == "available"
         && asg.workflow_state == "published"
         && ar.workflow_state == "assigned"
     {
@@ -408,7 +436,7 @@ async fn create_action(
             "Peer Review Invitation"
         };
         if let Some(notif_id) = sdb::notification_id_by_name(pool, notif_name).await? {
-            if let Some(cmeta) = sdb::course_broadcast_meta(pool, ctx.course.id).await? {
+            if let Some(cmeta) = sdb::course_broadcast_meta(pool, course_id).await? {
                 let data = canvas_jobs::ruby::RubyValue::Hash(vec![
                     (
                         canvas_jobs::ruby::RubyValue::Symbol("course_id".into()),
@@ -433,7 +461,7 @@ async fn create_action(
                         id: notif_id,
                     })
                     .arg(canvas_jobs::ruby::RubyValue::Array(vec![
-                        canvas_jobs::ruby::RubyValue::Str(format!("user_{reviewer_id}")),
+                        canvas_jobs::ruby::RubyValue::Str(format!("user_{reviewer_user_id}")),
                     ]))
                     .arg(data),
                 );
@@ -450,11 +478,7 @@ async fn create_action(
         }
     }
 
-    let includes = includes_param(&call.params);
-    let rendered =
-        render_assessment_requests(&call, ctx.course.id, asg.id, &[ar], &includes, domain_root, now)
-            .await?;
-    Ok(call.json(rendered.into_iter().next().unwrap_or(Value::Null)))
+    Ok(ar)
 }
 
 // ---------------------------------------------------------------------------
@@ -618,7 +642,7 @@ async fn allocate_action(
 
     let ek = sub_encryption_key(&call)?.to_string();
     let jk = sub_jwt_key()?;
-    let visible = perm
+    let (visible, is_locked) = perm
         .ask(|p| {
             let v = view(&call, p, &arows.base);
             let av = AssignmentView {
@@ -628,14 +652,20 @@ async fn allocate_action(
                 jwt_key: jk,
             };
             let a = &arows.assignments[&asg.id];
-            av.assignment_visible_to_user(a, Some(viewer))
+            let vis = av.assignment_visible_to_user(a, Some(viewer));
+            let lock = av.assignment_lock_info(a)?.is_some();
+            Ok::<_, canvas_serializers::Unported>((vis, lock))
         })
-        .await?;
+        .await??;
     let flag_on = perm
         .course_feature_enabled(ctx.course.id, "peer_review_allocation_and_grading")
         .await?;
 
-    if !visible {
+    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
+    let has_student_enroll = all_enrolls
+        .iter()
+        .any(|e| e.user_id == viewer && e.kind == "StudentEnrollment");
+    if !has_student_enroll || !visible {
         return Ok(call.error(ApiError::Json(
             StatusCode::FORBIDDEN,
             json!({ "errors": { "base": "Assignment is not assigned to you" } }),
@@ -654,7 +684,6 @@ async fn allocate_action(
         )));
     }
 
-    let all_enrolls = sdb::course_enrollments(pool, ctx.course.id).await?;
     let active_student = all_enrolls.iter().any(|e| {
         e.user_id == viewer && e.kind == "StudentEnrollment" && e.workflow_state == "active"
     });
@@ -665,16 +694,223 @@ async fn allocate_action(
         )));
     }
 
+    let assessor_sub = sdb::find_assessor_submission_for_allocate(pool, asg.id, viewer).await?;
+    if asg.peer_review_submission_required
+        && !assessor_sub
+            .as_ref()
+            .is_some_and(|s| s.submission_type.is_some())
+    {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "errors": { "base": "You must submit the assignment before requesting peer reviews" } }),
+        )));
+    }
+
+    if is_locked {
+        return Err(Fallback("peer_reviews#allocate assignment locked date formatting"));
+    }
+
+    // If a PeerReviewSubAssignment exists, its unlock/lock dates can block allocation with
+    // I18n-formatted timestamps; hand that case to Rails.
+    if sdb::peer_review_sub_assignment_id(pool, asg.id).await?.is_some() {
+        return Err(Fallback("peer_reviews#allocate peer_review_sub_assignment dates"));
+    }
+
     let existing = sdb::assessment_requests_for_assessor_in_assignment(pool, asg.id, viewer).await?;
-    if let Some(limit) = asg.peer_review_count {
-        if existing.len() as i32 >= limit {
-            // Check submission / lock errors first only if needed; hand remaining validation + allocation to Rails
-            // so error precedence (not_submitted vs locked vs limit_reached) stays 100% identical.
-            return Err(Fallback("peer_reviews#allocate validation/write"));
+    let peer_review_count = asg.peer_review_count.unwrap_or(0);
+    if existing.len() as i32 >= peer_review_count {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::FORBIDDEN,
+            json!({ "errors": { "base": "You have been assigned all required peer reviews" } }),
+        )));
+    }
+
+    let Some(assessor_sub) = assessor_sub else {
+        return Err(Fallback("peer_reviews#allocate missing assessor submission"));
+    };
+
+    let ongoing_reviews: Vec<sdb::AssessmentRequestRow> = existing
+        .iter()
+        .filter(|ar| ar.workflow_state == "assigned")
+        .cloned()
+        .collect();
+    let total_assigned = existing.len() as i32;
+    let mut remaining_needed = peer_review_count - total_assigned;
+
+    let rules = sdb::active_allocation_rules_for_assessor(pool, asg.id, viewer).await?;
+    let mut must_review: Vec<i64> = Vec::new();
+    let mut should_review: BTreeSet<i64> = BTreeSet::new();
+    let mut must_not_review: BTreeSet<i64> = BTreeSet::new();
+    let mut should_not_review: BTreeSet<i64> = BTreeSet::new();
+    for r in &rules {
+        match (r.must_review, r.review_permitted) {
+            (true, true) => {
+                if !must_review.contains(&r.assessee_id) {
+                    must_review.push(r.assessee_id);
+                }
+            }
+            (false, true) => {
+                should_review.insert(r.assessee_id);
+            }
+            (true, false) => {
+                must_not_review.insert(r.assessee_id);
+            }
+            (false, false) => {
+                should_not_review.insert(r.assessee_id);
+            }
         }
     }
 
-    Err(Fallback("peer_reviews#allocate creates assessment requests with reminders"))
+    let section_user_ids: Option<BTreeSet<i64>> = if !asg.peer_review_across_sections {
+        let assessor_sections: BTreeSet<i64> = all_enrolls
+            .iter()
+            .filter(|e| {
+                e.user_id == viewer
+                    && e.kind == "StudentEnrollment"
+                    && e.workflow_state == "active"
+            })
+            .map(|e| e.course_section_id)
+            .collect();
+        if assessor_sections.is_empty() {
+            None
+        } else {
+            Some(
+                all_enrolls
+                    .iter()
+                    .filter(|e| {
+                        e.kind == "StudentEnrollment"
+                            && e.workflow_state == "active"
+                            && assessor_sections.contains(&e.course_section_id)
+                    })
+                    .map(|e| e.user_id)
+                    .collect(),
+            )
+        }
+    } else {
+        None
+    };
+
+    let mut newly_allocated: Vec<sdb::AssessmentRequestRow> = Vec::new();
+
+    // 1. Enforce `must_review` rules regardless of submission availability
+    if remaining_needed > 0 && !must_review.is_empty() {
+        let ongoing_user_ids: BTreeSet<i64> = ongoing_reviews.iter().map(|r| r.user_id).collect();
+        let mut unassigned_must: Vec<i64> = must_review
+            .iter()
+            .copied()
+            .filter(|uid| !ongoing_user_ids.contains(uid))
+            .filter(|uid| section_user_ids.as_ref().is_none_or(|s| s.contains(uid)))
+            .collect();
+        unassigned_must.sort_unstable();
+        for uid in unassigned_must {
+            if uid == viewer {
+                continue;
+            }
+            let target_sub_id = sdb::find_or_create_submission_minimal(
+                pool,
+                ctx.course.id,
+                asg.id,
+                uid,
+                asg.root_account_id,
+                now,
+            )
+            .await?;
+            let ar = assign_peer_review_with_jobs(
+                pool,
+                ctx.course.id,
+                &ctx.course.workflow_state,
+                &asg,
+                target_sub_id,
+                uid,
+                viewer,
+                now,
+            )
+            .await?;
+            newly_allocated.push(ar);
+        }
+        remaining_needed -= newly_allocated.len() as i32;
+    }
+
+    // 2. Fill remaining slots from available submissions
+    if remaining_needed > 0 {
+        let already_assigned: BTreeSet<i64> = existing
+            .iter()
+            .map(|r| r.user_id)
+            .chain(newly_allocated.iter().map(|r| r.user_id))
+            .collect();
+        let all_subs = sdb::active_submissions_having_submission(pool, asg.id).await?;
+        let mut available: Vec<sdb::AllocSubmissionRow> = all_subs
+            .into_iter()
+            .filter(|s| {
+                s.user_id != viewer
+                    && !already_assigned.contains(&s.user_id)
+                    && !must_not_review.contains(&s.user_id)
+                    && section_user_ids.as_ref().is_none_or(|sec| sec.contains(&s.user_id))
+                    && !(asg.group_category_id.is_some()
+                        && !asg.intra_group_peer_reviews
+                        && assessor_sub.group_id.is_some()
+                        && s.group_id == assessor_sub.group_id)
+            })
+            .collect();
+
+        if total_assigned == 0 && newly_allocated.is_empty() && available.is_empty() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": { "base": "There are no peer reviews available to allocate to you." } }),
+            )));
+        }
+
+        if available.iter().any(|s| s.submitted_at.is_none()) {
+            return Err(Fallback("peer_reviews#allocate submission missing submitted_at"));
+        }
+
+        let avail_ids: Vec<i64> = available.iter().map(|s| s.id).collect();
+        let review_counts = sdb::review_counts_for_submissions(pool, &avail_ids).await?;
+        let must_set: BTreeSet<i64> = must_review.iter().copied().collect();
+        available.sort_by_key(|s| {
+            let prio: u8 = if must_set.contains(&s.user_id) {
+                1
+            } else if should_review.contains(&s.user_id) {
+                2
+            } else if should_not_review.contains(&s.user_id) {
+                4
+            } else {
+                3
+            };
+            let rc = review_counts.get(&s.id).copied().unwrap_or(0);
+            (prio, rc, s.submitted_at)
+        });
+
+        for sub in available.into_iter().take(remaining_needed as usize) {
+            let ar = assign_peer_review_with_jobs(
+                pool,
+                ctx.course.id,
+                &ctx.course.workflow_state,
+                &asg,
+                sub.id,
+                sub.user_id,
+                viewer,
+                now,
+            )
+            .await?;
+            newly_allocated.push(ar);
+        }
+    }
+
+    let mut all_requests = ongoing_reviews;
+    all_requests.extend(newly_allocated);
+    let includes = includes_param(&call.params);
+    let rendered = render_assessment_requests(
+        &call,
+        ctx.course.id,
+        asg.id,
+        &all_requests,
+        &includes,
+        domain_root,
+        now,
+    )
+    .await?;
+    Ok(call.json(Value::Array(rendered)))
 }
 
 // ---------------------------------------------------------------------------

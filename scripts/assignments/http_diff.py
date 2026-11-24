@@ -253,6 +253,8 @@ def normalize_write_val(v, twin):
                     out[k] = "<UUID>"
                 elif k == "secure_params" and isinstance(val, str) and val.count(".") == 2:
                     out[k] = "<JWT>"
+                elif k == "assignment_extensions" and isinstance(val, list):
+                    out[k] = sorted([walk(i, k) for i in val], key=lambda item: str(item.get("user_id", "")) if isinstance(item, dict) else str(item))
                 else:
                     out[k] = walk(val, k)
             return out
@@ -340,6 +342,22 @@ write_cases = [
      lambda t: {"unlock_at": "2027-02-01T00:00:00Z", "lock_at": "2027-02-28T23:59:00Z", "only_visible_to_overrides": False}),
     ("date_details_update_disc", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/discussion_topics/{t['disc_id']}/date_details", "teacher",
      lambda t: {"unlock_at": "2027-02-01T00:00:00Z", "lock_at": "2027-02-28T23:59:00Z"}),
+    ("date_details_update_asg", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/assignments/{t['a_upd_id']}/date_details", "teacher",
+     lambda t: {"due_at": "2027-07-01T12:00:00Z", "unlock_at": "2027-06-01T00:00:00Z"}),
+    ("date_details_update_asg_student_403", "PUT", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/date_details", "student",
+     lambda t: {"due_at": "2027-07-01T12:00:00Z"}),
+    ("date_details_update_quiz", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/quizzes/{t['quiz_id']}/date_details", "teacher",
+     lambda t: {"due_at": "2027-07-02T12:00:00Z"}),
+    ("convert_tag_overrides_asg", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/assignments/{t['a_upd_id']}/date_details/convert_tag_overrides", "teacher",
+     lambda t: {}),
+    ("convert_tag_overrides_student_403", "PUT", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/date_details/convert_tag_overrides", "student",
+     lambda t: {}),
+    ("asg_create_with_students", "POST", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments.json", "teacher",
+     lambda t: {"assignment": {"name": "SLM Job HW", "points_possible": 10, "published": True, "submission_types": ["online_text_entry"]}}),
+    ("asg_update_with_students", "PUT", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}.json", "teacher",
+     lambda t: {"assignment": {"name": "Adhoc Updated", "points_possible": 12}}),
+    ("selection_test_empty_400", "POST", lambda t: "/selection_test", "teacher",
+     lambda t: {}),
 ]
 
 write_same = write_diffs = 0
@@ -375,6 +393,9 @@ def extract_html_facts(html):
     env = json.loads(env_m.group(1)) if env_m else {}
     # Strip volatile per-request keys (CSRF/session/asset hashes handled by shared layout)
     env.pop("AUTHENTICITY_TOKEN", None)
+    if isinstance(env.get("ASSIGNMENT"), dict) and isinstance(env["ASSIGNMENT"].get("secure_params"), str):
+        if env["ASSIGNMENT"]["secure_params"].count(".") == 2:
+            env["ASSIGNMENT"]["secure_params"] = "<JWT>"
     return {
         "title": title.group(1).strip() if title else None,
         "body_class": body.group(1) if body else None,
@@ -393,6 +414,12 @@ for c in world["courses"][:6]:
     viewers = [v for v in dict.fromkeys(viewers) if v in logins]
     for who in viewers:
         html_cases.append((who, f"/courses/{c_str}/assignments"))
+    aids = asgs_by_course.get(c_str, [])
+    if aids and viewers:
+        html_cases.append((viewers[0], f"/courses/{c_str}/assignments/new"))
+        html_cases.append((viewers[0], f"/courses/{c_str}/assignments/{aids[0]}/edit"))
+        html_cases.append((viewers[0], f"/courses/{c_str}/assignments/{aids[0]}/peer_reviews"))
+        html_cases.append((viewers[0], f"/courses/{c_str}/assignments/{aids[0]}/moderate"))
 
 html_same = html_diffs = 0
 for who, path in html_cases:
@@ -402,6 +429,9 @@ for who, path in html_cases:
     probs = []
     if a[0] != b[0]:
         probs.append(f"status rails {a[0]} rust {b[0]}")
+    elif a[0] in (301, 302, 303, 307, 308):
+        if a[1].get("location") != b[1].get("location"):
+            probs.append(f"location: rails {a[1].get('location')!r} rust {b[1].get('location')!r}")
     elif a[0] == 200:
         fa, fb = extract_html_facts(a[2]), extract_html_facts(b[2])
         for k in ("title", "body_class", "prefetch", "has_hidden_div", "has_keyboard_nav", "has_student_view"):

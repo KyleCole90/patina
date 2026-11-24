@@ -35,7 +35,7 @@ admin, admin_tok = mk_user(root, "Eve Admin", "Eve", "Admin, Eve", "admin_sub")
 root.account_users.create!(user: admin)
 
 course = root.courses.create!(name: "Submissions Parity 101", workflow_state: "available")
-sec1 = course.course_sections.create!(name: "Section A")
+sec1 = course.course_sections.create!(name: "Section A", sis_source_id: "sec1-sis-parity")
 sec2 = course.course_sections.create!(name: "Section B")
 
 course.enroll_user(teacher, "TeacherEnrollment", enrollment_state: "active", section: sec1)
@@ -161,8 +161,30 @@ ar2 = AssessmentRequest.create!(
   workflow_state: "assigned"
 )
 
+# Separate course with peer_review_allocation_and_grading enabled for allocate write parity
+course_alloc = root.courses.create!(name: "Peer Alloc 101", workflow_state: "available")
+course_alloc.enable_feature!(:peer_review_allocation_and_grading)
+course_alloc.enroll_user(teacher, "TeacherEnrollment", enrollment_state: "active")
+course_alloc.enroll_user(student1, "StudentEnrollment", enrollment_state: "active")
+course_alloc.enroll_user(student2, "StudentEnrollment", enrollment_state: "active")
+a_alloc = course_alloc.assignments.create!(
+  title: "Alloc Essay",
+  points_possible: 10,
+  grading_type: "points",
+  submission_types: "online_text_entry",
+  workflow_state: "published",
+  peer_reviews: true,
+  peer_review_count: 1,
+  peer_review_submission_required: true,
+  peer_review_across_sections: true
+)
+a_alloc.submit_homework(student1, submission_type: "online_text_entry", body: "<p>Alloc 1</p>")
+a_alloc.submit_homework(student2, submission_type: "online_text_entry", body: "<p>Alloc 2</p>")
+
 puts({
   course_id: course.id,
+  course_alloc_id: course_alloc.id,
+  a_alloc_id: a_alloc.id,
   sec1_id: sec1.id,
   sec2_id: sec2.id,
   teacher_id: teacher.id,
@@ -188,8 +210,11 @@ puts({
   s2_1_anon_id: s2_1.anonymous_id,
   s2_2_id: s2_2.id,
   s3_1_id: s3_1.id,
+  att_sub_id: att_sub.id,
+  att_sub_folder_id: att_sub.folder_id,
   c1_id: c1.id,
   c2_id: c2.id,
+  c_hidden_id: c_hidden.id,
   c_draft_id: c_draft.id,
   ar1_id: ar1.id,
   ar2_id: ar2.id
