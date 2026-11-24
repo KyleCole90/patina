@@ -16,6 +16,8 @@ pub struct Session {
     pub session_id: Option<String>,
     /// `pseudonym_credentials_id` and `pseudonym_credentials` (the persistence token).
     pub credentials: Option<(GlobalId, String)>,
+    /// `pseudonym_credentials` when `pseudonym_credentials_id` is nil (newly created pseudonym).
+    pub persistence_token: Option<String>,
     /// `become_user_id`, an Integer or a String id in Rails.
     pub become_user_id: Option<String>,
     /// CAS or OIDC logins, whose expiry checks are not ported.
@@ -49,17 +51,21 @@ pub fn read(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<Session> {
         _ => None,
     };
     let id_text = |v: &Value| v.as_i64().map(|n| n.to_string()).or_else(|| text(v));
-    let credentials = match (
-        get("pseudonym_credentials_id"),
-        get("pseudonym_credentials"),
-    ) {
-        (Some(id), Some(token)) => id.as_i64().map(GlobalId).zip(text(token)),
+    let raw_token = get("pseudonym_credentials").and_then(text);
+    let credentials = match (get("pseudonym_credentials_id"), &raw_token) {
+        (Some(id), Some(token)) => id.as_i64().map(GlobalId).map(|g| (g, token.clone())),
         _ => None,
+    };
+    let persistence_token = if credentials.is_none() {
+        raw_token.filter(|t| !t.is_empty())
+    } else {
+        None
     };
     Some(Session {
         refreshed_at: ts,
         session_id: get("session_id").and_then(text),
         credentials,
+        persistence_token,
         become_user_id: get("become_user_id").and_then(id_text),
         external_login: get("cas_session").is_some_and(|v| *v != Value::Nil)
             || get("oidc_id_token_iss").is_some_and(|v| *v != Value::Nil),

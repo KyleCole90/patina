@@ -213,7 +213,13 @@ async fn session_login(
             }
             _ => None,
         },
-        (None, None) => None,
+        (None, None) => match session.and_then(|s| s.persistence_token.as_deref()) {
+            Some(persistence) => match pseudonyms::find_by_persistence_token(pool, persistence).await? {
+                Some(p) if works_for_account(pool, &p, root).await? => Some(p),
+                _ => None,
+            },
+            None => None,
+        },
     };
     let Some(pseudonym) = pseudonym else {
         return Ok(None);

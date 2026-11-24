@@ -29,6 +29,20 @@ pub async fn find(pool: &PgPool, id: i64) -> Result<Option<Pseudonym>, sqlx::Err
     .await
 }
 
+/// Authlogic's `persist_by_session_search` fallback when a newly created
+/// pseudonym was saved into the session before it had an `id`.
+pub async fn find_by_persistence_token(
+    pool: &PgPool,
+    persistence_token: &str,
+) -> Result<Option<Pseudonym>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {COLUMNS} FROM public.pseudonyms WHERE persistence_token = $1 LIMIT 1"
+    ))
+    .bind(persistence_token)
+    .fetch_optional(pool)
+    .await
+}
+
 /// `SisPseudonym.for(user, root_account, type: :implicit, require_sis: false)`
 /// for a request with no course context: the user's best non-deleted
 /// pseudonym in the root account, else in any account. Rails orders by
