@@ -6,6 +6,7 @@ pub mod accessibility_scans;
 pub mod accounts;
 pub mod accounts_rows;
 pub mod accounts_roles_rows;
+pub mod accounts_ext_rows;
 pub mod assignments_store;
 pub mod auditors;
 pub mod audit_rows;
