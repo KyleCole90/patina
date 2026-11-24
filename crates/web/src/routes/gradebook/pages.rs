@@ -137,11 +137,6 @@ fn default_standard_data_json() -> Value {
 fn grading_standard_as_json(row: &GradingStandardRow) -> Result<Value, Fallback> {
     let t = |dt: chrono::NaiveDateTime| crate::api::json::time(dt.and_utc());
     let data = parse_standard_data_json(row.data.as_deref(), row.version)?;
-    let scaling = if row.scaling_factor.fract() == 0.0 {
-        format!("{:.1}", row.scaling_factor)
-    } else {
-        format!("{}", row.scaling_factor)
-    };
     Ok(json!({
         "id": row.id,
         "title": row.title,
@@ -158,35 +153,22 @@ fn grading_standard_as_json(row: &GradingStandardRow) -> Result<Value, Fallback>
         "version": row.version,
         "root_account_id": row.root_account_id,
         "points_based": row.points_based,
-        "scaling_factor": scaling,
+        "scaling_factor": row.scaling_factor,
     }))
 }
 
 fn late_policy_as_json(lp: &LatePolicyRow) -> Value {
     let t = |dt: chrono::NaiveDateTime| crate::api::json::time(dt.and_utc());
-    let fmt_dec = |v: f64| -> String {
-        if v.fract() == 0.0 {
-            format!("{:.1}", v)
-        } else {
-            let s = format!("{:.2}", v);
-            let trimmed = s.trim_end_matches('0');
-            if trimmed.ends_with('.') {
-                format!("{trimmed}0")
-            } else {
-                trimmed.to_string()
-            }
-        }
-    };
     json!({
         "id": lp.id,
         "course_id": lp.course_id,
         "missing_submission_deduction_enabled": lp.missing_submission_deduction_enabled,
-        "missing_submission_deduction": fmt_dec(lp.missing_submission_deduction),
+        "missing_submission_deduction": lp.missing_submission_deduction,
         "late_submission_deduction_enabled": lp.late_submission_deduction_enabled,
-        "late_submission_deduction": fmt_dec(lp.late_submission_deduction),
+        "late_submission_deduction": lp.late_submission_deduction,
         "late_submission_interval": lp.late_submission_interval,
         "late_submission_minimum_percent_enabled": lp.late_submission_minimum_percent_enabled,
-        "late_submission_minimum_percent": fmt_dec(lp.late_submission_minimum_percent),
+        "late_submission_minimum_percent": lp.late_submission_minimum_percent,
         "created_at": t(lp.created_at),
         "updated_at": t(lp.updated_at),
         "root_account_id": lp.root_account_id,
@@ -217,6 +199,7 @@ fn period_json(
     can_read: bool,
     can_manage: bool,
     can_create: bool,
+    is_last: bool,
     now: chrono::NaiveDateTime,
 ) -> Result<Value, Fallback> {
     let close = p
@@ -225,19 +208,19 @@ fn period_json(
     let t = |dt: chrono::NaiveDateTime| crate::api::json::time(dt.and_utc());
     Ok(json!({
         "id": p.id.to_string(),
-        "grading_period_group_id": p.grading_period_group_id.to_string(),
+        "title": p.title,
         "start_date": t(p.start_date),
         "end_date": t(p.end_date),
         "close_date": t(close),
         "weight": p.weight,
-        "title": p.title,
+        "is_last": is_last,
+        "is_closed": now > close,
         "permissions": {
             "read": can_read,
             "create": can_create,
             "update": can_manage,
             "delete": can_manage,
         },
-        "is_closed": now > close,
     }))
 }
 
@@ -248,14 +231,15 @@ fn grading_period_group_json(
     let t = |dt: chrono::NaiveDateTime| crate::api::json::time(dt.and_utc());
     json!({
         "id": g.id,
+        "course_id": g.course_id,
+        "account_id": g.account_id,
+        "created_at": t(g.created_at),
+        "updated_at": t(g.updated_at),
+        "workflow_state": g.workflow_state,
         "title": g.title,
         "weighted": g.weighted,
         "display_totals_for_all_grading_periods": g.display_totals_for_all_grading_periods,
-        "account_id": g.account_id,
-        "course_id": g.course_id,
-        "workflow_state": g.workflow_state,
-        "created_at": t(g.created_at),
-        "updated_at": t(g.updated_at),
+        "root_account_id": g.root_account_id,
         "grading_periods": periods,
     })
 }
@@ -278,7 +262,6 @@ fn section_json(s: &VisibleSectionRow, include_sis: bool) -> Value {
         m.insert("sis_section_id".into(), json!(s.sis_source_id));
         m.insert("sis_course_id".into(), Value::Null);
         m.insert("integration_id".into(), json!(s.integration_id));
-        m.insert("sis_import_id".into(), Value::Null);
     }
     Value::Object(m)
 }
@@ -450,12 +433,14 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         return Err(Fallback("gradebooks#show account-level grading periods"));
     }
     let mut active_gps_json = Vec::with_capacity(gp_rows.len());
-    for p in &gp_rows {
+    let last_idx = gp_rows.len().saturating_sub(1);
+    for (idx, p) in gp_rows.iter().enumerate() {
         active_gps_json.push(period_json(
             p,
             ctx.can("read"),
             ctx.can("manage"),
             false,
+            idx == last_idx,
             now,
         )?);
     }
@@ -482,13 +467,9 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         Some(s) => (
             parse_standard_data_json(s.data.as_deref(), s.version)?,
             s.points_based,
-            if s.scaling_factor.fract() == 0.0 {
-                format!("{:.1}", s.scaling_factor)
-            } else {
-                format!("{}", s.scaling_factor)
-            },
+            s.scaling_factor,
         ),
-        None => (default_standard_data_json(), false, "1.0".to_string()),
+        None => (default_standard_data_json(), false, 1.0_f64),
     };
     let grading_standard_enabled = course.grading_standard_id.is_some();
 
@@ -636,7 +617,7 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         filter_sg_flag && course_setting_bool(&course_settings_parsed, "filter_speed_grader_by_student_group");
     let show_total_as_points = course_setting_bool(&course_settings_parsed, "show_total_grade_as_points")
         && course.group_weighting_scheme.as_deref() != Some("percent")
-        && !gp_group.as_ref().is_some_and(|g| g.weighted);
+        && !gp_group.as_ref().is_some_and(|g| g.weighted.unwrap_or(false));
 
     let chain_settings_rows = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
     let allow_first_last = account_inherited_bool(
@@ -708,14 +689,14 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     gb_options.insert("attachment_url".into(), Value::Null);
     gb_options.insert(
         "change_gradebook_version_url".into(),
-        json!(format!("{base}/courses/{cid}/gradebook/change_gradebook_version?version=2")),
+        json!(format!("/courses/{cid}/gradebook/change_gradebook_version?version=2")),
     );
     gb_options.insert("colors".into(), Value::Object(colors_map));
     gb_options.insert("context_allows_gradebook_uploads".into(), json!(allows_uploads_and_sg));
     gb_options.insert("context_code".into(), json!(format!("course_{cid}")));
     gb_options.insert("context_id".into(), json!(cid.to_string()));
     gb_options.insert("context_sis_id".into(), json!(course.sis_source_id));
-    gb_options.insert("context_url".into(), json!(format!("{base}/courses/{cid}")));
+    gb_options.insert("context_url".into(), json!(format!("/courses/{cid}")));
     gb_options.insert("course_is_concluded".into(), json!(course_is_completed(&course, now)));
     gb_options.insert("course_name".into(), json!(course.name));
     gb_options.insert(
@@ -738,7 +719,7 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     gb_options.insert("default_grading_standard_scaling_factor".into(), json!(default_std_scale));
     gb_options.insert(
         "download_assignment_submissions_url".into(),
-        json!(format!("{base}/courses/{cid}/assignments/%7B%7B%20assignment_id%20%7D%7D/submissions?zip=1")),
+        json!(format!("/courses/{cid}/assignments/%7B%7B%20assignment_id%20%7D%7D/submissions?zip=1")),
     );
     gb_options.insert("enhanced_gradebook_filters".into(), json!(enhanced_filters));
     gb_options.insert("hide_zero_point_quizzes".into(), json!(hide_zero_quizzes));
@@ -799,11 +780,11 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     gb_options.insert("publish_to_sis_enabled".into(), json!(false));
     gb_options.insert(
         "publish_to_sis_url".into(),
-        json!(format!("{base}/courses/{cid}/settings#tab-grade-publishing")),
+        json!(format!("/courses/{cid}/details#tab-grade-publishing")),
     );
     gb_options.insert(
         "re_upload_submissions_url".into(),
-        json!(format!("{base}/courses/{cid}/gradebook/submissions_upload/%7B%7B%20assignment_id%20%7D%7D")),
+        json!(format!("/courses/{cid}/gradebook/submissions_upload/%7B%7B%20assignment_id%20%7D%7D")),
     );
     gb_options.insert("restrict_quantitative_data".into(), json!(restrict_quant));
     gb_options.insert(

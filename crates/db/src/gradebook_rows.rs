@@ -1540,10 +1540,11 @@ pub async fn final_grade_override_scores(
 pub struct GradingPeriodGroupRow {
     pub id: i64,
     pub title: Option<String>,
-    pub weighted: bool,
+    pub weighted: Option<bool>,
     pub display_totals_for_all_grading_periods: bool,
     pub account_id: Option<i64>,
     pub course_id: Option<i64>,
+    pub root_account_id: Option<i64>,
     pub workflow_state: String,
     pub created_at: NaiveDateTime,
     pub updated_at: NaiveDateTime,
@@ -1568,9 +1569,9 @@ pub async fn course_grading_periods(
 ) -> Result<(Option<GradingPeriodGroupRow>, Vec<GradingPeriodRow>), sqlx::Error> {
     // 1. Course-owned grading period group
     let course_gp: Option<GradingPeriodGroupRow> = sqlx::query_as(
-        "SELECT id, title, COALESCE(weighted, false) AS weighted,
+        "SELECT id, title, weighted,
                 COALESCE(display_totals_for_all_grading_periods, false) AS display_totals_for_all_grading_periods,
-                account_id, course_id, workflow_state, created_at, updated_at
+                account_id, course_id, root_account_id, workflow_state, created_at, updated_at
          FROM public.grading_period_groups
          WHERE course_id = $1 AND workflow_state = 'active' LIMIT 1",
     )
@@ -1596,9 +1597,9 @@ pub async fn course_grading_periods(
 
     if let Some(gid) = term_gpg_id {
         let g: Option<GradingPeriodGroupRow> = sqlx::query_as(
-            "SELECT id, title, COALESCE(weighted, false) AS weighted,
+            "SELECT id, title, weighted,
                     COALESCE(display_totals_for_all_grading_periods, false) AS display_totals_for_all_grading_periods,
-                    account_id, course_id, workflow_state, created_at, updated_at
+                    account_id, course_id, root_account_id, workflow_state, created_at, updated_at
              FROM public.grading_period_groups
              WHERE id = $1 AND workflow_state = 'active'",
         )
