@@ -1,0 +1,1138 @@
+//! `ContentExportsApiController` and `ContentExportsController` JSON routes:
+//! - `GET/POST /api/v1/{courses,groups,users}/:id/content_exports` (`index`, `create`)
+//! - `GET /api/v1/{courses,groups,users}/:id/content_exports/:id` (`show`)
+//! - `PUT /api/v1/courses/:course_id/content_exports/:id` (`update`)
+//! - `PUT /api/v1/{courses,groups,users}/:id/content_exports/:id/fail` (`fail`)
+//! - `GET /api/v1/courses/:course_id/content_list` (`content_list`)
+//! - `GET /courses/:course_id/content_exports/:id` (`ContentExportsController#show`)
+//! - `POST /courses/:course_id/content_exports` (`ContentExportsController#create`)
+//! - `DELETE /courses/:course_id/content_exports/:id` (`ContentExportsController#destroy`)
+
+use std::collections::BTreeSet;
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::{get, post, put};
+use canvas_core::yaml::RubyValue;
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::migrations_rows::{self as db, ContentExportRow};
+use canvas_jobs::queue::priority;
+use canvas_jobs::ruby::{
+    self as ruby_jobs, PerformableMethod, RubyJob, RubyOptions, shard_id_from_default,
+};
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::files_facts::load_files;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::attachment::{
+    AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
+};
+use chrono::TimeDelta;
+use serde_json::{Map, Value, json};
+
+use super::content_migrations::{
+    can_read_content_export, format_course_selective_content, is_valid_selective_type,
+};
+use super::{
+    MigContext, Outcome, Perm, bad_request_msg, encode_hwia, hash_get, hash_set_str, iso8601,
+    load_context, not_found, page_bounds, param_as_str, param_to_boolean, parse_id, parse_yaml_doc,
+    process_copy_params, require_user, resolve_course, unauthorized, uniq_i64, with_links,
+    yaml_hash_entries,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::policy_flags::PolicyFlags;
+use crate::routes::ported;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // Courses API
+        .route(
+            "/api/v1/courses/{course_id}/content_exports",
+            ported(get(course_index).post(course_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_exports.json",
+            ported(get(course_index).post(course_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_exports/{id}",
+            ported(get(course_show).put(course_update)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_exports/{id}/fail",
+            ported(put(course_fail)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_list",
+            ported(get(course_content_list)),
+        )
+        // Groups API
+        .route(
+            "/api/v1/groups/{group_id}/content_exports",
+            ported(get(group_index).post(group_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/content_exports/{id}",
+            ported(get(group_show)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/content_exports/{id}/fail",
+            ported(put(group_fail)),
+        )
+        // Users API
+        .route(
+            "/api/v1/users/{user_id}/content_exports",
+            ported(get(user_index).post(user_create)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/content_exports/{id}",
+            ported(get(user_show)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/content_exports/{id}/fail",
+            ported(put(user_fail)),
+        )
+        // Web JSON endpoints on ContentExportsController (`POST /courses/:course_id/content_exports`, `GET/DELETE .../content_exports/:id`)
+        .route(
+            "/courses/{course_id}/content_exports",
+            ported(post(web_course_create)),
+        )
+        .route(
+            "/courses/{course_id}/content_exports/{id}",
+            ported(get(web_course_show).delete(web_course_destroy)),
+        )
+}
+
+async fn course_index(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| index_action(call, "Course", id)).await
+}
+async fn group_index(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| index_action(call, "Group", id)).await
+}
+async fn user_index(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| index_action(call, "User", id)).await
+}
+
+async fn course_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| show_action(call, "Course", cid, id)).await
+}
+async fn group_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| show_action(call, "Group", cid, id)).await
+}
+async fn user_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| show_action(call, "User", cid, id)).await
+}
+
+async fn course_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| create_action(call, "Course", id)).await
+}
+async fn group_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| create_action(call, "Group", id)).await
+}
+async fn user_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| create_action(call, "User", id)).await
+}
+
+async fn course_update(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| update_action(call, cid, id)).await
+}
+
+async fn course_fail(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| fail_action(call, "Course", cid, id)).await
+}
+async fn group_fail(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| fail_action(call, "Group", cid, id)).await
+}
+async fn user_fail(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| fail_action(call, "User", cid, id)).await
+}
+
+async fn course_content_list(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| content_list_action(call, id)).await
+}
+
+async fn web_course_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| web_create_action(call, id)).await
+}
+async fn web_course_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| web_show_action(call, cid, id)).await
+}
+async fn web_course_destroy(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| web_destroy_action(call, cid, id)).await
+}
+
+// ---------------------------------------------------------------------------
+// ContentExport serializer
+// ---------------------------------------------------------------------------
+
+async fn serialize_content_exports(
+    call: &Call,
+    exports: &[ContentExportRow],
+    includes: &[&str],
+) -> Result<Vec<Value>, Fallback> {
+    if includes.contains(&"migrated_quiz") || includes.contains(&"migrated_assignment") {
+        return Err(Fallback("content_export migrated_quiz/migrated_assignment include"));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let expire_days: i64 = db::setting_value(pool, "content_exports_expire_after_days")
+        .await?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+
+    let eids: Vec<i64> = exports.iter().map(|e| e.id).collect();
+    let progresses = db::find_progress_by_contexts(pool, "ContentExport", &eids).await?;
+
+    let mut att_ids = Vec::new();
+    let mut expired_flags = Vec::with_capacity(exports.len());
+    for e in exports {
+        let mut is_expired = expire_days > 0 && e.created_at < now - TimeDelta::days(expire_days);
+        if is_expired {
+            if let Some(uid) = e.user_id {
+                if db::user_has_content_share(pool, uid, e.id).await? {
+                    is_expired = false;
+                }
+            }
+        }
+        expired_flags.push(is_expired);
+        let for_copy = matches!(
+            e.export_type.as_deref(),
+            Some("course_copy") | Some("master_course_copy") | Some("course_template_copy")
+        );
+        if let Some(aid) = e.attachment_id {
+            if !for_copy && !is_expired {
+                att_ids.push(aid);
+            }
+        }
+    }
+
+    let att_ids = uniq_i64(att_ids);
+    let att_ctx = if !att_ids.is_empty() {
+        let need = AttachmentNeed {
+            attachments: att_ids.clone(),
+            now: Some(now),
+            ..AttachmentNeed::default()
+        };
+        let arows = AttachmentRows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+        let fscope = arows.policy_scope(me, call.ctx.domain_root_account.id);
+        let facts = load_files(pool, &fscope).await?;
+        let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        Some((arows, facts, site_admin))
+    } else {
+        None
+    };
+
+    let include_nq_settings = includes.contains(&"new_quizzes_export_settings");
+    let mut out = Vec::with_capacity(exports.len());
+
+    for (idx, e) in exports.iter().enumerate() {
+        let mut obj = Map::new();
+        obj.insert("id".into(), json!(e.id));
+        obj.insert("user_id".into(), json!(e.user_id));
+        obj.insert("created_at".into(), json!(iso8601(e.created_at)));
+        obj.insert("workflow_state".into(), json!(e.workflow_state));
+        obj.insert("export_type".into(), json!(e.export_type));
+        if e.context_type.as_deref() == Some("Course") {
+            obj.insert("course_id".into(), json!(e.context_id));
+        }
+
+        let for_copy = matches!(
+            e.export_type.as_deref(),
+            Some("course_copy") | Some("master_course_copy") | Some("course_template_copy")
+        );
+        if let (Some(aid), Some((arows, facts, site_admin))) = (e.attachment_id, att_ctx.as_ref()) {
+            if !for_copy && !expired_flags[idx] && arows.attachments.contains_key(&aid) {
+                let env = canvas_flags::Env {
+                    pool,
+                    registry: &call.ctx.app.flags,
+                    site_admin_id: *site_admin,
+                    domain_root_account_id: Some(call.ctx.domain_root_account.id),
+                    local: call.ctx.app.test_mode,
+                };
+                let mut pf = PolicyFlags::new(&call.ctx.app.flags);
+                let url_opts = AttachmentUrlOpts::default();
+                let opts = AttachmentOpts {
+                    can_view_hidden_files: Some(true),
+                    ..AttachmentOpts::default()
+                };
+                let att_val = pf
+                    .settle(&env, |features| {
+                        let p = Policy::new(facts, features, now);
+                        attachment_json(
+                            &p,
+                            arows,
+                            me,
+                            call.ctx.domain_root_account.id,
+                            &call.origin,
+                            aid,
+                            &url_opts,
+                            &opts,
+                        )
+                    })
+                    .await?
+                    .map_err(|u| Fallback(u.0))?;
+                obj.insert("attachment".into(), Value::Object(att_val));
+            }
+        }
+
+        if let Some(p) = progresses.get(&e.id) {
+            obj.insert(
+                "progress_url".into(),
+                json!(format!("{}/api/v1/progress/{}", call.origin, p.id)),
+            );
+        }
+
+        if include_nq_settings {
+            let parsed = parse_yaml_doc(e.settings.as_deref());
+            let nq_url = parsed
+                .as_ref()
+                .and_then(|v| v.get("new_quizzes_export_url"))
+                .and_then(|v| v.as_str());
+            let nq_state = parsed
+                .as_ref()
+                .and_then(|v| v.get("new_quizzes_export_state"))
+                .and_then(|v| v.as_str());
+            obj.insert("new_quizzes_export_url".into(), json!(nq_url));
+            obj.insert("new_quizzes_export_state".into(), json!(nq_state));
+        }
+
+        out.push(Value::Object(obj));
+    }
+    Ok(out)
+}
+
+async fn enqueue_content_export_job(
+    pool: &canvas_db::PgPool,
+    export_id: i64,
+    opts_entries: Option<Vec<(RubyValue, RubyValue)>>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let shard_id = shard_id_from_default(default_shard);
+    let pm = PerformableMethod::on_record("ContentExport", export_id, "export")
+        .arg(RubyValue::HashWithIndifferentAccess(
+            opts_entries.unwrap_or_default(),
+        ))
+        .kwarg("synchronous", RubyValue::Bool(true))
+        .permanent_fail_cb("fail_with_error!");
+    let job = RubyJob::PerformableMethod(pm);
+    let opts = RubyOptions {
+        priority: priority::LOW,
+        max_attempts: 1,
+        shard_id,
+        ..RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    ruby_jobs::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("content_export enqueue error"))?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// API Actions: index, show, create, update, fail, content_list
+// ---------------------------------------------------------------------------
+
+async fn index_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
+    // Note: `skip_before_action :require_user, only: [:create, :index, :show]`
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    let me = me_id.map(UserId);
+    let mut scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    ctx.add_to_scope(&mut scope);
+    let mut perm = Perm::load(&call, &scope).await?;
+    let (can_read, is_admin) = perm
+        .ask(|p| (ctx.grants(p, me, "read"), ctx.grants(p, me, "read_as_admin")))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let (limit, offset) = match page_bounds(&call) {
+        Ok(b) => b,
+        Err(res) => return Ok(res),
+    };
+    let (rows, total) = db::list_content_exports_api(
+        pool,
+        ctx.context_type(),
+        ctx.id(),
+        me_id,
+        is_admin,
+        limit,
+        offset,
+    )
+    .await?;
+
+    let items = serialize_content_exports(&call, &rows, &[]).await?;
+    let url = format!("{}/api/v1/{}/{}/content_exports", call.origin, ctx.api_prefix(), ctx.id());
+    Ok(with_links(&call, call.json(Value::Array(items)), &url, total))
+}
+
+async fn show_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) -> Outcome {
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(export) =
+        db::find_content_export_in_context(pool, ctx.context_type(), ctx.id(), id, true, false)
+            .await?
+    else {
+        return Ok(not_found(&call));
+    };
+
+    if !can_read_content_export(&call, &export).await? {
+        return Ok(unauthorized(&call));
+    }
+
+    let mut list = serialize_content_exports(&call, &[export], &[]).await?;
+    Ok(call.json(list.pop().unwrap()))
+}
+
+async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    let me = me_id.map(UserId);
+    let mut scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    ctx.add_to_scope(&mut scope);
+    let mut perm = Perm::load(&call, &scope).await?;
+    let (can_read, is_admin) = perm
+        .ask(|p| (ctx.grants(p, me, "read"), ctx.grants(p, me, "read_as_admin")))
+        .await?;
+    if !can_read {
+        return Ok(unauthorized(&call));
+    }
+
+    let export_type = call.params.get("export_type").unwrap_or("");
+    let valid_type = match ctx {
+        MigContext::Course(_) => matches!(export_type, "zip" | "qti" | "common_cartridge" | "quizzes2"),
+        _ => export_type == "zip",
+    };
+    if !valid_type {
+        return Ok(bad_request_msg(&call, "invalid export_type"));
+    }
+
+    // Check `quizzes2` params & newquizzes_on_quiz_page
+    if export_type == "quizzes2" {
+        let Some(qid_raw) = call.params.get("quiz_id") else {
+            return Ok(bad_request_msg(&call, "quiz_id required and must be a valid ID"));
+        };
+        if qid_raw.is_empty() || !qid_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Ok(bad_request_msg(&call, "quiz_id required and must be a valid ID"));
+        }
+        let qid: i64 = qid_raw
+            .parse()
+            .map_err(|_| Fallback("invalid quiz_id"))?;
+        let pool = call.ctx.app.db.default_pool();
+        if !db::course_has_quiz(pool, ctx.id(), qid).await? {
+            return Ok(bad_request_msg(&call, "Quiz could not be found"));
+        }
+        if let MigContext::Course(ref c) = ctx {
+            let qn = perm.feature_enabled(ContextRef::Course(c.id), "quizzes_next").await?;
+            let nqp = perm
+                .feature_enabled(ContextRef::Account(c.root_account_id), "newquizzes_on_quiz_page")
+                .await?;
+            if qn && nqp {
+                // `export.quizzes2_build_assignment(opts)` builds an LTI assignment synchronously
+                return Err(Fallback("quizzes2_build_assignment synchronous flow"));
+            }
+        }
+    }
+
+    // Recheck `authorized_action(export, current_user, :create)`:
+    // admins (`read_as_admin`) can create any type; non-admins can create `zip` / `user_data` if `read`.
+    let can_create = is_admin || (matches!(export_type, "zip" | "user_data") && can_read);
+    if !can_create {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    let is_cc_type = matches!(
+        export_type,
+        "common_cartridge" | "course_copy" | "master_course_copy" | "qti" | "quizzes2"
+    );
+    let global_identifiers = if is_cc_type {
+        !db::has_local_identifier_cc_export(pool, ctx.context_type(), ctx.id()).await?
+    } else {
+        false
+    };
+
+    let mut settings_entries: Vec<(RubyValue, RubyValue)> = Vec::new();
+    if param_to_boolean(call.params.value("skip_notifications")) {
+        hash_set_str(&mut settings_entries, "skip_notifications", RubyValue::Bool(true));
+    }
+    if param_to_boolean(call.params.value("selective_content_tag_export")) {
+        hash_set_str(
+            &mut settings_entries,
+            "selective_content_tag_export",
+            RubyValue::Bool(true),
+        );
+    }
+
+    let select_map = match call.params.value("select") {
+        Some(Param::Hash(h)) => Some(h),
+        _ => None,
+    };
+    let selected_content_val = if export_type == "quizzes2" {
+        RubyValue::Str(call.params.get("quiz_id").unwrap_or("").into())
+    } else if let Some(smap) = select_map {
+        RubyValue::HashWithIndifferentAccess(process_copy_params(
+            smap,
+            true,
+            export_type == "zip",
+            global_identifiers,
+        ))
+    } else {
+        match export_type {
+            "qti" => RubyValue::HashWithIndifferentAccess(vec![(
+                RubyValue::Str("all_quizzes".into()),
+                RubyValue::Bool(true),
+            )]),
+            "zip" => RubyValue::HashWithIndifferentAccess(vec![(
+                RubyValue::Str("all_attachments".into()),
+                RubyValue::Bool(true),
+            )]),
+            _ => RubyValue::HashWithIndifferentAccess(vec![(
+                RubyValue::Str("everything".into()),
+                RubyValue::Bool(true),
+            )]),
+        }
+    };
+    hash_set_str(&mut settings_entries, "selected_content", selected_content_val);
+
+    let mut workflow_state = "created";
+
+    // `prepare_new_quizzes_export` for `common_cartridge` on Course
+    if export_type == "common_cartridge" {
+        if let MigContext::Course(ref c) = ctx {
+            let nq_cc = perm
+                .feature_enabled(ContextRef::Account(perm.site_admin), "new_quizzes_common_cartridge")
+                .await?;
+            if !nq_cc {
+                hash_set_str(&mut settings_entries, "contains_new_quizzes", RubyValue::Bool(false));
+            } else if let Some(smap) = select_map {
+                let selected_aids = collect_selected_assignments(pool, c.id, smap).await?;
+                let nq_ids =
+                    db::course_new_quiz_assignment_ids(pool, c.id, Some(&selected_aids)).await?;
+                let has_nq = !nq_ids.is_empty();
+                if has_nq {
+                    hash_set_str(
+                        &mut settings_entries,
+                        "selected_new_quizzes",
+                        RubyValue::Array(nq_ids.into_iter().map(RubyValue::Int).collect()),
+                    );
+                }
+                hash_set_str(
+                    &mut settings_entries,
+                    "contains_new_quizzes",
+                    RubyValue::Bool(has_nq),
+                );
+                if has_nq {
+                    workflow_state = "waiting_for_external_tool";
+                }
+            } else {
+                let nq_ids = db::course_new_quiz_assignment_ids(pool, c.id, None).await?;
+                let has_nq = !nq_ids.is_empty();
+                hash_set_str(
+                    &mut settings_entries,
+                    "contains_new_quizzes",
+                    RubyValue::Bool(has_nq),
+                );
+                if has_nq {
+                    workflow_state = "waiting_for_external_tool";
+                }
+            }
+        }
+    }
+
+    // `user_time_zone` setting (ActiveSupport::TimeZone::MAPPING[Time.zone.name])
+    let tz_name = resolve_user_iana_tz(&call).await?;
+    if let Some(tz) = tz_name {
+        hash_set_str(&mut settings_entries, "user_time_zone", RubyValue::Str(tz));
+    }
+
+    let settings_yaml = encode_hwia(settings_entries);
+    let export = db::insert_content_export(
+        pool,
+        ctx.context_type(),
+        ctx.id(),
+        me_id,
+        export_type,
+        workflow_state,
+        Some(&settings_yaml),
+        Some(0.0),
+        global_identifiers,
+        now,
+    )
+    .await?;
+
+    db::reset_or_create_progress(
+        pool,
+        "ContentExport",
+        export.id,
+        "content_export",
+        me_id,
+        "queued",
+        now,
+    )
+    .await?;
+
+    if workflow_state != "waiting_for_external_tool" {
+        let mut opts_entries = Vec::new();
+        if let Some(v) = call.params.get("version") {
+            opts_entries.push((RubyValue::Str("version".into()), RubyValue::Str(v.into())));
+        }
+        if let Some(fid) = call.params.get("failed_assignment_id") {
+            opts_entries.push((
+                RubyValue::Str("failed_assignment_id".into()),
+                RubyValue::Str(fid.into()),
+            ));
+        }
+        enqueue_content_export_job(pool, export.id, Some(opts_entries), now).await?;
+    }
+
+    let includes = call.params.array("include");
+    let inc_refs: Vec<&str> = includes.iter().map(String::as_str).collect();
+    let mut list = serialize_content_exports(&call, &[export], &inc_refs).await?;
+    Ok(call.json(list.pop().unwrap()))
+}
+
+async fn collect_selected_assignments(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    smap: &indexmap::IndexMap<String, Param>,
+) -> Result<Vec<i64>, canvas_db::Error> {
+    let parse_ids = |p: Option<&Param>| -> Vec<i64> {
+        let mut ids = Vec::new();
+        if let Some(Param::List(items)) = p {
+            for item in items {
+                if let Some(s) = param_as_str(item) {
+                    if let Ok(n) = s.parse::<i64>() {
+                        ids.push(n);
+                    }
+                }
+            }
+        }
+        ids
+    };
+    let mut all: BTreeSet<i64> = parse_ids(smap.get("assignments")).into_iter().collect();
+    let mod_ids = parse_ids(smap.get("modules"));
+    if !mod_ids.is_empty() {
+        for id in db::course_assignment_ids_for_modules(pool, course_id, &mod_ids).await? {
+            all.insert(id);
+        }
+    }
+    let item_ids = parse_ids(smap.get("module_items"));
+    if !item_ids.is_empty() {
+        for id in db::course_assignment_ids_for_module_items(pool, course_id, &item_ids).await? {
+            all.insert(id);
+        }
+    }
+    Ok(all.into_iter().collect())
+}
+
+async fn resolve_user_iana_tz(call: &Call) -> Result<Option<String>, canvas_db::Error> {
+    let raw = if let Some(ref login) = call.ctx.login {
+        let pool = call.ctx.app.db.default_pool();
+        let u = db::user_by_id(pool, login.user.id).await?;
+        u.and_then(|u| u.time_zone)
+    } else {
+        None
+    };
+    let tz = raw.unwrap_or_else(|| "UTC".into());
+    if tz.contains('/') {
+        return Ok(Some(tz));
+    }
+    // Map common Rails ActiveSupport::TimeZone friendly names to IANA identifiers.
+    let iana = match tz.as_str() {
+        "UTC" => "Etc/UTC",
+        "Mountain Time (US & Canada)" => "America/Denver",
+        "Pacific Time (US & Canada)" => "America/Los_Angeles",
+        "Central Time (US & Canada)" => "America/Chicago",
+        "Eastern Time (US & Canada)" => "America/New_York",
+        "Arizona" => "America/Phoenix",
+        "Alaska" => "America/Juneau",
+        "Hawaii" => "Pacific/Honolulu",
+        "London" => "Europe/London",
+        "Paris" => "Europe/Paris",
+        "Berlin" => "Europe/Berlin",
+        "Tokyo" => "Asia/Tokyo",
+        "Sydney" => "Australia/Sydney",
+        _ => "Etc/UTC",
+    };
+    Ok(Some(iana.into()))
+}
+
+async fn update_action(call: Call, course_id_raw: String, id_raw: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(course) = resolve_course(&call, &course_id_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    if course.workflow_state == "deleted" {
+        return Ok(not_found(&call));
+    }
+    let me_id = call.ctx.login.as_ref().unwrap().user.id;
+    let me = Some(UserId(me_id));
+    let scope = GroupScope {
+        users: vec![UserId(me_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let sa = perm.site_admin;
+    let is_site_admin = perm
+        .ask(|p| p.grants(p.account(AccountId(sa)), me, "read"))
+        .await?;
+    if !is_site_admin {
+        return Ok(unauthorized(&call));
+    }
+
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(mut export) =
+        db::find_content_export_in_context(pool, "Course", course.id, id, false, true).await?
+    else {
+        return Ok(not_found(&call));
+    };
+
+    let Some(Param::Hash(ce_params)) = call.params.value("content_export") else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": [{ "message": "param is missing or the value is empty or invalid: content_export" }] }),
+        )));
+    };
+    if ce_params.is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": [{ "message": "param is missing or the value is empty or invalid: content_export" }] }),
+        )));
+    }
+
+    let nq_state = ce_params
+        .get("new_quizzes_export_state")
+        .and_then(param_as_str);
+    let nq_url = ce_params.get("new_quizzes_export_url").and_then(param_as_str);
+
+    let now = call.ctx.clock.now_naive();
+    let mut settings = yaml_hash_entries(export.settings.as_deref());
+    if let Some(ref st) = nq_state {
+        if !st.is_empty() {
+            hash_set_str(
+                &mut settings,
+                "new_quizzes_export_url",
+                nq_url.clone().map(RubyValue::Str).unwrap_or(RubyValue::Nil),
+            );
+            hash_set_str(&mut settings, "new_quizzes_export_state", RubyValue::Str(st.clone()));
+        }
+    }
+
+    let final_state = match hash_get(&settings, "new_quizzes_export_state") {
+        Some(RubyValue::Str(s)) => s.clone(),
+        _ => String::new(),
+    };
+
+    let mut wf = export.workflow_state.clone();
+    if final_state == "failed" {
+        // `export_fail_with_error(export, "New Quizzes failed to export")`
+        let err_entry = RubyValue::Array(vec![
+            RubyValue::Str("New Quizzes failed to export".into()),
+            RubyValue::Int(me_id),
+        ]);
+        let mut errs = match hash_get(&settings, "errors") {
+            Some(RubyValue::Array(a)) => a.clone(),
+            _ => Vec::new(),
+        };
+        errs.push(err_entry);
+        hash_set_str(&mut settings, "errors", RubyValue::Array(errs));
+        wf = "failed".into();
+        let progs = db::find_progress_by_contexts(pool, "ContentExport", &[export.id]).await?;
+        if let Some(p) = progs.get(&export.id) {
+            if matches!(p.workflow_state.as_str(), "queued" | "running") {
+                db::fail_progress(pool, p.id, now).await?;
+            }
+        }
+    }
+
+    let settings_yaml = encode_hwia(settings);
+    export = db::update_content_export(pool, export.id, &wf, Some(&settings_yaml), now).await?;
+
+    if final_state == "completed" {
+        enqueue_content_export_job(pool, export.id, None, now).await?;
+    }
+
+    let mut list =
+        serialize_content_exports(&call, &[export], &["new_quizzes_export_settings"]).await?;
+    Ok(call.json(list.pop().unwrap()))
+}
+
+async fn fail_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me_id = call.ctx.login.as_ref().unwrap().user.id;
+    let me = Some(UserId(me_id));
+    let scope = GroupScope {
+        users: vec![UserId(me_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let sa = perm.site_admin;
+    let allowed = perm
+        .ask(|p| p.grants(p.account(AccountId(sa)), me, "read"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(mut export) =
+        db::find_content_export_in_context(pool, ctx.context_type(), ctx.id(), id, false, false)
+            .await?
+    else {
+        return Ok(not_found(&call));
+    };
+    let now = call.ctx.clock.now_naive();
+    let mut settings = yaml_hash_entries(export.settings.as_deref());
+    let mut errs = match hash_get(&settings, "errors") {
+        Some(RubyValue::Array(a)) => a.clone(),
+        _ => Vec::new(),
+    };
+    errs.push(RubyValue::Array(vec![
+        RubyValue::Str("manually marked failed by a site administrator".into()),
+        RubyValue::Int(me_id),
+    ]));
+    hash_set_str(&mut settings, "errors", RubyValue::Array(errs));
+    let settings_yaml = encode_hwia(settings);
+    export = db::update_content_export(pool, export.id, "failed", Some(&settings_yaml), now).await?;
+    let progs = db::find_progress_by_contexts(pool, "ContentExport", &[export.id]).await?;
+    if let Some(p) = progs.get(&export.id) {
+        if matches!(p.workflow_state.as_str(), "queued" | "running") {
+            db::fail_progress(pool, p.id, now).await?;
+        }
+    }
+    let mut list = serialize_content_exports(&call, &[export], &[]).await?;
+    Ok(call.json(list.pop().unwrap()))
+}
+
+async fn content_list_action(call: Call, course_id_raw: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(course) = resolve_course(&call, &course_id_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    if course.workflow_state == "deleted" {
+        return Ok(not_found(&call));
+    }
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let scope = GroupScope {
+        users: me.into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.facts
+                .courses
+                .get(&CourseId(course.id))
+                .is_some_and(|c| p.grants(c, me, "read_as_admin"))
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let item_type = call.params.get("type").filter(|s| !s.is_empty());
+    if !is_valid_selective_type(item_type) {
+        return Ok(bad_request_msg(&call, "unsupported migration type"));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let global_ids = !db::has_local_identifier_cc_export(pool, "Course", course.id).await?;
+    let base_url = format!("{}/api/v1/courses/{}/content_list", call.origin, course.id);
+    let data = format_course_selective_content(
+        &call,
+        course.id,
+        &base_url,
+        false,
+        global_ids,
+        item_type,
+        false,
+    )
+    .await?;
+    Ok(call.json(data))
+}
+
+// ---------------------------------------------------------------------------
+// ContentExportsController web JSON endpoints (`/courses/:course_id/content_exports*`)
+// ---------------------------------------------------------------------------
+
+async fn render_web_export(
+    call: &Call,
+    perm: &Perm<'_>,
+    export: &ContentExportRow,
+) -> Result<Response, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let parsed = parse_yaml_doc(export.settings.as_deref());
+    let err_msg = parsed
+        .as_ref()
+        .and_then(|v| v.get("errors"))
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.last())
+        .map(super::yaml_to_json)
+        .unwrap_or(Value::Null);
+
+    let mut inner = Map::new();
+    inner.insert("id".into(), json!(export.id));
+    inner.insert("progress".into(), json!(export.progress));
+    inner.insert("workflow_state".into(), json!(export.workflow_state));
+    inner.insert("error_message".into(), err_msg);
+
+    let expire_days: i64 = db::setting_value(pool, "content_exports_expire_after_days")
+        .await?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+    let expired = expire_days > 0 && export.created_at < now - TimeDelta::days(expire_days);
+
+    if let Some(aid) = export.attachment_id {
+        if !expired {
+            if let Some(att) = canvas_db::files_store::attachment_by_id(pool, aid).await? {
+                let disable_v = perm
+                    .feature_enabled(
+                        ContextRef::Account(perm.site_admin),
+                        "disable_verified_content_export_links",
+                    )
+                    .await?;
+                let url = if disable_v || att.uuid.is_none() {
+                    format!("{}/files/{aid}/download?download_frd=1", call.origin)
+                } else {
+                    format!(
+                        "{}/files/{aid}/download?download_frd=1&verifier={}",
+                        call.origin,
+                        att.uuid.unwrap()
+                    )
+                };
+                inner.insert("download_url".into(), json!(url));
+            }
+        }
+    }
+
+    Ok(call.json(json!({ "content_export": Value::Object(inner) })))
+}
+
+fn require_web_user(call: &Call) -> Result<Option<Response>, Fallback> {
+    if let Some(mut res) = require_user(call)? {
+        res.headers_mut().remove(axum::http::header::WWW_AUTHENTICATE);
+        return Ok(Some(res));
+    }
+    Ok(None)
+}
+
+async fn web_show_action(call: Call, course_id_raw: String, id_raw: String) -> Outcome {
+    if let Some(res) = require_web_user(&call)? {
+        return Ok(res);
+    }
+    let Some(course) = resolve_course(&call, &course_id_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me_id = call.ctx.login.as_ref().unwrap().user.id;
+    let me = Some(UserId(me_id));
+    let scope = GroupScope {
+        users: vec![UserId(me_id)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.facts
+                .courses
+                .get(&CourseId(course.id))
+                .is_some_and(|c| p.grants(c, me, "read") && p.grants(c, me, "read_as_admin"))
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(export) =
+        db::find_visible_content_export_for_web(pool, "Course", course.id, me_id, true, id).await?
+    else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "errors": { "base": "Export does not exist" } }),
+        )));
+    };
+    render_web_export(&call, &perm, &export).await
+}
+
+async fn web_create_action(call: Call, course_id_raw: String) -> Outcome {
+    if let Some(res) = require_web_user(&call)? {
+        return Ok(res);
+    }
+    let Some(course) = resolve_course(&call, &course_id_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me_id = call.ctx.login.as_ref().unwrap().user.id;
+    let me = Some(UserId(me_id));
+    let scope = GroupScope {
+        users: vec![UserId(me_id)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.facts
+                .courses
+                .get(&CourseId(course.id))
+                .is_some_and(|c| p.grants(c, me, "read") && p.grants(c, me, "read_as_admin"))
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    if let Some(running) =
+        db::find_running_content_export_for_web(pool, "Course", course.id, me_id, true).await?
+    {
+        return render_web_export(&call, &perm, &running).await;
+    }
+
+    let global_identifiers = !db::has_local_identifier_cc_export(pool, "Course", course.id).await?;
+    let mut settings_entries: Vec<(RubyValue, RubyValue)> = Vec::new();
+    let mut workflow_state = "created";
+
+    let export_type = if call.params.get("export_type") == Some("qti") {
+        let copy_val = match call.params.value("copy") {
+            Some(Param::Hash(h)) => RubyValue::Hash(
+                h.iter()
+                    .map(|(k, v)| (RubyValue::Str(k.clone()), super::param_to_ruby_value(v)))
+                    .collect(),
+            ),
+            _ => RubyValue::Hash(Vec::new()),
+        };
+        hash_set_str(&mut settings_entries, "selected_content", copy_val);
+        "qti"
+    } else {
+        hash_set_str(
+            &mut settings_entries,
+            "selected_content",
+            RubyValue::Hash(vec![(RubyValue::Str("everything".into()), RubyValue::Bool(true))]),
+        );
+        let nq_cc = perm
+            .feature_enabled(ContextRef::Account(perm.site_admin), "new_quizzes_common_cartridge")
+            .await?;
+        if !nq_cc {
+            hash_set_str(&mut settings_entries, "contains_new_quizzes", RubyValue::Bool(false));
+        } else {
+            let nq_ids = db::course_new_quiz_assignment_ids(pool, course.id, None).await?;
+            let has_nq = !nq_ids.is_empty();
+            hash_set_str(&mut settings_entries, "contains_new_quizzes", RubyValue::Bool(has_nq));
+            if has_nq {
+                workflow_state = "waiting_for_external_tool";
+            }
+        }
+        "common_cartridge"
+    };
+
+    let settings_yaml = encode_hwia(settings_entries);
+    let export = db::insert_content_export(
+        pool,
+        "Course",
+        course.id,
+        Some(me_id),
+        export_type,
+        workflow_state,
+        Some(&settings_yaml),
+        Some(0.0),
+        global_identifiers,
+        now,
+    )
+    .await?;
+
+    if workflow_state != "waiting_for_external_tool" {
+        enqueue_content_export_job(pool, export.id, None, now).await?;
+    }
+
+    render_web_export(&call, &perm, &export).await
+}
+
+async fn web_destroy_action(call: Call, course_id_raw: String, id_raw: String) -> Outcome {
+    if let Some(res) = require_web_user(&call)? {
+        return Ok(res);
+    }
+    let Some(course) = resolve_course(&call, &course_id_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me_id = call.ctx.login.as_ref().unwrap().user.id;
+    let me = Some(UserId(me_id));
+    let scope = GroupScope {
+        users: vec![UserId(me_id)],
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.facts
+                .courses
+                .get(&CourseId(course.id))
+                .is_some_and(|c| p.grants(c, me, "read") && p.grants(c, me, "read_as_admin"))
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(export) =
+        db::find_visible_content_export_for_web(pool, "Course", course.id, me_id, true, id).await?
+    else {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::NOT_FOUND,
+            json!({ "errors": { "base": "Export does not exist" } }),
+        )));
+    };
+    if export.attachment_id.is_some() {
+        return Err(Fallback("content_export destroy with attachment"));
+    }
+    let now = call.ctx.clock.now_naive();
+    db::update_content_export(pool, export.id, "deleted", export.settings.as_deref(), now).await?;
+    Ok(call.json(json!({ "success": "true" })))
+}

@@ -1,0 +1,1864 @@
+//! `ContentMigrationsController` API routes:
+//! - `GET /api/v1/{courses,accounts,groups,users}/:id/content_migrations` (`index`)
+//! - `POST /api/v1/{courses,accounts,groups,users}/:id/content_migrations` (`create`)
+//! - `GET /api/v1/{courses,accounts,groups,users}/:id/content_migrations/migrators` (`available_migrators`)
+//! - `GET /api/v1/{courses,accounts,groups,users}/:id/content_migrations/:id` (`show`)
+//! - `PUT /api/v1/{courses,accounts,groups,users}/:id/content_migrations/:id` (`update`)
+//! - `GET /api/v1/{courses,accounts,groups,users}/:id/content_migrations/:id/selective_data` (`content_list`)
+//! - `GET /api/v1/courses/:course_id/content_migrations/:id/asset_id_mapping` (`asset_id_mapping`)
+
+use std::collections::HashMap;
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::routing::get;
+use canvas_core::yaml::{RubyValue, Value as YVal};
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::migrations_rows::{self as db, ContentMigrationRow, MigrationCourseRow, NewContentMigration};
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::files_facts::load_files;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::attachment::{
+    AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
+};
+use chrono::TimeDelta;
+use serde_json::{Map, Value, json};
+
+use super::{
+    GRANULAR_FILE_PERMS, GRANULAR_MANAGE_COURSE_CONTENT, MIGRATION_PLUGINS, MigContext, Outcome,
+    Perm, bad_request_msg, cc_create_key, encode_hwia, find_migration_plugin, generate_uuid,
+    hash_get, hash_set_str, iso8601, iso8601_opt, load_context, not_found, page_bounds,
+    param_as_str, param_to_boolean, param_to_json, param_to_ruby_value, parse_id, parse_yaml_doc,
+    plugin_title, process_copy_params, queue_content_migration, require_user, resolve_course,
+    ruby_truthy, unauthorized, uniq_i64, with_links, yaml_hash_entries, yaml_to_json, yval_truthy,
+};
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param, Params};
+use crate::auth::Source;
+use crate::file_store::{self, LocalStore, PreflightOpts};
+use crate::policy_flags::PolicyFlags;
+use crate::routes::ported;
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        // Courses
+        .route(
+            "/api/v1/courses/{course_id}/content_migrations/migrators",
+            ported(get(course_migrators)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_migrations/migrators.json",
+            ported(get(course_migrators)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_migrations",
+            ported(get(course_index).post(course_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_migrations.json",
+            ported(get(course_index).post(course_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_migrations/{id}",
+            ported(get(course_show).put(course_update)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_migrations/{id}/selective_data",
+            ported(get(course_selective_data)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/content_migrations/{id}/asset_id_mapping",
+            ported(get(asset_id_mapping)),
+        )
+        // Accounts
+        .route(
+            "/api/v1/accounts/{account_id}/content_migrations/migrators",
+            ported(get(account_migrators)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/content_migrations",
+            ported(get(account_index).post(account_create)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/content_migrations/{id}",
+            ported(get(account_show).put(account_update)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/content_migrations/{id}/selective_data",
+            ported(get(account_selective_data)),
+        )
+        // Groups
+        .route(
+            "/api/v1/groups/{group_id}/content_migrations/migrators",
+            ported(get(group_migrators)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/content_migrations",
+            ported(get(group_index).post(group_create)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/content_migrations/{id}",
+            ported(get(group_show).put(group_update)),
+        )
+        .route(
+            "/api/v1/groups/{group_id}/content_migrations/{id}/selective_data",
+            ported(get(group_selective_data)),
+        )
+        // Users
+        .route(
+            "/api/v1/users/{user_id}/content_migrations/migrators",
+            ported(get(user_migrators)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/content_migrations",
+            ported(get(user_index).post(user_create)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/content_migrations/{id}",
+            ported(get(user_show).put(user_update)),
+        )
+        .route(
+            "/api/v1/users/{user_id}/content_migrations/{id}/selective_data",
+            ported(get(user_selective_data)),
+        )
+}
+
+async fn course_index(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| index_action(call, "Course", id)).await
+}
+async fn account_index(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| index_action(call, "Account", id)).await
+}
+async fn group_index(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| index_action(call, "Group", id)).await
+}
+async fn user_index(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| index_action(call, "User", id)).await
+}
+
+async fn course_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| show_action(call, "Course", cid, id)).await
+}
+async fn account_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| show_action(call, "Account", cid, id)).await
+}
+async fn group_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| show_action(call, "Group", cid, id)).await
+}
+async fn user_show(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| show_action(call, "User", cid, id)).await
+}
+
+async fn course_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| create_action(call, "Course", id)).await
+}
+async fn account_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| create_action(call, "Account", id)).await
+}
+async fn group_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| create_action(call, "Group", id)).await
+}
+async fn user_create(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| create_action(call, "User", id)).await
+}
+
+async fn course_update(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| update_action(call, "Course", cid, id)).await
+}
+async fn account_update(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| update_action(call, "Account", cid, id)).await
+}
+async fn group_update(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| update_action(call, "Group", cid, id)).await
+}
+async fn user_update(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve_json(app, req, move |call| update_action(call, "User", cid, id)).await
+}
+
+async fn course_migrators(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| migrators_action(call, "Course", id)).await
+}
+async fn account_migrators(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| migrators_action(call, "Account", id)).await
+}
+async fn group_migrators(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| migrators_action(call, "Group", id)).await
+}
+async fn user_migrators(State(app): State<AppState>, Path(id): Path<String>, req: Request) -> Response {
+    api::serve(app, req, move |call| migrators_action(call, "User", id)).await
+}
+
+async fn course_selective_data(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| selective_data_action(call, "Course", cid, id)).await
+}
+async fn account_selective_data(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| selective_data_action(call, "Account", cid, id)).await
+}
+async fn group_selective_data(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| selective_data_action(call, "Group", cid, id)).await
+}
+async fn user_selective_data(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| selective_data_action(call, "User", cid, id)).await
+}
+
+async fn asset_id_mapping(State(app): State<AppState>, Path((cid, id)): Path<(String, String)>, req: Request) -> Response {
+    api::serve(app, req, move |call| asset_id_mapping_action(call, cid, id)).await
+}
+
+// ---------------------------------------------------------------------------
+// Helpers: pre_processing timeout & ContentMigration JSON serializer
+// ---------------------------------------------------------------------------
+
+async fn check_pre_processing_timeout(
+    pool: &canvas_db::PgPool,
+    cm: &mut ContentMigrationRow,
+    now: chrono::NaiveDateTime,
+) -> Result<(), canvas_db::Error> {
+    if cm.workflow_state == "pre_processing" && cm.updated_at + TimeDelta::hours(1) < now {
+        db::insert_migration_issue_dedup(
+            pool,
+            cm.id,
+            "error",
+            "The file upload process timed out.",
+            None,
+            None,
+            now,
+        )
+        .await?;
+        let ms = parse_yaml_doc(cm.migration_settings.as_deref());
+        let skip_progress = ms.as_ref().is_some_and(|v| yval_truthy(v.get("skip_job_progress")));
+        if !skip_progress {
+            let progs = db::find_progress_by_contexts(pool, "ContentMigration", &[cm.id]).await?;
+            if let Some(p) = progs.get(&cm.id) {
+                db::fail_progress(pool, p.id, now).await?;
+            }
+        }
+        let finished_at = cm.finished_at.or(Some(now));
+        *cm = db::update_content_migration(
+            pool,
+            cm.id,
+            "failed",
+            cm.migration_settings.as_deref(),
+            cm.started_at,
+            finished_at,
+            cm.source_course_id,
+            cm.attachment_id,
+            cm.progress,
+            now,
+        )
+        .await?;
+        if let Some(ref ct) = cm.context_type {
+            db::unblock_next_queued_migration(pool, ct, cm.context_id, now).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn serialize_content_migrations(
+    call: &Call,
+    perm: &mut Perm<'_>,
+    migrations: &[ContentMigrationRow],
+    preflight_json: Option<Value>,
+    includes: &[&str],
+) -> Result<Vec<Value>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let me_uid = me.map(UserId);
+    let sa = perm.site_admin;
+
+    let is_site_admin = perm
+        .ask(|p| p.grants(p.account(AccountId(sa)), me_uid, "read"))
+        .await?;
+    let include_audit = is_site_admin || includes.contains(&"audit_info");
+    let disable_verified = perm
+        .feature_enabled(ContextRef::Account(sa), "disable_verified_content_export_links")
+        .await?;
+    let expire_days: i64 = db::setting_value(pool, "content_migrations_expire_after_days")
+        .await?
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(30);
+
+    let mig_ids: Vec<i64> = migrations.iter().map(|m| m.id).collect();
+    let issue_counts = db::count_migration_issues_by_migration(pool, &mig_ids).await?;
+    let progresses = db::find_progress_by_contexts(pool, "ContentMigration", &mig_ids).await?;
+
+    // Collect source courses & attachments needed
+    let mut source_ids = Vec::new();
+    let mut att_ids = Vec::new();
+    let parsed_ms: Vec<Option<YVal>> = migrations
+        .iter()
+        .map(|m| parse_yaml_doc(m.migration_settings.as_deref()))
+        .collect();
+
+    for (m, ms) in migrations.iter().zip(parsed_ms.iter()) {
+        if let Some(sc_id) = m.source_course_id.or_else(|| {
+            ms.as_ref().and_then(|v| {
+                v.get("source_course_id").and_then(|sv| match sv {
+                    YVal::Int(n) => Some(*n),
+                    YVal::Str(s) => s.parse().ok(),
+                    _ => None,
+                })
+            })
+        }) {
+            source_ids.push(sc_id);
+        }
+        if preflight_json.is_none() {
+            if let Some(aid) = m.attachment_id {
+                let expired = expire_days > 0 && m.created_at < now - TimeDelta::days(expire_days);
+                if !expired {
+                    att_ids.push(aid);
+                }
+            }
+        }
+    }
+
+    let source_courses: HashMap<i64, MigrationCourseRow> =
+        db::courses_by_ids(pool, &uniq_i64(source_ids))
+            .await?
+            .into_iter()
+            .map(|c| (c.id, c))
+            .collect();
+
+    // Load attachment rows once if any needed
+    let att_ids = uniq_i64(att_ids);
+    let att_ctx = if !att_ids.is_empty() {
+        let need = AttachmentNeed {
+            attachments: att_ids.clone(),
+            now: Some(now),
+            ..AttachmentNeed::default()
+        };
+        let arows = AttachmentRows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+        let fscope = arows.policy_scope(me, call.ctx.domain_root_account.id);
+        let facts = load_files(pool, &fscope).await?;
+        Some((arows, facts))
+    } else {
+        None
+    };
+
+    let mut out = Vec::with_capacity(migrations.len());
+    for (idx, m) in migrations.iter().enumerate() {
+        let ms = parsed_ms[idx].as_ref();
+        let import_immediately = ms.is_some_and(|v| yval_truthy(v.get("import_immediately")));
+
+        let raw_wf = m.workflow_state.as_str();
+        let wf = if raw_wf == "created" {
+            "pre_processing"
+        } else if raw_wf == "pre_process_error" {
+            "failed"
+        } else if raw_wf == "exported" && !import_immediately {
+            "waiting_for_select"
+        } else if matches!(raw_wf, "exporting" | "importing" | "exported") {
+            "running"
+        } else if raw_wf == "imported" {
+            "completed"
+        } else {
+            raw_wf
+        };
+
+        let mut obj = Map::new();
+        obj.insert("id".into(), json!(m.id));
+        obj.insert("user_id".into(), json!(m.user_id));
+        obj.insert("workflow_state".into(), json!(wf));
+        obj.insert("started_at".into(), iso8601_opt(m.started_at));
+        obj.insert("finished_at".into(), iso8601_opt(m.finished_at));
+        let mtype_str = m.migration_type.clone().or_else(|| {
+            ms.and_then(|v| v.get("migration_type").and_then(|s| s.as_str()).map(str::to_string))
+        });
+        obj.insert("migration_type".into(), json!(mtype_str));
+        obj.insert("created_at".into(), json!(iso8601(m.created_at)));
+        obj.insert(
+            "migration_issues_url".into(),
+            json!(format!(
+                "{}/api/v1/courses/{}/content_migrations/{}/migration_issues",
+                call.origin, m.context_id, m.id
+            )),
+        );
+        obj.insert(
+            "migration_issues_count".into(),
+            json!(issue_counts.get(&m.id).copied().unwrap_or(0)),
+        );
+
+        let for_course_copy = matches!(
+            mtype_str.as_deref(),
+            Some("course_copy_importer") | Some("master_course_import")
+        );
+        let import_qn = ms.is_some_and(|v| yval_truthy(v.get("import_quizzes_next")));
+        let qn_mig = if import_qn && m.context_type.as_deref() == Some("Course") {
+            perm.feature_enabled(ContextRef::Course(m.context_id), "quizzes_next")
+                .await?
+        } else {
+            false
+        };
+        let include_att = !for_course_copy || qn_mig;
+        let expired = expire_days > 0 && m.created_at < now - TimeDelta::days(expire_days);
+
+        if let Some(ref pf) = preflight_json {
+            obj.insert("pre_attachment".into(), pf.clone());
+        } else if let (Some(aid), Some((arows, facts))) = (m.attachment_id, att_ctx.as_ref()) {
+            if !expired && include_att && arows.attachments.contains_key(&aid) {
+                let mut pf_flags = PolicyFlags::new(&call.ctx.app.flags);
+                let url_opts = AttachmentUrlOpts::default();
+                let opts = AttachmentOpts {
+                    can_view_hidden_files: Some(true),
+                    omit_verifier_in_app: disable_verified,
+                    ..AttachmentOpts::default()
+                };
+                let att_val = pf_flags
+                    .settle(&perm.env, |features| {
+                        let p = Policy::new(facts, features, now);
+                        attachment_json(
+                            &p,
+                            arows,
+                            me,
+                            call.ctx.domain_root_account.id,
+                            &call.origin,
+                            aid,
+                            &url_opts,
+                            &opts,
+                        )
+                    })
+                    .await?
+                    .map_err(|u| Fallback(u.0))?;
+                obj.insert("attachment".into(), Value::Object(att_val));
+            }
+        }
+
+        let sc_id = m.source_course_id.or_else(|| {
+            ms.and_then(|v| {
+                v.get("source_course_id").and_then(|sv| match sv {
+                    YVal::Int(n) => Some(*n),
+                    YVal::Str(s) => s.parse().ok(),
+                    _ => None,
+                })
+            })
+        });
+        if let Some(source) = sc_id.and_then(|id| source_courses.get(&id)) {
+            if Some(source.root_account_id) == m.root_account_id {
+                obj.insert(
+                    "settings".into(),
+                    json!({
+                        "source_course_id": source.id,
+                        "source_course_name": source.name,
+                        "source_course_html_url": format!("{}/courses/{}", call.origin, source.id),
+                    }),
+                );
+            }
+        }
+
+        if let Some(p) = progresses.get(&m.id) {
+            obj.insert(
+                "progress_url".into(),
+                json!(format!("{}/api/v1/progress/{}", call.origin, p.id)),
+            );
+        }
+
+        if let Some(title) = plugin_title(mtype_str.as_deref()) {
+            obj.insert("migration_type_title".into(), json!(title));
+        }
+
+        if include_audit {
+            let ms_json = ms.map(yaml_to_json).unwrap_or_else(|| json!({}));
+            let prog_val = if m.workflow_state == "created" {
+                Value::Null
+            } else {
+                let mut mp = m.progress.unwrap_or(0.0);
+                if for_course_copy {
+                    mp *= 0.6;
+                    if let Some(ce) = db::find_content_export_for_migration(
+                        pool,
+                        m.id,
+                        m.source_course_id,
+                        m.attachment_id,
+                    )
+                    .await?
+                    {
+                        mp += ce.progress.unwrap_or(0.0) * 0.4;
+                    }
+                }
+                json!(mp)
+            };
+            obj.insert(
+                "audit_info".into(),
+                json!({
+                    "id": m.id,
+                    "user_id": m.user_id,
+                    "migration_settings": ms_json,
+                    "started_at": iso8601_opt(m.started_at),
+                    "finished_at": iso8601_opt(m.finished_at),
+                    "created_at": iso8601(m.created_at),
+                    "updated_at": iso8601(m.updated_at),
+                    "progress": prog_val,
+                    "context_type": m.context_type,
+                    "source_course_id": m.source_course_id,
+                    "migration_type": mtype_str,
+                }),
+            );
+        }
+
+        out.push(Value::Object(obj));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Actions: index, show, available_migrators
+// ---------------------------------------------------------------------------
+
+async fn index_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    ctx.add_to_scope(&mut scope);
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, me, GRANULAR_MANAGE_COURSE_CONTENT))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    // `Folder.root_folders(@context)` — ensure course/context root folder exists
+    db::ensure_root_folder(
+        pool,
+        ctx.context_type(),
+        ctx.id(),
+        Some(ctx.root_account_id()),
+        now,
+    )
+    .await?;
+
+    let (limit, offset) = match page_bounds(&call) {
+        Ok(b) => b,
+        Err(res) => return Ok(res),
+    };
+    let (mut rows, total) =
+        db::list_content_migrations(pool, ctx.context_type(), ctx.id(), limit, offset).await?;
+    for r in &mut rows {
+        check_pre_processing_timeout(pool, r, now).await?;
+    }
+    // Reject `hide_from_index`
+    rows.retain(|m| {
+        !parse_yaml_doc(m.migration_settings.as_deref())
+            .is_some_and(|v| yval_truthy(v.get("hide_from_index")))
+    });
+
+    let items = serialize_content_migrations(&call, &mut perm, &rows, None, &[]).await?;
+    let url = format!("{}/api/v1/courses/{}/content_migrations", call.origin, ctx.id());
+    Ok(with_links(&call, call.json(Value::Array(items)), &url, total))
+}
+
+async fn show_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    ctx.add_to_scope(&mut scope);
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, me, GRANULAR_MANAGE_COURSE_CONTENT))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(mut cm) = db::find_content_migration(pool, ctx.context_type(), ctx.id(), id).await? else {
+        return Ok(not_found(&call));
+    };
+    check_pre_processing_timeout(pool, &mut cm, call.ctx.clock.now_naive()).await?;
+    let includes = call.params.array("include");
+    let inc_refs: Vec<&str> = includes.iter().map(String::as_str).collect();
+    let mut list = serialize_content_migrations(&call, &mut perm, &[cm], None, &inc_refs).await?;
+    Ok(call.json(list.pop().unwrap()))
+}
+
+async fn migrators_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    ctx.add_to_scope(&mut scope);
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, me, GRANULAR_MANAGE_COURSE_CONTENT))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let ct = ctx.context_type();
+    let list: Vec<Value> = MIGRATION_PLUGINS
+        .iter()
+        .filter(|p| !p.hidden && p.valid_contexts.contains(&ct))
+        .map(|p| {
+            json!({
+                "type": p.id,
+                "requires_file_upload": p.requires_file_upload,
+                "name": p.select_text,
+                "required_settings": p.required_settings,
+            })
+        })
+        .collect();
+
+    let instui = perm
+        .feature_enabled(ContextRef::Account(perm.site_admin), "instui_for_import_page")
+        .await?;
+    if instui {
+        let pool = call.ctx.app.db.default_pool();
+        let chain: Vec<i64> = match &ctx {
+            MigContext::Course(c) => {
+                let mut ids = vec![c.account_id];
+                let mut cur = c.account_id;
+                while let Some(a) = perm.facts.accounts.get(&AccountId(cur)) {
+                    if let Some(parent) = a.parent {
+                        ids.push(parent.0);
+                        cur = parent.0;
+                    } else {
+                        break;
+                    }
+                }
+                ids
+            }
+            MigContext::Account(a) => vec![a.id],
+            _ => Vec::new(),
+        };
+        let tools = db::migration_selection_external_tools(pool, ct, ctx.id(), &chain).await?;
+        if !tools.is_empty() {
+            // Fall back to Rails when migration_selection LTI tools exist so exact LTI visibility/labels match.
+            return Err(Fallback("migration_selection external tools"));
+        }
+    }
+
+    Ok(call.json(Value::Array(list)))
+}
+
+// ---------------------------------------------------------------------------
+// Actions: create & update
+// ---------------------------------------------------------------------------
+
+async fn create_action(call: Call, kind: &str, ctx_raw: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me_id = call.ctx.login.as_ref().unwrap().user.id;
+    let me = Some(UserId(me_id));
+    let mut scope = GroupScope {
+        users: vec![UserId(me_id)],
+        ..Default::default()
+    };
+    ctx.add_to_scope(&mut scope);
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants(p, me, "manage_course_content_add"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let Some(mtype) = call.params.get("migration_type") else {
+        return Ok(bad_request_msg(&call, "Invalid migration_type"));
+    };
+    let Some(plugin) = find_migration_plugin(mtype) else {
+        return Ok(bad_request_msg(&call, "Invalid migration_type"));
+    };
+    if !plugin.valid_contexts.contains(&ctx.context_type()) {
+        return Ok(bad_request_msg(&call, "Unsupported migration_type for context"));
+    }
+
+    let pre_att_map = match call.params.value("pre_attachment") {
+        Some(Param::Hash(h)) => Some(h),
+        _ => None,
+    };
+    let settings_map = match call.params.value("settings") {
+        Some(Param::Hash(h)) => Some(h),
+        _ => None,
+    };
+    let pre_att_name = pre_att_map
+        .and_then(|h| h.get("name"))
+        .and_then(param_as_str)
+        .filter(|s| !s.is_empty());
+    let file_url = settings_map
+        .and_then(|h| h.get("file_url"))
+        .and_then(param_as_str)
+        .filter(|s| !s.is_empty());
+    let content_export_id_raw = settings_map
+        .and_then(|h| h.get("content_export_id"))
+        .and_then(param_as_str)
+        .filter(|s| !s.is_empty());
+
+    if plugin.requires_file_upload
+        && pre_att_name.is_none()
+        && file_url.is_none()
+        && content_export_id_raw.is_none()
+    {
+        return Ok(bad_request_msg(
+            &call,
+            "File upload, file_url, or content_export_id is required",
+        ));
+    }
+
+    // `lookup_sis_source_course`
+    let mut resolved_source_course: Option<MigrationCourseRow> = None;
+    if let Some(raw_src) = settings_map
+        .and_then(|h| h.get("source_course_id"))
+        .and_then(param_as_str)
+    {
+        let Some(sc) = resolve_course(&call, &raw_src).await? else {
+            return Ok(not_found(&call));
+        };
+        resolved_source_course = Some(sc);
+    }
+
+    // Plugin required_options_validator
+    let pool = call.ctx.app.db.default_pool();
+    if plugin.id == "course_copy_importer" {
+        let Some(ref src) = resolved_source_course else {
+            return Ok(bad_request_msg(&call, "A course copy requires a source course."));
+        };
+        let src_scope = GroupScope {
+            users: vec![UserId(me_id)],
+            courses: vec![CourseId(src.id)],
+            accounts: vec![AccountId(src.account_id), AccountId(src.root_account_id)],
+            ..Default::default()
+        };
+        let mut src_perm = Perm::load(&call, &src_scope).await?;
+        let can_copy = src_perm
+            .ask(|p| {
+                p.facts
+                    .courses
+                    .get(&CourseId(src.id))
+                    .is_some_and(|c| p.grants(c, me, "read_as_admin") && p.grants(c, me, "read"))
+            })
+            .await?;
+        if !can_copy {
+            return Ok(bad_request_msg(
+                &call,
+                "You are not allowed to copy the source course.",
+            ));
+        }
+    } else if plugin.id == "zip_file_importer" {
+        let fid_raw = settings_map
+            .and_then(|h| h.get("folder_id"))
+            .and_then(param_as_str)
+            .filter(|s| !s.is_empty());
+        let Some(fid_s) = fid_raw else {
+            return Ok(bad_request_msg(&call, "A .zip upload requires a folder to upload to."));
+        };
+        let fid = parse_id(&fid_s)?;
+        if !db::folder_exists_in_context(pool, ctx.context_type(), ctx.id(), fid).await? {
+            return Ok(bad_request_msg(
+                &call,
+                "The specified folder couldn't be found in this course.",
+            ));
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let root_account_id = ctx.root_account_id();
+    if root_account_id == 0 {
+        db::ensure_dummy_root_account(pool, now).await?;
+    }
+
+    let in_app = call
+        .ctx
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.source, Source::Session));
+    let initiated_source = if in_app { "api_in_app" } else { "api" };
+    let initial_ms = encode_hwia(vec![(
+        RubyValue::Str("initiated_source".into()),
+        RubyValue::Symbol(initiated_source.into()),
+    )]);
+
+    let mut cm = db::insert_content_migration(
+        pool,
+        &NewContentMigration {
+            context_type: ctx.context_type(),
+            context_id: ctx.id(),
+            user_id: Some(me_id),
+            workflow_state: "created",
+            migration_type: mtype,
+            migration_settings: Some(&initial_ms),
+            source_course_id: resolved_source_course.as_ref().map(|c| c.id),
+            root_account_id,
+            started_at: None,
+            finished_at: None,
+            now,
+        },
+    )
+    .await?;
+
+    finish_update_migration(&call, &mut perm, &ctx, &mut cm, plugin, resolved_source_course, true).await
+}
+
+async fn update_action(call: Call, kind: &str, ctx_raw: String, id_raw: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    ctx.add_to_scope(&mut scope);
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants(p, me, "manage_course_content_edit"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(mut cm) = db::find_content_migration(pool, ctx.context_type(), ctx.id(), id).await? else {
+        return Ok(not_found(&call));
+    };
+    check_pre_processing_timeout(pool, &mut cm, call.ctx.clock.now_naive()).await?;
+    let mtype = cm.migration_type.as_deref().unwrap_or("");
+    let Some(plugin) = find_migration_plugin(mtype) else {
+        return Err(Fallback("unknown migration plugin on update"));
+    };
+
+    let mut resolved_source_course = None;
+    if let Some(Param::Hash(h)) = call.params.value("settings") {
+        if let Some(raw_src) = h.get("source_course_id").and_then(param_as_str) {
+            let Some(sc) = resolve_course(&call, &raw_src).await? else {
+                return Ok(not_found(&call));
+            };
+            resolved_source_course = Some(sc);
+        }
+    }
+
+    finish_update_migration(&call, &mut perm, &ctx, &mut cm, plugin, resolved_source_course, false).await
+}
+
+async fn finish_update_migration(
+    call: &Call,
+    perm: &mut Perm<'_>,
+    ctx: &MigContext,
+    cm: &mut ContentMigrationRow,
+    plugin: super::MigrationPluginDef,
+    resolved_source_course: Option<MigrationCourseRow>,
+    is_create: bool,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+    let mut ms = yaml_hash_entries(cm.migration_settings.as_deref());
+
+    // `update_migration_settings(params[:settings])`
+    if let Some(Param::Hash(settings_map)) = call.params.value("settings") {
+        for (k, v) in settings_map {
+            if k == "source_course_id" {
+                if let Some(ref sc) = resolved_source_course {
+                    hash_set_str(&mut ms, "source_course_id", RubyValue::Int(sc.id));
+                    continue;
+                }
+            }
+            hash_set_str(&mut ms, k, param_to_ruby_value(v));
+        }
+    }
+
+    // `set_date_shift_options` + `valid_date_shift_options`
+    if let Some(Param::Hash(ds_map)) = call.params.value("date_shift_options") {
+        let shift = param_to_boolean(ds_map.get("shift_dates"));
+        let remove = param_to_boolean(ds_map.get("remove_dates"));
+        if shift || remove {
+            let allowed_keys = [
+                "shift_dates",
+                "remove_dates",
+                "old_start_date",
+                "old_end_date",
+                "new_start_date",
+                "new_end_date",
+                "day_substitutions",
+                "time_zone",
+            ];
+            let mut ds_entries = Vec::new();
+            for (k, v) in ds_map {
+                if allowed_keys.contains(&k.as_str()) {
+                    ds_entries.push((RubyValue::Str(k.clone()), param_to_ruby_value(v)));
+                }
+            }
+            hash_set_str(&mut ms, "date_shift_options", RubyValue::Hash(ds_entries));
+        }
+    }
+
+    // Validate `date_shift_options`
+    if let Some(RubyValue::Hash(ds_entries)) = hash_get(&ms, "date_shift_options") {
+        let shift = ruby_truthy(hash_get(ds_entries, "shift_dates"));
+        let remove = ruby_truthy(hash_get(ds_entries, "remove_dates"));
+        let send_notifs = ruby_truthy(hash_get(&ms, "send_item_notifications"));
+        let mut errs: Vec<&str> = Vec::new();
+        if shift && remove {
+            errs.push("cannot specify shift_dates and remove_dates simultaneously");
+        }
+        if send_notifs && (shift || remove) {
+            errs.push("shift_dates or remove_dates cannot be combined with send_item_notifications");
+        }
+        if !errs.is_empty() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "date_shift_options": errs }),
+            )));
+        }
+    }
+
+    let selective_import = !plugin.no_selective_import
+        && param_to_boolean(call.params.value("selective_import"));
+    let mut do_not_run = call.params.has("do_not_run")
+        && param_to_boolean(call.params.value("do_not_run"));
+
+    // Determine `use_global_identifiers?`
+    let global_ids = compute_use_global_identifiers(pool, cm, resolved_source_course.as_ref()).await?;
+
+    if selective_import {
+        hash_set_str(&mut ms, "import_immediately", RubyValue::Bool(false));
+        if plugin.skip_conversion_step {
+            cm.workflow_state = "exported".into();
+            do_not_run = true;
+        }
+    } else if let (Some(Param::Hash(sel_map)), Some("course_copy_importer")) = (
+        call.params.value("select"),
+        call.params.get("migration_type").or(if is_create {
+            cm.migration_type.as_deref()
+        } else {
+            None
+        }),
+    ) {
+        let copy_opts = process_copy_params(sel_map, true, false, global_ids);
+        let copy_val = RubyValue::HashWithIndifferentAccess(copy_opts);
+        hash_set_str(
+            &mut ms,
+            "migration_ids_to_import",
+            RubyValue::HashWithIndifferentAccess(vec![(RubyValue::Str("copy".into()), copy_val.clone())]),
+        );
+        hash_set_str(&mut ms, "copy_options", copy_val);
+    } else if let Some(Param::Hash(copy_map)) = call.params.value("copy") {
+        let copy_opts = process_copy_params(copy_map, false, false, global_ids);
+        let copy_val = RubyValue::HashWithIndifferentAccess(copy_opts);
+        hash_set_str(
+            &mut ms,
+            "migration_ids_to_import",
+            RubyValue::HashWithIndifferentAccess(vec![(RubyValue::Str("copy".into()), copy_val.clone())]),
+        );
+        hash_set_str(&mut ms, "copy_options", copy_val);
+        if call.params.value("import_immediately").is_some_and(|p| !matches!(p, Param::Null | Param::Bool(false))) {
+            if let MigContext::Course(c) = ctx {
+                if c.horizon_course {
+                    hash_set_str(&mut ms, "import_immediately", RubyValue::Bool(true));
+                }
+            }
+        }
+    } else {
+        hash_set_str(&mut ms, "import_immediately", RubyValue::Bool(true));
+        let everything =
+            RubyValue::HashWithIndifferentAccess(vec![(RubyValue::Str("everything".into()), RubyValue::Bool(true))]);
+        hash_set_str(&mut ms, "copy_options", everything.clone());
+        hash_set_str(
+            &mut ms,
+            "migration_ids_to_import",
+            RubyValue::HashWithIndifferentAccess(vec![(RubyValue::Str("copy".into()), everything)]),
+        );
+    }
+
+    let ms_yaml = encode_hwia(ms);
+    *cm = db::update_content_migration(
+        pool,
+        cm.id,
+        &cm.workflow_state,
+        Some(&ms_yaml),
+        cm.started_at,
+        cm.finished_at,
+        cm.source_course_id,
+        cm.attachment_id,
+        cm.progress,
+        now,
+    )
+    .await?;
+
+    let mut preflight_json: Option<Value> = None;
+
+    if let Some(Param::Hash(pre_att_map)) = call.params.value("pre_attachment") {
+        cm.workflow_state = "pre_processing".into();
+        if cm.started_at.is_none() {
+            cm.started_at = Some(now);
+        }
+        // Check quota against `@content_migration.quota_context` (= `@context`)
+        let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+        let pre_map: Map<String, Value> = pre_att_map
+            .iter()
+            .map(|(k, v)| (k.clone(), param_to_json(v)))
+            .collect();
+        let pre_params = Params::default().with_json(pre_map);
+        let quota_exceeded = if let Some(size_s) = pre_params.get("size") {
+            let size = crate::api::paginate::ruby_to_i(size_s);
+            let (quota, used) = canvas_db::files_store::get_quota(
+                pool,
+                ctx.context_type(),
+                ctx.id(),
+                Some(perm.site_admin),
+            )
+            .await?;
+            quota < used.saturating_add(size)
+        } else {
+            false
+        };
+
+        if quota_exceeded {
+            cm.workflow_state = "pre_process_error".into();
+            preflight_json = Some(json!({ "message": "file size exceeds quota", "error": true }));
+        } else {
+            let opts = PreflightOpts {
+                context_type: "ContentMigration",
+                context_id: cm.id,
+                root_account_id: cm.root_account_id.unwrap_or(ctx.root_account_id()),
+                user_id: call.ctx.login.as_ref().map(|l| l.user.id),
+                default_folder_id: None,
+                check_quota: false, // already checked against context above
+                temporary: false,
+                file_param: None,
+                usage_rights_required: false,
+            };
+            let outcome = file_store::preflight(call, &store, &opts, Some(&pre_params)).await?;
+            let status = outcome.response.status();
+            let body_bytes = axum::body::to_bytes(outcome.response.into_body(), 1 << 20)
+                .await
+                .unwrap_or_default();
+            let mut val: Value =
+                serde_json::from_slice(&body_bytes).unwrap_or_else(|_| json!({}));
+            if !status.is_success() {
+                cm.workflow_state = "pre_process_error".into();
+                if let Some(m) = val.as_object_mut() {
+                    m.insert("error".into(), json!(true));
+                }
+            } else if let Some(m) = val.as_object_mut() {
+                // Quota was already checked against `ctx`; strip the internal
+                // `quota_exemption` query param that `file_store::preflight`
+                // appends when `check_quota: false` so `upload_url` matches Rails.
+                if let Some(Value::String(u)) = m.get_mut("upload_url") {
+                    if let Some((base, qs)) = u.split_once('?') {
+                        let kept: Vec<&str> = qs
+                            .split('&')
+                            .filter(|p| !p.starts_with("quota_exemption="))
+                            .collect();
+                        *u = if kept.is_empty() {
+                            base.to_string()
+                        } else {
+                            format!("{base}?{}", kept.join("&"))
+                        };
+                    }
+                }
+            }
+            preflight_json = Some(val);
+        }
+
+        *cm = db::update_content_migration(
+            pool,
+            cm.id,
+            &cm.workflow_state,
+            cm.migration_settings.as_deref(),
+            cm.started_at,
+            cm.finished_at,
+            cm.source_course_id,
+            cm.attachment_id,
+            cm.progress,
+            now,
+        )
+        .await?;
+        let skip_p = parse_yaml_doc(cm.migration_settings.as_deref())
+            .is_some_and(|v| yval_truthy(v.get("skip_job_progress")));
+        if !skip_p {
+            db::reset_or_create_progress(
+                pool,
+                "ContentMigration",
+                cm.id,
+                "content_migration",
+                cm.user_id,
+                "queued",
+                now,
+            )
+            .await?;
+        }
+    } else {
+        // Check `settings[content_export_id]`
+        let ce_id_opt = match call.params.value("settings") {
+            Some(Param::Hash(h)) => h
+                .get("content_export_id")
+                .and_then(param_as_str)
+                .filter(|s| !s.is_empty()),
+            _ => None,
+        };
+        if let Some(ce_id_str) = ce_id_opt {
+            let ce_id = parse_id(&ce_id_str).unwrap_or(0);
+            let export = db::find_content_export_by_id(pool, ce_id).await?;
+            let can_read = match &export {
+                Some(e) => can_read_content_export(call, e).await?,
+                None => false,
+            };
+            if let Some(e) = export.filter(|_| can_read) {
+                if e.workflow_state == "exported" && e.attachment_id.is_some() {
+                    let src_att_id = e.attachment_id.unwrap();
+                    let mig_key = cc_create_key(&format!("attachment_{src_att_id}"), "", false);
+                    let uuid = generate_uuid();
+                    if let Some(cloned_id) = db::clone_attachment_for_migration(
+                        pool,
+                        src_att_id,
+                        cm.id,
+                        cm.root_account_id.unwrap_or(ctx.root_account_id()),
+                        &mig_key,
+                        &uuid,
+                        now,
+                    )
+                    .await?
+                    {
+                        cm.attachment_id = Some(cloned_id);
+                        *cm = db::update_content_migration(
+                            pool,
+                            cm.id,
+                            &cm.workflow_state,
+                            cm.migration_settings.as_deref(),
+                            cm.started_at,
+                            cm.finished_at,
+                            cm.source_course_id,
+                            cm.attachment_id,
+                            cm.progress,
+                            now,
+                        )
+                        .await?;
+                    }
+                } else {
+                    *cm = db::update_content_migration(
+                        pool,
+                        cm.id,
+                        "pre_process_error",
+                        cm.migration_settings.as_deref(),
+                        cm.started_at,
+                        cm.finished_at,
+                        cm.source_course_id,
+                        cm.attachment_id,
+                        cm.progress,
+                        now,
+                    )
+                    .await?;
+                    return Ok(bad_request_msg(call, "content export is incomplete"));
+                }
+            } else {
+                *cm = db::update_content_migration(
+                    pool,
+                    cm.id,
+                    "pre_process_error",
+                    cm.migration_settings.as_deref(),
+                    cm.started_at,
+                    cm.finished_at,
+                    cm.source_course_id,
+                    cm.attachment_id,
+                    cm.progress,
+                    now,
+                )
+                .await?;
+                return Ok(bad_request_msg(call, "invalid content export"));
+            }
+        }
+
+        if !do_not_run {
+            let root_acc = if let Some(raid) = cm.root_account_id.filter(|&id| id > 0) {
+                db::account_by_id(pool, raid).await?
+            } else {
+                None
+            };
+            queue_content_migration(
+                call,
+                cm,
+                plugin,
+                root_acc.as_ref().and_then(|a| a.settings.as_deref()),
+            )
+            .await?;
+        }
+    }
+
+    let mut list =
+        serialize_content_migrations(call, perm, std::slice::from_ref(cm), preflight_json, &[])
+            .await?;
+    Ok(call.json(list.pop().unwrap()))
+}
+
+pub(crate) async fn can_read_content_export(
+    call: &Call,
+    export: &db::ContentExportRow,
+) -> Result<bool, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let me_id = call.ctx.login.as_ref().map(|l| l.user.id);
+    let me = me_id.map(UserId);
+
+    // 1. User has content_share for this export
+    if let Some(uid) = me_id {
+        if db::user_has_content_share(pool, uid, export.id).await? {
+            return Ok(true);
+        }
+    }
+
+    let (Some(ct), Some(cid)) = (export.context_type.as_deref(), export.context_id) else {
+        return Ok(false);
+    };
+    let Some(ctx) = load_context(call, ct, &cid.to_string()).await? else {
+        return Ok(false);
+    };
+
+    let mut scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    ctx.add_to_scope(&mut scope);
+    let mut perm = Perm::load(call, &scope).await?;
+    let et = export.export_type.as_deref().unwrap_or("");
+    let is_zip_or_ud = matches!(et, "zip" | "user_data");
+    let is_owner = export.user_id == me_id;
+
+    perm.ask(|p| {
+        if !is_zip_or_ud && ctx.grants_any(p, me, GRANULAR_FILE_PERMS) {
+            return true;
+        }
+        if is_owner && ctx.grants(p, me, "read_as_admin") {
+            return true;
+        }
+        if is_owner && is_zip_or_ud && ctx.grants(p, me, "read") {
+            return true;
+        }
+        false
+    })
+    .await
+}
+
+async fn compute_use_global_identifiers(
+    pool: &canvas_db::PgPool,
+    cm: &ContentMigrationRow,
+    resolved_src: Option<&MigrationCourseRow>,
+) -> Result<bool, canvas_db::Error> {
+    if let Some(ce) =
+        db::find_content_export_for_migration(pool, cm.id, cm.source_course_id, cm.attachment_id)
+            .await?
+    {
+        return Ok(ce.global_identifiers);
+    }
+    let src_id = resolved_src.map(|c| c.id).or(cm.source_course_id);
+    if let Some(sid) = src_id {
+        return Ok(!db::has_local_identifier_cc_export(pool, "Course", sid).await?);
+    }
+    Ok(false)
+}
+
+// ---------------------------------------------------------------------------
+// Selective Content Formatter (`content_migrations#content_list` & `content_exports_api#content_list`)
+// ---------------------------------------------------------------------------
+
+const SELECTIVE_TYPES: &[(&str, &str)] = &[
+    ("context_modules", "Modules"),
+    ("assignments", "Assignments"),
+    ("quizzes", "Quizzes"),
+    ("assessment_question_banks", "Question Banks"),
+    ("discussion_topics", "Discussion Topics"),
+    ("wiki_pages", "Pages"),
+    ("context_external_tools", "External Tools"),
+    ("tool_profiles", "Tool Profiles"),
+    ("announcements", "Announcements"),
+    ("calendar_events", "Calendar Events"),
+    ("rubrics", "Rubrics"),
+    ("groups", "Student Groups"),
+    ("learning_outcomes", "Learning Outcomes"),
+    ("attachments", "Files"),
+];
+
+pub(crate) fn is_valid_selective_type(t: Option<&str>) -> bool {
+    match t {
+        None => true,
+        Some(s) => {
+            SELECTIVE_TYPES.iter().any(|(k, _)| *k == s)
+                || s.starts_with("submodules_")
+                || s.starts_with("learning_outcome_groups_")
+        }
+    }
+}
+
+pub(crate) async fn format_course_selective_content(
+    call: &Call,
+    source_course_id: i64,
+    base_url: &str,
+    for_migration: bool,
+    global_identifiers: bool,
+    item_type: Option<&str>,
+    include_blueprint_settings: bool,
+) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let prefix = if for_migration { "copy" } else { "select" };
+
+    let make_item = |kind: &str, asset_prefix: &str, id: i64, title: String| -> Map<String, Value> {
+        let mut obj = Map::new();
+        obj.insert("type".into(), json!(kind));
+        obj.insert("title".into(), json!(title));
+        let asset_str = format!("{asset_prefix}_{id}");
+        if for_migration {
+            let mig_id = cc_create_key(&asset_str, "", global_identifiers);
+            obj.insert("migration_id".into(), json!(mig_id));
+            obj.insert("property".into(), json!(format!("{prefix}[{kind}][id_{mig_id}]")));
+        } else {
+            obj.insert("id".into(), json!(asset_str));
+        }
+        obj
+    };
+
+    let mut out: Vec<Value> = Vec::new();
+    match item_type {
+        None => {
+            out.push(json!({
+                "type": "course_settings",
+                "property": format!("{prefix}[all_course_settings]"),
+                "title": "Course Settings"
+            }));
+            out.push(json!({
+                "type": "syllabus_body",
+                "property": format!("{prefix}[all_syllabus_body]"),
+                "title": "Syllabus Body"
+            }));
+            let counts = db::course_selective_counts(pool, source_course_id).await?;
+            if counts.has_course_paces {
+                out.push(json!({
+                    "type": "course_paces",
+                    "property": format!("{prefix}[all_course_paces]"),
+                    "title": "Course Pace"
+                }));
+            }
+            if include_blueprint_settings {
+                out.push(json!({
+                    "type": "blueprint_settings",
+                    "property": format!("{prefix}[all_blueprint_settings]"),
+                    "title": "Blueprint Settings"
+                }));
+            }
+            let type_counts = [
+                ("context_modules", "Modules", counts.context_modules),
+                ("assignments", "Assignments", counts.assignments),
+                ("quizzes", "Quizzes", counts.quizzes),
+                ("assessment_question_banks", "Question Banks", counts.assessment_question_banks),
+                ("discussion_topics", "Discussion Topics", counts.discussion_topics),
+                ("wiki_pages", "Pages", counts.wiki_pages),
+                ("context_external_tools", "External Tools", counts.context_external_tools),
+                ("tool_profiles", "Tool Profiles", counts.tool_profiles),
+                ("announcements", "Announcements", counts.announcements),
+                ("calendar_events", "Calendar Events", counts.calendar_events),
+                ("rubrics", "Rubrics", counts.rubrics),
+                ("learning_outcomes", "Learning Outcomes", counts.learning_outcomes),
+                ("attachments", "Files", counts.attachments),
+            ];
+            for (k, title, count) in type_counts {
+                if count == 0 {
+                    continue;
+                }
+                out.push(json!({
+                    "type": k,
+                    "property": format!("{prefix}[all_{k}]"),
+                    "title": title,
+                    "count": count,
+                    "sub_items_url": format!("{base_url}?type={k}"),
+                }));
+            }
+        }
+        Some("assignments") => {
+            let (groups, assignments) = db::selective_assignment_groups(pool, source_course_id).await?;
+            for g in groups {
+                let mut gobj = make_item(
+                    "assignment_groups",
+                    "assignment_group",
+                    g.id,
+                    g.name.unwrap_or_default(),
+                );
+                let mut subs = Vec::new();
+                for a in assignments.iter().filter(|a| a.assignment_group_id == Some(g.id)) {
+                    let mut aobj =
+                        make_item("assignments", "assignment", a.id, a.title.clone().unwrap_or_default());
+                    if let Some((lr_kind, lr_pref, lr_id, lr_title)) =
+                        db::find_linked_submittable_for_assignment(pool, a.id).await?
+                    {
+                        let mut lr = make_item(lr_kind, lr_pref, lr_id, lr_title.clone());
+                        lr.remove("title");
+                        let msg = match lr_kind {
+                            "quizzes" => format!("linked with Quiz '{lr_title}'"),
+                            "discussion_topics" => format!("linked with Discussion Topic '{lr_title}'"),
+                            _ => format!("linked with Wiki Page '{lr_title}'"),
+                        };
+                        lr.insert("message".into(), json!(msg));
+                        aobj.insert("linked_resource".into(), Value::Object(lr));
+                    }
+                    subs.push(Value::Object(aobj));
+                }
+                if !subs.is_empty() {
+                    gobj.insert("sub_items".into(), Value::Array(subs));
+                }
+                out.push(Value::Object(gobj));
+            }
+        }
+        Some("attachments") => {
+            let (folders, attachments) =
+                db::selective_folders_and_attachments(pool, source_course_id).await?;
+            for f in folders {
+                let mut subs = Vec::new();
+                for att in attachments.iter().filter(|a| a.folder_id == Some(f.id)) {
+                    let title = att
+                        .display_name
+                        .clone()
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| att.filename.clone())
+                        .unwrap_or_default();
+                    subs.push(Value::Object(make_item("attachments", "attachment", att.id, title)));
+                }
+                if subs.is_empty() {
+                    continue;
+                }
+                let ftitle = f
+                    .full_name
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .or(f.name)
+                    .unwrap_or_default();
+                let mut fobj = make_item("folders", "folder", f.id, ftitle);
+                fobj.insert("sub_items".into(), Value::Array(subs));
+                out.push(Value::Object(fobj));
+            }
+        }
+        Some("learning_outcomes") => {
+            if let Some(root_id) = db::root_outcome_group_id(pool, source_course_id).await? {
+                let (groups, outcomes) = db::outcome_group_children(pool, root_id).await?;
+                for (gid, title) in groups {
+                    let mut obj = make_item("learning_outcome_groups", "learning_outcome_group", gid, title);
+                    obj.insert(
+                        "sub_items_url".into(),
+                        json!(format!("{base_url}?type=learning_outcome_groups_{gid}")),
+                    );
+                    out.push(Value::Object(obj));
+                }
+                for (oid, title) in outcomes {
+                    out.push(Value::Object(make_item("learning_outcomes", "learning_outcome", oid, title)));
+                }
+            }
+        }
+        Some(t) if t.starts_with("learning_outcome_groups_") => {
+            let gid = t
+                .strip_prefix("learning_outcome_groups_")
+                .and_then(|s| s.parse::<i64>().ok())
+                .ok_or(Fallback("invalid learning_outcome_groups_ id"))?;
+            let (groups, outcomes) = db::outcome_group_children(pool, gid).await?;
+            for (cgid, title) in groups {
+                let mut obj = make_item("learning_outcome_groups", "learning_outcome_group", cgid, title);
+                obj.insert(
+                    "sub_items_url".into(),
+                    json!(format!("{base_url}?type=learning_outcome_groups_{cgid}")),
+                );
+                out.push(Value::Object(obj));
+            }
+            for (oid, title) in outcomes {
+                out.push(Value::Object(make_item("learning_outcomes", "learning_outcome", oid, title)));
+            }
+        }
+        Some(t) => {
+            let asset_prefix = match t {
+                "context_modules" => "context_module",
+                "quizzes" => "quizzes:quiz",
+                "assessment_question_banks" => "assessment_question_bank",
+                "discussion_topics" => "discussion_topic",
+                "announcements" => "discussion_topic",
+                "wiki_pages" => "wiki_page",
+                "context_external_tools" => "context_external_tool",
+                "tool_profiles" => "lti:tool_proxy",
+                "calendar_events" => "calendar_event",
+                "rubrics" => "rubric",
+                "groups" => "group",
+                _ => return Err(Fallback("selective_data unknown type")),
+            };
+            let rows = db::selective_simple_items(pool, source_course_id, t).await?;
+            for row in rows {
+                let mut obj = make_item(t, asset_prefix, row.id, row.title.unwrap_or_default());
+                if matches!(t, "quizzes" | "discussion_topics" | "wiki_pages") {
+                    if let Some(aid) = row.assignment_id {
+                        if let Some((a_id, a_title)) = db::find_assignment_title(pool, aid).await? {
+                            let mut lr = make_item("assignments", "assignment", a_id, a_title.clone());
+                            lr.remove("title");
+                            lr.insert(
+                                "message".into(),
+                                json!(format!("linked with Assignment '{a_title}'")),
+                            );
+                            obj.insert("linked_resource".into(), Value::Object(lr));
+                        }
+                    }
+                }
+                out.push(Value::Object(obj));
+            }
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+async fn selective_data_action(
+    call: Call,
+    kind: &str,
+    ctx_raw: String,
+    id_raw: String,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(ctx) = load_context(&call, kind, &ctx_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let mut scope = GroupScope {
+        users: me.into_iter().collect(),
+        ..Default::default()
+    };
+    ctx.add_to_scope(&mut scope);
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| ctx.grants_any(p, me, GRANULAR_MANAGE_COURSE_CONTENT))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(cm) = db::find_content_migration(pool, ctx.context_type(), ctx.id(), id).await? else {
+        return Ok(not_found(&call));
+    };
+
+    let item_type = call.params.get("type").filter(|s| !s.is_empty());
+    if !is_valid_selective_type(item_type) {
+        return Ok(bad_request_msg(&call, "unsupported migration type"));
+    }
+
+    if cm.migration_type.as_deref() != Some("course_copy_importer") {
+        // Overview attachment JSON (stored on disk or S3, cached in Rails.cache)
+        return Err(Fallback("selective_data from overview_attachment"));
+    }
+
+    let ms = parse_yaml_doc(cm.migration_settings.as_deref());
+    let src_id = cm.source_course_id.or_else(|| {
+        ms.as_ref().and_then(|v| {
+            v.get("source_course_id").and_then(|sv| match sv {
+                YVal::Int(n) => Some(*n),
+                YVal::Str(s) => s.parse().ok(),
+                _ => None,
+            })
+        })
+    });
+    let Some(source_course_id) = src_id else {
+        return Ok(call.json(json!([])));
+    };
+
+    let global_ids = compute_use_global_identifiers(pool, &cm, None).await?;
+    let include_bp = if let MigContext::Course(ref c) = ctx {
+        let src_is_master = db::is_master_course(pool, source_course_id).await?;
+        let dst_elig = db::blueprint_eligible(pool, c.id).await?;
+        if src_is_master && dst_elig {
+            let cm_user = cm.user_id.map(UserId);
+            let bp_scope = GroupScope {
+                users: cm_user.into_iter().collect(),
+                accounts: vec![AccountId(c.account_id), AccountId(c.root_account_id)],
+                ..Default::default()
+            };
+            let mut bp_perm = Perm::load(&call, &bp_scope).await?;
+            bp_perm
+                .ask(|p| {
+                    let a = p.account(AccountId(c.account_id));
+                    p.grants(a, cm_user, "manage_courses_admin")
+                        && p.grants(a, cm_user, "manage_master_courses")
+                })
+                .await?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let base_url = format!(
+        "{}/api/v1/courses/{}/content_migrations/{}/selective_data",
+        call.origin,
+        ctx.id(),
+        cm.id
+    );
+    let data = format_course_selective_content(
+        &call,
+        source_course_id,
+        &base_url,
+        true,
+        global_ids,
+        item_type,
+        include_bp,
+    )
+    .await?;
+    Ok(call.json(data))
+}
+
+// ---------------------------------------------------------------------------
+// Action: asset_id_mapping
+// ---------------------------------------------------------------------------
+
+async fn asset_id_mapping_action(call: Call, course_id_raw: String, id_raw: String) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let Some(course) = resolve_course(&call, &course_id_raw).await? else {
+        return Ok(not_found(&call));
+    };
+    if course.workflow_state == "deleted" {
+        return Ok(not_found(&call));
+    }
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let scope = GroupScope {
+        users: me.into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        accounts: vec![AccountId(course.account_id), AccountId(course.root_account_id)],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    let allowed = perm
+        .ask(|p| {
+            p.facts.courses.get(&CourseId(course.id)).is_some_and(|c| {
+                GRANULAR_MANAGE_COURSE_CONTENT
+                    .iter()
+                    .any(|r| p.grants(c, me, r))
+            })
+        })
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    let id = parse_id(&id_raw)?;
+    let pool = call.ctx.app.db.default_pool();
+    let Some(cm) = db::find_content_migration(pool, "Course", course.id, id).await? else {
+        return Ok(not_found(&call));
+    };
+    if cm.workflow_state != "imported" {
+        return Ok(bad_request_msg(&call, "Migration is incomplete"));
+    }
+    let Some(source_course_id) = cm.source_course_id else {
+        return Ok(bad_request_msg(
+            &call,
+            "Migration is not course copy or blueprint",
+        ));
+    };
+
+    let file_verifiers = perm
+        .feature_enabled(
+            ContextRef::Account(course.root_account_id),
+            "file_verifiers_for_quiz_links",
+        )
+        .await?;
+
+    let master_template_id = if cm.migration_type.as_deref() == Some("master_course_import") {
+        if let Some(sub_id) = cm.child_subscription_id {
+            db::find_child_subscription(pool, course.id, Some(sub_id))
+                .await?
+                .map(|s| s.master_template_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let global_ids =
+        master_template_id.is_some() || compute_use_global_identifiers(pool, &cm, None).await?;
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+
+    let mut mapping: Map<String, Value> = Map::new();
+    let asset_types = [
+        ("Assignment", "assignments", "assignment", false),
+        ("Announcement", "announcements", "discussion_topic", true),
+        ("Attachment", "files", "attachment", false),
+        ("ContentTag", "module_items", "content_tag", false),
+        ("ContextModule", "modules", "context_module", false),
+        ("DiscussionTopic", "discussion_topics", "discussion_topic", true),
+        ("Quizzes::Quiz", "quizzes", "quizzes:quiz", true),
+        ("WikiPage", "pages", "wiki_page", true),
+    ];
+
+    for (asset_type, api_key, asset_prefix, has_attached_assignment) in asset_types {
+        let dest_rows = db::asset_map_dest_rows(pool, course.id, asset_type).await?;
+        if api_key == "files" && file_verifiers {
+            let mut verifiers = Map::new();
+            for row in &dest_rows {
+                if let Some(ref u) = row.uuid {
+                    verifiers.insert(row.id.to_string(), json!(u));
+                }
+            }
+            if !verifiers.is_empty() {
+                mapping.insert("verifiers".into(), Value::Object(verifiers));
+            }
+        }
+        if dest_rows.is_empty() {
+            continue;
+        }
+
+        let mut dest_by_mig: HashMap<String, &db::AssetMapRow> = HashMap::new();
+        for row in &dest_rows {
+            if let Some(ref mid) = row.migration_id {
+                dest_by_mig.insert(mid.clone(), row);
+            }
+        }
+        if dest_by_mig.is_empty() {
+            continue;
+        }
+
+        let entry = mapping
+            .entry(api_key.to_string())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let key_map = entry.as_object_mut().unwrap();
+
+        let make_fields = |row: &db::AssetMapRow, is_dest: bool| -> Map<String, Value> {
+            let mut f = Map::new();
+            f.insert("id".into(), json!(row.id.to_string()));
+            if is_dest && has_attached_assignment {
+                if let Some(aid) = row.assignment_id {
+                    f.insert("shell_id".into(), json!(aid));
+                }
+            }
+            if asset_type == "WikiPage" {
+                f.insert("url".into(), json!(row.url));
+                // WikiPage#current_lookup_id is `id` when no revision lookup
+                f.insert("current_lookup_id".into(), json!(row.id));
+            } else if asset_type == "Attachment" {
+                f.insert("media_entry_id".into(), json!(row.media_entry_id));
+                if file_verifiers {
+                    f.insert("uuid".into(), json!(row.uuid));
+                }
+            }
+            f
+        };
+
+        if let Some(tid) = master_template_id {
+            if asset_type == "ContentTag" {
+                let src_ids = db::source_context_module_tag_ids(pool, source_course_id).await?;
+                let prefix = format!("mastercourse_{default_shard}_{tid}_");
+                for src_id in src_ids {
+                    let gs = format!("content_tag_{src_id}");
+                    let mig_id = format!("{prefix}{}", super::md5_hex(gs.as_bytes()));
+                    if let Some(drow) = dest_by_mig.get(&mig_id) {
+                        key_map.insert(src_id.to_string(), json!(drow.id.to_string()));
+                        key_map.insert(
+                            mig_id,
+                            json!({
+                                "source": { "id": src_id.to_string() },
+                                "destination": { "id": drow.id.to_string() },
+                            }),
+                        );
+                    }
+                }
+            } else {
+                let mig_keys: Vec<String> = dest_by_mig.keys().cloned().collect();
+                let src_rows =
+                    db::blueprint_source_rows_for_mig_ids(pool, tid, asset_type, &mig_keys).await?;
+                let mut assignment_pairs: Vec<(String, i64, i64)> = Vec::new();
+                for srow in &src_rows {
+                    let Some(ref mig_id) = srow.migration_id else {
+                        continue;
+                    };
+                    let Some(drow) = dest_by_mig.get(mig_id) else {
+                        continue;
+                    };
+                    let mut sf = make_fields(srow, false);
+                    sf.insert("content_id".into(), json!(srow.id));
+                    sf.insert("migration_id".into(), json!(mig_id));
+                    if has_attached_assignment {
+                        sf.insert("assignment_id".into(), json!(srow.assignment_id));
+                    }
+                    let df = make_fields(drow, true);
+                    key_map.insert(srow.id.to_string(), json!(drow.id.to_string()));
+                    key_map.insert(
+                        mig_id.clone(),
+                        json!({ "source": Value::Object(sf), "destination": Value::Object(df) }),
+                    );
+                    if let (Some(dst_shell), Some(src_aid)) = (drow.assignment_id, srow.assignment_id)
+                    {
+                        assignment_pairs.push((mig_id.clone(), src_aid, dst_shell));
+                    }
+                }
+                if !assignment_pairs.is_empty() {
+                    let a_map = mapping
+                        .entry("assignments".to_string())
+                        .or_insert_with(|| Value::Object(Map::new()))
+                        .as_object_mut()
+                        .unwrap();
+                    for (mig_id, src_aid, dst_shell) in assignment_pairs {
+                        a_map.insert(src_aid.to_string(), json!(dst_shell.to_string()));
+                        a_map.insert(
+                            mig_id,
+                            json!({
+                                "source": { "id": src_aid.to_string() },
+                                "destination": { "id": dst_shell.to_string() },
+                            }),
+                        );
+                    }
+                }
+            }
+        } else {
+            let src_rows = db::asset_map_source_rows(pool, source_course_id, asset_type).await?;
+            let mut src_by_mig: HashMap<String, &db::AssetMapRow> = HashMap::new();
+            for srow in &src_rows {
+                let asset_str = format!("{asset_prefix}_{}", srow.id);
+                let mig_id = cc_create_key(&asset_str, "", global_ids);
+                src_by_mig.insert(mig_id, srow);
+            }
+            for (mig_id, drow) in &dest_by_mig {
+                let df = make_fields(drow, true);
+                let sf = if let Some(srow) = src_by_mig.get(mig_id) {
+                    key_map.insert(srow.id.to_string(), json!(drow.id.to_string()));
+                    make_fields(srow, false)
+                } else {
+                    Map::new()
+                };
+                key_map.insert(
+                    mig_id.clone(),
+                    json!({ "source": Value::Object(sf), "destination": Value::Object(df) }),
+                );
+            }
+        }
+    }
+
+    Ok(call.json(Value::Object(mapping)))
+}
