@@ -241,8 +241,17 @@ def run_writes(target, s, out_path):
     u_out = s["outsider_id"]
 
     results = []
-    def step(name, method, path, who, body=None):
-        st, hdrs, raw = send(target, s, method, path, who, body=body, content_type="application/json" if body is not None else None)
+    def step(name, method, path, who, body=None, session=False):
+        st, hdrs, raw = send(
+            target,
+            s,
+            method,
+            path,
+            who,
+            body=body,
+            content_type="application/json" if body is not None else None,
+            session=session,
+        )
         parsed = None
         try:
             parsed = json.loads(raw)
@@ -262,6 +271,13 @@ def run_writes(target, s, out_path):
     step("section_crosslist", "POST", f"/api/v1/sections/{new_sec_id}/crosslist/{c3}", "admin")
     step("section_uncrosslist", "DELETE", f"/api/v1/sections/{new_sec_id}/crosslist", "admin")
     step("section_destroy", "DELETE", f"/api/v1/sections/{new_sec_id}", "admin")
+
+    # 1b. Web JSON section create -> destroy (as sent by course settings #add_section_form)
+    wsec = step("section_web_create", "POST", f"/courses/{c1}/sections", "admin", {
+        "course_section": {"name": "Web Parity Section"}
+    }, session=True)
+    wsec_id = wsec.get("course_section", {}).get("id") if isinstance(wsec, dict) else None
+    step("section_web_destroy", "DELETE", f"/courses/{c1}/sections/{wsec_id}", "admin", session=True)
 
     # 2. Term create -> update -> destroy
     term = step("term_create", "POST", f"/api/v1/accounts/{root}/terms", "admin", {

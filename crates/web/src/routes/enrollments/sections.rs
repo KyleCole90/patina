@@ -46,9 +46,17 @@ fn section_web_json(s: &SectionRow) -> Value {
         s.restrict_enrollments_to_section_dates.map_or(Value::Null, Into::into),
     );
     m.insert("nonxlist_course_id".into(), s.nonxlist_course_id.map_or(Value::Null, Into::into));
-    m.insert("stuck_sis_fields".into(), s.stuck_sis_fields.clone().map_or(Value::Null, Into::into));
+    let stuck: Vec<Value> = s
+        .stuck_sis_fields
+        .as_deref()
+        .unwrap_or("")
+        .split(',')
+        .filter(|f| !f.is_empty())
+        .map(|f| Value::String(f.to_string()))
+        .collect();
+    m.insert("stuck_sis_fields".into(), Value::Array(stuck));
     m.insert("integration_id".into(), s.integration_id.clone().map_or(Value::Null, Into::into));
-    Value::Object(m)
+    json!({ "course_section": Value::Object(m) })
 }
 
 /// Renders one or more sections using the shared `canvas_serializers::View::section_json`,

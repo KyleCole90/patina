@@ -553,12 +553,24 @@ pub async fn insert_section(
     s: &NewSection<'_>,
     now: NaiveDateTime,
 ) -> Result<SectionRow, sqlx::Error> {
+    let mut stuck = vec!["course_id"];
+    if s.end_at.is_some() {
+        stuck.push("end_at");
+    }
+    stuck.push("name");
+    if s.restrict_enrollments_to_section_dates.is_some() {
+        stuck.push("restrict_enrollments_to_section_dates");
+    }
+    if s.start_at.is_some() {
+        stuck.push("start_at");
+    }
+    let stuck_csv = stuck.join(",");
     sqlx::query_as(&format!(
         "INSERT INTO public.course_sections
            (course_id, root_account_id, name, sis_source_id, integration_id,
             start_at, end_at, restrict_enrollments_to_section_dates, default_section,
-            workflow_state, created_at, updated_at)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'active', $10, $10)
+            stuck_sis_fields, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'active', $11, $11)
          RETURNING {SECTION_COLS}"
     ))
     .bind(s.course_id)
@@ -570,6 +582,7 @@ pub async fn insert_section(
     .bind(s.end_at)
     .bind(s.restrict_enrollments_to_section_dates)
     .bind(s.default_section)
+    .bind(&stuck_csv)
     .bind(now)
     .fetch_one(conn)
     .await
