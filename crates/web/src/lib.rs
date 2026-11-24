@@ -2,6 +2,7 @@
 //! request goes to Rails through `proxy`, unchanged.
 
 pub mod api;
+mod activity;
 mod auth;
 mod conditional;
 pub mod ctx;
