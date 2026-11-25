@@ -330,8 +330,12 @@ async fn groups_create_action(
     let bank_id = match fields.bank_id_raw.as_deref().filter(|s| !s.trim().is_empty()) {
         None => None,
         Some(raw_b) => {
+            // ApplicationController#find_bank (no block): the course's or the
+            // user's bookmarked active bank, readable by the course right or the
+            // bookmark; otherwise, with read_question_banks, any bank of the
+            // course's account chain.
             if let Ok(bid) = raw_b.trim().parse::<i64>() {
-                if let Some((ctx_type, ctx_id)) =
+                if let Some((ctx_type, ctx_id, active)) =
                     qdb::find_assessment_question_bank_ctx(pool, bid).await?
                 {
                     let can_read_course_banks = perm
@@ -347,16 +351,15 @@ async fn groups_create_action(
                         Some(uid) => qdb::user_has_bookmarked_bank(pool, bid, uid).await?,
                         None => false,
                     };
-                    let readable = match ctx_type.as_str() {
-                        "Course" if ctx_id == course.id => can_read_course_banks || bookmarked,
-                        "User" if me == Some(ctx_id) => true,
-                        "Account" => {
-                            let chain = qdb::account_chain_for_ip_filters(pool, course.account_id)
-                                .await?;
-                            let inherited = chain.iter().any(|a| a.id == ctx_id);
-                            inherited && (can_read_course_banks || bookmarked)
-                        }
-                        _ => false,
+                    let course_bank = ctx_type == "Course" && ctx_id == course.id;
+                    let readable = if active && (course_bank || bookmarked) {
+                        bookmarked || can_read_course_banks
+                    } else if can_read_course_banks && ctx_type == "Account" {
+                        let chain =
+                            qdb::account_chain_for_ip_filters(pool, course.account_id).await?;
+                        chain.iter().any(|a| a.id == ctx_id)
+                    } else {
+                        false
                     };
                     if readable { Some(bid) } else { None }
                 } else {

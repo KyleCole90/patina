@@ -2883,14 +2883,16 @@ pub async fn ensure_default_assignment_group_id(
 }
 
 /// Look up an active `AssessmentQuestionBank`'s `(context_type, context_id)`.
+/// A bank's context and whether it is active, in any workflow state.
 pub async fn find_assessment_question_bank_ctx(
     pool: &PgPool,
     bank_id: i64,
-) -> Result<Option<(String, i64)>, sqlx::Error> {
+) -> Result<Option<(String, i64, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT COALESCE(context_type, ''), COALESCE(context_id, 0) \
+        "SELECT COALESCE(context_type, ''), COALESCE(context_id, 0), \
+                workflow_state = 'active' \
          FROM public.assessment_question_banks \
-         WHERE id = $1 AND workflow_state = 'active' LIMIT 1",
+         WHERE id = $1 LIMIT 1",
     )
     .bind(bank_id)
     .fetch_optional(pool)
