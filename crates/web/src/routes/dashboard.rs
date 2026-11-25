@@ -41,7 +41,13 @@ pub fn routes() -> Router<AppState> {
         .route("/dashboard/stream_items", ported(get(page_views::dashboard_stream_items)))
         .route("/dashboard/view", ported(put(page_views::dashboard_view)))
         .route("/dashboard/dashboard_cards", ported(get(cards::dashboard_cards)))
-        .route("/dashboard/ignore_stream_item/{id}", ported(delete(activity::ignore_stream_item)))
+        .route(
+            "/dashboard/ignore_stream_item/{id}",
+            ported(
+                delete(activity::ignore_stream_item)
+                    .post(activity::ignore_stream_item_method_override),
+            ),
+        )
         .route("/api/v1/show_k5_dashboard", ported(get(page_views::show_k5_dashboard)))
         // Dashboard cards & positions
         .route("/api/v1/dashboard/dashboard_cards", ported(get(cards::dashboard_cards)))
@@ -91,7 +97,8 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(planner::notes_show)
                     .put(planner::notes_update)
-                    .delete(planner::notes_destroy),
+                    .delete(planner::notes_destroy)
+                    .post(planner::notes_method_override),
             ),
         )
         .route(
@@ -147,7 +154,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/users/self/todo_item_count", ported(get(activity::todo_item_count)))
         .route(
             "/api/v1/users/self/todo/{asset_string}/{purpose}",
-            ported(delete(activity::ignore_item)),
+            ported(
+                delete(activity::ignore_item).post(activity::ignore_item_method_override),
+            ),
         )
         .route("/api/v1/users/self/upcoming_events", ported(get(activity::upcoming_events)))
         .route("/api/v1/users/{user_id}/history", ported(get(activity::history_index)))

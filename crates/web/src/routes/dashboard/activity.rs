@@ -643,6 +643,21 @@ pub async fn ignore_stream_item(
     api::serve(app, req, move |call| ignore_stream_item_action(call, id)).await
 }
 
+pub async fn ignore_stream_item_method_override(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        match method.as_deref() {
+            Some("delete") => ignore_stream_item_action(call, id).await,
+            _ => Err(Fallback("POST without _method override")),
+        }
+    })
+    .await
+}
+
 async fn ignore_stream_item_action(call: Call, raw_id: String) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(id) => id,
@@ -1704,6 +1719,21 @@ pub async fn ignore_item(
     req: Request,
 ) -> Response {
     api::serve(app, req, move |call| ignore_item_action(call, asset_string, purpose)).await
+}
+
+pub async fn ignore_item_method_override(
+    State(app): State<AppState>,
+    Path((asset_string, purpose)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        match method.as_deref() {
+            Some("delete") => ignore_item_action(call, asset_string, purpose).await,
+            _ => Err(Fallback("POST without _method override")),
+        }
+    })
+    .await
 }
 
 async fn ignore_item_action(call: Call, asset_string: String, purpose: String) -> Outcome {

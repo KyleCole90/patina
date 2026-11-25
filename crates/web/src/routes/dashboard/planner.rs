@@ -2620,6 +2620,22 @@ pub async fn notes_destroy(State(app): State<AppState>, Path(id): Path<String>, 
     api::serve(app, req, move |call| notes_destroy_action(call, id)).await
 }
 
+pub async fn notes_method_override(
+    State(app): State<AppState>,
+    Path(id): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        match method.as_deref() {
+            Some("put") | Some("patch") => notes_update_action(call, id).await,
+            Some("delete") => notes_destroy_action(call, id).await,
+            _ => Err(Fallback("POST without _method override")),
+        }
+    })
+    .await
+}
+
 async fn notes_destroy_action(call: Call, raw_id: String) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(id) => id,
