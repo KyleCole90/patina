@@ -50,10 +50,22 @@ pub fn routes() -> Router<AppState> {
             "/api/v1/courses/{course_id}/all_quizzes.json",
             ported(get(overrides_api::all_quizzes_index)),
         )
-        // Quizzes API (note: bare `/api/v1/courses/{id}/quizzes` is registered by `courses.rs`)
+        // Quizzes API (also hosts `PUT` new_quizzes_selection_update from `courses`)
+        .route(
+            "/api/v1/courses/{course_id}/quizzes",
+            ported(
+                get(quizzes_api::index)
+                    .post(quizzes_api::create)
+                    .put(super::courses::new_quizzes_selection_update),
+            ),
+        )
         .route(
             "/api/v1/courses/{course_id}/quizzes.json",
-            ported(get(quizzes_api::index).post(quizzes_api::create)),
+            ported(
+                get(quizzes_api::index)
+                    .post(quizzes_api::create)
+                    .put(super::courses::new_quizzes_selection_update),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/quizzes/{id}",

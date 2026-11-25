@@ -9,6 +9,7 @@ mod home_html;
 mod html;
 mod misc;
 mod settings;
+pub(crate) use settings::new_quizzes_selection_update;
 mod show_index;
 mod tabs;
 mod writes;
@@ -45,10 +46,6 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/api/v1/courses/{course_id}/settings.json",
             ported(get(settings::api_settings).put(settings::update_settings)),
-        )
-        .route(
-            "/api/v1/courses/{id}/quizzes",
-            ported(put(settings::new_quizzes_selection_update)),
         )
         // Courses list, user courses, show, update, destroy, create, batch_update
         .route("/api/v1/courses", ported(get(show_index::api_index)))
