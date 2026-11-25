@@ -68,6 +68,17 @@ course.update!(tab_configuration: [
 course.wiki_pages.create!(title: "A page", body: "hi")
 course.assignments.create!(title: "An assignment")
 root.enable_feature!(:a11y_checker_ga1)
+# blueprint master and child courses (load_blueprint_courses_ui), with a
+# sub-account and a term for the master's sync UI
+root.sub_accounts.create!(name: "Parity Sub")
+root.enrollment_terms.create!(name: "Parity Term")
+master = Course.create!(account: root, name: "Parity Master", course_code: "PM", workflow_state: "available")
+child = Course.create!(account: root, name: "Parity Child", course_code: "PC", workflow_state: "available")
+[master, child].each do |c|
+  c.enroll_teacher(teacher, enrollment_state: "active")
+  c.enroll_student(student, enrollment_state: "active")
+end
+MasterCourses::MasterTemplate.set_as_master_course(master).add_child_course!(child)
 # Rails saves these on a user's first page view; do it here so both
 # servers see the same rows
 User.where.not(id: nil).find_each { |u| u.update!(features_used: "cc_prefs") }
@@ -75,6 +86,8 @@ User.where.not(id: nil).find_each { |u| u.update!(features_used: "cc_prefs") }
 puts JSON.generate(
   course: course.id,
   account: root.id,
+  master: master.id,
+  child: child.id,
   student: student.pseudonym.id,
   teacher: teacher.pseudonym.id,
   admin: admin.pseudonym.id,

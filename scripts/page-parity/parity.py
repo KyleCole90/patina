@@ -24,6 +24,10 @@ ACCOUNT = f"/accounts/{setup['account']}/developer_keys"
 CASES += [(role, COURSE, False) for role in ["teacher", "ta", "designer", "admin", "student"]]
 CASES += [(role, ACCOUNT, False) for role in ["admin", "keymgr"]]
 CASES += [("teacher", COURSE, True), ("admin", ACCOUNT, True)]
+# blueprint master and child: the layout adds their bundles and ENV for a
+# user who can manage the course, and nothing for a student
+for c in ("master", "child"):
+    CASES += [(role, f"/courses/{setup[c]}/accessibility", False) for role in ["teacher", "admin", "student"]]
 
 # response headers a page must send exactly as Rails does
 HEADERS = ["content-type", "cache-control", "pragma", "content-security-policy", "x-frame-options",
