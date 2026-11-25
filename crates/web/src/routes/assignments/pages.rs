@@ -2177,6 +2177,18 @@ async fn edit_assignment_inner(
     }
 
     // Redirect linked quiz / discussion_topic edit pages
+    let linked_redirect = matches!(
+        asg.submission_types.as_deref(),
+        Some("online_quiz" | "discussion_topic")
+    );
+    if linked_redirect
+        && ["title", "due_at", "points_possible", "assignment_group_id", "return_to"]
+            .iter()
+            .any(|k| req.params.has(k))
+    {
+        // Rails appends `index_edit_params` to the redirect
+        return Err(Fallback("assignments#edit redirect with index_edit_params"));
+    }
     if asg.submission_types.as_deref() == Some("online_quiz") {
         if let Some(quiz_id) = asg.quiz_id {
             let loc = format!("{}/courses/{course_id}/quizzes/{quiz_id}/edit", shell.base_url);
@@ -2236,6 +2248,11 @@ async fn render_classic_edit_or_new(
         .first()
         .map(|a| Settings::parse(a.settings.as_deref()))
         .unwrap_or_else(|| Settings::parse(None));
+
+    // `context.turnitin_enabled?` adds turnitin_enabled to the assignment json
+    if store::accounts_have_turnitin_credentials(pool, &account_ids).await? {
+        return Err(Fallback("assignments#edit/new turnitin account"));
+    }
 
     // Narrow fallbacks for rare/complex cases
     if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {

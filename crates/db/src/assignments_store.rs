@@ -2824,6 +2824,25 @@ pub async fn assignment_has_submitted_submissions(
     Ok(exists)
 }
 
+/// Whether any of `account_ids` has Turnitin credentials (a superset of
+/// `Account#turnitin_settings` being set somewhere in the chain).
+pub async fn accounts_have_turnitin_credentials(
+    pool: &PgPool,
+    account_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.accounts \
+           WHERE id = ANY($1) AND COALESCE(turnitin_account_id, '') <> '' \
+             AND turnitin_crypted_secret IS NOT NULL \
+         )",
+    )
+    .bind(account_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
 /// Whether `assignment_id` has an active rubric association.
 pub async fn assignment_has_active_rubric_association(
     pool: &PgPool,
