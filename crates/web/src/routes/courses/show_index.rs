@@ -160,11 +160,6 @@ async fn api_show_action(
     }
 
     includes.push("hide_final_grades".into());
-    // `permissions` include is handled here if requested
-    let include_permissions = includes.iter().any(|i| i == "permissions");
-    if include_permissions {
-        return Err(Fallback("course_json permissions"));
-    }
 
     let need = Need {
         course: Some(course.id),
@@ -283,9 +278,6 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     let mut includes = ruby_array(params, "include").unwrap_or_default();
     includes.retain(|i| i != "permissions");
     let include_observed = includes.iter().any(|i| i == "observed_users");
-    if include_observed {
-        return Err(Fallback("courses_for_user observed_users"));
-    }
     for unported_inc in [
         "course_progress",
         "passback_status",
@@ -410,6 +402,35 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
         }
         list
     };
+
+    if include_observed {
+        let filter_obs_uid: Option<i64> = match params.get("observed_user_id") {
+            Some(s) => Some(s.parse().unwrap_or(-1)),
+            None => None,
+        };
+        let mut obs_cids = Vec::new();
+        let mut obs_uids = Vec::new();
+        for e in &filtered {
+            if e.kind == "ObserverEnrollment" {
+                if let Some(auid) = e.associated_user_id {
+                    if filter_obs_uid.is_none_or(|want| want == auid) {
+                        obs_cids.push(e.course_id);
+                        obs_uids.push(auid);
+                    }
+                }
+            }
+        }
+        if !obs_cids.is_empty() {
+            let obs_enrolls = cdb::observed_student_course_enrollments(
+                pool,
+                &obs_cids,
+                &obs_uids,
+                enrollment_state_param == Some("active"),
+            )
+            .await?;
+            filtered.extend(obs_enrolls);
+        }
+    }
 
     // Role / type filters
     if let Some(role_name) = params.get("enrollment_role") {

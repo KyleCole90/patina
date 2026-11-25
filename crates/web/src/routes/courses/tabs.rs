@@ -443,7 +443,7 @@ async fn account_tabs_action(
     if root != call.ctx.domain_root_account.id || account.id == site_admin {
         return Err(Fallback("account outside domain root"));
     }
-    if ndb::unported_tab_sources(pool).await? {
+    if cdb::unported_tab_sources_for_courses_tabs(pool).await? {
         return Err(Fallback("LTI 2 apps or plugin settings"));
     }
     if cdb::has_nav_menu_links_for_context(pool, "Account", account.id).await? {
@@ -542,7 +542,7 @@ async fn group_tabs_action(
     let Some(group) = cdb::group_by_id(pool, gid.0).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if ndb::unported_tab_sources(pool).await? {
+    if cdb::unported_tab_sources_for_courses_tabs(pool).await? {
         return Err(Fallback("LTI 2 apps or plugin settings"));
     }
 
@@ -610,7 +610,7 @@ async fn compute_course_tabs(
     if course.horizon_course || course.homeroom_course {
         return Err(Fallback("horizon or homeroom course tabs"));
     }
-    if ndb::unported_tab_sources(pool).await? {
+    if cdb::unported_tab_sources_for_courses_tabs(pool).await? {
         return Err(Fallback("LTI 2 apps or plugin settings"));
     }
     if cdb::has_nav_menu_links_for_context(pool, "Course", course.id).await? {

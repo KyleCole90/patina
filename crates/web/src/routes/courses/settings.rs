@@ -41,6 +41,32 @@ pub async fn update_settings(
     api::serve_json(app, req, move |call| update_settings_action(call, course_id, lang)).await
 }
 
+pub async fn update_settings_post(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let header_override = req
+        .headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase());
+    api::serve_json(app, req, move |call| async move {
+        let m = call
+            .params
+            .get("_method")
+            .map(|s| s.to_ascii_lowercase())
+            .or(header_override);
+        if matches!(m.as_deref(), Some("put" | "patch")) {
+            update_settings_action(call, course_id, lang).await
+        } else {
+            Err(Fallback("POST /api/v1/courses/:id/settings without PUT override"))
+        }
+    })
+    .await
+}
+
 pub async fn new_quizzes_selection_update(
     State(app): State<AppState>,
     Path(id): Path<String>,
@@ -119,8 +145,6 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         "course_color",
         "friendly_name",
         "enable_course_paces",
-        "show_student_only_module_id",
-        "show_teacher_only_module_id",
         "horizon_course",
         "default_discussion_settings",
     ] {
@@ -189,13 +213,19 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
         }
     }
 
-    // 3. allow_final_grade_override (boolean: false, stored as val.to_s.presence)
-    if params.has("allow_final_grade_override") {
-        let s = params.get("allow_final_grade_override").unwrap_or("").to_string();
-        if s.is_empty() {
-            set_yaml("allow_final_grade_override", None);
-        } else {
-            set_yaml("allow_final_grade_override", Some(YamlVal::Str(s)));
+    // 3. Plain string YAML settings (`add_setting` with `boolean: false`, stored as `val.to_s.presence`)
+    for str_key in [
+        "allow_final_grade_override",
+        "show_student_only_module_id",
+        "show_teacher_only_module_id",
+    ] {
+        if params.has(str_key) {
+            let s = params.get(str_key).unwrap_or("").to_string();
+            if s.is_empty() {
+                set_yaml(str_key, None);
+            } else {
+                set_yaml(str_key, Some(YamlVal::Str(s)));
+            }
         }
     }
 
@@ -281,7 +311,13 @@ async fn update_settings_action(call: Call, raw: String, lang: Option<String>) -
             audit_changes.insert(yaml_key.into(), json!([old_v, new_v]));
         }
     }
-    for extra_key in ["allow_final_grade_override", "default_due_time", "conditional_release"] {
+    for extra_key in [
+        "allow_final_grade_override",
+        "show_student_only_module_id",
+        "show_teacher_only_module_id",
+        "default_due_time",
+        "conditional_release",
+    ] {
         let old_v = yaml_to_json(get_yaml_val(&old_entries, extra_key));
         let new_v = yaml_to_json(get_yaml_val(&yaml_entries, extra_key));
         if old_v != new_v {

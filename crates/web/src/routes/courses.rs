@@ -20,7 +20,7 @@ use axum::routing::{get, post, put};
 use axum::Router;
 use canvas_core::id::GlobalId;
 use canvas_db::courses_rows::{self as cdb, CourseFull};
-use canvas_db::serializer_rows::{self as db, EnrollmentFilter, Roster, RosterQuery, Visibility};
+use canvas_db::serializer_rows::{self as db, EnrollmentFilter, Roster, Visibility};
 use canvas_flags::Env;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::{Facts, Settings};
@@ -41,11 +41,19 @@ pub fn routes() -> Router<AppState> {
         // Settings & New Quizzes selection
         .route(
             "/api/v1/courses/{course_id}/settings",
-            ported(get(settings::api_settings).put(settings::update_settings)),
+            ported(
+                get(settings::api_settings)
+                    .put(settings::update_settings)
+                    .post(settings::update_settings_post),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/settings.json",
-            ported(get(settings::api_settings).put(settings::update_settings)),
+            ported(
+                get(settings::api_settings)
+                    .put(settings::update_settings)
+                    .post(settings::update_settings_post),
+            ),
         )
         // Courses list, user courses, show, update, destroy, create, batch_update
         .route("/api/v1/courses", ported(get(show_index::api_index)))
@@ -260,11 +268,15 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/unenroll/{id}",
-            ported(axum::routing::delete(extra_actions::unenroll_user)),
+            ported(
+                axum::routing::delete(extra_actions::unenroll_user)
+            ),
         )
         .route(
             "/courses/{course_id}/conclude_user/{id}",
-            ported(axum::routing::delete(extra_actions::conclude_user)),
+            ported(
+                axum::routing::delete(extra_actions::conclude_user)
+            ),
         )
         .route(
             "/courses/{course_id}/unconclude_user/{id}",
@@ -287,7 +299,9 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/test_student",
-            ported(axum::routing::delete(extra_actions::reset_test_student)),
+            ported(
+                axum::routing::delete(extra_actions::reset_test_student)
+            ),
         )
         .route(
             "/courses/{course_id}/enrollment_invitation",
@@ -507,17 +521,6 @@ pub(crate) fn ruby_array(params: &Params, name: &str) -> Option<Vec<String>> {
     params.get(name).map(|v| vec![v.to_string()])
 }
 
-/// The params `users` reads that the port doesn't model.
-const UNPORTED_PARAMS: &[&str] = &[
-    "enrollment_role",
-    "enrollment_role_id",
-    "differentiation_tag_id",
-    "section_ids",
-    "user_id",
-    "user_uuids",
-    "order",
-];
-
 /// `UserSearch.validate_enrollment_types`; `None` is its 400.
 fn enrollment_types(raw: &[String]) -> Option<Vec<String>> {
     raw.iter()
@@ -552,25 +555,23 @@ struct Rights {
     admin: bool,
     read_as_admin: bool,
     manage_tags: bool,
+    any_manage_tags: bool,
+    view_user_logins: bool,
+    read_email_addresses: bool,
+    read_or_manage_sis: bool,
+}
+
+fn split_csv_or_array(params: &Params, name: &str) -> Option<Vec<String>> {
+    if !params.list(name).is_empty() {
+        return Some(params.list(name).into_iter().map(str::to_string).collect());
+    }
+    params.get(name).filter(|s| !s.is_empty()).map(|s| {
+        s.split(',').map(str::to_string).collect()
+    })
 }
 
 async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome {
     let params = &call.params;
-    if let Some(p) = UNPORTED_PARAMS.iter().find(|p| params.has(p)) {
-        return Err(Fallback(match *p {
-            "user_id" => "users user_id page lookup",
-            _ => "users search param the port lacks",
-        }));
-    }
-    if params.get("search_term").is_some_and(|t| !t.is_empty()) {
-        return Err(Fallback("UserSearch.for_user_in_context"));
-    }
-    if params.get("sort").is_some_and(|s| s != "username") {
-        return Err(Fallback("users sort other than username"));
-    }
-    if params.get("per_page").is_none() && params.has("limit") {
-        return Err(Fallback("users limit param"));
-    }
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -582,7 +583,11 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
     english_context(&call, &course).await?;
     let pool = call.ctx.app.db.default_pool();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let scope = GroupScope { users: me.map(UserId).into_iter().collect(), courses: vec![CourseId(course.id)], ..Default::default() };
+    let scope = GroupScope {
+        users: me.map(UserId).into_iter().collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
     let mut perm = Perm::load(&call, &scope).await?;
     let rights = perm
         .ask(|p| {
@@ -591,27 +596,149 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
             Rights {
                 allowed: can("read_roster") || can("view_all_grades") || can("manage_grades"),
                 read_roster: can("read_roster"),
-                admin: ["read_as_admin", "view_all_grades", "manage_grades", "manage_students", "allow_course_admin_actions"]
-                    .iter()
-                    .any(|r| can(r)),
+                admin: [
+                    "read_as_admin",
+                    "view_all_grades",
+                    "manage_grades",
+                    "manage_students",
+                    "allow_course_admin_actions",
+                ]
+                .iter()
+                .any(|r| can(r)),
                 read_as_admin: can("read_as_admin"),
                 manage_tags: can("manage_tags_manage"),
+                any_manage_tags: can("manage_tags_add")
+                    || can("manage_tags_manage")
+                    || can("manage_tags_delete"),
+                view_user_logins: can("view_user_logins"),
+                read_email_addresses: can("read_email_addresses"),
+                read_or_manage_sis: can("read_sis") || can("manage_sis"),
             }
         })
         .await?;
     if !rights.allowed {
         return Ok(unauthorized(&call));
     }
+
+    // `log_api_asset_access(["roster", @context], "roster", "other")` on token requests (page <= 1)
     let token = call.ctx.login.as_ref().is_some_and(|l| matches!(l.source, Source::Token(_)));
     if token && params.get("page").is_none_or(|p| api::paginate::ruby_to_i(p) <= 1) {
-        return Err(Fallback("log_api_asset_access on a token request"));
+        if let Some(uid) = me {
+            let membership_type = cdb::first_course_enrollment_type(pool, course.id, uid).await?;
+            let cname = cdb::course_by_id(pool, course.id)
+                .await?
+                .and_then(|c| c.name);
+            let _ = cdb::log_course_asset_access(
+                pool,
+                uid,
+                course.id,
+                course.root_account_id,
+                &format!("roster:course_{}", course.id),
+                "roster",
+                "other",
+                membership_type.as_deref(),
+                cname.as_deref(),
+                call.ctx.clock.now_naive(),
+            )
+            .await;
+        }
     }
+
+    // Validate `search_term` (matches `UserSearch.for_user_in_context` + `SearchTermHelper`)
+    let raw_search = params.get("search_term").filter(|t| !t.is_empty());
+    let (search_empty_result, search_pattern, search_id) = match raw_search {
+        None => (false, None, None),
+        Some(term) if term.trim().is_empty() => (true, None, None),
+        Some(term) if term.chars().count() < 2 => {
+            return Ok(call.error(ApiError::Json(
+                axum::http::StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "errors": [{
+                        "field": "search_term",
+                        "code": "invalid",
+                        "message": "2 or more characters is required"
+                    }]
+                }),
+            )));
+        }
+        Some(term) => {
+            let lower = term.to_lowercase();
+            let escaped = lower
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pat = format!("%{escaped}%");
+            let parsed_id = if term.bytes().all(|b| b.is_ascii_digit()) {
+                term.parse::<i64>().ok().filter(|&n| n >= 0)
+            } else {
+                None
+            };
+            (false, Some(pat), parsed_id)
+        }
+    };
+
     let include_inactive = rights.read_as_admin && params.boolean("include_inactive");
     let states = ruby_array(params, "enrollment_state");
+
+    // `roles_scope`: `enrollment_role_id` or `enrollment_role` takes precedence over `enrollment_type`
+    let raw_role_ids = ruby_array(params, "enrollment_role_id").filter(|l| !l.is_empty());
+    let raw_roles = ruby_array(params, "enrollment_role").filter(|l| !l.is_empty());
     let raw_types = ruby_array(params, "enrollment_type");
-    let types = match raw_types.as_deref().filter(|t| !t.is_empty()) {
-        Some(t) => Some(enrollment_types(t).ok_or(Fallback("invalid enrollment_type (400)"))?),
+    let (role_ids, types): (Option<Vec<i64>>, Option<Vec<String>>) = if let Some(rids) = raw_role_ids {
+        let numeric: Vec<i64> = rids
+            .iter()
+            .filter_map(|s| s.bytes().all(|b| b.is_ascii_digit()).then(|| s.parse::<i64>().ok()).flatten())
+            .collect();
+        let existing = cdb::existing_role_ids(pool, &numeric).await?;
+        (Some(existing), None)
+    } else if let Some(rnames) = raw_roles {
+        let chain = cdb::account_chain(pool, course.account_id).await?;
+        let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+        let mut resolved = Vec::new();
+        for name in &rnames {
+            let Some(rid) = cdb::course_role_id_by_name(pool, course.root_account_id, &chain_ids, name).await? else {
+                return Err(Fallback("enrollment_role unknown role name"));
+            };
+            resolved.push(rid);
+        }
+        (Some(resolved), None)
+    } else {
+        let t = match raw_types.as_deref().filter(|t| !t.is_empty()) {
+            Some(t) => Some(enrollment_types(t).ok_or(Fallback("invalid enrollment_type (400)"))?),
+            None => None,
+        };
+        (None, t)
+    };
+
+    let section_ids: Option<Vec<i64>> = match ruby_array(params, "section_ids").filter(|l| !l.is_empty()) {
+        Some(l) => Some(
+            l.iter()
+                .map(|s| s.parse().map_err(|_| Fallback("non-numeric section_ids")))
+                .collect::<Result<_, _>>()?,
+        ),
         None => None,
+    };
+
+    let diff_tag_ids: Option<Vec<i64>> = match ruby_array(params, "differentiation_tag_id").filter(|l| !l.is_empty()) {
+        Some(l) if rights.any_manage_tags => {
+            let chain = cdb::account_chain(pool, course.account_id).await?;
+            let allowed = settings::resolve_inherited_bool(
+                &chain,
+                "allow_assign_to_differentiation_tags",
+                false,
+            )?
+            .0;
+            if allowed {
+                Some(
+                    l.iter()
+                        .map(|s| s.parse().map_err(|_| Fallback("non-numeric differentiation_tag_id")))
+                        .collect::<Result<_, _>>()?,
+                )
+            } else {
+                None
+            }
+        }
+        _ => None,
     };
 
     // `section_visibilities_for` and `enrollment_visibility_level_for`
@@ -638,33 +765,92 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
     } else {
         Roster::Current
     };
-    let user_ids = match params.get("user_ids").filter(|_| params.list("user_ids").is_empty()) {
-        Some(s) => Some(s.split(',').map(str::to_string).collect::<Vec<_>>()),
-        None => ruby_array(params, "user_ids"),
-    };
-    let user_ids: Option<Vec<i64>> = match user_ids.filter(|l| !l.is_empty()) {
+
+    let user_ids: Option<Vec<i64>> = match split_csv_or_array(params, "user_ids").filter(|l| !l.is_empty()) {
         Some(l) => Some(l.iter().map(|s| s.parse().map_err(|_| Fallback("non-numeric user_ids"))).collect::<Result<_, _>>()?),
         None => None,
     };
+    let user_uuids: Option<Vec<String>> = split_csv_or_array(params, "user_uuids").filter(|l| !l.is_empty());
 
-    // `Api.paginate(users, ..., total_entries: nil)`: with no total, folio
-    // calls a full page one with a next page
-    let page = Page::from_params(params, 0).ok_or(Fallback("users invalid page"))?;
-    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page)).map_err(|_| Fallback("users page past i64"))?;
-    let mut ids = db::roster_page(
-        pool,
-        &RosterQuery {
-            course_id: course.id,
-            roster,
-            visibility: &visibility,
-            states: states.as_deref(),
-            types: types.as_deref(),
-            user_ids: user_ids.as_deref(),
-            limit: page.per_page,
-            offset,
-        },
-    )
-    .await?;
+    let sort_param = params.get("sort").unwrap_or("username");
+    // Rails `CoursesController#users` slices `:sort` but never `:order`, so ordering is always ASC.
+    let desc = false;
+
+    // Backcompat `limit` param: `params[:per_page] ||= params[:limit]`
+    let mut page = Page::from_params(params, 0).ok_or(Fallback("users invalid page"))?;
+    if params.get("per_page").is_none() {
+        if let Some(lim_str) = params.get("limit") {
+            let n = api::paginate::ruby_to_i(lim_str);
+            if n > 0 {
+                page.per_page = n.min(100);
+            }
+        }
+    }
+
+    // `params[:user_id]` shifts `page.current` to the page containing that user
+    if let Some(uid_str) = params.get("user_id").filter(|s| !s.is_empty()) {
+        if let Ok(target_uid) = uid_str.parse::<i64>() {
+            let pos_q = cdb::RosterSearchQuery {
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                roster,
+                visibility: &visibility,
+                states: states.as_deref(),
+                types: types.as_deref(),
+                role_ids: role_ids.as_deref(),
+                section_ids: section_ids.as_deref(),
+                diff_tag_ids: diff_tag_ids.as_deref(),
+                user_ids: None,
+                user_uuids: None,
+                search_pattern: search_pattern.as_deref(),
+                search_id,
+                search_login: rights.view_user_logins,
+                search_sis: rights.read_or_manage_sis,
+                search_email: rights.read_email_addresses,
+                sort: sort_param,
+                desc,
+                limit: 1,
+                offset: 0,
+            };
+            if let Some(pos) = cdb::roster_user_position(pool, &pos_q, target_uid).await? {
+                let p = ((pos + page.per_page - 1) / page.per_page).max(1);
+                page.current = i128::from(p);
+            }
+        }
+    }
+
+    let offset = i64::try_from((page.current - 1) * i128::from(page.per_page))
+        .map_err(|_| Fallback("users page past i64"))?;
+    let mut ids = if search_empty_result {
+        vec![]
+    } else {
+        cdb::roster_search_page(
+            pool,
+            &cdb::RosterSearchQuery {
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                roster,
+                visibility: &visibility,
+                states: states.as_deref(),
+                types: types.as_deref(),
+                role_ids: role_ids.as_deref(),
+                section_ids: section_ids.as_deref(),
+                diff_tag_ids: diff_tag_ids.as_deref(),
+                user_ids: user_ids.as_deref(),
+                user_uuids: user_uuids.as_deref(),
+                search_pattern: search_pattern.as_deref(),
+                search_id,
+                search_login: rights.view_user_logins,
+                search_sis: rights.read_or_manage_sis,
+                search_email: rights.read_email_addresses,
+                sort: sort_param,
+                desc,
+                limit: page.per_page,
+                offset,
+            },
+        )
+        .await?
+    };
     let has_next = ids.len() as i64 == page.per_page;
     let link = links(&call, &format!("/api/v1/courses/{raw}/users"), &page, has_next);
 
@@ -713,6 +899,8 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
     };
     let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     let mut perm = Perm::load(&call, &rows.policy_scope(me, call.ctx.domain_root_account.id)).await?;
+    let no_avatar_fallback = call.params.boolean("no_avatar_fallback");
+    let fallback_avatar_url = format!("{}/images/messages/avatar-50.png", call.origin);
     let body = perm
         .ask(|p| {
             let v = view(&call, p, &rows);
@@ -736,6 +924,11 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
                         enrollments: mine.as_deref(),
                         excludes: &excludes,
                     })?;
+                    if no_avatar_fallback
+                        && json.get("avatar_url").and_then(Value::as_str) == Some(fallback_avatar_url.as_str())
+                    {
+                        json.insert("avatar_url".into(), Value::Null);
+                    }
                     if include_group_ids {
                         let g: Vec<Value> = groups.iter().filter(|(u, _)| *u == id).map(|(_, g)| (*g).into()).collect();
                         json.insert("group_ids".into(), g.into());

@@ -11,7 +11,6 @@ use crate::{Json, Unported, View, opt, time};
 /// The includes `course_json` reads that the port doesn't build.
 const UNPORTED_INCLUDES: &[(&str, &str)] = &[
     ("access_restricted_by_date", "course_json access_restricted_by_date"),
-    ("permissions", "course_json permissions"),
     ("course_progress", "course_json course_progress"),
     ("passback_status", "course_json passback_status"),
     ("favorites", "course_json favorites"),
@@ -260,6 +259,28 @@ impl View<'_> {
         }
         if has_i("account_name") {
             json.insert("account_name".into(), opt(self.account_row(account).name.clone()));
+        }
+        if has_i("permissions") {
+            let create_discussion_topic = (self.course_can(id, "create_forum")
+                || self.course_can(id, "moderate_forum"))
+                && (self.course_can(id, "read_as_admin")
+                    || bool_setting(s, "allow_student_discussion_topics", true)?);
+            // DiscussionTopic's `read_forum && moderate_forum && available_for?` grant
+            if !create_discussion_topic
+                && self.course_can(id, "read_forum")
+                && self.course_can(id, "moderate_forum")
+            {
+                return Err(Unported("course_json permissions moderator create"));
+            }
+            let create_announcement =
+                self.course_can(id, "read_announcements") && self.course_can(id, "moderate_forum");
+            json.insert(
+                "permissions".into(),
+                json!({
+                    "create_discussion_topic": create_discussion_topic,
+                    "create_announcement": create_announcement,
+                }),
+            );
         }
 
         if has_i("term") {

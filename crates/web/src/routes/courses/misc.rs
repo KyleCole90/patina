@@ -47,7 +47,6 @@ const GRANULAR_MANAGE_COURSE_CONTENT: &[&str] = &[
 
 const GRANULAR_MANAGE_TAGS: &[&str] = &[
     "manage_tags_add",
-    "manage_tags_edit",
     "manage_tags_delete",
     "manage_tags_manage",
 ];
@@ -1194,7 +1193,29 @@ async fn user_progress_action(
             }),
         )));
     }
-    Err(Fallback("CourseProgress with module requirements"))
+    if cdb::course_has_module_overrides(pool, course.id).await? {
+        return Err(Fallback("CourseProgress with module overrides"));
+    }
+    let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
+    let progs = cdb::course_module_progressions_for_users(pool, &mod_ids, &[target_uid]).await?;
+    // `read_only: false`: Rails calls `m.evaluate_for(user)` which creates missing progression rows.
+    if mod_ids
+        .iter()
+        .any(|mid| !progs.iter().any(|p| p.context_module_id == *mid))
+    {
+        return Err(Fallback("CourseProgress missing progression evaluation"));
+    }
+    let tags = cdb::course_active_module_tags_positions(pool, course.id, &mod_ids).await?;
+    let req_counts = cdb::course_module_requirement_counts(pool, &mod_ids).await?;
+    let prog_json = compute_course_progress_json(
+        course.id,
+        &call.origin,
+        &modules,
+        &tags,
+        &req_counts,
+        &progs,
+    )?;
+    Ok(call.json(prog_json))
 }
 
 async fn bulk_user_progress_action(
@@ -1220,13 +1241,20 @@ async fn bulk_user_progress_action(
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    let allowed = perm
+    let (allowed, admin) = perm
         .ask(|p| {
-            p.grants(
-                &p.facts.courses[&CourseId(course.id)],
-                Some(UserId(me)),
+            let c = &p.facts.courses[&CourseId(course.id)];
+            let can = |r: &str| p.grants(c, Some(UserId(me)), r);
+            let adm = [
+                "read_as_admin",
                 "view_all_grades",
-            )
+                "manage_grades",
+                "manage_students",
+                "allow_course_admin_actions",
+            ]
+            .iter()
+            .any(|r| can(r));
+            (can("view_all_grades"), adm)
         })
         .await?;
     if !allowed {
@@ -1248,7 +1276,258 @@ async fn bulk_user_progress_action(
             }),
         )));
     }
-    Err(Fallback("bulk_user_progress with module requirements"))
+    if cdb::course_has_module_overrides(pool, course.id).await? {
+        return Err(Fallback("bulk_user_progress with module overrides"));
+    }
+
+    // `UserSearch.scope_for(@context, @current_user, enrollment_type: %w[Student])`
+    let mut vis = sdb::visibilities(pool, course.id, me).await?;
+    vis.retain(|(_, _, _, _, temporary, state)| !temporary || state.as_deref() == Some("active"));
+    let limited_to_sections = !vis.is_empty() && vis.iter().all(|v| v.1);
+    let sections: Vec<i64> = vis.iter().map(|v| v.0).collect();
+    let visibility = if limited_to_sections {
+        if admin {
+            Visibility::Sections(sections)
+        } else {
+            Visibility::SectionsLimited(sections)
+        }
+    } else if admin {
+        Visibility::Full
+    } else {
+        Visibility::Limited
+    };
+    let types = vec!["StudentEnrollment".to_string()];
+    let probe = Page::from_params(&call.params, 0).ok_or(Fallback("invalid page"))?;
+    let offset = i64::try_from((probe.current - 1) * i128::from(probe.per_page))
+        .map_err(|_| Fallback("page overflow"))?;
+    let q = cdb::RosterSearchQuery {
+        course_id: course.id,
+        root_account_id: course.root_account_id,
+        roster: Roster::Current,
+        visibility: &visibility,
+        states: None,
+        types: Some(&types),
+        role_ids: None,
+        section_ids: None,
+        diff_tag_ids: None,
+        user_ids: None,
+        user_uuids: None,
+        search_pattern: None,
+        search_id: None,
+        search_login: false,
+        search_sis: false,
+        search_email: false,
+        sort: "username",
+        desc: false,
+        limit: probe.per_page,
+        offset,
+    };
+    let total = cdb::roster_search_count(pool, &q).await?;
+    let uids = cdb::roster_search_page(pool, &q).await?;
+    let page = Page::from_params(&call.params, total as usize).ok_or(Fallback("invalid page"))?;
+    let link = page.link_header(
+        &format!("{}/api/v1/courses/{}/bulk_user_progress", call.origin, course.id),
+        &call.params,
+    );
+
+    if uids.is_empty() {
+        return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
+    }
+
+    let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
+    let all_progs = cdb::course_module_progressions_for_users(pool, &mod_ids, &uids).await?;
+    let tags = cdb::course_active_module_tags_positions(pool, course.id, &mod_ids).await?;
+    let req_counts = cdb::course_module_requirement_counts(pool, &mod_ids).await?;
+
+    let need = Need {
+        course: Some(course.id),
+        users: uids.clone(),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut perm = Perm::load(
+        &call,
+        &rows.policy_scope(Some(me), call.ctx.domain_root_account.id),
+    )
+    .await?;
+
+    let body = perm
+        .ask(|p| {
+            let v = view(&call, p, &rows);
+            uids.iter()
+                .map(|&uid| {
+                    let mut obj = v
+                        .user_display_json(uid, Some(course.id), &[])
+                        .map_err(|Unported(w)| Fallback(w))?;
+                    let user_progs: Vec<cdb::ModuleProgressRow> = all_progs
+                        .iter()
+                        .filter(|pr| pr.user_id == uid)
+                        .cloned()
+                        .collect();
+                    let prog = compute_course_progress_json(
+                        course.id,
+                        &call.origin,
+                        &modules,
+                        &tags,
+                        &req_counts,
+                        &user_progs,
+                    )?;
+                    obj.insert("progress".into(), prog);
+                    Ok(Value::Object(obj))
+                })
+                .collect::<Result<Vec<Value>, Fallback>>()
+        })
+        .await??;
+
+    Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ReqItem {
+    id: i64,
+    rtype: String,
+    min_score: Option<String>,
+}
+
+fn parse_req_items(raw: Option<&str>) -> Result<Vec<ReqItem>, Fallback> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(vec![]);
+    };
+    let doc = yaml::decode(s).map_err(|_| Fallback("completion_requirements YAML"))?;
+    let Some(arr) = doc.as_array() else {
+        return Ok(vec![]);
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(id) = item.get("id").and_then(|v| match v {
+            YamlVal::Int(n) => Some(*n),
+            YamlVal::Str(st) => st.parse::<i64>().ok(),
+            _ => None,
+        }) else {
+            return Err(Fallback("completion_requirements item without id"));
+        };
+        let Some(rtype) = item
+            .get("type")
+            .and_then(|v| match v {
+                YamlVal::Str(st) | YamlVal::Symbol(st) => Some(st.clone()),
+                _ => None,
+            })
+        else {
+            return Err(Fallback("completion_requirements item without type"));
+        };
+        let min_score = item.get("min_score").and_then(|v| match v {
+            YamlVal::Nil => None,
+            YamlVal::Int(n) => Some(n.to_string()),
+            YamlVal::Float(f) => Some(f.to_string()),
+            YamlVal::Str(st) if !st.is_empty() => Some(st.clone()),
+            _ => None,
+        });
+        out.push(ReqItem { id, rtype, min_score });
+    }
+    Ok(out)
+}
+
+fn compute_course_progress_json(
+    course_id: i64,
+    origin: &str,
+    modules: &[cdb::CourseModuleRow],
+    tags: &[(i64, i64, Option<i32>)],
+    req_counts: &[(i64, Option<i32>)],
+    progs: &[cdb::ModuleProgressRow],
+) -> Result<Value, Fallback> {
+    use std::collections::{HashMap, HashSet};
+
+    let mut active_tag_ids_by_mod: HashMap<i64, HashSet<i64>> = HashMap::new();
+    let mut tags_by_mod: HashMap<i64, Vec<(i64, Option<i32>)>> = HashMap::new();
+    for &(tid, mid, pos) in tags {
+        active_tag_ids_by_mod.entry(mid).or_default().insert(tid);
+        tags_by_mod.entry(mid).or_default().push((tid, pos));
+    }
+    let req_count_map: HashMap<i64, Option<i32>> = req_counts.iter().copied().collect();
+    let prog_by_mod: HashMap<i64, &cdb::ModuleProgressRow> =
+        progs.iter().map(|p| (p.context_module_id, p)).collect();
+
+    let mut mod_reqs_map: HashMap<i64, Vec<ReqItem>> = HashMap::new();
+    let mut all_reqs_seen: HashSet<ReqItem> = HashSet::new();
+    let mut requirement_count: usize = 0;
+
+    for m in modules {
+        let parsed = parse_req_items(m.completion_requirements.as_deref())?;
+        let active_set = active_tag_ids_by_mod.get(&m.id);
+        let visible: Vec<ReqItem> = parsed
+            .into_iter()
+            .filter(|r| active_set.is_some_and(|s| s.contains(&r.id)))
+            .collect();
+        for r in &visible {
+            if all_reqs_seen.insert(r.clone()) {
+                requirement_count += 1;
+            }
+        }
+        mod_reqs_map.insert(m.id, visible);
+    }
+
+    let mut completed_seen: HashSet<ReqItem> = HashSet::new();
+    let mut all_progs_completed = true;
+    let mut max_completed_at: Option<NaiveDateTime> = None;
+
+    for p in progs {
+        let mod_reqs = mod_reqs_map.get(&p.context_module_id);
+        let met = parse_req_items(p.requirements_met.as_deref())?;
+        let mut met_for_mod: HashSet<ReqItem> = HashSet::new();
+        if let Some(reqs) = mod_reqs {
+            for r in met {
+                if reqs.contains(&r) {
+                    met_for_mod.insert(r.clone());
+                    completed_seen.insert(r);
+                }
+            }
+        }
+        let visible_count = mod_reqs.map_or(0, Vec::len);
+        let needed = if visible_count > 0 {
+            req_count_map
+                .get(&p.context_module_id)
+                .copied()
+                .flatten()
+                .map_or(visible_count, |n| n.max(0) as usize)
+        } else {
+            0
+        };
+        if met_for_mod.len() < needed {
+            all_progs_completed = false;
+        }
+        if let Some(ca) = p.completed_at {
+            if max_completed_at.is_none_or(|prev| ca > prev) {
+                max_completed_at = Some(ca);
+            }
+        }
+    }
+
+    let current_module = modules.iter().find(|m| {
+        prog_by_mod
+            .get(&m.id)
+            .is_none_or(|p| p.workflow_state.as_deref() != Some("completed"))
+    });
+    let next_requirement_url: Option<String> = current_module
+        .filter(|m| m.require_sequential_progress == Some(true))
+        .and_then(|m| {
+            let cur_pos = prog_by_mod.get(&m.id).and_then(|p| p.current_position)?;
+            let mod_tags = tags_by_mod.get(&m.id)?;
+            let (tag_id, _) = mod_tags.iter().find(|(_, pos)| *pos == Some(cur_pos))?;
+            Some(format!("{origin}/courses/{course_id}/modules/items/{tag_id}"))
+        });
+
+    let completed_at = if requirement_count > 0 && all_progs_completed {
+        max_completed_at.map(iso8601)
+    } else {
+        None
+    };
+
+    Ok(json!({
+        "requirement_count": requirement_count,
+        "requirement_completed_count": completed_seen.len(),
+        "next_requirement_url": next_requirement_url,
+        "completed_at": completed_at,
+    }))
 }
 
 async fn preview_html_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {

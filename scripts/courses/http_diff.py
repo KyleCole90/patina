@@ -99,9 +99,11 @@ for q in [
     "?include[]=concluded",
     "?include[]=account",
     "?include[]=subaccount",
+    "?include[]=permissions",
     "?include[]=grading_periods&include[]=current_grading_period_scores&include[]=total_scores",
 ]:
     READS.append(("GET", f"/api/v1/courses/{C['c1']}{q}", "teacher", True, False))
+READS.append(("GET", f"/api/v1/courses/{C['c1']}?include[]=permissions", "student1", True, False))
 READS.append(("GET", f"/api/v1/courses/{C['c5']}?include[]=templated_accounts", "admin", True, False))
 READS.append(("GET", f"/api/v1/courses/{C['c2']}?include[]=syllabus_body", "teacher", True, False))
 READS.append(("GET", f"/api/v1/courses/{C['c1']}.json", "student1", True, True))
@@ -128,6 +130,7 @@ for q in [
 ]:
     READS.append(("GET", f"/api/v1/courses{q}", "teacher", True, False))
 READS.append(("GET", "/api/v1/courses", "student1", True, True))
+READS.append(("GET", "/api/v1/courses?include[]=observed_users", "observer", True, False))
 READS.append(("GET", "/api/v1/courses", None, True, False))
 READS.append(("GET", f"/api/v1/users/self/courses", "teacher", True, False))
 READS.append(("GET", f"/api/v1/users/{U['student1']['id']}/courses", "admin", True, False))
@@ -149,6 +152,12 @@ READS.append(("GET", f"/api/v1/groups/{GRP}/tabs", "student1", True, False))
 READS.append(("GET", f"/api/v1/groups/{GRP}/tabs", "outsider", True, False))
 
 # 5. users/students/recent_students/student_view_student/content_share_users
+READS.append(("GET", f"/api/v1/courses/{C['c1']}/users", "teacher", False, False))
+READS.append(("GET", f"/api/v1/courses/{C['c1']}/users?search_term=Stu", "teacher", True, False))
+READS.append(("GET", f"/api/v1/courses/{C['c1']}/users?search_term=a", "teacher", True, False))
+READS.append(("GET", f"/api/v1/courses/{C['c1']}/users?enrollment_role=StudentEnrollment", "teacher", True, False))
+READS.append(("GET", f"/api/v1/courses/{C['c1']}/users?sort=name&order=desc&limit=1", "teacher", True, False))
+READS.append(("GET", f"/api/v1/courses/{C['c1']}/users?user_id={U['student1']['id']}&per_page=1", "teacher", True, False))
 READS.append(("GET", f"/api/v1/courses/{C['c1']}/users/{U['student1']['id']}", "teacher", True, False))
 READS.append(("GET", f"/api/v1/courses/{C['c1']}/users/{U['student1']['id']}?include[]=enrollments", "teacher", True, True))
 READS.append(("GET", f"/api/v1/courses/{C['c1']}/users/{U['outsider']['id']}", "teacher", True, False))
@@ -186,11 +195,29 @@ READS.append(("GET", f"/api/v1/courses/{C['c1']}/convert_tag_overrides/status", 
 READS.append(("GET", f"/api/v1/courses/{C['c2']}/convert_tag_overrides/status", "teacher", True, False))
 READS.append(("GET", f"/api/v1/courses/{C['c1']}/convert_tag_overrides/status", "student1", True, False))
 
+def norm_equal_name_ties(obj):
+    """Break unstable Ruby sort_by! ties between identically named courses (e.g. write pairs) by id."""
+    if isinstance(obj, list) and all(isinstance(x, dict) and "name" in x and "id" in x for x in obj):
+        out = []
+        i = 0
+        while i < len(obj):
+            j = i + 1
+            while j < len(obj) and obj[j]["name"] == obj[i]["name"]:
+                j += 1
+            if j - i > 1:
+                out.extend(sorted(obj[i:j], key=lambda x: int(x["id"])))
+            else:
+                out.append(obj[i])
+            i = j
+        return out
+    return obj
+
 same = diffs = 0
 for method, path, who, sess, sids in READS:
     a = send(rails_url, method, path, who, sess, sids)
     b = send(rust_url, method, path, who, sess, sids)
-    probs = compare(a, b)
+    norm = norm_equal_name_ties if (path.startswith("/api/v1/courses?") or path == "/api/v1/courses" or "/courses" in path and path.startswith("/api/v1/users/")) else None
+    probs = compare(a, b, normalize_json=norm)
     if probs:
         diffs += 1
         print(f"DIFF {method} {path} who={who} sess={sess} sids={sids}\n  " + "\n  ".join(probs))
@@ -272,8 +299,13 @@ WRITES = [
     ("POST", f"/api/v1/courses/{C['c1']}/preview_html", None, "teacher", {"html": ""}, "form", None),
     ("POST", f"/api/v1/courses/{C['c1']}/preview_html", None, "outsider", {"html": ""}, "form", None),
     ("PUT", f"/api/v1/courses/{C['c_settings_a']}/settings", f"/api/v1/courses/{C['c_settings_b']}/settings", "teacher", {"allow_student_discussion_topics": "false", "hide_final_grades": "true", "home_page_announcement_limit": "5"}, "form", None),
+    ("POST", f"/api/v1/courses/{C['c_settings_a']}/settings", f"/api/v1/courses/{C['c_settings_b']}/settings", "teacher", {"_method": "put", "show_total_grade_as_points": "true", "show_student_only_module_id": "42"}, "form", None),
     ("PUT", f"/api/v1/courses/{C['c_settings_a']}/settings", None, "student1", {"hide_final_grades": "true"}, "form", None),
-    ("PUT", f"/api/v1/courses/{C['c_update_a']}", f"/api/v1/courses/{C['c_update_b']}", "teacher", {"course[name]": "Renamed Course", "course[default_view]": "modules"}, "form", norm_course_pair),
+    ("PUT", f"/api/v1/courses/{C['c_update_a']}", f"/api/v1/courses/{C['c_update_b']}", "teacher", {"course[name]": "Renamed Course", "course[default_view]": "modules", "course[course_color]": "#123456", "course[time_zone]": "Pacific/Honolulu"}, "form", norm_course_pair),
+    ("PUT", f"/api/v1/courses/{C['c_update_a']}", f"/api/v1/courses/{C['c_update_b']}", "teacher", {"course[apply_assignment_group_weights]": "true"}, "form", norm_course_pair),
+    ("PUT", f"/api/v1/courses/{C['c_update_a']}", None, "teacher", {"course[default_view]": "bogus"}, "form", None),
+    ("PUT", f"/api/v1/courses/{C['c_update_a']}", None, "teacher", {"course[default_view]": "wiki"}, "form", None),
+    ("PUT", f"/api/v1/courses/{C['c_update_a']}", None, "teacher", {"course[grade_passback_setting]": "bogus"}, "form", None),
     ("PUT", f"/api/v1/courses/{C['c_update_a']}", None, "student1", {"course[name]": "Hacked"}, "form", None),
     ("PUT", f"/api/v1/courses/{C['c_tabs_a']}/tabs/assignments", f"/api/v1/courses/{C['c_tabs_b']}/tabs/assignments", "teacher", {"hidden": "true", "position": "3"}, "form", norm_tab_pair),
     ("PUT", f"/api/v1/courses/{C['c_tabs_a']}/tabs/home", None, "teacher", {"hidden": "true"}, "form", None),
@@ -444,6 +476,7 @@ HTML_CASES = [
     ("teacher", f"/courses/{C['c2']}/users/prior"),
     ("teacher", f"/courses/{C['c2']}/user_services"),
     ("teacher", f"/courses/{C['c2']}/statistics"),
+    ("admin", f"/courses/{C['c2']}/copy"),
 ]
 
 hsame = hdiffs = 0

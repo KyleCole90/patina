@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, RubyValue, Value as YamlVal};
+use canvas_db::assignments_store as astore;
 use canvas_db::courses_rows::{self as cdb, CourseAuditRecord, CourseUpdateFields};
 use canvas_db::feature_flags::ContextRef;
 use canvas_jobs::progress;
@@ -19,13 +20,14 @@ use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::course::CourseArgs;
 use canvas_serializers::{Need, Rows};
+use chrono::{DateTime, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
 use crate::routes::courses::settings::{
-    bad_request_msg, english_context_full, flag_enabled, get_yaml_val, param_to_bool, random_uuid,
-    yaml_to_json,
+    bad_request_msg, english_context_full, flag_enabled, get_yaml_val, normalize_due_time,
+    param_to_bool, random_uuid, yaml_to_json,
 };
 use crate::routes::courses::{
     Outcome, Perm, accept_language, english, find_course_full, require_user,
@@ -226,23 +228,12 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         "syllabus_body",
         "account_id",
         "root_account_id",
-        "term_id",
-        "enrollment_term_id",
-        "apply_assignment_group_weights",
-        "group_weighting_scheme",
-        "lock_all_announcements",
-        "course_color",
-        "default_due_time",
         "image_id",
         "image_url",
         "remove_image",
         "banner_image_id",
         "banner_image_url",
         "remove_banner_image",
-        "start_at",
-        "end_at",
-        "conclude_at",
-        "restrict_enrollments_to_course_dates",
         "disable_csp",
         "blueprint",
         "blueprint_restrictions",
@@ -256,15 +247,8 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         "enable_course_paces",
         "horizon_course",
         "conditional_release",
-        "template",
         "self_enrollment",
-        "time_zone",
         "locale",
-        "sis_course_id",
-        "sis_source_id",
-        "grading_standard_id",
-        "grading_standard_enabled",
-        "course_grading_standard_enabled",
         "career_learning_library_only",
         "friendly_name",
     ] {
@@ -383,15 +367,30 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
     }
 
+    let mut errors: Map<String, Value> = Map::new();
+    let add_err = |errors: &mut Map<String, Value>, attr: &str, msg: &str| {
+        let entry = json!({ "attribute": attr, "message": msg, "type": msg });
+        match errors.get_mut(attr) {
+            Some(Value::Array(arr)) => arr.push(entry),
+            _ => {
+                errors.insert(attr.to_string(), Value::Array(vec![entry]));
+            }
+        }
+    };
+
     if let Some(dv) = get_str("default_view") {
-        if dv == "wiki" {
-            return Err(Fallback("default_view=wiki front page check"));
-        }
-        if !dv.is_empty() && !VALID_DEFAULT_VIEWS.contains(&dv.as_str()) {
-            return Err(Fallback("course default_view validation"));
-        }
-        let next = if dv.is_empty() { None } else { Some(dv) };
+        let next = if dv.is_empty() { None } else { Some(dv.clone()) };
         if fields.default_view != next {
+            if !VALID_DEFAULT_VIEWS.contains(&dv.as_str()) {
+                add_err(&mut errors, "default_view", "Home page is not valid");
+            } else if dv == "wiki" {
+                let has_fp = cdb::course_wiki_front_page_title(pool, course.id)
+                    .await?
+                    .is_some();
+                if !has_fp {
+                    add_err(&mut errors, "default_view", "A Front Page is required");
+                }
+            }
             audit_changes.insert("default_view".into(), json!([fields.default_view, next]));
             fields.default_view = next;
         }
@@ -416,7 +415,7 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
         let gps = get_str("grade_passback_setting").unwrap_or_default();
         if !gps.is_empty() && gps != "nightly_sync" && gps != "disabled" {
-            return Err(Fallback("invalid grade_passback_setting validation"));
+            add_err(&mut errors, "grade_passback_setting", "Invalid grade_passback_setting");
         }
         let next = if gps.is_empty() { None } else { Some(gps) };
         if fields.grade_passback_setting != next {
@@ -426,6 +425,269 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
             );
             fields.grade_passback_setting = next;
         }
+    }
+
+    // `template`
+    if cm.contains_key("template") {
+        let b = param_to_bool(cm.get("template"))?;
+        let right = if b { "add_course_template" } else { "delete_course_template" };
+        let can_tpl = perm
+            .ask(|p| p.grants(&p.facts.courses[&CourseId(course.id)], Some(UserId(me)), right))
+            .await?;
+        if can_tpl && fields.template != b {
+            if b && cdb::course_has_active_enrollments(pool, course.id).await? {
+                add_err(&mut errors, "template", "Courses with enrollments can't become templates");
+            } else if !b && cdb::course_is_templated_in_any_account(pool, course.id).await? {
+                add_err(
+                    &mut errors,
+                    "template",
+                    "Courses that are set as a template in any account can't stop being templates",
+                );
+            }
+            audit_changes.insert("template".into(), json!([fields.template, b]));
+            fields.template = b;
+        }
+    }
+
+    // `apply_assignment_group_weights` & `group_weighting_scheme`
+    if cm.contains_key("apply_assignment_group_weights") {
+        let b = param_to_bool(cm.get("apply_assignment_group_weights"))?;
+        fields.group_weighting_scheme = if b { Some("percent".into()) } else { None };
+    }
+    if cm.contains_key("group_weighting_scheme") {
+        fields.group_weighting_scheme =
+            get_str("group_weighting_scheme").filter(|s| !s.is_empty());
+    }
+    if fields.group_weighting_scheme != course.group_weighting_scheme {
+        if astore::course_has_grading_periods(pool, course.id, Some(course.enrollment_term_id))
+            .await?
+        {
+            return Err(Fallback("group_weighting_scheme with grading periods"));
+        }
+        if cdb::course_has_student_enrollments(pool, course.id).await? {
+            return Err(Fallback("group_weighting_scheme recompute student scores"));
+        }
+        if fields.group_weighting_scheme.as_deref() == Some("percent") {
+            set_yaml("show_total_grade_as_points", Some(YamlVal::Bool(false)));
+        }
+        audit_changes.insert(
+            "group_weighting_scheme".into(),
+            json!([course.group_weighting_scheme, fields.group_weighting_scheme]),
+        );
+    }
+
+    // `term_id` / `enrollment_term_id`
+    let term_param_sent = cm.contains_key("term_id") || cm.contains_key("enrollment_term_id");
+    let raw_term = get_str("enrollment_term_id")
+        .filter(|s| !s.is_empty())
+        .or_else(|| get_str("term_id").filter(|s| !s.is_empty()));
+    let mut term_changed = false;
+    if let Some(ts) = raw_term {
+        if can_manage_courses_admin {
+            let Some(gid) = GlobalId::parse(&ts) else {
+                return Err(Fallback("course update non-numeric term_id"));
+            };
+            if gid.shard() != 0 {
+                return Err(Fallback("course update cross-shard term_id"));
+            }
+            if !cdb::enrollment_term_exists_in_root(pool, course.root_account_id, gid.0).await? {
+                return Ok(call.error(ApiError::NotFound));
+            }
+            if gid.0 != fields.enrollment_term_id {
+                audit_changes.insert(
+                    "enrollment_term_id".into(),
+                    json!([fields.enrollment_term_id, gid.0]),
+                );
+                fields.enrollment_term_id = gid.0;
+                term_changed = true;
+            }
+        }
+    }
+
+    // `grading_standard_id` (and `restrict_grading_scheme_editing_to_admins`)
+    let restrict_gs = !can_manage_courses_admin
+        && root_settings.truthy("restrict_grading_scheme_editing_to_admins");
+    if !restrict_gs && cm.contains_key("grading_standard_id") {
+        let raw_gs = get_str("grading_standard_id").unwrap_or_default();
+        if raw_gs.is_empty() {
+            if fields.grading_standard_id.is_some() {
+                audit_changes.insert(
+                    "grading_standard_id".into(),
+                    json!([fields.grading_standard_id, Value::Null]),
+                );
+                fields.grading_standard_id = None;
+            }
+        } else if let Ok(gs_id) = raw_gs.parse::<i64>() {
+            let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+            if cdb::grading_standard_for_course_exists(pool, gs_id, course.id, &chain_ids).await?
+                && fields.grading_standard_id != Some(gs_id)
+            {
+                audit_changes.insert(
+                    "grading_standard_id".into(),
+                    json!([fields.grading_standard_id, gs_id]),
+                );
+                fields.grading_standard_id = Some(gs_id);
+            }
+        }
+    }
+
+    // `sis_course_id` / `sis_source_id`
+    if cm.contains_key("sis_course_id") || cm.contains_key("sis_source_id") {
+        if can_manage_sis {
+            let next = get_str("sis_course_id")
+                .or_else(|| get_str("sis_source_id"))
+                .filter(|s| !s.is_empty());
+            if next != fields.sis_source_id {
+                if let Some(ref s) = next {
+                    if cdb::sis_course_id_taken(pool, course.root_account_id, s, course.id).await? {
+                        return Err(Fallback("course update duplicate sis_source_id"));
+                    }
+                }
+                audit_changes.insert("sis_source_id".into(), json!([fields.sis_source_id, next]));
+                fields.sis_source_id = next;
+            }
+        }
+    }
+
+    // `lock_all_announcements`
+    let mut lock_announcements_now = false;
+    if cm.contains_key("lock_all_announcements") {
+        let b = param_to_bool(cm.get("lock_all_announcements"))?;
+        let old = get_yaml_val(&old_entries, "lock_all_announcements")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if b {
+            set_yaml("lock_all_announcements", Some(YamlVal::Bool(true)));
+            lock_announcements_now = true;
+            if !old {
+                audit_changes.insert("lock_all_announcements".into(), json!([old, true]));
+            }
+        } else if old {
+            set_yaml("lock_all_announcements", Some(YamlVal::Bool(false)));
+            audit_changes.insert("lock_all_announcements".into(), json!([true, false]));
+        }
+    }
+
+    // `course_color`
+    if let Some(color) = get_str("course_color") {
+        if color.trim().is_empty() || color.len() == 1 {
+            set_yaml("course_color", None);
+        } else if let Some(norm) = normalize_hex_color(&color) {
+            set_yaml("course_color", Some(YamlVal::Str(norm)));
+        } else {
+            add_err(&mut errors, "course_color", "Invalid hexcode provided");
+        }
+    }
+
+    // `default_due_time`
+    if let Some(raw_dt) = get_str("default_due_time").filter(|s| !s.is_empty()) {
+        let norm = normalize_due_time(&raw_dt)?;
+        set_yaml("default_due_time", norm.map(YamlVal::Str));
+    }
+
+    // `time_zone`
+    if cm.contains_key("time_zone") {
+        let next = get_str("time_zone").filter(|s| !s.is_empty());
+        if let Some(ref z) = next {
+            if z != "UTC" && !z.contains('/') {
+                return Err(Fallback("course update Rails short time_zone name"));
+            }
+        }
+        if fields.time_zone != next {
+            audit_changes.insert("time_zone".into(), json!([fields.time_zone, next]));
+            fields.time_zone = next;
+        }
+    }
+
+    // `start_at`, `end_at`/`conclude_at`, `restrict_enrollments_to_course_dates`
+    let effective_restrict = if cm.contains_key("restrict_enrollments_to_course_dates") {
+        match parse_strict_bool(cm.get("restrict_enrollments_to_course_dates")) {
+            Some(b) => {
+                if fields.restrict_enrollments_to_course_dates != Some(b) {
+                    audit_changes.insert(
+                        "restrict_enrollments_to_course_dates".into(),
+                        json!([fields.restrict_enrollments_to_course_dates, b]),
+                    );
+                    fields.restrict_enrollments_to_course_dates = Some(b);
+                }
+                b
+            }
+            None => {
+                add_err(
+                    &mut errors,
+                    "restrict_enrollments_to_course_dates",
+                    "The argument provided is expected to be of type boolean.",
+                );
+                false
+            }
+        }
+    } else {
+        fields.restrict_enrollments_to_course_dates.unwrap_or(false)
+    };
+    if cm.contains_key("start_at") {
+        fields.start_at = parse_course_timestamp(cm.get("start_at"))?;
+    }
+    if cm.contains_key("end_at") {
+        fields.conclude_at = parse_course_timestamp(cm.get("end_at"))?;
+    } else if cm.contains_key("conclude_at") {
+        fields.conclude_at = parse_course_timestamp(cm.get("conclude_at"))?;
+    }
+    if !effective_restrict {
+        if matches!(fields.workflow_state.as_str(), "created" | "claimed") {
+            fields.start_at = None;
+        }
+        fields.conclude_at = None;
+    }
+    if let (Some(s), Some(e)) = (fields.start_at, fields.conclude_at) {
+        if e < s {
+            add_err(&mut errors, "conclude_at", "End date cannot be before start date");
+        }
+    }
+    let start_changed = fields.start_at != course.start_at;
+    let end_changed = fields.conclude_at != course.conclude_at;
+    let restrict_changed =
+        fields.restrict_enrollments_to_course_dates != course.restrict_enrollments_to_course_dates;
+    let mut avail_needs_perm = Vec::new();
+    if start_changed && (effective_restrict || fields.start_at.is_some()) {
+        avail_needs_perm.push("start_at");
+    }
+    if end_changed && (effective_restrict || fields.conclude_at.is_some()) {
+        avail_needs_perm.push("conclude_at");
+    }
+    if restrict_changed {
+        avail_needs_perm.push("restrict_enrollments_to_course_dates");
+    }
+    if !avail_needs_perm.is_empty() {
+        let can_avail = perm
+            .ask(|p| {
+                p.grants(
+                    &p.facts.courses[&CourseId(course.id)],
+                    Some(UserId(me)),
+                    "edit_course_availability",
+                )
+            })
+            .await?;
+        if !can_avail {
+            return Ok(unauthorized(&call));
+        }
+    }
+    let fmt_dt = |d: Option<chrono::NaiveDateTime>| d.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    if start_changed {
+        audit_changes.insert("start_at".into(), json!([fmt_dt(course.start_at), fmt_dt(fields.start_at)]));
+    }
+    if end_changed {
+        audit_changes.insert("conclude_at".into(), json!([fmt_dt(course.conclude_at), fmt_dt(fields.conclude_at)]));
+    }
+    let availability_changed = start_changed || end_changed || restrict_changed;
+    if (availability_changed || (term_changed && term_param_sent))
+        && cdb::course_has_course_paces(pool, course.id).await?
+    {
+        return Err(Fallback("course update republish course paces"));
+    }
+    if (restrict_changed || term_changed || (effective_restrict && (start_changed || end_changed)))
+        && cdb::course_has_any_enrollments(pool, course.id).await?
+    {
+        return Err(Fallback("course update invalidate enrollment states"));
     }
 
     if cm.contains_key("is_public") {
@@ -630,8 +892,8 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
                                 "errors": {
                                     "workflow_state": [{
                                         "attribute": "workflow_state",
-                                        "type": "Course cannot be unpublished if student submissions exist.",
-                                        "message": "Course cannot be unpublished if student submissions exist."
+                                        "message": "Course cannot be unpublished if student submissions exist.",
+                                        "type": "Course cannot be unpublished if student submissions exist."
                                     }]
                                 }
                             }),
@@ -668,11 +930,23 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
     }
 
+    if !errors.is_empty() {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::BAD_REQUEST,
+            json!({ "errors": errors }),
+        )));
+    }
+
     fields.settings_yaml = yaml::encode(&YamlVal::Hash(yaml_entries));
     let now = call.ctx.clock.now_naive();
     fields.updated_at = now;
 
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    if lock_announcements_now {
+        cdb::lock_course_announcements(&mut tx, course.id, now)
+            .await
+            .map_err(|_| Fallback("lock_course_announcements"))?;
+    }
     if let Some(ev_type) = mixed_event_audit {
         let audit_uuid = random_uuid();
         let req_id = random_uuid();
@@ -867,9 +1141,107 @@ async fn api_destroy_action(call: Call, raw_id: String, lang: Option<String>) ->
         return Ok(unauthorized(&call));
     }
 
-    // Course delete/conclude triggers enrollment state updates, grading standard snapshotting,
-    // blueprint/sis checks, and delayed jobs; hand off authorized mutations to Rails.
-    Err(Fallback("courses#destroy state transition and callbacks"))
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
+    if event == "delete" {
+        if course.template {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "delete": false }),
+            )));
+        }
+        if cdb::course_has_any_enrollments(pool, course.id).await? {
+            return Err(Fallback("courses#destroy delete with enrollments"));
+        }
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        cdb::delete_course_in_tx(&mut tx, course.id, now)
+            .await
+            .map_err(|_| Fallback("delete_course_in_tx"))?;
+        let audit_uuid = random_uuid();
+        let req_id = random_uuid();
+        let inserted = cdb::insert_course_audit_record(
+            &mut tx,
+            &CourseAuditRecord {
+                uuid: &audit_uuid,
+                account_id: course.account_id,
+                course_id: course.id,
+                data_json: "{}",
+                event_source: "api",
+                event_type: "deleted",
+                request_id: &req_id,
+                user_id: Some(me),
+                created_at: now,
+            },
+        )
+        .await
+        .map_err(|_| Fallback("course audit insert"))?;
+        if !inserted {
+            let _ = tx.rollback().await;
+            return Err(Fallback("auditor_course_records partition missing"));
+        }
+        cdb::touch_user(&mut tx, me, now)
+            .await
+            .map_err(|_| Fallback("touch user"))?;
+        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        return Ok(call.json(json!({ "delete": true })));
+    }
+
+    // `event == "conclude"`
+    if !matches!(course.workflow_state.as_str(), "created" | "claimed" | "available") {
+        return Err(Fallback("courses#destroy conclude from unexpected state"));
+    }
+    if cdb::course_has_any_enrollments(pool, course.id).await? {
+        return Err(Fallback("courses#destroy conclude with enrollments"));
+    }
+    let chain = cdb::account_chain(pool, course.account_id).await?;
+    let root_gs = chain.last().and_then(|a| a.grading_standard_id);
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let default_acct_gs_flag =
+        flag_enabled(&call, ContextRef::Account(site_admin), "default_account_grading_scheme")
+            .await?;
+    let mut set_gs: Option<i64> = None;
+    if course.grading_standard_id.is_none() {
+        if default_acct_gs_flag && root_gs.is_some() {
+            set_gs = root_gs;
+        } else if root_gs.is_none() && cdb::course_has_non_deleted_assignments(pool, course.id).await? {
+            return Err(Fallback("courses#destroy conclude snapshot assignment grading standard"));
+        }
+    }
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    cdb::conclude_course_in_tx(&mut tx, course.id, set_gs, now)
+        .await
+        .map_err(|_| Fallback("conclude_course_in_tx"))?;
+    let audit_uuid = random_uuid();
+    let req_id = random_uuid();
+    let inserted = cdb::insert_course_audit_record(
+        &mut tx,
+        &CourseAuditRecord {
+            uuid: &audit_uuid,
+            account_id: course.account_id,
+            course_id: course.id,
+            data_json: "{}",
+            event_source: "api",
+            event_type: "concluded",
+            request_id: &req_id,
+            user_id: Some(me),
+            created_at: now,
+        },
+    )
+    .await
+    .map_err(|_| Fallback("course audit insert"))?;
+    if !inserted {
+        let _ = tx.rollback().await;
+        return Err(Fallback("auditor_course_records partition missing"));
+    }
+    cdb::touch_user(&mut tx, me, now)
+        .await
+        .map_err(|_| Fallback("touch user"))?;
+    tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    Ok(call.json(json!({ "conclude": true })))
 }
 
 // ============================================================================
@@ -1117,8 +1489,8 @@ async fn handle_course_event_only(
                             "errors": {
                                 "workflow_state": [{
                                     "attribute": "workflow_state",
-                                    "type": "Course cannot be unpublished if student submissions exist.",
-                                    "message": "Course cannot be unpublished if student submissions exist."
+                                    "message": "Course cannot be unpublished if student submissions exist.",
+                                    "type": "Course cannot be unpublished if student submissions exist."
                                 }]
                             }
                         }),
@@ -1434,5 +1806,55 @@ async fn update_nav_action(
             "{}/courses/{}/details",
             call.origin, course.id
         )))
+    }
+}
+
+fn normalize_hex_color(raw: &str) -> Option<String> {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    match hex.len() {
+        3 => {
+            let mut out = String::with_capacity(7);
+            out.push('#');
+            for c in hex.chars() {
+                let lc = c.to_ascii_lowercase();
+                out.push(lc);
+                out.push(lc);
+            }
+            Some(out)
+        }
+        6 => Some(format!("#{}", hex.to_ascii_lowercase())),
+        _ => None,
+    }
+}
+
+fn parse_strict_bool(p: Option<&Param>) -> Option<bool> {
+    match p {
+        Some(Param::Bool(b)) => Some(*b),
+        Some(Param::Str(s)) | Some(Param::Num(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" | "t" | "yes" | "y" | "on" => Some(true),
+            "false" | "0" | "f" | "no" | "n" | "off" | "" => Some(false),
+            _ => None,
+        },
+        Some(Param::Null) | None => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_course_timestamp(p: Option<&Param>) -> Result<Option<NaiveDateTime>, Fallback> {
+    match p {
+        None | Some(Param::Null) => Ok(None),
+        Some(Param::Str(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            let dt = DateTime::parse_from_rfc3339(trimmed)
+                .map_err(|_| Fallback("course update non-rfc3339 timestamp"))?;
+            Ok(Some(dt.naive_utc()))
+        }
+        _ => Err(Fallback("course update non-string timestamp")),
     }
 }
