@@ -40,6 +40,7 @@ mod rubric;
 mod rubric_association;
 mod live_assessment;
 pub mod wiki_page;
+pub mod module_lock;
 pub mod modules_facts;
 mod context_module;
 mod content_tag;
