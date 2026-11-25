@@ -1448,7 +1448,9 @@ pub async fn groups_in_categories(
     if cat_ids.is_empty() {
         return Ok(vec![]);
     }
-    // Match Rails' `sub_contexts.map(&:groups).flatten.uniq` (no ORDER BY on GroupCategory#groups).
+    // Match Rails' `sub_contexts.map(&:groups).flatten.uniq`: GroupCategory#groups
+    // has no ORDER BY and no workflow_state scope, so send the same WHERE and
+    // plan it per call (unnamed statement), as Rails does, to get its row order.
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for &cat_id in cat_ids {
@@ -1456,9 +1458,10 @@ pub async fn groups_in_categories(
             "SELECT id, name, context_id, context_type, group_category_id, workflow_state,
                     root_account_id, non_collaborative
              FROM public.groups
-             WHERE group_category_id = $1 AND workflow_state <> 'deleted'",
+             WHERE groups.group_category_id = $1",
         )
         .bind(cat_id)
+        .persistent(false)
         .fetch_all(pool)
         .await?;
         for r in rows {
