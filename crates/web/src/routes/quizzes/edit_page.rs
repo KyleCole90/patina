@@ -338,9 +338,13 @@ async fn quizzes_edit_inner(
     let additional_speedgrader_links = fenv
         .feature_enabled(&site_admin_target, "additional_speedgrader_links")
         .await?;
-    let conditional_release_enabled = fenv
-        .feature_enabled(&course_target, "conditional_release")
-        .await?;
+    // `ConditionalRelease::Service.enabled_in_context?`: the inherited course setting
+    let conditional_release_enabled = crate::page::env_helpers::course_inherited_bool(
+        course_env.settings.as_deref(),
+        &account_chain,
+        "conditional_release",
+        false,
+    );
     let course_pace_mastery = fenv
         .feature_enabled(&root_target, "course_pace_pacing_with_mastery_paths")
         .await?;
