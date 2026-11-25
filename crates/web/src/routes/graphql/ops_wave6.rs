@@ -1996,7 +1996,7 @@ async fn handle_get_recent_grades(req: &GqlRequest, include_typename: bool) -> O
     page_info.insert("endCursor".into(), opt_str(slice.end_cursor));
     page_info.insert("startCursor".into(), opt_str(slice.start_cursor));
     page_info.insert("totalCount".into(), Value::Number(total_count.into()));
-    add_typename(&mut page_info, include_typename, "PageInfo");
+    add_typename(&mut page_info, include_typename, "TotalCountPageInfo");
 
     let mut conn = Map::new();
     conn.insert("nodes".into(), Value::Array(nodes_json));
@@ -2020,7 +2020,7 @@ fn ok_empty_recent_grades(req: &GqlRequest, target_uid: i64, include_typename: b
     page_info.insert("endCursor".into(), Value::Null);
     page_info.insert("startCursor".into(), Value::Null);
     page_info.insert("totalCount".into(), Value::Number(0.into()));
-    add_typename(&mut page_info, include_typename, "PageInfo");
+    add_typename(&mut page_info, include_typename, "TotalCountPageInfo");
 
     let mut conn = Map::new();
     conn.insert("nodes".into(), Value::Array(Vec::new()));
@@ -2571,7 +2571,7 @@ async fn handle_observers_for_students(req: &GqlRequest, include_typename: bool)
     let mut pi = Map::new();
     pi.insert("hasNextPage".into(), Value::Bool(page.has_next_page));
     pi.insert("endCursor".into(), opt_str(page.end_cursor));
-    add_typename(&mut pi, include_typename, "PageInfo");
+    add_typename(&mut pi, include_typename, "TotalCountPageInfo");
 
     let mut conn = Map::new();
     conn.insert("nodes".into(), Value::Array(nodes));
@@ -3201,12 +3201,20 @@ async fn handle_update_learner_dashboard_tab_selection(
         _ => Vec::new(),
     };
 
-    set_yaml_pref_key(&mut prefs_pairs, "learner_dashboard_tab_selection", YVal::Str(tab.to_string()));
-    let dumped = yaml::encode(&YVal::Hash(prefs_pairs));
-    let now = req.call.ctx.clock.now_naive();
-    ddb::update_user_preferences(pool, req.user_id, &dumped, now)
+    // User#set_preference: the value goes to user_preference_values and the
+    // preferences hash keeps an :external marker (saved only when it changes)
+    let key = "learner_dashboard_tab_selection";
+    ddb::upsert_pref_value(pool, req.user_id, key, None, &yaml::encode(&YVal::Str(tab.to_string())))
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
+    if !matches!(get_pref_raw_entry(&prefs_pairs, key), Some(YVal::Symbol(s)) if s == "external") {
+        set_yaml_pref_key(&mut prefs_pairs, key, YVal::Symbol("external".into()));
+        let dumped = yaml::encode(&YVal::Hash(prefs_pairs));
+        let now = req.call.ctx.clock.now_naive();
+        ddb::update_user_preferences(pool, req.user_id, &dumped, now)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+    }
 
     let mut payload = Map::new();
     payload.insert("tab".into(), Value::String(tab.to_string()));
@@ -4115,7 +4123,7 @@ async fn handle_get_submission_details(req: &GqlRequest, include_typename: bool)
 
     let mut all_pi = Map::new();
     all_pi.insert("totalCount".into(), Value::Number(total_comments.into()));
-    add_typename(&mut all_pi, include_typename, "PageInfo");
+    add_typename(&mut all_pi, include_typename, "TotalCountPageInfo");
 
     let mut all_conn = Map::new();
     all_conn.insert("pageInfo".into(), Value::Object(all_pi));
