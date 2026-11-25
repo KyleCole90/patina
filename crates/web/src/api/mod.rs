@@ -124,6 +124,8 @@ fn parse_params(parts: &Parts, body: &[u8], json: bool) -> Result<Params, Fallba
                 Ok(serde_json::Value::Object(map)) => params = params.with_json(map),
                 _ => return Err(Fallback("JSON body that isn't an object")),
             }
+        } else if content_type.starts_with("multipart/form-data") {
+            params = params.with_multipart(content_type, body).ok_or(Fallback("non-form request body"))?;
         } else {
             return Err(Fallback("non-form request body"));
         }

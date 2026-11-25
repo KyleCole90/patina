@@ -89,6 +89,16 @@ impl Params {
         self.under(tree, ok)
     }
 
+    /// Adds a `multipart/form-data` body of text fields, as Rack's
+    /// multipart parser does. `None` for a body Rust doesn't model: a file
+    /// or typed part, a name needing unescaping, or bytes that aren't UTF-8.
+    pub fn with_multipart(self, content_type: &str, body: &[u8]) -> Option<Params> {
+        let pairs = multipart_fields(content_type, body)?;
+        let mut tree = Hash::new();
+        let ok = rack_parse(&mut tree, 0, pairs.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+        Some(self.under(tree, ok))
+    }
+
     /// Adds a JSON object body.
     pub fn with_json(self, body: serde_json::Map<String, serde_json::Value>) -> Params {
         let ok = 1 + body.values().map(nesting).max().unwrap_or(0) <= JSON_DEPTH_LIMIT;
@@ -205,6 +215,64 @@ fn segments(name: &str) -> Option<Vec<&str>> {
         rest = &inner[close + 1..];
     }
     Some(out)
+}
+
+/// `Rack::Multipart.multipart_part_limit`.
+const MULTIPART_PART_LIMIT: usize = 128;
+
+/// The text fields of a `multipart/form-data` body, in order.
+fn multipart_fields(content_type: &str, body: &[u8]) -> Option<Vec<(String, String)>> {
+    let boundary = content_type.split(';').skip(1).find_map(|p| {
+        let (k, v) = p.trim().split_once('=')?;
+        k.trim().eq_ignore_ascii_case("boundary").then(|| v.trim().trim_matches('"').to_string())
+    })?;
+    if boundary.is_empty() {
+        return None;
+    }
+    let body = std::str::from_utf8(body).ok()?;
+    let delim = format!("--{boundary}");
+    let mut rest = body.strip_prefix(&delim)?;
+    let mut out = Vec::new();
+    loop {
+        if rest.starts_with("--") {
+            return Some(out);
+        }
+        rest = rest.strip_prefix("\r\n")?;
+        let end = rest.find(&format!("\r\n{delim}"))?;
+        let (part, next) = (&rest[..end], &rest[end + 2 + delim.len()..]);
+        rest = next;
+        let (head, value) = part.split_once("\r\n\r\n")?;
+        let mut name = None;
+        for line in head.split("\r\n") {
+            let (h, v) = line.split_once(':')?;
+            if !h.trim().eq_ignore_ascii_case("content-disposition") {
+                return None;
+            }
+            let mut params = v.split(';').map(str::trim);
+            if !params.next()?.eq_ignore_ascii_case("form-data") {
+                return None;
+            }
+            for p in params {
+                let (k, v) = p.split_once('=')?;
+                if !k.eq_ignore_ascii_case("name") {
+                    return None;
+                }
+                let v = v.strip_prefix('"')?.strip_suffix('"')?;
+                if v.contains(['"', '%', '\\']) {
+                    return None;
+                }
+                name = Some(v.to_string());
+            }
+        }
+        let name = name?;
+        if name.is_empty() {
+            return None;
+        }
+        out.push((name, value.to_string()));
+        if out.len() > MULTIPART_PART_LIMIT {
+            return None;
+        }
+    }
 }
 
 /// The pairs Rack counts: `split(/& */)` pieces, trailing empties dropped.
@@ -363,6 +431,17 @@ pub fn cgi_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn multipart_text_fields() {
+        let ct = "multipart/form-data; boundary=----X";
+        let body = "------X\r\nContent-Disposition: form-data; name=\"_method\"\r\n\r\nPUT\r\n------X\r\nContent-Disposition: form-data; name=\"item[title]\"\r\n\r\na\r\nb\r\n------X--\r\n";
+        let p = Params::from_query("").with_multipart(ct, body.as_bytes()).unwrap();
+        assert_eq!(p.get("_method"), Some("PUT"));
+        assert_eq!(p.tree.get("item"), Some(&Param::Hash([("title".to_string(), Param::Str("a\r\nb".into()))].into_iter().collect())));
+        let file = "------X\r\nContent-Disposition: form-data; name=\"f\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhi\r\n------X--\r\n";
+        assert!(Params::from_query("").with_multipart(ct, file.as_bytes()).is_none());
+    }
+
     use super::*;
 
     #[test]
