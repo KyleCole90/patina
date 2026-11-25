@@ -1400,6 +1400,19 @@ impl<'a> DiscPerm<'a> {
             load_groups(pool, &scope).await?
         };
         coursework_facts::load(pool, &mut facts, cw).await?;
+        if !cw.discussion_topics.is_empty() && !scope.courses.is_empty() {
+            let items: Vec<(&str, i64)> = cw
+                .discussion_topics
+                .iter()
+                .map(|&id| ("DiscussionTopic", id))
+                .collect();
+            facts.wiki.module_locks = canvas_policy::module_lock::load_module_locks(
+                pool,
+                &items,
+                &scope.users,
+            )
+            .await?;
+        }
         Ok(DiscPerm {
             facts,
             flags: PolicyFlags::new(&app.flags),

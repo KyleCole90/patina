@@ -846,8 +846,16 @@ pub(crate) async fn update_entry(
         .get("discussion_entry[message]")
         .or_else(|| call.params.get("message"));
     if let Some(m) = new_msg {
-        // Conservative CanvasSanitize / process_incoming_html_content check
-        if m.contains(['<', '>', '&', '@']) || m.len() > 65_535 {
+        let req_host = call
+            .origin
+            .split("://")
+            .nth(1)
+            .unwrap_or("")
+            .split(':')
+            .next()
+            .unwrap_or("");
+        // Conservative CanvasSanitize / process_incoming_html_content / mentions check
+        if m.contains('@') || !super::topics::safe_topic_message_html(m, req_host) {
             return Err(Fallback("discussion_entry#update html sanitize or mentions"));
         }
     }

@@ -55,6 +55,7 @@ fn topic_args_from_params(call: &Call, ctx: ContextKind) -> TopicArgs {
         include_root_topic_fields: false,
         batch_mode: true,
         no_avatar_fallback: call.params.boolean("no_avatar_fallback"),
+        no_verifiers: call.params.boolean("no_verifiers"),
     }
 }
 
@@ -66,13 +67,30 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
     if call.params.has("root_discussion_topic_id") {
         return Err(Fallback("discussion_topics#index child_topic redirect"));
     }
-    if call
-        .params
-        .get("search_term")
-        .is_some_and(|s| !s.is_empty())
-    {
-        return Err(Fallback("discussion_topics#index search_term"));
-    }
+    let search_pattern = if let Some(term) = call.params.get("search_term") {
+        if term.trim().is_empty() {
+            None
+        } else if term.chars().count() < 2 {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "errors": [{
+                        "field": "search_term",
+                        "code": "invalid",
+                        "message": "2 or more characters is required"
+                    }]
+                }),
+            )));
+        } else {
+            let esc = term
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            Some(format!("%{esc}%"))
+        }
+    } else {
+        None
+    };
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let ctx = match resolve_context(&call, &ctx_param).await? {
         Ok(c) => c,
@@ -105,9 +123,10 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
             };
             let rk = context_can(p, &ctx, u, read_right);
             let cm = context_can(p, &ctx, u, "moderate_forum");
-            let skip_sec = SKIP_SECTION_PERMS
-                .iter()
-                .any(|r| context_can(p, &ctx, u, r));
+            let skip_sec = matches!(ctx, ResolvedContext::Course(_))
+                && SKIP_SECTION_PERMS
+                    .iter()
+                    .any(|r| context_can(p, &ctx, u, r));
             let cma = context_can(p, &ctx, u, "manage") || context_can(p, &ctx, u, "read_as_admin");
             (cr, rk, cm, skip_sec, cma)
         })
@@ -159,14 +178,16 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
         None
     };
 
-    // Blueprint child course restrictions when `moderate_forum`
-    if can_moderate {
+    // Blueprint master/child course restrictions when `moderate_forum`
+    let bp_status = if can_moderate {
         if let ResolvedContext::Course(c) = &ctx {
-            if ddb::course_is_blueprint_child(pool, c.id).await? {
-                return Err(Fallback("discussion_topics#index master_course_status"));
-            }
+            canvas_db::page_env_store::course_blueprint_status(pool, c.id).await?
+        } else {
+            canvas_db::page_env_store::BlueprintStatus::None
         }
-    }
+    } else {
+        canvas_db::page_env_store::BlueprintStatus::None
+    };
 
     // ScopedToUser & ScopedToSections
     let mut restrict_to_ids: Option<Vec<i64>> = None;
@@ -256,6 +277,7 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
             restrict_to_ids: restrict_to_ids.as_deref(),
             restrict_sections_for_user,
             group_course_visible_root_ids: group_course_visible_root_ids.as_deref(),
+            search_pattern: search_pattern.as_deref(),
             limit: pre_page.per_page,
             offset: page_offset(&pre_page),
         },
@@ -300,14 +322,80 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
         )
         .await?;
 
-        if exclude_cm_locked && !drows.topics_with_module_tags.is_empty() {
-            return Err(Fallback("exclude_context_module_locked_topics with module tags"));
-        }
-
         let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
         let mut dperm = DiscPerm::load(&call, &gs, &cw, &fs).await?;
         let enc_key = encryption_key(&call)?;
         let jwt_key = jwt_encryption_key()?;
+
+        let mut mc_data_by_topic: HashMap<i64, Map<String, Value>> = HashMap::new();
+        match bp_status {
+            canvas_db::page_env_store::BlueprintStatus::Master => {
+                if let ResolvedContext::Course(c) = &ctx {
+                    if let Some(tpl) = ddb::find_full_master_template(pool, c.id).await? {
+                        let tags: HashMap<i64, Option<String>> =
+                            ddb::master_content_tag_restrictions_by_content(
+                                pool,
+                                tpl.id,
+                                "DiscussionTopic",
+                                &topic_ids,
+                            )
+                            .await?
+                            .into_iter()
+                            .collect();
+                        for &tid in &topic_ids {
+                            let raw = tags.get(&tid).and_then(|o| o.as_deref());
+                            let restrictions = super::edit_page::parse_mc_restrictions(raw);
+                            let is_restricted =
+                                restrictions.values().any(|v| v.as_bool() == Some(true));
+                            let mut m = Map::new();
+                            m.insert("is_master_course_master_content".into(), json!(true));
+                            m.insert("restricted_by_master_course".into(), json!(is_restricted));
+                            if is_restricted {
+                                m.insert(
+                                    "master_course_restrictions".into(),
+                                    Value::Object(restrictions),
+                                );
+                            }
+                            mc_data_by_topic.insert(tid, m);
+                        }
+                    }
+                }
+            }
+            canvas_db::page_env_store::BlueprintStatus::Child => {
+                let mig_ids: HashMap<i64, String> = ddb::topic_migration_ids(pool, &topic_ids)
+                    .await?
+                    .into_iter()
+                    .filter_map(|(tid, m)| m.filter(|s| s.starts_with("mc_")).map(|s| (tid, s)))
+                    .collect();
+                let mids: Vec<String> = mig_ids.values().cloned().collect();
+                let tags: HashMap<String, Option<String>> =
+                    ddb::child_content_restrictions_by_migration_ids(pool, &mids)
+                        .await?
+                        .into_iter()
+                        .collect();
+                for (tid, mid) in mig_ids {
+                    let raw = tags.get(&mid).and_then(|o| o.as_deref());
+                    let restrictions = super::edit_page::parse_mc_restrictions(raw);
+                    let all_locked =
+                        restrictions.get("all").and_then(Value::as_bool) == Some(true);
+                    let is_restricted = all_locked
+                        || ["content", "settings", "state", "availability_dates"]
+                            .iter()
+                            .any(|k| restrictions.get(*k).and_then(Value::as_bool) == Some(true));
+                    let mut m = Map::new();
+                    m.insert("is_master_course_child_content".into(), json!(true));
+                    m.insert("restricted_by_master_course".into(), json!(is_restricted));
+                    if is_restricted {
+                        m.insert(
+                            "master_course_restrictions".into(),
+                            Value::Object(restrictions),
+                        );
+                    }
+                    mc_data_by_topic.insert(tid, m);
+                }
+            }
+            canvas_db::page_env_store::BlueprintStatus::None => {}
+        }
 
         out = dperm
             .ask(|p| -> Result<Vec<Value>, Fallback> {
@@ -320,6 +408,31 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
                 };
                 let mut res = Vec::with_capacity(topic_ids.len());
                 for &tid in &topic_ids {
+                    if exclude_cm_locked {
+                        if let Some(t) = drows.topics.get(&tid) {
+                            if t.context_type == "Course"
+                                && drows.topics_with_module_tags.contains(&tid)
+                            {
+                                match p.item_locked_by_module(
+                                    &p.facts.wiki.module_locks,
+                                    "DiscussionTopic",
+                                    tid,
+                                    Some(UserId(me)),
+                                    true,
+                                ) {
+                                    canvas_policy::module_lock::ModuleLockOutcome::Unlocked => {}
+                                    canvas_policy::module_lock::ModuleLockOutcome::Locked(_) => {
+                                        continue;
+                                    }
+                                    canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
+                                        return Err(Fallback(
+                                            "exclude_context_module_locked_topics needs eval",
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if has_state("locked") || has_state("unlocked") {
                         let is_locked = dv.topic_lock_info(tid, false)?.is_some();
                         if has_state("unlocked") && is_locked {
@@ -333,7 +446,12 @@ pub(crate) async fn index(call: Call, ctx_param: ContextParam, lang: Option<Stri
                     if !p.grants(dt, Some(UserId(me)), "read") {
                         continue;
                     }
-                    let obj = dv.discussion_topic_api_json(tid, &targs)?;
+                    let mut obj = dv.discussion_topic_api_json(tid, &targs)?;
+                    if let Some(mc) = mc_data_by_topic.get(&tid) {
+                        for (k, val) in mc {
+                            obj.insert(k.clone(), val.clone());
+                        }
+                    }
                     res.push(Value::Object(obj));
                 }
                 Ok(res)
@@ -470,7 +588,7 @@ pub(crate) async fn create(
         &FilesScope::default(),
     )
     .await?;
-    let (ctx_read, can_moderate, can_create_forum, can_read_as_admin, can_manage_content, can_create_ann) =
+    let (ctx_read, can_moderate, can_create_forum, can_read_as_admin, can_manage_content, can_create_ann, can_manage) =
         perm.ask(|p| {
             let u = Some(UserId(me));
             let cr = context_can(p, &ctx, u, "read");
@@ -484,7 +602,8 @@ pub(crate) async fn create(
                 }
                 ResolvedContext::Group(_) => cf,
             };
-            (cr, cm, cf, rad, cmc, ca)
+            let mg = context_can(p, &ctx, u, "manage");
+            (cr, cm, cf, rad, cmc, ca, mg)
         })
         .await?;
     if !ctx_read {
@@ -495,10 +614,6 @@ pub(crate) async fn create(
     if call.params.has("assignment")
         || call.params.has("attachment")
         || call.params.has("group_category_id")
-        || call.params.has("specific_sections")
-        || call.params.has("position_after")
-        || call.params.has("position_at")
-        || call.params.get("anonymous_state").is_some_and(|s| !s.is_empty())
     {
         return Err(Fallback("discussion_topic#create complex params"));
     }
@@ -613,6 +728,40 @@ pub(crate) async fn create(
     };
 
     let mut errors = Map::new();
+    let anonymous_state: Option<String> = {
+        let raw = if !react_disc {
+            None
+        } else {
+            call.params
+                .get("anonymous_state")
+                .filter(|s| matches!(*s, "full_anonymity" | "partial_anonymity"))
+                .map(str::to_string)
+        };
+        if raw.is_some() {
+            if is_group {
+                errors.insert(
+                    "anonymous_state".into(),
+                    json!("Group discussions cannot be anonymous."),
+                );
+            }
+            if !is_group
+                && !course_settings
+                    .as_ref()
+                    .is_some_and(|cs| cs.truthy("allow_student_anonymous_discussion_topics"))
+                && !can_manage
+            {
+                errors.insert(
+                    "anonymous_state".into(),
+                    json!("You are not able to create an anonymous discussion"),
+                );
+            }
+        }
+        raw
+    };
+
+    let (is_section_specific, section_ids) =
+        parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors).await?;
+
     let sort_order = match call.params.get("sort_order") {
         None => "desc",
         Some(so @ ("asc" | "desc")) => so,
@@ -624,9 +773,6 @@ pub(crate) async fn create(
     let sort_order_locked = call.params.boolean("sort_order_locked");
     let expanded = call.params.boolean("expanded");
     let expanded_locked = call.params.boolean("expanded_locked");
-    if expanded_locked && !expanded {
-        return Err(Fallback("discussion_topic#create expanded_locked validation"));
-    }
 
     let delayed_post_at = if !is_group && call.params.has("delayed_post_at") {
         parse_optional_dt(call.params.get("delayed_post_at"))?
@@ -717,6 +863,34 @@ pub(crate) async fn create(
             .render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
     }
 
+    // ActiveRecord model validations (run on `@topic.update` after `@errors` check)
+    let mut model_errors = Map::new();
+    if expanded_locked && !expanded {
+        model_errors.insert(
+            "expanded_locked".into(),
+            json!([{
+                "attribute": "expanded_locked",
+                "message": "Cannot lock a collapsed discussion",
+                "type": "Cannot lock a collapsed discussion"
+            }]),
+        );
+    }
+    if is_section_specific && section_ids.is_empty() {
+        model_errors.insert(
+            "is_section_specific".into(),
+            json!([{
+                "attribute": "is_section_specific",
+                "message": "Section specific topics must have sections",
+                "type": "Section specific topics must have sections"
+            }]),
+        );
+    }
+    if !model_errors.is_empty() {
+        return Ok(call
+            .enc
+            .render(StatusCode::BAD_REQUEST, json!({ "errors": model_errors })));
+    }
+
     // Active (non-delayed) newly created topics trigger broadcasts + stream items
     if workflow_state == "active" {
         return Err(Fallback("discussion_topic#create active broadcasts/streams"));
@@ -760,10 +934,17 @@ pub(crate) async fn create(
             sort_order_locked,
             expanded,
             expanded_locked,
+            anonymous_state: anonymous_state.as_deref(),
+            is_section_specific,
+            section_ids: &section_ids,
             now,
         },
     )
     .await?;
+
+    if can_moderate {
+        apply_positioning_params(&call, pool, &ctx, new_id, now).await?;
+    }
 
     if let Some(run_at) = delayed_post_at {
         enqueue_delayed_post_job(pool, new_id, run_at, now).await?;
@@ -818,9 +999,7 @@ pub(crate) async fn update(
         return Ok(unauthorized(&call));
     }
     if !can_update && topic.root_topic_id.is_none() && !call.params.has("assignment") {
-        if !call.params.has("anonymous_state") && !call.params.has("specific_sections") {
-            return Ok(unauthorized(&call));
-        }
+        return Ok(unauthorized(&call));
     }
 
     // Complex features stay on Rails
@@ -832,11 +1011,6 @@ pub(crate) async fn update(
         || topic.group_category_id.is_some()
         || topic.root_topic_id.is_some()
         || call.params.has("group_category_id")
-        || call.params.has("specific_sections")
-        || call.params.has("anonymous_state")
-        || topic.anonymous()
-        || call.params.has("position_after")
-        || call.params.has("position_at")
     {
         return Err(Fallback("discussion_topic#update complex params"));
     }
@@ -958,6 +1132,48 @@ pub(crate) async fn update(
 
     let mut errors = Map::new();
 
+    // `anonymous_state` update (`discussion_topics_controller.rb:1406-1415, 1483-1490`)
+    let new_anonymous_state: Option<String> = if call.params.has("anonymous_state") {
+        let req_anon = match call.params.get("anonymous_state") {
+            None | Some("") => None,
+            Some(s @ ("full_anonymity" | "partial_anonymity")) => Some(s.to_string()),
+            Some(_) => return Err(Fallback("discussion_topic#update invalid anonymous_state")),
+        };
+        if req_anon.is_some() && is_group {
+            errors.insert(
+                "anonymous_state".into(),
+                json!("Group discussions cannot be anonymous."),
+            );
+        }
+        if req_anon != topic.anonymous_state {
+            let sub_cnt = ddb::subentry_counts_by_topic(pool, &[topic.id])
+                .await?
+                .into_iter()
+                .next()
+                .map(|(_, c)| c)
+                .unwrap_or(0);
+            if sub_cnt > 0 {
+                errors.insert(
+                    "anonymous_state".into(),
+                    json!({ "message": "Anonymity settings are locked due to a posted reply" }),
+                );
+            }
+        }
+        req_anon
+    } else {
+        topic.anonymous_state.clone()
+    };
+
+    // `specific_sections` update (`discussion_topics_controller.rb:1348-1387, 1491, 1527-1528`)
+    let (new_is_section_specific, replace_sections, new_section_ids) =
+        if call.params.has("specific_sections") {
+            let (is_spec, sids) =
+                parse_and_validate_specific_sections(&call, pool, &ctx, me, &mut errors).await?;
+            (is_spec, true, sids)
+        } else {
+            (topic.is_section_specific, false, vec![])
+        };
+
     // Title
     let new_title: String = if let Some(rt) = call.params.get("title") {
         if rt.chars().count() > 255 {
@@ -1033,9 +1249,6 @@ pub(crate) async fn update(
     } else {
         topic.expanded_locked
     };
-    if new_expanded_locked && !new_expanded {
-        return Err(Fallback("discussion_topic#update expanded_locked validation"));
-    }
 
     // Podcast / rating / require_initial_post
     let mut new_podcast_has_student = topic.podcast_has_student_posts;
@@ -1227,6 +1440,34 @@ pub(crate) async fn update(
             .render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
     }
 
+    // ActiveRecord model validations (run on `@topic.update`)
+    let mut model_errors = Map::new();
+    if new_expanded_locked && !new_expanded {
+        model_errors.insert(
+            "expanded_locked".into(),
+            json!([{
+                "attribute": "expanded_locked",
+                "message": "Cannot lock a collapsed discussion",
+                "type": "Cannot lock a collapsed discussion"
+            }]),
+        );
+    }
+    if new_is_section_specific && replace_sections && new_section_ids.is_empty() {
+        model_errors.insert(
+            "is_section_specific".into(),
+            json!([{
+                "attribute": "is_section_specific",
+                "message": "Section specific topics must have sections",
+                "type": "Section specific topics must have sections"
+            }]),
+        );
+    }
+    if !model_errors.is_empty() {
+        return Ok(call
+            .enc
+            .render(StatusCode::BAD_REQUEST, json!({ "errors": model_errors })));
+    }
+
     // Check broadcast & stream triggers before writing!
     let check_state = if is_ann { "post_delayed" } else { "unpublished" };
     let became_active = topic.workflow_state == check_state && new_ws == "active";
@@ -1306,10 +1547,18 @@ pub(crate) async fn update(
             sort_order_locked: new_sort_order_locked,
             expanded: new_expanded,
             expanded_locked: new_expanded_locked,
+            anonymous_state: new_anonymous_state.as_deref(),
+            is_section_specific: new_is_section_specific,
+            replace_sections,
+            section_ids: &new_section_ids,
             now,
         },
     )
     .await?;
+
+    if can_moderate {
+        apply_positioning_params(&call, pool, &ctx, topic.id, now).await?;
+    }
 
     if delayed_changed {
         if let Some(run_at) = new_delayed_post_at {
@@ -1432,7 +1681,7 @@ fn is_midnight_utc(dt: chrono::NaiveDateTime) -> bool {
     dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0
 }
 
-fn safe_topic_message_html(s: &str, req_host: &str) -> bool {
+pub(crate) fn safe_topic_message_html(s: &str, req_host: &str) -> bool {
     if s.len() > 65_535 {
         return false;
     }
@@ -1656,12 +1905,13 @@ pub(crate) async fn duplicate(
         ..CourseworkScope::default()
     };
     let mut perm = DiscPerm::load(&call, &base_scope, &cw, &FilesScope::default()).await?;
-    let (can_read, can_dup) = perm
+    let (can_read, can_dup, can_moderate) = perm
         .ask(|p| {
             let dt = &p.facts.coursework.discussion_topics[&topic.id];
             (
                 p.grants(dt, Some(UserId(me)), "read"),
                 p.grants(dt, Some(UserId(me)), "duplicate"),
+                context_can(p, &ctx, Some(UserId(me)), "moderate_forum"),
             )
         })
         .await?;
@@ -1678,8 +1928,269 @@ pub(crate) async fn duplicate(
         return Ok(unauthorized(&call));
     }
 
-    // Duplication copies assignments/checkpoints/sections/child topics/positions and runs callbacks.
-    Err(Fallback("discussion_topic#duplicate model duplication"))
+    if topic.assignment_id.is_some()
+        || topic.group_category_id.is_some()
+        || !can_moderate
+    {
+        return Err(Fallback("discussion_topic#duplicate model duplication"));
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let copy_title = compute_copy_title(
+        pool,
+        ctx.context_type(),
+        ctx.id(),
+        topic.title.as_deref().unwrap_or(""),
+    )
+    .await?;
+    let initial_pos = if topic.pinned {
+        Some(ddb::max_any_topic_position(pool, ctx.context_type(), ctx.id()).await? + 1)
+    } else {
+        None
+    };
+
+    let new_id = ddb::duplicate_discussion_topic(
+        pool,
+        &topic,
+        &copy_title,
+        me,
+        "unpublished",
+        initial_pos,
+        now,
+    )
+    .await?;
+
+    let is_course = matches!(ctx, ResolvedContext::Course(_));
+    let targs = TopicArgs {
+        context: Some(ctx.kind()),
+        include_assignment: true,
+        override_dates: true,
+        include_sections: true,
+        batch_mode: false,
+        ..TopicArgs::default()
+    };
+    let drows = DiscussionRows::load(
+        pool,
+        &DiscussionNeed {
+            course: match ctx.kind() {
+                ContextKind::Course(id) => Some(id),
+                _ => None,
+            },
+            group: match ctx.kind() {
+                ContextKind::Group(id) => Some(id),
+                _ => None,
+            },
+            topics: vec![new_id],
+            viewer: Some(me),
+            include_assignment: true,
+            include_sections: is_course,
+            batch_mode: false,
+            include_context_enrollment_feed_code: true,
+            ..DiscussionNeed::default()
+        },
+        call.ctx.domain_root_account.id,
+        now,
+    )
+    .await?;
+    let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut rperm = DiscPerm::load(&call, &gs, &cw, &fs).await?;
+    let enc_key = encryption_key(&call)?;
+    let jwt_key = jwt_encryption_key()?;
+    let mut obj = rperm
+        .ask(|p| -> Result<Map<String, Value>, Fallback> {
+            let v = view(&call, p, &drows.base);
+            let dv = DiscussionView {
+                view: &v,
+                rows: &drows,
+                encryption_key: enc_key,
+                jwt_key,
+            };
+            Ok(dv.discussion_topic_api_json(new_id, &targs)?)
+        })
+        .await??;
+
+    if topic.pinned {
+        let target_pos = topic.position.unwrap_or(0) + 1;
+        ddb::insert_topic_at_position(pool, ctx.context_type(), ctx.id(), new_id, target_pos, now)
+            .await?;
+        let positions = ddb::pinned_topic_positions(pool, ctx.context_type(), ctx.id()).await?;
+        let mut pos_map = Map::new();
+        for (tid, pos) in positions {
+            pos_map.insert(tid.to_string(), json!(pos));
+        }
+        obj.insert("new_positions".into(), Value::Object(pos_map));
+    }
+
+    Ok(call.json(Value::Object(obj)))
+}
+
+async fn parse_and_validate_specific_sections(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    me: i64,
+    errors: &mut Map<String, Value>,
+) -> Result<(bool, Vec<i64>), Fallback> {
+    if !call.params.has("specific_sections") {
+        return Ok((false, vec![]));
+    }
+    if call.params.get("specific_sections") == Some("all") {
+        return Ok((false, vec![]));
+    }
+    let mut raw_ids: Vec<String> = Vec::new();
+    let arr = call.params.array("specific_sections");
+    if !arr.is_empty() {
+        for v in arr {
+            for part in v.split(',') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    raw_ids.push(p.to_string());
+                }
+            }
+        }
+    } else if let Some(s) = call.params.get("specific_sections") {
+        for part in s.split(',') {
+            let p = part.trim();
+            if !p.is_empty() {
+                raw_ids.push(p.to_string());
+            }
+        }
+    }
+    let mut parsed: Vec<i64> = Vec::with_capacity(raw_ids.len());
+    for raw in &raw_ids {
+        let sid = parse_local_id(raw, "specific_sections id")?;
+        parsed.push(sid);
+    }
+    parsed.sort_unstable();
+    parsed.dedup();
+
+    if !parsed.is_empty() {
+        let found = ddb::existing_course_section_ids(pool, &parsed).await?;
+        if found.len() != parsed.len() {
+            return Err(Fallback("discussion_topic specific_sections missing"));
+        }
+    }
+
+    if let ResolvedContext::Course(c) = ctx {
+        let active_in_course = ddb::course_active_section_ids(pool, c.id, &parsed).await?;
+        let invalid: Vec<i64> = match ddb::course_visible_section_ids(pool, c.id, me).await? {
+            None => vec![],
+            Some(vis) => active_in_course
+                .into_iter()
+                .filter(|sid| !vis.contains(sid))
+                .collect(),
+        };
+        if !invalid.is_empty() {
+            let list = invalid
+                .iter()
+                .map(|id| id.to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            errors.insert(
+                "specific_sections".into(),
+                json!(format!(
+                    "You do not have permissions to modify discussion for section(s) {list}"
+                )),
+            );
+        }
+    }
+
+    Ok((true, parsed))
+}
+
+async fn apply_positioning_params(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    ctx: &ResolvedContext,
+    topic_id: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    if let Some(after_raw) = call.params.get("position_after").filter(|s| !s.is_empty()) {
+        let other_id = parse_local_id(after_raw, "position_after")?;
+        let Some(other_pos) =
+            ddb::find_active_topic_position(pool, ctx.context_type(), ctx.id(), other_id).await?
+        else {
+            return Err(Fallback("discussion_topic position_after not found"));
+        };
+        let target = other_pos.unwrap_or(1);
+        ddb::insert_topic_at_position(pool, ctx.context_type(), ctx.id(), topic_id, target, now)
+            .await?;
+    }
+    if let Some(at_raw) = call.params.get("position_at").filter(|s| !s.is_empty()) {
+        let target: i32 = at_raw.parse().unwrap_or(0);
+        ddb::insert_topic_at_position(pool, ctx.context_type(), ctx.id(), topic_id, target, now)
+            .await?;
+    }
+    Ok(())
+}
+
+/// `DuplicatingObjects#get_copy_title(topic, "Copy", title)`.
+async fn compute_copy_title(
+    pool: &canvas_db::PgPool,
+    context_type: &str,
+    context_id: i64,
+    entity_title: &str,
+) -> Result<String, Fallback> {
+    let normalize = |s: &str| s.replace(' ', "-").to_lowercase();
+    let copy_suffix = "Copy";
+    let norm_title = normalize(entity_title);
+    let norm_suffix = "copy";
+
+    let (is_multiple_copy, possible_num) = if let Some(idx) = norm_title.rfind("copy-") {
+        let after = &norm_title[idx + 5..];
+        if after.bytes().all(|b| b.is_ascii_digit()) {
+            let num = if after.is_empty() {
+                None
+            } else {
+                after.parse::<u64>().ok()
+            };
+            (true, num)
+        } else {
+            (false, None)
+        }
+    } else {
+        (false, None)
+    };
+
+    let (potential_title, mut num_to_try) = if norm_title.ends_with(norm_suffix) || is_multiple_copy {
+        let next = possible_num.map(|n| n + 1).unwrap_or(2);
+        (entity_title.to_string(), next)
+    } else {
+        (format!("{entity_title} {copy_suffix}"), 2)
+    };
+
+    let title_base = if is_multiple_copy {
+        potential_title
+            .trim_end_matches(|c: char| c.is_ascii_digit())
+            .to_string()
+    } else {
+        format!("{potential_title} ")
+    };
+    let search_term = if title_base.is_empty() {
+        String::new()
+    } else {
+        let mut chars = title_base.chars();
+        chars.next_back();
+        chars.as_str().to_string()
+    };
+
+    let existing: std::collections::HashSet<String> =
+        ddb::topic_titles_starting_with(pool, context_type, context_id, &search_term)
+            .await?
+            .into_iter()
+            .map(|t| normalize(&t))
+            .collect();
+
+    if !existing.contains(&normalize(&potential_title)) {
+        return Ok(potential_title);
+    }
+    loop {
+        let attempt = format!("{title_base}{num_to_try}");
+        num_to_try += 1;
+        if !existing.contains(&normalize(&attempt)) {
+            return Ok(attempt);
+        }
+    }
 }
 
 /// `DiscussionTopicsController#reorder` (`POST /api/v1/{courses,groups}/:id/discussion_topics/reorder`).

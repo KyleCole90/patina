@@ -447,6 +447,7 @@ async fn course_topics_index_inner(req: Req, raw_course: String) -> Result<Respo
             restrict_to_ids: restrict_to_ids.as_deref(),
             restrict_sections_for_user: (!can_see_all && !full_obs).then_some(me),
             group_course_visible_root_ids: None,
+            search_pattern: None,
             limit: 1,
             offset: 0,
         },
@@ -725,15 +726,18 @@ async fn course_topic_show_inner(
         return Err(Fallback("discussion_topics#show deleted topic redirect"));
     }
     if topic.is_section_specific || topic.only_visible_to_overrides {
+        // `visible_for?` also restricts section-limited instructors; not modeled.
         return Err(Fallback("discussion_topics#show section/override visibility"));
     }
-    if ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
-        // Module lock / `context_module_action(:read)` progression update
-        return Err(Fallback("discussion_topics#show module item lock/progression"));
+    if ctx.can("participate_as_student")
+        && ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await?
+    {
+        // `context_module_action(:read)` -> `ContextModule#update_for` writes progressions
+        return Err(Fallback("discussion_topics#show student module progression"));
     }
 
     let fenv = flag_env(&req, &shell);
-    let facts = load_course_disc_policy(
+    let mut facts = load_course_disc_policy(
         &req,
         &shell,
         course_id,
@@ -741,26 +745,87 @@ async fn course_topic_show_inner(
         &topic.assignment_id.into_iter().collect::<Vec<_>>(),
     )
     .await?;
+    if topic.could_be_locked || topic.root_topic_id.is_some() {
+        let mut items: Vec<(&str, i64)> = vec![("DiscussionTopic", topic.id)];
+        if let Some(rt) = topic.root_topic_id {
+            items.push(("DiscussionTopic", rt));
+        }
+        facts.wiki.module_locks = canvas_policy::module_lock::load_module_locks(
+            pool,
+            &items,
+            &[UserId(me)],
+        )
+        .await?;
+    }
     let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
-    let (can_read, can_update_topic, can_attach_topic, can_update_asg, can_manage_rubrics, can_reply) =
-        pflags
-            .settle(&fenv, |features| {
-                let p = Policy::new(&facts, features, now);
-                let u = Some(UserId(me));
-                let dt = &facts.coursework.discussion_topics[&topic.id];
-                let asg = topic
-                    .assignment_id
-                    .and_then(|aid| facts.coursework.assignments.get(&aid));
-                (
-                    p.grants(dt, u, "read"),
-                    p.grants(dt, u, "update"),
-                    p.grants(dt, u, "attach"),
-                    asg.is_some_and(|a| p.grants(a, u, "update")),
-                    asg.is_some_and(|a| p.grants(a, u, "update")),
-                    p.grants(dt, u, "reply"),
+    let (
+        can_read,
+        can_update_topic,
+        can_attach_topic,
+        can_update_asg,
+        can_manage_rubrics,
+        can_reply,
+        module_lock_outcome,
+    ) = pflags
+        .settle(&fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            let u = Some(UserId(me));
+            let dt = &facts.coursework.discussion_topics[&topic.id];
+            let asg = topic
+                .assignment_id
+                .and_then(|aid| facts.coursework.assignments.get(&aid));
+            let mod_lock = if topic.could_be_locked {
+                p.item_locked_by_module(
+                    &facts.wiki.module_locks,
+                    "DiscussionTopic",
+                    topic.id,
+                    u,
+                    true,
                 )
-            })
-            .await?;
+            } else {
+                canvas_policy::module_lock::ModuleLockOutcome::Unlocked
+            };
+            let mod_lock = match (mod_lock, topic.root_topic_id) {
+                (canvas_policy::module_lock::ModuleLockOutcome::Unlocked, Some(rt)) => p
+                    .item_locked_by_module(
+                        &facts.wiki.module_locks,
+                        "DiscussionTopic",
+                        rt,
+                        u,
+                        true,
+                    ),
+                (other, _) => other,
+            };
+            (
+                p.grants(dt, u, "read"),
+                p.grants(dt, u, "update"),
+                p.grants(dt, u, "attach"),
+                asg.is_some_and(|a| p.grants(a, u, "update")),
+                asg.is_some_and(|a| p.grants(a, u, "update")),
+                p.grants(dt, u, "reply"),
+                mod_lock,
+            )
+        })
+        .await?;
+    let locked_by_module = match module_lock_outcome {
+        canvas_policy::module_lock::ModuleLockOutcome::Unlocked => false,
+        canvas_policy::module_lock::ModuleLockOutcome::Locked(_) => true,
+        canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
+            return Err(Fallback("discussion_topics#show module lock needs eval"));
+        }
+    };
+    let preferred_mod_item_id = req
+        .params
+        .get("module_item_id")
+        .and_then(|s| s.parse::<i64>().ok());
+    let sequence_tag = ddb::find_topic_module_tag(
+        pool,
+        topic.id,
+        topic.root_topic_id,
+        topic.assignment_id,
+        preferred_mod_item_id,
+    )
+    .await?;
 
     // Group discussion redirect check (`DiscussionTopicsController#show` lines 849-857).
     // Runs before the unauthorized redirect in Rails, and redirects non-updaters
@@ -821,10 +886,11 @@ async fn course_topic_show_inner(
         && (topic.effective_delayed_post_at().is_some_and(|t| t > now)
             || topic.lock_at.is_some_and(|t| t < now));
     // `low_level_locked_for?` sets `can_view: true` for `lock_at < now` and `locked?`,
-    // only omitting `can_view` when `unlock_at`/`delayed_post_at > now`.
-    let locked_blocks_read_state = !ctx.can("read_as_admin")
-        && !course_paces
-        && topic.effective_delayed_post_at().is_some_and(|t| t > now);
+    // only omitting `can_view` when `unlock_at`/`delayed_post_at > now` or module-locked.
+    let locked_blocks_read_state = locked_by_module
+        || (!ctx.can("read_as_admin")
+            && !course_paces
+            && topic.effective_delayed_post_at().is_some_and(|t| t > now));
 
     let course_target = Target::load(&fenv, ContextRef::Course(course_id))
         .await?
@@ -846,8 +912,17 @@ async fn course_topic_show_inner(
     let lti_ap_disc = fenv
         .feature_enabled(&root_target, "lti_asset_processor_discussions")
         .await?;
-    if lti_ap_disc && topic.assignment_id.is_some() && can_reply && ctx.can("participate_as_student") {
-        return Err(Fallback("discussion_topics#show lti_asset_processor_discussions"));
+    let mut eula_launch_urls_empty = false;
+    if let Some(aid) = topic.assignment_id {
+        if lti_ap_disc && can_reply && ctx.can("participate_as_student") {
+            let lti_ap = fenv
+                .feature_enabled(&root_target, "lti_asset_processor")
+                .await?;
+            if lti_ap && ddb::assignment_has_lti_asset_processors(pool, aid).await? {
+                return Err(Fallback("discussion_topics#show lti_asset_processor_discussions"));
+            }
+            eula_launch_urls_empty = true;
+        }
     }
 
     let unfiled_folder_id = canvas_db::files_store::get_or_create_unfiled_folder(
@@ -1016,6 +1091,17 @@ async fn course_topic_show_inner(
         env.insert("discussions_deep_link".into(), dl);
     }
 
+    if let Some((asset_type, asset_id)) = sequence_tag {
+        env.insert(
+            "SEQUENCE".into(),
+            json!({
+                "ASSET_TYPE": if asset_type == "Assignment" { "Assignment" } else { "Discussion" },
+                "ASSET_ID": asset_id,
+                "COURSE_ID": course_id,
+            }),
+        );
+    }
+
     // SpeedGrader URL template if graded discussion
     let asg_meta = match topic.assignment_id {
         Some(aid) => ddb::topic_assignment_meta(pool, aid).await?,
@@ -1176,6 +1262,9 @@ async fn course_topic_show_inner(
     env.insert("restore_discussion_entry".into(), json!(restore_entry));
     env.insert("enhanced_rubrics_enabled".into(), json!(enhanced_rubrics));
     env.insert("PERMISSIONS".into(), json!({ "manage_rubrics": can_manage_rubrics }));
+    if eula_launch_urls_empty {
+        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
+    }
 
     insert_conditional_release_js_env(
         &mut env,

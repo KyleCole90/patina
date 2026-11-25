@@ -141,6 +141,62 @@ t_group_own = group.discussion_topics.create!(
   user: student1
 )
 
+# Section-specific ungraded topic (tests ungraded_discussion_overrides)
+t_sec = course.discussion_topics.create!(
+  title: "Section A Discussion",
+  message: "<p>Section A only</p>",
+  user: teacher,
+  is_section_specific: true,
+  course_sections: [sec1]
+)
+
+# Module-locked topic (tests module lock_info + exclude_context_module_locked_topics)
+t_mod_locked = course.discussion_topics.create!(
+  title: "Module Locked Topic",
+  message: "<p>Locked by module</p>",
+  user: teacher
+)
+mod_future = course.context_modules.create!(
+  name: "Future Module",
+  workflow_state: "active",
+  unlock_at: now + 7 * 86_400
+)
+mod_future.add_item(type: "discussion_topic", id: t_mod_locked.id)
+
+# Paired topics for update and duplicate parity
+t_upd_rails = course.discussion_topics.create!(
+  title: "Update Parity Topic",
+  message: "<p>Original</p>",
+  user: teacher,
+  workflow_state: "unpublished",
+  anonymous_state: "full_anonymity"
+)
+t_upd_rust = course.discussion_topics.create!(
+  title: "Update Parity Topic",
+  message: "<p>Original</p>",
+  user: teacher,
+  workflow_state: "unpublished",
+  anonymous_state: "full_anonymity"
+)
+t_dup_rails = course.discussion_topics.create!(
+  title: "Dup Source Rails",
+  message: "<p>Copy me</p>",
+  user: teacher,
+  workflow_state: "unpublished",
+  anonymous_state: "full_anonymity",
+  is_section_specific: true,
+  course_sections: [sec1]
+)
+t_dup_rust = course.discussion_topics.create!(
+  title: "Dup Source Rust",
+  message: "<p>Copy me</p>",
+  user: teacher,
+  workflow_state: "unpublished",
+  anonymous_state: "full_anonymity",
+  is_section_specific: true,
+  course_sections: [sec1]
+)
+
 # Announcements
 a_gen = course.announcements.create!(
   title: "General Announcement",
@@ -226,7 +282,29 @@ a_qscan_rust = feat_course.announcements.create!(title: "QScan Ann U", message: 
 # Backdate course.updated_at so touch_context on destroy is observable
 Course.where(id: course.id).update_all(updated_at: now - 86_400)
 
+# api_user_content file links: own-course file vs another course's file
+require "rack/test"
+def make_file(ctx, name)
+  tf = Tempfile.new([name, ".txt"]); tf.write("x"); tf.rewind
+  att = ctx.attachments.new(filename: "#{name}.txt", display_name: "#{name}.txt", content_type: "text/plain")
+  att.uploaded_data = Rack::Test::UploadedFile.new(tf.path, "text/plain")
+  att.save!
+  att
+end
+other_course = Course.create!(name: "Other 101", account: root, workflow_state: "available")
+own_file = make_file(course, "own")
+other_file = make_file(other_course, "other")
+t_file_own = course.discussion_topics.create!(title: "File Own", user: teacher,
+  message: "<p><img src=\"/courses/#{course.id}/files/#{own_file.id}/preview\"></p>")
+t_file_other = course.discussion_topics.create!(title: "File Other", user: teacher,
+  message: "<p><img src=\"/courses/#{course.id}/files/#{other_file.id}/preview\"></p>")
+t_file_other_ctx = course.discussion_topics.create!(title: "File Other Ctx", user: teacher,
+  message: "<p><img src=\"/courses/#{other_course.id}/files/#{other_file.id}/preview\"></p>")
+
 puts JSON.generate(
+  t_file_own: t_file_own.id,
+  t_file_other: t_file_other.id,
+  t_file_other_ctx: t_file_other_ctx.id,
   now: now.iso8601,
   root_id: root.id,
   course_id: course.id,
@@ -260,6 +338,12 @@ puts JSON.generate(
   t_group_root: t_group_root.id,
   t_group_child: t_group_child.id,
   t_group_own: t_group_own.id,
+  t_sec: t_sec.id,
+  t_mod_locked: t_mod_locked.id,
+  t_upd_rails: t_upd_rails.id,
+  t_upd_rust: t_upd_rust.id,
+  t_dup_rails: t_dup_rails.id,
+  t_dup_rust: t_dup_rust.id,
   e1: e1.id,
   e1_r1: e1_r1.id,
   e2: e2.id,

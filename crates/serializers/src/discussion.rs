@@ -7,7 +7,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use canvas_db::discussions_store::{
     self as ddb, CourseExtraRow, EntryParticipantRow, EntryRow, ExternalFeedRow, GroupRow,
-    RootTopicFieldsRow, SubAssignmentCheckpointRow, TopicParticipantRow, TopicRow,
+    RewriteAttachmentRow, RootTopicFieldsRow, SubAssignmentCheckpointRow, TopicParticipantRow,
+    TopicRow, UngradedOverrideRow,
 };
 use canvas_policy::coursework_facts::CourseworkScope;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -23,7 +24,7 @@ use crate::assignment::{
 use crate::attachment::{
     AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
 };
-use crate::locked_for::{LockInfo, lock_explanation, locked_json};
+use crate::locked_for::{ContextModuleLock, LockInfo, lock_explanation, locked_json};
 use crate::{Json, Need, Rows, Unported, View, opt, time};
 
 /// What a discussion topic / entry serializer batch needs loaded.
@@ -92,8 +93,12 @@ pub struct DiscussionRows {
     pub context_enrollment_uuids: HashMap<i64, String>,
     /// Topics that have active ungraded `assignment_overrides`.
     pub topics_with_ungraded_overrides: HashSet<i64>,
+    /// Active ungraded `assignment_overrides` rows grouped by `discussion_topic_id`.
+    pub ungraded_overrides: HashMap<i64, Vec<UngradedOverrideRow>>,
     /// Topics that have active `context_module` `content_tags`.
     pub topics_with_module_tags: HashSet<i64>,
+    /// Attachments referenced by `/files/<id>` links in topic/entry messages.
+    pub rewrite_attachments: HashMap<i64, RewriteAttachmentRow>,
     pub has_brand_overrides: bool,
 }
 
@@ -278,11 +283,12 @@ impl DiscussionRows {
             .filter(|t| t.assignment_id.is_none() && !t.is_announcement() && t.context_type == "Course")
             .map(|t| t.id)
             .collect();
-        r.topics_with_ungraded_overrides =
-            ddb::topics_with_ungraded_overrides(pool, &ungraded_topic_ids)
-                .await?
-                .into_iter()
-                .collect();
+        for ov in ddb::active_ungraded_overrides_for_topics(pool, &ungraded_topic_ids).await? {
+            if let Some(tid) = ov.discussion_topic_id {
+                r.topics_with_ungraded_overrides.insert(tid);
+                r.ungraded_overrides.entry(tid).or_default().push(ov);
+            }
+        }
         let lockable_topic_ids: Vec<i64> = topics
             .iter()
             .filter(|t| t.could_be_locked)
@@ -292,6 +298,22 @@ impl DiscussionRows {
             .await?
             .into_iter()
             .collect();
+
+        let mut msg_att_ids: Vec<i64> = Vec::new();
+        for t in &topics {
+            if let Some(m) = t.message.as_deref() {
+                extract_file_link_ids(m, &mut msg_att_ids);
+            }
+        }
+        for e in &entries {
+            if let Some(m) = e.message.as_deref() {
+                extract_file_link_ids(m, &mut msg_att_ids);
+            }
+        }
+        let msg_att_ids = uniq(msg_att_ids);
+        if !msg_att_ids.is_empty() {
+            r.rewrite_attachments = ddb::find_attachments_for_rewrite(pool, &msg_att_ids).await?;
+        }
 
         // 7. Viewer-specific rows: topic_participants, entry_participants, groups, observers, enrollment uuid.
         if let Some(vid) = need.viewer {
@@ -409,7 +431,12 @@ impl DiscussionRows {
     ) -> (GroupScope, CourseworkScope, FilesScope) {
         let mut gscope = self.base.policy_scope(viewer, domain_root);
         let (asg_g, asg_cw) = self.assignments.policy_scopes(viewer, domain_root);
-        let fscope = self.attachments.policy_scope(viewer, domain_root);
+        let mut fscope = self.attachments.policy_scope(viewer, domain_root);
+        for att in self.rewrite_attachments.values() {
+            if !fscope.attachments.contains(&att.id) {
+                fscope.attachments.push(att.id);
+            }
+        }
 
         let mut users: BTreeSet<i64> = gscope.users.iter().map(|u| u.0).collect();
         users.extend(asg_g.users.iter().map(|u| u.0));
@@ -511,6 +538,7 @@ pub struct TopicArgs {
     pub include_root_topic_fields: bool,
     pub batch_mode: bool,
     pub no_avatar_fallback: bool,
+    pub no_verifiers: bool,
 }
 
 impl Default for TopicArgs {
@@ -534,6 +562,7 @@ impl Default for TopicArgs {
             include_root_topic_fields: false,
             batch_mode: false,
             no_avatar_fallback: false,
+            no_verifiers: false,
         }
     }
 }
@@ -972,7 +1001,40 @@ impl<'a> DiscussionView<'a> {
             }));
         }
         if t.could_be_locked && self.rows.topics_with_module_tags.contains(&t.id) {
-            return Err(Unported("discussion_topic locked_by_module_item"));
+            if t.context_type == "Course" {
+                match self.view.p.item_locked_by_module(
+                    &self.view.p.facts.wiki.module_locks,
+                    "DiscussionTopic",
+                    t.id,
+                    self.me(),
+                    true,
+                ) {
+                    canvas_policy::module_lock::ModuleLockOutcome::Unlocked => {}
+                    canvas_policy::module_lock::ModuleLockOutcome::Locked(m) => {
+                        return Ok(Some(LockInfo {
+                            asset_string,
+                            unlock_at: None,
+                            lock_at: None,
+                            can_view: None,
+                            context_module: Some(ContextModuleLock {
+                                id: m.id,
+                                name: m.name,
+                                context_type: m.context_type,
+                                context_id: m.context_id,
+                                workflow_state: m.workflow_state,
+                                unlock_at: m.unlock_at,
+                            }),
+                            manually_locked: None,
+                            missing_permission: None,
+                        }));
+                    }
+                    canvas_policy::module_lock::ModuleLockOutcome::NeedsEvaluation => {
+                        return Err(Unported("discussion_topic locked_by_module_item"));
+                    }
+                }
+            } else {
+                return Err(Unported("discussion_topic locked_by_module_item"));
+            }
         }
         if t.locked {
             return Ok(Some(LockInfo {
@@ -1119,10 +1181,17 @@ impl<'a> DiscussionView<'a> {
         json.insert("discussion_subentry_count".into(), subentry_count.into());
 
         // 3. permissions
+        // Precompute lock_info so `permissions.reply` reflects module locks too.
+        let lock_info = self.topic_lock_info(t.id, true)?;
         if !args.skip_permissions {
             let mut perms = Map::new();
             for right in ["attach", "update", "reply", "delete", "manage_assign_to"] {
-                perms.insert(right.into(), self.topic_grants(t.id, right).into());
+                let allowed = if right == "reply" {
+                    self.topic_grants(t.id, right) && lock_info.is_none()
+                } else {
+                    self.topic_grants(t.id, right)
+                };
+                perms.insert(right.into(), allowed.into());
             }
             json.insert("permissions".into(), Value::Object(perms));
         }
@@ -1257,7 +1326,6 @@ impl<'a> DiscussionView<'a> {
         }
 
         // locked_json(fields, topic, user, "topic", check_policies: true, deep_check_if_needed: true)
-        let lock_info = self.topic_lock_info(t.id, true)?;
         let course_id_for_lock = match ctx {
             ContextKind::Course(cid) => Some(cid),
             ContextKind::Group(_) => None,
@@ -1290,7 +1358,13 @@ impl<'a> DiscussionView<'a> {
             } else if args.text_only {
                 safe_html_to_text(t.message.as_deref())?
             } else {
-                disc_api_user_content(t.message.as_deref(), self.rows.has_brand_overrides)?
+                self.disc_api_user_content(
+                    t.message.as_deref(),
+                    ctx,
+                    &t.asset_string(),
+                    args.no_verifiers,
+                    false,
+                )?
             };
             json.insert("message".into(), opt(msg));
         }
@@ -1397,17 +1471,43 @@ impl<'a> DiscussionView<'a> {
         if self.view.viewer.is_none() || t.context_type == "Group" || t.is_announcement() {
             return Ok(Value::Null);
         }
-        if self.rows.topics_with_ungraded_overrides.contains(&t.id)
-            || (t.is_section_specific
-                && self
-                    .rows
-                    .topic_sections
-                    .get(&t.id)
-                    .is_some_and(|v| !v.is_empty()))
-        {
-            return Err(Unported("ungraded_discussion_overrides non-empty"));
+        let mut out: Vec<Value> = Vec::new();
+        let mut covered_sections: HashSet<i64> = HashSet::new();
+
+        if let Some(ovs) = self.rows.ungraded_overrides.get(&t.id) {
+            if !ovs.is_empty() {
+                let is_admin = t.context_type == "Course"
+                    && self.view.course_can(t.context_id, "read_as_admin");
+                if !is_admin
+                    || ovs.iter().any(|o| {
+                        matches!(o.set_type.as_deref(), Some("ADHOC" | "Noop"))
+                    })
+                {
+                    return Err(Unported("ungraded_discussion_overrides non-empty"));
+                }
+                for ov in ovs {
+                    if ov.set_type.as_deref() == Some("CourseSection") {
+                        if let Some(sid) = ov.set_id {
+                            covered_sections.insert(sid);
+                        }
+                    }
+                    out.push(serialize_ar_assignment_override(ov));
+                }
+            }
         }
-        Ok(Value::Array(vec![]))
+
+        if t.is_section_specific {
+            if let Some(sids) = self.rows.topic_sections.get(&t.id) {
+                for &sid in sids {
+                    if covered_sections.contains(&sid) {
+                        continue;
+                    }
+                    out.push(serialize_synthetic_section_override(t, sid));
+                }
+            }
+        }
+
+        Ok(Value::Array(out))
     }
 
     /// `Api::V1::DiscussionTopics#serialize_entry`.
@@ -1447,7 +1547,14 @@ impl<'a> DiscussionView<'a> {
         if deleted {
             json.insert("deleted".into(), Value::Bool(true));
         } else {
-            let msg = disc_api_user_content(e.message.as_deref(), self.rows.has_brand_overrides)?;
+            let loc = format!("discussion_entry_{}", e.id);
+            let msg = self.disc_api_user_content(
+                e.message.as_deref(),
+                args.context,
+                &loc,
+                false,
+                args.placeholder_host,
+            )?;
             json.insert("message".into(), opt(msg));
         }
 
@@ -1503,19 +1610,408 @@ impl<'a> DiscussionView<'a> {
     }
 }
 
-/// Safe subset of `Api#api_user_content` for discussion topics/entries: also
-/// falls back when the message contains `/files/` (which `file_association_access`
-/// rewrites with `?location=discussion_topic_<id>` and file verifiers).
-fn disc_api_user_content(
-    html: Option<&str>,
-    has_brand_overrides: bool,
-) -> Result<Option<String>, Unported> {
-    if let Some(s) = html {
-        if s.contains("/files/") {
-            return Err(Unported("api_user_content file link"));
+fn serialize_ar_assignment_override(ov: &UngradedOverrideRow) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), ov.id.into());
+    m.insert("created_at".into(), time(ov.created_at));
+    m.insert("updated_at".into(), time(ov.updated_at));
+    m.insert("assignment_id".into(), opt(ov.assignment_id));
+    m.insert("assignment_version".into(), opt(ov.assignment_version));
+    m.insert("set_type".into(), opt(ov.set_type.clone()));
+    m.insert("set_id".into(), opt(ov.set_id));
+    m.insert("title".into(), opt(ov.title.clone()));
+    m.insert("workflow_state".into(), opt(ov.workflow_state.clone()));
+    m.insert("due_at_overridden".into(), opt(ov.due_at_overridden));
+    m.insert("due_at".into(), time(ov.due_at));
+    m.insert("all_day".into(), opt(ov.all_day));
+    m.insert(
+        "all_day_date".into(),
+        match ov.all_day_date {
+            Some(d) => Value::String(d.format("%Y-%m-%d").to_string()),
+            None => Value::Null,
+        },
+    );
+    m.insert("unlock_at_overridden".into(), opt(ov.unlock_at_overridden));
+    m.insert("unlock_at".into(), time(ov.unlock_at));
+    m.insert("lock_at_overridden".into(), opt(ov.lock_at_overridden));
+    m.insert("lock_at".into(), time(ov.lock_at));
+    m.insert("quiz_id".into(), opt(ov.quiz_id));
+    m.insert("quiz_version".into(), opt(ov.quiz_version));
+    m.insert("root_account_id".into(), opt(ov.root_account_id));
+    m.insert("context_module_id".into(), opt(ov.context_module_id));
+    m.insert("unassign_item".into(), opt(ov.unassign_item));
+    m.insert("wiki_page_id".into(), opt(ov.wiki_page_id));
+    m.insert("discussion_topic_id".into(), opt(ov.discussion_topic_id));
+    m.insert("attachment_id".into(), opt(ov.attachment_id));
+    m.insert("parent_override_id".into(), opt(ov.parent_override_id));
+    json!({ "assignment_override": Value::Object(m) })
+}
+
+fn serialize_synthetic_section_override(t: &TopicRow, section_id: i64) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), Value::Null);
+    m.insert("created_at".into(), Value::Null);
+    m.insert("updated_at".into(), Value::Null);
+    m.insert("assignment_id".into(), Value::Null);
+    m.insert("assignment_version".into(), Value::Null);
+    m.insert("set_type".into(), Value::String("CourseSection".into()));
+    m.insert("set_id".into(), section_id.into());
+    m.insert("title".into(), Value::Null);
+    m.insert("workflow_state".into(), Value::Null);
+    m.insert("due_at_overridden".into(), Value::Bool(false));
+    m.insert("due_at".into(), Value::Null);
+    m.insert("all_day".into(), Value::Null);
+    m.insert("all_day_date".into(), Value::Null);
+    m.insert("unlock_at_overridden".into(), Value::Bool(false));
+    m.insert("unlock_at".into(), time(t.effective_delayed_post_at()));
+    m.insert("lock_at_overridden".into(), Value::Bool(false));
+    m.insert("lock_at".into(), time(t.lock_at));
+    m.insert("quiz_id".into(), Value::Null);
+    m.insert("quiz_version".into(), Value::Null);
+    m.insert("root_account_id".into(), t.root_account_id.into());
+    m.insert("context_module_id".into(), Value::Null);
+    m.insert("unassign_item".into(), Value::Bool(false));
+    m.insert("wiki_page_id".into(), Value::Null);
+    m.insert("discussion_topic_id".into(), t.id.into());
+    m.insert("attachment_id".into(), Value::Null);
+    m.insert("parent_override_id".into(), Value::Null);
+    json!({ "assignment_override": Value::Object(m) })
+}
+
+impl<'a> DiscussionView<'a> {
+    fn disc_api_user_content(
+        &self,
+        html: Option<&str>,
+        ctx: ContextKind,
+        location: &str,
+        no_verifiers: bool,
+        placeholder_host: bool,
+    ) -> Result<Option<String>, Unported> {
+        let Some(s) = html else {
+            return Ok(None);
+        };
+        if !s.contains("/files/") {
+            return api_user_content(Some(s), self.rows.has_brand_overrides);
+        }
+        if self.rows.has_brand_overrides {
+            return Err(Unported("api_user_content brand overrides"));
+        }
+        let origin = if placeholder_host {
+            "https://placeholder.invalid"
+        } else {
+            self.view.origin
+        };
+        let file_assoc_flag = self
+            .view
+            .p
+            .feature_enabled(AccountId(self.view.domain_root), "file_association_access");
+        let disable_verifiers = self
+            .view
+            .p
+            .feature_enabled(AccountId(self.view.domain_root), "disable_adding_uuid_verifier_in_api");
+        let loc_opt = file_assoc_flag.then_some(location);
+
+        // Pattern A: plain single Canvas file URL (no HTML tags/entities/whitespace)
+        if !s.contains(['<', '>', '&', ' ', '\t', '\n', '\r', '"', '\'']) {
+            if let Some(rewritten) = self.rewrite_single_file_url(
+                s,
+                ctx,
+                loc_opt,
+                no_verifiers || disable_verifiers,
+                false,
+                origin,
+            ) {
+                return Ok(Some(rewritten));
+            }
+        }
+
+        // Pattern B: single `<img ... src=".../files/..." ...>` (optionally wrapped in `<p>...</p>`)
+        if let Some(rewritten) = self.rewrite_single_img_file_html(
+            s,
+            ctx,
+            loc_opt,
+            no_verifiers || disable_verifiers,
+            origin,
+        ) {
+            return Ok(Some(rewritten));
+        }
+
+        Err(Unported("api_user_content file link"))
+    }
+
+    fn rewrite_single_file_url(
+        &self,
+        raw_url: &str,
+        ctx: ContextKind,
+        location: Option<&str>,
+        skip_verifier: bool,
+        prepend_origin: bool,
+        origin: &str,
+    ) -> Option<String> {
+        self.rewrite_single_file_url_with_endpoint(
+            raw_url,
+            ctx,
+            location,
+            skip_verifier,
+            prepend_origin,
+            origin,
+        )
+        .map(|(u, _)| u)
+    }
+
+    fn rewrite_single_file_url_with_endpoint(
+        &self,
+        raw_url: &str,
+        ctx: ContextKind,
+        location: Option<&str>,
+        skip_verifier: bool,
+        prepend_origin: bool,
+        origin: &str,
+    ) -> Option<(String, String)> {
+        // Optional absolute host prefix
+        let (has_host, path_and_query) = if let Some(rest) = raw_url.strip_prefix(origin) {
+            (true, rest)
+        } else if raw_url.starts_with('/') {
+            (false, raw_url)
+        } else {
+            return None;
+        };
+        let (path, raw_query) = match path_and_query.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (path_and_query, None),
+        };
+        let expected_prefix = match ctx {
+            ContextKind::Course(cid) => format!("/courses/{cid}"),
+            ContextKind::Group(gid) => format!("/groups/{gid}"),
+        };
+        let (prefix, rest) = if let Some(r) = path.strip_prefix(&expected_prefix) {
+            (expected_prefix.as_str(), r)
+        } else if path.starts_with("/users/") {
+            let segs: Vec<&str> = path.split('/').collect();
+            if segs.len() >= 5 && segs[3] == "files" {
+                let p_end = "/users/".len() + segs[2].len();
+                (&path[..p_end], &path[p_end..])
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        };
+        let after_files = rest.strip_prefix("/files/")?;
+        let (raw_id, tail) = match after_files.find('/') {
+            Some(idx) => (&after_files[..idx], &after_files[idx..]),
+            None => (after_files, ""),
+        };
+        let att_id: i64 = raw_id.parse().ok()?;
+        let att = self.rows.rewrite_attachments.get(&att_id)?;
+        if att.file_state == "deleted" {
+            return None;
+        }
+        // Rails finds the file in the URL's context
+        // (`file_context.attachments.find_by(id:)`), so a file from another
+        // context gets no rewrite and no verifier; let Rails handle it.
+        let url_ctx: (&str, i64) = match ctx {
+            ContextKind::Course(cid) if prefix == expected_prefix => ("Course", cid),
+            ContextKind::Group(gid) if prefix == expected_prefix => ("Group", gid),
+            _ => ("User", prefix.strip_prefix("/users/")?.parse().ok()?),
+        };
+        if (att.context_type.as_str(), att.context_id) != url_ctx {
+            return None;
+        }
+        // overwritten files swap to the replacement, and the verifier flag is
+        // read on the file's root account; neither is modeled
+        if att.replacement_attachment_id.is_some() || att.root_account_id != self.view.domain_root {
+            return None;
+        }
+        let is_file_admin = match ctx {
+            ContextKind::Course(cid) => [
+                "read_as_admin",
+                "manage_files_add",
+                "manage_files_edit",
+                "manage_files_delete",
+            ]
+            .iter()
+            .any(|r| self.view.course_can(cid, r)),
+            ContextKind::Group(_) => false,
+        };
+        let is_own_user_file =
+            att.context_type == "User" && self.view.viewer == Some(att.context_id);
+        let can_download_policy = self
+            .view
+            .p
+            .facts
+            .files
+            .attachments
+            .get(&att.id)
+            .is_some_and(|fa| self.view.p.grants(fa, self.me(), "download"));
+        if !(is_file_admin || is_own_user_file || can_download_policy) {
+            return None;
+        }
+
+        let mut qv: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        if let Some(q) = raw_query {
+            if !q.is_empty() {
+                for pair in q.split('&') {
+                    let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                    if !is_simple_query_token(k) || !is_simple_query_token(v) {
+                        return None;
+                    }
+                    qv.insert(k.to_string(), v.to_string());
+                }
+            }
+        }
+        if let Some(loc) = location {
+            qv.insert("location".to_string(), loc.to_string());
+        } else {
+            qv.remove("location");
+            if !skip_verifier {
+                if let Some(uuid) = att.uuid.as_deref() {
+                    qv.insert("verifier".to_string(), uuid.to_string());
+                }
+            }
+        }
+        let base_prefix = if has_host || prepend_origin {
+            origin
+        } else {
+            ""
+        };
+        let new_path = format!("{base_prefix}{prefix}/files/{}{tail}", att.id);
+        let endpoint = format!("{origin}/api/v1{prefix}/files/{}", att.id);
+        if qv.is_empty() {
+            Some((new_path, endpoint))
+        } else {
+            let qs: Vec<String> = qv.into_iter().map(|(k, v)| format!("{k}={v}")).collect();
+            Some((format!("{new_path}?{}", qs.join("&")), endpoint))
         }
     }
-    api_user_content(html, has_brand_overrides)
+
+    fn rewrite_single_img_file_html(
+        &self,
+        s: &str,
+        ctx: ContextKind,
+        location: Option<&str>,
+        skip_verifier: bool,
+        origin: &str,
+    ) -> Option<String> {
+        let (outer_prefix, inner, outer_suffix) = if let Some(rest) = s.strip_prefix("<p>") {
+            if let Some(mid) = rest.strip_suffix("</p>") {
+                ("<p>", mid, "</p>")
+            } else {
+                ("", s, "")
+            }
+        } else {
+            ("", s, "")
+        };
+        let inner = inner.trim();
+        let rest = inner.strip_prefix("<img ")?;
+        let attrs_raw = rest.strip_suffix('>')?;
+        if attrs_raw.contains(['<', '>', '\r', '\n']) || attrs_raw.ends_with('/') {
+            return None;
+        }
+        let mut attrs: Vec<(String, String)> = Vec::new();
+        let mut cur = attrs_raw.trim();
+        while !cur.is_empty() {
+            let eq = cur.find('=')?;
+            let name = &cur[..eq];
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+            {
+                return None;
+            }
+            let after_eq = &cur[eq + 1..];
+            let quote = after_eq.as_bytes().first().copied()?;
+            if quote != b'"' && quote != b'\'' {
+                return None;
+            }
+            let after_q = &after_eq[1..];
+            let q_end = after_q.find(quote as char)?;
+            let val = &after_q[..q_end];
+            if val.contains(['"', '<', '>']) {
+                return None;
+            }
+            attrs.push((name.to_string(), val.to_string()));
+            cur = after_q[q_end + 1..].trim_start();
+        }
+        let mut found_src = false;
+        let mut has_loading = false;
+        let mut api_endpoint: Option<String> = None;
+        for (k, v) in &mut attrs {
+            if k == "loading" {
+                *v = "lazy".to_string();
+                has_loading = true;
+            } else if k == "src" {
+                let unescaped = v.replace("&amp;", "&");
+                let was_relative = unescaped.starts_with('/');
+                let (rewritten, ep) = self.rewrite_single_file_url_with_endpoint(
+                    &unescaped,
+                    ctx,
+                    location,
+                    skip_verifier,
+                    true,
+                    origin,
+                )?;
+                *v = rewritten.replace('&', "&amp;");
+                if was_relative {
+                    api_endpoint = Some(ep);
+                }
+                found_src = true;
+            }
+        }
+        if !found_src {
+            return None;
+        }
+        if !has_loading {
+            attrs.push(("loading".to_string(), "lazy".to_string()));
+        }
+        if let Some(ep) = api_endpoint {
+            set_or_push_attr(&mut attrs, "data-api-endpoint", ep);
+            set_or_push_attr(&mut attrs, "data-api-returntype", "File".to_string());
+        }
+        let mut out = String::with_capacity(s.len() + origin.len() + 64);
+        out.push_str(outer_prefix);
+        out.push_str("<img");
+        for (k, v) in attrs {
+            out.push(' ');
+            out.push_str(&k);
+            out.push_str("=\"");
+            out.push_str(&v);
+            out.push('"');
+        }
+        out.push('>');
+        out.push_str(outer_suffix);
+        Some(out)
+    }
+}
+
+fn set_or_push_attr(attrs: &mut Vec<(String, String)>, key: &str, val: String) {
+    if let Some((_, v)) = attrs.iter_mut().find(|(k, _)| k == key) {
+        *v = val;
+    } else {
+        attrs.push((key.to_string(), val));
+    }
+}
+
+fn is_simple_query_token(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+fn extract_file_link_ids(html: &str, out: &mut Vec<i64>) {
+    let mut rest = html;
+    while let Some(idx) = rest.find("/files/") {
+        let after = &rest[idx + "/files/".len()..];
+        let end = after
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after.len());
+        if end > 0 {
+            if let Ok(id) = after[..end].parse::<i64>() {
+                out.push(id);
+            }
+        }
+        rest = &after[end..];
+    }
 }
 
 /// Safe subset of `HtmlTextHelper#html_to_text(html, preserve_links: true)`.

@@ -45,6 +45,10 @@ ag, asec, afut = s["a_gen"], s["a_sec"], s["a_future"]
 efc, efg = s["ef_course"], s["ef_group"]
 
 read_cases = [
+    # api_user_content file links: a file from another course gets no verifier
+    *[(who, f"/api/v1/courses/{c}/discussion_topics/{s[k]}")
+      for k in ("t_file_own", "t_file_other", "t_file_other_ctx")
+      for who in ("teacher", "student1")],
     # 1. announcements_api#index
     ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}"),
     ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}&start_date=2026-11-20&end_date=2026-11-30"),
@@ -69,6 +73,15 @@ read_cases = [
     ("teacher", f"/api/v1/courses/{c}/discussion_topics?per_page=2&page=1"),
     ("teacher", f"/api/v1/courses/{c}/discussion_topics?per_page=2&page=2"),
     ("teacher", f"/api/v1/courses/{c}/discussion_topics?include[]=all_dates&include[]=overrides&plain_message=true"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?search_term=Plain"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?search_term=a"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics?exclude_context_module_locked_topics=true"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics?exclude_context_module_locked_topics=true"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{s['t_sec']}?include[]=sections"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{s['t_sec']}?include[]=sections"),
+    ("student2", f"/api/v1/courses/{c}/discussion_topics/{s['t_sec']}?include[]=sections"),
+    ("teacher", f"/api/v1/courses/{c}/discussion_topics/{s['t_mod_locked']}"),
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{s['t_mod_locked']}"),
     ("student1", f"/api/v1/courses/{c}/discussion_topics"),
     ("student1", f"/api/v1/courses/{c}/discussion_topics?only_announcements=true"),
     ("student2", f"/api/v1/courses/{c}/discussion_topics?only_announcements=true"),
@@ -205,6 +218,8 @@ write_cases = [
     ("POST", "student1", f"/api/v1/courses/{s['feat_course_id']}/discussion_topics/{s['feat_topic_id']}/summaries", None),
     ("PUT", "outsider", f"/api/v1/courses/{c}/discussion_topics/read_all", None),
     ("PUT", "student2", f"/api/v1/courses/{c}/discussion_topics/read_all", None),
+    ("POST", "teacher", f"/api/v1/courses/{c}/discussion_topics", "title=BadLock&expanded=false&expanded_locked=true&published=false"),
+    ("POST", "student1", f"/api/v1/courses/{c}/discussion_topics", "title=BadAnon&anonymous_state=full_anonymity&published=false"),
 ]
 
 for method, who, path, body in write_cases:
@@ -294,7 +309,7 @@ def norm_dyn(obj):
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            if k in ("id", "resource_id", "scan_id", "created_at", "updated_at", "started_at", "finished_at", "resource_name", "resource_url"):
+            if k in ("id", "resource_id", "scan_id", "created_at", "updated_at", "posted_at", "started_at", "finished_at", "resource_name", "resource_url", "html_url", "url", "discussion_topic_id", "title"):
                 out[k] = "<NORM>"
             else:
                 out[k] = norm_dyn(v)
@@ -309,6 +324,9 @@ for label, method, p_r, p_u, body in [
     ("a11y_queue_scan", "POST", f"/api/v1/courses/{fc}/announcements/{s['a_qscan_rails']}/accessibility/queue_scan", f"/api/v1/courses/{fc}/announcements/{s['a_qscan_rust']}/accessibility/queue_scan", None),
     ("entry_update", "PUT", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{s['e_upd_rails']}", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{s['e_upd_rust']}", "message=Updated text"),
     ("entry_destroy", "DELETE", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{s['e_del_rails']}", f"/api/v1/courses/{c}/discussion_topics/{tp}/entries/{s['e_del_rust']}", None),
+    ("topic_update_anon", "PUT", f"/api/v1/courses/{c}/discussion_topics/{s['t_upd_rails']}", f"/api/v1/courses/{c}/discussion_topics/{s['t_upd_rust']}", "anonymous_state=partial_anonymity"),
+    ("topic_duplicate", "POST", f"/api/v1/courses/{c}/discussion_topics/{s['t_dup_rails']}/duplicate", f"/api/v1/courses/{c}/discussion_topics/{s['t_dup_rust']}/duplicate", None),
+    ("topic_create_sec", "POST", f"/api/v1/courses/{c}/discussion_topics", f"/api/v1/courses/{c}/discussion_topics", f"title=SecCreated&specific_sections={s['sec1_id']}&published=false"),
 ]:
     ct = "application/x-www-form-urlencoded" if body else None
     a = req(rails, method, p_r, "teacher", body=body, content_type=ct)

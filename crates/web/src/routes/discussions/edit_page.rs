@@ -14,6 +14,7 @@ use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::assignment::AssignmentView;
 use canvas_serializers::discussion::{ContextKind, DiscussionNeed, DiscussionRows, DiscussionView, TopicArgs};
 use canvas_serializers::View;
 use hmac::{Hmac, Mac};
@@ -124,9 +125,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
 
-    if penv::course_blueprint_status(pool, course_id).await? != BlueprintStatus::None {
-        return Err(Fallback("blueprint course UI"));
-    }
+    let bp_status = penv::course_blueprint_status(pool, course_id).await?;
 
     let course_env = penv::course_env(pool, course_id)
         .await?
@@ -177,14 +176,11 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         .ok_or(Fallback("discussion_topics#edit site_admin target"))?;
 
     // Check SIS / usage_rights / default_discussion_settings / grading_periods
-    if fenv.feature_enabled(&course_target, "post_grades").await? {
-        return Err(Fallback("discussion_topics#edit post_to_sis"));
-    }
-    if course_settings.truthy("usage_rights_required")
-        || account_inherited_bool(&account_chain, "usage_rights_required", false)
-    {
-        return Err(Fallback("discussion_topics#edit usage_rights_required"));
-    }
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let post_to_sis = fenv.feature_enabled(&course_target, "post_grades").await?
+        || ddb::course_has_post_grades_lti_tool(pool, course_id, &account_ids).await?;
+    let usage_rights_required = course_settings.truthy("usage_rights_required")
+        || account_inherited_bool(&account_chain, "usage_rights_required", false);
     if is_new && course_env.settings.as_deref().is_some_and(|s| s.contains("default_discussion_settings")) {
         return Err(Fallback("discussion_topics#new default_discussion_settings"));
     }
@@ -338,11 +334,6 @@ pub(crate) async fn course_topic_edit_or_new_inner(
 
     let course_published = course_env.workflow_state == "available";
     let mut attrs: Map<String, Value> = if let Some(ref topic) = existing_topic {
-        if let Some(aid) = topic.assignment_id {
-            if ddb::assignment_has_active_overrides(pool, aid).await? {
-                return Err(Fallback("discussion_topics#edit assignment_overrides"));
-            }
-        }
         let drows = DiscussionRows::load(
             pool,
             &DiscussionNeed {
@@ -371,6 +362,14 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             load_groups(pool, &gs).await?
         };
         load_coursework(pool, &mut facts, &cw).await?;
+        if topic.could_be_locked {
+            facts.wiki.module_locks = canvas_policy::module_lock::load_module_locks(
+                pool,
+                &[("DiscussionTopic", topic.id)],
+                &[UserId(me)],
+            )
+            .await?;
+        }
         let enc_key = req
             .ctx
             .app
@@ -383,13 +382,14 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             context: Some(ContextKind::Course(course_id)),
             user_can_moderate: Some(ctx.can("moderate_forum")),
             include_assignment: true,
+            include_usage_rights: usage_rights_required,
             override_dates: false,
             batch_mode: true,
             ..TopicArgs::default()
         };
         let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
-        let mut obj = pflags
-            .settle(&fenv, |fl| {
+        let (mut obj, ovs_json) = pflags
+            .settle(&fenv, |fl| -> Result<(Map<String, Value>, Option<Vec<Value>>), Fallback> {
                 let p = Policy::new(&facts, fl, now);
                 let v = View {
                     p: &p,
@@ -404,10 +404,82 @@ pub(crate) async fn course_topic_edit_or_new_inner(
                     encryption_key: enc_key,
                     jwt_key,
                 };
-                dv.discussion_topic_api_json(topic.id, &targs)
+                let obj = dv
+                    .discussion_topic_api_json(topic.id, &targs)
+                    .map_err(|e| Fallback(e.0))?;
+                let ovs_json = if let Some(aid) = topic.assignment_id {
+                    let mod_ids: Vec<i64> = drows
+                        .assignments
+                        .module_tags
+                        .get(&("Assignment".to_string(), aid))
+                        .map(|tags| tags.iter().map(|t| t.context_module_id).collect())
+                        .unwrap_or_default();
+                    let active_ovs: Vec<_> = drows
+                        .assignments
+                        .overrides
+                        .iter()
+                        .filter(|o| {
+                            o.workflow_state == "active"
+                                && (o.assignment_id == Some(aid)
+                                    || o.context_module_id
+                                        .is_some_and(|mid| mod_ids.contains(&mid)))
+                        })
+                        .collect();
+                    if active_ovs.is_empty() {
+                        Some(vec![])
+                    } else if ctx.can("read_as_admin") {
+                        let current_enrolled_users: std::collections::HashSet<i64> = facts
+                            .coursework
+                            .cw_enrollments
+                            .iter()
+                            .filter(|e| {
+                                e.course_id == CourseId(course_id)
+                                    && matches!(
+                                        e.workflow_state.as_str(),
+                                        "active" | "invited" | "creation_pending"
+                                    )
+                                    && vis_sec_ids
+                                        .as_ref()
+                                        .is_none_or(|secs| secs.contains(&e.course_section_id))
+                            })
+                            .map(|e| e.user_id.0)
+                            .collect();
+                        let filtered: Vec<_> = active_ovs
+                            .into_iter()
+                            .filter(|o| match o.set_type.as_deref() {
+                                Some("CourseSection") => vis_sec_ids
+                                    .as_ref()
+                                    .is_none_or(|secs| o.set_id.is_some_and(|s| secs.contains(&s))),
+                                Some("Group" | "Noop" | "Course") => true,
+                                Some("ADHOC") => drows
+                                    .assignments
+                                    .override_students
+                                    .get(&o.id)
+                                    .is_some_and(|us| {
+                                        us.iter().any(|u| current_enrolled_users.contains(u))
+                                    }),
+                                _ => false,
+                            })
+                            .collect();
+                        let av = AssignmentView {
+                            view: &v,
+                            rows: &drows.assignments,
+                            encryption_key: enc_key,
+                            jwt_key,
+                        };
+                        Some(
+                            av.assignment_overrides_json(&filtered)
+                                .map_err(|e| Fallback(e.0))?,
+                        )
+                    } else {
+                        return Err(Fallback("discussion_topics#edit assignment_overrides non-admin"));
+                    }
+                } else {
+                    None
+                };
+                Ok((obj, ovs_json))
             })
-            .await?
-            .map_err(|e| Fallback(e.0))?;
+            .await??;
 
         let has_threaded = ddb::topic_has_threaded_replies(pool, topic.id).await?;
         obj.insert("has_threaded_replies".into(), json!(has_threaded));
@@ -415,7 +487,10 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         if let Some(aid) = topic.assignment_id {
             let has_subs = ddb::assignment_has_student_submissions(pool, aid).await?;
             if let Some(asg_obj) = obj.get_mut("assignment").and_then(Value::as_object_mut) {
-                asg_obj.insert("assignment_overrides".into(), json!([]));
+                asg_obj.insert(
+                    "assignment_overrides".into(),
+                    Value::Array(ovs_json.unwrap_or_default()),
+                );
                 asg_obj.insert("has_student_submissions".into(), json!(has_subs));
             }
         }
@@ -571,7 +646,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         "CREATE_ANNOUNCEMENTS_UNLOCKED".into(),
         json!(shell.prefs.truthy("create_announcements_unlocked")),
     );
-    env.insert("USAGE_RIGHTS_REQUIRED".into(), json!(false));
+    env.insert("USAGE_RIGHTS_REQUIRED".into(), json!(usage_rights_required));
     env.insert("IS_MODULE_ITEM".into(), json!(is_module_item));
     env.insert(
         "PERMISSIONS".into(),
@@ -595,9 +670,79 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         json!(asg_edit_not_on_ann),
     );
     env.insert("ANNOUNCEMENTS_COMMENTS_DISABLED".into(), json!(lock_all_ann));
+    let mut discussion_content_locked = false;
+    let mut master_course_data: Option<Map<String, Value>> = None;
+    if let Some(ref topic) = existing_topic {
+        match bp_status {
+            BlueprintStatus::Master => {
+                if let Some(tpl) = ddb::find_full_master_template(pool, course_id).await? {
+                    let raw = ddb::master_content_tag_restrictions_by_content(
+                        pool,
+                        tpl.id,
+                        "DiscussionTopic",
+                        &[topic.id],
+                    )
+                    .await?
+                    .into_iter()
+                    .next()
+                    .and_then(|(_, r)| r);
+                    let restrictions = parse_mc_restrictions(raw.as_deref());
+                    let is_restricted = restrictions.values().any(|v| v.as_bool() == Some(true));
+                    let mut m = Map::new();
+                    m.insert("is_master_course_master_content".into(), json!(true));
+                    m.insert("restricted_by_master_course".into(), json!(is_restricted));
+                    if is_restricted {
+                        m.insert(
+                            "master_course_restrictions".into(),
+                            Value::Object(restrictions),
+                        );
+                    }
+                    let defaults = default_restrictions_for_type(&tpl, "DiscussionTopic");
+                    m.insert("default_restrictions".into(), Value::Object(defaults));
+                    master_course_data = Some(m);
+                }
+            }
+            BlueprintStatus::Child => {
+                let mig_id = ddb::topic_migration_ids(pool, &[topic.id])
+                    .await?
+                    .into_iter()
+                    .next()
+                    .and_then(|(_, m)| m);
+                if let Some(mid) = mig_id.filter(|s| s.starts_with("mc_")) {
+                    let raw = ddb::child_content_restrictions_by_migration_ids(pool, &[mid])
+                        .await?
+                        .into_iter()
+                        .next()
+                        .and_then(|(_, r)| r);
+                    let restrictions = parse_mc_restrictions(raw.as_deref());
+                    let all_locked = restrictions.get("all").and_then(Value::as_bool) == Some(true);
+                    discussion_content_locked = all_locked
+                        || restrictions.get("content").and_then(Value::as_bool) == Some(true);
+                    let is_restricted = all_locked
+                        || ["content", "settings", "state", "availability_dates"]
+                            .iter()
+                            .any(|k| restrictions.get(*k).and_then(Value::as_bool) == Some(true));
+                    let mut m = Map::new();
+                    m.insert("is_master_course_child_content".into(), json!(true));
+                    m.insert("restricted_by_master_course".into(), json!(is_restricted));
+                    if is_restricted {
+                        m.insert(
+                            "master_course_restrictions".into(),
+                            Value::Object(restrictions),
+                        );
+                    }
+                    master_course_data = Some(m);
+                } else {
+                    master_course_data = Some(Map::new());
+                }
+            }
+            BlueprintStatus::None => {}
+        }
+    }
+
     env.insert("DISCUSSION_DEFAULT_EXPAND_ENABLED".into(), json!(true));
     env.insert("DISCUSSION_DEFAULT_SORT_ENABLED".into(), json!(true));
-    env.insert("DISCUSSION_CONTENT_LOCKED".into(), json!(false));
+    env.insert("DISCUSSION_CONTENT_LOCKED".into(), json!(discussion_content_locked));
     env.insert("DEFAULT_DISCUSSION_SETTINGS".into(), Value::Null);
     env.insert("SECTION_LIST".into(), section_list_json(&filtered_sections, true));
     env.insert("USER_HAS_RESTRICTED_VISIBILITY".into(), json!(user_has_restricted_vis));
@@ -612,7 +757,12 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             env.insert("SELECTED_SECTION_LIST".into(), Value::Array(sel));
         }
     }
-    env.insert("POST_TO_SIS".into(), json!(false));
+    env.insert("POST_TO_SIS".into(), json!(post_to_sis));
+    if post_to_sis && is_new {
+        let post_to_sis_default =
+            account_inherited_bool(&account_chain, "sis_default_grade_export", false);
+        env.insert("POST_TO_SIS_DEFAULT".into(), json!(post_to_sis_default));
+    }
     env.insert(
         "STUDENT_PLANNER_ENABLED".into(),
         json!(
@@ -661,6 +811,10 @@ pub(crate) async fn course_topic_edit_or_new_inner(
             "ASSIGNMENT_SECURE_PARAMS".into(),
             json!(assignment_secure_params_jwt(jwt_key)),
         );
+    }
+
+    if let Some(mc_data) = master_course_data {
+        env.insert("MASTER_COURSE_DATA".into(), Value::Object(mc_data));
     }
 
     insert_conditional_release_js_env(
@@ -742,4 +896,84 @@ pub(crate) async fn course_topic_edit_or_new_inner(
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+
+pub(crate) fn parse_mc_restrictions(raw: Option<&str>) -> Map<String, Value> {
+    let mut out = Map::new();
+    let Some(raw) = raw.filter(|s| !s.trim().is_empty()) else {
+        return out;
+    };
+    let entries = match canvas_core::yaml::decode(raw) {
+        Ok(
+            canvas_core::yaml::Value::Hash(e)
+            | canvas_core::yaml::Value::HashWithIndifferentAccess(e),
+        ) => e,
+        _ => return out,
+    };
+    for (k, v) in entries {
+        let key = match k {
+            canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) => s,
+            _ => continue,
+        };
+        let val = match v {
+            canvas_core::yaml::Value::Bool(b) => Value::Bool(b),
+            canvas_core::yaml::Value::Nil => Value::Null,
+            canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) => {
+                Value::String(s)
+            }
+            canvas_core::yaml::Value::Int(i) => json!(i),
+            _ => continue,
+        };
+        out.insert(key, val);
+    }
+    out
+}
+
+pub(crate) fn default_restrictions_for_type(
+    tpl: &ddb::MasterTemplateRow,
+    class_name: &str,
+) -> Map<String, Value> {
+    if tpl.use_default_restrictions_by_type {
+        let Some(raw) = tpl
+            .default_restrictions_by_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return Map::new();
+        };
+        let entries = match canvas_core::yaml::decode(raw) {
+            Ok(
+                canvas_core::yaml::Value::Hash(e)
+                | canvas_core::yaml::Value::HashWithIndifferentAccess(e),
+            ) => e,
+            _ => return Map::new(),
+        };
+        for (k, v) in entries {
+            let key = match k {
+                canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) => s,
+                _ => continue,
+            };
+            if key == class_name {
+                if let canvas_core::yaml::Value::Hash(inner)
+                | canvas_core::yaml::Value::HashWithIndifferentAccess(inner) = v
+                {
+                    let mut out = Map::new();
+                    for (ik, iv) in inner {
+                        let ikey = match ik {
+                            canvas_core::yaml::Value::Str(s)
+                            | canvas_core::yaml::Value::Symbol(s) => s,
+                            _ => continue,
+                        };
+                        if let canvas_core::yaml::Value::Bool(b) = iv {
+                            out.insert(ikey, Value::Bool(b));
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+        Map::new()
+    } else {
+        parse_mc_restrictions(tpl.default_restrictions.as_deref())
+    }
 }

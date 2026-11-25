@@ -32,13 +32,26 @@ pub(crate) async fn mark_topic_read_state(
         return Ok(res);
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
-    let (_ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
+    let (ctx, topic) = match load_readable_topic(&call, &ctx_param, &topic_raw, me).await? {
         Ok(pair) => pair,
         Err(res) => return Ok(res),
     };
     let pool = call.ctx.app.db.default_pool();
     if new_state == "read" && ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
-        return Err(Fallback("mark_topic_read context_module_action"));
+        let gscope = context_base_scope(&ctx, Some(me));
+        let mut perm = DiscPerm::load(
+            &call,
+            &gscope,
+            &CourseworkScope::default(),
+            &FilesScope::default(),
+        )
+        .await?;
+        if perm
+            .ask(|p| context_can(p, &ctx, Some(UserId(me)), "participate_as_student"))
+            .await?
+        {
+            return Err(Fallback("mark_topic_read context_module_action"));
+        }
     }
 
     let existing = ddb::topic_participants_for_user(pool, &[topic.id], me)
@@ -116,10 +129,15 @@ pub(crate) async fn mark_all_topics_read(
         &FilesScope::default(),
     )
     .await?;
-    if !perm
-        .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
-        .await?
-    {
+    let (can_read, is_student) = perm
+        .ask(|p| {
+            (
+                context_can(p, &ctx, Some(UserId(me)), "read"),
+                context_can(p, &ctx, Some(UserId(me)), "participate_as_student"),
+            )
+        })
+        .await?;
+    if !can_read {
         return Ok(unauthorized(&call));
     }
     let only_announcements = call.params.get("only_announcements") == Some("true");
@@ -138,6 +156,7 @@ pub(crate) async fn mark_all_topics_read(
             restrict_to_ids: None,
             restrict_sections_for_user: None,
             group_course_visible_root_ids: None,
+            search_pattern: None,
             limit: 10_000,
             offset: 0,
         },
@@ -153,9 +172,11 @@ pub(crate) async fn mark_all_topics_read(
         })
         .collect();
 
-    for t in &eligible {
-        if ddb::has_context_module_tag(pool, t.id, t.assignment_id).await? {
-            return Err(Fallback("mark_all_topic_read context_module_action"));
+    if is_student {
+        for t in &eligible {
+            if ddb::has_context_module_tag(pool, t.id, t.assignment_id).await? {
+                return Err(Fallback("mark_all_topic_read context_module_action"));
+            }
         }
     }
 
@@ -215,7 +236,20 @@ pub(crate) async fn mark_all_read_state(
     }
     let pool = call.ctx.app.db.default_pool();
     if new_state == "read" && ddb::has_context_module_tag(pool, topic.id, topic.assignment_id).await? {
-        return Err(Fallback("mark_all_read context_module_action"));
+        let gscope = context_base_scope(&ctx, Some(me));
+        let mut perm = DiscPerm::load(
+            &call,
+            &gscope,
+            &CourseworkScope::default(),
+            &FilesScope::default(),
+        )
+        .await?;
+        if perm
+            .ask(|p| context_can(p, &ctx, Some(UserId(me)), "participate_as_student"))
+            .await?
+        {
+            return Err(Fallback("mark_all_read context_module_action"));
+        }
     }
 
     let forced = call
