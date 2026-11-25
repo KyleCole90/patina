@@ -683,18 +683,32 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
         return Err(Fallback("graphql: GetModulesStudentQuery observer path"));
     }
 
-    let modules = gdb::course_modules_with_updated_at(pool, course.id, is_admin)
+    let Some(course_row) = mdb::find_course(pool, course.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
-    let all_mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
-    if !is_admin
-        && !gdb::modules_with_active_overrides(pool, &all_mod_ids)
-            .await
-            .map_err(|_| Fallback("graphql: db error"))?
-            .is_empty()
-    {
-        return Err(Fallback("graphql: GetModulesStudentQuery module overrides"));
-    }
+        .map_err(|_| Fallback("graphql: db error"))?
+    else {
+        return null_field(req, "legacyNode");
+    };
+    let mut perm = crate::routes::modules::ModPerm::load(
+        &req.call,
+        GroupScope {
+            users: vec![UserId(req.user_id)],
+            courses: vec![CourseId(course.id)],
+            ..Default::default()
+        },
+        None,
+        &[],
+        &[],
+    )
+    .await?;
+
+    let modules = crate::routes::modules::modules_visible_to(
+        pool,
+        &mut perm,
+        &course_row,
+        Some(req.user_id),
+    )
+    .await?;
 
     let cursor = var_str(&req.variables, "cursor");
     let page = paginate_connection(
@@ -707,35 +721,42 @@ async fn get_modules_student(req: &GqlRequest) -> Outcome {
     );
     let mod_ids: Vec<i64> = page.edges.iter().map(|(_, m)| m.id).collect();
 
-    // Load progressions; if student, ONLY serve when every module has a current, non-outdated progression!
-    let progs: HashMap<i64, gdb::ModuleProgressionFullRow> =
-        gdb::module_progressions_full_for_user(pool, &mod_ids, req.user_id)
+    // Load progressions; for students evaluate any missing or outdated progression
+    // matching `ModuleProgressionLoader` (`app/graphql/types/module_type.rb`).
+    let mut progs: HashMap<i64, mdb::ProgressionRow> =
+        mdb::progressions_for_user(pool, req.user_id, &mod_ids)
             .await
             .map_err(|_| Fallback("graphql: db error"))?
             .into_iter()
-            .map(|p| (p.context_module_id, p))
+            .filter_map(|p| p.context_module_id.map(|mid| (mid, p)))
             .collect();
 
     if is_student {
         for (_, m) in &page.edges {
-            let Some(p) = progs.get(&m.id) else {
-                return Err(Fallback("graphql: student progression needs evaluation"));
-            };
-            let Some(eval_at) = p.evaluated_at else {
-                return Err(Fallback("graphql: student progression needs evaluation"));
-            };
-            if !p.current.unwrap_or(false) {
-                return Err(Fallback("graphql: student progression needs evaluation"));
-            }
-            if let Some(m_upd) = m.updated_at {
-                if eval_at < m_upd {
-                    return Err(Fallback("graphql: student progression outdated"));
+            if let Some(existing) = progs.get(&m.id).cloned() {
+                if crate::routes::modules::progression_is_outdated(&existing, m, now) {
+                    let updated = crate::routes::modules::progression::evaluate_existing(
+                        pool,
+                        &mut perm,
+                        &course_row,
+                        m,
+                        existing,
+                        now,
+                    )
+                    .await?;
+                    progs.insert(m.id, updated);
                 }
-            }
-            if let Some(unlock) = m.unlock_at {
-                if unlock <= now && eval_at < unlock {
-                    return Err(Fallback("graphql: student progression unlock outdated"));
-                }
+            } else if let Some(created) = crate::routes::modules::progression::evaluate_for(
+                pool,
+                &mut perm,
+                &course_row,
+                m,
+                req.user_id,
+                now,
+            )
+            .await?
+            {
+                progs.insert(m.id, created);
             }
         }
     }

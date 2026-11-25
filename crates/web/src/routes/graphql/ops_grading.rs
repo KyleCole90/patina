@@ -45,6 +45,126 @@ use super::{GqlRequest, Outcome, flag_env};
 // Constants matching Rails GraphQL schema enums
 // ============================================================================
 
+fn build_sub_assignment_submission_json(
+    sr: &ggdb::SubAssignmentSubRow,
+    can_manage_or_view: bool,
+    viewer_id: i64,
+    post_manually: bool,
+) -> Value {
+    let hidden = if sr.posted_at.is_some() {
+        false
+    } else {
+        post_manually
+            || sr.score.is_some()
+            || sr.grade.is_some()
+            || sr.excused
+            || sr.graded_at.is_some()
+            || sr.grader_id.is_some()
+    };
+    let can_read = can_manage_or_view || (sr.user_id == viewer_id && !hidden);
+    let mut m = Map::new();
+    m.insert(
+        "grade".into(),
+        if can_read {
+            sr.grade.clone().map(Value::String).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    m.insert(
+        "score".into(),
+        if can_read {
+            json_f64(sr.score)
+        } else {
+            Value::Null
+        },
+    );
+    m.insert(
+        "publishedGrade".into(),
+        if can_read {
+            sr.published_grade
+                .clone()
+                .map(Value::String)
+                .unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    m.insert(
+        "publishedScore".into(),
+        if can_read {
+            json_f64(sr.published_score)
+        } else {
+            Value::Null
+        },
+    );
+    m.insert("assignmentId".into(), Value::String(sr.assignment_id.to_string()));
+    m.insert(
+        "gradeMatchesCurrentSubmission".into(),
+        sr.grade_matches_current_submission
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "subAssignmentTag".into(),
+        Value::String(sr.sub_assignment_tag.clone()),
+    );
+    m.insert(
+        "enteredGrade".into(),
+        if can_read {
+            sr.grade.clone().map(Value::String).unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        },
+    );
+    m.insert(
+        "enteredScore".into(),
+        if can_read {
+            json_f64(sr.score)
+        } else {
+            Value::Null
+        },
+    );
+    m.insert("excused".into(), Value::Bool(sr.excused));
+    Value::Object(m)
+}
+
+fn build_grading_period_json(
+    gp: &ggdb::GradingPeriodRow,
+    last_id: Option<i64>,
+    with_typename: bool,
+) -> Value {
+    let mut m = Map::new();
+    m.insert("_id".into(), Value::String(gp.id.to_string()));
+    m.insert("createdAt".into(), Value::String(iso8601_utc(gp.created_at)));
+    m.insert("displayTotals".into(), Value::Bool(gp.group_display_totals));
+    m.insert("closeDate".into(), opt_iso8601_utc(gp.close_date));
+    m.insert(
+        "title".into(),
+        gp.title.clone().map(Value::String).unwrap_or(Value::Null),
+    );
+    m.insert(
+        "weight".into(),
+        if gp.group_weighted {
+            json_f64(gp.weight)
+        } else {
+            Value::Null
+        },
+    );
+    m.insert("isLast".into(), Value::Bool(last_id == Some(gp.id)));
+    m.insert(
+        "id".into(),
+        Value::String(encode_relay_id("GradingPeriod", gp.id)),
+    );
+    m.insert("startDate".into(), opt_iso8601_utc(gp.start_date));
+    m.insert("updatedAt".into(), Value::String(iso8601_utc(gp.updated_at)));
+    m.insert("endDate".into(), opt_iso8601_utc(gp.end_date));
+    if with_typename {
+        m.insert("__typename".into(), Value::String("GradingPeriod".into()));
+    }
+    Value::Object(m)
+}
+
 /// Exact order from `app/graphql/types/assignment_submission_type.rb` (`Types::SUBMISSION_TYPES`).
 const SUBMISSION_TYPES: &[&str] = &[
     "ams",
@@ -2625,7 +2745,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
-    let facts = load_groups(pool, &scope)
+    let mut facts = load_groups(pool, &scope)
         .await
         .map_err(|_| Fallback("graphql: policy load error"))?;
     let env = flag_env(&req.call).await?;
@@ -2718,7 +2838,7 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
             false
         };
 
-        let list = ggdb::course_assignments_for_asset_reports(
+        let mut list = ggdb::course_assignments_for_asset_reports(
             pool,
             course.id,
             !scoped_can_see_unpublished,
@@ -2738,7 +2858,31 @@ async fn course_assignments_asset_reports(req: &GqlRequest, with_typename: bool)
                     .await
                     .map_err(|_| Fallback("graphql: db error"))?
             {
-                return Err(Fallback("graphql: differentiated assignments visibility"));
+                let cw_scope = CourseworkScope {
+                    assignments: list.iter().map(|a| a.id).collect(),
+                    ..Default::default()
+                };
+                coursework_facts::load(pool, &mut facts, &cw_scope)
+                    .await
+                    .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+                let visible_ids: HashSet<i64> = flags
+                    .settle(&env, |f| {
+                        let p = Policy::new(&facts, f, now);
+                        let stu = Some(UserId(student_id));
+                        list.iter()
+                            .filter(|a| {
+                                facts
+                                    .coursework
+                                    .assignments
+                                    .get(&a.id)
+                                    .is_some_and(|pa| p.assignment_visible_to_user(pa, stu))
+                            })
+                            .map(|a| a.id)
+                            .collect()
+                    })
+                    .await
+                    .map_err(|_| Fallback("graphql: policy eval error"))?;
+                list.retain(|a| visible_ids.contains(&a.id));
             }
         }
         list
@@ -3292,8 +3436,55 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
         .map_err(|_| Fallback("graphql: db error"))?;
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
 
-    if page.edges.iter().any(|(_, s)| s.asgn_has_sub_assignments) {
-        return Err(Fallback("graphql: gradebook submission checkpoints"));
+    let sub_parent_ids: Vec<i64> = page
+        .edges
+        .iter()
+        .filter(|(_, s)| s.asgn_has_sub_assignments)
+        .map(|(_, s)| s.assignment_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let sub_user_ids: Vec<i64> = page
+        .edges
+        .iter()
+        .filter(|(_, s)| s.asgn_has_sub_assignments)
+        .map(|(_, s)| s.user_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut expected_cp_counts: HashMap<i64, usize> = HashMap::new();
+    let mut sub_asgn_subs_map: HashMap<(i64, i64), Vec<ggdb::SubAssignmentSubRow>> = HashMap::new();
+    if !sub_parent_ids.is_empty() {
+        let cps = ggdb::checkpoints_for_assignments(pool, &sub_parent_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        for cp in &cps {
+            *expected_cp_counts.entry(cp.parent_assignment_id).or_insert(0) += 1;
+        }
+        let srows = ggdb::sub_assignment_submissions_for_parents(pool, &sub_parent_ids, &sub_user_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        for sr in srows {
+            if sr.points_deducted.is_some_and(|d| d != 0.0) {
+                return Err(Fallback("graphql: gradebook sub-assignment points_deducted"));
+            }
+            sub_asgn_subs_map
+                .entry((sr.parent_assignment_id, sr.user_id))
+                .or_default()
+                .push(sr);
+        }
+        for (_, s) in &page.edges {
+            if s.asgn_has_sub_assignments {
+                let exp = expected_cp_counts.get(&s.assignment_id).copied().unwrap_or(0);
+                let got = sub_asgn_subs_map
+                    .get(&(s.assignment_id, s.user_id))
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                if got < exp {
+                    return Err(Fallback("graphql: gradebook missing sub-assignment submission"));
+                }
+            }
+        }
     }
     if page
         .edges
@@ -3427,7 +3618,20 @@ async fn gradebook_submissions(req: &GqlRequest) -> Outcome {
                     .unwrap_or(Value::Null),
             );
             m.insert("excused".into(), Value::Bool(s.excused));
-            m.insert("subAssignmentSubmissions".into(), Value::Null);
+            let sub_asgn_val = if s.asgn_has_sub_assignments {
+                let list = sub_asgn_subs_map
+                    .get(&(s.assignment_id, s.user_id))
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                Value::Array(
+                    list.iter()
+                        .map(|sr| build_sub_assignment_submission_json(sr, can_manage_or_view, req.user_id, pm))
+                        .collect(),
+                )
+            } else {
+                Value::Null
+            };
+            m.insert("subAssignmentSubmissions".into(), sub_asgn_val);
             Value::Object(m)
         })
         .collect();
@@ -3475,7 +3679,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         courses: vec![CourseId(course.id)],
         ..Default::default()
     };
-    let facts = load_groups(pool, &scope)
+    let mut facts = load_groups(pool, &scope)
         .await
         .map_err(|_| Fallback("graphql: policy load error"))?;
     let env = flag_env(&req.call).await?;
@@ -3543,7 +3747,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         false
     };
 
-    let rows = ggdb::gradebook_course_assignments(pool, course.id, !can_see_unpublished, hide_in_gb)
+    let mut rows = ggdb::gradebook_course_assignments(pool, course.id, !can_see_unpublished, hide_in_gb)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
 
@@ -3557,14 +3761,35 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
                 .await
                 .map_err(|_| Fallback("graphql: db error"))?
         {
-            return Err(Fallback("graphql: differentiated assignments visibility"));
+            let cw_scope = CourseworkScope {
+                assignments: rows.iter().map(|a| a.id).collect(),
+                ..Default::default()
+            };
+            coursework_facts::load(pool, &mut facts, &cw_scope)
+                .await
+                .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+            let visible_ids: HashSet<i64> = flags
+                .settle(&env, |f| {
+                    let p = Policy::new(&facts, f, now);
+                    let u = Some(UserId(req.user_id));
+                    rows.iter()
+                        .filter(|a| {
+                            facts
+                                .coursework
+                                .assignments
+                                .get(&a.id)
+                                .is_some_and(|pa| p.assignment_visible_to_user(pa, u))
+                        })
+                        .map(|a| a.id)
+                        .collect()
+                })
+                .await
+                .map_err(|_| Fallback("graphql: policy eval error"))?;
+            rows.retain(|a| visible_ids.contains(&a.id));
         }
     }
 
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
-    if page.edges.iter().any(|(_, a)| a.has_sub_assignments) {
-        return Err(Fallback("graphql: gradebook assignment checkpoints"));
-    }
 
     let pr_enabled =
         course_feature_enabled(&env, course.id, "peer_review_allocation_and_grading").await?;
@@ -3575,6 +3800,72 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
         .feature_enabled(&acct_target, "discussion_checkpoints")
         .await
         .unwrap_or(false);
+
+    let cp_parent_ids: Vec<i64> = if checkpoints_enabled {
+        page.edges
+            .iter()
+            .filter(|(_, a)| a.has_sub_assignments)
+            .map(|(_, a)| a.id)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let cp_rows = ggdb::checkpoints_for_assignments(pool, &cp_parent_ids)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+    let cp_ids: Vec<i64> = cp_rows.iter().map(|c| c.id).collect();
+    let cp_with_ov: HashSet<i64> = ggdb::assignments_with_active_overrides(pool, &cp_ids)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?
+        .into_iter()
+        .collect();
+    let cp_ov_dates: HashMap<i64, (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>)> =
+        if !cp_with_ov.is_empty() {
+            let cw_scope = CourseworkScope {
+                assignments: cp_with_ov.iter().copied().collect(),
+                ..Default::default()
+            };
+            coursework_facts::load(pool, &mut facts, &cw_scope)
+                .await
+                .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+            flags
+                .settle(&env, |f| {
+                    let p = Policy::new(&facts, f, now);
+                    let u = Some(UserId(req.user_id));
+                    let mut m = HashMap::new();
+                    for &cid in &cp_with_ov {
+                        if let Some(a) = facts.coursework.assignments.get(&cid) {
+                            m.insert(cid, p.assignment_overridden_dates(a, u));
+                        }
+                    }
+                    m
+                })
+                .await
+                .map_err(|_| Fallback("graphql: policy eval error"))?
+        } else {
+            HashMap::new()
+        };
+    let mut cps_by_parent: HashMap<i64, Vec<Value>> = HashMap::new();
+    for cp in &cp_rows {
+        let (unlock_at, lock_at, due_at) = cp_ov_dates
+            .get(&cp.id)
+            .copied()
+            .unwrap_or((cp.unlock_at, cp.lock_at, cp.due_at));
+        let mut cm = Map::new();
+        cm.insert("unlockAt".into(), opt_iso8601_utc(unlock_at));
+        cm.insert("lockAt".into(), opt_iso8601_utc(lock_at));
+        cm.insert("dueAt".into(), opt_iso8601_utc(due_at));
+        cm.insert(
+            "name".into(),
+            cp.title.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        cm.insert("pointsPossible".into(), json!(cp.points_possible));
+        cm.insert("tag".into(), Value::String(cp.sub_assignment_tag.clone()));
+        cps_by_parent
+            .entry(cp.parent_assignment_id)
+            .or_default()
+            .push(Value::Object(cm));
+    }
 
     let pr_parent_ids: Vec<i64> = if pr_enabled {
         page.edges
@@ -3743,7 +4034,7 @@ async fn gradebook_assignments(req: &GqlRequest) -> Outcome {
             m.insert(
                 "checkpoints".into(),
                 if checkpoints_enabled {
-                    Value::Array(vec![])
+                    Value::Array(cps_by_parent.get(&a.id).cloned().unwrap_or_default())
                 } else {
                     Value::Null
                 },
@@ -3864,47 +4155,59 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         return Err(Fallback("graphql: gradebook student with grading periods"));
     }
 
-    // Check if course/account has a grading standard or restrict_quantitative_data enabled.
-    let mut has_grading_standard = false;
-    if let Some(gs_row) = ggdb::course_grading_standard_row(pool, course.id)
+    // Resolve grading standard (`course.grading_standard_or_default`) and whether `grading_standard_enabled?`
+    let gs_course_row = ggdb::course_grading_standard_row(pool, course.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
-    {
-        if gs_row.grading_standard_id.is_some() {
-            has_grading_standard = true;
-        }
-        if let Some(ref raw_s) = gs_row.settings {
-            if let Ok(doc) = yaml::decode(raw_s) {
-                if doc
-                    .get("restrict_quantitative_data")
-                    .and_then(Yaml::as_bool)
-                    .unwrap_or(false)
-                {
-                    has_grading_standard = true;
-                }
-            }
-        }
-    }
-    if !has_grading_standard {
-        let acct_settings = gradebook_rows::account_chain_settings(pool, course.account_id)
+        .map_err(|_| Fallback("graphql: db error"))?;
+    let restrict_qd = course_has_restrict_quantitative_data(pool, course.id, course.account_id).await?;
+    let course_concluded = course.workflow_state == "completed";
+    let mut effective_gs_id = gs_course_row.as_ref().and_then(|r| r.grading_standard_id);
+    if effective_gs_id.is_none() && !course_concluded {
+        let acct_chain = grading_config_rows::account_chain(pool, course.account_id)
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
-        for (_, raw_s) in acct_settings {
-            if let Some(ref s) = raw_s {
-                if let Ok(doc) = yaml::decode(s) {
-                    if doc.get("default_grading_standard_id").and_then(Yaml::as_i64).is_some()
-                        || doc
-                            .get("restrict_quantitative_data")
-                            .and_then(Yaml::as_bool)
-                            .unwrap_or(false)
-                    {
-                        has_grading_standard = true;
-                        break;
-                    }
-                }
+        for acct in acct_chain {
+            if let Some(gsid) = acct.grading_standard_id {
+                effective_gs_id = Some(gsid);
+                break;
             }
         }
     }
+    let grading_standard_enabled = effective_gs_id.is_some();
+    let (gs_scheme, gs_points_based): (Vec<(String, f64)>, bool) =
+        if let Some(gsid) = effective_gs_id.filter(|&id| id > 0) {
+            let Some(std_row) = grading_config_rows::standard(pool, gsid)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+            else {
+                return Err(Fallback("graphql: missing grading standard row"));
+            };
+            let Some(parsed) = parse_standard_data_local(std_row.data.as_deref(), std_row.version)
+            else {
+                return Err(Fallback("graphql: unsupported grading standard data"));
+            };
+            if std_row.points_based {
+                return Err(Fallback("graphql: points-based grading standard"));
+            }
+            (parsed, std_row.points_based)
+        } else {
+            (
+                DEFAULT_GRADING_SCHEME
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), *v))
+                    .collect(),
+                false,
+            )
+        };
+    let score_to_grade_val = |score: Option<f64>| -> Value {
+        if !(grading_standard_enabled || restrict_qd) {
+            return Value::Null;
+        }
+        match score.and_then(|sc| score_to_grade_local(&gs_scheme, gs_points_based, sc)) {
+            Some(g) => Value::String(g),
+            None => Value::Null,
+        }
+    };
 
     // Part 1: usersConnection
     let users_conn_val = if !can_users_conn {
@@ -3917,13 +4220,6 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         let enrollments = ggdb::gradebook_student_enrollments(pool, course.id, student_id)
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
-        if has_grading_standard
-            && enrollments
-                .iter()
-                .any(|e| e.unposted_current_score.is_some() || e.unposted_final_score.is_some())
-        {
-            return Err(Fallback("graphql: gradebook student with grading standard"));
-        }
         let login_id = if can_view_user_logins {
             ggdb::user_login_id_in_root_account(pool, student_id, course.root_account_id)
                 .await
@@ -3940,9 +4236,15 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
             .map(|e| {
                 let grades_val = if can_read_enr_grades {
                     let mut g = Map::new();
-                    g.insert("unpostedCurrentGrade".into(), Value::Null);
+                    g.insert(
+                        "unpostedCurrentGrade".into(),
+                        score_to_grade_val(e.unposted_current_score),
+                    );
                     g.insert("unpostedCurrentScore".into(), json_f64(e.unposted_current_score));
-                    g.insert("unpostedFinalGrade".into(), Value::Null);
+                    g.insert(
+                        "unpostedFinalGrade".into(),
+                        score_to_grade_val(e.unposted_final_score),
+                    );
                     g.insert("unpostedFinalScore".into(), json_f64(e.unposted_final_score));
                     Value::Object(g)
                 } else {
@@ -4004,8 +4306,47 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
         .map_err(|_| Fallback("graphql: db error"))?;
     let page = paginate_connection(&rows, Some(100), cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
 
-    if page.edges.iter().any(|(_, s)| s.asgn_has_sub_assignments) {
-        return Err(Fallback("graphql: gradebook student submission checkpoints"));
+    let sub_parent_ids: Vec<i64> = page
+        .edges
+        .iter()
+        .filter(|(_, s)| s.asgn_has_sub_assignments)
+        .map(|(_, s)| s.assignment_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut expected_cp_counts: HashMap<i64, usize> = HashMap::new();
+    let mut sub_asgn_subs_map: HashMap<(i64, i64), Vec<ggdb::SubAssignmentSubRow>> = HashMap::new();
+    if !sub_parent_ids.is_empty() {
+        let cps = ggdb::checkpoints_for_assignments(pool, &sub_parent_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        for cp in &cps {
+            *expected_cp_counts.entry(cp.parent_assignment_id).or_insert(0) += 1;
+        }
+        let srows = ggdb::sub_assignment_submissions_for_parents(pool, &sub_parent_ids, &[student_id])
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        for sr in srows {
+            if sr.points_deducted.is_some_and(|d| d != 0.0) {
+                return Err(Fallback("graphql: gradebook student sub-assignment points_deducted"));
+            }
+            sub_asgn_subs_map
+                .entry((sr.parent_assignment_id, sr.user_id))
+                .or_default()
+                .push(sr);
+        }
+        for (_, s) in &page.edges {
+            if s.asgn_has_sub_assignments {
+                let exp = expected_cp_counts.get(&s.assignment_id).copied().unwrap_or(0);
+                let got = sub_asgn_subs_map
+                    .get(&(s.assignment_id, s.user_id))
+                    .map(|v| v.len())
+                    .unwrap_or(0);
+                if got < exp {
+                    return Err(Fallback("graphql: gradebook student missing sub-assignment submission"));
+                }
+            }
+        }
     }
     if page
         .edges
@@ -4201,7 +4542,20 @@ async fn gradebook_student(req: &GqlRequest) -> Outcome {
                 "customGradeStatus".into(),
                 Value::String(s.custom_grade_status_name.clone().unwrap_or_default()),
             );
-            m.insert("subAssignmentSubmissions".into(), Value::Null);
+            let sub_asgn_val = if s.asgn_has_sub_assignments {
+                let list = sub_asgn_subs_map
+                    .get(&(s.assignment_id, s.user_id))
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&[]);
+                Value::Array(
+                    list.iter()
+                        .map(|sr| build_sub_assignment_submission_json(sr, can_manage_or_view, req.user_id, pm))
+                        .collect(),
+                )
+            } else {
+                Value::Null
+            };
+            m.insert("subAssignmentSubmissions".into(), sub_asgn_val);
             Value::Object(m)
         })
         .collect();
@@ -5214,9 +5568,54 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
     let with_overrides = ggdb::assignments_with_active_overrides(pool, &ov_check_ids)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
-    if !with_overrides.is_empty() {
-        return Err(Fallback("graphql: peer review assignment overrides"));
-    }
+    let (eff_asgn_due_at, eff_pr_dates) = if !with_overrides.is_empty() {
+        if let Some(ref ps) = pr_sub {
+            if with_overrides.contains(&ps.id) {
+                let extra_scope = CourseworkScope {
+                    assignments: vec![ps.id],
+                    ..Default::default()
+                };
+                coursework_facts::load(pool, &mut facts, &extra_scope)
+                    .await
+                    .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+            }
+        }
+        let u = Some(UserId(req.user_id));
+        flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                let adue = if with_overrides.contains(&asgn.id) {
+                    facts
+                        .coursework
+                        .assignments
+                        .get(&asgn.id)
+                        .map(|a| p.assignment_overridden_dates(a, u).2)
+                        .unwrap_or(asgn.due_at)
+                } else {
+                    asgn.due_at
+                };
+                let prd = pr_sub.as_ref().map(|ps| {
+                    if with_overrides.contains(&ps.id) {
+                        facts
+                            .coursework
+                            .assignments
+                            .get(&ps.id)
+                            .map(|a| p.assignment_overridden_dates(a, u))
+                            .unwrap_or((ps.unlock_at, ps.lock_at, ps.due_at))
+                    } else {
+                        (ps.unlock_at, ps.lock_at, ps.due_at)
+                    }
+                });
+                (adue, prd)
+            })
+            .await
+            .map_err(|_| Fallback("graphql: policy eval error"))?
+    } else {
+        (
+            asgn.due_at,
+            pr_sub.as_ref().map(|ps| (ps.unlock_at, ps.lock_at, ps.due_at)),
+        )
+    };
 
     let desc_val = match asgn.description.as_deref() {
         None => Value::Null,
@@ -5628,12 +6027,12 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         pr_obj.insert("__typename".into(), Value::String("PeerReviews".into()));
     }
 
-    let pr_sub_val = match pr_sub {
-        Some(ref ps) => {
+    let pr_sub_val = match eff_pr_dates {
+        Some((unlock_at, lock_at, due_at)) => {
             let mut sm = Map::new();
-            sm.insert("dueAt".into(), opt_iso8601_utc(ps.due_at));
-            sm.insert("unlockAt".into(), opt_iso8601_utc(ps.unlock_at));
-            sm.insert("lockAt".into(), opt_iso8601_utc(ps.lock_at));
+            sm.insert("dueAt".into(), opt_iso8601_utc(due_at));
+            sm.insert("unlockAt".into(), opt_iso8601_utc(unlock_at));
+            sm.insert("lockAt".into(), opt_iso8601_utc(lock_at));
             if with_typename {
                 sm.insert(
                     "__typename".into(),
@@ -5651,7 +6050,7 @@ async fn peer_review_assignment(req: &GqlRequest, with_typename: bool) -> Outcom
         "name".into(),
         asgn.title.clone().map(Value::String).unwrap_or(Value::Null),
     );
-    a_obj.insert("dueAt".into(), opt_iso8601_utc(asgn.due_at));
+    a_obj.insert("dueAt".into(), opt_iso8601_utc(eff_asgn_due_at));
     a_obj.insert("description".into(), desc_val);
     a_obj.insert(
         "expectsSubmission".into(),
@@ -6266,12 +6665,12 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
         return null_field(req, "legacyNode");
     }
 
-    if ggdb::course_has_active_grading_period_group(pool, course.id)
+    let rel_gpg = ggdb::course_relevant_grading_period_group(pool, course.id)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
-    {
-        return Err(Fallback("graphql: grade summary grading periods"));
-    }
+        .map_err(|_| Fallback("graphql: db error"))?;
+    let course_gps = ggdb::course_grading_periods(pool, course.id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
 
     if (can_read_roster || can_manage_or_view)
         && gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
@@ -6538,15 +6937,102 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
         gs_obj.insert("__typename".into(), Value::String("GradingStandard".into()));
     }
 
-    // GradingPeriodsConnection (empty since no active grading period group)
+    // GradingPeriodsConnection (`GradingPeriod.for(course).order(:start_date)`)
+    let gp_page = paginate_connection(&course_gps, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
+    let course_gp_last_id = course_gps
+        .iter()
+        .max_by(|a, b| a.end_date.cmp(&b.end_date).then_with(|| b.id.cmp(&a.id)))
+        .map(|gp| gp.id);
+    let gp_nodes: Vec<Value> = gp_page
+        .edges
+        .into_iter()
+        .map(|(_, gp)| build_grading_period_json(gp, course_gp_last_id, with_typename))
+        .collect();
     let mut gp_conn = Map::new();
-    gp_conn.insert("nodes".into(), Value::Array(vec![]));
+    gp_conn.insert("nodes".into(), Value::Array(gp_nodes));
     if with_typename {
         gp_conn.insert(
             "__typename".into(),
             Value::String("GradingPeriodConnection".into()),
         );
     }
+
+    let rel_gpg_val = match rel_gpg {
+        Some(ref gpg) => {
+            let gpg_periods = ggdb::grading_periods_for_group(pool, gpg.id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+            let term_ids = ggdb::enrollment_term_ids_for_group(pool, gpg.id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+            let gpg_last_id = gpg_periods
+                .iter()
+                .max_by(|a, b| a.end_date.cmp(&b.end_date).then_with(|| b.id.cmp(&a.id)))
+                .map(|gp| gp.id);
+            let gpg_gp_page =
+                paginate_connection(&gpg_periods, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
+            let gpg_gp_nodes: Vec<Value> = gpg_gp_page
+                .edges
+                .into_iter()
+                .map(|(_, gp)| build_grading_period_json(gp, gpg_last_id, with_typename))
+                .collect();
+            let mut gpg_gp_conn = Map::new();
+            gpg_gp_conn.insert("nodes".into(), Value::Array(gpg_gp_nodes));
+            if with_typename {
+                gpg_gp_conn.insert(
+                    "__typename".into(),
+                    Value::String("GradingPeriodConnection".into()),
+                );
+            }
+            let mut gm = Map::new();
+            gm.insert("createdAt".into(), Value::String(iso8601_utc(gpg.created_at)));
+            gm.insert(
+                "displayTotals".into(),
+                Value::Bool(gpg.display_totals_for_all_grading_periods),
+            );
+            gm.insert(
+                "enrollmentTermIds".into(),
+                Value::Array(
+                    term_ids
+                        .into_iter()
+                        .map(|tid| Value::String(tid.to_string()))
+                        .collect(),
+                ),
+            );
+            gm.insert("_id".into(), Value::String(gpg.id.to_string()));
+            gm.insert(
+                "id".into(),
+                Value::String(encode_relay_id("GradingPeriodGroup", gpg.id)),
+            );
+            gm.insert(
+                "title".into(),
+                gpg.title.clone().map(Value::String).unwrap_or(Value::Null),
+            );
+            gm.insert("updatedAt".into(), Value::String(iso8601_utc(gpg.updated_at)));
+            gm.insert("weighted".into(), Value::Bool(gpg.weighted));
+            gm.insert(
+                "gradingPeriodsConnection".into(),
+                Value::Object(gpg_gp_conn),
+            );
+            if with_typename {
+                gm.insert(
+                    "__typename".into(),
+                    Value::String("GradingPeriodGroup".into()),
+                );
+            }
+            Value::Object(gm)
+        }
+        None => Value::Null,
+    };
+
+    // Current grading period (`GradingPeriod.current_period_for(course)`):
+    // `start_date < now && now <= end_date`
+    let current_gp_id = course_gps
+        .iter()
+        .find(|gp| {
+            gp.start_date.is_some_and(|sd| sd < now) && gp.end_date.is_some_and(|ed| now <= ed)
+        })
+        .map(|gp| gp.id);
 
     // UsersConnection
     let can_users_conn = can_read_roster || can_manage_or_view || student_id == req.user_id;
@@ -6556,9 +7042,10 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
         .await
         .map_err(|_| Fallback("graphql: db error"))?
     {
-        let ov_scores = ggdb::user_course_override_scores(pool, course.id, student_id)
-            .await
-            .map_err(|_| Fallback("graphql: db error"))?;
+        let ov_scores =
+            ggdb::user_course_override_scores_for_period(pool, course.id, student_id, current_gp_id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
         let can_read_enr_grades = student_id == req.user_id || can_manage_or_view;
         let enrs: Vec<Value> = ov_scores
             .into_iter()
@@ -6621,7 +7108,7 @@ async fn grade_summary(req: &GqlRequest, with_typename: bool) -> Outcome {
     c_obj.insert("assignmentGroupsConnection".into(), Value::Object(ag_conn));
     c_obj.insert("gradingStandard".into(), Value::Object(gs_obj));
     c_obj.insert("gradingPeriodsConnection".into(), Value::Object(gp_conn));
-    c_obj.insert("relevantGradingPeriodGroup".into(), Value::Null);
+    c_obj.insert("relevantGradingPeriodGroup".into(), rel_gpg_val);
     c_obj.insert("usersConnection".into(), users_conn_val);
     if with_typename {
         c_obj.insert("__typename".into(), Value::String("Course".into()));

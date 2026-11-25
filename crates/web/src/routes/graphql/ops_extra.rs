@@ -768,11 +768,57 @@ async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcom
                 .map_err(|_| Fallback("graphql: db error"))?;
             match topic {
                 None => Value::Null,
-                Some((id, ctx_type, ctx_id, ws)) if ws != "deleted" && ctx_type == "Course" => {
-                    let scope = GroupScope {
-                        users: vec![UserId(req.user_id)],
-                        courses: vec![CourseId(ctx_id)],
-                        ..Default::default()
+                Some((id, ctx_type, ctx_id, ws))
+                    if ws != "deleted" && (ctx_type == "Course" || ctx_type == "Group") =>
+                {
+                    let scope = if ctx_type == "Course" {
+                        GroupScope {
+                            users: vec![UserId(req.user_id)],
+                            courses: vec![CourseId(ctx_id)],
+                            ..Default::default()
+                        }
+                    } else {
+                        let Some(grp) = gdb::find_group(pool, ctx_id)
+                            .await
+                            .map_err(|_| Fallback("graphql: db error"))?
+                        else {
+                            return Ok(req.call.json({
+                                let mut ty_obj = Map::new();
+                                ty_obj.insert("name".into(), Value::String("PreferredLanguageType".into()));
+                                let enum_vals: Vec<Value> = PREFERRED_LANGUAGES
+                                    .iter()
+                                    .map(|(_, name, desc)| {
+                                        let mut ev = Map::new();
+                                        ev.insert("name".into(), Value::String((*name).to_string()));
+                                        ev.insert("description".into(), Value::String((*desc).to_string()));
+                                        if with_typename {
+                                            ev.insert("__typename".into(), Value::String("__EnumValue".into()));
+                                        }
+                                        Value::Object(ev)
+                                    })
+                                    .collect();
+                                ty_obj.insert("enumValues".into(), Value::Array(enum_vals));
+                                if with_typename {
+                                    ty_obj.insert("__typename".into(), Value::String("__Type".into()));
+                                }
+                                let mut data = Map::new();
+                                data.insert("legacyNode".into(), Value::Null);
+                                data.insert("__type".into(), Value::Object(ty_obj));
+                                data_response(data)
+                            }));
+                        };
+                        let mut courses = Vec::new();
+                        if grp.context_type.as_deref() == Some("Course") {
+                            if let Some(cid) = grp.context_id {
+                                courses.push(CourseId(cid));
+                            }
+                        }
+                        GroupScope {
+                            users: vec![UserId(req.user_id)],
+                            courses,
+                            groups: vec![grp.id],
+                            ..Default::default()
+                        }
                     };
                     let mut facts = load_groups(pool, &scope)
                         .await

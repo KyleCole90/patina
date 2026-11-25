@@ -1197,9 +1197,23 @@ async fn get_pages(req: &GqlRequest) -> Outcome {
         return null_legacy_node(req, "course");
     };
 
-    let Some(wiki_id) = course.wiki_id else {
-        // Course without wiki yet: `course.wiki` lazily creates one in Rails.
-        return Err(Fallback("graphql: course without wiki"));
+    let pool = req.call.ctx.app.db.default_pool();
+    let wiki_id = match course.wiki_id {
+        Some(wid) => wid,
+        None => {
+            let now = req.call.ctx.clock.now_naive();
+            let wiki = canvas_db::pages_store::ensure_wiki_for_context(
+                pool,
+                "Course",
+                course.id,
+                course.name.as_deref().unwrap_or(""),
+                course.root_account_id,
+                now,
+            )
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+            wiki.id
+        }
     };
     let can_view_unpub = course_has_any_right(
         req,
@@ -1213,7 +1227,6 @@ async fn get_pages(req: &GqlRequest) -> Outcome {
         .map(gdb::wildcard_like);
     let after = var_str(&req.variables, "after");
 
-    let pool = req.call.ctx.app.db.default_pool();
     let pages = gdb::course_wiki_pages(pool, wiki_id, can_view_unpub, search_like.as_deref())
         .await
         .map_err(|_| Fallback("graphql: db error"))?;

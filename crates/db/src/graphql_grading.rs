@@ -1850,3 +1850,283 @@ pub async fn course_user_has_enrollment_for_users_conn(
     .await?;
     Ok(exists.is_some())
 }
+
+// ============================================================================
+// Wave 6: Grading periods + discussion checkpoints for GraphQL grading ops
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradingPeriodGroupRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub weighted: bool,
+    pub display_totals_for_all_grading_periods: bool,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradingPeriodRow {
+    pub id: i64,
+    pub grading_period_group_id: i64,
+    pub title: Option<String>,
+    pub start_date: Option<NaiveDateTime>,
+    pub end_date: Option<NaiveDateTime>,
+    pub close_date: Option<NaiveDateTime>,
+    pub weight: Option<f64>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub group_weighted: bool,
+    pub group_display_totals: bool,
+}
+
+/// `Course#relevant_grading_period_group`: active course-level group first,
+/// else active group attached to the course's `enrollment_term`.
+pub async fn course_relevant_grading_period_group(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<GradingPeriodGroupRow>, sqlx::Error> {
+    let direct: Option<GradingPeriodGroupRow> = sqlx::query_as(
+        "SELECT id, title,
+                COALESCE(weighted, FALSE) AS weighted,
+                COALESCE(display_totals_for_all_grading_periods, FALSE) AS display_totals_for_all_grading_periods,
+                created_at, updated_at
+         FROM public.grading_period_groups
+         WHERE course_id = $1 AND workflow_state = 'active'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    if direct.is_some() {
+        return Ok(direct);
+    }
+    sqlx::query_as(
+        "SELECT gpg.id, gpg.title,
+                COALESCE(gpg.weighted, FALSE) AS weighted,
+                COALESCE(gpg.display_totals_for_all_grading_periods, FALSE) AS display_totals_for_all_grading_periods,
+                gpg.created_at, gpg.updated_at
+         FROM public.courses c
+         INNER JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         INNER JOIN public.grading_period_groups gpg ON gpg.id = et.grading_period_group_id
+         WHERE c.id = $1 AND gpg.workflow_state = 'active'
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `GradingPeriod.for(course).order(:start_date)`.
+pub async fn course_grading_periods(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<GradingPeriodRow>, sqlx::Error> {
+    let direct: Vec<GradingPeriodRow> = sqlx::query_as(
+        "SELECT gp.id, gp.grading_period_group_id, gp.title,
+                gp.start_date, gp.end_date, gp.close_date,
+                gp.weight::double precision AS weight,
+                gp.created_at, gp.updated_at,
+                COALESCE(gpg.weighted, FALSE) AS group_weighted,
+                COALESCE(gpg.display_totals_for_all_grading_periods, FALSE) AS group_display_totals
+         FROM public.grading_periods gp
+         INNER JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+         WHERE gpg.course_id = $1
+           AND gpg.workflow_state = 'active'
+           AND gp.workflow_state = 'active'
+         ORDER BY gp.start_date ASC NULLS LAST, gp.id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    if !direct.is_empty() {
+        return Ok(direct);
+    }
+    sqlx::query_as(
+        "SELECT gp.id, gp.grading_period_group_id, gp.title,
+                gp.start_date, gp.end_date, gp.close_date,
+                gp.weight::double precision AS weight,
+                gp.created_at, gp.updated_at,
+                COALESCE(gpg.weighted, FALSE) AS group_weighted,
+                COALESCE(gpg.display_totals_for_all_grading_periods, FALSE) AS group_display_totals
+         FROM public.courses c
+         INNER JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         INNER JOIN public.grading_period_groups gpg ON gpg.id = et.grading_period_group_id
+         INNER JOIN public.grading_periods gp ON gp.grading_period_group_id = gpg.id
+         WHERE c.id = $1
+           AND gpg.workflow_state = 'active'
+           AND gp.workflow_state = 'active'
+         ORDER BY gp.start_date ASC NULLS LAST, gp.id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn grading_periods_for_group(
+    pool: &PgPool,
+    group_id: i64,
+) -> Result<Vec<GradingPeriodRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT gp.id, gp.grading_period_group_id, gp.title,
+                gp.start_date, gp.end_date, gp.close_date,
+                gp.weight::double precision AS weight,
+                gp.created_at, gp.updated_at,
+                COALESCE(gpg.weighted, FALSE) AS group_weighted,
+                COALESCE(gpg.display_totals_for_all_grading_periods, FALSE) AS group_display_totals
+         FROM public.grading_periods gp
+         INNER JOIN public.grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+         WHERE gp.grading_period_group_id = $1
+           AND gp.workflow_state = 'active'
+         ORDER BY gp.id ASC",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn enrollment_term_ids_for_group(
+    pool: &PgPool,
+    group_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.enrollment_terms
+         WHERE grading_period_group_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(group_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_course_override_scores_for_period(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+    grading_period_id: Option<i64>,
+) -> Result<Vec<Option<f64>>, sqlx::Error> {
+    if let Some(gpid) = grading_period_id {
+        sqlx::query_scalar(
+            "SELECT sc.override_score
+             FROM enrollments e
+             LEFT JOIN scores sc
+               ON sc.enrollment_id = e.id
+              AND sc.grading_period_id = $3
+              AND sc.workflow_state = 'active'
+             WHERE e.course_id = $1
+               AND e.user_id = $2
+               AND e.workflow_state <> 'deleted'
+             ORDER BY e.id ASC",
+        )
+        .bind(course_id)
+        .bind(user_id)
+        .bind(gpid)
+        .fetch_all(pool)
+        .await
+    } else {
+        user_course_override_scores(pool, course_id, user_id).await
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CheckpointRow {
+    pub id: i64,
+    pub parent_assignment_id: i64,
+    pub title: Option<String>,
+    pub sub_assignment_tag: String,
+    pub points_possible: f64,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+}
+
+/// `Assignment#ordered_sub_assignments` (`active.order(sub_assignment_tag: :desc)`).
+pub async fn checkpoints_for_assignments(
+    pool: &PgPool,
+    parent_ids: &[i64],
+) -> Result<Vec<CheckpointRow>, sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, parent_assignment_id, title,
+                COALESCE(sub_assignment_tag, '') AS sub_assignment_tag,
+                COALESCE(points_possible, 0.0)::double precision AS points_possible,
+                due_at, unlock_at, lock_at,
+                COALESCE(only_visible_to_overrides, FALSE) AS only_visible_to_overrides
+         FROM public.assignments
+         WHERE parent_assignment_id = ANY($1)
+           AND type = 'SubAssignment'
+           AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'failed_to_migrate')
+         ORDER BY sub_assignment_tag DESC, id ASC",
+    )
+    .bind(parent_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubAssignmentSubRow {
+    pub id: i64,
+    pub parent_assignment_id: i64,
+    pub assignment_id: i64,
+    pub user_id: i64,
+    pub sub_assignment_tag: String,
+    pub grade: Option<String>,
+    pub score: Option<f64>,
+    pub published_grade: Option<String>,
+    pub published_score: Option<f64>,
+    pub grade_matches_current_submission: Option<bool>,
+    pub excused: bool,
+    pub points_deducted: Option<f64>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub workflow_state: String,
+    pub submission_type: Option<String>,
+    pub graded_at: Option<NaiveDateTime>,
+    pub grader_id: Option<i64>,
+}
+
+/// Active `SubAssignment` submissions for `(parent_assignment_id, user_id)` pairs.
+pub async fn sub_assignment_submissions_for_parents(
+    pool: &PgPool,
+    parent_ids: &[i64],
+    user_ids: &[i64],
+) -> Result<Vec<SubAssignmentSubRow>, sqlx::Error> {
+    if parent_ids.is_empty() || user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT s.id,
+                a.parent_assignment_id,
+                s.assignment_id,
+                s.user_id,
+                COALESCE(a.sub_assignment_tag, '') AS sub_assignment_tag,
+                s.grade,
+                s.score,
+                s.published_grade,
+                s.published_score,
+                s.grade_matches_current_submission,
+                COALESCE(s.excused, FALSE) AS excused,
+                s.points_deducted,
+                s.posted_at,
+                s.workflow_state,
+                s.submission_type,
+                s.graded_at,
+                s.grader_id
+         FROM public.assignments a
+         INNER JOIN public.submissions s
+           ON s.assignment_id = a.id
+          AND s.user_id = ANY($2)
+          AND s.workflow_state <> 'deleted'
+         WHERE a.parent_assignment_id = ANY($1)
+           AND a.type = 'SubAssignment'
+           AND a.workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'failed_to_migrate')
+         ORDER BY a.id ASC, s.id ASC",
+    )
+    .bind(parent_ids)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}

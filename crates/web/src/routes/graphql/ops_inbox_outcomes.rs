@@ -3516,16 +3516,19 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
         }
     };
 
-    if subscribed.is_some() {
-        return Err(Fallback(
-            "graphql: UpdateConversationParticipants subscribed update",
-        ));
-    }
-
     let pool = req.call.ctx.app.db.default_pool();
     let found_convs = inbox_store::find_conversations(pool, &conv_ids)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
+    let conv_is_private: HashMap<i64, bool> = found_convs
+        .iter()
+        .map(|c| {
+            (
+                c.id,
+                c.private_hash.as_deref().is_some_and(|h| !h.is_empty()),
+            )
+        })
+        .collect();
     let found_conv_ids: HashSet<i64> = found_convs.iter().map(|c| c.id).collect();
 
     let mut errors: Vec<Value> = Vec::new();
@@ -3578,6 +3581,25 @@ async fn update_conversation_participants(req: &GqlRequest, apollo: bool) -> Out
         }
         if let Some(st) = starred {
             cp.label = if st { Some("starred".into()) } else { None };
+        }
+        if let Some(sub_val) = subscribed {
+            let is_private = conv_is_private.get(&cp.conversation_id).copied().unwrap_or(false);
+            if !is_private {
+                let was_sub = cp.subscribed.unwrap_or(false);
+                if sub_val != was_sub {
+                    if sub_val {
+                        // Subscribing from unsubscribed triggers `update_cached_data` in Rails.
+                        return Err(Fallback(
+                            "graphql: UpdateConversationParticipants resubscribe",
+                        ));
+                    } else {
+                        cp.subscribed = Some(false);
+                        if cp.workflow_state == "unread" {
+                            cp.workflow_state = "read".into();
+                        }
+                    }
+                }
+            }
         }
         let saved = inbox_store::save_participant(pool, &cp, now)
             .await

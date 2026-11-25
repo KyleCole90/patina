@@ -1097,6 +1097,35 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
             .into_iter()
             .map(|r| (r.id, r))
             .collect();
+    let disc_asgn_ids: Vec<i64> = discussions_map
+        .values()
+        .filter_map(|d| d.assignment_id)
+        .collect();
+    let disc_asgns_map: HashMap<i64, gdb::ModuleItemAssignmentRow> = if disc_asgn_ids.is_empty() {
+        HashMap::new()
+    } else {
+        gdb::module_item_assignments(pool, &disc_asgn_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect()
+    };
+    let disc_checkpoints_enabled = if disc_asgn_ids.is_empty() {
+        false
+    } else if let Some(target) = canvas_flags::Target::load(
+        &env,
+        canvas_db::feature_flags::ContextRef::Course(cm.context_id),
+    )
+    .await
+    .map_err(|_| Fallback("graphql: flag eval error"))?
+    {
+        env.feature_enabled(&target, "discussion_checkpoints")
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
     let quizzes_map: HashMap<i64, gdb::ModuleItemQuizRow> =
         gdb::module_item_quizzes(pool, &quiz_ids)
             .await
@@ -1149,9 +1178,20 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
                 if !can_manage_content && d.workflow_state != "active" {
                     continue;
                 }
-                if d.assignment_id.is_some() {
-                    // Check checkpoints/sub-assignments via fallback
-                    return Err(Fallback("graphql: graded discussion in student module items"));
+                if let Some(aid) = d.assignment_id {
+                    let Some(a) = disc_asgns_map.get(&aid) else {
+                        return Err(Fallback("graphql: missing graded discussion assignment"));
+                    };
+                    if a.only_visible_to_overrides || a.has_sub_assignments {
+                        return Err(Fallback("graphql: graded discussion checkpoints or overrides"));
+                    }
+                    if !can_manage_content && a.workflow_state != "published" {
+                        continue;
+                    }
+                    if can_view_all_grades && a.has_submissions {
+                        return Err(Fallback("graphql: teacher student-query discussion submissions"));
+                    }
+                    graded_assignment_ids.push(aid);
                 }
             }
             (Some("Quizzes::Quiz"), Some(id)) => {
@@ -1214,6 +1254,7 @@ async fn get_module_items_student(req: &GqlRequest) -> Outcome {
                 &discussions_map,
                 &quizzes_map,
                 &subs_by_assignment,
+                disc_checkpoints_enabled,
                 now,
             );
             let mut node = Map::new();
@@ -1339,6 +1380,7 @@ fn build_student_module_item_content(
     discussions: &HashMap<i64, gdb::ModuleItemDiscussionRow>,
     quizzes: &HashMap<i64, gdb::ModuleItemQuizRow>,
     subs_by_assignment: &HashMap<i64, Vec<gdb::StudentModuleSubmissionRow>>,
+    disc_checkpoints_enabled: bool,
     now: NaiveDateTime,
 ) -> Value {
     match (t.content_type.as_deref(), t.content_id) {
@@ -1458,8 +1500,21 @@ fn build_student_module_item_content(
                 "replyToEntryRequiredCount".into(),
                 json!(d.reply_to_entry_required_count.unwrap_or(0)),
             );
-            m.insert("submissionsConnection".into(), Value::Null);
-            m.insert("checkpoints".into(), Value::Null);
+            m.insert(
+                "submissionsConnection".into(),
+                match d.assignment_id {
+                    Some(aid) => build_subs_conn(subs_by_assignment.get(&aid), now),
+                    None => Value::Null,
+                },
+            );
+            m.insert(
+                "checkpoints".into(),
+                if d.assignment_id.is_some() && disc_checkpoints_enabled {
+                    Value::Array(vec![])
+                } else {
+                    Value::Null
+                },
+            );
             Value::Object(m)
         }
         (Some("Quizzes::Quiz"), Some(id)) => {

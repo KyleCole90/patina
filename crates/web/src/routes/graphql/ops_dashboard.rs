@@ -18,6 +18,7 @@ use canvas_db::graphql_dashboard as gdb_dash;
 use canvas_db::graphql_rows as gdb;
 use canvas_flags::Target;
 use canvas_policy::Policy;
+use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::{DateTime, NaiveDateTime, TimeDelta};
@@ -1779,8 +1780,7 @@ async fn handle_get_user_course_work(req: &GqlRequest, include_typename: bool) -
         HashMap::new()
     } else {
         resolve_assignment_due_overrides(
-            pool,
-            req.user_id,
+            req,
             &slice.edges,
             &page_override_asgn_ids,
         )
@@ -2033,92 +2033,49 @@ fn ok_empty_course_work(req: &GqlRequest, user_id: i64, include_typename: bool) 
 }
 
 async fn resolve_assignment_due_overrides(
-    pool: &canvas_db::PgPool,
-    viewer_id: i64,
+    req: &GqlRequest,
     edges: &[(usize, &gdb_dash::CourseWorkSubmissionRow)],
     asgn_ids: &[i64],
 ) -> Result<HashMap<i64, Option<NaiveDateTime>>, Fallback> {
-    let overrides = gdb_dash::active_overrides_for_assignments(pool, asgn_ids)
-        .await
-        .map_err(|_| Fallback("graphql: db error"))?;
-    let course_ids: Vec<i64> = {
+    let pool = req.call.ctx.app.db.default_pool();
+    let course_ids: Vec<CourseId> = {
         let mut c: Vec<i64> = edges.iter().map(|(_, r)| r.course_id).collect();
         c.sort_unstable();
         c.dedup();
-        c
+        c.into_iter().map(CourseId).collect()
     };
-    let section_rows = gdb_dash::user_course_sections(pool, viewer_id, &course_ids)
+    let scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        courses: course_ids,
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?;
-    let mut active_sections_by_course: HashMap<i64, HashSet<i64>> = HashMap::new();
-    for (cid, sec_id, wf, enr_type) in section_rows {
-        if wf != "active" || enr_type != "StudentEnrollment" {
-            return Err(Fallback(
-                "graphql: GetUserCourseWork non-student/non-active section override",
-            ));
-        }
-        active_sections_by_course
-            .entry(cid)
-            .or_default()
-            .insert(sec_id);
-    }
-    let adhoc_ids: HashSet<i64> = gdb_dash::user_adhoc_override_ids(pool, viewer_id, asgn_ids)
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    let cw_scope = CourseworkScope {
+        assignments: asgn_ids.to_vec(),
+        ..Default::default()
+    };
+    coursework_facts::load(pool, &mut facts, &cw_scope)
         .await
-        .map_err(|_| Fallback("graphql: db error"))?
-        .into_iter()
-        .collect();
-
-    let mut ovs_by_asgn: HashMap<i64, Vec<&gdb_dash::AssignmentOverrideRow>> = HashMap::new();
-    for ov in &overrides {
-        if ov.unassign_item
-            || ov.context_module_id.is_some()
-            || !matches!(ov.set_type.as_deref(), Some("CourseSection" | "ADHOC"))
-        {
-            return Err(Fallback(
-                "graphql: GetUserCourseWork complex assignment override",
-            ));
-        }
-        ovs_by_asgn.entry(ov.assignment_id).or_default().push(ov);
-    }
-
-    let mut result = HashMap::new();
-    for (_, r) in edges {
-        if !r.has_active_overrides {
-            continue;
-        }
-        let Some(ovs) = ovs_by_asgn.get(&r.assignment_id) else {
-            result.insert(r.assignment_id, r.assignment_due_at);
-            continue;
-        };
-        let user_secs = active_sections_by_course.get(&r.course_id);
-        let mut matching_due: Vec<&gdb_dash::AssignmentOverrideRow> = Vec::new();
-        for ov in ovs {
-            let matches_user = match ov.set_type.as_deref() {
-                Some("CourseSection") => {
-                    ov.set_id.is_some_and(|sid| user_secs.is_some_and(|s| s.contains(&sid)))
+        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let result = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let mut map = HashMap::new();
+            for &aid in asgn_ids {
+                if let Some(a) = facts.coursework.assignments.get(&aid) {
+                    let (_, _, due_at) = p.assignment_overridden_dates(a, Some(UserId(req.user_id)));
+                    map.insert(aid, due_at);
                 }
-                Some("ADHOC") => {
-                    // Check if any adhoc override id applies (need override id; fallback if any ADHOC present)
-                    if !adhoc_ids.is_empty() {
-                        return Err(Fallback("graphql: GetUserCourseWork adhoc override"));
-                    }
-                    false
-                }
-                _ => false,
-            };
-            if matches_user && ov.due_at_overridden {
-                matching_due.push(ov);
             }
-        }
-        if matching_due.is_empty() {
-            result.insert(r.assignment_id, r.assignment_due_at);
-        } else if matching_due.iter().any(|o| o.due_at.is_none()) {
-            result.insert(r.assignment_id, None);
-        } else {
-            let max_due = matching_due.iter().filter_map(|o| o.due_at).max();
-            result.insert(r.assignment_id, max_due);
-        }
-    }
+            map
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))?;
     Ok(result)
 }
 
@@ -2498,6 +2455,39 @@ fn is_plain_text_safe(s: &str) -> bool {
     !s.contains(['<', '>', '&', '\r', '\0'])
 }
 
+/// Escapes bare `&` in plain text (no `<`, `>`, `\r`, `\0`) to match
+/// `Nokogiri::HTML5.fragment(s).to_html` / `api_user_content`.
+/// If an existing `&` starts an entity (`&...;`), falls back unless it is `&amp;`.
+fn rewrite_plain_text_amp(s: &str) -> Option<String> {
+    if s.contains(['<', '>', '\r', '\0']) {
+        return None;
+    }
+    if !s.contains('&') {
+        return Some(s.to_string());
+    }
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            if s[i..].starts_with("&amp;") {
+                out.push_str("&amp;");
+                i += 5;
+            } else if i + 1 < bytes.len() && bytes[i + 1].is_ascii_whitespace() {
+                out.push_str("&amp;");
+                i += 1;
+            } else {
+                return None;
+            }
+        } else {
+            let ch = s[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Some(out)
+}
+
 fn safe_announcement_message(raw: Option<&str>) -> Result<Value, Fallback> {
     let Some(s) = raw else {
         return Ok(Value::Null);
@@ -2505,9 +2495,12 @@ fn safe_announcement_message(raw: Option<&str>) -> Result<Value, Fallback> {
     if s.trim().is_empty() || is_plain_text_safe(s) {
         return Ok(Value::String(s.to_string()));
     }
+    if let Some(rewritten) = rewrite_plain_text_amp(s) {
+        return Ok(Value::String(rewritten));
+    }
     if let Some(inner) = s.strip_prefix("<p>").and_then(|x| x.strip_suffix("</p>")) {
-        if is_plain_text_safe(inner) {
-            return Ok(Value::String(s.to_string()));
+        if let Some(rewritten) = rewrite_plain_text_amp(inner) {
+            return Ok(Value::String(format!("<p>{rewritten}</p>")));
         }
     }
     Err(Fallback("graphql: GetUserAnnouncements api_user_content"))
