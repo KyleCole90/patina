@@ -152,7 +152,7 @@ pub async fn course_has_module_or_cr_overrides(
     let has_cr: Option<i32> = sqlx::query_scalar(
         "SELECT 1
          FROM conditional_release_rules
-         WHERE course_id = $1 AND workflow_state = 'active'
+         WHERE course_id = $1 AND deleted_at IS NULL
          LIMIT 1",
     )
     .bind(course_id)
@@ -282,3 +282,1571 @@ pub async fn find_submission_with_assignment_for_lti(
 
 #[allow(dead_code)]
 pub type _UnusedNaiveDateTime = NaiveDateTime;
+
+// ============================================================================
+// Cluster B — Gradebook Enhanced SRGB queries:
+// - `GradebookOutcomesQuery` (77)
+// - `GradebookSubmissionsQuery` (77)
+// - `GradebookAssignmentsQuery` (77)
+// - `GradebookStudentQuery` (54)
+// - `GradebookSubmissionCommentsQuery` (40)
+// ============================================================================
+
+pub async fn find_course_root_outcome_group_id(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM learning_outcome_groups
+         WHERE context_type = 'Course'
+           AND context_id = $1
+           AND workflow_state <> 'deleted'
+           AND learning_outcome_group_id IS NULL
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseOutcomeRow {
+    pub id: i64,
+    pub short_description: String,
+    pub description: Option<String>,
+    pub display_name: Option<String>,
+    pub calculation_method: Option<String>,
+    pub calculation_int: Option<i16>,
+    pub data: Option<String>,
+    pub assessed: bool,
+}
+
+pub async fn course_root_group_outcomes(
+    pool: &PgPool,
+    root_group_id: i64,
+) -> Result<Vec<CourseOutcomeRow>, sqlx::Error> {
+    sqlx::query_as(
+        "WITH RECURSIVE levels AS (
+           SELECT id FROM learning_outcome_groups
+           WHERE id = $1 AND workflow_state <> 'deleted'
+           UNION ALL
+           SELECT child.id FROM learning_outcome_groups child
+           INNER JOIN levels parent ON parent.id = child.learning_outcome_group_id
+           WHERE child.workflow_state <> 'deleted'
+         )
+         SELECT lo.id,
+                lo.short_description,
+                lo.description,
+                lo.display_name,
+                lo.calculation_method,
+                lo.calculation_int,
+                lo.data,
+                EXISTS (
+                  SELECT 1 FROM learning_outcome_results lor
+                  WHERE lor.learning_outcome_id = lo.id
+                    AND lor.workflow_state <> 'deleted'
+                ) AS assessed
+         FROM content_tags ct
+         INNER JOIN learning_outcomes lo
+           ON lo.id = ct.content_id AND lo.workflow_state <> 'deleted'
+         INNER JOIN learning_outcome_groups logs
+           ON logs.id = ct.associated_asset_id
+         WHERE ct.workflow_state <> 'deleted'
+           AND ct.tag_type = 'learning_outcome_association'
+           AND ct.associated_asset_type = 'LearningOutcomeGroup'
+           AND ct.content_type = 'LearningOutcome'
+           AND ct.associated_asset_id IN (SELECT id FROM levels)
+         ORDER BY LOWER(COALESCE(logs.title, '')) ASC,
+                  LOWER(COALESCE(lo.short_description, '')) ASC,
+                  ct.id ASC",
+    )
+    .bind(root_group_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_all_student_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id
+         FROM enrollments
+         WHERE course_id = $1
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradebookSubmissionRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub user_id: i64,
+    pub workflow_state: String,
+    pub grade: Option<String>,
+    pub score: Option<f64>,
+    pub points_deducted: Option<f64>,
+    pub submission_type: Option<String>,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub cached_due_date: Option<NaiveDateTime>,
+    pub grading_period_id: Option<i64>,
+    pub excused: bool,
+    pub redo_request: Option<bool>,
+    pub sticker: Option<String>,
+    pub proxy_submitter_short_name: Option<String>,
+    pub late_policy_status: Option<String>,
+    pub custom_grade_status_id: Option<i64>,
+    pub custom_grade_status_name: Option<String>,
+    pub grader_id: Option<i64>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub graded_at: Option<NaiveDateTime>,
+    pub grade_matches_current_submission: Option<bool>,
+    pub cached_quiz_lti: bool,
+    pub asgn_has_sub_assignments: bool,
+    pub asgn_anonymous_grading: bool,
+    pub asgn_moderated_grading: bool,
+    pub asgn_grades_published_at: Option<NaiveDateTime>,
+    pub asgn_anonymous_peer_reviews: bool,
+    pub asgn_submission_types: Option<String>,
+    pub asgn_grading_type: Option<String>,
+    pub asgn_points_possible: Option<f64>,
+    pub asgn_grading_standard_id: Option<i64>,
+    pub asgn_quiz_lti: bool,
+}
+
+pub async fn gradebook_course_submissions(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    include_peer_review_sub_assignments: bool,
+) -> Result<Vec<GradebookSubmissionRow>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT s.id,
+                s.assignment_id,
+                s.user_id,
+                s.workflow_state,
+                s.grade,
+                s.score,
+                s.points_deducted::float8 AS points_deducted,
+                s.submission_type,
+                s.submitted_at,
+                s.cached_due_date,
+                s.grading_period_id,
+                COALESCE(s.excused, false) AS excused,
+                s.redo_request,
+                s.sticker,
+                pu.short_name AS proxy_submitter_short_name,
+                s.late_policy_status,
+                s.custom_grade_status_id,
+                cgs.name AS custom_grade_status_name,
+                s.grader_id,
+                s.posted_at,
+                s.graded_at,
+                s.grade_matches_current_submission,
+                COALESCE(s.cached_quiz_lti, false) AS cached_quiz_lti,
+                COALESCE(a.has_sub_assignments, false) AS asgn_has_sub_assignments,
+                COALESCE(a.anonymous_grading, false) AS asgn_anonymous_grading,
+                COALESCE(a.moderated_grading, false) AS asgn_moderated_grading,
+                a.grades_published_at AS asgn_grades_published_at,
+                COALESCE(a.anonymous_peer_reviews, false) AS asgn_anonymous_peer_reviews,
+                a.submission_types AS asgn_submission_types,
+                a.grading_type AS asgn_grading_type,
+                a.points_possible AS asgn_points_possible,
+                a.grading_standard_id AS asgn_grading_standard_id,
+                (COALESCE(a.submission_types = 'external_tool', false) AND EXISTS (
+                  SELECT 1 FROM content_tags ct_ext
+                  INNER JOIN context_external_tools cet ON cet.id = ct_ext.content_id
+                  WHERE ct_ext.context_type = 'Assignment'
+                    AND ct_ext.context_id = a.id
+                    AND ct_ext.content_type = 'ContextExternalTool'
+                    AND cet.tool_id = 'Quizzes 2'
+                )) AS asgn_quiz_lti
+         FROM submissions s
+         INNER JOIN assignments a ON a.id = s.assignment_id
+         LEFT JOIN users pu ON pu.id = s.proxy_submitter_id
+         LEFT JOIN custom_grade_statuses cgs ON cgs.id = s.custom_grade_status_id
+         WHERE a.context_type = 'Course'
+           AND a.context_id = $1
+           AND a.workflow_state = 'published'
+           AND (($3 AND a.type IN ('Assignment', 'PeerReviewSubAssignment'))
+                OR (NOT $3 AND a.type = 'Assignment'))
+           AND s.user_id = ANY($2)
+           AND s.workflow_state IN ('graded', 'pending_review', 'submitted', 'ungraded', 'unsubmitted')
+         ORDER BY s.id ASC",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .bind(include_peer_review_sub_assignments)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn unposted_anonymous_assignment_ids(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT a.id
+         FROM assignments a
+         WHERE a.id = ANY($1)
+           AND COALESCE(a.anonymous_grading, false) = true
+           AND EXISTS (
+             SELECT 1
+             FROM submissions s
+             INNER JOIN enrollments e
+               ON e.user_id = s.user_id
+              AND e.course_id = a.context_id
+             WHERE s.assignment_id = a.id
+               AND s.workflow_state <> 'deleted'
+               AND s.posted_at IS NULL
+               AND e.type = 'StudentEnrollment'
+               AND e.workflow_state = 'active'
+           )",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PostPolicyRow {
+    pub assignment_id: Option<i64>,
+    pub post_manually: bool,
+}
+
+pub async fn course_post_policies(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+) -> Result<Vec<PostPolicyRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT assignment_id, COALESCE(post_manually, false) AS post_manually
+         FROM post_policies
+         WHERE (course_id = $1 AND assignment_id IS NULL)
+            OR (assignment_id = ANY($2))",
+    )
+    .bind(course_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradebookAssignmentRow {
+    pub id: i64,
+    pub parent_assignment_id: Option<i64>,
+    pub assignment_group_id: Option<i64>,
+    pub grading_type: Option<String>,
+    pub title: Option<String>,
+    pub omit_from_final_grade: bool,
+    pub points_possible: Option<f64>,
+    pub position: Option<i32>,
+    pub submission_types: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub group_category_id: Option<i64>,
+    pub grade_group_students_individually: bool,
+    pub allowed_attempts: Option<i32>,
+    pub anonymous_grading: bool,
+    pub context_id: i64,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub moderated_grading: bool,
+    pub workflow_state: String,
+    pub only_visible_to_overrides: bool,
+    pub has_sub_assignments: bool,
+    pub peer_reviews: bool,
+    pub sub_assignment_tag: Option<String>,
+}
+
+pub async fn gradebook_course_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    published_only: bool,
+    hide_in_gradebook_filter: bool,
+) -> Result<Vec<GradebookAssignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT a.id,
+                a.parent_assignment_id,
+                a.assignment_group_id,
+                a.grading_type,
+                a.title,
+                COALESCE(a.omit_from_final_grade, false) AS omit_from_final_grade,
+                a.points_possible,
+                a.position,
+                a.submission_types,
+                a.due_at,
+                a.unlock_at,
+                a.lock_at,
+                a.group_category_id,
+                COALESCE(a.grade_group_students_individually, false) AS grade_group_students_individually,
+                a.allowed_attempts,
+                COALESCE(a.anonymous_grading, false) AS anonymous_grading,
+                a.context_id,
+                a.grades_published_at,
+                COALESCE(a.moderated_grading, false) AS moderated_grading,
+                a.workflow_state,
+                COALESCE(a.only_visible_to_overrides, false) AS only_visible_to_overrides,
+                COALESCE(a.has_sub_assignments, false) AS has_sub_assignments,
+                COALESCE(a.peer_reviews, false) AS peer_reviews,
+                a.sub_assignment_tag
+         FROM assignments a
+         INNER JOIN assignment_groups ag ON ag.id = a.assignment_group_id
+         WHERE a.context_type = 'Course'
+           AND a.context_id = $1
+           AND a.type = 'Assignment'
+           AND a.workflow_state <> 'deleted'
+           AND (NOT $2 OR a.workflow_state = 'published')
+           AND (NOT $3 OR COALESCE(a.hide_in_gradebook, false) = false)
+         ORDER BY ag.position ASC NULLS LAST, a.position ASC NULLS LAST, a.id ASC",
+    )
+    .bind(course_id)
+    .bind(published_only)
+    .bind(hide_in_gradebook_filter)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn peer_review_sub_assignments_for_parents(
+    pool: &PgPool,
+    parent_ids: &[i64],
+) -> Result<Vec<GradebookAssignmentRow>, sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT a.id,
+                a.parent_assignment_id,
+                a.assignment_group_id,
+                a.grading_type,
+                a.title,
+                COALESCE(a.omit_from_final_grade, false) AS omit_from_final_grade,
+                a.points_possible,
+                a.position,
+                a.submission_types,
+                a.due_at,
+                a.unlock_at,
+                a.lock_at,
+                a.group_category_id,
+                COALESCE(a.grade_group_students_individually, false) AS grade_group_students_individually,
+                a.allowed_attempts,
+                COALESCE(a.anonymous_grading, false) AS anonymous_grading,
+                a.context_id,
+                a.grades_published_at,
+                COALESCE(a.moderated_grading, false) AS moderated_grading,
+                a.workflow_state,
+                COALESCE(a.only_visible_to_overrides, false) AS only_visible_to_overrides,
+                COALESCE(a.has_sub_assignments, false) AS has_sub_assignments,
+                COALESCE(a.peer_reviews, false) AS peer_reviews,
+                a.sub_assignment_tag
+         FROM assignments a
+         WHERE a.parent_assignment_id = ANY($1)
+           AND a.type = 'PeerReviewSubAssignment'
+           AND a.workflow_state <> 'deleted'",
+    )
+    .bind(parent_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assignments_with_submitted_submissions(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT assignment_id
+         FROM submissions
+         WHERE assignment_id = ANY($1)
+           AND workflow_state <> 'deleted'
+           AND submission_type IS NOT NULL
+           AND user_id IS NOT NULL",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assignments_with_active_overrides(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT assignment_id
+         FROM assignment_overrides
+         WHERE assignment_id = ANY($1)
+           AND workflow_state = 'active'",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_has_active_grading_periods(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let exists: Option<i32> = sqlx::query_scalar(
+        "SELECT 1
+         FROM grading_periods gp
+         INNER JOIN grading_period_groups gpg ON gpg.id = gp.grading_period_group_id
+         LEFT JOIN enrollment_terms et ON et.grading_period_group_id = gpg.id
+         LEFT JOIN courses c ON c.id = $1
+         WHERE gp.workflow_state = 'active'
+           AND gpg.workflow_state = 'active'
+           AND (gpg.course_id = $1 OR et.id = c.enrollment_term_id)
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(exists.is_some())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradebookStudentEnrollmentRow {
+    pub enrollment_id: i64,
+    pub user_id: i64,
+    pub user_name: Option<String>,
+    pub section_id: i64,
+    pub section_name: String,
+    pub workflow_state: String,
+    pub unposted_current_score: Option<f64>,
+    pub unposted_final_score: Option<f64>,
+}
+
+pub async fn gradebook_student_enrollments(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<GradebookStudentEnrollmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.id AS enrollment_id,
+                e.user_id,
+                u.name AS user_name,
+                cs.id AS section_id,
+                cs.name AS section_name,
+                e.workflow_state,
+                sc.unposted_current_score,
+                sc.unposted_final_score
+         FROM enrollments e
+         INNER JOIN users u ON u.id = e.user_id
+         INNER JOIN course_sections cs ON cs.id = e.course_section_id
+         LEFT JOIN scores sc
+           ON sc.enrollment_id = e.id
+          AND sc.course_score = true
+          AND sc.workflow_state = 'active'
+         WHERE e.course_id = $1
+           AND e.user_id = $2
+           AND e.workflow_state <> 'deleted'
+         ORDER BY e.id ASC",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn student_matches_gradebook_user_filter(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<Option<String>>, sqlx::Error> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT u.name
+         FROM users u
+         WHERE u.id = $2
+           AND EXISTS (
+             SELECT 1 FROM enrollments e
+             WHERE e.course_id = $1
+               AND e.user_id = u.id
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.workflow_state IN ('active', 'invited', 'completed')
+           )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(n,)| n))
+}
+
+pub async fn user_login_id_in_root_account(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT unique_id
+         FROM pseudonyms
+         WHERE user_id = $1
+           AND account_id = $2
+           AND workflow_state <> 'deleted'
+         ORDER BY position ASC NULLS LAST, id ASC
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseGradingStandardRow {
+    pub grading_standard_id: Option<i64>,
+    pub settings: Option<String>,
+}
+
+pub async fn course_grading_standard_row(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<CourseGradingStandardRow>, sqlx::Error> {
+    sqlx::query_as("SELECT grading_standard_id, settings FROM courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionForCommentsRow {
+    pub submission_id: i64,
+    pub submission_user_id: i64,
+    pub submission_attempt: Option<i32>,
+    pub submission_grade: Option<String>,
+    pub submission_score: Option<f64>,
+    pub submission_posted_at: Option<NaiveDateTime>,
+    pub submission_posted_comments_at: Option<NaiveDateTime>,
+    pub assignment_id: i64,
+    pub course_id: i64,
+    pub root_account_id: i64,
+    pub moderated_grading: bool,
+    pub anonymous_grading: bool,
+    pub anonymous_peer_reviews: bool,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub assignment_workflow_state: String,
+}
+
+pub async fn find_submission_for_comments(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Option<SubmissionForCommentsRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id AS submission_id,
+                s.user_id AS submission_user_id,
+                s.attempt AS submission_attempt,
+                s.grade AS submission_grade,
+                s.score AS submission_score,
+                s.posted_at AS submission_posted_at,
+                s.posted_comments_at AS submission_posted_comments_at,
+                a.id AS assignment_id,
+                a.context_id AS course_id,
+                a.root_account_id,
+                COALESCE(a.moderated_grading, false) AS moderated_grading,
+                COALESCE(a.anonymous_grading, false) AS anonymous_grading,
+                COALESCE(a.anonymous_peer_reviews, false) AS anonymous_peer_reviews,
+                a.grades_published_at,
+                a.workflow_state AS assignment_workflow_state
+         FROM submissions s
+         INNER JOIN assignments a ON a.id = s.assignment_id
+         WHERE s.id = $1 AND a.context_type = 'Course'",
+    )
+    .bind(submission_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubmissionCommentRow {
+    pub id: i64,
+    pub comment: Option<String>,
+    pub author_id: Option<i64>,
+    pub author_name: Option<String>,
+    pub author_short_name: Option<String>,
+    pub author_avatar_image_url: Option<String>,
+    pub author_avatar_image_source: Option<String>,
+    pub author_avatar_state: Option<String>,
+    pub attempt: Option<i32>,
+    pub draft: bool,
+    pub hidden: bool,
+    pub anonymous: bool,
+    pub teacher_only_comment: bool,
+    pub assessment_request_id: Option<i64>,
+    pub media_comment_id: Option<String>,
+    pub attachment_ids: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+pub async fn submission_comments_for_submission(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<SubmissionCommentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT sc.id,
+                sc.comment,
+                sc.author_id,
+                u.name AS author_name,
+                u.short_name AS author_short_name,
+                u.avatar_image_url AS author_avatar_image_url,
+                u.avatar_image_source AS author_avatar_image_source,
+                u.avatar_state AS author_avatar_state,
+                sc.attempt,
+                COALESCE(sc.draft, false) AS draft,
+                COALESCE(sc.hidden, false) AS hidden,
+                COALESCE(sc.anonymous, false) AS anonymous,
+                COALESCE(sc.teacher_only_comment, false) AS teacher_only_comment,
+                sc.assessment_request_id,
+                sc.media_comment_id,
+                sc.attachment_ids,
+                sc.created_at,
+                sc.updated_at
+         FROM submission_comments sc
+         LEFT JOIN users u ON u.id = sc.author_id
+         WHERE sc.submission_id = $1
+           AND sc.provisional_grade_id IS NULL
+           AND COALESCE(sc.workflow_state, 'active') <> 'deleted'
+         ORDER BY sc.created_at ASC, sc.id ASC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+// ============================================================================
+// Cluster C (Part 1) — Peer Review Configuration & Allocation Rules:
+// - `GetPeerReviewConfiguration` (58)
+// - `GetAllocationRules` (60)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewAssignmentConfigRow {
+    pub id: i64,
+    pub context_type: String,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub type_name: Option<String>,
+    pub workflow_state: String,
+    pub group_category_id: Option<i64>,
+    pub peer_reviews: Option<bool>,
+    pub peer_review_count: Option<i32>,
+    pub anonymous_peer_reviews: Option<bool>,
+    pub intra_group_peer_reviews: Option<bool>,
+    pub peer_review_submission_required: Option<bool>,
+    pub peer_review_across_sections: Option<bool>,
+}
+
+pub async fn find_assignment_for_peer_review_config(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<PeerReviewAssignmentConfigRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_type, context_id, root_account_id,
+                type AS type_name, workflow_state, group_category_id,
+                peer_reviews, peer_review_count, anonymous_peer_reviews,
+                intra_group_peer_reviews, peer_review_submission_required,
+                peer_review_across_sections
+         FROM assignments
+         WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_peer_review_sub_assignment_points(
+    pool: &PgPool,
+    parent_assignment_id: i64,
+) -> Result<Option<Option<f64>>, sqlx::Error> {
+    let row: Option<(Option<f64>,)> = sqlx::query_as(
+        "SELECT points_possible
+         FROM assignments
+         WHERE parent_assignment_id = $1
+           AND type = 'PeerReviewSubAssignment'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(parent_assignment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.map(|(p,)| p))
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AllocationRuleRow {
+    pub id: i64,
+    pub must_review: bool,
+    pub review_permitted: bool,
+    pub applies_to_assessor: bool,
+    pub assessor_id: Option<i64>,
+    pub assessor_name: Option<String>,
+    pub assessee_id: Option<i64>,
+    pub assessee_name: Option<String>,
+}
+
+pub async fn active_allocation_rules(
+    pool: &PgPool,
+    assignment_id: i64,
+    search_term: Option<&str>,
+) -> Result<Vec<AllocationRuleRow>, sqlx::Error> {
+    if let Some(term) = search_term.filter(|s| !s.is_empty()) {
+        let pattern = format!("%{term}%");
+        sqlx::query_as(
+            "SELECT ar.id,
+                    COALESCE(ar.must_review, false) AS must_review,
+                    COALESCE(ar.review_permitted, false) AS review_permitted,
+                    COALESCE(ar.applies_to_assessor, false) AS applies_to_assessor,
+                    ar.assessor_id,
+                    au.name AS assessor_name,
+                    ar.assessee_id,
+                    eu.name AS assessee_name
+             FROM allocation_rules ar
+             INNER JOIN users au ON au.id = ar.assessor_id
+             INNER JOIN users eu ON eu.id = ar.assessee_id
+             WHERE ar.assignment_id = $1
+               AND ar.workflow_state = 'active'
+               AND (au.name ILIKE $2 OR eu.name ILIKE $2)
+             ORDER BY ar.id ASC",
+        )
+        .bind(assignment_id)
+        .bind(pattern)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT ar.id,
+                    COALESCE(ar.must_review, false) AS must_review,
+                    COALESCE(ar.review_permitted, false) AS review_permitted,
+                    COALESCE(ar.applies_to_assessor, false) AS applies_to_assessor,
+                    ar.assessor_id,
+                    au.name AS assessor_name,
+                    ar.assessee_id,
+                    eu.name AS assessee_name
+             FROM allocation_rules ar
+             LEFT JOIN users au ON au.id = ar.assessor_id
+             LEFT JOIN users eu ON eu.id = ar.assessee_id
+             WHERE ar.assignment_id = $1
+               AND ar.workflow_state = 'active'
+             ORDER BY ar.id ASC",
+        )
+        .bind(assignment_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+pub async fn peer_review_must_review_counts(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT assessor_id, COUNT(*)::bigint
+         FROM allocation_rules
+         WHERE assignment_id = $1
+           AND workflow_state = 'active'
+           AND must_review = true
+           AND assessor_id = ANY($2)
+         GROUP BY assessor_id",
+    )
+    .bind(assignment_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn peer_review_completed_counts(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT ar.assessor_id, COUNT(*)::bigint
+         FROM assessment_requests ar
+         INNER JOIN submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission'
+         WHERE s.assignment_id = $1
+           AND ar.workflow_state = 'completed'
+           AND ar.assessor_id = ANY($2)
+         GROUP BY ar.assessor_id",
+    )
+    .bind(assignment_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+// ============================================================================
+// Cluster C (Part 2) — Peer Review Student & Reviewer queries:
+// - `GetPeerReviewAssignment` (108)
+// - `GetReviewerSubmission` (56)
+// - `GetAssignedStudents` (10)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewAssignmentDetailRow {
+    pub id: i64,
+    pub context_type: String,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub type_name: Option<String>,
+    pub workflow_state: String,
+    pub title: Option<String>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub description: Option<String>,
+    pub submission_types: Option<String>,
+    pub points_possible: Option<f64>,
+    pub peer_reviews: Option<bool>,
+    pub peer_review_count: Option<i32>,
+    pub peer_review_submission_required: Option<bool>,
+    pub anonymous_peer_reviews: Option<bool>,
+    pub moderated_grading: bool,
+    pub anonymous_grading: bool,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub only_visible_to_overrides: bool,
+}
+
+pub async fn find_peer_review_assignment_detail(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<PeerReviewAssignmentDetailRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_type, context_id, root_account_id,
+                type AS type_name, workflow_state, title, due_at, unlock_at, lock_at,
+                description, submission_types, points_possible,
+                peer_reviews, peer_review_count, peer_review_submission_required,
+                anonymous_peer_reviews,
+                COALESCE(moderated_grading, false) AS moderated_grading,
+                COALESCE(anonymous_grading, false) AS anonymous_grading,
+                grades_published_at,
+                COALESCE(only_visible_to_overrides, false) AS only_visible_to_overrides
+         FROM assignments
+         WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewSubAssignmentDatesRow {
+    pub id: i64,
+    pub points_possible: Option<f64>,
+    pub due_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+}
+
+pub async fn find_peer_review_sub_assignment_dates(
+    pool: &PgPool,
+    parent_assignment_id: i64,
+) -> Result<Option<PeerReviewSubAssignmentDatesRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, points_possible, due_at, unlock_at, lock_at
+         FROM assignments
+         WHERE parent_assignment_id = $1
+           AND type = 'PeerReviewSubAssignment'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(parent_assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentUserSubmissionBriefRow {
+    pub id: i64,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub submission_type: Option<String>,
+    pub workflow_state: String,
+}
+
+pub async fn assignment_user_submissions_brief(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Vec<AssignmentUserSubmissionBriefRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, submitted_at, submission_type, workflow_state
+         FROM submissions
+         WHERE assignment_id = $1
+           AND user_id = $2
+           AND workflow_state IN ('submitted', 'pending_review', 'graded')
+         ORDER BY user_id ASC, id ASC",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssessmentRequestDetailRow {
+    pub id: i64,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub user_id: i64,
+    pub user_short_name: Option<String>,
+    pub rubric_assessment_id: Option<i64>,
+    pub asset_id: i64,
+    pub sub_attempt: Option<i32>,
+    pub sub_body: Option<String>,
+    pub sub_submission_type: Option<String>,
+    pub sub_url: Option<String>,
+    pub sub_submitted_at: Option<NaiveDateTime>,
+    pub sub_media_comment_id: Option<String>,
+    pub sub_attachment_ids: Option<String>,
+    pub sub_user_id: i64,
+    pub sub_anonymous_id: Option<String>,
+    pub assessor_sub_submission_type: Option<String>,
+}
+
+pub async fn assessment_requests_for_assessor_and_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+    course_id: i64,
+    assessor_id: i64,
+) -> Result<Vec<AssessmentRequestDetailRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ar.id,
+                ar.workflow_state,
+                ar.created_at,
+                ar.user_id,
+                u.short_name AS user_short_name,
+                ar.rubric_assessment_id,
+                ar.asset_id,
+                s.attempt AS sub_attempt,
+                s.body AS sub_body,
+                s.submission_type AS sub_submission_type,
+                s.url AS sub_url,
+                s.submitted_at AS sub_submitted_at,
+                s.media_comment_id AS sub_media_comment_id,
+                s.attachment_ids AS sub_attachment_ids,
+                s.user_id AS sub_user_id,
+                s.anonymous_id AS sub_anonymous_id,
+                asub.submission_type AS assessor_sub_submission_type
+         FROM assessment_requests ar
+         INNER JOIN submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission'
+         INNER JOIN users u ON u.id = ar.user_id
+         LEFT JOIN submissions asub ON asub.id = ar.assessor_asset_id AND ar.assessor_asset_type = 'Submission'
+         WHERE ar.assessor_id = $3
+           AND s.assignment_id = $1
+           AND ar.workflow_state <> 'deleted'
+           AND EXISTS (
+             SELECT 1 FROM enrollments e
+             INNER JOIN enrollment_states es ON es.enrollment_id = e.id
+             WHERE e.course_id = $2
+               AND e.user_id = ar.user_id
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.workflow_state = 'active'
+               AND es.state = 'active'
+               AND es.restricted_access = false
+           )
+         ORDER BY ar.id ASC",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .bind(assessor_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct RubricAssociationWithRubricRow {
+    pub association_id: i64,
+    pub hide_points: bool,
+    pub hide_score_total: bool,
+    pub use_for_grading: bool,
+    pub rubric_id: i64,
+    pub rubric_title: Option<String>,
+    pub rubric_data: Option<String>,
+    pub free_form_criterion_comments: bool,
+    pub rubric_hide_score_total: bool,
+    pub points_possible: Option<f64>,
+    pub rating_order: Option<String>,
+    pub button_display: Option<String>,
+}
+
+pub async fn find_active_rubric_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<RubricAssociationWithRubricRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ra.id AS association_id,
+                COALESCE(ra.hide_points, false) AS hide_points,
+                COALESCE(ra.hide_score_total, false) AS hide_score_total,
+                COALESCE(ra.use_for_grading, false) AS use_for_grading,
+                r.id AS rubric_id,
+                r.title AS rubric_title,
+                r.data AS rubric_data,
+                COALESCE(r.free_form_criterion_comments, false) AS free_form_criterion_comments,
+                COALESCE(r.hide_score_total, false) AS rubric_hide_score_total,
+                r.points_possible,
+                r.rating_order,
+                r.button_display
+         FROM rubric_associations ra
+         INNER JOIN rubrics r ON r.id = ra.rubric_id
+         WHERE ra.association_type = 'Assignment'
+           AND ra.association_id = $1
+           AND ra.workflow_state = 'active'
+           AND r.workflow_state <> 'deleted'
+         ORDER BY ra.id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct RubricAssessmentRow {
+    pub id: i64,
+    pub user_id: Option<i64>,
+    pub rubric_id: Option<i64>,
+    pub rubric_association_id: Option<i64>,
+    pub score: Option<f64>,
+    pub data: Option<String>,
+    pub assessment_type: Option<String>,
+    pub assessor_id: Option<i64>,
+    pub assessor_name: Option<String>,
+    pub assessor_short_name: Option<String>,
+    pub artifact_attempt: Option<i32>,
+}
+
+pub async fn rubric_assessments_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<RubricAssessmentRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT ra.id, ra.user_id, ra.rubric_id, ra.rubric_association_id,
+                ra.score, ra.data, ra.assessment_type, ra.assessor_id,
+                u.name AS assessor_name, u.short_name AS assessor_short_name,
+                ra.artifact_attempt
+         FROM rubric_assessments ra
+         LEFT JOIN users u ON u.id = ra.assessor_id
+         WHERE ra.id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn rubric_assessments_for_submission(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<RubricAssessmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ra.id, ra.user_id, ra.rubric_id, ra.rubric_association_id,
+                ra.score, ra.data, ra.assessment_type, ra.assessor_id,
+                u.name AS assessor_name, u.short_name AS assessor_short_name,
+                ra.artifact_attempt
+         FROM rubric_assessments ra
+         LEFT JOIN users u ON u.id = ra.assessor_id
+         WHERE ra.artifact_type = 'Submission'
+           AND ra.artifact_id = $1
+         ORDER BY ra.id ASC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ReviewerSubmissionRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub attempt: Option<i32>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub posted_comments_at: Option<NaiveDateTime>,
+    pub assignment_id: i64,
+    pub course_id: i64,
+    pub root_account_id: i64,
+    pub moderated_grading: bool,
+    pub anonymous_grading: bool,
+    pub anonymous_peer_reviews: bool,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub grader_names_visible_to_final_grader: bool,
+}
+
+pub async fn find_reviewer_submission(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<ReviewerSubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.id,
+                s.user_id,
+                s.attempt,
+                s.posted_at,
+                s.posted_comments_at,
+                a.id AS assignment_id,
+                a.context_id AS course_id,
+                a.root_account_id,
+                COALESCE(a.moderated_grading, false) AS moderated_grading,
+                COALESCE(a.anonymous_grading, false) AS anonymous_grading,
+                COALESCE(a.anonymous_peer_reviews, false) AS anonymous_peer_reviews,
+                a.grades_published_at,
+                COALESCE(a.grader_names_visible_to_final_grader, false) AS grader_names_visible_to_final_grader
+         FROM submissions s
+         INNER JOIN assignments a ON a.id = s.assignment_id
+         WHERE s.assignment_id = $1
+           AND s.user_id = $2
+           AND s.workflow_state <> 'deleted'
+           AND a.context_type = 'Course'
+         ORDER BY s.id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignedAssessmentBriefRow {
+    pub asset_id: i64,
+    pub workflow_state: String,
+    pub asset_submission_type: Option<String>,
+}
+
+pub async fn assigned_assessments_for_submission(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<AssignedAssessmentBriefRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT ar.asset_id,
+                ar.workflow_state,
+                s.submission_type AS asset_submission_type
+         FROM assessment_requests ar
+         LEFT JOIN submissions s ON s.id = ar.asset_id AND ar.asset_type = 'Submission'
+         WHERE ar.assessor_asset_type = 'Submission'
+           AND ar.assessor_asset_id = $1
+           AND ar.workflow_state <> 'deleted'
+         ORDER BY ar.id ASC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+// ============================================================================
+// Cluster D & Bonus — Student Comments, NextSubmission, GradeSummary,
+// ScheduledPost, CommentBankItems, AccountGradingStatus
+// ============================================================================
+
+pub async fn submission_version_count(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint
+         FROM versions
+         WHERE versionable_type = 'Submission' AND versionable_id = $1",
+    )
+    .bind(submission_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn submission_participation_state(
+    pool: &PgPool,
+    submission_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT workflow_state FROM content_participations
+         WHERE content_type = 'Submission'
+           AND content_id = $1
+           AND user_id = $2
+         ORDER BY id DESC
+         LIMIT 1",
+    )
+    .bind(submission_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn viewed_submission_comment_ids(
+    pool: &PgPool,
+    user_id: i64,
+    comment_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if comment_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT submission_comment_id
+         FROM viewed_submission_comments
+         WHERE user_id = $1 AND submission_comment_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(comment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ScheduledPostRow {
+    pub id: i64,
+    pub post_comments_at: NaiveDateTime,
+    pub post_grades_at: NaiveDateTime,
+}
+
+pub async fn find_scheduled_post_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<ScheduledPostRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, post_comments_at, post_grades_at
+         FROM scheduled_posts
+         WHERE assignment_id = $1
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CommentBankItemRow {
+    pub id: i64,
+    pub comment: Option<String>,
+}
+
+pub async fn user_comment_bank_items(
+    pool: &PgPool,
+    user_id: i64,
+    query: Option<&str>,
+) -> Result<Vec<CommentBankItemRow>, sqlx::Error> {
+    if let Some(q) = query.map(str::trim).filter(|s| !s.is_empty()) {
+        let pattern = format!("%{q}%");
+        sqlx::query_as(
+            "SELECT id, comment
+             FROM comment_bank_items
+             WHERE user_id = $1
+               AND workflow_state <> 'deleted'
+               AND comment ILIKE $2
+             ORDER BY id ASC",
+        )
+        .bind(user_id)
+        .bind(pattern)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT id, comment
+             FROM comment_bank_items
+             WHERE user_id = $1
+               AND workflow_state <> 'deleted'
+             ORDER BY id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CustomGradeStatusRow {
+    pub id: i64,
+    pub color: String,
+    pub name: String,
+    pub icon: Option<String>,
+}
+
+pub async fn account_custom_grade_statuses(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Vec<CustomGradeStatusRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, color, name, icon
+         FROM custom_grade_statuses
+         WHERE root_account_id = $1 AND workflow_state = 'active'
+         ORDER BY id ASC",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct StandardGradeStatusRow {
+    pub id: i64,
+    pub color: String,
+    pub status_name: String,
+}
+
+pub async fn account_standard_grade_statuses(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Vec<StandardGradeStatusRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, color, status_name
+         FROM standard_grade_statuses
+         WHERE root_account_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentGroupGradeSummaryRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub group_weight: Option<f64>,
+    pub position: Option<i32>,
+    pub rules: Option<String>,
+}
+
+pub async fn grade_summary_assignment_groups(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<AssignmentGroupGradeSummaryRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, group_weight, position, rules
+         FROM assignment_groups
+         WHERE context_type = 'Course'
+           AND context_id = $1
+           AND workflow_state = 'available'
+         ORDER BY position ASC NULLS LAST, id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssignmentGroupScoreRow {
+    pub assignment_group_id: i64,
+    pub current_score: Option<f64>,
+    pub override_score: Option<f64>,
+    pub final_score: Option<f64>,
+}
+
+pub async fn assignment_group_scores_for_course(
+    pool: &PgPool,
+    course_id: i64,
+    group_ids: &[i64],
+    only_user_id: Option<i64>,
+) -> Result<Vec<AssignmentGroupScoreRow>, sqlx::Error> {
+    if group_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT sc.assignment_group_id,
+                sc.current_score,
+                sc.override_score,
+                sc.final_score
+         FROM scores sc
+         INNER JOIN enrollments e ON e.id = sc.enrollment_id
+         WHERE sc.assignment_group_id = ANY($1)
+           AND sc.workflow_state = 'active'
+           AND e.course_id = $2
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state <> 'deleted'
+           AND ($3::bigint IS NULL OR e.user_id = $3)
+         ORDER BY sc.id ASC",
+    )
+    .bind(group_ids)
+    .bind(course_id)
+    .bind(only_user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assignment_titles_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as("SELECT id, title FROM assignments WHERE id = ANY($1) ORDER BY id ASC")
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn course_group_weighting_scheme(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT group_weighting_scheme FROM courses WHERE id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+pub async fn user_course_override_scores(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<Option<f64>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT sc.override_score
+         FROM enrollments e
+         LEFT JOIN scores sc
+           ON sc.enrollment_id = e.id
+          AND sc.course_score = true
+          AND sc.workflow_state = 'active'
+         WHERE e.course_id = $1
+           AND e.user_id = $2
+           AND e.workflow_state <> 'deleted'
+         ORDER BY e.id ASC",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_has_active_grading_period_group(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let exists: Option<i32> = sqlx::query_scalar(
+        "SELECT 1
+         FROM grading_period_groups gpg
+         LEFT JOIN enrollment_terms et ON et.grading_period_group_id = gpg.id
+         LEFT JOIN courses c ON c.id = $1
+         WHERE gpg.workflow_state = 'active'
+           AND (gpg.course_id = $1 OR et.id = c.enrollment_term_id)
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(exists.is_some())
+}
+
+pub async fn submission_has_auto_grade_result(
+    pool: &PgPool,
+    submission_id: i64,
+    attempt: Option<i32>,
+) -> Result<bool, sqlx::Error> {
+    let eff = attempt.unwrap_or(1);
+    let exists: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM auto_grade_results
+         WHERE submission_id = $1 AND attempt = $2
+         LIMIT 1",
+    )
+    .bind(submission_id)
+    .bind(eff)
+    .fetch_optional(pool)
+    .await?;
+    Ok(exists.is_some())
+}
+
+pub async fn user_course_enrollment_types(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT user_id, type
+         FROM enrollments
+         WHERE course_id = $1
+           AND user_id = ANY($2)
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assigned_students_for_course(
+    pool: &PgPool,
+    course_id: i64,
+    cleaned_search: Option<&str>,
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if let Some(term) = cleaned_search.filter(|s| !s.is_empty()) {
+        let pattern = format!("%{term}%");
+        sqlx::query_as(
+            "SELECT DISTINCT u.id, u.name
+             FROM users u
+             INNER JOIN enrollments e ON e.user_id = u.id
+             INNER JOIN enrollment_states es ON es.enrollment_id = e.id
+             WHERE e.course_id = $1
+               AND e.type = 'StudentEnrollment'
+               AND e.workflow_state = 'active'
+               AND es.state = 'active'
+               AND es.restricted_access = false
+               AND (
+                 REPLACE(REPLACE(COALESCE(u.sortable_name, ''), ',', ''), ' ', '') ILIKE $2
+                 OR REPLACE(COALESCE(u.name, ''), ' ', '') ILIKE $2
+               )
+             ORDER BY u.id ASC",
+        )
+        .bind(course_id)
+        .bind(pattern)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT DISTINCT u.id, u.name
+             FROM users u
+             INNER JOIN enrollments e ON e.user_id = u.id
+             INNER JOIN enrollment_states es ON es.enrollment_id = e.id
+             WHERE e.course_id = $1
+               AND e.type = 'StudentEnrollment'
+               AND e.workflow_state = 'active'
+               AND es.state = 'active'
+               AND es.restricted_access = false
+             ORDER BY u.id ASC",
+        )
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+pub async fn course_user_has_enrollment_for_users_conn(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let exists: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM enrollments
+         WHERE course_id = $1
+           AND user_id = $2
+           AND workflow_state IN ('active', 'invited', 'completed', 'inactive')
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(exists.is_some())
+}
