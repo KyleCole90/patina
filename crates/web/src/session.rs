@@ -27,6 +27,68 @@ pub struct Session {
     /// Keys a page can't be rendered without: `brand_config` (theme editor
     /// preview), `flash`, `require_terms`, `used_remember_me_token`.
     pub unported_page_state: bool,
+    /// The `flash` a redirect left (`FlashHash#from_session_value`, discarded
+    /// keys dropped) as (key, message) pairs, when every key is one
+    /// `flash_notices` renders and every message a String. `None` without
+    /// a flash or for one the port can't render.
+    pub flash: Option<Vec<(String, String)>>,
+    /// [`Session::unported_page_state`] for some key other than a `flash`
+    /// that [`Session::flash`] holds.
+    pub page_state_besides_flash: bool,
+}
+
+/// The `Set-Cookie` value for `raw_cookie`'s session without its `flash`
+/// (`FlashHash` sweeping it), sealed the way `SessionHash::to_set_cookie` does.
+pub fn without_flash(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<String> {
+    let opened = key.open(&rack_unescape(raw_cookie)?).ok()?;
+    let Value::Hash(hash) = marshal::decode(&opened.plain).ok()? else {
+        return None;
+    };
+    let mut hash = (*hash).clone();
+    let before = hash.entries.len();
+    hash.entries.retain(|(k, _)| !matches!(k, Value::Str(s) if s.bytes == b"flash"));
+    if hash.entries.len() == before {
+        return None;
+    }
+    let plain = marshal::encode(&Value::Hash(std::rc::Rc::new(hash)));
+    let mut iv = [0u8; 16];
+    getrandom::fill(&mut iv).ok()?;
+    let sealed = key.seal(&plain, iv, u32::try_from(now).ok()?);
+    Some(format!("{COOKIE}={}; path=/; HttpOnly; SameSite=Lax", canvas_core::cookie::rack_escape(&sealed)))
+}
+
+/// `ApplicationController#flash_notices` keys.
+const FLASH_KEYS: &[&str] = &["error", "warning", "info", "notice", "html_notice"];
+
+fn flash_pairs(v: &Value) -> Option<Vec<(String, String)>> {
+    let text = |v: &Value| match v {
+        Value::Str(s) => String::from_utf8(s.bytes.clone()).ok(),
+        Value::Symbol(s) => Some(s.clone()),
+        _ => None,
+    };
+    let Value::Hash(h) = v else { return None };
+    let field = |name: &str| {
+        h.entries.iter().find_map(|(k, v)| (text(k).as_deref() == Some(name)).then_some(v))
+    };
+    let discard: Vec<String> = match field("discard") {
+        None | Some(Value::Nil) => vec![],
+        Some(Value::Array(a)) => a.iter().map(text).collect::<Option<_>>()?,
+        Some(_) => return None,
+    };
+    let Some(Value::Hash(flashes)) = field("flashes") else { return None };
+    let mut out = vec![];
+    for (k, v) in &flashes.entries {
+        let k = text(k)?;
+        if discard.contains(&k) {
+            continue;
+        }
+        if !FLASH_KEYS.contains(&k.as_str()) {
+            return None;
+        }
+        let Value::Str(s) = v else { return None };
+        out.push((k, String::from_utf8(s.bytes.clone()).ok()?));
+    }
+    Some(out)
 }
 
 /// `None` wherever Rails would see no session: bad crypto, no timestamp,
@@ -61,6 +123,11 @@ pub fn read(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<Session> {
     } else {
         None
     };
+    let flash = get("flash").filter(|v| **v != Value::Nil).and_then(flash_pairs);
+    let page_state_besides_flash = ["brand_config", "require_terms", "used_remember_me_token"]
+        .iter()
+        .any(|k| get(k).is_some_and(|v| *v != Value::Nil))
+        || (get("flash").is_some_and(|v| *v != Value::Nil) && flash.is_none());
     Some(Session {
         refreshed_at: ts,
         session_id: get("session_id").and_then(text),
@@ -73,5 +140,7 @@ pub fn read(key: &CookieKey, raw_cookie: &str, now: i64) -> Option<Session> {
         unported_page_state: ["brand_config", "flash", "require_terms", "used_remember_me_token"]
             .iter()
             .any(|k| get(k).is_some_and(|v| *v != Value::Nil)),
+        flash,
+        page_state_besides_flash,
     })
 }
