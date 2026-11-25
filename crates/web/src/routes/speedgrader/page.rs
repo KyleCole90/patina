@@ -203,9 +203,6 @@ async fn speed_grader_page_action(
     if db::has_non_migrated_plagiarism_tool(pool, assignment.id).await? {
         return Err(Fallback("speed_grader plagiarism tool"));
     }
-    if assignment.has_sub_assignments.unwrap_or(false) {
-        return Err(Fallback("speed_grader sub_assignments"));
-    }
     let filter_sg_flag = perm
         .account_flag(course.root_account_id, "filter_speed_grader_by_student_group")
         .await?;
@@ -351,6 +348,9 @@ async fn speed_grader_page_action(
     let studio_media_capture = shell.flag(Owner::SiteAdmin, "speedgrader_studio_media_capture");
     let discussion_checkpoints = shell.flag(Owner::SiteAdmin, "discussion_checkpoints")
         || perm.course_flag(course.id, "discussion_checkpoints").await?;
+    // `Assignment#checkpoints_parent?`: `course.account.discussion_checkpoints_enabled?`
+    let checkpoints_parent = assignment.has_sub_assignments.unwrap_or(false)
+        && perm.account_flag(course.account_id, "discussion_checkpoints").await?;
     let avatars_enabled = account_service_enabled(pool, course.account_id, "avatars").await?;
 
     // User preferences & gradebook settings
@@ -655,7 +655,7 @@ async fn speed_grader_page_action(
                 show_grading_checkbox,
                 assessments_count,
             )?;
-            let summary = render_rubric_summary(r, false)?;
+            let summary = render_rubric_summary(r, checkpoints_parent)?;
             let dialog = templates()
                 .get_template("rubric_dialog.html")
                 .and_then(|t| t.render(context! {}))
@@ -739,7 +739,7 @@ async fn speed_grader_page_action(
                 show_grading_section,
                 show_grade_container,
                 has_sub_assignments => assignment.has_sub_assignments.unwrap_or(false),
-                checkpoints_parent => false,
+                checkpoints_parent,
                 grading_type => grading_type.as_str(),
                 points_possible_rounded => points_possible_rounded.as_str(),
                 stickers_enabled,

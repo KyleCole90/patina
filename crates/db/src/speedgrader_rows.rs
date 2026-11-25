@@ -1946,3 +1946,29 @@ pub async fn has_active_grading_periods(pool: &PgPool) -> Result<bool, sqlx::Err
     .fetch_one(pool)
     .await
 }
+
+/// Users with at least one submitted discussion_topic sub_assignment submission
+/// for `parent_assignment_id` (`Submission#partially_submitted?`).
+pub async fn partially_submitted_user_ids_for_sub_assignments(
+    pool: &PgPool,
+    parent_assignment_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar::<_, i64>(
+        "SELECT DISTINCT s.user_id
+         FROM public.submissions s
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE a.parent_assignment_id = $1
+           AND a.workflow_state <> 'deleted'
+           AND s.user_id = ANY($2)
+           AND s.submission_type = 'discussion_topic'
+           AND s.submitted_at IS NOT NULL",
+    )
+    .bind(parent_assignment_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}

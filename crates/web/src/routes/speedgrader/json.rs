@@ -90,9 +90,6 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     if is_quiz_lti(&assignment) {
         return Err(Fallback("speed_grader.json quiz_lti"));
     }
-    if assignment.has_sub_assignments.unwrap_or(false) {
-        return Err(Fallback("speed_grader.json sub_assignments"));
-    }
     if grade_as_group(&assignment) {
         return Err(Fallback("speed_grader.json group grading"));
     }
@@ -275,6 +272,19 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     let submissions =
         db::submissions_for_assignment_and_users(pool, assignment.id, &ordered_student_ids).await?;
     let sub_ids: Vec<i64> = submissions.iter().map(|s| s.id).collect();
+    let partially_submitted_users: HashSet<i64> = if assignment.has_sub_assignments.unwrap_or(false)
+    {
+        db::partially_submitted_user_ids_for_sub_assignments(
+            pool,
+            assignment.id,
+            &ordered_student_ids,
+        )
+        .await?
+        .into_iter()
+        .collect()
+    } else {
+        HashSet::new()
+    };
 
     // Check for attachments / originality reports / turnitin data on submissions
     for s in &submissions {
@@ -613,7 +623,10 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                     obj.insert("missing".into(), json!(missing));
                     obj.insert("late_policy_status".into(), json!(lp_status));
                     obj.insert("word_count".into(), json!(wc));
-                    obj.insert("partially_submitted?".into(), json!(false));
+                    obj.insert(
+                        "partially_submitted?".into(),
+                        json!(partially_submitted_users.contains(&sub.user_id)),
+                    );
                     obj.insert(
                         "from_enrollment_type".into(),
                         json!(enrollment_types_by_user.get(&sub.user_id).copied()),
@@ -1055,7 +1068,12 @@ fn submission_base_json(
 ) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("id".into(), json!(sub.id));
-    m.insert("submitted_at".into(), opt_time(sub.submitted_at));
+    let effective_submitted_at = if sub.submission_type.is_some() {
+        sub.submitted_at.or(sub.updated_at)
+    } else {
+        None
+    };
+    m.insert("submitted_at".into(), opt_time(effective_submitted_at));
     m.insert("workflow_state".into(), json!(sub.workflow_state));
     m.insert("grade".into(), json!(sub.grade));
     m.insert(
@@ -1259,10 +1277,15 @@ fn submission_tardiness(
     if lp == Some("none") || lp == Some("extended") || sub.excused.unwrap_or(false) {
         return (false, 0, false, sub.late_policy_status.clone());
     }
+    let effective_submitted_at = if sub.submission_type.is_some() {
+        sub.submitted_at.or(sub.updated_at)
+    } else {
+        None
+    };
     let due = sub.cached_due_date.or(a.due_at);
     let seconds_late = if let Some(ov) = sub.seconds_late_override {
         ov.max(0)
-    } else if let (Some(sub_at), Some(due_at)) = (sub.submitted_at, due) {
+    } else if let (Some(sub_at), Some(due_at)) = (effective_submitted_at, due) {
         (sub_at - due_at).num_seconds().max(0)
     } else {
         0
@@ -1273,7 +1296,7 @@ fn submission_tardiness(
     } else if lp.is_some() {
         false
     } else {
-        sub.submitted_at.is_none()
+        effective_submitted_at.is_none()
             && sub.grader_id.is_none()
             && !sub.excused.unwrap_or(false)
             && due.is_some_and(|d| d < now)
