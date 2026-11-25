@@ -8,6 +8,7 @@
 mod api_items;
 mod api_modules;
 mod assignment_info;
+mod html_fragments;
 mod overrides_and_rules;
 pub(crate) mod progression;
 mod web_actions;
