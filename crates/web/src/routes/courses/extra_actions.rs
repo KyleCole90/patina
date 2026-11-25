@@ -637,6 +637,11 @@ async fn enroll_users_action(call: Call, raw_course: String, lang: Option<String
 // ============================================================================
 
 async fn student_view_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
+    // Rack::MethodOverride: the masquerade bar's "Leave Student View" link
+    // posts `_method=delete`, which Rails routes to leave_student_view.
+    if call.params.get("_method").is_some() {
+        return Err(Fallback("courses#student_view _method override"));
+    }
     english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
