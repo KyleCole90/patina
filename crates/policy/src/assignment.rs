@@ -217,7 +217,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `AbstractAssignment#low_level_locked_for?(user, check_policies:)`
-    pub(crate) fn assignment_locked_for(
+    pub fn assignment_locked_for(
         &self,
         a: &Assignment,
         user: Option<UserId>,
@@ -281,8 +281,30 @@ impl<'a> Policy<'a> {
         })
     }
 
+    /// `AssignmentOverrideApplicator.assignment_overridden_for(a, user)` dates `(unlock_at, lock_at, due_at)`.
+    pub fn assignment_overridden_dates(
+        &self,
+        a: &Assignment,
+        user: Option<UserId>,
+    ) -> (
+        Option<chrono::NaiveDateTime>,
+        Option<chrono::NaiveDateTime>,
+        Option<chrono::NaiveDateTime>,
+    ) {
+        self.overridden_dates(
+            OverrideTarget::Assignment(a.id),
+            self.course(a.course_id),
+            user,
+            a.unlock_at,
+            a.lock_at,
+            a.due_at,
+            a.only_visible_to_overrides,
+            a.group_category_id,
+        )
+    }
+
     /// `DifferentiableAssignment#visible_to_user?(user)` for an Assignment.
-    pub(crate) fn assignment_visible_to_user(&self, a: &Assignment, user: Option<UserId>) -> bool {
+    pub fn assignment_visible_to_user(&self, a: &Assignment, user: Option<UserId>) -> bool {
         if self.assignment_visible_to_everyone(a) {
             return true;
         }

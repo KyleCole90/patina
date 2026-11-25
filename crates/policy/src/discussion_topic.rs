@@ -540,7 +540,7 @@ impl<'a> Policy<'a> {
     }
 
     /// `DifferentiableAssignment#visible_to_user?(user)` for an ungraded DiscussionTopic.
-    fn topic_visible_to_user(&self, dt: &DiscussionTopic, user: Option<UserId>) -> bool {
+    pub fn topic_visible_to_user(&self, dt: &DiscussionTopic, user: Option<UserId>) -> bool {
         if let Some(aid) = dt.assignment_id {
             return self.assignment_visible_to_user(self.cw_assignment(aid), user);
         }
