@@ -3,7 +3,6 @@
 Gemini ran ~3.5h, hit a quota error, left everything uncommitted. Opus (low)
 took over 08:56 UTC; porting stopped 10:57; report 13:10 UTC. Leftovers saved
 in /scratch/wave6-cancelled/discussions-pages/.
-
 ## Security finding (verifier IDOR)
 Rails `UserContent::FilesHandler` finds the file in the URL's context
 (`file_context.attachments.find_by(id:)`); Gemini's code loaded it by id, so a
@@ -15,7 +14,6 @@ Rails `UserContent::FilesHandler` finds the file in the URL's context
   the URL context; replaced files or another root account fall back). Parity
   adds own-course file (Rust, identical) and another course's file via A's and
   B's URLs (fallback, identical), for teacher and student.
-
 ## Commits (no shared-code commits)
 - b70b58dbbd5 discussions: index search_term, blueprint data, module-lock
   filtering, create/update section and anonymity validation, show module
@@ -24,7 +22,6 @@ Rails `UserContent::FilesHandler` finds the file in the URL's context
   tag (`ContextModule#update_for` writes progressions).
 - 443ad2b7678 pages: drop RCS test host fallback (d906aaa095e). The
   progression-lock fallback (9c2e8804190) was already gone in 666314264b1.
-
 ## Gates (HEAD d501f280319 + both commits)
 1. Parity 216/216 identical.
 2. Both modes, same failures: topics_api 248 (:4148 fails Rails-only too),
