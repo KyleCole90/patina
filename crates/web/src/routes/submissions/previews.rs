@@ -1098,20 +1098,28 @@ fn extract_yaml_submitted_at(raw: &str) -> Option<i64> {
             _ => continue,
         };
         if ks == "submitted_at" {
-            return match v {
-                Yaml::Time(t) | Yaml::DateTime(t) => {
-                    let d = NaiveDate::from_ymd_opt(t.year as i32, t.month as u32, t.day as u32)?;
-                    let dt = d.and_hms_opt(t.hour as u32, t.min as u32, t.sec as u32)?;
-                    Some(dt.and_utc().timestamp())
-                }
-                Yaml::Str(t) => chrono::DateTime::parse_from_rfc3339(&t)
-                    .ok()
-                    .map(|dt| dt.timestamp()),
-                _ => None,
-            };
+            return yaml_time_secs(v);
         }
     }
     None
+}
+
+fn yaml_time_secs(v: Yaml) -> Option<i64> {
+    match v {
+        Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => ivars
+            .into_iter()
+            .find(|(k, _)| matches!(k, Yaml::Str(s) | Yaml::Symbol(s) if s == "utc"))
+            .and_then(|(_, val)| yaml_time_secs(val)),
+        Yaml::Time(t) | Yaml::DateTime(t) => {
+            let d = NaiveDate::from_ymd_opt(t.year as i32, t.month as u32, t.day as u32)?;
+            let dt = d.and_hms_opt(t.hour as u32, t.min as u32, t.sec as u32)?;
+            Some(dt.and_utc().timestamp())
+        }
+        Yaml::Str(t) => chrono::DateTime::parse_from_rfc3339(&t)
+            .ok()
+            .map(|dt| dt.timestamp()),
+        _ => None,
+    }
 }
 
 async fn find_quiz_submission_finished_version(

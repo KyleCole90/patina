@@ -2848,6 +2848,7 @@ pub struct QuizSubVersionRow {
     pub yaml: Option<String>,
 }
 
+/// Newest first, like simply_versioned's `order(number: :desc)`.
 pub async fn quiz_submission_versions(
     pool: &PgPool,
     quiz_submission_id: i64,
@@ -2857,7 +2858,7 @@ pub async fn quiz_submission_versions(
          FROM public.versions
          WHERE versionable_type = 'Quizzes::QuizSubmission'
            AND versionable_id = $1
-         ORDER BY number ASC, id ASC",
+         ORDER BY number DESC, id DESC",
     )
     .bind(quiz_submission_id)
     .fetch_all(pool)
