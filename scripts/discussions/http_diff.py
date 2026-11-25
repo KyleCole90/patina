@@ -49,6 +49,8 @@ read_cases = [
     *[(who, f"/api/v1/courses/{c}/discussion_topics/{s[k]}")
       for k in ("t_file_own", "t_file_other", "t_file_other_ctx")
       for who in ("teacher", "student1")],
+    # the author is refused a topic assigned only to another section
+    ("student1", f"/api/v1/courses/{c}/discussion_topics/{s['t_own_hidden']}"),
     # 1. announcements_api#index
     ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}"),
     ("teacher", f"/api/v1/announcements?context_codes[]=course_{c}&start_date=2026-11-20&end_date=2026-11-30"),

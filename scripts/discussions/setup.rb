@@ -301,11 +301,18 @@ t_file_other = course.discussion_topics.create!(title: "File Other", user: teach
 t_file_other_ctx = course.discussion_topics.create!(title: "File Other Ctx", user: teacher,
   message: "<p><img src=\"/courses/#{other_course.id}/files/#{other_file.id}/preview\"></p>")
 
-# Refusal case: a section of another course
+# Refusal cases: a section of another course, and student1's own graded topic
+# assigned only to section B (Rails refuses it in check_differentiated_assignments)
 other_sec = other_course.course_sections.create!(name: "Other Section")
+a_own_hidden = course.assignments.create!(title: "Own Hidden", submission_types: "discussion_topic",
+  only_visible_to_overrides: true, workflow_state: "published")
+a_own_hidden.assignment_overrides.create!(set: sec2)
+t_own_hidden = a_own_hidden.discussion_topic
+DiscussionTopic.where(id: t_own_hidden.id).update_all(user_id: student1.id)
 
 puts JSON.generate(
   other_sec_id: other_sec.id,
+  t_own_hidden: t_own_hidden.id,
   t_file_own: t_file_own.id,
   t_file_other: t_file_other.id,
   t_file_other_ctx: t_file_other_ctx.id,

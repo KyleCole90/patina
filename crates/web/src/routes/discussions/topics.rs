@@ -531,10 +531,12 @@ pub(crate) async fn show(
 
     let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
     let mut perm = DiscPerm::load(&call, &gs, &cw, &fs).await?;
+    // `require_topic` then `check_differentiated_assignments`: read alone lets
+    // the author through, visible_to_user? does not.
     let can_read = perm
         .ask(|p| {
             let dt = &p.facts.coursework.discussion_topics[&topic.id];
-            p.grants(dt, Some(UserId(me)), "read")
+            p.grants(dt, Some(UserId(me)), "read") && p.topic_visible_to_user(dt, Some(UserId(me)))
         })
         .await?;
     if !can_read {
