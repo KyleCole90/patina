@@ -88,6 +88,10 @@ e_obs = course1.enroll_user(observer, "ObserverEnrollment", enrollment_state: "a
 e_inactive = course2.enroll_user(student1, "StudentEnrollment", enrollment_state: "inactive", section: sec2)
 e_teacher2 = course2.enroll_user(teacher, "TeacherEnrollment", enrollment_state: "active", section: sec2)
 
+# Group membership for include[]=group_ids parity
+grp1 = course1.groups.create!(name: "Study Group 1")
+grp1.add_user(student1)
+
 # Pairing (enable temp enrollments flag for pairing reads, then we'll test both)
 root.enable_feature!(:temporary_enrollments)
 pairing = TemporaryEnrollmentPairing.create!(root_account: root, created_by: admin, ending_enrollment_state: "completed")

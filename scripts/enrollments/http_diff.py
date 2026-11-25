@@ -47,7 +47,11 @@ def compare_read(a, b):
     if ("etag" in a[1]) != ("etag" in b[1]):
         problems.append(f"etag presence: rails={a[1].get('etag')!r} rust={b[1].get('etag')!r}")
     if a[2] != b[2]:
-        problems.append(f"body differs:\n    rails: {a[2][:500]!r}\n    rust : {b[2][:500]!r}")
+        # Rails' `update_enrollment_last_activity_at` touches `last_activity_at` on the first
+        # request from an enrolled user; ignore `last_activity_at` value differences only.
+        la_re = rb'"last_activity_at":(?:null|"[^"]*")'
+        if re.sub(la_re, b'"last_activity_at":"<LA>"', a[2]) != re.sub(la_re, b'"last_activity_at":"<LA>"', b[2]):
+            problems.append(f"body differs:\n    rails: {a[2][:500]!r}\n    rust : {b[2][:500]!r}")
     return problems
 
 def run_reads(rails, rust, s):
@@ -121,6 +125,10 @@ def run_reads(rails, rust, s):
             (who, False, f"/api/v1/accounts/{sub}/enrollments/{s['e_inactive_id']}"),
         ]
     reads += [
+        ("admin", False, f"/api/v1/courses/{c1}/enrollments?include[]=group_ids"),
+        ("admin", False, f"/api/v1/users/{s['observer_id']}/enrollments?include[]=observed_users"),
+        ("observer", False, f"/api/v1/users/{s['observer_id']}/enrollments?include[]=observed_users"),
+        ("outsider", False, f"/api/v1/users/{s['observer_id']}/enrollments?include[]=observed_users"),
         ("admin", False, f"/api/v1/courses/{c1}/enrollments?sis_section_id=SEC-A"),
         ("student1", False, f"/api/v1/courses/{c1}/enrollments?sis_section_id=SEC-A"),
         ("teacher", False, f"/api/v1/courses/{s['course_ovr_id']}/enrollments"),
@@ -232,7 +240,60 @@ def run_reads(rails, rust, s):
 
     print(f"reads: {same} same, {diffs} differ, {same + diffs} total")
     print(f"write-errors: {w_same} same, {w_diffs} differ, {w_same + w_diffs} total")
-    sys.exit(1 if (diffs or w_diffs) else 0)
+
+    # 6. HTML page parity (sections#show HTML, terms_api#index HTML, including unauthorized)
+    html_pages = [
+        ("admin", f"/courses/{c1}/sections/{s1a}"),
+        ("teacher", f"/courses/{c1}/sections/{s1a}"),
+        ("student1", f"/courses/{c1}/sections/{s1a}"),
+        ("outsider", f"/courses/{c1}/sections/{s1a}"),
+        ("admin", f"/accounts/{root}/terms"),
+        ("admin", f"/accounts/{root}/terms?term_name=Fall"),
+        ("sub_admin", f"/accounts/{root}/terms"),
+        ("student1", f"/accounts/{root}/terms"),
+    ]
+    def extract_env(raw):
+        txt = raw.decode("utf-8", errors="replace")
+        m = re.search(r"ENV\s*=\s*(\{.*?\});\s*\n\s*BRANDABLE_CSS_HANDLEBARS_INDEX", txt, re.S)
+        if not m:
+            return None
+        env = json.loads(m.group(1))
+        env.pop("AUTHENTICITY_TOKEN", None)
+        return env
+    def norm_html_content(raw):
+        txt = raw.decode("utf-8", errors="replace")
+        m = re.search(r'<div id="content"[^>]*>(.*?)</div>\s*</div>\s*<div id="right-side-wrapper"', txt, re.S)
+        body = m.group(1) if m else txt
+        body = re.sub(r'name="authenticity_token" value="[^"]*"', 'name="authenticity_token" value="<CSRF>"', body)
+        body = re.sub(r'\s+', ' ', body)
+        body = re.sub(r'>\s+<', '><', body)
+        body = re.sub(r'>\s+', '>', body)
+        body = re.sub(r'\s+<', '<', body)
+        return body.strip()
+    h_same = h_diffs = 0
+    for who, path in html_pages:
+        hdr = {"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8", "X-Canvas-Test-Now": "2026-11-24T12:00:00Z", "X-Canvas-Test-Time-Frozen": "1"}
+        b = send(rust, s, "GET", path, who, extra=hdr, session=True)
+        a = send(rails, s, "GET", path, who, extra=hdr, session=True)
+        probs = []
+        if a[0] != b[0]:
+            probs.append(f"status rails={a[0]} rust={b[0]}")
+        elif a[0] == 200:
+            ea, eb = extract_env(a[2]), extract_env(b[2])
+            if ea != eb:
+                for k in sorted(set((ea or {}).keys()) | set((eb or {}).keys())):
+                    if (ea or {}).get(k) != (eb or {}).get(k):
+                        probs.append(f"ENV[{k}]: rails={str((ea or {}).get(k))[:200]} rust={str((eb or {}).get(k))[:200]}")
+            ca, cb = norm_html_content(a[2]), norm_html_content(b[2])
+            if ca != cb:
+                probs.append(f"content differs:\n    rails: {ca[:400]}\n    rust : {cb[:400]}")
+        if probs:
+            h_diffs += 1
+            print(f"HTML DIFF GET who={who} {path}\n  " + "\n  ".join(probs))
+        else:
+            h_same += 1
+    print(f"html: {h_same} same, {h_diffs} differ, {h_same + h_diffs} total")
+    sys.exit(1 if (diffs or w_diffs or h_diffs) else 0)
 
 def run_writes(target, s, out_path):
     c1, c2, c3 = s["course1_id"], s["course2_id"], s["course3_id"]
@@ -241,7 +302,8 @@ def run_writes(target, s, out_path):
     u_out = s["outsider_id"]
 
     results = []
-    def step(name, method, path, who, body=None, session=False):
+    def step(name, method, path, who, body=None, session=False, form=False):
+        ct = None if body is None else ("application/x-www-form-urlencoded" if form else "application/json")
         st, hdrs, raw = send(
             target,
             s,
@@ -249,7 +311,7 @@ def run_writes(target, s, out_path):
             path,
             who,
             body=body,
-            content_type="application/json" if body is not None else None,
+            content_type=ct,
             session=session,
         )
         parsed = None
@@ -272,12 +334,15 @@ def run_writes(target, s, out_path):
     step("section_uncrosslist", "DELETE", f"/api/v1/sections/{new_sec_id}/crosslist", "admin")
     step("section_destroy", "DELETE", f"/api/v1/sections/{new_sec_id}", "admin")
 
-    # 1b. Web JSON section create -> destroy (as sent by course settings #add_section_form)
+    # 1b. Web JSON section create -> POST _method=patch update -> POST _method=delete destroy
     wsec = step("section_web_create", "POST", f"/courses/{c1}/sections", "admin", {
         "course_section": {"name": "Web Parity Section"}
     }, session=True)
     wsec_id = wsec.get("course_section", {}).get("id") if isinstance(wsec, dict) else None
-    step("section_web_destroy", "DELETE", f"/courses/{c1}/sections/{wsec_id}", "admin", session=True)
+    step("section_web_patch_override", "POST", f"/courses/{c1}/sections/{wsec_id}", "admin",
+         "_method=patch&course_section%5Bname%5D=Web+Parity+Section+Patched", session=True, form=True)
+    step("section_web_destroy", "POST", f"/courses/{c1}/sections/{wsec_id}", "admin",
+         "_method=delete", session=True, form=True)
 
     # 2. Term create -> update -> destroy
     term = step("term_create", "POST", f"/api/v1/accounts/{root}/terms", "admin", {
@@ -301,8 +366,8 @@ def run_writes(target, s, out_path):
     })
     e1_id = enr1.get("id") if isinstance(enr1, dict) else None
     step("enrollment_accept", "POST", f"/api/v1/courses/{c1}/enrollments/{e1_id}/accept", "outsider")
-    step("enrollment_deactivate", "DELETE", f"/api/v1/courses/{c1}/enrollments/{e1_id}?task=deactivate", "admin")
-    step("enrollment_reactivate", "PUT", f"/api/v1/courses/{c1}/enrollments/{e1_id}/reactivate", "admin")
+    step("enrollment_deactivate", "POST", f"/api/v1/courses/{c1}/enrollments/{e1_id}?task=deactivate", "admin", "_method=delete", form=True)
+    step("enrollment_reactivate", "POST", f"/api/v1/courses/{c1}/enrollments/{e1_id}/reactivate", "admin", "_method=put", form=True)
     step("enrollment_conclude", "DELETE", f"/api/v1/courses/{c1}/enrollments/{e1_id}?task=conclude", "admin")
     step("enrollment_delete", "DELETE", f"/api/v1/courses/{c1}/enrollments/{e1_id}?task=delete", "admin")
 

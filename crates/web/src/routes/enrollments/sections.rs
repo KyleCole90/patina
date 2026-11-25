@@ -6,11 +6,12 @@ use std::collections::HashMap;
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_db::enrollments_store::{self as store, CourseRow, NewSection, SectionRow, UpdateSection};
-use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::user::UserArgs;
 use canvas_serializers::{Need, Rows, Unported};
-use chrono::NaiveDateTime;
+use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::{
@@ -19,6 +20,10 @@ use super::{
     parse_iso8601, strip_json_suffix, unauthorized_with_no_cache,
 };
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::page::env_helpers::insert_student_context_cards_js_env;
+use crate::page::rce::ToolContext;
+use crate::page::{self, CourseShell, Crumb, Page as HtmlPage, Req, Shell};
+use crate::redirect::{found, html_escape};
 use crate::routes::courses::{
     Outcome, Perm, accept_language, english, english_context, find_course, require_user,
     ruby_array, unauthorized, view,
@@ -495,9 +500,6 @@ pub async fn update(
     lang: Option<String>,
     accept_json: bool,
 ) -> Outcome {
-    if !is_api && !accept_json {
-        return Err(Fallback("non-API HTML form submit on sections#update"));
-    }
     check_english(&call, lang.as_deref()).await?;
     if let Some(res) = require_user(&call)? {
         return Ok(res);
@@ -529,6 +531,9 @@ pub async fn update(
         })
         .await?;
     if !can_update {
+        if !is_api && !accept_json {
+            return Err(Fallback("sections#update unauthorized HTML"));
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -564,6 +569,9 @@ pub async fn update(
     let new_name = if !override_sis_stickiness_false && params.has("course_section[name]") {
         let n = params.get("course_section[name]").unwrap_or("").to_string();
         if n.is_empty() {
+            if !is_api && !accept_json {
+                return Err(Fallback("sections#update HTML validation error"));
+            }
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({"errors": {"name": [{"attribute": "name", "message": "is too short (minimum is 1 character)", "type": "is too short (minimum is 1 character)"}]}}),
@@ -594,6 +602,9 @@ pub async fn update(
 
     if let (Some(s), Some(e)) = (new_start, new_end) {
         if e < s {
+            if !is_api && !accept_json {
+                return Err(Fallback("sections#update HTML validation error"));
+            }
             let msg = "End date cannot be before start date";
             return Ok(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
@@ -606,6 +617,9 @@ pub async fn update(
     if new_sis != section.sis_source_id {
         if let Some(ref s) = new_sis {
             if store::section_sis_taken(pool, section.root_account_id, s, Some(section.id)).await? {
+                if !is_api && !accept_json {
+                    return Err(Fallback("sections#update HTML validation error"));
+                }
                 let msg = format!("SIS ID \"{s}\" is already in use");
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
@@ -617,6 +631,9 @@ pub async fn update(
     if new_int != section.integration_id {
         if let Some(ref i) = new_int {
             if store::section_integration_taken(pool, section.root_account_id, i, Some(section.id)).await? {
+                if !is_api && !accept_json {
+                    return Err(Fallback("sections#update HTML validation error"));
+                }
                 let msg = format!("INTEGRATION ID \"{i}\" is already in use");
                 return Ok(call.error(ApiError::Json(
                     StatusCode::BAD_REQUEST,
@@ -658,6 +675,9 @@ pub async fn update(
     store::touch_course(&mut *tx, course.id, now).await?;
     tx.commit().await?;
 
+    if !is_api && !accept_json {
+        return Ok(found(&format!("{}/courses/{}/sections/{}", call.origin, course.id, updated.id)));
+    }
     render_written_section(&call, &course, &updated, is_api).await
 }
 
@@ -1019,3 +1039,413 @@ async fn load_course_and_section(
 fn _keep_imports() {
     let _ = (accept_language, local_id, unauthorized_with_no_cache);
 }
+
+// ---------------------------------------------------------------------------
+// `GET /courses/:course_id/sections/:id` HTML (`SectionsController#show`)
+// ---------------------------------------------------------------------------
+
+const SECTION_SHOW_RIGHTS: &[&'static str] = &[
+    "read",
+    "manage",
+    "read_sis",
+    "read_roster",
+    "manage_students",
+    "allow_course_admin_actions",
+    "manage_grades",
+    "view_all_grades",
+];
+
+fn masked_csrf(token: &canvas_core::csrf::Raw) -> String {
+    let mut pad = [0u8; 32];
+    let _ = getrandom::fill(&mut pad);
+    canvas_core::csrf::mask(token, pad)
+}
+
+fn section_datetime_string(dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = MONTHS[(dt.month().saturating_sub(1)) as usize];
+    let day = dt.day();
+    let date_str = if dt.year() == now.year() {
+        format!("{mon} {day}")
+    } else {
+        format!("{mon} {day}, {}", dt.year())
+    };
+    let h24 = dt.hour();
+    let (ampm, h12) = if h24 == 0 {
+        ("am", 12)
+    } else if h24 < 12 {
+        ("am", h24)
+    } else if h24 == 12 {
+        ("pm", 12)
+    } else {
+        ("pm", h24 - 12)
+    };
+    let min = dt.minute();
+    let time_str = if min == 0 {
+        format!("{h12}{ampm}")
+    } else {
+        format!("{h12}:{min:02}{ampm}")
+    };
+    format!("{date_str} at {time_str}")
+}
+
+fn friendly_datetime_html(dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    let text = section_datetime_string(dt, now);
+    format!("<time data-html-tooltip-title=\"\" data-tooltip=\"top\">{text}</time>")
+}
+
+fn pluralize_enrollment(count: i64, kind: &str) -> String {
+    if count == 1 {
+        format!("1 {kind} Enrollment")
+    } else {
+        format!("{count} {kind} Enrollments")
+    }
+}
+
+pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Result<Response, Fallback> {
+    if raw_course.contains('.') || raw_id.contains('.') {
+        return Err(Fallback("sections#show format suffix"));
+    }
+    let course_id: i64 = raw_course.parse().map_err(|_| Fallback("sections#show non-numeric course_id"))?;
+    let section_id: i64 = raw_id.parse().map_err(|_| Fallback("sections#show non-numeric section_id"))?;
+
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, SECTION_SHOW_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let now = req.ctx.clock.now_naive();
+    let me = shell.user.id;
+
+    let Some(section) = store::course_section_by_id(pool, course_id, section_id).await? else {
+        return Err(Fallback("sections#show section not found HTML"));
+    };
+    if section.workflow_state == "deleted" {
+        return Err(Fallback("sections#show deleted section HTML"));
+    }
+    let Some(course) = store::course_by_id(pool, course_id).await? else {
+        return Err(Fallback("sections#show course missing"));
+    };
+    let nonxlist_course = match section.nonxlist_course_id {
+        Some(ncid) => store::course_by_id(pool, ncid).await?,
+        None => None,
+    };
+
+    // Check section & related permissions
+    let mut courses_scope = vec![CourseId(course.id)];
+    if let Some(ref nc) = nonxlist_course {
+        if nc.id != course.id {
+            courses_scope.push(CourseId(nc.id));
+        }
+    }
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: courses_scope,
+        course_sections: vec![section.id],
+        accounts: vec![
+            AccountId(course.account_id),
+            AccountId(course.root_account_id),
+            AccountId(shell.site_admin),
+        ],
+        ..Default::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let mut pf = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags);
+    let (can_read, can_update, can_manage_nonxlist, can_manage_sis) = pf
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            let s = facts.group_facts.course_sections.get(&section.id);
+            let read = s.is_some_and(|sec| p.grants(sec, Some(UserId(me)), "read"));
+            let upd = s.is_some_and(|sec| p.grants(sec, Some(UserId(me)), "update"));
+            let nx = nonxlist_course.as_ref().is_some_and(|nc| {
+                facts
+                    .courses
+                    .get(&CourseId(nc.id))
+                    .is_some_and(|c| p.grants(c, Some(UserId(me)), "manage_sections_edit"))
+            });
+            let sis = p.grants(p.account(AccountId(course.root_account_id)), Some(UserId(me)), "manage_sis");
+            (read, upd, nx, sis)
+        })
+        .await
+        .map_err(|_| Fallback("sections#show policy eval"))?;
+
+    if !can_read {
+        return Err(Fallback("sections#show unauthorized HTML"));
+    }
+
+    let (active_cnt, completed_cnt, pending_cnt, student_cnt) =
+        store::section_show_enrollment_counts(pool, section.id).await?;
+
+    let mut env = Map::new();
+    if ctx.can("manage") {
+        let acct_chain = store::account_chain_ids(pool, course.account_id).await?;
+        insert_student_context_cards_js_env(
+            &mut env,
+            pool,
+            &shell.base_url,
+            ToolContext::Course(course.id),
+            &acct_chain,
+            |r| Some(ctx.can(r)),
+        )
+        .await?;
+    }
+
+    // Build right_side
+    let mut right_side = String::new();
+    if can_update {
+        right_side.push_str(
+            "<a href=\"#\" class=\"btn button-sidebar-wide edit_section_link\"><i class=\"icon-edit\"></i> Edit Section</a>\n",
+        );
+        if let Some(ref nc) = nonxlist_course {
+            if can_manage_nonxlist {
+                let props = json!({
+                    "courseName": nc.name,
+                    "enrollmentsCount": student_cnt,
+                    "sectionId": section.id.to_string(),
+                    "courseId": course.id.to_string(),
+                    "nonxlistCourseId": nc.id.to_string(),
+                });
+                let props_esc = html_escape(&props.to_string());
+                right_side.push_str(&format!(
+                    "<div id=\"uncrosslist_link_button_container\" data-props=\"{props_esc}\"></div>\n"
+                ));
+            }
+        }
+        let crosslist_props = json!({
+            "sectionId": section.id.to_string(),
+            "isAlreadyCrosslisted": section.nonxlist_course_id.is_some(),
+            "nonxlistCourseId": section.nonxlist_course_id.map(|id| id.to_string()),
+            "nonxlistCourseName": nonxlist_course.as_ref().and_then(|c| c.name.as_deref()),
+            "enrollmentsCount": student_cnt,
+            "manageableCoursesUrl": format!("/users/{me}/manageable_courses.json"),
+            "confirmCrosslistUrl": format!("/courses/{}/sections/{}/crosslist/confirm/:id", course.id, section.id),
+            "crosslistUrl": format!("/courses/{}/sections/{}/crosslist", course.id, section.id),
+        });
+        let cl_esc = html_escape(&crosslist_props.to_string());
+        right_side.push_str(&format!(
+            "<div id=\"crosslist_link_button_container\" data-props=\"{cl_esc}\"></div>\n"
+        ));
+    }
+    right_side.push_str(&format!(
+        "<a href=\"/courses/{}/settings\" class=\"btn button-sidebar-wide\"><i class=\"icon-settings\"></i> Back to Course Settings</a>\n",
+        course.id
+    ));
+
+    // Build main content (`app/views/sections/show.html.erb`)
+    let csrf_input = if req.ctx.csrf.checked {
+        format!(
+            "<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
+            html_escape(&masked_csrf(&req.ctx.csrf.token))
+        )
+    } else {
+        String::new()
+    };
+    let sec_name_esc = html_escape(&section.name);
+    let show_sis = (section.sis_source_id.as_deref().is_some_and(|s| !s.is_empty()) && ctx.can("read_sis"))
+        || can_manage_sis;
+    let start_iso = section
+        .start_at
+        .map(|d| crate::api::json::time(d.and_utc()))
+        .unwrap_or_default();
+    let end_iso = section
+        .end_at
+        .map(|d| crate::api::json::time(d.and_utc()))
+        .unwrap_or_default();
+    let checked_attr = if section.restrict_enrollments_to_section_dates.unwrap_or(false) {
+        " checked=\"checked\""
+    } else {
+        ""
+    };
+    let can_roster = ctx.can("read_roster")
+        || ctx.can("manage_students")
+        || ctx.can("allow_course_admin_actions");
+
+    let mut content = String::with_capacity(4096);
+    content.push_str(SECTION_SHOW_CSS);
+    content.push_str(&format!(
+        "<form class=\"edit_course_section\" id=\"edit_section_form\" style=\"display: none;\" action=\"/courses/{}/sections/{}\" accept-charset=\"UTF-8\" method=\"post\">\
+         <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />\
+         <input type=\"hidden\" name=\"_method\" value=\"patch\" autocomplete=\"off\" />\
+         {csrf_input}\n\
+         <table class=\"formtable\">\n\
+           <tr>\n\
+             <td><label for=\"course_section_name\">Section Name<abbr>*</abbr>:</label></td>\n\
+             <td><input aria-describedby=\"course_section_name_errors\" type=\"text\" value=\"{sec_name_esc}\" name=\"course_section[name]\" id=\"course_section_name\" /><div id=\"course_section_name_errors\"></div></td>\n\
+           </tr>\n",
+        course.id, section.id
+    ));
+    if show_sis {
+        let sis_esc = html_escape(section.sis_source_id.as_deref().unwrap_or(""));
+        content.push_str("  <tr>\n    <td><label for=\"course_section_sis_source_id\">SIS ID:</label></td>\n    <td><span class=\"course_form\">");
+        if can_manage_sis {
+            content.push_str(&format!(
+                "<input style=\"width: 50px;\" title=\"SIS ID\" value=\"{sis_esc}\" type=\"text\" name=\"course_section[sis_source_id]\" id=\"course_section_sis_source_id\" />"
+            ));
+        } else {
+            content.push_str(&sis_esc);
+        }
+        content.push_str("</span></td>\n  </tr>\n");
+    }
+    content.push_str(&format!(
+        "  <tr>\n\
+             <td></td>\n\
+             <td><div style=\"font-size: 0.8em;\">Changing section dates may override course and term availability settings and placement in the Courses page and Dashboard. Please confirm term and course dates before modifying section dates.</div></td>\n\
+           </tr>\n\
+           <tr>\n\
+             <td>\n\
+               <label for=\"course_section_start_at\">Starts:</label>\n\
+               <label class=\"screenreader-only\" id=\"section_starts_at_label\">Section starts at Format Like YYYY-MM-DD hh:mm</label>\n\
+             </td>\n\
+             <td>\n\
+               <input type=\"hidden\" name=\"start_datetime_value\" id=\"start_datetime_value\" value=\"{start_iso}\" autocomplete=\"off\" />\n\
+               <div id=\"course_section_start_datetime_input\"></div>\n\
+             </td>\n\
+           </tr>\n\
+           <tr>\n\
+             <td>\n\
+               <label for=\"course_section_end_at\">Ends:</label>\n\
+               <label class=\"screenreader-only\" id=\"section_ends_at_label\">Section ends at Format Like YYYY-MM-DD hh:mm</label>\n\
+             </td>\n\
+             <td>\n\
+               <input type=\"hidden\" name=\"end_datetime_value\" id=\"end_datetime_value\" value=\"{end_iso}\" autocomplete=\"off\" />\n\
+               <div id=\"course_section_end_datetime_input\"></div>\n\
+             </td>\n\
+           </tr>\n\
+           <tr>\n\
+             <td></td>\n\
+             <td>\n\
+               <input name=\"course_section[restrict_enrollments_to_section_dates]\" type=\"hidden\" value=\"0\" autocomplete=\"off\" />\
+               <input aria-describedby=\"restrict-enrollments-description\" type=\"checkbox\" value=\"1\"{checked_attr} name=\"course_section[restrict_enrollments_to_section_dates]\" id=\"course_section_restrict_enrollments_to_section_dates\" />\n\
+               <label for=\"course_section_restrict_enrollments_to_section_dates\">Students can only participate in the course between these dates</label>\n\
+               <div style=\"font-size: 0.8em;\" id=\"restrict-enrollments-description\">When selected, the course section is in a read-only state outside these dates.</div>\n\
+             </td>\n\
+           </tr>\n\
+           <tr>\n\
+             <td colspan=\"2\">\n\
+               <div class=\"form-actions\">\n\
+                 <button type=\"button\" class=\"btn cancel_button button-secondary\">Cancel</button>\n\
+                 <button type=\"submit\" class=\"btn btn-primary submit_button\">Update Section</button>\n\
+               </div>\n\
+             </td>\n\
+           </tr>\n\
+         </table>\n\
+         </form>\n\
+         <h2 id=\"section_name\">{sec_name_esc}</h2>\n\
+         <div style=\"margin-bottom: 20px;\">\n\
+           <div id=\"enrollments_div\">\n\
+             <table id=\"enrollment_table\">\n"
+    ));
+    if pending_cnt > 0 {
+        content.push_str(&format!(
+            "<tr><td class=\"pending_enrollments\">{}</td></tr>\n",
+            pluralize_enrollment(pending_cnt, "Pending")
+        ));
+    }
+    if active_cnt > 0 {
+        content.push_str(&format!(
+            "<tr><td class=\"active_enrollments\">{}</td></tr>\n",
+            pluralize_enrollment(active_cnt, "Active")
+        ));
+    }
+    if completed_cnt > 0 {
+        content.push_str(&format!(
+            "<tr><td class=\"completed_enrollments\">{}</td></tr>\n",
+            pluralize_enrollment(completed_cnt, "Completed")
+        ));
+    }
+    content.push_str("    </table>\n  </div>\n");
+    if show_sis {
+        let sis_esc = html_escape(section.sis_source_id.as_deref().unwrap_or(""));
+        content.push_str(&format!(
+            "  <div>SIS ID: <span class=\"sis_source_id\">{sis_esc}</span></div>\n"
+        ));
+    }
+    if section.start_at.is_some() || section.end_at.is_some() {
+        content.push_str("  <div>\n");
+        match (section.start_at, section.end_at) {
+            (Some(s), Some(e)) => {
+                content.push_str(&format!(
+                    "    Runs from {} to {}\n",
+                    friendly_datetime_html(s, now),
+                    friendly_datetime_html(e, now)
+                ));
+            }
+            (None, Some(e)) => {
+                content.push_str(&format!("    Runs until {}\n", friendly_datetime_html(e, now)));
+            }
+            (Some(s), None) => {
+                content.push_str(&format!(
+                    "    Runs from {} with no end date\n",
+                    friendly_datetime_html(s, now)
+                ));
+            }
+            (None, None) => {}
+        }
+        content.push_str("  </div>\n  <div style=\"margin-left: 10px; font-size: 0.8em;\">");
+        if section.restrict_enrollments_to_section_dates.unwrap_or(false) {
+            content.push_str("Students can only participate in the course between these dates");
+        }
+        content.push_str("</div>\n");
+    }
+    content.push_str("</div>\n");
+    if can_roster {
+        content.push_str(
+            "<div class=\"enrollments-lists\">\n\
+               <h3>Current Enrollments</h3>\n\
+               <div class=\"user-list-wrapper\" id=\"current-enrollment-list\">\n\
+                 <ul class=\"user_list\"></ul>\n\
+               </div>\n\
+               <h3>Completed Enrollments</h3>\n\
+               <div class=\"user-list-wrapper\" id=\"completed-enrollment-list\">\n\
+                 <ul class=\"user_list\"></ul>\n\
+               </div>\n\
+             </div>\n",
+        );
+    }
+
+    let page_spec = ctx.page(HtmlPage {
+        title: Some(section.name.clone()),
+        js_bundles: vec!["section"],
+        env,
+        crumbs: vec![Crumb::link(
+            section.name,
+            format!("/courses/{}/sections/{}", course.id, section.id),
+        )],
+        context_in_env: true,
+        content,
+        right_side: Some(right_side),
+        ..Default::default()
+    });
+    page::render(&req, &shell, page_spec).await
+}
+
+const SECTION_SHOW_CSS: &str = r#"<style>
+#course_form .course_form { display: none; }
+#course_form.editing .course_form { display: inline; }
+#course_form.editing .course_info { display: none; }
+#course_form .date_entry { width: 100px; }
+.user-list-wrapper { margin-bottom: 32px; min-height: 32px; position: relative; }
+ul.user_list { list-style: none; padding-left: 0px; margin-top: 0px; max-width: 400px; }
+ul.user_list li.user { padding-left: 10px; color: #444; line-height: 1.5em; -moz-border-radius: 5px; }
+ul.user_list li.user:hover { background-color: #eee; }
+ul.user_list li.user .email { font-size: 0.8em; margin: -5px 10px 5px; }
+ul.user_list li.user .section { font-size: 0.8em; margin: -5px 10px 5px; }
+ul.user_list li.user .short_name { font-size: 0.8em; margin: -2px 10px 0px; }
+ul.user_list li.user .enrollment_type { font-size: 0.8em; margin: -2px 10px 0px; }
+ul.user_list li.user .links { float: right; padding-right: 20px; padding-top: 5px; visibility: hidden; }
+ul.user_list li.user .links a { text-decoration: none; }
+ul.user_list li.user:hover .links { float: right; padding-right: 20px; visibility: visible; }
+ul.user_list li.user.pending { color: #888; font-style: italic; }
+h3 .tally { font-family: arial,sans-serif; font-size: 12px; padding-left: 5px; }
+.associated_user { display: none; }
+#edit_section_form { margin-bottom: 20px; }
+#edit_section_form .form-actions { background: none; border: 0; padding: 0; text-align: left; }
+</style>
+"#;

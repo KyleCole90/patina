@@ -2469,3 +2469,123 @@ pub async fn user_is_student_in_course_including_future(
     .await
 }
 
+/// Counts for `SectionsController#show` HTML view:
+/// `(active, completed, pending, student)` among non-deleted, non-fake enrollments.
+pub async fn section_show_enrollment_counts(
+    pool: &PgPool,
+    section_id: i64,
+) -> Result<(i64, i64, i64, i64), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           COUNT(*) FILTER (WHERE workflow_state = 'active') AS active_cnt,
+           COUNT(*) FILTER (WHERE workflow_state = 'completed') AS completed_cnt,
+           COUNT(*) FILTER (WHERE workflow_state IN ('invited', 'pending')) AS pending_cnt,
+           COUNT(*) FILTER (WHERE type = 'StudentEnrollment') AS student_cnt
+         FROM public.enrollments
+         WHERE course_section_id = $1
+           AND workflow_state <> 'deleted'
+           AND type <> 'StudentViewEnrollment'",
+    )
+    .bind(section_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Accepted group memberships for `user_ids` in active groups of `course_id`,
+/// ordered by `groups.id ASC`.
+pub async fn course_user_group_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT gm.user_id, gm.group_id
+         FROM public.group_memberships gm
+         INNER JOIN public.groups g ON g.id = gm.group_id
+         WHERE g.context_type = 'Course' AND g.context_id = $1
+           AND g.workflow_state <> 'deleted'
+           AND gm.workflow_state = 'accepted'
+           AND gm.user_id = ANY($2)
+         ORDER BY g.id ASC",
+    )
+    .bind(course_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active enrollment terms for `TermsApiController#index` HTML view,
+/// ordered by `COALESCE(start_at, created_at) DESC, id ASC`.
+pub async fn list_active_terms_for_html(
+    pool: &PgPool,
+    root_account_id: i64,
+    term_name: Option<&str>,
+) -> Result<Vec<TermRow>, sqlx::Error> {
+    if let Some(name) = term_name {
+        let pat = format!("%{name}%");
+        sqlx::query_as(&format!(
+            "SELECT {TERM_COLS} FROM public.enrollment_terms
+             WHERE root_account_id = $1 AND workflow_state = 'active' AND name ILIKE $2
+             ORDER BY COALESCE(start_at, created_at) DESC, id ASC"
+        ))
+        .bind(root_account_id)
+        .bind(pat)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(&format!(
+            "SELECT {TERM_COLS} FROM public.enrollment_terms
+             WHERE root_account_id = $1 AND workflow_state = 'active'
+             ORDER BY COALESCE(start_at, created_at) DESC, id ASC"
+        ))
+        .bind(root_account_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+/// Active `grading_period_groups` `(id, title)` for displaying on `terms_api#index` HTML.
+pub async fn active_grading_period_group_titles(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<String>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, title FROM public.grading_period_groups
+         WHERE id = ANY($1) AND workflow_state = 'active'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Non-ended student enrollment IDs `(course_id, user_id, enrollment_id)` for observed users
+/// (`Course#student_enrollments.not_ended` used by `observed_users` include).
+pub async fn observed_student_enrollment_ids(
+    pool: &PgPool,
+    course_ids: &[i64],
+    user_ids: &[i64],
+) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
+    if course_ids.is_empty() || user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT course_id, user_id, id
+         FROM public.enrollments
+         WHERE course_id = ANY($1)
+           AND user_id = ANY($2)
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND workflow_state NOT IN ('deleted', 'rejected', 'completed')
+         ORDER BY id ASC",
+    )
+    .bind(course_ids)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+

@@ -39,7 +39,13 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/sections/user_count", ported(get(sections_user_count)))
         .route(
             "/courses/{course_id}/sections/{id}",
-            ported(get(sections_web_show).put(sections_web_update).patch(sections_web_update).delete(sections_web_destroy)),
+            ported(
+                get(sections_web_show)
+                    .post(sections_web_method_override)
+                    .put(sections_web_update)
+                    .patch(sections_web_update)
+                    .delete(sections_web_destroy),
+            ),
         )
         .route(
             "/courses/{course_id}/sections/{id}/crosslist/confirm/{new_course_id}",
@@ -69,12 +75,18 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/users/{user_id}/enrollments", ported(get(enrollments_user_index)))
         .route("/api/v1/users/{user_id}/enrollments.json", ported(get(enrollments_user_index)))
         .route("/api/v1/accounts/{account_id}/enrollments/{id}", ported(get(enrollments_show)))
-        .route("/api/v1/courses/{course_id}/enrollments/{id}", ported(delete(enrollments_destroy)))
+        .route(
+            "/api/v1/courses/{course_id}/enrollments/{id}",
+            ported(delete(enrollments_destroy).post(enrollments_destroy_override)),
+        )
         .route("/api/v1/courses/{course_id}/enrollments/{id}/accept", ported(post(enrollments_accept)))
         .route("/api/v1/courses/{course_id}/enrollments/{id}/accept.json", ported(post(enrollments_accept)))
         .route("/api/v1/courses/{course_id}/enrollments/{id}/reject", ported(post(enrollments_reject)))
         .route("/api/v1/courses/{course_id}/enrollments/{id}/reject.json", ported(post(enrollments_reject)))
-        .route("/api/v1/courses/{course_id}/enrollments/{id}/reactivate", ported(put(enrollments_reactivate)))
+        .route(
+            "/api/v1/courses/{course_id}/enrollments/{id}/reactivate",
+            ported(put(enrollments_reactivate).post(enrollments_reactivate_override)),
+        )
         .route("/api/v1/courses/{course_id}/enrollments/{id}/reactivate.json", ported(put(enrollments_reactivate)))
         .route("/api/v1/accounts/{account_id}/bulk_enrollment", ported(post(enrollments_bulk)))
         .route("/api/v1/accounts/{account_id}/bulk_enrollment.json", ported(post(enrollments_bulk)))
@@ -149,13 +161,27 @@ async fn sections_web_show(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    if !wants_json(&req) {
+        return crate::page::serve(app, req, move |r| sections::web_show_html(r, course, id)).await;
+    }
+    let lang = accept_language(&req);
+    web_api::serve(app, req, move |call| sections::api_show(call, Some(course), id, lang)).await
+}
+
+async fn sections_web_method_override(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
     let lang = accept_language(&req);
     let json = wants_json(&req);
-    web_api::serve(app, req, move |call| async move {
-        if !json {
-            return Err(Fallback("sections#show HTML page"));
+    web_api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        match method.as_deref() {
+            Some("put") | Some("patch") => sections::update(call, Some(course), id, false, lang, json).await,
+            Some("delete") => sections::destroy(call, Some(course), id, false, lang, json).await,
+            _ => Err(Fallback("POST sections without _method override")),
         }
-        sections::api_show(call, Some(course), id, lang).await
     })
     .await
 }
@@ -253,15 +279,11 @@ async fn terms_api_index(State(app): State<AppState>, Path(account): Path<String
 }
 
 async fn terms_web_index(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {
+    if !wants_json(&req) {
+        return crate::page::serve(app, req, move |r| terms::web_index_html(r, account)).await;
+    }
     let lang = accept_language(&req);
-    let json = wants_json(&req);
-    web_api::serve(app, req, move |call| async move {
-        if !json {
-            return Err(Fallback("terms_api#index HTML page"));
-        }
-        terms::api_index(call, account, lang).await
-    })
-    .await
+    web_api::serve(app, req, move |call| terms::api_index(call, account, lang)).await
 }
 
 async fn terms_api_show(
@@ -362,6 +384,22 @@ async fn enrollments_destroy(
     web_api::serve_json(app, req, move |call| api::destroy(call, course, id, lang)).await
 }
 
+async fn enrollments_destroy_override(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    web_api::serve_json(app, req, move |call| async move {
+        if call.params.get("_method").map(str::to_ascii_lowercase).as_deref() == Some("delete") {
+            api::destroy(call, course, id, lang).await
+        } else {
+            Err(Fallback("POST enrollments/:id without _method=delete"))
+        }
+    })
+    .await
+}
+
 async fn enrollments_accept(
     State(app): State<AppState>,
     Path((course, id)): Path<(String, String)>,
@@ -387,6 +425,22 @@ async fn enrollments_reactivate(
 ) -> Response {
     let lang = accept_language(&req);
     web_api::serve_json(app, req, move |call| api::reactivate(call, course, id, lang)).await
+}
+
+async fn enrollments_reactivate_override(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    web_api::serve_json(app, req, move |call| async move {
+        if call.params.get("_method").map(str::to_ascii_lowercase).as_deref() == Some("put") {
+            api::reactivate(call, course, id, lang).await
+        } else {
+            Err(Fallback("POST enrollments/:id/reactivate without _method=put"))
+        }
+    })
+    .await
 }
 
 async fn enrollments_bulk(State(app): State<AppState>, Path(account): Path<String>, req: Request) -> Response {

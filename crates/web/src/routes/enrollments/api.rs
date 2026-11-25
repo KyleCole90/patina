@@ -192,30 +192,74 @@ async fn render_enrollments_json(
     include_user: bool,
     grading_period_id: Option<i64>,
 ) -> Result<Vec<Value>, Fallback> {
-    if includes.iter().any(|i| i == "group_ids") {
-        return Err(Fallback("enrollment_json user group_ids"));
-    }
     if includes.iter().any(|i| i == "uuid") {
         return Err(Fallback("enrollment_json user uuid"));
     }
     let pool = call.ctx.app.db.default_pool();
+    let include_group_ids = includes.iter().any(|i| i == "group_ids");
     let include_providers = includes.iter().any(|i| i == "temporary_enrollment_providers");
+    let include_observed = includes.iter().any(|i| i == "observed_users");
+    let manual_observed = include_observed && context_course_id.is_none();
     let mut need = Need {
         course: context_course_id,
         enrollments: enrollment_ids.to_vec(),
-        observed: includes.iter().any(|i| i == "observed_users"),
+        observed: include_observed && context_course_id.is_some(),
         ..Need::default()
     };
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut extra_users: Vec<i64> = Vec::new();
+    let mut obs_course_ids: Vec<i64> = Vec::new();
+    let mut obs_user_ids: Vec<i64> = Vec::new();
     if include_providers {
-        let provider_ids: Vec<i64> = enrollment_ids
-            .iter()
-            .filter_map(|eid| rows.enrollments.get(eid)?.temporary_enrollment_source_user_id)
-            .filter(|uid| !rows.users.contains_key(uid))
-            .collect();
-        if !provider_ids.is_empty() {
-            need.users = provider_ids;
-            rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+        for eid in enrollment_ids {
+            if let Some(pid) = rows.enrollments.get(eid).and_then(|e| e.temporary_enrollment_source_user_id) {
+                if !rows.users.contains_key(&pid) && !extra_users.contains(&pid) {
+                    extra_users.push(pid);
+                }
+            }
+        }
+    }
+    if manual_observed {
+        for eid in enrollment_ids {
+            if let Some(e) = rows.enrollments.get(eid) {
+                if e.kind == "ObserverEnrollment" {
+                    if let Some(aid) = e.associated_user_id {
+                        if !rows.users.contains_key(&aid) && !extra_users.contains(&aid) {
+                            extra_users.push(aid);
+                        }
+                        if !obs_course_ids.contains(&e.course_id) {
+                            obs_course_ids.push(e.course_id);
+                        }
+                        if !obs_user_ids.contains(&aid) {
+                            obs_user_ids.push(aid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut obs_enr_by_cu: HashMap<(i64, i64), Vec<i64>> = HashMap::new();
+    let mut extra_enr_ids: Vec<i64> = Vec::new();
+    if manual_observed && !obs_course_ids.is_empty() {
+        for (cid, uid, eid) in store::observed_student_enrollment_ids(pool, &obs_course_ids, &obs_user_ids).await? {
+            obs_enr_by_cu.entry((cid, uid)).or_default().push(eid);
+            if !need.enrollments.contains(&eid) && !extra_enr_ids.contains(&eid) {
+                extra_enr_ids.push(eid);
+            }
+        }
+    }
+    if !extra_users.is_empty() || !extra_enr_ids.is_empty() {
+        need.users.extend(extra_users);
+        need.enrollments.extend(extra_enr_ids);
+        rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    }
+    let mut groups_by_user: HashMap<i64, Vec<i64>> = HashMap::new();
+    if include_group_ids {
+        if let Some(cid) = context_course_id {
+            let all_uids: Vec<i64> = rows.users.keys().copied().collect();
+            for (uid, gid) in store::course_user_group_ids(pool, cid, &all_uids).await? {
+                groups_by_user.entry(uid).or_default().push(gid);
+            }
         }
     }
     if let Some(gpid) = grading_period_id {
@@ -241,9 +285,18 @@ async fn render_enrollments_json(
         HashMap::new()
     };
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let user_includes: Vec<String> = includes
+    // Strip `group_ids` (and `observed_users` when `manual_observed`) before passing into
+    // `canvas_serializers`; we populate them locally below.
+    let ser_includes: Vec<String> = includes
         .iter()
-        .filter(|i| matches!(i.as_str(), "avatar_url" | "group_ids" | "uuid" | "email"))
+        .filter(|i| {
+            i.as_str() != "group_ids" && (!manual_observed || i.as_str() != "observed_users")
+        })
+        .cloned()
+        .collect();
+    let user_includes: Vec<String> = ser_includes
+        .iter()
+        .filter(|i| matches!(i.as_str(), "avatar_url" | "uuid" | "email"))
         .cloned()
         .collect();
 
@@ -294,31 +347,41 @@ async fn render_enrollments_json(
                     let fgo_on = Some(fgo_flags.get(&e.course_id).copied().unwrap_or(false));
                     let mut base = v.enrollment_json_ext(
                         eid,
-                        includes,
+                        &ser_includes,
                         &[],
                         &opts,
                         context_course_id,
                         tstate,
                         fgo_on,
                     )?;
-                    let render_user_obj = |uid: i64| -> Result<Map<String, Value>, Unported> {
+                    let render_user_obj = |uid: i64, user_enrs: Option<&[i64]>| -> Result<Map<String, Value>, Unported> {
                         let mut user_obj = v.user_json(&UserArgs {
                             user: uid,
                             includes: &user_includes,
                             course: context_course_id,
-                            enrollments: None,
+                            enrollments: user_enrs,
                             excludes: &[],
                         })?;
+                        if include_group_ids {
+                            let gids: Vec<Value> = groups_by_user
+                                .get(&uid)
+                                .map(|list| list.iter().map(|&id| json!(id)).collect())
+                                .unwrap_or_default();
+                            user_obj.insert("group_ids".into(), Value::Array(gids));
+                        }
                         // When `@context` is a `User` (`GET /api/v1/users/:user_id/enrollments`),
                         // `user_json` checks permissions on the target `User` rather than a `Course`,
                         // adding `sis_user_id`, `integration_id`, `sis_import_id`, `login_id` right
                         // after `short_name` if authorized.
                         if context_course_id.is_none() {
                             if let Some(me_id) = me {
-                                let u_policy = &p.facts.users[&UserId(uid)];
+                                // `@context` is the target user of `/api/v1/users/:user_id/enrollments` (`e.user_id`),
+                                // while the serialized user / pseudonym belongs to `uid` (which may be `observed_user`).
+                                let ctx_uid = e.user_id;
+                                let u_policy = &p.facts.users[&UserId(ctx_uid)];
                                 let domain_root = call.ctx.domain_root_account.id;
-                                let logins = rows.pseudonyms.get(&uid).map_or(&[][..], Vec::as_slice);
-                                let user_acct = logins
+                                let ctx_logins = rows.pseudonyms.get(&ctx_uid).map_or(&[][..], Vec::as_slice);
+                                let user_acct = ctx_logins
                                     .iter()
                                     .find(|l| l.workflow_state != "deleted")
                                     .map(|l| l.account_id)
@@ -329,6 +392,7 @@ async fn render_enrollments_json(
                                     || !p.account_users_for(AccountId(user_acct), UserId(me_id)).is_empty()
                                     || p.grants(p.account(user_acct_root), Some(UserId(me_id)), "manage_sis");
                                 if is_admin {
+                                    let logins = rows.pseudonyms.get(&uid).map_or(&[][..], Vec::as_slice);
                                     let mut active_logins: Vec<_> =
                                         logins.iter().filter(|l| l.workflow_state != "deleted").collect();
                                     active_logins.sort_by_key(|l| {
@@ -384,11 +448,35 @@ async fn render_enrollments_json(
                         }
                         Ok(user_obj)
                     };
+                    if manual_observed && e.kind == "ObserverEnrollment" {
+                        if let Some(obs_id) = e.associated_user_id {
+                            if let Some(obs_u) = rows.users.get(&obs_id) {
+                                if obs_u.workflow_state != "deleted" {
+                                    let obs_list = obs_enr_by_cu
+                                        .get(&(e.course_id, obs_id))
+                                        .map(Vec::as_slice)
+                                        .unwrap_or(&[]);
+                                    let obs_json = render_user_obj(obs_id, Some(obs_list))?;
+                                    base.insert("observed_user".into(), Value::Object(obs_json));
+                                }
+                            }
+                        }
+                    } else if include_group_ids {
+                        if let Some(Value::Object(obs_obj)) = base.get_mut("observed_user") {
+                            if let Some(obs_id) = e.associated_user_id {
+                                let gids: Vec<Value> = groups_by_user
+                                    .get(&obs_id)
+                                    .map(|list| list.iter().map(|&id| json!(id)).collect())
+                                    .unwrap_or_default();
+                                obs_obj.insert("group_ids".into(), Value::Array(gids));
+                            }
+                        }
+                    }
                     if include_providers {
                         if let Some(pid) = e.temporary_enrollment_source_user_id {
                             if let Some(prov) = rows.users.get(&pid) {
                                 if prov.workflow_state != "deleted" {
-                                    let prov_json = render_user_obj(pid)?;
+                                    let prov_json = render_user_obj(pid, None)?;
                                     // Insert right before `temporary_enrollment_display_state` (matching `lib/api/v1/user.rb:354`).
                                     let td = base.shift_remove("temporary_enrollment_display_state");
                                     base.insert(
@@ -405,7 +493,7 @@ async fn render_enrollments_json(
                     if !include_user {
                         return Ok(Value::Object(base));
                     }
-                    let user_obj = render_user_obj(e.user_id)?;
+                    let user_obj = render_user_obj(e.user_id, None)?;
                     // Insert `"user"` right after `"html_url"` (matching `lib/api/v1/user.rb:339`).
                     let mut out = Map::with_capacity(base.len() + 1);
                     for (k, val) in base {
@@ -1219,9 +1307,6 @@ async fn run_user_index(
     let link = bookmark_link_header(call, base_url, per_page, &current_tok, next_tok.as_deref());
 
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
-    if includes.iter().any(|i| i == "observed_users") {
-        return Err(Fallback("user enrollments include[]=observed_users"));
-    }
     let eids: Vec<i64> = keys.iter().map(|k| k.id).collect();
     let body = render_enrollments_json(call, &eids, course.map(|c| c.id), &includes, true, grading_period_id).await?;
     Ok(api::with_link(call.json(Value::Array(body)), &link))
