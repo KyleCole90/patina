@@ -29,6 +29,8 @@ pub struct Ctx {
     /// `@context_enrollment` from `ApplicationController#get_context` for
     /// course-context requests (used by `activity::layer` after response).
     pub context_enrollment: Option<ContextEnrollment>,
+    /// `X-Canvas-Test-Rcs-Host` (`stub_rcs_config`), only set in test mode.
+    pub rcs_host: Option<String>,
 }
 
 /// The request's clock. Real outside test mode.
@@ -133,6 +135,7 @@ struct TestHeaders<'a> {
     domain_root_account: Option<i64>,
     now: Option<&'a str>,
     frozen: bool,
+    rcs_host: Option<&'a str>,
 }
 
 impl<'a> TestHeaders<'a> {
@@ -145,6 +148,7 @@ impl<'a> TestHeaders<'a> {
                 .and_then(|v| v.parse().ok()),
             now: h("x-canvas-test-now"),
             frozen: h("x-canvas-test-time-frozen") == Some("1"),
+            rcs_host: h("x-canvas-test-rcs-host"),
         }
     }
 
@@ -267,6 +271,7 @@ impl Ctx {
             login,
             csrf,
             context_enrollment,
+            rcs_host: test.rcs_host.map(str::to_string),
         })
     }
 }
