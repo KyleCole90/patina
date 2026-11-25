@@ -1014,3 +1014,33 @@ pub async fn user_in_root_account(
     .fetch_one(pool)
     .await
 }
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AccessibilityCourseStatRow {
+    pub id: i64,
+    pub course_id: i64,
+    pub active_issue_count: Option<i32>,
+    pub resolved_issue_count: Option<i32>,
+    pub workflow_state: String,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+/// Load `accessibility_course_statistics` rows for the given courses.
+pub async fn accessibility_course_statistics_for_courses(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<Vec<AccessibilityCourseStatRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as::<_, AccessibilityCourseStatRow>(
+        "SELECT id, course_id, active_issue_count, resolved_issue_count,
+                workflow_state, created_at, updated_at
+         FROM public.accessibility_course_statistics
+         WHERE course_id = ANY($1)",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}

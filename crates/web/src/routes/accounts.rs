@@ -103,7 +103,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/accounts/{account_id}/sub_accounts",
-            ported(post(accounts_api::create_sub_account_web)),
+            ported(get(pages::sub_accounts).post(accounts_api::create_sub_account_web)),
         )
         .route(
             "/accounts/{account_id}/sub_accounts/{id}",
@@ -132,7 +132,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/accounts/{account_id}/account_users/{id}",
-            ported(delete(admins::remove_account_user)),
+            ported(post(admins::post_account_user).delete(admins::remove_account_user)),
         )
         // ---- Roles & Role Overrides API ----
         .route(
@@ -310,6 +310,12 @@ pub fn routes() -> Router<AppState> {
             ported(delete(reports_misc::remove_user)),
         )
         // ---- HTML Pages supported by AccountShell ----
+        .route("/accounts/{account_id}", ported(get(pages::show)))
+        .route("/accounts/{account_id}/", ported(get(pages::show)))
+        // POST + fallback on `/accounts/{account_id}/users` is owned by `users.rs`
+        .route("/accounts/{account_id}/users", get(pages::users))
+        .route("/accounts/{account_id}/permissions", ported(get(pages::permissions)))
+        .route("/accounts/{account_id}/avatars", ported(get(pages::avatars)))
         .route(
             "/accounts/{account_id}/admin_tools",
             ported(get(pages::admin_tools)),

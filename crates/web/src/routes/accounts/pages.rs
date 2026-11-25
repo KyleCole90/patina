@@ -1,10 +1,16 @@
 //! HTML pages for `accounts` supported by `crate::page::AccountShell`:
+//! - `GET /accounts/{account_id}` & `/accounts/{account_id}/` (`AccountsController#show`)
+//! - `GET /accounts/{account_id}/users` (`AccountsController#users`)
+//! - `GET /accounts/{account_id}/permissions` (`RoleOverridesController#index`)
+//! - `GET /accounts/{account_id}/sub_accounts` (`SubAccountsController#index`)
+//! - `GET /accounts/{account_id}/avatars` (`AccountsController#avatars`)
 //! - `GET /accounts/{account_id}/admin_tools` (`AccountsController#admin_tools`)
 //! - `GET /accounts/{account_id}/calendar_settings` (`AccountsController#account_calendar_settings`)
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
+use canvas_db::accounts_roles_rows as rdb;
 use canvas_flags::{Env, EvalError, Target};
 use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
@@ -13,8 +19,49 @@ use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::Fallback;
-use crate::page::{self, AccountShell, Crumb, Page, Req, Shell};
+use crate::page::{self, AccountShell, Crumb, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
+use crate::redirect;
+
+pub async fn show(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| course_user_search_page(req, account_id, false)).await
+}
+
+pub async fn users(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| course_user_search_page(req, account_id, true)).await
+}
+
+pub async fn permissions(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| permissions_page(req, account_id)).await
+}
+
+pub async fn sub_accounts(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| sub_accounts_page(req, account_id)).await
+}
+
+pub async fn avatars(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| avatars_page(req, account_id)).await
+}
 
 pub async fn admin_tools(
     State(app): State<AppState>,
@@ -200,29 +247,740 @@ async fn calendar_settings_page(req: Req, account_raw: String) -> Result<Respons
     if !ctx.can("manage_account_calendar_visibility") {
         return Err(Fallback("not authorized for account_calendar_settings"));
     }
-    // `add_to_visited_tabs("account_calendars")` mutates `users.preferences` on first visit;
-    // only serve in Rust when `account_calendars` is already recorded or fall back once.
+    // `add_to_visited_tabs("account_calendars")`: persist in `user_preference_values`
+    // and mark `users.preferences[:visited_tabs] = :external` (matching `User#set_preference`).
     let pool = req.ctx.app.db.default_pool();
-    let visited = canvas_db::accounts_ext_rows::user_preferences_yaml(pool, shell.user.id)
-        .await?
-        .and_then(|raw| canvas_core::yaml::decode(&raw).ok())
-        .and_then(|v| {
-            v.get("visited_tabs")
-                .and_then(|t| t.as_array())
-                .map(|arr| arr.iter().any(|x| x.as_str() == Some("account_calendars")))
-        })
-        .unwrap_or(false);
-    if !visited {
-        return Err(Fallback("first visit to account_calendars tab"));
+    let prefs_raw = canvas_db::accounts_ext_rows::user_preferences_yaml(pool, shell.user.id).await?;
+    let mut prefs_entries: Vec<(canvas_core::yaml::Value, canvas_core::yaml::Value)> =
+        match prefs_raw.as_deref().filter(|s| !s.trim().is_empty()) {
+            None => Vec::new(),
+            Some(s) => match canvas_core::yaml::decode(s)
+                .map_err(|_| Fallback("unparseable user preferences YAML"))?
+            {
+                canvas_core::yaml::Value::Nil => Vec::new(),
+                canvas_core::yaml::Value::Hash(e)
+                | canvas_core::yaml::Value::HashWithIndifferentAccess(e) => e,
+                _ => return Err(Fallback("non-hash user preferences")),
+            },
+        };
+    let existing_visited_val = prefs_entries.iter().find_map(|(k, v)| match k {
+        canvas_core::yaml::Value::Symbol(s) | canvas_core::yaml::Value::Str(s)
+            if s == "visited_tabs" =>
+        {
+            Some(v.clone())
+        }
+        _ => None,
+    });
+    let mut visited_tabs: Vec<String> = match existing_visited_val {
+        Some(canvas_core::yaml::Value::Symbol(ref s)) if s == "external" => {
+            match canvas_db::users_rows::get_pref_value(pool, shell.user.id, "visited_tabs").await?
+            {
+                Some(raw) if !raw.trim().is_empty() => match canvas_core::yaml::decode(&raw) {
+                    Ok(canvas_core::yaml::Value::Array(arr)) => arr
+                        .into_iter()
+                        .filter_map(|x| x.as_str().map(str::to_string))
+                        .collect(),
+                    _ => return Err(Fallback("non-array visited_tabs pref")),
+                },
+                _ => Vec::new(),
+            }
+        }
+        Some(canvas_core::yaml::Value::Array(ref arr)) => arr
+            .iter()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect(),
+        None | Some(canvas_core::yaml::Value::Nil) => Vec::new(),
+        _ => return Err(Fallback("non-array visited_tabs pref")),
+    };
+    if !visited_tabs.iter().any(|t| t == "account_calendars") {
+        visited_tabs.push("account_calendars".to_string());
+        let arr = canvas_core::yaml::Value::Array(
+            visited_tabs
+                .iter()
+                .cloned()
+                .map(canvas_core::yaml::Value::Str)
+                .collect(),
+        );
+        let encoded_val = canvas_core::yaml::encode(&arr);
+        canvas_db::users_rows::upsert_pref_value(
+            pool,
+            shell.user.id,
+            "visited_tabs",
+            &encoded_val,
+        )
+        .await?;
+        let already_ext = matches!(
+            existing_visited_val,
+            Some(canvas_core::yaml::Value::Symbol(ref s)) if s == "external"
+        );
+        if !already_ext {
+            if let Some((_, v)) = prefs_entries.iter_mut().find(|(k, _)| {
+                matches!(
+                    k,
+                    canvas_core::yaml::Value::Symbol(s) | canvas_core::yaml::Value::Str(s)
+                        if s == "visited_tabs"
+                )
+            }) {
+                *v = canvas_core::yaml::Value::Symbol("external".into());
+            } else {
+                prefs_entries.push((
+                    canvas_core::yaml::Value::Symbol("visited_tabs".into()),
+                    canvas_core::yaml::Value::Symbol("external".into()),
+                ));
+            }
+            let new_prefs_yaml =
+                canvas_core::yaml::encode(&canvas_core::yaml::Value::Hash(prefs_entries));
+            canvas_db::users_rows::update_user_preferences(
+                pool,
+                shell.user.id,
+                &new_prefs_yaml,
+                req.ctx.clock.now_naive(),
+            )
+            .await?;
+        }
     }
 
+    let mut env = Map::new();
+    env.insert("current_user_visited_tabs".into(), json!(visited_tabs));
     let page = ctx.page(Page {
         title: Some("Account Calendars".into()),
         js_bundles: vec!["account_calendar_settings"],
         css_bundles: vec!["account_calendar_settings"],
+        env,
         crumbs: vec![Crumb::text("Account Calendars")],
         active_tab: Some("account_calendars"),
         content: r#"<div id="account-calendar-settings-container"></div>"#.into(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+/// `AccountsController#show` (HTML) and `AccountsController#users` (HTML, without `?term=`)
+/// both render `course_user_search` (`render html: "", layout: true`).
+async fn course_user_search_page(
+    req: Req,
+    account_raw: String,
+    is_users: bool,
+) -> Result<Response, Fallback> {
+    if is_users && req.params.has("term") {
+        return Err(Fallback("accounts#users json term search"));
+    }
+    let shell = Shell::load(&req).await?;
+    let account_id = parse_account_id(&account_raw, &shell)?;
+    if account_id == shell.site_admin {
+        return Err(Fallback("course_user_search on site_admin"));
+    }
+
+    const EXTRA_RIGHTS: &[&str] = &[
+        "read",
+        "read_course_list",
+        "read_roster",
+        "create_courses",
+        "read_sis",
+        "become_user",
+        "send_messages",
+        "manage_user_logins",
+        "manage_groups_add",
+        "manage_groups_manage",
+        "manage_groups_delete",
+        "add_student_to_course",
+        "add_teacher_to_course",
+        "add_ta_to_course",
+        "add_designer_to_course",
+        "add_observer_to_course",
+        "remove_student_from_course",
+        "remove_teacher_from_course",
+        "remove_ta_from_course",
+        "remove_designer_from_course",
+        "remove_observer_from_course",
+        "allow_course_admin_actions",
+        "manage_dsr_requests",
+        "temporary_enrollments_add",
+        "temporary_enrollments_edit",
+        "temporary_enrollments_delete",
+    ];
+    let ctx = AccountShell::load(&req, &shell, account_id, EXTRA_RIGHTS).await?;
+    if !ctx.can("read") {
+        return Err(Fallback("course_user_search unauthorized"));
+    }
+    let can_read_course_list = ctx.can("read_course_list");
+    let can_read_roster = ctx.can("read_roster");
+    if !can_read_course_list && !can_read_roster {
+        if !is_users {
+            return Ok(redirect::found(&format!(
+                "{}/accounts/{}/settings",
+                req.base_url(),
+                account_id
+            )));
+        }
+        return Err(Fallback("course_user_search unauthorized"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let acct_row = canvas_db::accounts_rows::find_account(pool, account_id)
+        .await?
+        .ok_or(Fallback("course_user_search missing account"))?;
+    let root_id = acct_row.resolved_root_account_id();
+    let root_row = if root_id == account_id {
+        acct_row.clone()
+    } else {
+        canvas_db::accounts_rows::find_account(pool, root_id)
+            .await?
+            .ok_or(Fallback("course_user_search missing root account"))?
+    };
+
+    let env_flags = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let root_target = Target::account(&env_flags, root_id)
+        .await
+        .map_err(|_| Fallback("flag target"))?;
+    let eval_flag = |flag: &'static str| {
+        let env_flags = &env_flags;
+        let root_target = &root_target;
+        async move {
+            env_flags
+                .feature_enabled(root_target, flag)
+                .await
+                .map_err(|e| match e {
+                    EvalError::Unported(w) => Fallback(w),
+                    EvalError::Db(_) => Fallback("database error"),
+                })
+        }
+    };
+    let inst_tags_on = eval_flag("institutional_tags").await?;
+    let temp_enr_on = eval_flag("temporary_enrollments").await?;
+    let dsr_on = eval_flag("enable_dsr_requests").await?;
+
+    // Check root account rights (`manage_user_logins`, `manage_sis`, institutional_tags rights)
+    let root_scope = GroupScope {
+        users: vec![UserId(shell.user.id)],
+        accounts: vec![
+            AccountId(root_id),
+            AccountId(shell.site_admin),
+            AccountId(shell.root.id),
+        ],
+        ..Default::default()
+    };
+    let root_facts = load_groups(pool, &root_scope).await?;
+    let mut pf = PolicyFlags::new(&req.ctx.app.flags);
+    let me = UserId(shell.user.id);
+    let now = req.ctx.clock.now_naive();
+    let (
+        root_manage_user_logins,
+        root_manage_sis,
+        root_tags_view,
+        root_tags_create,
+        root_tags_edit,
+    ) = pf
+        .settle(&env_flags, |flags| {
+            let p = Policy::new(&root_facts, flags, now);
+            let r = p.account(AccountId(root_id));
+            (
+                p.grants(r, Some(me), "manage_user_logins"),
+                p.grants(r, Some(me), "manage_sis"),
+                p.grants(r, Some(me), "manage_institutional_tags_view"),
+                p.grants(r, Some(me), "manage_institutional_tags_create"),
+                p.grants(r, Some(me), "manage_institutional_tags_edit"),
+            )
+        })
+        .await
+        .map_err(|e| match e {
+            EvalError::Unported(w) => Fallback(w),
+            EvalError::Db(_) => Fallback("database error"),
+        })?;
+
+    // Build `COURSE_ROLES` = `Role.course_role_data_for_account(@account, @current_user)`
+    let built_in = rdb::built_in_roles(pool, root_id).await?;
+    let chain = canvas_db::accounts_rows::account_chain(pool, account_id).await?;
+    let chain_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let custom_roles = rdb::custom_roles_in_accounts(pool, &chain_ids, &["active"]).await?;
+
+    let role_defs: &[(&str, &str, &str, bool, bool)] = &[
+        (
+            "StudentEnrollment",
+            "Student",
+            "Students",
+            ctx.can("add_student_to_course"),
+            ctx.can("remove_student_from_course"),
+        ),
+        (
+            "TeacherEnrollment",
+            "Teacher",
+            "Teachers",
+            ctx.can("add_teacher_to_course"),
+            ctx.can("remove_teacher_from_course"),
+        ),
+        (
+            "TaEnrollment",
+            "TA",
+            "TAs",
+            ctx.can("add_ta_to_course"),
+            ctx.can("remove_ta_from_course"),
+        ),
+        (
+            "DesignerEnrollment",
+            "Designer",
+            "Designers",
+            ctx.can("add_designer_to_course"),
+            ctx.can("remove_designer_from_course"),
+        ),
+        (
+            "ObserverEnrollment",
+            "Observer",
+            "Observers",
+            ctx.can("add_observer_to_course"),
+            ctx.can("remove_observer_from_course"),
+        ),
+    ];
+
+    let mut course_roles = Vec::new();
+    for &(base_name, label, plural, addable, deleteable) in role_defs {
+        let Some(bi) = built_in.iter().find(|r| r.name == base_name) else {
+            return Err(Fallback("missing built-in course role"));
+        };
+        course_roles.push(json!({
+            "base_role_name": base_name,
+            "name": base_name,
+            "label": label,
+            "plural_label": plural,
+            "id": bi.id,
+            "addable_by_user": addable,
+            "deleteable_by_user": deleteable,
+        }));
+        for cr in custom_roles.iter().filter(|r| r.base_role_type == base_name) {
+            course_roles.push(json!({
+                "id": cr.id,
+                "base_role_name": cr.base_role_type,
+                "name": cr.name,
+                "label": cr.name,
+                "asset_string": format!("role_{}", cr.id),
+                "workflow_state": cr.workflow_state,
+                "addable_by_user": addable,
+                "deleteable_by_user": deleteable,
+            }));
+        }
+    }
+
+    let first_auth = canvas_db::accounts_ext_rows::first_active_auth_provider_type(pool, root_id)
+        .await?;
+    let delegated_auth = first_auth.as_deref().is_some_and(|t| t != "canvas");
+    let root_settings = canvas_policy::facts::Settings::parse(root_row.settings.as_deref());
+    let custom_login_handle: Value = match root_settings.str("login_handle_name").filter(|s| !s.is_empty()) {
+        Some(s) => Value::String(s.to_string()),
+        None if delegated_auth => Value::String("Login ID".into()),
+        None => Value::Null,
+    };
+
+    let mut js_perms = Map::new();
+    js_perms.insert("can_read_course_list".into(), json!(can_read_course_list));
+    js_perms.insert("can_read_roster".into(), json!(can_read_roster));
+    js_perms.insert("can_create_dsr".into(), json!(dsr_on && ctx.can("manage_dsr_requests")));
+    js_perms.insert("can_create_courses".into(), json!(ctx.can("create_courses")));
+    js_perms.insert("can_create_users".into(), json!(root_manage_user_logins));
+    js_perms.insert("can_read_sis".into(), json!(ctx.can("read_sis")));
+    js_perms.insert("can_masquerade".into(), json!(ctx.can("become_user")));
+    js_perms.insert("can_message_users".into(), json!(ctx.can("send_messages")));
+    js_perms.insert("can_edit_users".into(), json!(ctx.can("manage_user_logins")));
+    js_perms.insert(
+        "can_manage_groups".into(),
+        json!(
+            ctx.can("manage_groups_add")
+                || ctx.can("manage_groups_manage")
+                || ctx.can("manage_groups_delete")
+        ),
+    );
+    js_perms.insert(
+        "can_create_enrollments".into(),
+        json!(
+            ctx.can("add_ta_to_course")
+                || ctx.can("add_student_to_course")
+                || ctx.can("add_teacher_to_course")
+                || ctx.can("add_designer_to_course")
+                || ctx.can("add_observer_to_course")
+        ),
+    );
+    js_perms.insert(
+        "can_allow_course_admin_actions".into(),
+        json!(ctx.can("allow_course_admin_actions")),
+    );
+    js_perms.insert("can_add_ta".into(), json!(ctx.can("add_ta_to_course")));
+    js_perms.insert("can_add_student".into(), json!(ctx.can("add_student_to_course")));
+    js_perms.insert("can_add_teacher".into(), json!(ctx.can("add_teacher_to_course")));
+    js_perms.insert("can_add_designer".into(), json!(ctx.can("add_designer_to_course")));
+    js_perms.insert("can_add_observer".into(), json!(ctx.can("add_observer_to_course")));
+
+    if inst_tags_on {
+        js_perms.insert("can_view_institutional_tags".into(), json!(root_tags_view));
+        js_perms.insert("can_create_institutional_tags".into(), json!(root_tags_create));
+        js_perms.insert("can_edit_institutional_tags".into(), json!(root_tags_edit));
+    }
+    if temp_enr_on {
+        let t_add = ctx.can("temporary_enrollments_add");
+        let t_edit = ctx.can("temporary_enrollments_edit");
+        let t_del = ctx.can("temporary_enrollments_delete");
+        js_perms.insert("can_add_temporary_enrollments".into(), json!(t_add));
+        js_perms.insert("can_edit_temporary_enrollments".into(), json!(t_edit));
+        js_perms.insert("can_delete_temporary_enrollments".into(), json!(t_del));
+        js_perms.insert(
+            "can_view_temporary_enrollments".into(),
+            json!(t_add || t_edit || t_del),
+        );
+    }
+
+    let mut env = Map::new();
+    env.insert("COURSE_ROLES".into(), Value::Array(course_roles));
+    env.insert("ROOT_ACCOUNT_NAME".into(), json!(root_row.name));
+    env.insert("ROOT_ACCOUNT_ID".into(), json!(root_row.id));
+    env.insert("customized_login_handle_name".into(), custom_login_handle);
+    env.insert("delegated_authentication".into(), json!(delegated_auth));
+    env.insert(
+        "SHOW_SIS_ID_IN_NEW_USER_FORM".into(),
+        json!(root_row.allow_sis_import.unwrap_or(false) && root_manage_sis),
+    );
+    env.insert("PERMISSIONS".into(), Value::Object(js_perms));
+
+    let instui = shell.flag(Owner::Root, "instui_nav");
+    let crumbs = if instui {
+        vec![Crumb::text(if is_users { "People" } else { "Courses" })]
+    } else {
+        vec![Crumb::link("", "?")]
+    };
+    let title = ctx.account.name.clone().unwrap_or_default();
+    let page = ctx.page(Page {
+        title: Some(title),
+        js_bundles: vec!["account_course_user_search"],
+        css_bundles: vec!["addpeople"],
+        env,
+        crumbs,
+        instui_topnav: instui,
+        content: String::new(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+/// `RoleOverridesController#index` (`GET /accounts/:account_id/permissions`).
+async fn permissions_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let account_id = parse_account_id(&account_raw, &shell)?;
+    if account_id == shell.site_admin {
+        return Err(Fallback("permissions page on site_admin"));
+    }
+    let ctx = AccountShell::load(&req, &shell, account_id, &["manage_role_overrides"]).await?;
+    if !ctx.can("manage_role_overrides") {
+        return Err(Fallback("not authorized for permissions page"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let acct_row = canvas_db::accounts_rows::find_account(pool, account_id)
+        .await?
+        .ok_or(Fallback("permissions page missing account"))?;
+    let penv = super::roles::build_permissions_page_env(
+        &req.ctx,
+        &req.base_url(),
+        &acct_row,
+        shell.site_admin,
+        shell.user.id,
+    )
+    .await?;
+
+    let acct_settings = canvas_policy::facts::Settings::parse(acct_row.settings.as_deref());
+    let enable_alerts: Value = match acct_settings.get("enable_alerts") {
+        None => Value::Null,
+        Some(yaml_rust2::Yaml::Boolean(b)) => Value::Bool(*b),
+        Some(_) => Value::Bool(acct_settings.truthy("enable_alerts")),
+    };
+
+    let mut env = Map::new();
+    env.insert("ACCOUNT_ROLES".into(), Value::Array(penv.account_roles));
+    env.insert("COURSE_ROLES".into(), Value::Array(penv.course_roles));
+    env.insert("ACCOUNT_PERMISSIONS".into(), Value::Array(penv.account_permissions));
+    env.insert("COURSE_PERMISSIONS".into(), Value::Array(penv.course_permissions));
+    env.insert("ACCOUNT_ENABLE_ALERTS".into(), enable_alerts);
+    env.insert("PERMISSION_GROUPS".into(), Value::Object(penv.permission_groups));
+
+    let title = format!("Manage Permissions for {}", ctx.account.name.as_deref().unwrap_or(""));
+    let page = ctx.page(Page {
+        title: Some(title),
+        js_bundles: vec!["permissions"],
+        css_bundles: vec!["permissions"],
+        body_classes: vec!["full-width"],
+        env,
+        crumbs: vec![Crumb::text("Permissions")],
+        active_tab: Some("permissions"),
+        instui_topnav: true,
+        content: format!(
+            r#"<div id="permissions_root" data-is-site-admin="{}"></div>"#,
+            penv.is_site_admin
+        ),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+/// `SubAccountsController#index` (`GET /accounts/:account_id/sub_accounts`).
+async fn sub_accounts_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+    if req.params.has("term") || req.params.value("account").is_some() {
+        return Err(Fallback("sub_accounts#index query search"));
+    }
+    let shell = Shell::load(&req).await?;
+    let account_id = parse_account_id(&account_raw, &shell)?;
+    if account_id == shell.site_admin {
+        return Err(Fallback("sub_accounts on site_admin"));
+    }
+    let ctx = AccountShell::load(&req, &shell, account_id, &["manage_account_settings"]).await?;
+    if !ctx.can("manage_account_settings") {
+        return Err(Fallback("not authorized for sub_accounts"));
+    }
+    let page = ctx.page(Page {
+        title: Some("Sub-Accounts".into()),
+        crumbs: vec![Crumb::text("Sub-Accounts")],
+        active_tab: Some("sub_accounts"),
+        instui_topnav: true,
+        content: r#"<div id="sub_account_mount">"#.into(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+fn html_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn fmt_avatar_count(n: i64) -> String {
+    if n > 99 { "99+".into() } else { n.to_string() }
+}
+
+fn fmt_avatar_link_label(base: &str, count: i64) -> String {
+    if count == 0 {
+        base.to_string()
+    } else {
+        format!("{base} {}", fmt_avatar_count(count))
+    }
+}
+
+/// `AccountsController#avatars` (`GET /accounts/:account_id/avatars`).
+async fn avatars_page(req: Req, account_raw: String) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let account_id = parse_account_id(&account_raw, &shell)?;
+    if account_id == shell.site_admin {
+        return Err(Fallback("avatars on site_admin"));
+    }
+    let ctx = AccountShell::load(&req, &shell, account_id, &["allow_course_admin_actions"]).await?;
+    if !ctx.can("allow_course_admin_actions") {
+        return Err(Fallback("not authorized for avatars"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let counts = canvas_db::accounts_ext_rows::account_avatar_counts(pool, account_id).await?;
+    let avatar_setting = shell.root_settings.str("avatars").unwrap_or("enabled");
+    let avatar_state = match req.params.get("avatar_state") {
+        Some(s) if !s.is_empty() => s.to_string(),
+        _ if avatar_setting == "enabled_pending" => "submitted".to_string(),
+        _ => "reported".to_string(),
+    };
+    let page_num = req
+        .params
+        .get("page")
+        .map_or(1_i64, crate::api::paginate::ruby_to_i);
+    if page_num != 1 {
+        return Err(Fallback("avatars paginated page > 1"));
+    }
+    let per_page = req
+        .params
+        .get("per_page")
+        .map_or(10_i64, crate::api::paginate::ruby_to_i)
+        .clamp(1, 100);
+    let users = canvas_db::accounts_ext_rows::list_account_avatar_users(
+        pool,
+        account_id,
+        &avatar_state,
+        per_page + 1,
+        0,
+    )
+    .await?;
+    if users.len() as i64 > per_page {
+        return Err(Fallback("avatars multi-page will_paginate"));
+    }
+
+    let base_url = req.base_url();
+    let avatars_service_on = {
+        let mut on = false;
+        if let Some(raw) = shell.root.allowed_services.as_deref() {
+            for item in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if item == "-avatars" || item == "none" {
+                    on = false;
+                } else if item == "+avatars" || item == "avatars" {
+                    on = true;
+                }
+            }
+        }
+        on
+    };
+
+    let mut content = String::with_capacity(2048);
+    content.push_str(
+        r#"<style>
+.views .selected {
+  font-weight: bold;
+  font-size: 1.1em;
+}
+#avatars {
+  width: 100%;
+  border-collapse: collapse;
+  margin-top: 10px;
+}
+#avatars tr .avatar_state {
+  width: 50px;
+}
+#avatars td {
+  border-bottom: 1px dotted #ddd;
+  padding: 2px 0;
+}
+#avatars td.link_holder {
+  text-align: right;
+}
+</style>
+
+<h1>Profile Pictures</h1>
+<div class="views">
+  <span style="padding-right: 10px; font-weight: bold;">Show: </span>
+"#,
+    );
+    let sel = |s: &str| if avatar_state == s { "selected" } else { "" };
+    content.push_str(&format!(
+        r#"  <a href="?avatar_state=submitted" id="submitted_profile"  class="{}">{}</a> |
+  <a href="?avatar_state=reported" id="reported_profile"class="{}">{}</a> |
+  <a href="?avatar_state=re_reported" id="re_reported_profile" class="{}">{}</a> |
+  <a href="?avatar_state=any" id="any_profile" class="{}">{}</a>
+</div>
+"#,
+        sel("submitted"),
+        fmt_avatar_link_label("Submitted", counts.submitted),
+        sel("reported"),
+        fmt_avatar_link_label("Reported", counts.reported),
+        sel("re_reported"),
+        fmt_avatar_link_label("Approved, Re-Reported", counts.re_reported),
+        sel("any"),
+        fmt_avatar_link_label("All", counts.all),
+    ));
+    if users.is_empty() {
+        content.push_str(
+            "\n  <h2 style=\"padding-top: 20px;\">No Profile Pics to Show</h2>\n",
+        );
+    }
+    content.push_str("<table id=\"avatars\">\n");
+    for u in &users {
+        let st = u.avatar_state.as_deref().unwrap_or("");
+        let display_name = u.short_name.as_deref().or(u.name.as_deref()).unwrap_or("");
+        let name = u.name.as_deref().unwrap_or("");
+        let email = u.email.as_deref().unwrap_or("");
+        let approvable = matches!(st, "submitted" | "reported" | "re_reported");
+        let is_locked = st == "locked";
+
+        let avatar_html = if avatars_service_on {
+            let av_url = if avatar_setting == "disabled" {
+                format!("{base_url}/images/messages/avatar-50.png")
+            } else if avatar_setting == "enabled"
+                || avatar_setting == "sis_only"
+                || (avatar_setting == "enabled_pending" && st == "approved")
+            {
+                match u.avatar_image_url.as_deref() {
+                    Some(img) if img.starts_with("http://") || img.starts_with("https://") => {
+                        img.to_string()
+                    }
+                    Some(img) if !img.is_empty() => format!("{base_url}{img}"),
+                    _ => format!("{base_url}/images/messages/avatar-50.png"),
+                }
+            } else {
+                format!("{base_url}/images/messages/avatar-50.png")
+            };
+            format!(
+                r#"<span class="fs-exclude avatar " style="background-image: url({})"><span class="screenreader-only">{}</span></span>"#,
+                html_esc(&av_url),
+                html_esc(display_name)
+            )
+        } else {
+            String::new()
+        };
+
+        let icon_html = match st {
+            "reported" => {
+                r#"<span class="screenreader-only">Reported</span><i class="icon-warning" aria-hidden="true"></i>"#
+            }
+            "re_reported" => {
+                r#"<span class="screenreader-only">Re-Reported</span><i class="icon-warning" aria-hidden="true"></i>"#
+            }
+            "locked" => {
+                r#"<span class="screenreader-only">Locked</span><i class="icon-lock" aria-hidden="true"></i>"#
+            }
+            "approved" => {
+                r#"<span class="screenreader-only">Approved</span><i class="icon-check" aria-hidden="true"></i>"#
+            }
+            _ => "",
+        };
+
+        let hide_approve = if approvable { "" } else { "display: none;" };
+        let hide_lock = if is_locked { "display: none;" } else { "" };
+        let hide_unlock = if is_locked { "" } else { "display: none;" };
+
+        content.push_str(&format!(
+            r##"  <tr class="{st}">
+    <td style="width: 54px;">
+      {avatar_html}
+    </td>
+    <td class="avatar_state">
+      {icon_html}
+    </td>
+    <td>
+      <div class="name"><a href="{base_url}/users/{uid}">{name}</a></div>
+      <div class="email">{email}</div>
+    </td>
+    <td class="link_holder">
+      <div class="links">
+        <a href="#" class="update_avatar_link approve_avatar_link" data-state="approved" style="{hide_approve}">approve</a>
+        <a href="#" class="update_avatar_link lock_avatar_link" data-state="locked" style="{hide_lock}">lock</a>
+        <a href="#" class="update_avatar_link unlock_avatar_link" data-state="approved" style="{hide_unlock}">unlock</a>
+        <a href="#" class="update_avatar_link reject_avatar_link" data-state="none">delete</a>
+        <div style="display: none;">
+          <a href="{base_url}/images/users/{uid}" class="user_avatar_url">&nbsp;</a>
+        </div>
+      </div>
+      <div class="progress" style="visibility: hidden;">
+        Saving...
+      </div>
+    </td>
+  </tr>
+"##,
+            st = html_esc(st),
+            uid = u.id,
+            name = html_esc(name),
+            email = html_esc(email),
+        ));
+    }
+    content.push_str("</table>\n");
+
+    let page = ctx.page(Page {
+        title: Some("Profile Pictures".into()),
+        js_bundles: vec!["manage_avatars"],
+        crumbs: vec![Crumb::text("Profile Pictures")],
+        content,
         ..Page::default()
     });
     page::render(&req, &shell, page).await

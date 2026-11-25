@@ -77,6 +77,23 @@ pub async fn remove_account_user(
     .await
 }
 
+pub async fn post_account_user(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(|m| m.to_ascii_lowercase());
+        if method.as_deref() == Some("delete") {
+            remove_account_user_action(call, account_id, id, lang).await
+        } else {
+            Err(Fallback("unsupported _method on account_users member"))
+        }
+    })
+    .await
+}
+
 // ============================================================================
 // Helpers: `admin_json` & `AccountUser#is_subset_of?`
 // ============================================================================

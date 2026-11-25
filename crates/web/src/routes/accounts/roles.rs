@@ -1347,3 +1347,320 @@ async fn permissions_groups_action(call: Call, lang: Option<String>) -> Outcome 
     }
     Ok(call.json(Value::Object(out)))
 }
+
+const ADMIN_TOOL_PERMS: &[&str] = &[
+    "undelete_courses",
+    "view_course_changes",
+    "view_grade_changes",
+    "view_notifications",
+];
+
+const ENROLLMENT_TYPE_NAMES: &[&str] = &[
+    "StudentEnrollment",
+    "TeacherEnrollment",
+    "TaEnrollment",
+    "DesignerEnrollment",
+    "ObserverEnrollment",
+];
+
+/// Data needed to build `ENV` for `RoleOverridesController#index` (`GET /accounts/:id/permissions`).
+pub(crate) struct PermissionsPageEnv {
+    pub account_roles: Vec<Value>,
+    pub course_roles: Vec<Value>,
+    pub account_permissions: Vec<Value>,
+    pub course_permissions: Vec<Value>,
+    pub permission_groups: Map<String, Value>,
+    pub is_site_admin: bool,
+}
+
+/// Build `ACCOUNT_ROLES`, `COURSE_ROLES`, `ACCOUNT_PERMISSIONS`, `COURSE_PERMISSIONS`,
+/// and `PERMISSION_GROUPS` for `GET /accounts/:account_id/permissions`.
+pub(crate) async fn build_permissions_page_env(
+    ctx: &crate::ctx::Ctx,
+    origin: &str,
+    account: &AccountRow,
+    site_admin_id: i64,
+    me: i64,
+) -> Result<PermissionsPageEnv, Fallback> {
+    let pool = ctx.app.db.default_pool();
+    let root_id = account.resolved_root_account_id();
+
+    let built_in = rdb::built_in_roles(pool, root_id).await?;
+    let chain_rows = adb::account_chain(pool, account.id).await?;
+    let chain_ids: Vec<i64> = chain_rows.iter().map(|a| a.id).collect();
+    let custom = rdb::custom_roles_in_accounts(pool, &chain_ids, &["active"]).await?;
+
+    let mut account_roles_rows: Vec<RoleRow> = Vec::new();
+    let mut course_roles_rows: Vec<RoleRow> = Vec::new();
+    // Match `Account#available_account_roles` and `Account#available_course_roles`:
+    // active custom roles first (by account chain position, then id), then built-in roles
+    // in `Role.built_in_course_roles` order (`Student`, `Teacher`, `TA`, `Designer`, `Observer`).
+    let mut custom_sorted = custom;
+    custom_sorted.sort_by_key(|r| {
+        let pos = r
+            .account_id
+            .and_then(|aid| chain_ids.iter().position(|&c| c == aid))
+            .unwrap_or(usize::MAX);
+        (pos, r.id)
+    });
+    for r in custom_sorted {
+        if r.workflow_state != "active" {
+            continue;
+        }
+        if r.is_account_role() {
+            account_roles_rows.push(r);
+        } else if ENROLLMENT_TYPE_NAMES.contains(&r.base_role_type.as_str()) {
+            course_roles_rows.push(r);
+        }
+    }
+    if let Some(admin_bi) = built_in.iter().find(|r| r.name == "AccountAdmin") {
+        account_roles_rows.push(admin_bi.clone());
+    }
+    for &bi_name in ENROLLMENT_TYPE_NAMES {
+        if let Some(bi) = built_in.iter().find(|r| r.name == bi_name) {
+            course_roles_rows.push(bi.clone());
+        }
+    }
+
+    let all_roles: Vec<&RoleRow> = account_roles_rows
+        .iter()
+        .chain(course_roles_rows.iter())
+        .collect();
+    let role_acct_ids: Vec<i64> = all_roles.iter().filter_map(|r| r.account_id).collect();
+    let need = Need {
+        account_json: role_acct_ids,
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let mut rows = Rows::load(pool, &need, ctx.domain_root_account.id).await?;
+    if ctx.app.test_mode {
+        for a in rows.account_details.values_mut() {
+            if a.root_account_id == 0 && a.default_time_zone.is_none() {
+                a.default_time_zone = Some("UTC".into());
+            }
+        }
+    }
+
+    let mut scope = rows.policy_scope(Some(me), ctx.domain_root_account.id);
+    scope.accounts.extend([
+        AccountId(account.id),
+        AccountId(root_id),
+        AccountId(site_admin_id),
+        AccountId(ctx.domain_root_account.id),
+    ]);
+    let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: Some(site_admin_id),
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let mut pflags = crate::policy_flags::PolicyFlags::new(&ctx.app.flags);
+    let now = ctx.clock.now_naive();
+
+    let (is_horizon, is_site_admin, policy_chain_ids) = pflags
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            (
+                p.horizon_account(AccountId(account.id)),
+                p.grants(p.account(AccountId(site_admin_id)), Some(UserId(me)), "manage_role_overrides"),
+                p.chain_with_site_admin(AccountId(account.id))
+                    .into_iter()
+                    .map(|a| a.0)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .await
+        .map_err(|e| match e {
+            canvas_flags::EvalError::Unported(w) => Fallback(w),
+            canvas_flags::EvalError::Db(_) => Fallback("database error"),
+        })?;
+    if is_horizon {
+        return Err(Fallback("permissions page horizon account label overrides"));
+    }
+
+    let role_ids: Vec<i64> = all_roles.iter().map(|r| r.id).collect();
+    let override_rows = rdb::load_role_overrides(pool, &policy_chain_ids, &role_ids).await?;
+    let mut overrides: OverrideMap = HashMap::with_capacity(override_rows.len());
+    for o in override_rows {
+        overrides.insert((o.context_id, o.role_id, o.permission.clone()), o);
+    }
+    let plugins = rdb::enabled_plugins(pool).await?;
+
+    let meta = metadata();
+    let (account_roles, course_roles, account_permissions, course_permissions) = pflags
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            let v = canvas_serializers::View {
+                p: &p,
+                rows: &rows,
+                viewer: Some(me),
+                domain_root: ctx.domain_root_account.id,
+                origin,
+            };
+            let acct_id = AccountId(account.id);
+            let is_root = account.is_root();
+
+            let render_batch = |batch: &[RoleRow]| -> Result<Vec<Value>, Fallback> {
+                batch
+                    .iter()
+                    .map(|role| {
+                        let mut m = Map::new();
+                        m.insert("id".into(), role.id.into());
+                        m.insert("role".into(), role.name.clone().into());
+                        m.insert("label".into(), role_label(role).into());
+                        m.insert("last_updated_at".into(), time(Some(role.updated_at)));
+                        let brt = if role.is_built_in() && role.is_account_role() {
+                            "AccountMembership"
+                        } else {
+                            role.base_role_type.as_str()
+                        };
+                        m.insert("base_role_type".into(), brt.into());
+                        m.insert("workflow_state".into(), role.workflow_state.clone().into());
+                        m.insert("created_at".into(), time(Some(role.created_at)));
+
+                        let mut perms_map = Map::new();
+                        for pdef in PERMISSIONS {
+                            if !is_manageable_perm(&p, acct_id, pdef, None, &plugins) {
+                                continue;
+                            }
+                            if pdef.name == "manage_developer_keys" && !is_root {
+                                continue;
+                            }
+                            if let Some(pjson) = compute_permission_json(&p, acct_id, pdef, role, &overrides) {
+                                perms_map.insert(pdef.name.into(), pjson);
+                            }
+                        }
+                        m.insert("permissions".into(), Value::Object(perms_map));
+                        m.insert("is_account_role".into(), role.is_account_role().into());
+                        if let Some(aid) = role.account_id {
+                            let aj = build_account_json(&v, aid, &[], false)?;
+                            m.insert("account".into(), Value::Object(aj));
+                        }
+                        Ok(Value::Object(m))
+                    })
+                    .collect()
+            };
+
+            let acc_r = render_batch(&account_roles_rows)?;
+            let crs_r = render_batch(&course_roles_rows)?;
+
+            // Build `account_permissions(@context)` and `course_permissions(@context)`
+            let mut acc_sa: Vec<Value> = Vec::new();
+            let mut acc_ac: Vec<Value> = Vec::new();
+            let mut acc_at: Vec<Value> = Vec::new();
+            let mut acc_co: Vec<Value> = Vec::new();
+
+            let mut crs_sa: Vec<Value> = Vec::new();
+            let mut crs_ac: Vec<Value> = Vec::new();
+            let mut crs_co: Vec<Value> = Vec::new();
+
+            for pdef in PERMISSIONS {
+                if !is_manageable_perm(&p, acct_id, pdef, None, &plugins) {
+                    continue;
+                }
+                let Some(pm) = meta.permissions.get(pdef.name) else {
+                    return Err(Fallback("permission missing from metadata.json"));
+                };
+                let label = pm.label.as_deref().unwrap_or("");
+                let make_entry = || {
+                    let mut h = Map::new();
+                    h.insert("label".into(), label.into());
+                    h.insert("permission_name".into(), pdef.name.into());
+                    if let Some(ref g) = pm.group {
+                        h.insert("granular_permission_group".into(), g.clone().into());
+                    }
+                    Value::Object(h)
+                };
+
+                // account_permissions
+                if is_root || pdef.name != "manage_developer_keys" {
+                    let entry = make_entry();
+                    match pdef.account_only {
+                        Some(AccountOnly::SiteAdmin) => acc_sa.push(entry),
+                        Some(_) if ADMIN_TOOL_PERMS.contains(&pdef.name) => acc_at.push(entry),
+                        Some(_) => acc_ac.push(entry),
+                        None => acc_co.push(entry),
+                    }
+                }
+
+                // course_permissions
+                let is_course_perm = pm
+                    .available_to
+                    .iter()
+                    .any(|r| ENROLLMENT_TYPE_NAMES.contains(&r.as_str()));
+                if is_course_perm {
+                    let entry = make_entry();
+                    match pdef.account_only {
+                        Some(AccountOnly::SiteAdmin) => crs_sa.push(entry),
+                        Some(_) => crs_ac.push(entry),
+                        None => crs_co.push(entry),
+                    }
+                }
+            }
+
+            let sort_group = |v: &mut Vec<Value>| {
+                v.sort_by(|a, b| {
+                    let la = a.get("label").and_then(Value::as_str).unwrap_or("");
+                    let lb = b.get("label").and_then(Value::as_str).unwrap_or("");
+                    la.cmp(lb)
+                });
+            };
+            for v in [&mut acc_sa, &mut acc_ac, &mut acc_at, &mut acc_co, &mut crs_sa, &mut crs_ac, &mut crs_co] {
+                sort_group(v);
+            }
+
+            let mut acc_groups = Vec::new();
+            if !acc_sa.is_empty() {
+                acc_groups.push(json!({ "group_name": "Site Admin Permissions", "group_permissions": acc_sa, "context_type": "Siteadmin" }));
+            }
+            if !acc_ac.is_empty() {
+                acc_groups.push(json!({ "group_name": "Account Permissions", "group_permissions": acc_ac, "context_type": "Account" }));
+            }
+            if !acc_at.is_empty() {
+                acc_groups.push(json!({ "group_name": "Admin Tools", "group_permissions": acc_at }));
+            }
+            if !acc_co.is_empty() {
+                acc_groups.push(json!({ "group_name": "Course & Account Permissions", "group_permissions": acc_co, "context_type": "Course" }));
+            }
+
+            let mut crs_groups = Vec::new();
+            if !crs_sa.is_empty() {
+                crs_groups.push(json!({ "group_name": "Site Admin Permissions", "group_permissions": crs_sa, "context_type": "Siteadmin" }));
+            }
+            if !crs_ac.is_empty() {
+                crs_groups.push(json!({ "group_name": "Account Permissions", "group_permissions": crs_ac, "context_type": "Account" }));
+            }
+            if !crs_co.is_empty() {
+                crs_groups.push(json!({ "group_name": "Course & Account Permissions", "group_permissions": crs_co, "context_type": "Course" }));
+            }
+
+            Ok((acc_r, crs_r, acc_groups, crs_groups))
+        })
+        .await
+        .map_err(|e| match e {
+            canvas_flags::EvalError::Unported(w) => Fallback(w),
+            canvas_flags::EvalError::Db(_) => Fallback("database error"),
+        })??;
+
+    let mut permission_groups = Map::new();
+    for (k, gm) in &meta.groups {
+        let mut g = Map::new();
+        g.insert("label".into(), gm.label.clone().map_or(Value::Null, Value::String));
+        g.insert("subtitle".into(), gm.subtitle.clone().map_or(Value::Null, Value::String));
+        if let Some(ref cs) = gm.course_subtitle {
+            g.insert("course_subtitle".into(), Value::String(cs.clone()));
+        }
+        permission_groups.insert(k.clone(), Value::Object(g));
+    }
+
+    Ok(PermissionsPageEnv {
+        account_roles,
+        course_roles,
+        account_permissions,
+        course_permissions,
+        permission_groups,
+        is_site_admin,
+    })
+}

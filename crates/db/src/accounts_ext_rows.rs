@@ -1030,3 +1030,126 @@ pub async fn find_simple_roles_by_ids(
     .fetch_all(pool)
     .await?)
 }
+
+/// First active authentication provider's `auth_type` on a root account (`Account#delegated_authentication?`).
+pub async fn first_active_auth_provider_type(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<String>, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT auth_type FROM public.authentication_providers
+         WHERE account_id = $1 AND workflow_state = 'active'
+         ORDER BY position NULLS LAST, id
+         LIMIT 1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?
+    .flatten())
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AccountAvatarUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub avatar_state: Option<String>,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+    pub email: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AccountAvatarCounts {
+    pub all: i64,
+    pub reported: i64,
+    pub re_reported: i64,
+    pub submitted: i64,
+}
+
+/// Counts of users with non-null `avatar_image_url` in an account, by avatar state.
+pub async fn account_avatar_counts(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<AccountAvatarCounts, DbError> {
+    let rows: Vec<(Option<String>, i64)> = sqlx::query_as(
+        "SELECT u.avatar_state, COUNT(DISTINCT u.id)
+         FROM public.users u
+         INNER JOIN public.user_account_associations uaa ON uaa.user_id = u.id
+         WHERE uaa.account_id = $1
+           AND u.avatar_image_url IS NOT NULL
+           AND u.avatar_state IS NOT NULL
+           AND u.avatar_state <> 'none'
+         GROUP BY u.avatar_state",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?;
+    let mut counts = AccountAvatarCounts::default();
+    for (state, n) in rows {
+        counts.all += n;
+        match state.as_deref() {
+            Some("reported") => counts.reported = n,
+            Some("re_reported") => counts.re_reported = n,
+            Some("submitted") => counts.submitted = n,
+            _ => {}
+        }
+    }
+    Ok(counts)
+}
+
+/// List users for `AccountsController#avatars` matching `avatar_state` (`"any"` or specific state).
+pub async fn list_account_avatar_users(
+    pool: &PgPool,
+    account_id: i64,
+    avatar_state: &str,
+    limit: i64,
+    offset: i64,
+) -> Result<Vec<AccountAvatarUserRow>, DbError> {
+    let rows = if avatar_state == "any" {
+        sqlx::query_as::<_, AccountAvatarUserRow>(
+            "SELECT DISTINCT ON (u.avatar_image_updated_at, u.id)
+                    u.id, u.name, u.short_name, u.avatar_state,
+                    u.avatar_image_url, u.avatar_image_source,
+                    (SELECT cc.path FROM public.communication_channels cc
+                     WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired'
+                     ORDER BY cc.position, cc.id LIMIT 1) AS email
+             FROM public.users u
+             INNER JOIN public.user_account_associations uaa ON uaa.user_id = u.id
+             WHERE uaa.account_id = $1
+               AND u.avatar_image_url IS NOT NULL
+               AND u.avatar_state IS NOT NULL
+               AND u.avatar_state <> 'none'
+             ORDER BY u.avatar_image_updated_at DESC NULLS LAST, u.id DESC
+             LIMIT $2 OFFSET $3",
+        )
+        .bind(account_id)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, AccountAvatarUserRow>(
+            "SELECT DISTINCT ON (u.avatar_image_updated_at, u.id)
+                    u.id, u.name, u.short_name, u.avatar_state,
+                    u.avatar_image_url, u.avatar_image_source,
+                    (SELECT cc.path FROM public.communication_channels cc
+                     WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired'
+                     ORDER BY cc.position, cc.id LIMIT 1) AS email
+             FROM public.users u
+             INNER JOIN public.user_account_associations uaa ON uaa.user_id = u.id
+             WHERE uaa.account_id = $1
+               AND u.avatar_image_url IS NOT NULL
+               AND u.avatar_state = $2
+             ORDER BY u.avatar_image_updated_at DESC NULLS LAST, u.id DESC
+             LIMIT $3 OFFSET $4",
+        )
+        .bind(account_id)
+        .bind(avatar_state)
+        .bind(limit)
+        .bind(offset)
+        .fetch_all(pool)
+        .await?
+    };
+    Ok(rows)
+}
