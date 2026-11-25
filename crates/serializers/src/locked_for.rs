@@ -139,12 +139,12 @@ pub fn lock_explanation(
         } else {
             let esc_name = html_escape(name);
             match item_type {
-                "quiz" => format!("This quiz is part of the module <b>{esc_name}</b> and hasn't been unlocked yet."),
-                "assignment" => format!("This assignment is part of the module <b>{esc_name}</b> and hasn't been unlocked yet."),
-                "topic" => format!("This topic is part of the module <b>{esc_name}</b> and hasn't been unlocked yet."),
-                "file" => format!("This file is part of the module <b>{esc_name}</b> and hasn't been unlocked yet."),
-                "page" => format!("This page is part of the module <b>{esc_name}</b> and hasn't been unlocked yet."),
-                _ => format!("This content is part of the module <b>{esc_name}</b> and hasn't been unlocked yet."),
+                "quiz" => format!("This quiz is part of the module <b>{esc_name}</b> and hasn&#39;t been unlocked yet."),
+                "assignment" => format!("This assignment is part of the module <b>{esc_name}</b> and hasn&#39;t been unlocked yet."),
+                "topic" => format!("This topic is part of the module <b>{esc_name}</b> and hasn&#39;t been unlocked yet."),
+                "file" => format!("This file is part of the module <b>{esc_name}</b> and hasn&#39;t been unlocked yet."),
+                "page" => format!("This page is part of the module <b>{esc_name}</b> and hasn&#39;t been unlocked yet."),
+                _ => format!("This content is part of the module <b>{esc_name}</b> and hasn&#39;t been unlocked yet."),
             }
         };
         if let Some(cid) = course_id {
