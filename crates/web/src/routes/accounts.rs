@@ -16,6 +16,8 @@ mod notifications;
 mod pages;
 mod reports_misc;
 mod roles;
+pub(crate) mod settings_data;
+mod settings_page;
 
 use axum::Router;
 use axum::extract::Request;
@@ -312,6 +314,7 @@ pub fn routes() -> Router<AppState> {
         // ---- HTML Pages supported by AccountShell ----
         .route("/accounts/{account_id}", ported(get(pages::show)))
         .route("/accounts/{account_id}/", ported(get(pages::show)))
+        .route("/accounts/{account_id}/settings", ported(get(settings_page::settings)))
         // POST + fallback on `/accounts/{account_id}/users` is owned by `users.rs`
         .route("/accounts/{account_id}/users", get(pages::users))
         .route("/accounts/{account_id}/permissions", ported(get(pages::permissions)))

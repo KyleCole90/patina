@@ -1153,3 +1153,151 @@ pub async fn list_account_avatar_users(
     };
     Ok(rows)
 }
+
+// ---------------------------------------------------------------------------
+// Account settings page helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct AccountSettingsExtras {
+    pub has_alerts: bool,
+    pub has_ext_keys: bool,
+    pub has_nav_links: bool,
+    pub turnitin_pledge: Option<String>,
+    pub turnitin_originality: Option<String>,
+    pub template_courses: Vec<(i64, String)>,
+}
+
+pub async fn account_settings_extras(
+    pool: &PgPool,
+    account_id: i64,
+    root_account_id: i64,
+) -> Result<AccountSettingsExtras, DbError> {
+    let has_alerts: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.alerts \
+         WHERE context_type = 'Account' AND context_id = $1)",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+
+    let has_ext_keys: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.external_integration_keys \
+         WHERE context_type = 'Account' AND context_id = $1)",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+
+    let has_nav_links: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.nav_menu_links \
+         WHERE account_id = $1 AND workflow_state = 'active')",
+    )
+    .bind(account_id)
+    .fetch_one(pool)
+    .await?;
+
+    let turnitin: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT turnitin_pledge, turnitin_originality FROM public.accounts WHERE id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await?;
+    let (turnitin_pledge, turnitin_originality) = turnitin.unwrap_or((None, None));
+
+    let template_courses: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, COALESCE(name, '') FROM public.courses \
+         WHERE root_account_id = $1 AND template = TRUE AND workflow_state <> 'deleted' \
+         ORDER BY LOWER(COALESCE(name, '')) ASC, id ASC",
+    )
+    .bind(root_account_id)
+    .fetch_all(pool)
+    .await?;
+
+    Ok(AccountSettingsExtras {
+        has_alerts,
+        has_ext_keys,
+        has_nav_links,
+        turnitin_pledge,
+        turnitin_originality,
+        template_courses,
+    })
+}
+
+pub async fn account_settings_announcements(
+    pool: &PgPool,
+    account_id: i64,
+    limit: i64,
+) -> Result<Vec<i64>, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT id FROM public.account_notifications \
+         WHERE account_id = $1 AND workflow_state <> 'deleted' \
+         ORDER BY start_at DESC LIMIT $2",
+    )
+    .bind(account_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AccountSettingsAdminRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub role_id: i64,
+    pub role_name: String,
+    pub user_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub email: Option<String>,
+}
+
+pub async fn account_settings_admins(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Vec<AccountSettingsAdminRow>, DbError> {
+    Ok(sqlx::query_as::<_, AccountSettingsAdminRow>(
+        "SELECT au.id, au.user_id, au.role_id, r.name AS role_name, \
+                u.name AS user_name, u.sortable_name, \
+                (SELECT cc.path FROM public.communication_channels cc \
+                 WHERE cc.user_id = u.id AND cc.path_type = 'email' AND cc.workflow_state <> 'retired' \
+                 ORDER BY cc.position, cc.id LIMIT 1) AS email \
+         FROM public.account_users au \
+         INNER JOIN public.users u ON u.id = au.user_id \
+         INNER JOIN public.roles r ON r.id = au.role_id \
+         WHERE au.account_id = $1 \
+           AND au.workflow_state = 'active' \
+           AND u.workflow_state <> 'deleted' \
+           AND r.workflow_state = 'active'",
+    )
+    .bind(account_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn has_active_auth_provider(
+    pool: &PgPool,
+    root_account_id: i64,
+    auth_type: &str,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.authentication_providers \
+         WHERE account_id = $1 AND workflow_state = 'active' AND auth_type = $2)",
+    )
+    .bind(root_account_id)
+    .bind(auth_type)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn has_non_canvas_auth_provider(
+    pool: &PgPool,
+    root_account_id: i64,
+) -> Result<bool, DbError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.authentication_providers \
+         WHERE account_id = $1 AND workflow_state = 'active' AND auth_type <> 'canvas')",
+    )
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await?)
+}
