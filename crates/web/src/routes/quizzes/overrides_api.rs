@@ -444,7 +444,7 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
         match item {
             AllQuizItem::Classic(q, q_ovs) => {
                 let am = q.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
-                let rights = eval_quiz_rights(pool, &course, q, &cp, me, true, has_gp).await?;
+                let rights = eval_quiz_rights(pool, &course, q, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
                 let can_unpub = !subs_quiz_ids.contains(&q.id)
                     && q.assignment_id.is_none_or(|aid| !subs_asg_ids.contains(&aid));
                 let ver = ver_map.get(&q.id).copied().unwrap_or(0);

@@ -269,7 +269,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
             .map(|idxs| idxs.iter().map(|&i| &all_ovs[i]).collect())
             .unwrap_or_default();
         let am = q.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
-        let rights = eval_quiz_rights(pool, &course_row, q, &cp, Some(me), true, has_gp).await?;
+        let rights = eval_quiz_rights(pool, &course_row, q, &cp, Some(me), true, has_gp, req.ctx.clock.now_naive()).await?;
         let ver = ver_map.get(&q.id).copied().unwrap_or(0);
         let obj = serialize_quiz_json_parts(
             &shell.base_url,
@@ -646,7 +646,7 @@ async fn quizzes_web_destroy_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     if !rights.delete {
         return Ok(unauthorized(&call));
     }

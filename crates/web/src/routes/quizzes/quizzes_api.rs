@@ -300,7 +300,7 @@ async fn index_action(
     let mut out = Vec::new();
     for (q, q_ovs) in page.slice(&visible) {
         let am = q.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
-        let rights = eval_quiz_rights(pool, &course, q, &cp, me, true, has_gp).await?;
+        let rights = eval_quiz_rights(pool, &course, q, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
         let can_unpub = !subs_quiz_ids.contains(&q.id)
             && q.assignment_id.is_none_or(|aid| !subs_asg_ids.contains(&aid));
         let ver = ver_map.get(&q.id).copied().unwrap_or(0);
@@ -845,7 +845,7 @@ async fn create_action(
         let _ = qdb::insert_initial_quiz_version(pool, quiz.id, now).await;
     }
 
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;
     let in_paced = qdb::course_enable_paces(pool, course.id).await?;
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
@@ -928,7 +928,7 @@ async fn show_action(
     }
 
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
     if !rights.read {
         return Ok(unauthorized(&call));
     }
@@ -1038,7 +1038,7 @@ async fn update_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
 
     if !rights.update {
         return Ok(unauthorized(&call));
@@ -1589,7 +1589,7 @@ async fn destroy_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
 
     if !rights.delete {
         return Ok(unauthorized(&call));
@@ -1679,7 +1679,7 @@ async fn reorder_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
 
     if !rights.update {
         return Ok(unauthorized(&call));
@@ -1784,7 +1784,7 @@ async fn validate_access_code_action(
     };
     let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 
     if !rights.read {
         return Ok(unauthorized(&call));
@@ -1827,7 +1827,7 @@ async fn ip_filters_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
 
     if !rights.update {
         return Ok(unauthorized(&call));

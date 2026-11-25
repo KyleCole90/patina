@@ -152,6 +152,26 @@ end
 twin_rails = make_write_twin(account, teacher, student1, "Rails")
 twin_rust = make_write_twin(account, teacher, student1, "Rust")
 
+# Closed grading period delete right (Quiz#due_for_any_student_in_closed_grading_period?)
+gp_course = Course.create!(name: "Quizzes GP Course", account:, workflow_state: "available")
+gp_course.enroll_teacher(teacher, enrollment_state: "active")
+gp_course.enroll_student(student1, enrollment_state: "active")
+gp_group = gp_course.grading_period_groups.create!(title: "GP Group")
+gp_group.grading_periods.create!(title: "Closed", start_date: 2.years.ago, end_date: 1.year.ago, close_date: 1.year.ago)
+gp_group.grading_periods.create!(title: "Open", start_date: 1.year.ago, end_date: 1.year.from_now, close_date: 1.year.from_now)
+mkq = ->(title, **attrs) { q = gp_course.quizzes.create!(title:, quiz_type: "assignment", **attrs); q.publish!; q }
+gpq_closed = mkq.("GP closed due", due_at: 18.months.ago.change(usec: 0))
+gpq_open = mkq.("GP open due", due_at: 1.month.from_now.change(usec: 0))
+gpq_nodue = mkq.("GP no due")
+gpq_ov = mkq.("GP override closed", due_at: 1.month.from_now.change(usec: 0))
+gpq_ov.assignment_overrides.create!(set: gp_course.default_section, due_at: 18.months.ago.change(usec: 0), due_at_overridden: true)
+gpq_only = mkq.("GP only overrides", due_at: 18.months.ago.change(usec: 0), only_visible_to_overrides: true)
+gpq_only.assignment_overrides.create!(set: gp_course.default_section, due_at: 1.month.from_now.change(usec: 0), due_at_overridden: true)
+gp_fixture = {
+  course_id: gp_course.id,
+  quiz_ids: [gpq_closed, gpq_open, gpq_nodue, gpq_ov, gpq_only].map(&:id)
+}
+
 puts JSON.generate(
   course_id: course.id,
   quiz_pub_id: quiz_pub.id,
@@ -173,5 +193,6 @@ puts JSON.generate(
   outsider_p: outsider_p.id,
   ta_limited_p: ta_limited_p.id,
   twin_rails:,
-  twin_rust:
+  twin_rust:,
+  gp: gp_fixture
 )

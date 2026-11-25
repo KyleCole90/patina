@@ -671,6 +671,27 @@ pub fn date_in_closed_grading_period(
     }
 }
 
+/// `Quizzes::Quiz#due_for_any_student_in_closed_grading_period?`.
+async fn due_for_any_student_in_closed_grading_period(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    quiz: &QuizRow,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    let overrides = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &[]).await?;
+    let has_overrides = !overrides.is_empty()
+        || qdb::quiz_has_module_overrides(pool, course_id, quiz.id).await?;
+    if quiz.due_at.is_none() && !has_overrides {
+        return Ok(false);
+    }
+    let periods = qdb::course_grading_periods(pool, course_id).await?;
+    Ok((!quiz.only_visible_to_overrides
+        && date_in_closed_grading_period(quiz.due_at, &periods, now))
+        || overrides
+            .iter()
+            .any(|o| date_in_closed_grading_period(o.due_at, &periods, now)))
+}
+
 pub async fn eval_quiz_rights(
     pool: &canvas_db::PgPool,
     _course: &Course,
@@ -679,6 +700,7 @@ pub async fn eval_quiz_rights(
     me: Option<i64>,
     visible_to_user: bool,
     course_has_grading_periods: bool,
+    now: NaiveDateTime,
 ) -> Result<QuizRights, Fallback> {
     let available = quiz.is_published();
     let excused = if available && cp.participate_as_student && visible_to_user {
@@ -692,12 +714,9 @@ pub async fn eval_quiz_rights(
     };
 
     let delete = if cp.manage_assignments_delete {
-        if cp.account_membership_allows || !course_has_grading_periods {
-            true
-        } else {
-            // Closed grading period check needed for non-admin with closed grading periods
-            return Err(Fallback("quiz delete closed grading period check"));
-        }
+        cp.account_membership_allows
+            || !course_has_grading_periods
+            || !due_for_any_student_in_closed_grading_period(pool, _course.id, quiz, now).await?
     } else {
         false
     };

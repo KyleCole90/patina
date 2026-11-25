@@ -294,7 +294,7 @@ async fn backup_or_record_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), true, has_gp, call.ctx.clock.now_naive()).await?;
     if !rights.submit {
         return Ok(unauthorized(&call));
     }

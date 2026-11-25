@@ -198,7 +198,7 @@ async fn authorize_quiz_statistics(
     let mut perm = load_course_perm(call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     if !rights.read_statistics {
         return Ok(Err(unauthorized(call)));
     }

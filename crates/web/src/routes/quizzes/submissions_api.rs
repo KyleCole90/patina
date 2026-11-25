@@ -189,7 +189,7 @@ async fn events_create_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let now = call.ctx.clock.now_naive();
     let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
         && feature_enabled(
@@ -286,7 +286,7 @@ async fn events_index_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let now = call.ctx.clock.now_naive();
 
     let can_view_log = quiz_submission_grants_right(
@@ -693,7 +693,7 @@ async fn submissions_index_action(
         Vec::new()
     };
     let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 
     let now = call.ctx.clock.now_naive();
     let (subs, ver_overrides, link_opt) = if cp.manage_grades || cp.view_all_grades {
@@ -812,7 +812,7 @@ async fn submission_self_action(
         Vec::new()
     };
     let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 
     if !rights.submit {
         return Ok(unauthorized(&call));
@@ -865,7 +865,7 @@ async fn submissions_show_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let now = call.ctx.clock.now_naive();
 
     let can_read = quiz_submission_grants_right(
@@ -939,7 +939,7 @@ async fn submissions_time_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let now = call.ctx.clock.now_naive();
     let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
         && feature_enabled(
@@ -1030,7 +1030,7 @@ async fn submissions_complete_action(
         Vec::new()
     };
     let visible = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &student_secs)?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp, call.ctx.clock.now_naive()).await?;
 
     // Validation & security checks from `QuizSubmissionService#complete`:
     if !rights.submit {
@@ -1392,7 +1392,7 @@ async fn submission_questions_index_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let censored = !rights.update;
 
     // Security check 1: one_question_at_a_time blocked for students
@@ -1735,7 +1735,7 @@ async fn flag_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let now = call.ctx.clock.now_naive();
 
     let can_update = quiz_submission_grants_right(
@@ -1906,7 +1906,7 @@ async fn submissions_create_action(
     let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
 
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, call.ctx.clock.now_naive()).await?;
 
     // Check module prerequisite locks via Rails when quiz belongs to a module.
     let mod_ids = qdb::quiz_ids_in_modules(pool, course.id, &[quiz.id]).await?;
@@ -2113,7 +2113,7 @@ async fn submission_questions_answer_action(
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, call.ctx.clock.now_naive()).await?;
     let now = call.ctx.clock.now_naive();
 
     let can_update = quiz_submission_grants_right(

@@ -486,7 +486,7 @@ async fn quizzes_show_inner(
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
 
     let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
-    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
 
     // Authorization check BEFORE any fast path or data exposure.
     if !rights.read {
@@ -2010,7 +2010,7 @@ async fn submission_versions_inner(
     let student_secs = qdb::user_student_section_ids(pool, course_id, me).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
     let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
-    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
 
     if !rights.read {
         return Err(Fallback("submission_versions unauthorized"));

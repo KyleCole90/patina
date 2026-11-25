@@ -380,6 +380,28 @@ for label, method, who, p_rails, p_rust, body, strip, xhr in write_specs:
     else:
         passed += 1
 
+# Delete right under closed grading periods (permissions.delete).
+gpc = fx["gp"]["course_id"]
+gp_reqs = [("gp_index", f"/api/v1/courses/{gpc}/quizzes")]
+gp_reqs += [(f"gp_show_{i}", f"/api/v1/courses/{gpc}/quizzes/{qid}") for i, qid in enumerate(fx["gp"]["quiz_ids"])]
+for label, path in gp_reqs:
+    ra = send(rails, "GET", path, pseudonym=fx["teacher_p"])
+    rb = send(rust, "GET", path, pseudonym=fx["teacher_p"])
+    probs = compare_resp(label, ra, rb)
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+# Teacher refused deleting a quiz due in a closed period
+qclosed = fx["gp"]["quiz_ids"][0]
+ra = send(rails, "DELETE", f"/api/v1/courses/{gpc}/quizzes/{qclosed}", pseudonym=fx["teacher_p"])
+rb = send(rust, "DELETE", f"/api/v1/courses/{gpc}/quizzes/{qclosed}", pseudonym=fx["teacher_p"])
+probs = compare_resp("gp_delete_closed_refused", ra, rb)
+if probs or ra[0] not in (401, 403):
+    failed.append(("gp_delete_closed_refused", probs or [f"rails status {ra[0]}"]))
+else:
+    passed += 1
+
 total = passed + len(failed)
 print(f"quizzes http_diff: {passed}/{total} identical")
 if failed:

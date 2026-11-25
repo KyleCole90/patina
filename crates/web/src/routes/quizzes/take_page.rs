@@ -395,7 +395,7 @@ async fn quizzes_take_post_action(
     }
 
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, call.ctx.clock.now_naive()).await?;
     if !rights.read || !rights.submit {
         return Err(Fallback("quizzes#take POST unauthorized"));
     }
@@ -588,7 +588,7 @@ async fn quizzes_take_get_inner(
     }
 
     let has_gp = qdb::course_has_grading_periods(pool, course_id).await?;
-    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp).await?;
+    let rights = eval_quiz_rights(pool, &course_row, &quiz, &cp, Some(me), visible, has_gp, req.ctx.clock.now_naive()).await?;
     if !rights.read || !rights.submit {
         return Err(Fallback("quizzes#take unauthorized HTML"));
     }
