@@ -2307,7 +2307,11 @@ pub async fn course_home_facts(
                 INNER JOIN public.assignments a ON a.id = s.assignment_id
                 WHERE a.context_type = 'Course' AND a.context_id = $1
                   AND a.workflow_state = 'published'
-                  AND s.workflow_state = 'submitted' AND s.grade IS NULL
+                  AND ((s.workflow_state = 'submitted' AND s.grade IS NULL)
+                       OR (s.submission_type IS NOT NULL
+                           AND (s.workflow_state = 'pending_review'
+                                OR (s.workflow_state IN ('submitted', 'graded')
+                                    AND (s.score IS NULL OR s.grade_matches_current_submission = false)))))
             ) AS has_todo_items",
     )
     .bind(course_id)
