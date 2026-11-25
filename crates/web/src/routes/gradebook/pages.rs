@@ -665,8 +665,9 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
         now,
     )
     .await?;
-    let rubric_ie = flag_on(&fenv, course_ref, "enhanced_rubrics").await?
-        && flag_on(&fenv, course_ref, "rubric_assessment_import_export").await?;
+    // `Rubric.rubric_assessment_import_export_enabled?`
+    let rubric_ie = flag_on(&fenv, sa_ref, "rubric_assessment_imports_exports").await?
+        && flag_on(&fenv, course_ref, "enhanced_rubrics").await?;
     let msg_observers = flag_on(&fenv, sa_ref, "message_observers_of_students_who").await?;
     let show_similarity = flag_on(&fenv, root_ref, "new_gradebook_plagiarism_indicator").await?;
     let stickers = flag_on(&fenv, course_ref, "submission_stickers").await?;

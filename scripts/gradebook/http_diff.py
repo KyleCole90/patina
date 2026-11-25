@@ -101,6 +101,10 @@ def check_read(label, method, path, pseudonym=None, accept="application/json", s
     elif ok and html_env:
         re_env = extract_env(rb)
         ue_env = extract_env(ub)
+        # Rails builds ENV.students (observed students) with no ORDER BY
+        for env in (re_env, ue_env):
+            if isinstance(env, dict) and isinstance(env.get("students"), list):
+                env["students"].sort(key=lambda s: str(s.get("id")))
         if re_env != ue_env:
             ok = False
             rk = set((re_env or {}).keys())
