@@ -1,11 +1,8 @@
 # Wave 6: modules-html (slot 1)
 
-Gemini's run was cut off by a quota error; Opus (medium) took over at
-09:14 UTC from its uncommitted, unwired leftovers (html_views.rs,
-html_fragments.rs, db modules_html_rows.rs). They built; review fixed
-unescaped static strings, a "View Assign To" button module_html must
-not show, and a student module_html case where Rails returns 500.
-End 13:15 UTC.
+Gemini was cut off by quota; Opus took over 09:14-13:27 UTC. Its unwired
+leftovers built; review fixed unescaped strings, a stray "View Assign To"
+in module_html, and a student module_html case where Rails returns 500.
 
 ## Requests moved (Gate 3, rust server log, the 8 spec files below)
 | target | cp5 proxied | now Rust / proxied (top reason) |
@@ -17,9 +14,8 @@ End 13:15 UTC.
 
 ## Gates (build of HEAD 0054e2419e2 + wiring)
 1. `rust/scripts/modules/html_diff.sh`: 97/97 identical. Cases: teacher, students,
-   observer, outsider, anon; unpublished/locked/prereq modules, unpublished items,
-   names with `<script>`/quotes. Allowed difference: ERB whitespace, two "dead code"
-   comments, and the layout's `&#x2f;` (page/, minijinja) are normalized.
+   observer, outsider, anon; unpublished/locked modules and items, `<script>` names.
+   Normalized: ERB whitespace, two comments, layout `&#x2f;` (page/).
 2. Rust mode, check-suite ids: perf teacher 132/132, perf student 93/93,
    context_modules 49/49, menu_tools 23/23, perf context_modules 6/6,
    context_modules_teacher 66/66 (after the peer-review fallback),
@@ -30,8 +26,7 @@ End 13:15 UTC.
 3. See table.
 4. Renamed item ids in items_html: parity 42/97 differ, perf
    context_modules_spec 1 failure (vs 0); reverted.
-Check-suite runs: rust mode for every file, external only for failing ids
-(time); not run: selective_release specs (no route change for them).
+External mode run only for failing ids (time).
 
 ## Remaining fallbacks
 - `context_modules#index V2 student view`: added for :82/:413, which later
@@ -42,7 +37,6 @@ Check-suite runs: rust mode for every file, external only for failing ids
   `filter_tags_for_da` (23a3859665d) needs selective-release spec runs.
 - progressions HTML (19): view ported (`progressions_html`), not wired,
   web_actions.rs was another worker's dirty file; no parity yet.
-- module_html student with prerequisites (Rails 500), modules_perf off (404).
 
 ## Commits
 a5532ea437a views + parity script; 04930741c69, 4306a6c379d, 95df5933094
