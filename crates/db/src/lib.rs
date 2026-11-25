@@ -35,6 +35,7 @@ pub mod graphql_grading;
 pub mod groups_collab_store;
 pub mod inbox_store;
 pub mod modules_rows;
+pub mod modules_html_rows;
 pub mod nav_tabs;
 pub mod notifications;
 pub mod outcomes_rubrics_rows;
