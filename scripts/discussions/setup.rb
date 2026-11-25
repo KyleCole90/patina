@@ -301,7 +301,11 @@ t_file_other = course.discussion_topics.create!(title: "File Other", user: teach
 t_file_other_ctx = course.discussion_topics.create!(title: "File Other Ctx", user: teacher,
   message: "<p><img src=\"/courses/#{other_course.id}/files/#{other_file.id}/preview\"></p>")
 
+# Refusal case: a section of another course
+other_sec = other_course.course_sections.create!(name: "Other Section")
+
 puts JSON.generate(
+  other_sec_id: other_sec.id,
   t_file_own: t_file_own.id,
   t_file_other: t_file_other.id,
   t_file_other_ctx: t_file_other_ctx.id,

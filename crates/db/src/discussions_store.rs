@@ -4015,14 +4015,16 @@ pub async fn active_ungraded_overrides_for_topics(
     .await
 }
 
-pub async fn existing_course_section_ids(
+pub async fn course_section_ids_in_course(
     pool: &PgPool,
+    course_id: i64,
     section_ids: &[i64],
 ) -> Result<Vec<i64>, sqlx::Error> {
     if section_ids.is_empty() {
         return Ok(vec![]);
     }
-    sqlx::query_scalar("SELECT id FROM public.course_sections WHERE id = ANY($1)")
+    sqlx::query_scalar("SELECT id FROM public.course_sections WHERE course_id = $1 AND id = ANY($2)")
+        .bind(course_id)
         .bind(section_ids)
         .fetch_all(pool)
         .await

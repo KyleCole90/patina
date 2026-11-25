@@ -220,6 +220,10 @@ write_cases = [
     ("PUT", "student2", f"/api/v1/courses/{c}/discussion_topics/read_all", None),
     ("POST", "teacher", f"/api/v1/courses/{c}/discussion_topics", "title=BadLock&expanded=false&expanded_locked=true&published=false"),
     ("POST", "student1", f"/api/v1/courses/{c}/discussion_topics", "title=BadAnon&anonymous_state=full_anonymity&published=false"),
+    # sections must belong to the topic's course
+    ("POST", "teacher", f"/api/v1/courses/{c}/discussion_topics", f"title=OtherSec&specific_sections={s['other_sec_id']}&published=false"),
+    ("POST", "student1", f"/api/v1/groups/{g}/discussion_topics", f"title=GroupSec&specific_sections={s['sec1_id']}&published=false"),
+    ("PUT", "teacher", f"/api/v1/courses/{c}/discussion_topics/{tu}", f"specific_sections={s['other_sec_id']}"),
 ]
 
 for method, who, path, body in write_cases:

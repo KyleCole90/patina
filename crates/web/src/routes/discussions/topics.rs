@@ -2064,35 +2064,38 @@ async fn parse_and_validate_specific_sections(
     parsed.sort_unstable();
     parsed.dedup();
 
+    // Rails rejects section-specific group topics and sections of another
+    // course in model validations; leave those inputs to it.
+    let ResolvedContext::Course(c) = ctx else {
+        return Err(Fallback("discussion_topic specific_sections in group"));
+    };
     if !parsed.is_empty() {
-        let found = ddb::existing_course_section_ids(pool, &parsed).await?;
+        let found = ddb::course_section_ids_in_course(pool, c.id, &parsed).await?;
         if found.len() != parsed.len() {
-            return Err(Fallback("discussion_topic specific_sections missing"));
+            return Err(Fallback("discussion_topic specific_sections outside course"));
         }
     }
 
-    if let ResolvedContext::Course(c) = ctx {
-        let active_in_course = ddb::course_active_section_ids(pool, c.id, &parsed).await?;
-        let invalid: Vec<i64> = match ddb::course_visible_section_ids(pool, c.id, me).await? {
-            None => vec![],
-            Some(vis) => active_in_course
-                .into_iter()
-                .filter(|sid| !vis.contains(sid))
-                .collect(),
-        };
-        if !invalid.is_empty() {
-            let list = invalid
-                .iter()
-                .map(|id| id.to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            errors.insert(
-                "specific_sections".into(),
-                json!(format!(
-                    "You do not have permissions to modify discussion for section(s) {list}"
-                )),
-            );
-        }
+    let active_in_course = ddb::course_active_section_ids(pool, c.id, &parsed).await?;
+    let invalid: Vec<i64> = match ddb::course_visible_section_ids(pool, c.id, me).await? {
+        None => vec![],
+        Some(vis) => active_in_course
+            .into_iter()
+            .filter(|sid| !vis.contains(sid))
+            .collect(),
+    };
+    if !invalid.is_empty() {
+        let list = invalid
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        errors.insert(
+            "specific_sections".into(),
+            json!(format!(
+                "You do not have permissions to modify discussion for section(s) {list}"
+            )),
+        );
     }
 
     Ok((true, parsed))
