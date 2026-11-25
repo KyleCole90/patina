@@ -4,6 +4,7 @@
 #[path = "accessibility/rules.rs"]
 mod a11y_rules;
 mod api_handlers;
+mod assignment_json;
 mod html;
 mod json;
 
