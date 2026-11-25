@@ -16,7 +16,7 @@ use canvas_serializers::{Need, Rows};
 use serde_json::{Map, Value, json};
 
 use super::json::{PageJsonOpts, build_wiki_page_json_raw, escape_url_segment};
-use super::{PageContext, find_wiki_page, iso8601};
+use super::{PageContext, find_wiki_page, iso8601, titleize_ascii, url_for_title, value_to_bool};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 use crate::page::env_helpers::{
@@ -36,6 +36,16 @@ use crate::policy_flags::PolicyFlags;
 const WIKI_HTML_EXTRA_RIGHTS: &[&str] = &[
     "manage",
     "manage_content",
+    "manage_grades",
+    "manage_assignments_add",
+    "manage_assignments_edit",
+    "manage_assignments_delete",
+    "manage_course_content_add",
+    "manage_course_content_edit",
+    "manage_course_content_delete",
+    "manage_files_add",
+    "manage_files_edit",
+    "manage_files_delete",
     "manage_tags_add",
     "manage_tags_manage",
     "manage_tags_delete",
@@ -206,7 +216,7 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     guard_blueprint(pool, cid).await?;
-    guard_page_unported(pool, &pg).await?;
+    guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
     guard_show_flags(&fenv, &shell, &course, false).await?;
 
     let me = UserId(shell.user.id);
@@ -496,7 +506,7 @@ async fn course_show_inner(
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     guard_blueprint(pool, cid).await?;
-    guard_page_unported(pool, &pg).await?;
+    guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
     let is_student = ctx.can("participate_as_student");
     guard_show_flags(&fenv, &shell, &course, is_student).await?;
 
@@ -639,28 +649,130 @@ async fn course_edit_inner(
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
-    let Some(course) = db::find_course(pool, cid).await? else {
+    let Some(mut course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
     if course.locale.is_some() {
         return Err(Fallback("course locale"));
     }
     guard_blueprint(pool, cid).await?;
-    let Some(wid) = course.wiki_id else {
-        return Err(Fallback("wiki_pages#edit missing wiki"));
-    };
-    let wiki = db::find_wiki(pool, wid).await?.ok_or(Fallback("wiki row"))?;
+    let now = req.ctx.clock.now_naive();
+    let wiki = ensure_course_wiki(pool, &course, now).await?;
+    let wid = wiki.id;
+    course.wiki_id = Some(wid);
     let fenv = flag_env(&req, &shell);
     let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
-    let Some(pg) = find_wiki_page(pool, wid, &raw_id, perm_links).await? else {
-        // New page edit via URL builds unsaved WikiPage record
-        return Err(Fallback("wiki_pages#edit new unsaved page"));
-    };
-    guard_page_unported(pool, &pg).await?;
-
     let me = UserId(shell.user.id);
-    let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
-    let now = req.ctx.clock.now_naive();
+
+    let (pg, facts) = match find_wiki_page(pool, wid, &raw_id, perm_links).await? {
+        Some(pg) => {
+            guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
+            let facts = load_course_wiki_facts(
+                pool,
+                Some(me),
+                shell.site_admin,
+                shell.root.id,
+                &course,
+                wid,
+                &[pg.id],
+            )
+            .await?;
+            (pg, facts)
+        }
+        None => {
+            // `ApplicationController#get_wiki_page` + `Wiki#build_wiki_page` + `WikiPage#initialize_wiki_page`
+            let (title, url) = match req.params.get("titleize") {
+                Some(t) if !t.is_empty() && !value_to_bool(t) => {
+                    let decoded = percent_decode_str(&raw_id);
+                    let slug = url_for_title(&decoded)
+                        .ok_or(Fallback("wiki_pages#edit non-ascii titleize=0"))?;
+                    (decoded, slug)
+                }
+                _ => {
+                    let t = titleize_for_url(&raw_id)
+                        .ok_or(Fallback("wiki_pages#edit complex titleize"))?;
+                    (t, raw_id.clone())
+                }
+            };
+            let mut facts = load_course_wiki_facts(
+                pool,
+                Some(me),
+                shell.site_admin,
+                shell.root.id,
+                &course,
+                wid,
+                &[],
+            )
+            .await?;
+            let can_publish = PolicyFlags::new(&req.ctx.app.flags)
+                .settle(&fenv, |fl| {
+                    let p = Policy::new(&facts, fl, now);
+                    p.grants(p.wiki(wid), Some(me), "publish_page")
+                })
+                .await?;
+            let is_front_page = wiki.get_front_page_url().is_some_and(|fu| fu == url);
+            let workflow_state = if is_front_page || !can_publish {
+                "active"
+            } else {
+                "unpublished"
+            }
+            .to_string();
+            let body = if is_front_page {
+                Some("Welcome to your new course wiki!".to_string())
+            } else {
+                None
+            };
+            let editing_roles = course
+                .default_wiki_editing_roles
+                .clone()
+                .unwrap_or_else(|| "teachers".to_string());
+            facts.wiki.wiki_pages.insert(
+                0,
+                canvas_policy::wiki_page::WikiPage {
+                    id: 0,
+                    wiki_id: wid,
+                    context: canvas_policy::wiki_page::WikiContext::Course(CourseId(cid)),
+                    workflow_state: workflow_state.clone(),
+                    editing_roles: Some(editing_roles.clone()),
+                    unlock_at: None,
+                    lock_at: None,
+                    assignment_id: None,
+                    could_be_locked: false,
+                    only_visible_to_overrides: false,
+                },
+            );
+            let pg = WikiPageRow {
+                id: 0,
+                wiki_id: wid,
+                title: Some(title),
+                body,
+                workflow_state,
+                user_id: None,
+                created_at: now,
+                updated_at: now,
+                url: Some(url),
+                protected_editing: Some(false),
+                editing_roles: Some(editing_roles),
+                revised_at: None,
+                could_be_locked: Some(false),
+                cloned_item_id: None,
+                migration_id: None,
+                assignment_id: None,
+                old_assignment_id: None,
+                todo_date: None,
+                context_id: cid,
+                context_type: "Course".to_string(),
+                root_account_id: Some(course.root_account_id),
+                publish_at: None,
+                current_lookup_id: None,
+                unlock_at: None,
+                lock_at: None,
+                only_visible_to_overrides: false,
+            };
+            (pg, facts)
+        }
+    };
+
     let (wiki_rights, page_rights, _) = eval_wiki_and_page_rights(&req, &fenv, &facts, wid, Some(pg.id), me, now).await?;
     let page_rights = page_rights.expect("page rights");
     let can_edit = page_rights
@@ -692,7 +804,11 @@ async fn course_edit_inner(
         ctx.can("participate_as_student"),
     )
     .await?;
-    let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
+    let latest_revision = if pg.id == 0 {
+        None
+    } else {
+        pedb::wiki_page_max_version(pool, pg.id).await?
+    };
 
     let mut env = Map::new();
     // 1. before_action :set_js_rights
@@ -807,7 +923,7 @@ async fn course_revisions_inner(
     let Some(pg) = find_wiki_page(pool, wid, &raw_page, perm_links).await? else {
         return Err(Fallback("wiki_pages#revisions page not found"));
     };
-    guard_page_unported(pool, &pg).await?;
+    guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
 
     let me = UserId(shell.user.id);
     let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
@@ -960,14 +1076,90 @@ async fn guard_blueprint(pool: &canvas_db::PgPool, course_id: i64) -> Result<(),
     Ok(())
 }
 
-async fn guard_page_unported(pool: &canvas_db::PgPool, pg: &WikiPageRow) -> Result<(), Fallback> {
-    if pg.only_visible_to_overrides
-        || pg.assignment_id.is_some()
-        || db::page_has_active_overrides(pool, pg.id).await?
-    {
-        return Err(Fallback("differentiated assignments visibility"));
+async fn guard_page_unported(
+    pool: &canvas_db::PgPool,
+    ctx: &CourseShell,
+    course_id: i64,
+    user_id: i64,
+    pg: &WikiPageRow,
+) -> Result<(), Fallback> {
+    if pg.assignment_id.is_some() {
+        return Err(Fallback("wiki_page linked assignment"));
+    }
+    if !db::wiki_page_visible_to_everyone(pool, pg.id, pg.only_visible_to_overrides, None).await? {
+        let is_teacher_or_mgr = ctx.can("read_as_admin")
+            || ctx.can("manage_grades")
+            || ctx.can("manage_assignments_add")
+            || ctx.can("manage_assignments_edit")
+            || ctx.can("manage_assignments_delete")
+            || ctx.can("manage_course_content_add")
+            || ctx.can("manage_course_content_edit")
+            || ctx.can("manage_course_content_delete");
+        if !is_teacher_or_mgr {
+            let user_ids = if db::user_has_been_observer(pool, course_id, user_id).await? {
+                let obs = db::observed_student_ids(pool, course_id, user_id).await?;
+                if obs.is_empty() {
+                    return Ok(());
+                }
+                let mut ids = Vec::with_capacity(obs.len() + 1);
+                ids.push(user_id);
+                ids.extend(obs);
+                ids
+            } else {
+                vec![user_id]
+            };
+            if !db::is_wiki_page_visible_to_students(pool, course_id, &user_ids, pg.id, None)
+                .await?
+            {
+                return Err(Fallback("wiki_pages#html da unauthorized redirect"));
+            }
+        }
     }
     Ok(())
+}
+
+/// ActiveSupport `String#titleize` for simple ASCII URL slugs (including `"Page1"`).
+fn titleize_for_url(s: &str) -> Option<String> {
+    if let Some(t) = titleize_ascii(s) {
+        return Some(t);
+    }
+    let bytes = s.as_bytes();
+    if !bytes.is_empty()
+        && bytes[0].is_ascii_uppercase()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return Some(s.to_string());
+    }
+    None
+}
+
+fn percent_decode_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// `lib/api/v1/wiki_page.rb:94` runs `wiki_page.context_module_action(user, context, :read)`
@@ -1135,8 +1327,10 @@ async fn build_html_wiki_page_json(
     is_student: bool,
 ) -> Result<(Value, String), Fallback> {
     let pool = req.ctx.app.db.default_pool();
-    guard_context_module_read_action(pool, course.id, pg.id, is_student).await?;
-    let lookup_slug = if perm_links {
+    if pg.id != 0 {
+        guard_context_module_read_action(pool, course.id, pg.id, is_student).await?;
+    }
+    let lookup_slug = if perm_links && pg.id != 0 {
         if let Some(lid) = pg.current_lookup_id {
             db::lookup_slugs(pool, &[lid]).await?.pop().map(|(_, s)| s)
         } else {
@@ -1150,7 +1344,7 @@ async fn build_html_wiki_page_json(
     } else {
         pg.url.clone().unwrap_or_default()
     };
-    let block_editor = if editor_feature != EditorFeature::None {
+    let block_editor = if editor_feature != EditorFeature::None && pg.id != 0 {
         db::find_block_editors(pool, &[pg.id]).await?.into_iter().next()
     } else {
         None
@@ -1163,12 +1357,55 @@ async fn build_html_wiki_page_json(
     };
     let rows = Rows::load(pool, &need, shell.root.id).await?;
     let has_brand_overrides = db::account_has_brand_config(pool, course.root_account_id).await?;
+    let disable_verifiers = flag_on(
+        fenv,
+        ContextRef::Account(shell.root.id),
+        "disable_adding_uuid_verifier_in_api",
+    )
+    .await?;
+    let file_assoc_flag = flag_on(
+        fenv,
+        ContextRef::Account(shell.root.id),
+        "file_association_access",
+    )
+    .await?;
+    let is_file_admin = PolicyFlags::new(&req.ctx.app.flags)
+        .settle(fenv, |fl| {
+            let p = Policy::new(facts, fl, req.ctx.clock.now_naive());
+            let cp = &facts.courses[&CourseId(course.id)];
+            let u = Some(UserId(shell.user.id));
+            ["read_as_admin", "manage_files_add", "manage_files_edit", "manage_files_delete"]
+                .iter()
+                .any(|r| p.grants(cp, u, r))
+        })
+        .await?;
+    let rewritten_body = if !(editor_feature != EditorFeature::None && block_editor.is_some()) {
+        Some(
+            super::json::resolve_api_user_content(
+                pool,
+                &shell.base_url,
+                "Course",
+                course.id,
+                Some(shell.user.id),
+                is_file_admin,
+                false,
+                disable_verifiers,
+                file_assoc_flag,
+                has_brand_overrides,
+                pg.body.as_deref(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let opts = PageJsonOpts {
         include_body: true,
         block_editor_flag: editor_feature == EditorFeature::BlockEditor,
         block_content_editor_enabled: editor_feature == EditorFeature::BlockContentEditor,
         permanent_page_links: perm_links,
         has_brand_overrides,
+        rewritten_body,
     };
     let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
     let ctx_wrap = PageContext::Course(course.clone());
@@ -1188,7 +1425,7 @@ async fn build_html_wiki_page_json(
                 block_editor.as_ref(),
                 &p,
                 &rows,
-                opts,
+                opts.clone(),
             )
         })
         .await??;

@@ -99,14 +99,18 @@ pub(crate) async fn index(
     }
 
     let pool = call.ctx.app.db.default_pool();
-    if let Some(c) = ctx.course() {
-        if !is_teacher_or_public && db::course_has_differentiated_pages(pool, wiki.id).await? {
-            return Err(Fallback("differentiated assignments visibility"));
-        }
+    let visible_ids = if let Some(c) = ctx.course() {
         if can_update_wiki && db::course_has_master_course(pool, c.id).await? {
             return Err(Fallback("master course restrictions"));
         }
-    }
+        if !is_teacher_or_public {
+            compute_da_visible_page_ids(pool, c.id, me.map(|u| u.0)).await?
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     // SearchTermHelper.validate_search_term
     let search_pattern = if let Some(term) = call.params.get("search_term") {
@@ -152,6 +156,7 @@ pub(crate) async fn index(
         published,
         can_view_unpublished,
         search_pattern,
+        visible_ids,
         sort,
         desc,
     };
@@ -210,6 +215,7 @@ pub(crate) async fn index(
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: permanent_links,
         has_brand_overrides: has_brand,
+        rewritten_body: None,
     };
 
     let items = perm
@@ -230,7 +236,7 @@ pub(crate) async fn index(
                         block_editors.get(&pg.id),
                         p,
                         &rows,
-                        opts,
+                        opts.clone(),
                     )
                 })
                 .collect::<Result<Vec<_>, Fallback>>()
@@ -282,7 +288,9 @@ pub(crate) async fn show(
         )));
     };
 
-    check_da_single(&call, &ctx, &page, &mut perm).await?;
+    if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
+        return Ok(res);
+    }
 
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
@@ -417,7 +425,9 @@ pub(crate) async fn update(
     };
 
     if let Some(ref pg) = existing {
-        check_da_single(&call, &ctx, pg, &mut perm).await?;
+        if let Some(res) = check_da_single(&call, &ctx, pg, &mut perm).await? {
+            return Ok(res);
+        }
         if pg.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
             return Err(Fallback("master course child content restrictions"));
         }
@@ -1061,7 +1071,9 @@ pub(crate) async fn destroy(
             json!({ "message": "page not found" }),
         )));
     };
-    check_da_single(&call, &ctx, &page, &mut perm).await?;
+    if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
+        return Ok(res);
+    }
     if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
         return Err(Fallback("master course child content delete"));
     }
@@ -1320,7 +1332,9 @@ pub(crate) async fn revisions(
             json!({ "message": "page not found" }),
         )));
     };
-    check_da_single(&call, &ctx, &page, &mut perm).await?;
+    if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
+        return Ok(res);
+    }
 
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let mut perm = WikiPerm::load(&call, &ctx, wiki.id, &[page.id]).await?;
@@ -1397,7 +1411,9 @@ pub(crate) async fn show_revision(
             json!({ "message": "page not found" }),
         )));
     };
-    check_da_single(&call, &ctx, &page, &mut perm).await?;
+    if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
+        return Ok(res);
+    }
 
     let (permission, ver) = match &revision_id {
         Some(rev_str) => {
@@ -1481,7 +1497,9 @@ pub(crate) async fn revert(
             json!({ "message": "page not found" }),
         )));
     };
-    check_da_single(&call, &ctx, &page, &mut perm).await?;
+    if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
+        return Ok(res);
+    }
     if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
         return Err(Fallback("master course child content revert"));
     }
@@ -1843,32 +1861,64 @@ fn a11y_scan_json(
 // Helpers
 // ============================================================================
 
+/// Compute student/observer visible wiki page IDs for `WikiPages::ScopedToUser`.
+/// Returns `Ok(None)` when no filtering applies (public user or observer with no observees).
+async fn compute_da_visible_page_ids(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    user_id: Option<i64>,
+) -> Result<Option<Vec<i64>>, Fallback> {
+    let Some(uid) = user_id else {
+        return Ok(None);
+    };
+    let user_ids = if db::user_has_been_observer(pool, course_id, uid).await? {
+        let obs = db::observed_student_ids(pool, course_id, uid).await?;
+        if obs.is_empty() {
+            return Ok(None);
+        }
+        let mut ids = Vec::with_capacity(obs.len() + 1);
+        ids.push(uid);
+        ids.extend(obs);
+        ids
+    } else {
+        vec![uid]
+    };
+    Ok(Some(
+        db::visible_wiki_page_ids_for_students(pool, course_id, &user_ids).await?,
+    ))
+}
+
 async fn check_da_single(
     call: &Call,
     ctx: &PageContext,
     page: &WikiPageRow,
     perm: &mut WikiPerm<'_>,
-) -> Result<(), Fallback> {
+) -> Result<Option<Response>, Fallback> {
     let Some(c) = ctx.course() else {
-        return Ok(());
+        return Ok(None);
     };
     let pool = call.ctx.app.db.default_pool();
-    let has_da = page.only_visible_to_overrides
-        || page.assignment_id.is_some()
-        || db::page_has_active_overrides(pool, page.id).await?;
-    if !has_da {
-        return Ok(());
+    if db::wiki_page_visible_to_everyone(
+        pool,
+        page.id,
+        page.only_visible_to_overrides,
+        page.assignment_id,
+    )
+    .await?
+    {
+        return Ok(None);
     }
-    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let Some(me) = call.ctx.login.as_ref().map(|l| UserId(l.user.id)) else {
+        return Ok(Some(unauthorized(call)));
+    };
     let is_teacher_or_pub = perm
         .ask(|p| {
             let cp = &p.facts.courses[&canvas_policy::ids::CourseId(c.id)];
-            let enrolled = me.is_some_and(|u| {
-                p.facts
-                    .enrollments
-                    .iter()
-                    .any(|e| e.course == cp.id && e.user == u && !e.deleted())
-            });
+            let enrolled = p
+                .facts
+                .enrollments
+                .iter()
+                .any(|e| e.course == cp.id && e.user == me && !e.deleted());
             if !enrolled {
                 return true;
             }
@@ -1883,13 +1933,36 @@ async fn check_da_single(
                 "manage_course_content_delete",
             ]
             .iter()
-            .any(|r| p.grants(cp, me, r))
+            .any(|r| p.grants(cp, Some(me), r))
         })
         .await?;
-    if !is_teacher_or_pub {
-        return Err(Fallback("differentiated assignments visibility"));
+    if is_teacher_or_pub {
+        return Ok(None);
     }
-    Ok(())
+    let user_ids = if db::user_has_been_observer(pool, c.id, me.0).await? {
+        let obs = db::observed_student_ids(pool, c.id, me.0).await?;
+        if obs.is_empty() {
+            return Ok(None);
+        }
+        let mut ids = Vec::with_capacity(obs.len() + 1);
+        ids.push(me.0);
+        ids.extend(obs);
+        ids
+    } else {
+        vec![me.0]
+    };
+    let visible = db::is_wiki_page_visible_to_students(
+        pool,
+        c.id,
+        &user_ids,
+        page.id,
+        page.assignment_id,
+    )
+    .await?;
+    if !visible {
+        return Ok(Some(unauthorized(call)));
+    }
+    Ok(None)
 }
 
 async fn render_single_page(
@@ -1938,12 +2011,58 @@ async fn render_single_page(
     let user_ids = page.user_id.into_iter().collect();
     let rows = load_serializer_rows(call, ctx, user_ids).await?;
     let has_brand = has_mobile_brand_overrides(call, ctx).await?;
+    let disable_verifiers = perm
+        .feature_enabled(
+            ContextRef::Account(call.ctx.domain_root_account.id),
+            "disable_adding_uuid_verifier_in_api",
+        )
+        .await?;
+    let file_assoc_flag = perm
+        .feature_enabled(
+            ContextRef::Account(call.ctx.domain_root_account.id),
+            "file_association_access",
+        )
+        .await?;
+    let no_verifiers = call.params.has("no_verifiers") && call.params.boolean("no_verifiers");
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let is_file_admin = perm
+        .ask(|p| match ctx {
+            PageContext::Course(c) => {
+                let cp = &p.facts.courses[&canvas_policy::ids::CourseId(c.id)];
+                ["read_as_admin", "manage_files_add", "manage_files_edit", "manage_files_delete"]
+                    .iter()
+                    .any(|r| p.grants(cp, me, r))
+            }
+            PageContext::Group(_) => false,
+        })
+        .await?;
+    let rewritten_body = if !(bce_enabled && be.is_some()) && !(be_flag && be.is_some()) {
+        Some(
+            super::json::resolve_api_user_content(
+                pool,
+                &call.origin,
+                ctx.context_type(),
+                ctx.id(),
+                me.map(|u| u.0),
+                is_file_admin,
+                no_verifiers,
+                disable_verifiers,
+                file_assoc_flag,
+                has_brand,
+                page.body.as_deref(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
     let opts = PageJsonOpts {
         include_body: true,
         block_editor_flag: be_flag,
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: permanent_links,
         has_brand_overrides: has_brand,
+        rewritten_body,
     };
     let body = perm
         .ask(|p| {
@@ -1956,7 +2075,7 @@ async fn render_single_page(
                 be.as_ref(),
                 p,
                 &rows,
-                opts,
+                opts.clone(),
             )
         })
         .await??;

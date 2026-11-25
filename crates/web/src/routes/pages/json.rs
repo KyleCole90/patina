@@ -45,17 +45,314 @@ pub(crate) fn safe_api_user_content(
     {
         return Err(Fallback("api_user_content url/media rewrite"));
     }
-    // Plain text (no `<`, `>`, `&`) is preserved byte-for-byte by Nokogiri::HTML5.fragment
-    if !s.contains(['<', '>', '&']) {
+    // Plain text (no `<`, `>`, `&`, `\r`, `\u{a0}`) is preserved byte-for-byte by Nokogiri::HTML5.fragment
+    if !s.contains(['<', '>', '&', '\r', '\u{a0}']) {
         return Ok(Some(s.to_string()));
     }
-    // Simple `<p>plain text</p>` with no nested tags, attributes, or entities
-    if let Some(inner) = s.strip_prefix("<p>").and_then(|r| r.strip_suffix("</p>")) {
-        if !inner.contains(['<', '>', '&']) {
-            return Ok(Some(s.to_string()));
-        }
+    if is_identity_html5_fragment(s) {
+        return Ok(Some(s.to_string()));
     }
     Err(Fallback("api_user_content html rewrite"))
+}
+
+/// True iff `s` is a well-formed static HTML5 fragment using only non-URL, non-media,
+/// non-embed tags that `Nokogiri::HTML5.fragment(s).to_html` and `Html::Content.rewrite_outgoing`
+/// are guaranteed to return byte-for-byte unchanged.
+fn is_identity_html5_fragment(s: &str) -> bool {
+    if s.contains('\r') || s.contains('\u{a0}') {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut stack: Vec<&str> = Vec::new();
+
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let start = i;
+            let Some(rel_end) = s[i + 1..].find('>') else {
+                return false;
+            };
+            let end = i + 1 + rel_end;
+            let inside = &s[start + 1..end];
+            if inside.is_empty()
+                || inside.starts_with('!')
+                || inside.starts_with('?')
+                || inside.ends_with('/')
+                || inside.contains('<')
+            {
+                return false;
+            }
+            if let Some(close_name) = inside.strip_prefix('/') {
+                if close_name.is_empty()
+                    || !close_name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                {
+                    return false;
+                }
+                if stack.pop() != Some(close_name) {
+                    return false;
+                }
+            } else {
+                let (tag, attr_str) = match inside.find(' ') {
+                    Some(sp) => (&inside[..sp], &inside[sp + 1..]),
+                    None => (inside, ""),
+                };
+                if !is_safe_static_tag(tag) {
+                    return false;
+                }
+                if !attr_str.is_empty() && !is_valid_static_attrs(attr_str) {
+                    return false;
+                }
+                // Check HTML5 auto-close / implicit-tbody nesting rules.
+                if let Some(&parent) = stack.last() {
+                    if parent == "p" && is_p_closing_tag(tag) {
+                        return false;
+                    }
+                    if parent == "table"
+                        && !matches!(tag, "caption" | "thead" | "tbody" | "tfoot")
+                    {
+                        return false;
+                    }
+                    if matches!(parent, "thead" | "tbody" | "tfoot") && tag != "tr" {
+                        return false;
+                    }
+                    if parent == "tr" && !matches!(tag, "th" | "td") {
+                        return false;
+                    }
+                    if matches!(parent, "ul" | "ol") && tag != "li" {
+                        return false;
+                    }
+                    if parent == "li" && tag == "li" {
+                        return false;
+                    }
+                }
+                if matches!(tag, "thead" | "tbody" | "tfoot" | "caption")
+                    && stack.last() != Some(&"table")
+                {
+                    return false;
+                }
+                if tag == "tr"
+                    && !matches!(stack.last(), Some(&"thead" | &"tbody" | &"tfoot"))
+                {
+                    return false;
+                }
+                if matches!(tag, "th" | "td") && stack.last() != Some(&"tr") {
+                    return false;
+                }
+                if !matches!(tag, "br" | "hr") {
+                    stack.push(tag);
+                }
+            }
+            i = end + 1;
+        } else {
+            // Text node segment until next `<`
+            let next_lt = s[i..].find('<').map(|d| i + d).unwrap_or(bytes.len());
+            let text = &s[i..next_lt];
+            if text.contains('>') {
+                return false;
+            }
+            if !valid_text_entities(text) {
+                return false;
+            }
+            // No non-whitespace text directly inside table/thead/tbody/tfoot/tr/ul/ol
+            if let Some(&parent) = stack.last() {
+                if matches!(parent, "table" | "thead" | "tbody" | "tfoot" | "tr")
+                    && !text.bytes().all(|b| b.is_ascii_whitespace())
+                {
+                    return false;
+                }
+            }
+            i = next_lt;
+        }
+    }
+
+    stack.is_empty()
+}
+
+fn is_safe_static_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "span"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "strong"
+            | "em"
+            | "b"
+            | "i"
+            | "u"
+            | "s"
+            | "sub"
+            | "sup"
+            | "blockquote"
+            | "code"
+            | "br"
+            | "hr"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "nav"
+            | "main"
+            | "aside"
+            | "figure"
+            | "figcaption"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "abbr"
+            | "cite"
+            | "mark"
+            | "small"
+            | "del"
+            | "ins"
+            | "time"
+            | "table"
+            | "caption"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "tr"
+            | "th"
+            | "td"
+    )
+}
+
+fn is_p_closing_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "div"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "ul"
+            | "ol"
+            | "li"
+            | "table"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "nav"
+            | "main"
+            | "aside"
+            | "figure"
+            | "figcaption"
+            | "dl"
+            | "dt"
+            | "dd"
+    )
+}
+
+fn valid_text_entities(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &text[i..];
+            if rest.starts_with("&amp;") {
+                i += 5;
+            } else if rest.starts_with("&lt;") || rest.starts_with("&gt;") {
+                i += 4;
+            } else if rest.starts_with("&nbsp;") {
+                i += 6;
+            } else {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
+}
+
+fn is_valid_static_attrs(rest: &str) -> bool {
+    is_valid_attrs_impl(rest, false)
+}
+
+fn is_valid_attrs_impl(mut rest: &str, allow_src: bool) -> bool {
+    let mut seen: Vec<&str> = Vec::new();
+    while !rest.is_empty() {
+        let Some(eq) = rest.find('=') else {
+            return false;
+        };
+        let name = &rest[..eq];
+        if name.is_empty()
+            || !name.as_bytes()[0].is_ascii_lowercase()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+        {
+            return false;
+        }
+        let disallowed = if allow_src {
+            matches!(name, "href" | "srcset" | "data")
+        } else {
+            matches!(name, "href" | "src" | "srcset" | "data")
+        };
+        if disallowed || seen.contains(&name) {
+            return false;
+        }
+        seen.push(name);
+        let after_eq = &rest[eq + 1..];
+        let Some(val_start) = after_eq.strip_prefix('"') else {
+            return false;
+        };
+        let Some(q_end) = val_start.find('"') else {
+            return false;
+        };
+        let val = &val_start[..q_end];
+        if !valid_attr_entities(val) {
+            return false;
+        }
+        let after_val = &val_start[q_end + 1..];
+        if after_val.is_empty() {
+            return true;
+        }
+        let Some(next) = after_val.strip_prefix(' ') else {
+            return false;
+        };
+        if next.is_empty() || next.starts_with(' ') {
+            return false;
+        }
+        rest = next;
+    }
+    false
+}
+
+fn valid_attr_entities(val: &str) -> bool {
+    if val.contains(['<', '>', '\r', '\u{a0}']) {
+        return false;
+    }
+    let bytes = val.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let rest = &val[i..];
+            if rest.starts_with("&amp;") {
+                i += 5;
+            } else if rest.starts_with("&quot;") || rest.starts_with("&nbsp;") {
+                i += 6;
+            } else {
+                return false;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    true
 }
 
 /// Conservative check for `process_incoming_html_content(body)` + `CanvasSanitize`.
@@ -89,13 +386,237 @@ pub(crate) fn safe_incoming_html(
     Err(Fallback("CanvasSanitize html sanitization"))
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct PageJsonOpts {
     pub include_body: bool,
     pub block_editor_flag: bool,
     pub block_content_editor_enabled: bool,
     pub permanent_page_links: bool,
     pub has_brand_overrides: bool,
+    /// When `Some`, overrides `safe_api_user_content(page.body)` with pre-rewritten HTML.
+    pub rewritten_body: Option<Option<String>>,
+}
+
+/// Async `api_user_content` resolver for wiki page bodies: handles static HTML5 fragments,
+/// plain `/files/:id` URLs, and `<iframe ... src="/media_attachments_iframe/:id?..." loading="lazy">`
+/// embeds with exact `Addressable::URI` sorted query params + `UrlProxy` origin prefixing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_api_user_content(
+    pool: &canvas_db::PgPool,
+    origin: &str,
+    ctx_type: &str,
+    ctx_id: i64,
+    viewer: Option<i64>,
+    is_file_admin: bool,
+    no_verifiers: bool,
+    disable_verifiers_flag: bool,
+    file_assoc_flag: bool,
+    has_brand_overrides: bool,
+    html: Option<&str>,
+) -> Result<Option<String>, Fallback> {
+    if let Ok(res) = safe_api_user_content(html, has_brand_overrides) {
+        return Ok(res);
+    }
+    let Some(s) = html else {
+        return Ok(None);
+    };
+    if has_brand_overrides {
+        return Err(Fallback("api_user_content brand overrides"));
+    }
+    if file_assoc_flag {
+        return Err(Fallback("api_user_content file_association_access"));
+    }
+    // Pattern 1: plain single Canvas file URL (no HTML tags/entities/whitespace)
+    if !s.contains(['<', '>', '&', ' ', '\t', '\n', '\r']) {
+        if let Some(rewritten) = try_rewrite_single_file_url(
+            pool,
+            ctx_type,
+            ctx_id,
+            viewer,
+            is_file_admin,
+            no_verifiers || disable_verifiers_flag,
+            s,
+        )
+        .await?
+        {
+            return Ok(Some(rewritten));
+        }
+    }
+    // Pattern 2: static HTML5 fragment containing `<iframe ... src="/media_attachments_iframe/..." loading="lazy"></iframe>`
+    if s.contains("/media_attachments_iframe/")
+        && !s.contains("instructure_inline_media_comment")
+        && !s.contains("equation_image")
+        && !s.contains("<a ")
+        && !s.contains("<img")
+        && !s.contains("<object")
+        && !s.contains("<embed")
+        && !s.contains("<source")
+    {
+        if let Some(rewritten) = try_rewrite_media_iframe_html(
+            pool,
+            origin,
+            viewer,
+            is_file_admin,
+            no_verifiers || disable_verifiers_flag,
+            s,
+        )
+        .await?
+        {
+            return Ok(Some(rewritten));
+        }
+    }
+    // Fall back with the original reason from `safe_api_user_content`
+    safe_api_user_content(Some(s), has_brand_overrides)
+}
+
+async fn try_rewrite_single_file_url(
+    pool: &canvas_db::PgPool,
+    ctx_type: &str,
+    ctx_id: i64,
+    viewer: Option<i64>,
+    is_file_admin: bool,
+    skip_verifier: bool,
+    url: &str,
+) -> Result<Option<String>, Fallback> {
+    let (path, raw_query) = match url.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (url, None),
+    };
+    let expected_prefix = format!(
+        "/{}/{ctx_id}",
+        if ctx_type == "Course" { "courses" } else { "groups" }
+    );
+    let (prefix, rest) = if let Some(r) = path.strip_prefix(&expected_prefix) {
+        (expected_prefix.as_str(), r)
+    } else if path.starts_with("/users/") {
+        let segs: Vec<&str> = path.split('/').collect();
+        if segs.len() >= 5 && segs[3] == "files" {
+            let p_end = "/users/".len() + segs[2].len();
+            (&path[..p_end], &path[p_end..])
+        } else {
+            return Ok(None);
+        }
+    } else if path.starts_with("/media_attachments_iframe/") {
+        ("", path)
+    } else {
+        return Ok(None);
+    };
+
+    let (kind, after_kind) = if let Some(r) = rest.strip_prefix("/files/") {
+        ("files", r)
+    } else if let Some(r) = rest.strip_prefix("/media_attachments_iframe/") {
+        ("media_attachments_iframe", r)
+    } else {
+        return Ok(None);
+    };
+    let (raw_id, tail) = match after_kind.find('/') {
+        Some(idx) => (&after_kind[..idx], &after_kind[idx..]),
+        None => (after_kind, ""),
+    };
+    let Ok(att_id) = raw_id.parse::<i64>() else {
+        return Ok(None);
+    };
+    let Some(att) = canvas_db::pages_store::find_attachment_for_rewrite(pool, att_id).await? else {
+        return Ok(None);
+    };
+    if att.file_state == "deleted" {
+        return Ok(None);
+    }
+    let can_access = is_file_admin
+        || (att.context_type == "User" && Some(att.context_id) == viewer);
+    if !can_access {
+        return Ok(None);
+    }
+
+    let mut qv: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    if let Some(q) = raw_query {
+        for (k, v) in form_urlencoded::parse(q.as_bytes()) {
+            qv.insert(k.into_owned(), v.into_owned());
+        }
+    }
+    qv.remove("location");
+    if !skip_verifier {
+        if let Some(uuid) = att.uuid.as_deref() {
+            qv.insert("verifier".to_string(), uuid.to_string());
+        }
+    }
+    let new_path = format!("{prefix}/{kind}/{}{tail}", att.id);
+    if qv.is_empty() {
+        Ok(Some(new_path))
+    } else {
+        let mut ser = form_urlencoded::Serializer::new(String::new());
+        for (k, v) in &qv {
+            ser.append_pair(k, v);
+        }
+        Ok(Some(format!("{new_path}?{}", ser.finish())))
+    }
+}
+
+async fn try_rewrite_media_iframe_html(
+    pool: &canvas_db::PgPool,
+    origin: &str,
+    viewer: Option<i64>,
+    is_file_admin: bool,
+    skip_verifier: bool,
+    s: &str,
+) -> Result<Option<String>, Fallback> {
+    // Only handle well-formed `<p ...><iframe ... src="/media_attachments_iframe/..." ...></iframe></p>`
+    // where `loading="lazy"` is already set and everything outside the iframe is identity HTML5.
+    let Some(ifr_start) = s.find("<iframe ") else {
+        return Ok(None);
+    };
+    let Some(ifr_open_rel_end) = s[ifr_start..].find('>') else {
+        return Ok(None);
+    };
+    let ifr_open_end = ifr_start + ifr_open_rel_end;
+    let ifr_close_start = ifr_open_end + 1;
+    let Some(after_close) = s[ifr_close_start..].strip_prefix("</iframe>") else {
+        return Ok(None);
+    };
+    let before = &s[..ifr_start];
+    let shell_without_iframe = format!("{before}{after_close}");
+    if !is_identity_html5_fragment(&shell_without_iframe) {
+        return Ok(None);
+    }
+    let ifr_tag = &s[ifr_start..=ifr_open_end];
+    if !ifr_tag.contains("loading=\"lazy\"") || ifr_tag.ends_with("/>") {
+        return Ok(None);
+    }
+    let attr_str = &s[ifr_start + "<iframe ".len()..ifr_open_end];
+    if !is_valid_attrs_impl(attr_str, true) {
+        return Ok(None);
+    }
+    let Some(src_marker) = attr_str.find("src=\"") else {
+        return Ok(None);
+    };
+    let val_start = src_marker + "src=\"".len();
+    let Some(val_rel_end) = attr_str[val_start..].find('"') else {
+        return Ok(None);
+    };
+    let raw_src_html = &attr_str[val_start..val_start + val_rel_end];
+    if !raw_src_html.starts_with("/media_attachments_iframe/") {
+        return Ok(None);
+    }
+    let unescaped_src = raw_src_html.replace("&amp;", "&");
+    let Some(rewritten_rel) = try_rewrite_single_file_url(
+        pool,
+        "Course",
+        0,
+        viewer,
+        is_file_admin,
+        skip_verifier,
+        &unescaped_src,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let abs_url = format!("{origin}{rewritten_rel}").replace('&', "&amp;");
+    let mut out = String::with_capacity(s.len() + origin.len() + 64);
+    out.push_str(&s[..ifr_start + "<iframe ".len() + val_start]);
+    out.push_str(&abs_url);
+    out.push_str(&s[ifr_start + "<iframe ".len() + val_start + val_rel_end..]);
+    Ok(Some(out))
 }
 
 /// Builds `wiki_page_json` in Rails' exact key order (`lib/api/v1/wiki_page.rb`).
@@ -173,7 +694,14 @@ pub(crate) fn build_wiki_page_json_raw(
     let mut h = Map::new();
     h.insert("url".into(), Value::String(effective_url.to_string()));
     h.insert("title".into(), opt_str(page.title.as_deref()));
-    h.insert("created_at".into(), Value::String(iso8601(page.created_at)));
+    h.insert(
+        "created_at".into(),
+        if page.id == 0 {
+            Value::Null
+        } else {
+            Value::String(iso8601(page.created_at))
+        },
+    );
     h.insert(
         "editing_roles".into(),
         Value::String(
@@ -278,7 +806,10 @@ pub(crate) fn build_wiki_page_json_raw(
                 Value::String(block_editor_viewer_iframe_html(be.id)),
             );
         } else {
-            let body = safe_api_user_content(page.body.as_deref(), opts.has_brand_overrides)?;
+            let body = match opts.rewritten_body {
+                Some(b) => b,
+                None => safe_api_user_content(page.body.as_deref(), opts.has_brand_overrides)?,
+            };
             h.insert("body".into(), opt_str(body.as_deref()));
         }
     }
@@ -545,4 +1076,40 @@ pub(crate) fn escape_url_segment(seg: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_html5_accepts_safe_fragments() {
+        assert!(is_identity_html5_fragment("<p>Hello <strong>world</strong></p>"));
+        assert!(is_identity_html5_fragment("<table><tbody><tr><td>1</td></tr></tbody></table>"));
+        assert!(is_identity_html5_fragment("<p id=\"x\" class=\"a b\">A &amp; B&nbsp;C</p>"));
+        assert!(is_identity_html5_fragment("<p>line1<br>line2</p>"));
+    }
+
+    #[test]
+    fn identity_html5_rejects_mutating_fragments() {
+        // Implicit tbody insertion
+        assert!(!is_identity_html5_fragment("<table><tr><td>1</td></tr></table>"));
+        // Auto-closing p inside p
+        assert!(!is_identity_html5_fragment("<p>a<p>b</p></p>"));
+        // Non-breaking space char gets converted to &nbsp;
+        assert!(!is_identity_html5_fragment("<p>a\u{a0}b</p>"));
+        // Links/images need URL rewriting
+        assert!(!is_identity_html5_fragment("<a href=\"/courses/1/files/2\">f</a>"));
+        assert!(!is_identity_html5_fragment("<img src=\"/x.png\">"));
+        // Self-closing slash gets normalized
+        assert!(!is_identity_html5_fragment("<br/>"));
+    }
+
+    #[test]
+    fn valid_iframe_attrs_check() {
+        let attrs = r#"style="width: 850px; height: 357px; display: inline-block;" title="Video player for lecture.mp4" data-media-type="video" src="/media_attachments_iframe/42?type=video&amp;embedded=true" loading="lazy" allowfullscreen="allowfullscreen" allow="fullscreen" data-media-id="test_media_id""#;
+        assert!(is_valid_attrs_impl(attrs, true));
+        assert!(!is_valid_attrs_impl(attrs, false));
+        assert!(!is_valid_attrs_impl("src=\"/x\" allowfullscreen", true));
+    }
 }

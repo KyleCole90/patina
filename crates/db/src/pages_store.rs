@@ -369,6 +369,8 @@ pub struct ListQuery<'a> {
     pub can_view_unpublished: bool,
     /// Escaped LIKE pattern (`%term%`)
     pub search_pattern: Option<String>,
+    /// Optional Differentiated Assignments visibility filter (`wiki_pages.id = ANY(...)`).
+    pub visible_ids: Option<Vec<i64>>,
     pub sort: Option<&'a str>,
     pub desc: bool,
 }
@@ -395,6 +397,11 @@ fn push_list_where(q: &mut QueryBuilder<'_, Postgres>, lq: &ListQuery<'_>) {
     }
     if let Some(pat) = &lq.search_pattern {
         q.push(" AND wiki_pages.title ILIKE ").push_bind(pat.clone());
+    }
+    if let Some(ids) = &lq.visible_ids {
+        q.push(" AND wiki_pages.id = ANY(")
+            .push_bind(ids.clone())
+            .push(")");
     }
 }
 
@@ -544,6 +551,348 @@ pub async fn page_has_active_overrides(pool: &PgPool, page_id: i64) -> Result<bo
     .bind(page_id)
     .fetch_one(pool)
     .await
+}
+
+/// `Course#user_has_been_observer?(user)`: any non-deleted ObserverEnrollment in the course.
+pub async fn user_has_been_observer(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.enrollments
+           WHERE course_id = $1 AND user_id = $2
+             AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted'
+         )",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `ObserverEnrollment.observed_student_ids(course, user)`
+pub async fn observed_student_ids(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT associated_user_id FROM public.enrollments
+         WHERE course_id = $1 AND user_id = $2
+           AND type = 'ObserverEnrollment' AND workflow_state <> 'deleted'
+           AND associated_user_id IS NOT NULL",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `DatesOverridable#visible_to_everyone` for a `WikiPage` (or its linked `Assignment`).
+pub async fn wiki_page_visible_to_everyone(
+    pool: &PgPool,
+    page_id: i64,
+    only_visible_to_overrides: bool,
+    assignment_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    if let Some(aid) = assignment_id {
+        let row: Option<(bool, bool)> = sqlx::query_as(
+            "SELECT
+               COALESCE(a.only_visible_to_overrides, false),
+               EXISTS(
+                 SELECT 1 FROM public.assignment_overrides ao
+                 WHERE ao.assignment_id = a.id AND ao.set_type = 'Course' AND ao.workflow_state = 'active'
+               )
+             FROM public.assignments a WHERE a.id = $1",
+        )
+        .bind(aid)
+        .fetch_optional(pool)
+        .await?;
+        let Some((asg_ov_only, has_course_ov)) = row else {
+            return Ok(true);
+        };
+        if has_course_ov {
+            return Ok(true);
+        }
+        if asg_ov_only {
+            return Ok(false);
+        }
+        let mod_ok: bool = sqlx::query_scalar(
+            "WITH mods AS (
+               SELECT DISTINCT m.id
+               FROM public.content_tags t
+               JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+               WHERE t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+                 AND ((t.content_type = 'WikiPage' AND t.content_id = $1)
+                   OR (t.content_type = 'Assignment' AND t.content_id = $2))
+             )
+             SELECT (NOT EXISTS (SELECT 1 FROM mods))
+                 OR EXISTS (
+                   SELECT 1 FROM mods m
+                   WHERE NOT EXISTS (
+                     SELECT 1 FROM public.assignment_overrides ao
+                     WHERE ao.context_module_id = m.id AND ao.workflow_state = 'active'
+                   )
+                 )",
+        )
+        .bind(page_id)
+        .bind(aid)
+        .fetch_one(pool)
+        .await?;
+        return Ok(mod_ok);
+    }
+
+    let has_course_ov: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.assignment_overrides
+           WHERE wiki_page_id = $1 AND set_type = 'Course' AND workflow_state = 'active'
+         )",
+    )
+    .bind(page_id)
+    .fetch_one(pool)
+    .await?;
+    if has_course_ov {
+        return Ok(true);
+    }
+    if only_visible_to_overrides {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "WITH mods AS (
+           SELECT DISTINCT m.id
+           FROM public.content_tags t
+           JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           WHERE t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+             AND t.content_type = 'WikiPage' AND t.content_id = $1
+         )
+         SELECT (NOT EXISTS (SELECT 1 FROM mods))
+             OR EXISTS (
+               SELECT 1 FROM mods m
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM public.assignment_overrides ao
+                 WHERE ao.context_module_id = m.id AND ao.workflow_state = 'active'
+               )
+             )",
+    )
+    .bind(page_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Exact port of `WikiPage.visible_to_students_in_course_with_da(user_ids, [course_id])`:
+/// evaluates `WikiPageVisibleToStudentRepository.visibility_query` (left-to-right UNION/EXCEPT)
+/// for pages without `assignment_id`, and `AssignmentVisibleToStudentRepository` for pages
+/// with `assignment_id`.
+pub async fn visible_wiki_page_ids_for_students(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut ids: Vec<i64> = sqlx::query_scalar(
+        "WITH user_enr AS (
+           SELECT e.user_id, e.course_id, e.course_section_id
+           FROM public.enrollments e
+           WHERE e.course_id = $2 AND e.user_id = ANY($1)
+             AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+             AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         ),
+         vis_pairs AS (
+           -- 1. Everyone
+           SELECT DISTINCT o.id AS wiki_page_id, e.user_id
+           FROM public.wiki_pages o
+           JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'WikiPage'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m
+             ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           LEFT JOIN public.assignment_overrides ao
+             ON m.id = ao.context_module_id AND ao.workflow_state = 'active'
+           WHERE o.assignment_id IS NULL
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND o.only_visible_to_overrides = FALSE
+             AND (m.id IS NULL OR ao.context_module_id IS NULL)
+
+           UNION
+
+           -- 2. Section overrides (page or module)
+           SELECT DISTINCT o.id AS wiki_page_id, e.user_id
+           FROM public.wiki_pages o
+           JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'WikiPage'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m
+             ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           JOIN public.assignment_overrides ao
+             ON e.course_section_id = ao.set_id
+             AND ao.set_type = 'CourseSection'
+             AND (ao.wiki_page_id = o.id OR m.id = ao.context_module_id)
+             AND ao.workflow_state = 'active'
+           WHERE o.assignment_id IS NULL
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE OR ao.wiki_page_id = o.id)
+             AND ao.unassign_item = FALSE
+
+           EXCEPT
+
+           -- 3. Remove students with unassigned section overrides
+           SELECT DISTINCT o.id AS wiki_page_id, e.user_id
+           FROM public.wiki_pages o
+           JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
+           JOIN public.assignment_overrides ao
+             ON e.course_section_id = ao.set_id
+             AND ao.set_type = 'CourseSection'
+             AND ao.wiki_page_id = o.id
+             AND ao.workflow_state = 'active'
+           WHERE o.assignment_id IS NULL
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND ao.unassign_item = TRUE
+
+           UNION
+
+           -- 4. Adhoc student overrides (page or module)
+           SELECT DISTINCT o.id AS wiki_page_id, e.user_id
+           FROM public.wiki_pages o
+           JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'WikiPage'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m
+             ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           JOIN public.assignment_overrides ao
+             ON (ao.wiki_page_id = o.id OR m.id = ao.context_module_id)
+             AND ao.set_type = 'ADHOC'
+             AND ao.workflow_state = 'active'
+           JOIN public.assignment_override_students aos
+             ON ao.id = aos.assignment_override_id
+             AND aos.user_id = e.user_id
+             AND aos.workflow_state <> 'deleted'
+           WHERE o.assignment_id IS NULL
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE OR ao.wiki_page_id = o.id)
+             AND ao.unassign_item = FALSE
+
+           EXCEPT
+
+           -- 5. Remove students with unassigned adhoc overrides
+           SELECT DISTINCT o.id AS wiki_page_id, e.user_id
+           FROM public.wiki_pages o
+           JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
+           JOIN public.assignment_overrides ao
+             ON o.id = ao.wiki_page_id
+             AND ao.set_type = 'ADHOC'
+             AND ao.workflow_state = 'active'
+           JOIN public.assignment_override_students aos
+             ON ao.id = aos.assignment_override_id
+             AND aos.user_id = e.user_id
+             AND aos.workflow_state <> 'deleted'
+           WHERE o.assignment_id IS NULL
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND ao.unassign_item = TRUE
+
+           UNION
+
+           -- 6. Non-collaborative groups
+           SELECT DISTINCT o.id AS wiki_page_id, e.user_id
+           FROM public.wiki_pages o
+           JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'WikiPage'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m
+             ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           JOIN public.assignment_overrides ao
+             ON (ao.wiki_page_id = o.id OR m.id = ao.context_module_id)
+             AND ao.set_type = 'Group'
+             AND ao.workflow_state = 'active'
+           JOIN public.groups g ON g.id = ao.set_id AND g.non_collaborative = TRUE
+           JOIN public.group_memberships gm
+             ON gm.group_id = g.id AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
+           WHERE o.assignment_id IS NULL
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE)
+             AND ao.unassign_item = FALSE
+
+           UNION
+
+           -- 7. Course overrides
+           SELECT DISTINCT o.id AS wiki_page_id, e.user_id
+           FROM public.wiki_pages o
+           JOIN user_enr e ON e.course_id = o.context_id AND o.context_type = 'Course'
+           JOIN public.assignment_overrides ao
+             ON e.course_id = ao.set_id
+             AND ao.set_type = 'Course'
+             AND o.id = ao.wiki_page_id
+           WHERE o.assignment_id IS NULL
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND ao.workflow_state = 'active'
+         )
+         SELECT DISTINCT wiki_page_id FROM vis_pairs",
+    )
+    .bind(user_ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+
+    // Also include pages linked to an assignment whose assignment is visible to the student(s).
+    let has_asg_pages: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.wiki_pages
+           WHERE context_type = 'Course' AND context_id = $1
+             AND assignment_id IS NOT NULL AND workflow_state <> 'deleted'
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if has_asg_pages {
+        let vis_asgs = crate::modules_rows::visible_assignment_ids_for_students(
+            pool, course_id, user_ids,
+        )
+        .await?;
+        if !vis_asgs.is_empty() {
+            let asg_vec: Vec<i64> = vis_asgs.into_iter().collect();
+            let linked_page_ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM public.wiki_pages
+                 WHERE context_type = 'Course' AND context_id = $1
+                   AND assignment_id = ANY($2)
+                   AND workflow_state NOT IN ('deleted', 'unpublished')",
+            )
+            .bind(course_id)
+            .bind(&asg_vec)
+            .fetch_all(pool)
+            .await?;
+            ids.extend(linked_page_ids);
+        }
+    }
+    Ok(ids)
+}
+
+pub async fn is_wiki_page_visible_to_students(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    page_id: i64,
+    assignment_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(false);
+    }
+    if let Some(aid) = assignment_id {
+        let vis_asgs = crate::modules_rows::visible_assignment_ids_for_students(
+            pool, course_id, user_ids,
+        )
+        .await?;
+        return Ok(vis_asgs.contains(&aid));
+    }
+    let vis = visible_wiki_page_ids_for_students(pool, course_id, user_ids).await?;
+    Ok(vis.contains(&page_id))
 }
 
 pub async fn course_has_master_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
@@ -1417,4 +1766,54 @@ pub async fn account_has_brand_config(pool: &PgPool, account_id: i64) -> Result<
     .fetch_optional(pool)
     .await?;
     Ok(md5.flatten().is_some())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AttachmentRewriteRow {
+    pub id: i64,
+    pub uuid: Option<String>,
+    pub context_type: String,
+    pub context_id: i64,
+    pub file_state: String,
+    pub content_type: Option<String>,
+    pub replacement_attachment_id: Option<i64>,
+    pub root_account_id: Option<i64>,
+}
+
+/// Look up an attachment for `UserContent::FilesHandler`, following `replacement_attachment_id`.
+pub async fn find_attachment_for_rewrite(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<AttachmentRewriteRow>, sqlx::Error> {
+    let Some(mut row) = sqlx::query_as::<_, AttachmentRewriteRow>(
+        "SELECT id, uuid, context_type, context_id, file_state, content_type,
+                replacement_attachment_id, root_account_id
+         FROM public.attachments WHERE id = $1 LIMIT 1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(None);
+    };
+    let mut hops = 0;
+    while let Some(rep_id) = row.replacement_attachment_id {
+        if hops >= 8 || rep_id == row.id {
+            break;
+        }
+        hops += 1;
+        let Some(next) = sqlx::query_as::<_, AttachmentRewriteRow>(
+            "SELECT id, uuid, context_type, context_id, file_state, content_type,
+                    replacement_attachment_id, root_account_id
+             FROM public.attachments WHERE id = $1 LIMIT 1",
+        )
+        .bind(rep_id)
+        .fetch_optional(pool)
+        .await?
+        else {
+            break;
+        };
+        row = next;
+    }
+    Ok(Some(row))
 }
