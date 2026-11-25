@@ -96,6 +96,9 @@ impl CourseShell {
         if course.workflow_state == "deleted" || course.root_account_id != shell.root.id {
             return Err(Fallback("course state or root"));
         }
+        if canvas_db::unported::k5_course(pool, id).await? {
+            return Err(Fallback("k5 course"));
+        }
         if course.horizon_course || course.homeroom_course {
             return Err(Fallback("horizon or homeroom course"));
         }

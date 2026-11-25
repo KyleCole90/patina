@@ -119,3 +119,45 @@ pub async fn user_preference_values(pool: &PgPool, user_id: i64) -> Result<bool,
     )
     .await
 }
+
+/// Whether any of `start` accounts, or an ancestor of one, is a K5 account:
+/// it has an `enable_as_k5_account` setting (any value, so inherited and
+/// disabled ones count) or a root account lists it in `k5_accounts`.
+/// A superset of `K5::UserService` and `Course#elementary_enabled?`.
+async fn k5_chain(pool: &PgPool, start: &str, id: i64) -> Result<bool, sqlx::Error> {
+    let sql = format!(
+        r"WITH RECURSIVE k5 AS (
+            SELECT id FROM public.accounts WHERE settings LIKE '%enable_as_k5_account%'
+            UNION
+            SELECT m[1]::bigint FROM public.accounts a,
+              regexp_matches(substring(a.settings FROM E'k5_accounts:\n((?:- [0-9]+\n)+)'), '- ([0-9]+)', 'g') m
+            WHERE a.settings LIKE E'%k5_accounts:\n- %'
+          ),
+          start AS ({start}),
+          chain AS (
+            SELECT id FROM start
+            UNION
+            SELECT a.parent_account_id FROM public.accounts a JOIN chain ON a.id = chain.id
+            WHERE a.parent_account_id IS NOT NULL
+          )
+          SELECT EXISTS (SELECT 1 FROM chain JOIN k5 USING (id))"
+    );
+    exists(pool, &sql, Some(id)).await
+}
+
+/// `K5::UserService#k5_user?` could be true: an enrollment (any state) or
+/// account user of `user_id` sits under a K5 account.
+pub async fn k5_user_association(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    k5_chain(
+        pool,
+        "SELECT c.account_id AS id FROM public.enrollments e JOIN public.courses c ON c.id = e.course_id WHERE e.user_id = $1
+         UNION SELECT account_id FROM public.account_users WHERE user_id = $1",
+        user_id,
+    )
+    .await
+}
+
+/// `Course#elementary_enabled?` or `use_classic_font_in_k5?` could be true.
+pub async fn k5_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
+    k5_chain(pool, "SELECT account_id AS id FROM public.courses WHERE id = $1", course_id).await
+}

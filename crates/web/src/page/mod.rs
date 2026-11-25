@@ -157,14 +157,45 @@ where
         Err(CtxError::Unsupported(what)) => Err(Fallback(what)),
         Err(e) => return e.into_response(),
     };
+    let flash_now = match &outcome {
+        Ok(r) if r.ctx.session.as_ref().is_some_and(|s| s.flash.is_some()) => Some(r.ctx.clock.now().timestamp()),
+        _ => None,
+    };
     let outcome = match outcome {
         Ok(r) => handler(r).await,
         Err(f) => Err(f),
+    };
+    let outcome = match (outcome, flash_now) {
+        (Ok(res), Some(now)) => sweep_flash(&app, &parts, res, now),
+        (other, _) => other,
     };
     match outcome {
         Ok(res) => res,
         Err(Fallback(why)) => proxy::forward_parts(&app, parts, body, why).await,
     }
+}
+
+/// The flash Rails loads is discarded when the request ends: the response
+/// rewrites the session without it. A handler that wrote the session itself
+/// goes to Rails instead (no `flash.keep` or second cookie).
+fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Result<Response, Fallback> {
+    use axum::http::header::SET_COOKIE;
+    let prefix = format!("{}=", crate::session::COOKIE);
+    if res.headers().get_all(SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|c| c.starts_with(&prefix))) {
+        return Err(Fallback("flash with a session write"));
+    }
+    let key = app.cookie_key.as_ref().ok_or(Fallback("flash without a cookie key"))?;
+    let raw = parts
+        .headers
+        .get_all(axum::http::header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|pair| pair.trim().strip_prefix(prefix.as_str()))
+        .ok_or(Fallback("flash session reread"))?;
+    let cookie = crate::session::without_flash(key, raw, now).ok_or(Fallback("flash session reread"))?;
+    res.headers_mut().append(SET_COOKIE, axum::http::HeaderValue::from_str(&cookie).map_err(|_| Fallback("flash cookie"))?);
+    Ok(res)
 }
 
 /// `ApplicationController` filters an HTML GET can trip that the port

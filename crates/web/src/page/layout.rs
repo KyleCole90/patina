@@ -140,7 +140,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if let Some(c) = course {
         js_env.insert("badge_counts".into(), json!({ "submissions": c.badge }));
     }
-    js_env.insert("notices".into(), json!([]));
+    js_env.insert("notices".into(), flash_notices(req));
     js_env.insert("active_context_tab".into(), json!(page.active_tab));
     let mut js_env = Value::Object(js_env);
     env::stringify_ids(&mut js_env);
@@ -346,6 +346,26 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let cookie: String = form_urlencoded::byte_serialize(masked.as_bytes()).collect();
     h.append(header::SET_COOKIE, HeaderValue::from_str(&format!("_csrf_token={cookie}; path=/")).expect("cookie"));
     Ok(res)
+}
+
+/// `ApplicationController#flash_notices` for the session's flash.
+fn flash_notices(req: &Req) -> Value {
+    let flash = req.ctx.session.as_ref().and_then(|s| s.flash.as_deref()).unwrap_or(&[]);
+    let get = |k: &str| flash.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let mut out = vec![];
+    for (key, icon) in [("error", "warning"), ("warning", "warning"), ("info", "info")] {
+        if let Some(m) = get(key) {
+            out.push(json!({ "type": key, "content": m, "icon": icon }));
+        }
+    }
+    let notice = match get("html_notice") {
+        Some(h) => Some(json!({ "html": h })),
+        None => get("notice").map(|m| json!(m)),
+    };
+    if let Some(content) = notice {
+        out.push(json!({ "type": "success", "content": content, "icon": "check" }));
+    }
+    Value::Array(out)
 }
 
 /// `to_json` as ActiveSupport writes it into a page: `<`, `>`, `&`, and the

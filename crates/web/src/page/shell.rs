@@ -154,7 +154,8 @@ impl Shell {
         if !matches!(login.source, Source::Session) {
             return Err(Fallback("page with token auth"));
         }
-        if ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
+        // a flash is rendered by `layout::render` and swept by `serve`
+        if ctx.session.as_ref().is_some_and(|s| s.page_state_besides_flash) {
             return Err(Fallback("session state"));
         }
         if UNPORTED_PARAMS.iter().any(|p| req.params.get(p).is_some()) {
@@ -210,8 +211,14 @@ impl Shell {
         if accounts::any_brand_config(pool).await? {
             return Err(Fallback("brand_config"));
         }
-        if accounts::any_k5(pool).await? {
-            return Err(Fallback("k5 account"));
+        if unported::k5_user_association(pool, me).await? {
+            return Err(Fallback("k5 user"));
+        }
+        // `User#create_courses_right` reads `active_k5_enrollments?` and pages
+        // like courses#index render the create-course button from it
+        let creation = ["teachers_can_create_courses", "students_can_create_courses", "no_enrollments_can_create_courses"];
+        if creation.iter().any(|k| root_settings.truthy(k)) && accounts::any_k5(pool).await? {
+            return Err(Fallback("k5 account with course creation settings"));
         }
         if unported::user_preference_values(pool, me).await? {
             return Err(Fallback("user_preference_values"));
