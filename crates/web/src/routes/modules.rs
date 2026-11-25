@@ -71,7 +71,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/modules/bulk_items_html",
-            ported(get(web_actions::bulk_items_html)),
+            ported(get(html_views::bulk_items_html)),
         )
         .route(
             "/courses/{course_id}/modules/reorder",
@@ -92,7 +92,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/modules",
-            ported(get(web_actions::index).post(web_actions::create_module)),
+            ported(get(html_views::index).post(web_actions::create_module)),
         )
         .route(
             "/courses/{course_id}/modules/{module_id}",
@@ -117,11 +117,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/modules/{module_id}/items_html",
-            ported(get(web_actions::items_html)),
+            ported(get(html_views::items_html)),
         )
         .route(
             "/courses/{course_id}/modules/{module_id}/module_html",
-            ported(get(web_actions::module_html)),
+            ported(get(html_views::module_html)),
         )
         .route(
             "/courses/{course_id}/modules/{module_id}/prerequisites/{code}",
