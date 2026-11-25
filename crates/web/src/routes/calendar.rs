@@ -644,6 +644,8 @@ pub(crate) async fn get_selected_calendar_contexts(
 }
 
 /// Reads `user.get_preference(:enabled_account_calendars)` as `Vec<i64>`.
+/// Rails passes it to `where(id:)`, so a scalar id (as `set_preference(key, id)`
+/// stores it) matches like a one-element array.
 pub(crate) async fn get_enabled_account_calendar_ids(
     pool: &canvas_db::PgPool,
     user: &UserCalRow,
@@ -651,16 +653,14 @@ pub(crate) async fn get_enabled_account_calendar_ids(
     let Some(val) = get_user_pref(pool, user, "enabled_account_calendars").await? else {
         return Ok(vec![]);
     };
+    let id = |v: YVal| match v {
+        YVal::Int(n) => Some(n),
+        YVal::Str(s) => s.parse().ok(),
+        _ => None,
+    };
     match val {
-        YVal::Array(items) => Ok(items
-            .into_iter()
-            .filter_map(|v| match v {
-                YVal::Int(n) => Some(n),
-                YVal::Str(s) => s.parse().ok(),
-                _ => None,
-            })
-            .collect()),
-        _ => Ok(vec![]),
+        YVal::Array(items) => Ok(items.into_iter().filter_map(id).collect()),
+        v => Ok(id(v).into_iter().collect()),
     }
 }
 
