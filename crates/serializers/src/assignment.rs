@@ -90,6 +90,8 @@ pub struct AssignmentRows {
     pub in_closed_grading_period: HashSet<i64>,
     pub group_in_closed_grading_period: HashSet<i64>,
     pub discussion_rows: Option<Box<DiscussionRows>>,
+    /// Discussion checkpoint rows a submissions route preloads; `None` keeps them unported.
+    pub checkpoints: Option<Box<crate::submission::CheckpointRows>>,
     /// Blueprint child content restrictions YAML keyed by `migration_id`.
     pub mc_child_restrictions: HashMap<String, Option<String>>,
     /// Blueprint master template restrictions YAML keyed by `(course_id, content_type, content_id)`.

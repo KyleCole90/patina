@@ -1,7 +1,10 @@
 //! `Api::V1::Submission#submission_json`, `#submission_attempt_json`, and
 //! `#submission_minimal_group_json` (`lib/api/v1/submission.rb`).
 
+use std::collections::{HashMap, HashSet};
+
 use canvas_db::serializer_assignment_rows as adb;
+use chrono::NaiveDateTime;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Map, Value, json};
 
@@ -62,6 +65,45 @@ pub struct SubmissionArgs<'a> {
     pub anonymize_user_id: bool,
 }
 
+/// Rows a route preloads (into `AssignmentRows::checkpoints`) to serialize discussion
+/// checkpoint parents and `discussion_entries`. `None` there keeps those cases unported.
+#[derive(Default)]
+pub struct CheckpointRows {
+    /// Parent submission ids for which `checkpoints_needs_grading?` is true.
+    pub needs_grading: HashSet<i64>,
+    /// `reply_to_entry` sub submission id -> `calculate_checkpoint_completion_time`.
+    pub completion_times: HashMap<i64, Option<NaiveDateTime>>,
+    /// Submission id -> `discussion_entry_api_json` of the user's entries.
+    pub entries: HashMap<i64, Vec<Value>>,
+    /// Parent submission id -> `SubAssignmentSubmissionSerializer.serialize` result.
+    pub sub_submissions: HashMap<i64, (bool, Vec<SubSubmission>)>,
+}
+
+pub struct SubSubmission {
+    pub assignment_id: i64,
+    pub submission_id: i64,
+    pub sub_assignment_tag: Option<String>,
+    pub published_grade: Option<String>,
+    pub published_score: Option<f64>,
+}
+
+const SUB_ASSIGNMENT_SLICE: &[&str] = &[
+    "seconds_late",
+    "custom_grade_status_id",
+    "late_policy_status",
+    "late",
+    "missing",
+    "excused",
+    "entered_grade",
+    "entered_score",
+    "grade",
+    "score",
+    "user_id",
+    "grade_matches_current_submission",
+    "submitted_at",
+    "points_deducted",
+];
+
 fn has(list: &[String], name: &str) -> bool {
     list.iter().any(|s| s == name)
 }
@@ -87,11 +129,9 @@ impl AssignmentView<'_> {
         }
 
         if has_i("sub_assignment_submissions") && self.course_discussion_checkpoints_enabled(course_id) {
-            if a.has_sub_assignments {
-                return Err(Unported("submission_json sub_assignment_submissions"));
-            }
-            hash.insert("has_sub_assignment_submissions".into(), false.into());
-            hash.insert("sub_assignment_submissions".into(), json!([]));
+            let (has_active, subs) = self.sub_assignment_submissions_json(s, a, args)?;
+            hash.insert("has_sub_assignment_submissions".into(), has_active.into());
+            hash.insert("sub_assignment_submissions".into(), Value::Array(subs));
         }
 
         if has_i("peer_review_submissions")
@@ -182,6 +222,42 @@ impl AssignmentView<'_> {
         Ok(hash)
     }
 
+    /// The `sub_assignment_submissions` part of `submission_json`:
+    /// `(has_sub_assignment_submissions, sub_assignment_submission_json list)`.
+    pub(crate) fn sub_assignment_submissions_json(
+        &self,
+        s: &adb::Submission,
+        a: &adb::Assignment,
+        args: &SubmissionArgs,
+    ) -> Result<(bool, Vec<Value>), Unported> {
+        if !a.has_sub_assignments {
+            return Ok((false, vec![]));
+        }
+        let (has_active, subs) = self
+            .rows
+            .checkpoints
+            .as_ref()
+            .and_then(|cp| cp.sub_submissions.get(&s.id))
+            .ok_or(Unported("submission_json sub_assignment_submissions"))?;
+        let mut out = Vec::with_capacity(subs.len());
+        for sub in subs {
+            let sa = self.assignment_row(sub.assignment_id);
+            let ss = self.submission_row(sub.submission_id);
+            let full = self.submission_attempt_json(ss, sa, args)?;
+            let mut m = Map::new();
+            for &k in SUB_ASSIGNMENT_SLICE {
+                if let Some(v) = full.get(k) {
+                    m.insert(k.into(), v.clone());
+                }
+            }
+            m.insert("sub_assignment_tag".into(), opt(sub.sub_assignment_tag.clone()));
+            m.insert("published_grade".into(), opt(sub.published_grade.clone()));
+            m.insert("published_score".into(), opt(sub.published_score));
+            out.push(Value::Object(m));
+        }
+        Ok((*has_active, out))
+    }
+
     /// `Api::V1::Submission#submission_attempt_json`.
     pub fn submission_attempt_json(
         &self,
@@ -192,9 +268,28 @@ impl AssignmentView<'_> {
         let course_id = a.context_id;
         let has_i = |name: &str| has(args.includes, name);
 
-        if a.has_sub_assignments && self.course_discussion_checkpoints_enabled(course_id) {
-            return Err(Unported("submission_attempt_json discussion checkpoints"));
-        }
+        // `checkpoints_needs_grading?` rewrites the in-memory attempt.
+        let pending;
+        let s = if a.has_sub_assignments && self.course_discussion_checkpoints_enabled(course_id) {
+            let cp = self
+                .rows
+                .checkpoints
+                .as_ref()
+                .ok_or(Unported("submission_attempt_json discussion checkpoints"))?;
+            if cp.needs_grading.contains(&s.id) {
+                let mut c = s.clone();
+                c.workflow_state = "pending_review".into();
+                if c.submission_type.is_none() {
+                    c.submission_type = a.submission_types.clone();
+                }
+                pending = c;
+                &pending
+            } else {
+                s
+            }
+        } else {
+            s
+        };
 
         let mut json_fields: Vec<&str> = SUBMISSION_JSON_FIELDS.to_vec();
         let mut json_methods: Vec<&str> = SUBMISSION_JSON_METHODS.to_vec();
@@ -327,7 +422,13 @@ impl AssignmentView<'_> {
             && a.submission_types.as_deref().is_some_and(|t| t.contains("discussion_topic"))
             && self.rows.discussion_topics.contains_key(&a.id)
         {
-            return Err(Unported("submission discussion_entries"));
+            let entries = self
+                .rows
+                .checkpoints
+                .as_ref()
+                .and_then(|cp| cp.entries.get(&s.id))
+                .ok_or(Unported("submission discussion_entries"))?;
+            hash.insert("discussion_entries".into(), Value::Array(entries.clone()));
         }
 
         if other_fields.contains(&"proxy_submitter") && s.proxy_submitter_id.is_some() {
@@ -435,15 +536,25 @@ impl AssignmentView<'_> {
         let Some(due) = s.cached_due_date else {
             return Ok(0);
         };
-        if s.submission_type.as_deref() == Some("discussion_topic")
+        let completion = if s.submission_type.as_deref() == Some("discussion_topic")
             && a.kind == "SubAssignment"
             && a.sub_assignment_tag.as_deref() == Some("reply_to_entry")
         {
-            return Err(Unported("discussion checkpoint reply_to_entry seconds_late"));
-        }
+            *self
+                .rows
+                .checkpoints
+                .as_ref()
+                .and_then(|cp| cp.completion_times.get(&s.id))
+                .ok_or(Unported("discussion checkpoint reply_to_entry seconds_late"))?
+        } else {
+            None
+        };
         let mut t = s.submitted_at.unwrap_or_else(|| self.view.p.now());
         if s.submission_type.as_deref() == Some("online_quiz") || s.cached_quiz_lti {
             t -= chrono::TimeDelta::seconds(60);
+        }
+        if let Some(c) = completion {
+            t = c;
         }
         if t <= due {
             return Ok(0);

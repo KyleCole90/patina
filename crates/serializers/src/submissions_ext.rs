@@ -1066,11 +1066,9 @@ pub fn full_submission_json(
     }
 
     if has_i("sub_assignment_submissions") && av.course_discussion_checkpoints_enabled(course_id) {
-        if a.has_sub_assignments {
-            return Err(Unported("submission_json sub_assignment_submissions"));
-        }
-        hash.insert("has_sub_assignment_submissions".into(), false.into());
-        hash.insert("sub_assignment_submissions".into(), json!([]));
+        let (has_active, subs) = av.sub_assignment_submissions_json(s, a, args)?;
+        hash.insert("has_sub_assignment_submissions".into(), has_active.into());
+        hash.insert("sub_assignment_submissions".into(), Value::Array(subs));
     }
 
     if has_i("peer_review_submissions") {
