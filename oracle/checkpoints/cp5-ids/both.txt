@@ -1,0 +1,1 @@
+spec/selenium/master_courses/add_remove_associations_spec.rb[1:2]

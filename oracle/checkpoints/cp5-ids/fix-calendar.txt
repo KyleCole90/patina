@@ -1,0 +1,6 @@
+spec/selenium/calendar/calendar2_other_calendars_spec.rb[1:1:10:2]
+spec/selenium/calendar/calendar2_other_calendars_spec.rb[1:1:2]
+spec/selenium/calendar/calendar2_other_calendars_spec.rb[1:1:4]
+spec/selenium/calendar/calendar2_other_calendars_spec.rb[1:1:8:2]
+spec/selenium/calendar/calendar2_other_calendars_spec.rb[1:1:9:1]
+spec/selenium/calendar/calendar2_other_calendars_spec.rb[1:1:9:2]
