@@ -710,10 +710,23 @@ async fn allocate_action(
         return Err(Fallback("peer_reviews#allocate assignment locked date formatting"));
     }
 
-    // If a PeerReviewSubAssignment exists, its unlock/lock dates can block allocation with
-    // I18n-formatted timestamps; hand that case to Rails.
-    if sdb::peer_review_sub_assignment_id(pool, asg.id).await?.is_some() {
-        return Err(Fallback("peer_reviews#allocate peer_review_sub_assignment dates"));
+    // If a PeerReviewSubAssignment exists, validate its unlock/lock dates (falling back only
+    // when active overrides exist or when dates block allocation and need I18n formatting).
+    if let Some(pr_sub) = sdb::peer_review_sub_assignment_dates(pool, asg.id).await? {
+        let parent_a = &arows.assignments[&asg.id];
+        if parent_a.only_visible_to_overrides
+            || sdb::assignment_has_active_overrides(pool, asg.id).await?
+            || sdb::assignment_has_active_overrides(pool, pr_sub.id).await?
+        {
+            return Err(Fallback("peer_reviews#allocate peer_review_sub_assignment overrides"));
+        }
+        let start_date = pr_sub.unlock_at.or(parent_a.due_at);
+        if start_date.is_some_and(|d| d > now) {
+            return Err(Fallback("peer_reviews#allocate peer_review_sub_assignment not started"));
+        }
+        if pr_sub.lock_at.is_some_and(|d| d < now) {
+            return Err(Fallback("peer_reviews#allocate peer_review_sub_assignment locked"));
+        }
     }
 
     let existing = sdb::assessment_requests_for_assessor_in_assignment(pool, asg.id, viewer).await?;

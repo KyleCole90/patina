@@ -2865,3 +2865,350 @@ pub async fn quiz_submission_versions(
     .await
 }
 
+// ---------------------------------------------------------------------------
+// Discussion checkpoints, discussion entries, and peer-review sub-assignments
+// ---------------------------------------------------------------------------
+
+/// Active `SubAssignment` `(parent_assignment_id, sub_assignment_id)` pairs ordered by `id ASC`.
+pub async fn sub_assignment_ids_for_parents(
+    pool: &PgPool,
+    parent_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT parent_assignment_id, id
+         FROM public.assignments
+         WHERE parent_assignment_id = ANY($1)
+           AND type = 'SubAssignment'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(parent_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active `PeerReviewSubAssignment` `(parent_assignment_id, sub_assignment_id)` pairs.
+pub async fn peer_review_sub_assignment_ids_for_parents(
+    pool: &PgPool,
+    parent_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT parent_assignment_id, id
+         FROM public.assignments
+         WHERE parent_assignment_id = ANY($1)
+           AND type = 'PeerReviewSubAssignment'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(parent_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SubAssignmentSubMetaRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub user_id: i64,
+    pub workflow_state: String,
+    pub published_grade: Option<String>,
+    pub published_score: Option<f64>,
+}
+
+/// Unscoped submission metadata for sub-assignments (includes `deleted` rows so callers can
+/// distinguish "never had a submission" from "deleted/unsubmitted").
+pub async fn sub_assignment_submission_metas(
+    pool: &PgPool,
+    sub_assignment_ids: &[i64],
+    user_ids: &[i64],
+) -> Result<Vec<SubAssignmentSubMetaRow>, sqlx::Error> {
+    if sub_assignment_ids.is_empty() || user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_id, user_id, workflow_state, published_grade, published_score
+         FROM public.submissions
+         WHERE assignment_id = ANY($1)
+           AND user_id = ANY($2)
+         ORDER BY id ASC",
+    )
+    .bind(sub_assignment_ids)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DiscussionTopicApiRow {
+    pub id: i64,
+    pub assignment_id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub group_category_id: Option<i64>,
+    pub reply_to_entry_required_count: i32,
+}
+
+pub async fn discussion_topics_for_assignments(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<DiscussionTopicApiRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_id, context_id, context_type, group_category_id,
+                reply_to_entry_required_count
+         FROM public.discussion_topics
+         WHERE assignment_id = ANY($1)
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DiscussionEntryApiRow {
+    pub id: i64,
+    pub discussion_topic_id: i64,
+    pub user_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub root_entry_id: Option<i64>,
+    pub editor_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub message: Option<String>,
+    pub workflow_state: String,
+    pub rating_count: Option<i32>,
+    pub rating_sum: Option<i32>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+}
+
+pub async fn discussion_entries_for_topics_and_users(
+    pool: &PgPool,
+    topic_ids: &[i64],
+    user_ids: &[i64],
+) -> Result<Vec<DiscussionEntryApiRow>, sqlx::Error> {
+    if topic_ids.is_empty() || user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, discussion_topic_id, user_id, parent_id, root_entry_id, editor_id,
+                attachment_id, message, workflow_state, rating_count, rating_sum,
+                created_at, updated_at
+         FROM public.discussion_entries
+         WHERE discussion_topic_id = ANY($1)
+           AND user_id = ANY($2)
+           AND workflow_state <> 'deleted'
+         ORDER BY created_at ASC, id ASC",
+    )
+    .bind(topic_ids)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active entries in child group discussion topics for the given root topic IDs & users.
+pub async fn child_discussion_entries_for_root_topics_and_users(
+    pool: &PgPool,
+    root_topic_ids: &[i64],
+    user_ids: &[i64],
+) -> Result<Vec<(i64, DiscussionEntryApiRow)>, sqlx::Error> {
+    if root_topic_ids.is_empty() || user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    #[derive(FromRow)]
+    struct ChildEntryRow {
+        root_topic_id: i64,
+        id: i64,
+        discussion_topic_id: i64,
+        user_id: Option<i64>,
+        parent_id: Option<i64>,
+        root_entry_id: Option<i64>,
+        editor_id: Option<i64>,
+        attachment_id: Option<i64>,
+        message: Option<String>,
+        workflow_state: String,
+        rating_count: Option<i32>,
+        rating_sum: Option<i32>,
+        created_at: Option<NaiveDateTime>,
+        updated_at: Option<NaiveDateTime>,
+    }
+    let rows: Vec<ChildEntryRow> = sqlx::query_as(
+        "SELECT dt.root_topic_id, de.id, de.discussion_topic_id, de.user_id, de.parent_id,
+                de.root_entry_id, de.editor_id, de.attachment_id, de.message, de.workflow_state,
+                de.rating_count, de.rating_sum, de.created_at, de.updated_at
+         FROM public.discussion_entries de
+         INNER JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+         WHERE dt.root_topic_id = ANY($1)
+           AND dt.workflow_state <> 'deleted'
+           AND de.user_id = ANY($2)
+           AND de.workflow_state <> 'deleted'
+         ORDER BY de.created_at ASC, de.id ASC",
+    )
+    .bind(root_topic_ids)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.root_topic_id,
+                DiscussionEntryApiRow {
+                    id: r.id,
+                    discussion_topic_id: r.discussion_topic_id,
+                    user_id: r.user_id,
+                    parent_id: r.parent_id,
+                    root_entry_id: r.root_entry_id,
+                    editor_id: r.editor_id,
+                    attachment_id: r.attachment_id,
+                    message: r.message,
+                    workflow_state: r.workflow_state,
+                    rating_count: r.rating_count,
+                    rating_sum: r.rating_sum,
+                    created_at: r.created_at,
+                    updated_at: r.updated_at,
+                },
+            )
+        })
+        .collect())
+}
+
+/// Up to 11 active flattened subentries per root entry, newest first (`created_at DESC, id DESC`).
+pub async fn discussion_subentries_for_roots(
+    pool: &PgPool,
+    root_entry_ids: &[i64],
+) -> Result<Vec<DiscussionEntryApiRow>, sqlx::Error> {
+    if root_entry_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, discussion_topic_id, user_id, parent_id, root_entry_id, editor_id,
+                attachment_id, message, workflow_state, rating_count, rating_sum,
+                created_at, updated_at
+         FROM (
+             SELECT id, discussion_topic_id, user_id, parent_id, root_entry_id, editor_id,
+                    attachment_id, message, workflow_state, rating_count, rating_sum,
+                    created_at, updated_at,
+                    ROW_NUMBER() OVER (
+                        PARTITION BY root_entry_id
+                        ORDER BY created_at DESC, id DESC
+                    ) AS rn
+             FROM public.discussion_entries
+             WHERE root_entry_id = ANY($1)
+               AND workflow_state <> 'deleted'
+         ) t
+         WHERE rn <= 11
+         ORDER BY root_entry_id ASC, created_at DESC, id DESC",
+    )
+    .bind(root_entry_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DiscussionEntryParticipantRow {
+    pub discussion_entry_id: i64,
+    pub workflow_state: String,
+    pub forced_read_state: Option<bool>,
+}
+
+pub async fn discussion_entry_participants_for_user(
+    pool: &PgPool,
+    entry_ids: &[i64],
+    user_id: i64,
+) -> Result<HashMap<i64, DiscussionEntryParticipantRow>, sqlx::Error> {
+    if entry_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<DiscussionEntryParticipantRow> = sqlx::query_as(
+        "SELECT discussion_entry_id, workflow_state, forced_read_state
+         FROM public.discussion_entry_participants
+         WHERE discussion_entry_id = ANY($1) AND user_id = $2",
+    )
+    .bind(entry_ids)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| (r.discussion_entry_id, r))
+        .collect())
+}
+
+/// `Submission#fetch_checkpoint_completion_time` for `reply_to_entry` checkpoint sub-assignments.
+pub async fn reply_to_entry_completion_time(
+    pool: &PgPool,
+    discussion_topic_id: i64,
+    user_id: i64,
+    required_count: i32,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    if required_count <= 0 {
+        return Ok(None);
+    }
+    sqlx::query_scalar(
+        "SELECT created_at
+         FROM public.discussion_entries
+         WHERE discussion_topic_id = $1
+           AND user_id = $2
+           AND workflow_state <> 'deleted'
+           AND root_entry_id IS NOT NULL
+         ORDER BY created_at ASC
+         OFFSET $3
+         LIMIT 1",
+    )
+    .bind(discussion_topic_id)
+    .bind(user_id)
+    .bind(i64::from(required_count - 1))
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PeerReviewSubDatesRow {
+    pub id: i64,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+}
+
+pub async fn peer_review_sub_assignment_dates(
+    pool: &PgPool,
+    parent_assignment_id: i64,
+) -> Result<Option<PeerReviewSubDatesRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, unlock_at, lock_at
+         FROM public.assignments
+         WHERE parent_assignment_id = $1
+           AND type = 'PeerReviewSubAssignment'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(parent_assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn assignment_has_active_overrides(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.assignment_overrides
+             WHERE assignment_id = $1 AND workflow_state = 'active'
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
