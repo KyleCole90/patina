@@ -131,18 +131,6 @@ fn course_default_due_time(settings: Option<&str>) -> Option<String> {
     }
 }
 
-fn clean_return_to(raw: Option<&str>, base_url: &str) -> Option<String> {
-    let s = raw?.trim();
-    if s.starts_with('/') && !s.starts_with("//") {
-        return Some(s.to_string());
-    }
-    let base = base_url.trim_end_matches('/');
-    if !base.is_empty() && (s == base || s.starts_with(&format!("{base}/"))) {
-        return Some(s.to_string());
-    }
-    None
-}
-
 async fn quizzes_edit_inner(
     req: Req,
     raw_course: String,
@@ -594,8 +582,11 @@ async fn quizzes_edit_inner(
     let current_group_id = asg_meta
         .and_then(|m| m.assignment_group_id)
         .or(quiz.assignment_group_id);
-    let cancel_url = clean_return_to(req.params.get("return_to"), &shell.base_url)
-        .unwrap_or_else(|| format!("/courses/{course_id}/quizzes/{quiz_id}"));
+    // Rails' clean_return_to rebuilds the URL on the request host; not modeled.
+    if req.params.get("return_to").is_some_and(|s| !s.trim().is_empty()) {
+        return Err(Fallback("quizzes#edit return_to"));
+    }
+    let cancel_url = format!("/courses/{course_id}/quizzes/{quiz_id}");
 
     let content = render_edit_content(EditContentArgs {
         course_id,
