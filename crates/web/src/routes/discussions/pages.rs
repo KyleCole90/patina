@@ -1393,11 +1393,17 @@ async fn course_topic_insights_inner(
 
 pub(crate) async fn course_topics_new(
     State(app): State<AppState>,
-    Path(_course): Path<String>,
+    Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("discussion_topics#new RCE edit shell"))
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#new non-html"))
+        })
+        .await;
+    }
+    page::serve(app, req, move |req| {
+        super::edit_page::course_topic_edit_or_new_inner(req, course, None)
     })
     .await
 }
@@ -1415,11 +1421,17 @@ pub(crate) async fn group_topics_new(
 
 pub(crate) async fn course_topic_edit(
     State(app): State<AppState>,
-    Path((_course, _id)): Path<(String, String)>,
+    Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("discussion_topics#edit RCE edit shell"))
+    if wants_non_html(&req) {
+        return page::serve(app, req, |_| async {
+            Err(Fallback("discussion_topics#edit non-html"))
+        })
+        .await;
+    }
+    page::serve(app, req, move |req| {
+        super::edit_page::course_topic_edit_or_new_inner(req, course, Some(id))
     })
     .await
 }

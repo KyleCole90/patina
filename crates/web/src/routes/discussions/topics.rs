@@ -446,8 +446,6 @@ pub(crate) async fn show(
 }
 
 /// `DiscussionTopicsController#create` (`POST /api/v1/{courses,groups}/:id/discussion_topics`).
-/// Handles auth/validation fast-paths and falls back to Rails when Ruby jobs/broadcasts/
-/// assignment creation/sanitization/attachments apply.
 pub(crate) async fn create(
     call: Call,
     ctx_param: ContextParam,
@@ -461,6 +459,9 @@ pub(crate) async fn create(
         Ok(c) => c,
         Err(res) => return Ok(res),
     };
+    let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
+
     let gscope = context_base_scope(&ctx, Some(me));
     let mut perm = DiscPerm::load(
         &call,
@@ -469,16 +470,306 @@ pub(crate) async fn create(
         &FilesScope::default(),
     )
     .await?;
-    let ctx_read = perm
-        .ask(|p| context_can(p, &ctx, Some(UserId(me)), "read"))
+    let (ctx_read, can_moderate, can_create_forum, can_read_as_admin, can_manage_content, can_create_ann) =
+        perm.ask(|p| {
+            let u = Some(UserId(me));
+            let cr = context_can(p, &ctx, u, "read");
+            let cm = context_can(p, &ctx, u, "moderate_forum");
+            let cf = context_can(p, &ctx, u, "create_forum");
+            let rad = context_can(p, &ctx, u, "read_as_admin");
+            let cmc = context_can(p, &ctx, u, "manage_course_content_add");
+            let ca = match &ctx {
+                ResolvedContext::Course(_) => {
+                    context_can(p, &ctx, u, "read_announcements") && cm
+                }
+                ResolvedContext::Group(_) => cf,
+            };
+            (cr, cm, cf, rad, cmc, ca)
+        })
         .await?;
     if !ctx_read {
         return Ok(unauthorized(&call));
     }
 
-    // Topic create triggers broadcasts, stream items, materialized view job, and complex
-    // assignment/group/date/attachment callbacks; hand off to Rails with named reason.
-    Err(Fallback("discussion_topic#create broadcasts/streams/callbacks"))
+    // Complex features stay on Rails
+    if call.params.has("assignment")
+        || call.params.has("attachment")
+        || call.params.has("group_category_id")
+        || call.params.has("specific_sections")
+        || call.params.has("position_after")
+        || call.params.has("position_at")
+        || call.params.get("anonymous_state").is_some_and(|s| !s.is_empty())
+    {
+        return Err(Fallback("discussion_topic#create complex params"));
+    }
+
+    let is_announcement = call.params.boolean("is_announcement") && can_create_ann;
+    if is_announcement {
+        return Err(Fallback("discussion_topic#create announcement broadcasts"));
+    }
+
+    // Check DiscussionTopic#user_can_create
+    let course_settings = match &ctx {
+        ResolvedContext::Course(c) => {
+            if ddb::course_is_blueprint_child(pool, c.id).await? {
+                return Err(Fallback("discussion_topic#create blueprint child"));
+            }
+            let cenv = canvas_db::page_env_store::course_env(pool, c.id)
+                .await?
+                .ok_or(Fallback("discussion_topic#create course env"))?;
+            let cs = canvas_policy::facts::Settings::parse(cenv.settings.as_deref());
+            if cs.truthy("horizon_course") || cs.truthy("usage_rights_required") {
+                return Err(Fallback("discussion_topic#create horizon or usage_rights"));
+            }
+            let chain = canvas_db::page_env_store::account_chain_settings(pool, cenv.account_id).await?;
+            if crate::page::env_helpers::account_inherited_bool(&chain, "usage_rights_required", false) {
+                return Err(Fallback("discussion_topic#create usage_rights_required"));
+            }
+            Some(cs)
+        }
+        ResolvedContext::Group(_) => None,
+    };
+    let allow_student_topics = course_settings
+        .as_ref()
+        .map_or(true, |cs| cs.not_false("allow_student_discussion_topics"));
+    let can_create = (can_create_forum || can_moderate) && (can_read_as_admin || allow_student_topics);
+    if !can_create {
+        return Ok(unauthorized(&call));
+    }
+
+    // Check root account default_discussion_options flag & react_discussions_post flag
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let root_target = canvas_flags::Target::load(
+        &fenv,
+        canvas_db::feature_flags::ContextRef::Account(call.ctx.domain_root_account.id),
+    )
+    .await?
+    .ok_or(Fallback("no root target"))?;
+    if fenv.feature_enabled(&root_target, "default_discussion_options").await? {
+        return Err(Fallback("discussion_topic#create default_discussion_options"));
+    }
+    let ctx_ref = match &ctx {
+        ResolvedContext::Course(c) => canvas_db::feature_flags::ContextRef::Course(c.id),
+        ResolvedContext::Group(g) if g.context_type == "Course" => {
+            canvas_db::feature_flags::ContextRef::Course(g.context_id)
+        }
+        ResolvedContext::Group(g) => canvas_db::feature_flags::ContextRef::Account(g.account_id),
+    };
+    let ctx_target = canvas_flags::Target::load(&fenv, ctx_ref)
+        .await?
+        .ok_or(Fallback("no ctx target"))?;
+    let react_disc = fenv.feature_enabled(&ctx_target, "react_discussions_post").await?;
+
+    let is_group = matches!(ctx, ResolvedContext::Group(_));
+    let req_host = call
+        .origin
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+
+    let raw_title = call.params.get("title").unwrap_or("");
+    if raw_title.chars().count() > 255 {
+        return Err(Fallback("discussion_topic#create title too long"));
+    }
+    let title = if raw_title.trim().is_empty() {
+        "No Title"
+    } else {
+        raw_title
+    };
+
+    let message: Option<String> = match call.params.get("message") {
+        Some(m) => {
+            if !safe_topic_message_html(m, req_host) {
+                return Err(Fallback("discussion_topic#create message sanitize"));
+            }
+            Some(m.to_string())
+        }
+        None => None,
+    };
+
+    let discussion_type = match call.params.get("discussion_type").filter(|s| !s.is_empty()) {
+        Some(dt @ ("side_comment" | "threaded" | "not_threaded")) => dt,
+        Some(_) => return Err(Fallback("discussion_topic#create invalid discussion_type")),
+        None => {
+            if react_disc {
+                "threaded"
+            } else {
+                "not_threaded"
+            }
+        }
+    };
+
+    let mut errors = Map::new();
+    let sort_order = match call.params.get("sort_order") {
+        None => "desc",
+        Some(so @ ("asc" | "desc")) => so,
+        Some(_) => {
+            errors.insert("sort_order".into(), json!("Sort order type not valid"));
+            "desc"
+        }
+    };
+    let sort_order_locked = call.params.boolean("sort_order_locked");
+    let expanded = call.params.boolean("expanded");
+    let expanded_locked = call.params.boolean("expanded_locked");
+    if expanded_locked && !expanded {
+        return Err(Fallback("discussion_topic#create expanded_locked validation"));
+    }
+
+    let delayed_post_at = if !is_group && call.params.has("delayed_post_at") {
+        parse_optional_dt(call.params.get("delayed_post_at"))?
+    } else {
+        None
+    };
+    let lock_at = if !is_group && call.params.has("lock_at") {
+        let parsed = parse_optional_dt(call.params.get("lock_at"))?;
+        if parsed.is_some_and(is_midnight_utc) {
+            return Err(Fallback("discussion_topic#create fancy_midnight lock_at"));
+        }
+        parsed
+    } else {
+        None
+    };
+    let todo_date = if call.params.get("todo_date").is_some_and(|s| !s.is_empty()) {
+        if !can_manage_content {
+            errors.insert(
+                "todo_date".into(),
+                json!("You do not have permission to add this topic to the student to-do list."),
+            );
+            None
+        } else {
+            parse_optional_dt(call.params.get("todo_date"))?
+        }
+    } else {
+        None
+    };
+
+    let podcast_has_student_posts =
+        !is_group && can_moderate && call.params.boolean("podcast_has_student_posts");
+    let podcast_enabled =
+        can_moderate && (podcast_has_student_posts || call.params.boolean("podcast_enabled"));
+    let require_initial_post = !is_group && call.params.boolean("require_initial_post");
+    let allow_rating = call.params.boolean("allow_rating");
+    let only_graders_can_rate = call.params.boolean("only_graders_can_rate");
+    let sort_by_rating = call.params.boolean("sort_by_rating");
+
+    // workflow_state & locked matching process_future_date_parameters + process_lock_parameters + process_published_parameters
+    let should_not_post_yet = delayed_post_at.is_some_and(|d| d > now);
+    let should_lock_yet = lock_at.is_some_and(|d| d < now);
+    let mut workflow_state = if delayed_post_at.is_some() || lock_at.is_some() {
+        if should_not_post_yet {
+            "post_delayed"
+        } else {
+            "active"
+        }
+    } else {
+        "active"
+    };
+    let mut locked = if delayed_post_at.is_some() || lock_at.is_some() {
+        should_lock_yet
+    } else {
+        false
+    };
+    if lock_at.is_none() && call.params.has("locked") {
+        let sl = call.params.boolean("locked");
+        if sl != locked {
+            locked = sl;
+        }
+    }
+    let cur_published = workflow_state != "unpublished";
+    if call.params.has("published") {
+        let should_pub = call.params.boolean("published");
+        if should_pub != cur_published {
+            if should_pub {
+                workflow_state = if should_not_post_yet {
+                    "post_delayed"
+                } else {
+                    "active"
+                };
+            } else if can_moderate {
+                workflow_state = "unpublished";
+            } else {
+                errors.insert(
+                    "published".into(),
+                    json!("You do not have permission to set this topic to draft state."),
+                );
+            }
+        }
+    } else if can_moderate {
+        workflow_state = "unpublished";
+    }
+
+    if !errors.is_empty() {
+        return Ok(call
+            .enc
+            .render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
+    }
+
+    // Active (non-delayed) newly created topics trigger broadcasts + stream items
+    if workflow_state == "active" {
+        return Err(Fallback("discussion_topic#create active broadcasts/streams"));
+    }
+
+    let pinned = call.params.boolean("pinned");
+    let position = if pinned {
+        Some(ddb::max_pinned_topic_position(pool, ctx.context_type(), ctx.id()).await? + 1)
+    } else {
+        None
+    };
+
+    let ctx_root_account_id = match &ctx {
+        ResolvedContext::Course(c) => c.root_account_id,
+        ResolvedContext::Group(g) => g.root_account_id,
+    };
+    let new_id = ddb::insert_discussion_topic(
+        pool,
+        &ddb::CreateTopicInput {
+            context_type: ctx.context_type(),
+            context_id: ctx.id(),
+            root_account_id: ctx_root_account_id,
+            user_id: me,
+            title,
+            message: message.as_deref(),
+            workflow_state,
+            discussion_type,
+            delayed_post_at,
+            lock_at,
+            todo_date,
+            podcast_enabled,
+            podcast_has_student_posts,
+            require_initial_post,
+            pinned,
+            position,
+            locked,
+            allow_rating,
+            only_graders_can_rate,
+            sort_by_rating,
+            sort_order,
+            sort_order_locked,
+            expanded,
+            expanded_locked,
+            now,
+        },
+    )
+    .await?;
+
+    if let Some(run_at) = delayed_post_at {
+        enqueue_delayed_post_job(pool, new_id, run_at, now).await?;
+    }
+
+    render_saved_topic(&call, &ctx, new_id, me, now).await
 }
 
 /// `DiscussionTopicsController#update` (`PUT /api/v1/{courses,groups}/:id/discussion_topics/:topic_id`).
@@ -498,37 +789,706 @@ pub(crate) async fn update(
     };
     let topic_id = parse_local_id(&topic_raw, "non-numeric topic_id")?;
     let pool = call.ctx.app.db.default_pool();
+    let now = call.ctx.clock.now_naive();
     let Some(topic) = ddb::find_topic(pool, ctx.context_type(), ctx.id(), topic_id, true).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
-    // Fast-path auth check for 403s
     let gscope = context_base_scope(&ctx, Some(me));
     let cw = CourseworkScope {
         discussion_topics: vec![topic.id],
+        assignments: topic.assignment_id.into_iter().collect(),
         ..CourseworkScope::default()
     };
     let mut perm = DiscPerm::load(&call, &gscope, &cw, &FilesScope::default()).await?;
-    let (ctx_read, can_update) = perm
+    let (ctx_read, can_update, can_moderate, can_manage_content) = perm
         .ask(|p| {
             let u = Some(UserId(me));
             let cr = context_can(p, &ctx, u, "read");
             let dt = &p.facts.coursework.discussion_topics[&topic.id];
-            (cr, p.grants(dt, u, "update"))
+            (
+                cr,
+                p.grants(dt, u, "update"),
+                context_can(p, &ctx, u, "moderate_forum"),
+                context_can(p, &ctx, u, "manage_course_content_add"),
+            )
         })
         .await?;
     if !ctx_read {
         return Ok(unauthorized(&call));
     }
     if !can_update && topic.root_topic_id.is_none() && !call.params.has("assignment") {
-        // Also check validation errors before 403? Actually Rails checks assignment auth then topic auth.
-        // Safe to only short-circuit simple unauthorized updates with no special params.
         if !call.params.has("anonymous_state") && !call.params.has("specific_sections") {
             return Ok(unauthorized(&call));
         }
     }
 
-    Err(Fallback("discussion_topic#update broadcasts/streams/callbacks"))
+    // Complex features stay on Rails
+    if topic.assignment_id.is_some()
+        || call.params.has("assignment")
+        || topic.attachment_id.is_some()
+        || call.params.has("attachment")
+        || call.params.has("remove_attachment")
+        || topic.group_category_id.is_some()
+        || topic.root_topic_id.is_some()
+        || call.params.has("group_category_id")
+        || call.params.has("specific_sections")
+        || call.params.has("anonymous_state")
+        || topic.anonymous()
+        || call.params.has("position_after")
+        || call.params.has("position_at")
+    {
+        return Err(Fallback("discussion_topic#update complex params"));
+    }
+    if !can_update {
+        return Ok(unauthorized(&call));
+    }
+
+    if let ResolvedContext::Course(c) = &ctx {
+        if ddb::course_is_blueprint_child(pool, c.id).await? {
+            return Err(Fallback("discussion_topic#update blueprint child"));
+        }
+        let cenv = canvas_db::page_env_store::course_env(pool, c.id)
+            .await?
+            .ok_or(Fallback("discussion_topic#update course env"))?;
+        let cs = canvas_policy::facts::Settings::parse(cenv.settings.as_deref());
+        if cs.truthy("horizon_course") || cs.truthy("usage_rights_required") {
+            return Err(Fallback("discussion_topic#update horizon or usage_rights"));
+        }
+        let chain = canvas_db::page_env_store::account_chain_settings(pool, cenv.account_id).await?;
+        if crate::page::env_helpers::account_inherited_bool(&chain, "usage_rights_required", false) {
+            return Err(Fallback("discussion_topic#update usage_rights_required"));
+        }
+        if topic.is_announcement()
+            && (cs.truthy("lock_all_announcements")
+                || crate::page::env_helpers::account_inherited_bool(&chain, "lock_all_announcements", false))
+        {
+            return Err(Fallback("discussion_topic#update lock_all_announcements"));
+        }
+        if topic.is_section_specific {
+            let vis = ddb::course_visible_section_ids(pool, c.id, me).await?;
+            if vis.is_some() {
+                return Err(Fallback("discussion_topic#update restricted section visibility"));
+            }
+        }
+    }
+
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let root_target = canvas_flags::Target::load(
+        &fenv,
+        canvas_db::feature_flags::ContextRef::Account(call.ctx.domain_root_account.id),
+    )
+    .await?
+    .ok_or(Fallback("no root target"))?;
+    if fenv.feature_enabled(&root_target, "default_discussion_options").await? {
+        return Err(Fallback("discussion_topic#update default_discussion_options"));
+    }
+
+    let is_group = matches!(ctx, ResolvedContext::Group(_));
+    let is_ann = topic.is_announcement();
+    let req_host = call
+        .origin
+        .split("://")
+        .nth(1)
+        .unwrap_or("")
+        .split(':')
+        .next()
+        .unwrap_or("");
+
+    let allowed_non_pinned: &[&str] = if is_group {
+        &[
+            "title",
+            "message",
+            "discussion_type",
+            "podcast_enabled",
+            "todo_date",
+            "allow_rating",
+            "only_graders_can_rate",
+            "sort_by_rating",
+            "anonymous_state",
+            "is_anonymous_author",
+        ]
+    } else {
+        &[
+            "title",
+            "message",
+            "discussion_type",
+            "delayed_post_at",
+            "lock_at",
+            "podcast_enabled",
+            "podcast_has_student_posts",
+            "require_initial_post",
+            "todo_date",
+            "group_category_id",
+            "allow_rating",
+            "only_graders_can_rate",
+            "sort_by_rating",
+            "anonymous_state",
+            "is_anonymous_author",
+        ]
+    };
+    let only_pinning = !allowed_non_pinned.iter().any(|k| call.params.has(k));
+
+    // Announcement locked normalization (`discussion_topics_controller.rb:1535-1548`)
+    let ann_locked_param: Option<bool> = if is_ann {
+        Some(
+            if call.params.get("lock_comment").is_some_and(|s| !s.is_empty()) {
+                call.params.boolean("lock_comment")
+            } else if call.params.get("locked").is_some_and(|s| !s.is_empty()) {
+                call.params.boolean("locked")
+            } else {
+                false
+            },
+        )
+    } else if call.params.has("locked") {
+        Some(call.params.boolean("locked"))
+    } else {
+        None
+    };
+
+    let mut errors = Map::new();
+
+    // Title
+    let new_title: String = if let Some(rt) = call.params.get("title") {
+        if rt.chars().count() > 255 {
+            return Err(Fallback("discussion_topic#update title too long"));
+        }
+        if rt.trim().is_empty() {
+            "No Title".to_string()
+        } else {
+            rt.to_string()
+        }
+    } else {
+        topic.title.clone().unwrap_or_else(|| "No Title".to_string())
+    };
+    let title_changed = topic.title.as_deref() != Some(new_title.as_str());
+
+    // Message
+    let (new_message, message_changed) = if let Some(m) = call.params.get("message") {
+        if !safe_topic_message_html(m, req_host) {
+            return Err(Fallback("discussion_topic#update message sanitize"));
+        }
+        if ddb::topic_has_attachment_associations(pool, topic.id).await? {
+            return Err(Fallback("discussion_topic#update attachment associations"));
+        }
+        if is_ann && m.trim().is_empty() {
+            return Err(Fallback("discussion_topic#update blank announcement message"));
+        }
+        let changed = topic.message.as_deref() != Some(m);
+        (Some(m.to_string()), changed)
+    } else {
+        (topic.message.clone(), false)
+    };
+
+    let content_changed = title_changed || message_changed;
+
+    // discussion_type
+    let new_discussion_type: String = if is_ann && ann_locked_param == Some(true) {
+        topic
+            .discussion_type
+            .clone()
+            .unwrap_or_else(|| "not_threaded".to_string())
+    } else if let Some(dt) = call.params.get("discussion_type").filter(|s| !s.is_empty()) {
+        if !matches!(dt, "side_comment" | "threaded" | "not_threaded") {
+            return Err(Fallback("discussion_topic#update invalid discussion_type"));
+        }
+        dt.to_string()
+    } else {
+        topic
+            .discussion_type
+            .clone()
+            .unwrap_or_else(|| "not_threaded".to_string())
+    };
+
+    let mut new_sort_order = topic.sort_order.clone();
+    if let Some(so) = call.params.get("sort_order") {
+        if matches!(so, "asc" | "desc") {
+            new_sort_order = so.to_string();
+        } else {
+            errors.insert("sort_order".into(), json!("Sort order type not valid"));
+        }
+    }
+    let new_sort_order_locked = if call.params.has("sort_order_locked") {
+        call.params.boolean("sort_order_locked")
+    } else {
+        topic.sort_order_locked
+    };
+    let new_expanded = if call.params.has("expanded") {
+        call.params.boolean("expanded")
+    } else {
+        topic.expanded
+    };
+    let new_expanded_locked = if call.params.has("expanded_locked") {
+        call.params.boolean("expanded_locked")
+    } else {
+        topic.expanded_locked
+    };
+    if new_expanded_locked && !new_expanded {
+        return Err(Fallback("discussion_topic#update expanded_locked validation"));
+    }
+
+    // Podcast / rating / require_initial_post
+    let mut new_podcast_has_student = topic.podcast_has_student_posts;
+    let mut new_podcast_enabled = topic.podcast_enabled;
+    if can_moderate {
+        if !is_group && call.params.has("podcast_has_student_posts") {
+            new_podcast_has_student = call.params.boolean("podcast_has_student_posts");
+            if new_podcast_has_student {
+                new_podcast_enabled = true;
+            }
+        }
+        if call.params.has("podcast_enabled") {
+            new_podcast_enabled = call.params.boolean("podcast_enabled") || new_podcast_has_student;
+        }
+    }
+    let new_require_initial_post = if !is_group
+        && !(is_ann && ann_locked_param == Some(true))
+        && call.params.has("require_initial_post")
+    {
+        call.params.boolean("require_initial_post")
+    } else {
+        topic.require_initial_post
+    };
+    let new_allow_rating = if call.params.has("allow_rating") {
+        call.params.boolean("allow_rating")
+    } else {
+        topic.allow_rating
+    };
+    let new_only_graders_can_rate = if call.params.has("only_graders_can_rate") {
+        call.params.boolean("only_graders_can_rate")
+    } else {
+        topic.only_graders_can_rate
+    };
+    let new_sort_by_rating = if call.params.has("sort_by_rating") {
+        call.params.boolean("sort_by_rating")
+    } else {
+        topic.sort_by_rating
+    };
+    let sort_by_rating_changed = new_sort_by_rating != topic.sort_by_rating;
+
+    // Dates: `process_future_date_parameters`
+    let old_effective_delayed = topic.unlock_at.or(topic.delayed_post_at);
+    let (mut new_delayed_post_at, mut new_unlock_at, delayed_changed) =
+        if !is_group && call.params.has("delayed_post_at") {
+            let parsed = parse_optional_dt(call.params.get("delayed_post_at"))?;
+            let changed = parsed != topic.delayed_post_at || parsed != topic.unlock_at;
+            (parsed, parsed, changed)
+        } else {
+            (topic.delayed_post_at, topic.unlock_at, false)
+        };
+    let (mut new_lock_at, lock_at_changed) = if !is_group && call.params.has("lock_at") {
+        let parsed = parse_optional_dt(call.params.get("lock_at"))?;
+        if parsed.is_some_and(is_midnight_utc) {
+            return Err(Fallback("discussion_topic#update fancy_midnight lock_at"));
+        }
+        // `discussion_topics_controller.rb:1744`: same second -> treat as unchanged
+        let same_sec = match (parsed, topic.lock_at) {
+            (Some(a), Some(b)) => a.and_utc().timestamp() == b.and_utc().timestamp(),
+            (None, None) => true,
+            _ => false,
+        };
+        if same_sec {
+            (topic.lock_at, false)
+        } else {
+            (parsed, true)
+        }
+    } else {
+        (topic.lock_at, false)
+    };
+
+    let new_todo_date = if call.params.has("todo_date") {
+        if call.params.get("todo_date").is_some_and(|s| !s.is_empty()) {
+            if !can_manage_content {
+                errors.insert(
+                    "todo_date".into(),
+                    json!("You do not have permission to add this topic to the student to-do list."),
+                );
+                topic.todo_date
+            } else {
+                parse_optional_dt(call.params.get("todo_date"))?
+            }
+        } else {
+            None
+        }
+    } else {
+        topic.todo_date
+    };
+
+    let mut new_ws = topic.workflow_state.clone();
+    let mut new_locked = topic.locked;
+    let mut new_posted_at = topic.posted_at;
+
+    let effective_delayed = new_unlock_at.or(new_delayed_post_at);
+    let should_not_post_yet = effective_delayed.is_some_and(|d| d > now);
+    let should_lock_yet = new_lock_at.is_some_and(|d| d < now);
+    if delayed_changed || lock_at_changed {
+        new_ws = if should_not_post_yet {
+            "post_delayed".to_string()
+        } else {
+            "active".to_string()
+        };
+        new_locked = should_lock_yet;
+    }
+
+    // `process_lock_parameters`
+    if !lock_at_changed {
+        if let Some(should_lock) = ann_locked_param {
+            if should_lock != new_locked {
+                if should_lock {
+                    new_locked = true;
+                } else {
+                    new_lock_at = None;
+                    new_locked = false;
+                    if new_ws == "locked" {
+                        new_ws = "active".to_string();
+                    }
+                }
+            }
+        }
+    }
+
+    // `process_published_parameters`
+    let cur_published = if is_ann {
+        new_ws != "unpublished" && new_ws != "post_delayed"
+    } else {
+        new_ws != "unpublished"
+    };
+    if call.params.has("published") {
+        let should_pub = call.params.boolean("published");
+        if should_pub != cur_published {
+            if should_pub {
+                new_ws = if should_not_post_yet {
+                    "post_delayed".to_string()
+                } else {
+                    "active".to_string()
+                };
+                if new_posted_at.is_none() {
+                    new_posted_at = Some(now);
+                }
+            } else if can_moderate {
+                new_ws = "unpublished".to_string();
+            } else {
+                errors.insert(
+                    "published".into(),
+                    json!("You do not have permission to set this topic to draft state."),
+                );
+            }
+        }
+    }
+
+    // Validate draft state change
+    if new_ws != topic.workflow_state && new_ws == "unpublished" {
+        if is_ann {
+            return Ok(call.enc.render(
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "errors": {
+                        "published": [{
+                            "attribute": "workflow_state",
+                            "type": "This topic cannot be set to draft state because it is an announcement.",
+                            "message": "This topic cannot be set to draft state because it is an announcement."
+                        }]
+                    }
+                }),
+            ));
+        }
+        if let ResolvedContext::Course(c) = &ctx {
+            let can_unpub = ddb::topic_can_unpublish(pool, c.id, topic.id, None, false).await?;
+            if !can_unpub {
+                return Ok(call.enc.render(
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "errors": {
+                            "published": [{
+                                "attribute": "workflow_state",
+                                "type": "This topic cannot be set to draft state because it contains posts.",
+                                "message": "This topic cannot be set to draft state because it contains posts."
+                            }]
+                        }
+                    }),
+                ));
+            }
+        }
+    }
+
+    if !errors.is_empty() {
+        return Ok(call
+            .enc
+            .render(StatusCode::BAD_REQUEST, json!({ "errors": errors })));
+    }
+
+    // Check broadcast & stream triggers before writing!
+    let check_state = if is_ann { "post_delayed" } else { "unpublished" };
+    let became_active = topic.workflow_state == check_state && new_ws == "active";
+    if became_active {
+        return Err(Fallback("discussion_topic#update publish broadcasts/streams"));
+    }
+    let should_send_to_stream = new_ws != "unpublished"
+        && !(is_ann && new_ws == "post_delayed")
+        && !should_not_post_yet
+        && topic.cloned_item_id.is_none();
+    if should_send_to_stream && content_changed {
+        return Err(Fallback("discussion_topic#update active content stream"));
+    }
+    let left_active_or_delayed = (topic.workflow_state == "active" && new_ws != "active")
+        || (old_effective_delayed.is_none_or(|d| d <= now) && should_not_post_yet);
+    if left_active_or_delayed && ddb::topic_has_stream_items(pool, topic.id).await? {
+        return Err(Fallback("discussion_topic#update clear stream items"));
+    }
+    if is_ann && (new_ws == "active" && topic.workflow_state != "active") {
+        return Err(Fallback("discussion_topic#update announcement activation"));
+    }
+
+    // Pinning (`process_pin_parameters`)
+    let mut new_pinned = topic.pinned;
+    let mut new_position = topic.position;
+    if call.params.has("pinned") {
+        let want_pin = call.params.boolean("pinned");
+        if want_pin != topic.pinned {
+            new_pinned = want_pin;
+            new_position = if want_pin {
+                Some(ddb::max_pinned_topic_position(pool, ctx.context_type(), ctx.id()).await? + 1)
+            } else {
+                None
+            };
+        }
+    }
+
+    let new_editor_id = if only_pinning {
+        topic.editor_id
+    } else {
+        Some(me)
+    };
+    let new_edited_at = if content_changed {
+        Some(now)
+    } else {
+        topic.edited_at
+    };
+
+    let _ = (&mut new_delayed_post_at, &mut new_unlock_at);
+    ddb::update_discussion_topic(
+        pool,
+        &ddb::UpdateTopicInput {
+            id: topic.id,
+            context_type: ctx.context_type(),
+            context_id: ctx.id(),
+            title: &new_title,
+            message: new_message.as_deref(),
+            workflow_state: &new_ws,
+            discussion_type: &new_discussion_type,
+            delayed_post_at: new_delayed_post_at,
+            unlock_at: new_unlock_at,
+            lock_at: new_lock_at,
+            todo_date: new_todo_date,
+            posted_at: new_posted_at,
+            editor_id: new_editor_id,
+            edited_at: new_edited_at,
+            podcast_enabled: new_podcast_enabled,
+            podcast_has_student_posts: new_podcast_has_student,
+            require_initial_post: new_require_initial_post,
+            pinned: new_pinned,
+            position: new_position,
+            locked: new_locked,
+            allow_rating: new_allow_rating,
+            only_graders_can_rate: new_only_graders_can_rate,
+            sort_by_rating: new_sort_by_rating,
+            sort_order: &new_sort_order,
+            sort_order_locked: new_sort_order_locked,
+            expanded: new_expanded,
+            expanded_locked: new_expanded_locked,
+            now,
+        },
+    )
+    .await?;
+
+    if delayed_changed {
+        if let Some(run_at) = new_delayed_post_at {
+            enqueue_delayed_post_job(pool, topic.id, run_at, now).await?;
+        }
+    }
+    if sort_by_rating_changed && ddb::find_materialized_view(pool, topic.id).await?.is_some() {
+        super::entries::enqueue_materialized_view_update(pool, topic.id, now).await?;
+    }
+
+    render_saved_topic(&call, &ctx, topic.id, me, now).await
+}
+
+async fn render_saved_topic(
+    call: &Call,
+    ctx: &ResolvedContext,
+    topic_id: i64,
+    me: i64,
+    now: chrono::NaiveDateTime,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let is_course = matches!(ctx, ResolvedContext::Course(_));
+    let targs = TopicArgs {
+        context: Some(ctx.kind()),
+        include_assignment: true,
+        override_dates: true,
+        include_sections: is_course,
+        include_sections_user_count: is_course,
+        batch_mode: true,
+        ..TopicArgs::default()
+    };
+    let drows = DiscussionRows::load(
+        pool,
+        &DiscussionNeed {
+            course: match ctx.kind() {
+                ContextKind::Course(id) => Some(id),
+                _ => None,
+            },
+            group: match ctx.kind() {
+                ContextKind::Group(id) => Some(id),
+                _ => None,
+            },
+            topics: vec![topic_id],
+            viewer: Some(me),
+            include_assignment: true,
+            include_sections: is_course,
+            include_sections_user_count: is_course,
+            batch_mode: true,
+            include_context_enrollment_feed_code: true,
+            ..DiscussionNeed::default()
+        },
+        call.ctx.domain_root_account.id,
+        now,
+    )
+    .await?;
+    let (gs, cw, fs) = drows.policy_scopes(Some(me), call.ctx.domain_root_account.id);
+    let mut perm = DiscPerm::load(call, &gs, &cw, &fs).await?;
+    let enc_key = encryption_key(call)?;
+    let jwt_key = jwt_encryption_key()?;
+    let json_val = perm
+        .ask(|p| -> Result<Value, Fallback> {
+            let v = view(call, p, &drows.base);
+            let dv = DiscussionView {
+                view: &v,
+                rows: &drows,
+                encryption_key: enc_key,
+                jwt_key,
+            };
+            let obj = dv.discussion_topic_api_json(topic_id, &targs)?;
+            Ok(Value::Object(obj))
+        })
+        .await??;
+    Ok(call.json(json_val))
+}
+
+async fn enqueue_delayed_post_job(
+    pool: &canvas_db::PgPool,
+    topic_id: i64,
+    run_at: chrono::NaiveDateTime,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let default_shard_id = canvas_db::default_shard_id(pool).await?;
+    let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+        canvas_jobs::ruby::PerformableMethod::on_record(
+            "DiscussionTopic",
+            topic_id,
+            "update_based_on_date",
+        )
+        .kwargs(vec![(
+            "for_blueprint".into(),
+            canvas_jobs::ruby::RubyValue::Nil,
+        )]),
+    );
+    let opts = canvas_jobs::ruby::RubyOptions {
+        run_at: Some(run_at),
+        shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard_id),
+        ..canvas_jobs::ruby::RubyOptions::default()
+    };
+    let mut conn = pool.acquire().await?;
+    canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+        .await
+        .map_err(|_| Fallback("discussion_topic delayed_post job enqueue"))?;
+    Ok(())
+}
+
+fn parse_optional_dt(raw: Option<&str>) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+    let Some(s) = raw.map(str::trim) else {
+        return Ok(None);
+    };
+    if s.is_empty() || s == "null" {
+        return Ok(None);
+    }
+    chrono::DateTime::parse_from_rfc3339(s)
+        .map(|dt| Some(dt.naive_utc()))
+        .map_err(|_| Fallback("discussion_topic non-rfc3339 date"))
+}
+
+fn is_midnight_utc(dt: chrono::NaiveDateTime) -> bool {
+    use chrono::Timelike;
+    dt.hour() == 0 && dt.minute() == 0 && dt.second() == 0
+}
+
+fn safe_topic_message_html(s: &str, req_host: &str) -> bool {
+    if s.len() > 65_535 {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("verifier=")
+        || lower.contains("/files")
+        || lower.contains("instructure_inline_media_comment")
+        || lower.contains("http://")
+        || lower.contains("https://")
+        || (!req_host.is_empty() && s.contains(req_host))
+    {
+        return false;
+    }
+    if !s.contains(['<', '>', '&']) {
+        return true;
+    }
+    // Allow simple well-formed inline/block tags with NO attributes or entities (e.g. `test <b>message</b>`)
+    if s.contains('&') || s.contains('\r') {
+        return false;
+    }
+    let mut stack: Vec<&str> = Vec::new();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            let Some(rel_end) = s[i + 1..].find('>') else {
+                return false;
+            };
+            let tag_str = &s[i + 1..i + 1 + rel_end];
+            if tag_str.is_empty() || tag_str.contains(['<', ' ', '\t', '\n', '/']) && !tag_str.starts_with('/') {
+                return false;
+            }
+            if let Some(close) = tag_str.strip_prefix('/') {
+                if close.contains('/') || stack.pop() != Some(close) {
+                    return false;
+                }
+            } else {
+                if !matches!(
+                    tag_str,
+                    "b" | "i" | "em" | "strong" | "u" | "p" | "div" | "span" | "ul" | "ol" | "li"
+                ) {
+                    return false;
+                }
+                if tag_str == "p" && stack.contains(&"p") {
+                    return false;
+                }
+                stack.push(tag_str);
+            }
+            i += rel_end + 2;
+        } else if bytes[i] == b'>' {
+            return false;
+        } else {
+            i += 1;
+        }
+    }
+    stack.is_empty()
 }
 
 /// `DiscussionTopicsController#destroy` (`DELETE /api/v1/{courses,groups}/:id/discussion_topics/:topic_id`).

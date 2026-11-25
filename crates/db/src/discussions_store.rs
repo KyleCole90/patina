@@ -3204,3 +3204,500 @@ pub async fn count_root_entries_before(
         .fetch_one(pool)
         .await
 }
+
+// ---------------------------------------------------------------------------
+// DiscussionTopicsController#new / #edit HTML shell helpers
+// ---------------------------------------------------------------------------
+
+/// `Course#require_assignment_group`: creates default `"Assignments"` group if none active.
+pub async fn ensure_course_assignment_group(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.assignment_groups \
+           WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    if exists {
+        return Ok(());
+    }
+    let context_code = format!("course_{course_id}");
+    sqlx::query(
+        "INSERT INTO public.assignment_groups ( \
+           name, position, group_weight, context_id, context_type, context_code, \
+           root_account_id, workflow_state, created_at, updated_at \
+         ) VALUES ('Assignments', 1, 0.0, $1, 'Course', $2, $3, 'available', $4, $4)",
+    )
+    .bind(course_id)
+    .bind(&context_code)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn assignment_has_active_overrides(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.assignment_overrides \
+           WHERE assignment_id = $1 AND workflow_state = 'active' \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `DiscussionTopic#has_threaded_replies?`
+pub async fn topic_has_threaded_replies(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.discussion_entries de \
+           WHERE de.parent_id IS NOT NULL AND de.workflow_state <> 'deleted' \
+             AND (de.discussion_topic_id = $1 \
+                  OR de.discussion_topic_id IN ( \
+                    SELECT id FROM public.discussion_topics WHERE root_topic_id = $1 \
+                  )) \
+         )",
+    )
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `AbstractAssignment#has_student_submissions?`
+pub async fn assignment_has_student_submissions(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.submissions \
+           WHERE assignment_id = $1 AND submission_type IS NOT NULL AND user_id IS NOT NULL \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `DiscussionTopic#can_unpublish?` / `can_group?` (for non-announcements).
+pub async fn topic_can_unpublish(
+    pool: &PgPool,
+    course_id: i64,
+    topic_id: i64,
+    assignment_id: Option<i64>,
+    is_group_discussion: bool,
+) -> Result<bool, sqlx::Error> {
+    if let Some(aid) = assignment_id {
+        if assignment_has_student_submissions(pool, aid).await? {
+            return Ok(false);
+        }
+        let sub_has: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+               SELECT 1 FROM public.submissions s \
+               JOIN public.assignments sa ON sa.id = s.assignment_id \
+               WHERE sa.parent_assignment_id = $1 AND sa.workflow_state <> 'deleted' \
+                 AND s.workflow_state <> 'deleted' AND s.submission_type IS NOT NULL \
+                 AND s.user_id IS NOT NULL \
+             )",
+        )
+        .bind(aid)
+        .fetch_one(pool)
+        .await?;
+        return Ok(!sub_has);
+    }
+    let has_entries: bool = if is_group_discussion {
+        sqlx::query_scalar(
+            "SELECT EXISTS( \
+               SELECT 1 FROM public.discussion_entries de \
+               JOIN public.discussion_topics ct ON ct.id = de.discussion_topic_id \
+               JOIN public.enrollments e ON e.user_id = de.user_id \
+               WHERE ct.root_topic_id = $1 AND de.workflow_state <> 'deleted' \
+                 AND e.course_id = $2 AND e.type = 'StudentEnrollment' \
+                 AND e.workflow_state <> 'deleted' \
+             )",
+        )
+        .bind(topic_id)
+        .bind(course_id)
+        .fetch_one(pool)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT EXISTS( \
+               SELECT 1 FROM public.discussion_entries de \
+               JOIN public.enrollments e ON e.user_id = de.user_id \
+               WHERE de.discussion_topic_id = $1 AND de.workflow_state <> 'deleted' \
+                 AND e.course_id = $2 AND e.type = 'StudentEnrollment' \
+                 AND e.workflow_state <> 'deleted' \
+             )",
+        )
+        .bind(topic_id)
+        .bind(course_id)
+        .fetch_one(pool)
+        .await?
+    };
+    Ok(!has_entries)
+}
+
+/// Active collaborative non-student-organized course group categories for `#new`/`#edit` ENV.
+pub async fn course_group_categories_for_edit(
+    pool: &PgPool,
+    course_id: i64,
+    extra_gc_id: Option<i64>,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') FROM public.group_categories \
+         WHERE ((context_type = 'Course' AND context_id = $1 AND deleted_at IS NULL) \
+                OR ($2::bigint IS NOT NULL AND id = $2)) \
+           AND COALESCE(role, '') <> 'student_organized' \
+           AND COALESCE(non_collaborative, false) = false \
+         ORDER BY id ASC",
+    )
+    .bind(course_id)
+    .bind(extra_gc_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn topic_section_visibility_ids(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT course_section_id FROM public.discussion_topic_section_visibilities \
+         WHERE discussion_topic_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(topic_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Course#grading_standard_id || Course#default_grading_standard&.id`
+pub async fn course_default_grading_standard_id(
+    pool: &PgPool,
+    course_id: i64,
+    account_id: i64,
+    concluded: bool,
+) -> Result<Option<i64>, sqlx::Error> {
+    let c_gs: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT grading_standard_id FROM public.courses WHERE id = $1 LIMIT 1")
+            .bind(course_id)
+            .fetch_optional(pool)
+            .await?;
+    if let Some(Some(id)) = c_gs {
+        return Ok(Some(id));
+    }
+    if concluded {
+        return Ok(None);
+    }
+    let mut cur = Some(account_id);
+    for _ in 0..16 {
+        let Some(aid) = cur else { break };
+        let row: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
+            "SELECT grading_standard_id, parent_account_id FROM public.accounts WHERE id = $1 LIMIT 1",
+        )
+        .bind(aid)
+        .fetch_optional(pool)
+        .await?;
+        match row {
+            Some((Some(gs_id), _)) => return Ok(Some(gs_id)),
+            Some((None, parent)) => cur = parent,
+            None => break,
+        }
+    }
+    Ok(None)
+}
+
+// ---------------------------------------------------------------------------
+// DiscussionTopicsController#create / #update write helpers
+// ---------------------------------------------------------------------------
+
+pub async fn topic_has_attachment_associations(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.attachment_associations \
+           WHERE context_type = 'DiscussionTopic' AND context_id = $1 \
+         )",
+    )
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn topic_has_stream_items(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.stream_items \
+           WHERE asset_type = 'DiscussionTopic' AND asset_id = $1 \
+         )",
+    )
+    .bind(topic_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn max_pinned_topic_position(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<i32, sqlx::Error> {
+    let max_pos: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.discussion_topics \
+         WHERE context_type = $1 AND context_id = $2 AND pinned = true \
+           AND workflow_state <> 'deleted'",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(max_pos.unwrap_or(0))
+}
+
+pub struct CreateTopicInput<'a> {
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub user_id: i64,
+    pub title: &'a str,
+    pub message: Option<&'a str>,
+    pub workflow_state: &'a str,
+    pub discussion_type: &'a str,
+    pub delayed_post_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub todo_date: Option<NaiveDateTime>,
+    pub podcast_enabled: bool,
+    pub podcast_has_student_posts: bool,
+    pub require_initial_post: bool,
+    pub pinned: bool,
+    pub position: Option<i32>,
+    pub locked: bool,
+    pub allow_rating: bool,
+    pub only_graders_can_rate: bool,
+    pub sort_by_rating: bool,
+    pub sort_order: &'a str,
+    pub sort_order_locked: bool,
+    pub expanded: bool,
+    pub expanded_locked: bool,
+    pub now: NaiveDateTime,
+}
+
+pub async fn insert_discussion_topic(
+    pool: &PgPool,
+    inp: &CreateTopicInput<'_>,
+) -> Result<i64, sqlx::Error> {
+    let context_code = format!(
+        "{}_{}",
+        if inp.context_type == "Course" {
+            "course"
+        } else {
+            "group"
+        },
+        inp.context_id
+    );
+    let mut tx = pool.begin().await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO public.discussion_topics ( \
+           title, message, context_id, context_type, context_code, user_id, \
+           workflow_state, discussion_type, delayed_post_at, unlock_at, lock_at, \
+           todo_date, posted_at, last_reply_at, podcast_enabled, podcast_has_student_posts, \
+           require_initial_post, pinned, position, locked, allow_rating, \
+           only_graders_can_rate, sort_by_rating, sort_order, sort_order_locked, \
+           expanded, expanded_locked, root_account_id, created_at, updated_at \
+         ) VALUES ( \
+           $1, $2, $3, $4, $5, $6, \
+           $7, $8, $9, $9, $10, \
+           $11, $12, NULL, $13, $14, \
+           $15, $16, $17, $18, $19, \
+           $20, $21, $22, $23, \
+           $24, $25, $26, $12, $12 \
+         ) RETURNING id",
+    )
+    .bind(inp.title)
+    .bind(inp.message)
+    .bind(inp.context_id)
+    .bind(inp.context_type)
+    .bind(&context_code)
+    .bind(inp.user_id)
+    .bind(inp.workflow_state)
+    .bind(inp.discussion_type)
+    .bind(inp.delayed_post_at)
+    .bind(inp.lock_at)
+    .bind(inp.todo_date)
+    .bind(inp.now)
+    .bind(inp.podcast_enabled)
+    .bind(inp.podcast_has_student_posts)
+    .bind(inp.require_initial_post)
+    .bind(inp.pinned)
+    .bind(inp.position)
+    .bind(inp.locked)
+    .bind(inp.allow_rating)
+    .bind(inp.only_graders_can_rate)
+    .bind(inp.sort_by_rating)
+    .bind(inp.sort_order)
+    .bind(inp.sort_order_locked)
+    .bind(inp.expanded)
+    .bind(inp.expanded_locked)
+    .bind(inp.root_account_id)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    // after_create :create_participant
+    sqlx::query(
+        "INSERT INTO public.discussion_topic_participants \
+         (discussion_topic_id, user_id, unread_entry_count, workflow_state, subscribed, \
+          root_account_id, created_at, updated_at, sort_order, summary_enabled, \
+          show_pinned_entries, has_unread_pinned_entry) \
+         VALUES ($1, $2, 0, 'read', TRUE, $3, $4, $4, 'inherit', FALSE, FALSE, FALSE)",
+    )
+    .bind(id)
+    .bind(inp.user_id)
+    .bind(inp.root_account_id)
+    .bind(inp.now)
+    .execute(&mut *tx)
+    .await?;
+
+    // after_create :create_materialized_view
+    sqlx::query(
+        "INSERT INTO public.discussion_topic_materialized_views \
+         (discussion_topic_id, json_structure, participants_array, entry_ids_array, created_at, updated_at) \
+         VALUES ($1, '[]', '--- []\n', '--- []\n', $2, $2)",
+    )
+    .bind(id)
+    .bind(inp.now)
+    .execute(&mut *tx)
+    .await?;
+
+    // after_save :touch_context
+    if inp.context_type == "Course" {
+        sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+            .bind(inp.now)
+            .bind(inp.context_id)
+            .execute(&mut *tx)
+            .await?;
+    } else if inp.context_type == "Group" {
+        sqlx::query("UPDATE public.groups SET updated_at = $1 WHERE id = $2")
+            .bind(inp.now)
+            .bind(inp.context_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(id)
+}
+
+pub struct UpdateTopicInput<'a> {
+    pub id: i64,
+    pub context_type: &'a str,
+    pub context_id: i64,
+    pub title: &'a str,
+    pub message: Option<&'a str>,
+    pub workflow_state: &'a str,
+    pub discussion_type: &'a str,
+    pub delayed_post_at: Option<NaiveDateTime>,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub lock_at: Option<NaiveDateTime>,
+    pub todo_date: Option<NaiveDateTime>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub editor_id: Option<i64>,
+    pub edited_at: Option<NaiveDateTime>,
+    pub podcast_enabled: bool,
+    pub podcast_has_student_posts: bool,
+    pub require_initial_post: bool,
+    pub pinned: bool,
+    pub position: Option<i32>,
+    pub locked: bool,
+    pub allow_rating: bool,
+    pub only_graders_can_rate: bool,
+    pub sort_by_rating: bool,
+    pub sort_order: &'a str,
+    pub sort_order_locked: bool,
+    pub expanded: bool,
+    pub expanded_locked: bool,
+    pub now: NaiveDateTime,
+}
+
+pub async fn update_discussion_topic(
+    pool: &PgPool,
+    inp: &UpdateTopicInput<'_>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "UPDATE public.discussion_topics SET \
+           title = $1, message = $2, workflow_state = $3, discussion_type = $4, \
+           delayed_post_at = $5, unlock_at = $6, lock_at = $7, todo_date = $8, \
+           posted_at = $9, editor_id = $10, edited_at = $11, \
+           podcast_enabled = $12, podcast_has_student_posts = $13, \
+           require_initial_post = $14, pinned = $15, position = $16, locked = $17, \
+           allow_rating = $18, only_graders_can_rate = $19, sort_by_rating = $20, \
+           sort_order = $21, sort_order_locked = $22, expanded = $23, expanded_locked = $24, \
+           updated_at = $25 \
+         WHERE id = $26",
+    )
+    .bind(inp.title)
+    .bind(inp.message)
+    .bind(inp.workflow_state)
+    .bind(inp.discussion_type)
+    .bind(inp.delayed_post_at)
+    .bind(inp.unlock_at)
+    .bind(inp.lock_at)
+    .bind(inp.todo_date)
+    .bind(inp.posted_at)
+    .bind(inp.editor_id)
+    .bind(inp.edited_at)
+    .bind(inp.podcast_enabled)
+    .bind(inp.podcast_has_student_posts)
+    .bind(inp.require_initial_post)
+    .bind(inp.pinned)
+    .bind(inp.position)
+    .bind(inp.locked)
+    .bind(inp.allow_rating)
+    .bind(inp.only_graders_can_rate)
+    .bind(inp.sort_by_rating)
+    .bind(inp.sort_order)
+    .bind(inp.sort_order_locked)
+    .bind(inp.expanded)
+    .bind(inp.expanded_locked)
+    .bind(inp.now)
+    .bind(inp.id)
+    .execute(&mut *tx)
+    .await?;
+
+    if inp.context_type == "Course" {
+        sqlx::query("UPDATE public.courses SET updated_at = $1 WHERE id = $2")
+            .bind(inp.now)
+            .bind(inp.context_id)
+            .execute(&mut *tx)
+            .await?;
+    } else if inp.context_type == "Group" {
+        sqlx::query("UPDATE public.groups SET updated_at = $1 WHERE id = $2")
+            .bind(inp.now)
+            .bind(inp.context_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    Ok(())
+}
