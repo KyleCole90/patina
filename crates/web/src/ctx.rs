@@ -31,6 +31,9 @@ pub struct Ctx {
     pub context_enrollment: Option<ContextEnrollment>,
     /// `X-Canvas-Test-Rcs-Host` (`stub_rcs_config`), only set in test mode.
     pub rcs_host: Option<String>,
+    /// A non-XHR GET (or HEAD): the only requests `set_page_view` writes a
+    /// page view for when no asset access is logged.
+    pub page_view_request: bool,
 }
 
 /// The request's clock. Real outside test mode.
@@ -272,6 +275,7 @@ impl Ctx {
             csrf,
             context_enrollment,
             rcs_host: test.rcs_host.map(str::to_string),
+            page_view_request: matches!(parts.method, Method::GET | Method::HEAD) && !is_xhr,
         })
     }
 }
