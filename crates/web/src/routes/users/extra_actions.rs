@@ -13,17 +13,20 @@
 //! - `GET /users/{user_id}/media_download` (`users#media_download` — 1 req)
 
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use canvas_core::yaml::{self, Value as YamlVal};
 use canvas_db::users_rows as db;
+use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::json;
 
 use super::{Outcome, Perm, parse_local_id, parse_user_param, require_user, unauthorized};
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Param};
+use crate::routes::auth::session_cookie::{SessionHash, SessionVal, clean_return_to};
 
 // ============================================================================
 // Route entrypoints
@@ -71,7 +74,11 @@ pub async fn masquerade_get(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve(app, req, move |call| masquerade_action(call, user_id, false)).await
+    let headers = req.headers().clone();
+    api::serve(app, req, move |call| {
+        masquerade_action(call, user_id, false, headers)
+    })
+    .await
 }
 
 pub async fn masquerade_post(
@@ -79,7 +86,11 @@ pub async fn masquerade_post(
     Path(user_id): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, move |call| masquerade_action(call, user_id, true)).await
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| {
+        masquerade_action(call, user_id, true, headers)
+    })
+    .await
 }
 
 pub async fn profile_show_self(State(app): State<AppState>, req: Request) -> Response {
@@ -477,30 +488,186 @@ async fn users_create_action(
 // GET / POST /users/:user_id/masquerade (`users#masquerade`)
 // ============================================================================
 
-async fn masquerade_action(call: Call, user_id_raw: String, is_post: bool) -> Outcome {
-    let me = super::require_session_user(&call).await?;
-    let target_id = parse_user_param(&user_id_raw, me)?;
+fn prefers_json(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|a| a.contains("application/json") && !a.contains("text/html"))
+}
+
+async fn masquerade_action(
+    call: Call,
+    user_id_raw: String,
+    is_post: bool,
+    headers: HeaderMap,
+) -> Outcome {
+    let Some(login) = &call.ctx.login else {
+        return Err(Fallback("non-api route unauthenticated"));
+    };
+    if !matches!(login.source, crate::Source::Session) {
+        return Err(Fallback("non-api route bearer token"));
+    }
+    if login.pseudonym.is_none()
+        && login
+            .real
+            .as_ref()
+            .and_then(|r| r.pseudonym.as_ref())
+            .is_none()
+    {
+        return Err(Fallback("require_user without a pseudonym"));
+    }
     let pool = call.ctx.app.db.default_pool();
+    if canvas_db::settings::get(pool, "enable_page_views")
+        .await?
+        .is_some_and(|v| v != "false")
+    {
+        return Err(Fallback("page views"));
+    }
+
+    let me = login.user.id;
+    let accept_json = prefers_json(&headers);
+
+    // `before_action :reject_student_view_student`
+    let (me_prefs, me_has_sv) = canvas_db::chrome_counts::fake_student_facts(pool, me).await?;
+    if me_has_sv && Settings::parse(me_prefs.as_deref()).truthy("fake_student") {
+        return Err(Fallback("student view student rejected"));
+    }
+
+    // `before_action :require_password_session`
+    let now_ts = call.ctx.clock.now().timestamp();
+    let mut sh = match call.ctx.app.cookie_key.as_ref() {
+        Some(key) => Some(SessionHash::from_headers(key, &headers, now_ts)),
+        None => None,
+    };
+    if let Some(ref s) = sh
+        && matches!(
+            s.get("used_remember_me_token"),
+            Some(v) if !matches!(v, SessionVal::Nil | SessionVal::Bool(false))
+        )
+    {
+        return Err(Fallback("require_password_session"));
+    }
+
+    let target_id = parse_user_param(&user_id_raw, me)?;
     if db::find_user(pool, target_id).await?.is_none() {
-        return Ok(call.error(ApiError::NotFound));
-    }
-    if target_id != me {
-        let root_id = call.ctx.domain_root_account.id;
-        let scope = GroupScope {
-            users: vec![UserId(me)],
-            accounts: vec![AccountId(root_id)],
-            ..GroupScope::default()
+        return if accept_json {
+            Ok(call.error(ApiError::NotFound))
+        } else {
+            Err(Fallback("masquerade user not found"))
         };
-        let mut perm = Perm::load(&call, &scope).await?;
-        let can_become = perm
-            .ask(|p| p.grants(p.account(AccountId(root_id)), Some(UserId(me)), "become_user"))
-            .await?;
-        if !can_become {
-            return Ok(unauthorized(&call));
-        }
     }
-    if is_post {
-        Err(Fallback("users#masquerade POST session mutation"))
+
+    // `@user.can_masquerade?(@real_current_user || @current_user, @domain_root_account)`
+    let masquerader_id = login.real.as_ref().map(|r| r.user.id).unwrap_or(me);
+    let can_masquerade = if target_id == masquerader_id {
+        true
+    } else {
+        let (t_prefs, t_has_sv) =
+            canvas_db::chrome_counts::fake_student_facts(pool, target_id).await?;
+        if t_has_sv && Settings::parse(t_prefs.as_deref()).truthy("fake_student") {
+            true
+        } else {
+            let root_id = call.ctx.domain_root_account.id;
+            let scope = GroupScope {
+                users: vec![UserId(masquerader_id)],
+                accounts: vec![AccountId(root_id)],
+                ..GroupScope::default()
+            };
+            let mut perm = Perm::load(&call, &scope).await?;
+            let can_become = perm
+                .ask(|p| {
+                    p.grants(
+                        p.account(AccountId(root_id)),
+                        Some(UserId(masquerader_id)),
+                        "become_user",
+                    )
+                })
+                .await?;
+            if !can_become {
+                false
+            } else {
+                let has_pseudonym = canvas_db::pseudonyms::sis_for(pool, target_id, root_id)
+                    .await?
+                    .is_some()
+                    || !db::active_pseudonyms_for_merge(pool, target_id)
+                        .await?
+                        .is_empty();
+                if !has_pseudonym {
+                    return Err(Fallback("masquerade target sis_pseudonym check"));
+                }
+                let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+                    .await?
+                    .map(|a| a.id);
+                let env = FlagEnv {
+                    pool,
+                    registry: &call.ctx.app.flags,
+                    site_admin_id,
+                    domain_root_account_id: Some(root_id),
+                    local: call.ctx.app.test_mode,
+                };
+                let root_target = Target::account(&env, root_id).await?;
+                if env
+                    .feature_enabled(&root_target, "course_admin_role_masquerade_permission_check")
+                    .await?
+                {
+                    return Err(Fallback("course_admin_role_masquerade_permission_check"));
+                }
+                if canvas_db::nav_tabs::user_has_account_users_in_root(
+                    pool,
+                    target_id,
+                    root_id,
+                    site_admin_id,
+                )
+                .await?
+                {
+                    return Err(Fallback("masquerade as account admin"));
+                }
+                true
+            }
+        }
+    };
+
+    if !can_masquerade {
+        return if accept_json {
+            Ok(unauthorized(&call))
+        } else {
+            Err(Fallback("users#masquerade unauthorized HTML"))
+        };
+    }
+
+    let stop_acting = call.params.get("stop_acting_as_user") == Some("true");
+    if is_post || stop_acting {
+        let Some(key) = call.ctx.app.cookie_key.as_ref() else {
+            return Err(Fallback("masquerade missing cookie key"));
+        };
+        let sh = sh
+            .as_mut()
+            .ok_or(Fallback("masquerade missing session hash"))?;
+        if login.real.as_ref().is_some_and(|r| r.user.id == target_id) {
+            sh.delete("become_user_id");
+            sh.delete("enrollment_uuid");
+        } else {
+            sh.set_str("become_user_id", &user_id_raw);
+        }
+        let return_url = sh.delete("masquerade_return_to").and_then(|v| v.as_str());
+        let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok());
+        let masquerade_needle = format!("/users/{target_id}/masquerade");
+        let referer_is_masquerade = referer.is_some_and(|r| r.contains(&masquerade_needle));
+        let dashboard_url = format!("{}/", call.origin);
+        let fallback_url = if referer_is_masquerade {
+            dashboard_url.as_str()
+        } else {
+            referer.unwrap_or(dashboard_url.as_str())
+        };
+        let dest = return_url
+            .as_deref()
+            .and_then(|u| clean_return_to(u, &call.origin))
+            .or_else(|| clean_return_to(fallback_url, &call.origin))
+            .unwrap_or(dashboard_url);
+        let mut res = crate::redirect::found(&dest);
+        let set_cookie = sh.to_set_cookie(key, now_ts);
+        res.headers_mut().append(header::SET_COOKIE, set_cookie);
+        Ok(res)
     } else {
         Err(Fallback("users#masquerade GET bare layout"))
     }
