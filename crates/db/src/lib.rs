@@ -32,6 +32,7 @@ pub mod graphql_inbox_outcomes;
 pub mod graphql_dashboard;
 pub mod graphql_discussions;
 pub mod graphql_grading;
+pub mod graphql_wave6;
 pub mod groups_collab_store;
 pub mod inbox_store;
 pub mod modules_rows;
