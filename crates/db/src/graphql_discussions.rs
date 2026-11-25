@@ -199,6 +199,7 @@ pub struct AttachmentFullRow {
     pub uuid: Option<String>,
     pub context_id: i64,
     pub context_type: String,
+    pub folder_id: Option<i64>,
     pub locked: bool,
     pub lock_at: Option<NaiveDateTime>,
     pub unlock_at: Option<NaiveDateTime>,
@@ -312,10 +313,25 @@ pub struct AssignmentOverrideFullRow {
     pub set_id: Option<i64>,
     pub title: Option<String>,
     pub due_at: Option<NaiveDateTime>,
+    pub due_at_overridden: bool,
     pub unlock_at: Option<NaiveDateTime>,
+    pub unlock_at_overridden: bool,
     pub lock_at: Option<NaiveDateTime>,
+    pub lock_at_overridden: bool,
     pub unassign_item: bool,
     pub context_module_id: Option<i64>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct TopicModuleTagLockRow {
+    pub module_id: i64,
+    pub module_name: Option<String>,
+    pub context_type: String,
+    pub context_id: i64,
+    pub workflow_state: String,
+    pub unlock_at: Option<NaiveDateTime>,
+    pub prerequisites: Option<String>,
+    pub require_sequential_progress: Option<bool>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -1228,6 +1244,7 @@ pub async fn attachments_by_ids(
         "SELECT id, display_name, filename, uuid, \
                 COALESCE(context_id, 0) AS context_id, \
                 COALESCE(context_type, '') AS context_type, \
+                folder_id, \
                 COALESCE(locked, false) AS locked, \
                 lock_at, unlock_at, \
                 COALESCE(could_be_locked, false) AS could_be_locked, \
@@ -1317,7 +1334,10 @@ pub async fn active_overrides_for_assignments(
     }
     sqlx::query_as(
         "SELECT id, assignment_id, discussion_topic_id, set_type, set_id, title, \
-                due_at, unlock_at, lock_at, unassign_item, context_module_id \
+                due_at, COALESCE(due_at_overridden, false) AS due_at_overridden, \
+                unlock_at, COALESCE(unlock_at_overridden, false) AS unlock_at_overridden, \
+                lock_at, COALESCE(lock_at_overridden, false) AS lock_at_overridden, \
+                unassign_item, context_module_id \
          FROM public.assignment_overrides \
          WHERE assignment_id = ANY($1) AND workflow_state = 'active' \
          ORDER BY id ASC",
@@ -1333,10 +1353,106 @@ pub async fn active_overrides_for_topic(
 ) -> Result<Vec<AssignmentOverrideFullRow>, sqlx::Error> {
     sqlx::query_as(
         "SELECT id, assignment_id, discussion_topic_id, set_type, set_id, title, \
-                due_at, unlock_at, lock_at, unassign_item, context_module_id \
+                due_at, COALESCE(due_at_overridden, false) AS due_at_overridden, \
+                unlock_at, COALESCE(unlock_at_overridden, false) AS unlock_at_overridden, \
+                lock_at, COALESCE(lock_at_overridden, false) AS lock_at_overridden, \
+                unassign_item, context_module_id \
          FROM public.assignment_overrides \
          WHERE discussion_topic_id = $1 AND workflow_state = 'active' \
          ORDER BY id ASC",
+    )
+    .bind(topic_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn active_overrides_for_modules(
+    pool: &PgPool,
+    module_ids: &[i64],
+) -> Result<Vec<AssignmentOverrideFullRow>, sqlx::Error> {
+    if module_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_id, discussion_topic_id, set_type, set_id, title, \
+                due_at, COALESCE(due_at_overridden, false) AS due_at_overridden, \
+                unlock_at, COALESCE(unlock_at_overridden, false) AS unlock_at_overridden, \
+                lock_at, COALESCE(lock_at_overridden, false) AS lock_at_overridden, \
+                unassign_item, context_module_id \
+         FROM public.assignment_overrides \
+         WHERE context_module_id = ANY($1) AND workflow_state = 'active' \
+         ORDER BY id ASC",
+    )
+    .bind(module_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn folder_is_locked(
+    pool: &PgPool,
+    folder_id: i64,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    let row: (bool,) = sqlx::query_as(
+        "WITH RECURSIVE anc AS ( \
+           SELECT id, parent_folder_id, locked, lock_at, unlock_at \
+           FROM public.folders WHERE id = $1 \
+           UNION ALL \
+           SELECT f.id, f.parent_folder_id, f.locked, f.lock_at, f.unlock_at \
+           FROM public.folders f \
+           INNER JOIN anc a ON f.id = a.parent_folder_id \
+         ) \
+         SELECT EXISTS( \
+           SELECT 1 FROM anc \
+           WHERE COALESCE(locked, false) \
+              OR (lock_at IS NOT NULL AND lock_at < $2) \
+              OR (unlock_at IS NOT NULL AND unlock_at > $2) \
+         )",
+    )
+    .bind(folder_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0)
+}
+
+pub async fn attachment_has_active_module_tags(
+    pool: &PgPool,
+    attachment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let row: (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.content_tags ct \
+           INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+           WHERE ct.content_type = 'Attachment' \
+             AND ct.content_id = $1 \
+             AND ct.tag_type = 'context_module' \
+             AND ct.workflow_state <> 'deleted' \
+             AND cm.workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(attachment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0)
+}
+
+pub async fn topic_module_tags_for_lock(
+    pool: &PgPool,
+    topic_id: i64,
+) -> Result<Vec<TopicModuleTagLockRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT cm.id AS module_id, cm.name AS module_name, \
+                cm.context_type, cm.context_id, cm.workflow_state, \
+                cm.unlock_at, cm.prerequisites, cm.require_sequential_progress \
+         FROM public.content_tags ct \
+         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+         WHERE ct.content_type = 'DiscussionTopic' \
+           AND ct.content_id = $1 \
+           AND ct.tag_type = 'context_module' \
+           AND ct.workflow_state <> 'deleted' \
+           AND cm.workflow_state <> 'deleted' \
+         ORDER BY ct.id ASC",
     )
     .bind(topic_id)
     .fetch_all(pool)

@@ -5,6 +5,7 @@
 //! 4. `GetDiscussionEntryAllRootEntriesQuery` (28 cp4 reqs — plain & Apollo)
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use chrono::{DateTime, NaiveDateTime};
 use serde_json::{Map, Value, json};
@@ -15,10 +16,12 @@ use canvas_policy::coursework_facts::{self, CourseworkScope, GroupContext, Topic
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::locked_for::{ContextModuleLock, LockInfo, datetime_string_event};
 
 use crate::api::Fallback;
 use crate::policy_flags::PolicyFlags;
 
+use super::doc::doc_hash;
 use super::helpers::{
     DEFAULT_MAX_PAGE_SIZE, data_response, encode_relay_id, iso8601_utc, opt_iso8601_utc,
     paginate_connection, var_bool, var_i64, var_id, var_str,
@@ -67,9 +70,150 @@ const PREFERRED_LANGUAGES: &[(&str, &str)] = &[
     ("sv", "SV"),
 ];
 
+const PREFERRED_LANGUAGES_DESC: &[(&str, &str, &str)] = &[
+    ("ca", "CA", "Catalan"),
+    ("zh-Hans", "ZH_HANS", "Chinese (Simplified)"),
+    ("nl", "NL", "Dutch"),
+    ("en", "EN", "English"),
+    ("fr", "FR", "French"),
+    ("de", "DE", "German"),
+    ("pt-BR", "PT_BR", "Portuguese (Brazil)"),
+    ("ru", "RU", "Russian"),
+    ("es", "ES", "Spanish"),
+    ("sv", "SV", "Swedish"),
+];
+
+const DOC_GET_STUDENT_ENTRIES_PLAIN: &str = r#"
+  query GetStudentEntriesDiscussionQuery(
+    $discussionID: ID!
+    $perPage: Int!
+    $discussionPageAmount: Int!
+    $userSearchId: String
+    $cursor: String
+  ) {
+    legacyNode(_id: $discussionID, type: Discussion) {
+      ... on Discussion {
+        discussionEntriesConnection(userSearchId: $userSearchId, first: $perPage, after: $cursor) {
+          nodes {
+            _id
+            rootEntryId
+            rootEntryPageNumber(perPage: $discussionPageAmount)
+          }
+          pageInfo {
+            endCursor
+            hasNextPage
+            hasPreviousPage
+            startCursor
+          }
+        }
+      }
+    }
+  }
+"#;
+
+const DOC_GET_STUDENT_ENTRIES_APOLLO: &str = r#"
+  query GetStudentEntriesDiscussionQuery(
+    $discussionID: ID!
+    $perPage: Int!
+    $discussionPageAmount: Int!
+    $userSearchId: String
+    $cursor: String
+  ) {
+    legacyNode(_id: $discussionID, type: Discussion) {
+      ... on Discussion {
+        discussionEntriesConnection(userSearchId: $userSearchId, first: $perPage, after: $cursor) {
+          nodes {
+            _id
+            rootEntryId
+            rootEntryPageNumber(perPage: $discussionPageAmount)
+            __typename
+          }
+          pageInfo {
+            endCursor
+            hasNextPage
+            hasPreviousPage
+            startCursor
+            __typename
+          }
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+  }
+"#;
+
+const DOC_GET_PREFERRED_LANG_PLAIN: &str = r#"
+  query GetPreferredLanguage($discussionTopicId: ID!) {
+    legacyNode(_id: $discussionTopicId, type: Discussion) {
+      ... on Discussion {
+        id
+        _id
+        participant {
+          id
+          preferredLanguage
+        }
+      }
+    }
+    __type(name: "PreferredLanguageType") {
+      name
+      enumValues {
+        name
+        description
+      }
+    }
+  }
+"#;
+
+const DOC_GET_PREFERRED_LANG_APOLLO: &str = r#"
+  query GetPreferredLanguage($discussionTopicId: ID!) {
+    legacyNode(_id: $discussionTopicId, type: Discussion) {
+      ... on Discussion {
+        id
+        _id
+        participant {
+          id
+          preferredLanguage
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __type(name: "PreferredLanguageType") {
+      name
+      enumValues {
+        name
+        description
+        __typename
+      }
+      __typename
+    }
+  }
+"#;
+
+struct Wave6ReadHashes {
+    student_entries_plain: String,
+    student_entries_apollo: String,
+    preferred_lang_plain: String,
+    preferred_lang_apollo: String,
+}
+
+fn wave6_read_hashes() -> &'static Wave6ReadHashes {
+    static H: OnceLock<Wave6ReadHashes> = OnceLock::new();
+    H.get_or_init(|| Wave6ReadHashes {
+        student_entries_plain: doc_hash(DOC_GET_STUDENT_ENTRIES_PLAIN),
+        student_entries_apollo: doc_hash(DOC_GET_STUDENT_ENTRIES_APOLLO),
+        preferred_lang_plain: doc_hash(DOC_GET_PREFERRED_LANG_PLAIN),
+        preferred_lang_apollo: doc_hash(DOC_GET_PREFERRED_LANG_APOLLO),
+    })
+}
+
 pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
     let op = req.op_name.as_str();
     let h = req.doc_hash.as_str();
+    let w6 = wave6_read_hashes();
 
     if op.is_empty() || op == "GetDiscussionQuery" {
         match h {
@@ -122,6 +266,24 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 return Some(get_discussion_entry_all_root_entries(req, true).await);
             }
             _ => {}
+        }
+    }
+
+    if op.is_empty() || op == "GetStudentEntriesDiscussionQuery" {
+        if h == w6.student_entries_plain {
+            return Some(get_student_entries_discussion(req, false).await);
+        }
+        if h == w6.student_entries_apollo {
+            return Some(get_student_entries_discussion(req, true).await);
+        }
+    }
+
+    if op.is_empty() || op == "GetPreferredLanguage" {
+        if h == w6.preferred_lang_plain {
+            return Some(get_preferred_language(req, false).await);
+        }
+        if h == w6.preferred_lang_apollo {
+            return Some(get_preferred_language(req, true).await);
         }
     }
 
@@ -305,14 +467,79 @@ fn serialize_anonymous_author(
     Value::Object(m)
 }
 
-fn build_file_url(
+struct AttachmentAdminRights {
+    course_admin: bool,
+    group_admin: bool,
+    user_id: i64,
+}
+
+async fn compute_attachment_blocked(
+    pool: &canvas_db::PgPool,
     att: &ddb::AttachmentFullRow,
+    ctx: &ResolvedContext,
+    rights: &AttachmentAdminRights,
+    now: NaiveDateTime,
+) -> Result<bool, Fallback> {
+    let (is_admin, known_ctx) = match att.context_type.as_str() {
+        "Course" if ctx.course.as_ref().is_some_and(|c| c.id == att.context_id) => {
+            (rights.course_admin, true)
+        }
+        "Group" if ctx.group.as_ref().is_some_and(|g| g.id == att.context_id) => {
+            (rights.group_admin, true)
+        }
+        "User" if att.context_id == rights.user_id => (true, true),
+        _ => (false, false),
+    };
+    if is_admin {
+        return Ok(false);
+    }
+    if !known_ctx {
+        if att.locked
+            || att.lock_at.is_some()
+            || att.unlock_at.is_some()
+            || att.could_be_locked
+            || att.folder_id.is_some()
+        {
+            return Err(Fallback("graphql: discussion locked attachment"));
+        }
+        return Ok(false);
+    }
+    if att.locked {
+        return Ok(true);
+    }
+    if let Some(fid) = att.folder_id {
+        if ddb::folder_is_locked(pool, fid, now)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+        {
+            return Ok(true);
+        }
+    }
+    if att.unlock_at.is_some_and(|u| u > now) {
+        return Ok(true);
+    }
+    if att.lock_at.is_some_and(|l| l < now) {
+        return Ok(true);
+    }
+    if att.could_be_locked
+        && ddb::attachment_has_active_module_tags(pool, att.id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+    {
+        return Err(Fallback("graphql: discussion module-locked attachment"));
+    }
+    Ok(false)
+}
+
+fn build_file_url_value(
+    att: &ddb::AttachmentFullRow,
+    blocked: bool,
     origin: &str,
     include_verifier: bool,
     location: Option<&str>,
-) -> Result<String, Fallback> {
-    if att.locked || att.lock_at.is_some() || att.unlock_at.is_some() || att.could_be_locked {
-        return Err(Fallback("graphql: discussion locked attachment"));
+) -> Value {
+    if blocked {
+        return Value::Null;
     }
     let path = format!("/files/{}/download", att.id);
     let mut params: Vec<(&str, String)> = vec![("download_frd", "1".to_string())];
@@ -331,17 +558,18 @@ fn build_file_url(
         .map(|(k, v)| format!("{k}={v}"))
         .collect::<Vec<_>>()
         .join("&");
-    Ok(format!("{origin}{path}?{qs}"))
+    Value::String(format!("{origin}{path}?{qs}"))
 }
 
 fn serialize_post_attachment(
     att: &ddb::AttachmentFullRow,
+    blocked: bool,
     origin: &str,
     include_verifier: bool,
     location: Option<&str>,
     with_typename: bool,
-) -> Result<Value, Fallback> {
-    let url = build_file_url(att, origin, include_verifier, location)?;
+) -> Value {
+    let url = build_file_url_value(att, blocked, origin, include_verifier, location);
     let mut m = Map::new();
     m.insert("id".into(), Value::String(encode_relay_id("File", att.id)));
     m.insert("_id".into(), Value::String(att.id.to_string()));
@@ -351,9 +579,9 @@ fn serialize_post_attachment(
             .as_ref()
             .map_or(Value::Null, |s| Value::String(s.clone())),
     );
-    m.insert("url".into(), Value::String(url));
+    m.insert("url".into(), url);
     add_typename(&mut m, with_typename, "File");
-    Ok(Value::Object(m))
+    Value::Object(m)
 }
 
 struct ResolvedContext {
@@ -446,60 +674,295 @@ async fn check_utc_timezones(
     Ok(())
 }
 
-/// Checks if a topic might be locked for `user_id` (`DiscussionTopic#locked_for?(user, check_policies: true)`).
-/// Returns `Ok(false)` when definitely unlocked, or `Err(Fallback(...))` if locked/uncertain.
-async fn ensure_topic_not_locked_for_user(
+fn module_has_no_prereqs(prereqs: Option<&str>) -> bool {
+    match prereqs.map(str::trim) {
+        None | Some("") | Some("[]") | Some("--- []") => true,
+        _ => false,
+    }
+}
+
+/// Evaluates `DiscussionTopic#low_level_locked_for?(user, check_policies: true)` for
+/// English / UTC courses. Falls back only when non-admin availability overrides or
+/// module prerequisite/sequential-progression locks apply.
+async fn compute_topic_lock_info(
     pool: &canvas_db::PgPool,
     topic: &ddb::DiscussionTopicFullRow,
+    root_topic: Option<&ddb::DiscussionTopicFullRow>,
     assignment: Option<&ddb::DiscussionAssignmentRow>,
+    course_paces_enabled: bool,
     can_read_as_admin: bool,
     now: NaiveDateTime,
-) -> Result<(), Fallback> {
+) -> Result<Option<LockInfo>, Fallback> {
     if can_read_as_admin {
-        return Ok(());
+        return Ok(None);
     }
-    if topic.locked || topic.could_be_locked {
-        return Err(Fallback("graphql: GetDiscussionQuery locked topic"));
-    }
-    if let Some(lock_at) = topic.lock_at {
-        if lock_at <= now {
-            return Err(Fallback("graphql: GetDiscussionQuery locked topic"));
-        }
-    }
-    if let Some(unlock_at) = topic.effective_delayed_post_at() {
-        if unlock_at > now {
-            return Err(Fallback("graphql: GetDiscussionQuery locked topic"));
-        }
-    }
-    if let Some(asgn) = assignment {
-        if asgn.could_be_locked {
-            return Err(Fallback("graphql: GetDiscussionQuery locked topic"));
-        }
-        if let Some(lock_at) = asgn.lock_at {
-            if lock_at <= now {
-                return Err(Fallback("graphql: GetDiscussionQuery locked topic"));
-            }
-        }
-        if let Some(unlock_at) = asgn.unlock_at {
-            if unlock_at > now {
-                return Err(Fallback("graphql: GetDiscussionQuery locked topic"));
-            }
-        }
+
+    let (unlock_at, lock_at) = if let Some(asgn) = assignment {
         let ovs = ddb::active_overrides_for_assignments(pool, &[asgn.id])
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
-        if ovs.iter().any(|o| o.lock_at.is_some() || o.unlock_at.is_some()) {
-            return Err(Fallback("graphql: GetDiscussionQuery locked topic"));
+        if ovs
+            .iter()
+            .any(|o| o.unlock_at_overridden || o.lock_at_overridden)
+        {
+            return Err(Fallback(
+                "graphql: GetDiscussionQuery student lock override",
+            ));
         }
+        (asgn.unlock_at, asgn.lock_at)
     } else {
         let ovs = ddb::active_overrides_for_topic(pool, topic.id)
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
-        if ovs.iter().any(|o| o.lock_at.is_some() || o.unlock_at.is_some()) {
-            return Err(Fallback("graphql: GetDiscussionQuery locked topic"));
+        if ovs
+            .iter()
+            .any(|o| o.unlock_at_overridden || o.lock_at_overridden)
+        {
+            return Err(Fallback(
+                "graphql: GetDiscussionQuery student lock override",
+            ));
+        }
+        (topic.effective_delayed_post_at(), topic.lock_at)
+    };
+
+    let asset_string = format!("discussion_topic_{}", topic.id);
+    if !course_paces_enabled && unlock_at.is_some_and(|u| u > now) {
+        return Ok(Some(LockInfo {
+            asset_string,
+            unlock_at,
+            lock_at: None,
+            can_view: None,
+            context_module: None,
+            manually_locked: None,
+            missing_permission: None,
+        }));
+    }
+    if !course_paces_enabled && lock_at.is_some_and(|l| l < now) {
+        return Ok(Some(LockInfo {
+            asset_string,
+            unlock_at: None,
+            lock_at,
+            can_view: Some(true),
+            context_module: None,
+            manually_locked: None,
+            missing_permission: None,
+        }));
+    }
+    if topic.could_be_locked {
+        let tags = ddb::topic_module_tags_for_lock(pool, topic.id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        if !tags.is_empty() {
+            // `locked_by_module_item?` only locks if ALL tags are locked.
+            let any_definitely_unlocked = tags.iter().any(|t| {
+                t.workflow_state != "unpublished"
+                    && t.unlock_at.is_none_or(|u| u <= now)
+                    && module_has_no_prereqs(t.prerequisites.as_deref())
+                    && !t.require_sequential_progress.unwrap_or(false)
+            });
+            if !any_definitely_unlocked {
+                let all_unpublished = tags.iter().all(|t| t.workflow_state == "unpublished");
+                let all_time_locked = tags.iter().all(|t| {
+                    t.workflow_state != "unpublished" && t.unlock_at.is_some_and(|u| u > now)
+                });
+                if all_unpublished || all_time_locked {
+                    let first = &tags[0];
+                    return Ok(Some(LockInfo {
+                        asset_string,
+                        unlock_at: None,
+                        lock_at: None,
+                        can_view: None,
+                        context_module: Some(ContextModuleLock {
+                            id: first.module_id,
+                            name: first.module_name.clone(),
+                            context_type: first.context_type.clone(),
+                            context_id: first.context_id,
+                            workflow_state: first.workflow_state.clone(),
+                            unlock_at: first.unlock_at,
+                        }),
+                        manually_locked: None,
+                        missing_permission: None,
+                    }));
+                }
+                return Err(Fallback("graphql: GetDiscussionQuery module-locked topic"));
+            }
         }
     }
-    Ok(())
+    if topic.locked {
+        return Ok(Some(LockInfo {
+            asset_string,
+            unlock_at: None,
+            lock_at: None,
+            can_view: Some(true),
+            context_module: None,
+            manually_locked: None,
+            missing_permission: None,
+        }));
+    }
+    if let Some(rt) = root_topic {
+        return Box::pin(compute_topic_lock_info(
+            pool,
+            rt,
+            None,
+            None,
+            course_paces_enabled,
+            can_read_as_admin,
+            now,
+        ))
+        .await;
+    }
+    Ok(None)
+}
+
+fn html_escape_lock(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `Canvas::LockExplanation#lock_explanation(locked_info, "topic", object.context, { only_path: true, include_js: false })`
+fn format_topic_lock_explanation(
+    info: &LockInfo,
+    course_id: Option<i64>,
+    now: NaiveDateTime,
+) -> String {
+    if let Some(lock_at) = info.lock_at {
+        let at = datetime_string_event(lock_at, now);
+        return format!("This topic was locked {at}.");
+    }
+    if let Some(unlock_at) = info.unlock_at {
+        let date = datetime_string_event(unlock_at, now);
+        return format!("This topic is locked until {date}.");
+    }
+    if let Some(cm) = &info.context_module {
+        let name = cm.name.as_deref().unwrap_or("");
+        let mut html = if cm.workflow_state == "unpublished" {
+            "This topic is part of an unpublished module and is not available yet.".to_string()
+        } else if let Some(u) = cm.unlock_at.filter(|u| *u > now) {
+            let unlock_time = datetime_string_event(u, now);
+            let esc_name = html_escape_lock(name);
+            format!(
+                "This topic is part of the module <b>{esc_name}</b>, which is locked until {unlock_time}."
+            )
+        } else {
+            let esc_name = html_escape_lock(name);
+            format!(
+                "This topic is part of the module <b>{esc_name}</b> and hasn't been unlocked yet."
+            )
+        };
+        if let Some(cid) = course_id {
+            if cm.workflow_state != "unpublished" {
+                let modules_path = format!("/courses/{cid}/modules#module_{}", cm.id);
+                let prereq_path = format!(
+                    "/courses/{cid}/modules/{}/prerequisites/{}",
+                    cm.id, info.asset_string
+                );
+                html.push_str("<br>");
+                html.push_str("<div class=\"spinner\"></div>");
+                html.push_str(&format!(
+                    "<a  class='module_prerequisites_fallback' href='{modules_path}'>Visit the course modules page for information on how to unlock this content.</a>"
+                ));
+                html.push_str(&format!(
+                    "<a x-canvaslms-trusted-url=\"{prereq_path}\" style=\"display: none;\" id=\"module_prerequisites_lookup_link\">&nbsp;</a>"
+                ));
+            }
+        }
+        return html;
+    }
+    "This topic is closed for comments.".to_string()
+}
+
+/// Computes `AssignmentOverrideApplicator.overridden_due_at(cp, overrides, user)` for a checkpoint
+/// (`SubAssignment`) when `overrides` are active overrides applicable to the viewer.
+fn compute_checkpoint_overridden_due_at(
+    cp: &ddb::DiscussionAssignmentRow,
+    overrides: &[ddb::AssignmentOverrideFullRow],
+) -> Option<NaiveDateTime> {
+    if overrides.is_empty() {
+        return cp.due_at;
+    }
+    let all_module = overrides.iter().all(|o| o.context_module_id.is_some());
+    let due_ovs: Vec<&ddb::AssignmentOverrideFullRow> = if all_module {
+        overrides.iter().collect()
+    } else {
+        overrides.iter().filter(|o| o.due_at_overridden).collect()
+    };
+    if due_ovs.is_empty() {
+        return cp.due_at;
+    }
+    // `select_override(due_ovs, :due_at, :max, user, cp)`
+    let selected = if let Some(adhoc) = due_ovs.iter().find(|o| o.set_type == "ADHOC") {
+        *adhoc
+    } else if let Some(nil_ov) = due_ovs.iter().find(|o| o.due_at.is_none()) {
+        *nil_ov
+    } else {
+        *due_ovs.iter().max_by_key(|o| o.due_at).unwrap()
+    };
+    if selected.unassign_item {
+        cp.due_at
+    } else {
+        selected.due_at
+    }
+}
+
+/// `Course#conditional_release?`: an inherited course setting. Account
+/// values (and locks) aren't modeled, so `None` hands the request to Rails.
+fn course_conditional_release(
+    facts: &canvas_policy::facts::Facts,
+    course_id: Option<i64>,
+) -> Option<bool> {
+    let Some(cid) = course_id else {
+        return Some(false);
+    };
+    if facts
+        .accounts
+        .values()
+        .any(|a| a.settings.get("conditional_release").is_some())
+    {
+        return None;
+    }
+    Some(
+        facts
+            .courses
+            .get(&CourseId(cid))
+            .is_some_and(|c| c.settings.truthy("conditional_release")),
+    )
+}
+
+/// Orders active overrides like `AssignmentOverrideApplicator.overrides_for_assignment_and_user`
+/// for admins: non-ADHOC first, then ADHOC (filtering `Noop` unless conditional release is enabled).
+fn merge_admin_overrides(
+    direct: &[ddb::AssignmentOverrideFullRow],
+    module_ovs: &[ddb::AssignmentOverrideFullRow],
+    conditional_release_enabled: bool,
+) -> Vec<ddb::AssignmentOverrideFullRow> {
+    let mut non_adhoc = Vec::new();
+    let mut adhoc = Vec::new();
+    let mut seen = HashSet::new();
+    for o in direct.iter().chain(module_ovs.iter()) {
+        if o.id > 0 && !seen.insert(o.id) {
+            continue;
+        }
+        if !conditional_release_enabled && o.set_type == "Noop" {
+            continue;
+        }
+        if o.set_type == "ADHOC" {
+            adhoc.push(o.clone());
+        } else {
+            non_adhoc.push(o.clone());
+        }
+    }
+    non_adhoc.extend(adhoc);
+    non_adhoc
 }
 
 /// Evaluates `DiscussionTopic#initial_post_required?(user, session)`.
@@ -620,18 +1083,20 @@ fn serialize_discussion_permissions(
                     || p.inherited_setting(c.account, "lock_all_announcements", false)
                         .0
             }
-            TopicContext::Group(gid) => match facts.coursework.groups.get(&gid).map(|g| g.context) {
-                Some(GroupContext::Course(cid)) => {
-                    let c = &facts.courses[&cid];
-                    c.settings.truthy("lock_all_announcements")
-                        || p.inherited_setting(c.account, "lock_all_announcements", false)
-                            .0
+            TopicContext::Group(gid) => {
+                match facts.coursework.groups.get(&gid).map(|g| g.context) {
+                    Some(GroupContext::Course(cid)) => {
+                        let c = &facts.courses[&cid];
+                        c.settings.truthy("lock_all_announcements")
+                            || p.inherited_setting(c.account, "lock_all_announcements", false)
+                                .0
+                    }
+                    Some(GroupContext::Account(aid)) => {
+                        p.inherited_setting(aid, "lock_all_announcements", false).0
+                    }
+                    _ => false,
                 }
-                Some(GroupContext::Account(aid)) => {
-                    p.inherited_setting(aid, "lock_all_announcements", false).0
-                }
-                _ => false,
-            },
+            }
             TopicContext::Other => false,
         }
     };
@@ -704,7 +1169,10 @@ fn serialize_discussion_permissions(
     m.insert("rate".into(), Value::Bool(can_dt("rate")));
     m.insert("read".into(), Value::Bool(can_dt("read")));
     m.insert("readAsAdmin".into(), Value::Bool(can_dt("read_as_admin")));
-    m.insert("viewGroupPages".into(), Value::Bool(can_ctx("view_group_pages")));
+    m.insert(
+        "viewGroupPages".into(),
+        Value::Bool(can_ctx("view_group_pages")),
+    );
     m.insert(
         "manageCourseContentAdd".into(),
         Value::Bool(can_ctx("manage_course_content_add")),
@@ -730,9 +1198,15 @@ fn serialize_discussion_permissions(
     m.insert("addRubric".into(), Value::Bool(add_rubric));
     m.insert("openForComments".into(), Value::Bool(open_for_comments));
     m.insert("closeForComments".into(), Value::Bool(close_for_comments));
-    m.insert("copyAndSendTo".into(), Value::Bool(can_ctx("read_as_admin")));
+    m.insert(
+        "copyAndSendTo".into(),
+        Value::Bool(can_ctx("read_as_admin")),
+    );
     m.insert("moderateForum".into(), Value::Bool(can_moderate));
-    m.insert("manageAssignTo".into(), Value::Bool(can_dt("manage_assign_to")));
+    m.insert(
+        "manageAssignTo".into(),
+        Value::Bool(can_dt("manage_assign_to")),
+    );
     add_typename(&mut m, with_typename, "DiscussionPermissions");
     Value::Object(m)
 }
@@ -746,6 +1220,7 @@ struct EntrySerializerContext {
     built_in_roles: HashMap<i64, Vec<String>>,
     all_roles: HashMap<i64, Vec<String>>,
     attachments: HashMap<i64, ddb::AttachmentFullRow>,
+    attachment_blocked: HashMap<i64, bool>,
     entry_participants: HashMap<i64, ddb::EntryParticipantFullRow>,
     subentries_counts: HashMap<i64, i64>,
     root_counts: HashMap<i64, (i64, i64)>,
@@ -757,6 +1232,7 @@ struct EntrySerializerContext {
     topic_is_threaded: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn load_entry_serializer_context(
     pool: &canvas_db::PgPool,
     topic: &ddb::DiscussionTopicFullRow,
@@ -766,6 +1242,8 @@ async fn load_entry_serializer_context(
     extra_attachment_ids: &[i64],
     user_id: i64,
     viewer_is_instructor_or_admin: bool,
+    att_rights: &AttachmentAdminRights,
+    now: NaiveDateTime,
 ) -> Result<EntrySerializerContext, Fallback> {
     let mut entry_ids: Vec<i64> = Vec::with_capacity(entries.len());
     let mut root_ids: Vec<i64> = Vec::new();
@@ -833,6 +1311,11 @@ async fn load_entry_serializer_context(
     let attachments = ddb::attachments_by_ids(pool, &all_att_ids)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
+    let mut attachment_blocked = HashMap::with_capacity(attachments.len());
+    for (aid, att) in &attachments {
+        let blocked = compute_attachment_blocked(pool, att, ctx, att_rights, now).await?;
+        attachment_blocked.insert(*aid, blocked);
+    }
     let entry_participants = ddb::entry_participants_for_user(pool, &entry_ids, user_id)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
@@ -898,6 +1381,7 @@ async fn load_entry_serializer_context(
         built_in_roles,
         all_roles,
         attachments,
+        attachment_blocked,
         entry_participants,
         subentries_counts,
         root_counts,
@@ -990,7 +1474,8 @@ fn serialize_discussion_entry(
 
     let attachment_val = match entry.attachment_id.and_then(|aid| ec.attachments.get(&aid)) {
         Some(att) => {
-            serialize_post_attachment(att, origin, include_verifier, None, with_typename)?
+            let blocked = ec.attachment_blocked.get(&att.id).copied().unwrap_or(false);
+            serialize_post_attachment(att, blocked, origin, include_verifier, None, with_typename)
         }
         None => Value::Null,
     };
@@ -1073,21 +1558,19 @@ fn serialize_discussion_entry(
             let q_msg = safe_entry_message(qe)?;
             let short_user = |u_id: Option<i64>, is_author: bool| -> Value {
                 match u_id {
-                    Some(id) if show_author_user(id, qe.is_anonymous_author, is_author) => {
-                        match ec.users.get(&id) {
-                            Some(u) => {
-                                let mut um = Map::new();
-                                um.insert("shortName".into(), user_short_name(u));
-                                um.insert(
-                                    "id".into(),
-                                    Value::String(encode_relay_id("User", u.id)),
-                                );
-                                add_typename(&mut um, with_typename, "User");
-                                Value::Object(um)
-                            }
-                            None => Value::Null,
+                    Some(id) if show_author_user(id, qe.is_anonymous_author, is_author) => match ec
+                        .users
+                        .get(&id)
+                    {
+                        Some(u) => {
+                            let mut um = Map::new();
+                            um.insert("shortName".into(), user_short_name(u));
+                            um.insert("id".into(), Value::String(encode_relay_id("User", u.id)));
+                            add_typename(&mut um, with_typename, "User");
+                            Value::Object(um)
                         }
-                    }
+                        None => Value::Null,
+                    },
                     _ => Value::Null,
                 }
             };
@@ -1119,7 +1602,10 @@ fn serialize_discussion_entry(
             };
             let mut qm = Map::new();
             qm.insert("_id".into(), Value::String(qe.id.to_string()));
-            qm.insert("createdAt".into(), Value::String(iso8601_utc(qe.created_at)));
+            qm.insert(
+                "createdAt".into(),
+                Value::String(iso8601_utc(qe.created_at)),
+            );
             qm.insert("message".into(), q_msg);
             qm.insert("author".into(), short_user(qe.user_id, true));
             qm.insert("anonymousAuthor".into(), q_anon);
@@ -1135,42 +1621,45 @@ fn serialize_discussion_entry(
     };
 
     // `discussionEntryVersions`
-    let versions_val = if !entry.deleted()
-        && (viewer_is_instructor_or_admin || entry.user_id == Some(uid.0))
-    {
-        let arr: Vec<Value> = ec
-            .versions
-            .get(&entry.id)
-            .map(|vs| {
-                vs.iter()
-                    .map(|v| {
-                        let mut vm = Map::new();
-                        vm.insert("_id".into(), Value::String(v.id.to_string()));
-                        vm.insert(
-                            "id".into(),
-                            Value::String(encode_relay_id("DiscussionEntryVersion", v.id)),
-                        );
-                        vm.insert("version".into(), json!(v.version.unwrap_or(0)));
-                        vm.insert(
-                            "message".into(),
-                            Value::String(v.message.clone().unwrap_or_default()),
-                        );
-                        vm.insert("updatedAt".into(), Value::String(iso8601_utc(v.updated_at)));
-                        vm.insert("createdAt".into(), Value::String(iso8601_utc(v.created_at)));
-                        add_typename(&mut vm, with_typename, "DiscussionEntryVersion");
-                        Value::Object(vm)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        Value::Array(arr)
-    } else {
-        Value::Null
-    };
+    let versions_val =
+        if !entry.deleted() && (viewer_is_instructor_or_admin || entry.user_id == Some(uid.0)) {
+            let arr: Vec<Value> = ec
+                .versions
+                .get(&entry.id)
+                .map(|vs| {
+                    vs.iter()
+                        .map(|v| {
+                            let mut vm = Map::new();
+                            vm.insert("_id".into(), Value::String(v.id.to_string()));
+                            vm.insert(
+                                "id".into(),
+                                Value::String(encode_relay_id("DiscussionEntryVersion", v.id)),
+                            );
+                            vm.insert("version".into(), json!(v.version.unwrap_or(0)));
+                            vm.insert(
+                                "message".into(),
+                                Value::String(v.message.clone().unwrap_or_default()),
+                            );
+                            vm.insert("updatedAt".into(), Value::String(iso8601_utc(v.updated_at)));
+                            vm.insert("createdAt".into(), Value::String(iso8601_utc(v.created_at)));
+                            add_typename(&mut vm, with_typename, "DiscussionEntryVersion");
+                            Value::Object(vm)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Value::Array(arr)
+        } else {
+            Value::Null
+        };
 
     // `reportTypeCounts`
     let report_counts_val = if viewer_is_instructor_or_admin && !entry.deleted() {
-        let (inapp, off, other) = ec.report_counts.get(&entry.id).copied().unwrap_or((0, 0, 0));
+        let (inapp, off, other) = ec
+            .report_counts
+            .get(&entry.id)
+            .copied()
+            .unwrap_or((0, 0, 0));
         let mut rm = Map::new();
         rm.insert("inappropriateCount".into(), json!(inapp));
         rm.insert("offensiveCount".into(), json!(off));
@@ -1393,7 +1882,11 @@ async fn serialize_edit_overrides(
     if overrides.is_empty() {
         return Ok(Vec::new());
     }
-    let ov_ids: Vec<i64> = overrides.iter().filter(|o| o.id > 0).map(|o| o.id).collect();
+    let ov_ids: Vec<i64> = overrides
+        .iter()
+        .filter(|o| o.id > 0)
+        .map(|o| o.id)
+        .collect();
     let adhoc_map = ddb::override_student_ids(pool, &ov_ids)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
@@ -1593,11 +2086,7 @@ fn compute_submission_status(s: &ddb::SubAssignmentSubmissionRow) -> &'static st
     }
 }
 
-fn serialize_section(
-    s: &ddb::CourseSectionFullRow,
-    user_count: i64,
-    with_typename: bool,
-) -> Value {
+fn serialize_section(s: &ddb::CourseSectionFullRow, user_count: i64, with_typename: bool) -> Value {
     let mut m = Map::new();
     m.insert("_id".into(), Value::String(s.id.to_string()));
     m.insert("createdAt".into(), Value::String(iso8601_utc(s.created_at)));
@@ -1793,15 +2282,20 @@ async fn get_discussion_query(
         .await
         .map_err(|_| Fallback("graphql: coursework policy load error"))?;
 
-    let (can_read, can_read_as_admin) = flags
+    let (can_read, can_read_as_admin, course_paces_enabled) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let Some(dt) = facts.coursework.discussion_topics.get(&topic.id) else {
-                return (false, false);
+                return (false, false, false);
             };
             let r = p.grants(dt, Some(UserId(req.user_id)), "read");
             let ra = p.grants(dt, Some(UserId(req.user_id)), "read_as_admin");
-            (r, ra)
+            let paced = ctx.course.as_ref().is_some_and(|c| {
+                facts.courses[&CourseId(c.id)]
+                    .settings
+                    .truthy("enable_course_paces")
+            });
+            (r, ra, paced)
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
@@ -1810,12 +2304,34 @@ async fn get_discussion_query(
         return null_legacy_node(req);
     }
 
-    // Ensure topic is unlocked for this user (or fall back for localized lock_explanation HTML).
-    ensure_topic_not_locked_for_user(pool, &topic, assignment.as_ref(), can_read_as_admin, now)
-        .await?;
+    // Evaluate `DiscussionTopic#locked_for?(current_user, check_policies: true)`.
+    let lock_info = compute_topic_lock_info(
+        pool,
+        &topic,
+        root_topic.as_ref(),
+        assignment.as_ref(),
+        course_paces_enabled,
+        can_read_as_admin,
+        now,
+    )
+    .await?;
+    let available_for_user = lock_info.as_ref().is_none_or(|li| li.unlock_at.is_none());
+    let lock_information_str = lock_info
+        .as_ref()
+        .map(|li| format_topic_lock_explanation(li, ctx.course.as_ref().map(|c| c.id), now));
+    let lock_information_val = lock_information_str
+        .as_ref()
+        .map_or(Value::Null, |s| Value::String(s.clone()));
 
     // Check topic message safety early before any DB write (like creating participant).
-    let topic_message_val = safe_topic_message(topic.message.as_deref())?;
+    let topic_message_val = if lock_info
+        .as_ref()
+        .is_some_and(|li| li.can_view != Some(true))
+    {
+        lock_information_val.clone()
+    } else {
+        safe_topic_message(topic.message.as_deref())?
+    };
 
     // Compute `initialPostRequiredForCurrentUser` & `subscriptionHold`
     let initial_post_required =
@@ -1827,10 +2343,8 @@ async fn get_discussion_query(
     let topic_counts_map = ddb::entry_counts_for_topics(pool, &[topic.id], req.user_id)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
-    let (topic_replies_count, topic_unread_count) = topic_counts_map
-        .get(&topic.id)
-        .copied()
-        .unwrap_or((0, 0));
+    let (topic_replies_count, topic_unread_count) =
+        topic_counts_map.get(&topic.id).copied().unwrap_or((0, 0));
 
     // Resolve `sort_order_for_user`
     let sort_order_str: &str = if topic.sort_order_locked {
@@ -1856,7 +2370,7 @@ async fn get_discussion_query(
     let sort_asc = sort_order_str == "asc";
 
     // Fetch entries and filter them for `discussionEntriesConnection`, `entriesTotalPages`, `searchEntryCount`
-    let all_entries = if initial_post_required {
+    let all_entries = if initial_post_required || !available_for_user {
         Vec::new()
     } else {
         ddb::all_entries_for_topic(pool, topic.id, sort_asc)
@@ -1901,8 +2415,8 @@ async fn get_discussion_query(
                           use_unread_before: bool,
                           use_user_search: bool|
      -> Vec<&ddb::DiscussionEntryFullRow> {
-        let cutoff_default = NaiveDateTime::parse_from_str("2022-10-28 00:00:00", "%Y-%m-%d %H:%M:%S")
-            .unwrap();
+        let cutoff_default =
+            NaiveDateTime::parse_from_str("2022-10-28 00:00:00", "%Y-%m-%d %H:%M:%S").unwrap();
         let search_lower = search_term.map(|s| s.to_lowercase());
         all_entries
             .iter()
@@ -1971,7 +2485,8 @@ async fn get_discussion_query(
     let total_pages_entries = filter_entries(root_entries_only, true, false);
     let search_count_entries = filter_entries(false, false, false);
 
-    let entries_total_pages = ((total_pages_entries.len() as f64) / (per_page as f64)).ceil() as i64;
+    let entries_total_pages =
+        ((total_pages_entries.len() as f64) / (per_page as f64)).ceil() as i64;
     let search_entry_count = search_count_entries.len() as i64;
 
     let page = paginate_connection(
@@ -2059,13 +2574,18 @@ async fn get_discussion_query(
         disc_checkpoints_enabled,
         disable_uuid_verifier,
         _file_assoc_access,
+        course_files_admin,
+        group_files_admin,
+        cond_release_enabled,
     ) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let uid = UserId(req.user_id);
             let dt = &facts.coursework.discussion_topics[&topic.id];
             let ctx_admin = match dt.context {
-                TopicContext::Course(cid) => p.grants(&facts.courses[&cid], Some(uid), "read_as_admin"),
+                TopicContext::Course(cid) => {
+                    p.grants(&facts.courses[&cid], Some(uid), "read_as_admin")
+                }
                 TopicContext::Group(gid) => facts
                     .group_facts
                     .groups
@@ -2091,13 +2611,20 @@ async fn get_discussion_query(
             });
             let rqd = ctx.course.as_ref().is_some_and(|c| {
                 let cf = &facts.courses[&CourseId(c.id)];
-                let root_rqd = p.feature_enabled(AccountId(c.root_account_id), "restrict_quantitative_data")
-                    && p.inherited_setting(AccountId(c.account_id), "restrict_quantitative_data", false).0;
+                let root_rqd = p
+                    .feature_enabled(AccountId(c.root_account_id), "restrict_quantitative_data")
+                    && p.inherited_setting(
+                        AccountId(c.account_id),
+                        "restrict_quantitative_data",
+                        false,
+                    )
+                    .0;
                 let course_rqd = cf.settings.truthy("restrict_quantitative_data");
                 if !(root_rqd || course_rqd) {
                     return false;
                 }
-                let is_acct_admin = p.grants(p.account(AccountId(c.account_id)), Some(uid), "manage");
+                let is_acct_admin =
+                    p.grants(p.account(AccountId(c.account_id)), Some(uid), "manage");
                 let has_extra = p.grants(cf, Some(uid), "read_as_admin")
                     || p.grants(cf, Some(uid), "manage_grades")
                     || mg_asgns
@@ -2113,6 +2640,18 @@ async fn get_discussion_query(
             let disable_ver = p.feature_enabled(domain_aid, "disable_adding_uuid_verifier_in_api");
             let file_assoc = p.feature_enabled(domain_aid, "file_association_access_conversation")
                 || p.feature_enabled(domain_aid, "file_association_access");
+            let c_fadmin = ctx.course.as_ref().is_some_and(|c| {
+                let cf = &facts.courses[&CourseId(c.id)];
+                p.grants(cf, Some(uid), "read_as_admin")
+                    || p.grants(cf, Some(uid), "manage_files_add")
+            });
+            let g_fadmin = ctx.group.as_ref().is_some_and(|g| {
+                facts.group_facts.groups.get(&g.id).is_some_and(|gf| {
+                    p.grants(gf, Some(uid), "read_as_admin")
+                        || p.grants(gf, Some(uid), "manage_files_add")
+                })
+            });
+            let cond_rel = course_conditional_release(&facts, ctx.course.as_ref().map(|c| c.id));
             (
                 ctx_admin,
                 upd_course,
@@ -2122,13 +2661,23 @@ async fn get_discussion_query(
                 cp_enabled,
                 disable_ver,
                 file_assoc,
+                c_fadmin,
+                g_fadmin,
+                cond_rel,
             )
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
+    let cond_release_enabled =
+        cond_release_enabled.ok_or(Fallback("graphql: discussion account conditional_release"))?;
 
     let viewer_is_instructor_or_admin = viewer_is_instructor || viewer_is_ctx_admin;
     let include_verifier = !disable_uuid_verifier;
+    let att_rights = AttachmentAdminRights {
+        course_admin: course_files_admin,
+        group_admin: group_files_admin,
+        user_id: req.user_id,
+    };
 
     // Load entry serializer context (users, roles, attachments, participants, counts, versions, reports)
     let ec = load_entry_serializer_context(
@@ -2140,19 +2689,23 @@ async fn get_discussion_query(
         &extra_att_ids,
         req.user_id,
         viewer_is_instructor_or_admin,
+        &att_rights,
+        now,
     )
     .await?;
 
     // Pre-validate topic attachment & assignment overrides before doing any participant write!
     let topic_att_val = match topic.attachment_id.and_then(|aid| ec.attachments.get(&aid)) {
         Some(att) => {
+            let blocked = ec.attachment_blocked.get(&att.id).copied().unwrap_or(false);
             serialize_post_attachment(
                 att,
+                blocked,
                 &req.call.origin,
                 include_verifier,
                 None,
                 with_typename,
-            )?
+            )
         }
         None => Value::Null,
     };
@@ -2170,16 +2723,32 @@ async fn get_discussion_query(
         let all_ovs = ddb::active_overrides_for_assignments(pool, &all_aids)
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
+        let (asgn_mod_ids, _, asgn_has_mod_ov) =
+            ddb::assignment_module_ids_without_overrides(pool, asgn.id, topic.id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+        let mod_ovs = if asgn_has_mod_ov {
+            ddb::active_overrides_for_modules(pool, &asgn_mod_ids)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+        } else {
+            Vec::new()
+        };
         // For non-managers with overrides on the assignment or checkpoints, fall back so
         // `AssignmentOverrideApplicator` computes exact student-specific dates & overrides.
-        if !all_ovs.is_empty() && !(can_read_as_admin || can_manage_assignments) {
-            return Err(Fallback("graphql: GetDiscussionQuery student assignment overrides"));
+        if (!all_ovs.is_empty() || !mod_ovs.is_empty())
+            && !(can_read_as_admin || can_manage_assignments)
+        {
+            return Err(Fallback(
+                "graphql: GetDiscussionQuery student assignment overrides",
+            ));
         }
-        let main_ovs: Vec<ddb::AssignmentOverrideFullRow> = all_ovs
+        let main_direct: Vec<ddb::AssignmentOverrideFullRow> = all_ovs
             .iter()
             .filter(|o| o.assignment_id == Some(asgn.id))
             .cloned()
             .collect();
+        let main_ovs = merge_admin_overrides(&main_direct, &mod_ovs, cond_release_enabled);
         let main_ov_nodes =
             serialize_post_assignment_overrides(pool, &main_ovs, with_typename).await?;
         let mut ov_conn = Map::new();
@@ -2189,17 +2758,22 @@ async fn get_discussion_query(
         let cp_val = if disc_checkpoints_enabled {
             let mut cp_arr = Vec::with_capacity(checkpoints.len());
             for cp in &checkpoints {
-                let cp_ovs: Vec<ddb::AssignmentOverrideFullRow> = all_ovs
+                let cp_direct: Vec<ddb::AssignmentOverrideFullRow> = all_ovs
                     .iter()
                     .filter(|o| o.assignment_id == Some(cp.id))
                     .cloned()
                     .collect();
-                if !cp_ovs.is_empty() {
-                    return Err(Fallback("graphql: GetDiscussionQuery checkpoint overrides"));
-                }
+                let cp_ovs = merge_admin_overrides(&cp_direct, &mod_ovs, cond_release_enabled);
+                let cp_due_at = compute_checkpoint_overridden_due_at(cp, &cp_ovs);
+                let cp_ov_nodes =
+                    serialize_post_assignment_overrides(pool, &cp_ovs, with_typename).await?;
                 let mut cp_ov_conn = Map::new();
-                cp_ov_conn.insert("nodes".into(), Value::Array(Vec::new()));
-                add_typename(&mut cp_ov_conn, with_typename, "AssignmentOverrideConnection");
+                cp_ov_conn.insert("nodes".into(), Value::Array(cp_ov_nodes));
+                add_typename(
+                    &mut cp_ov_conn,
+                    with_typename,
+                    "AssignmentOverrideConnection",
+                );
                 let mut cpm = Map::new();
                 cpm.insert(
                     "name".into(),
@@ -2215,7 +2789,7 @@ async fn get_discussion_query(
                     "pointsPossible".into(),
                     json!(cp.points_possible.unwrap_or(0.0)),
                 );
-                cpm.insert("dueAt".into(), opt_iso8601_utc(cp.due_at));
+                cpm.insert("dueAt".into(), opt_iso8601_utc(cp_due_at));
                 cpm.insert(
                     "onlyVisibleToOverrides".into(),
                     Value::Bool(cp.only_visible_to_overrides),
@@ -2240,7 +2814,10 @@ async fn get_discussion_query(
             .iter()
             .map(|s| {
                 let mut sm = Map::new();
-                sm.insert("id".into(), Value::String(encode_relay_id("Submission", s.id)));
+                sm.insert(
+                    "id".into(),
+                    Value::String(encode_relay_id("Submission", s.id)),
+                );
                 sm.insert("_id".into(), Value::String(s.id.to_string()));
                 sm.insert(
                     "submissionStatus".into(),
@@ -2287,10 +2864,19 @@ async fn get_discussion_query(
                 add_typename(&mut um, with_typename, "User");
                 let mut arm = Map::new();
                 arm.insert("_id".into(), Value::String(ar.id.to_string()));
-                arm.insert("createdAt".into(), Value::String(iso8601_utc(ar.created_at)));
-                arm.insert("updatedAt".into(), Value::String(iso8601_utc(ar.updated_at)));
+                arm.insert(
+                    "createdAt".into(),
+                    Value::String(iso8601_utc(ar.created_at)),
+                );
+                arm.insert(
+                    "updatedAt".into(),
+                    Value::String(iso8601_utc(ar.updated_at)),
+                );
                 arm.insert("user".into(), Value::Object(um));
-                arm.insert("workflowState".into(), Value::String(ar.workflow_state.clone()));
+                arm.insert(
+                    "workflowState".into(),
+                    Value::String(ar.workflow_state.clone()),
+                );
                 add_typename(&mut arm, with_typename, "AssessmentRequest");
                 Value::Object(arm)
             })
@@ -2317,7 +2903,10 @@ async fn get_discussion_query(
             "pointsPossible".into(),
             asgn.points_possible.map_or(Value::Null, |v| json!(v)),
         );
-        am.insert("restrictQuantitativeData".into(), Value::Bool(restrict_quant_data));
+        am.insert(
+            "restrictQuantitativeData".into(),
+            Value::Bool(restrict_quant_data),
+        );
         am.insert("assignmentOverrides".into(), Value::Object(ov_conn));
         am.insert("checkpoints".into(), cp_val);
         am.insert(
@@ -2534,34 +3123,33 @@ async fn get_discussion_query(
     let child_counts = ddb::entry_counts_for_topics(pool, &child_topic_ids, req.user_id)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
-    let serialize_child_topics = |rows: &[ddb::ChildTopicRow],
-                                  counts: &HashMap<i64, (i64, i64)>|
-     -> Vec<Value> {
-        rows.iter()
-            .map(|ct| {
-                let (_, unread) = counts.get(&ct.id).copied().unwrap_or((0, 0));
-                let mut ecm = Map::new();
-                ecm.insert("unreadCount".into(), json!(unread));
-                add_typename(&mut ecm, with_typename, "DiscussionEntryCounts");
-                let mut cm = Map::new();
-                cm.insert(
-                    "id".into(),
-                    Value::String(encode_relay_id("Discussion", ct.id)),
-                );
-                cm.insert("_id".into(), Value::String(ct.id.to_string()));
-                cm.insert(
-                    "contextName".into(),
-                    ct.context_name
-                        .as_ref()
-                        .map_or(Value::Null, |s| Value::String(s.clone())),
-                );
-                cm.insert("contextId".into(), Value::String(ct.context_id.to_string()));
-                cm.insert("entryCounts".into(), Value::Object(ecm));
-                add_typename(&mut cm, with_typename, "Discussion");
-                Value::Object(cm)
-            })
-            .collect()
-    };
+    let serialize_child_topics =
+        |rows: &[ddb::ChildTopicRow], counts: &HashMap<i64, (i64, i64)>| -> Vec<Value> {
+            rows.iter()
+                .map(|ct| {
+                    let (_, unread) = counts.get(&ct.id).copied().unwrap_or((0, 0));
+                    let mut ecm = Map::new();
+                    ecm.insert("unreadCount".into(), json!(unread));
+                    add_typename(&mut ecm, with_typename, "DiscussionEntryCounts");
+                    let mut cm = Map::new();
+                    cm.insert(
+                        "id".into(),
+                        Value::String(encode_relay_id("Discussion", ct.id)),
+                    );
+                    cm.insert("_id".into(), Value::String(ct.id.to_string()));
+                    cm.insert(
+                        "contextName".into(),
+                        ct.context_name
+                            .as_ref()
+                            .map_or(Value::Null, |s| Value::String(s.clone())),
+                    );
+                    cm.insert("contextId".into(), Value::String(ct.context_id.to_string()));
+                    cm.insert("entryCounts".into(), Value::Object(ecm));
+                    add_typename(&mut cm, with_typename, "Discussion");
+                    Value::Object(cm)
+                })
+                .collect()
+        };
     let child_topics_val = Value::Array(serialize_child_topics(&child_topic_rows, &child_counts));
 
     // `subscribed`
@@ -2573,7 +3161,8 @@ async fn get_discussion_query(
         } else {
             None
         };
-        let sub_part: &ddb::TopicParticipantFullRow = child_part_opt.as_ref().unwrap_or(&participant);
+        let sub_part: &ddb::TopicParticipantFullRow =
+            child_part_opt.as_ref().unwrap_or(&participant);
         match sub_part.subscribed {
             Some(b) => b,
             None => {
@@ -2754,9 +3343,15 @@ async fn get_discussion_query(
         "id".into(),
         Value::String(encode_relay_id("DiscussionParticipant", participant.id)),
     );
-    part_m.insert("sortOrder".into(), Value::String(eff_sort_order.to_string()));
+    part_m.insert(
+        "sortOrder".into(),
+        Value::String(eff_sort_order.to_string()),
+    );
     part_m.insert("expanded".into(), Value::Bool(eff_expanded));
-    part_m.insert("summaryEnabled".into(), Value::Bool(participant.summary_enabled));
+    part_m.insert(
+        "summaryEnabled".into(),
+        Value::Bool(participant.summary_enabled),
+    );
     part_m.insert(
         "preferredLanguage".into(),
         preferred_language_enum(participant.preferred_language.as_deref()),
@@ -2855,7 +3450,10 @@ async fn get_discussion_query(
         "isSectionSpecific".into(),
         Value::Bool(topic.is_section_specific),
     );
-    dm.insert("isAnnouncement".into(), Value::Bool(topic.is_announcement()));
+    dm.insert(
+        "isAnnouncement".into(),
+        Value::Bool(topic.is_announcement()),
+    );
     dm.insert(
         "discussionType".into(),
         topic
@@ -2887,13 +3485,19 @@ async fn get_discussion_query(
         Value::Bool(can_reply_anonymously),
     );
     dm.insert("lockAt".into(), opt_iso8601_utc(topic.lock_at));
-    dm.insert("availableForUser".into(), Value::Bool(true));
+    dm.insert("availableForUser".into(), Value::Bool(available_for_user));
     dm.insert("userCount".into(), json!(user_count));
     dm.insert("replyToEntryRequiredCount".into(), json!(reply_req_count));
-    dm.insert("contextType".into(), Value::String(topic.context_type.clone()));
-    dm.insert("lockInformation".into(), Value::Null);
+    dm.insert(
+        "contextType".into(),
+        Value::String(topic.context_type.clone()),
+    );
+    dm.insert("lockInformation".into(), lock_information_val);
     dm.insert("subscriptionDisabledForUser".into(), sub_disabled);
-    dm.insert("sortOrderLocked".into(), Value::Bool(topic.sort_order_locked));
+    dm.insert(
+        "sortOrderLocked".into(),
+        Value::Bool(topic.sort_order_locked),
+    );
     dm.insert("expandedLocked".into(), Value::Bool(topic.expanded_locked));
     dm.insert("editor".into(), topic_editor_val);
     dm.insert("author".into(), topic_author_val);
@@ -2994,12 +3598,30 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         lti_asset_proc_enabled,
         disable_uuid_verifier,
         _file_assoc_access,
+        course_files_admin,
+        group_files_admin,
+        course_paces_enabled,
+        cond_release_enabled,
     ) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let uid = UserId(req.user_id);
             let Some(dt) = facts.coursework.discussion_topics.get(&topic.id) else {
-                return (false, false, false, false, false, false, false, false, false);
+                return (
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    Some(false),
+                );
             };
             let r = p.grants(dt, Some(uid), "read");
             let ra = p.grants(dt, Some(uid), "read_as_admin");
@@ -3029,19 +3651,74 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             let disable_ver = p.feature_enabled(domain_aid, "disable_adding_uuid_verifier_in_api");
             let file_assoc = p.feature_enabled(domain_aid, "file_association_access_conversation")
                 || p.feature_enabled(domain_aid, "file_association_access");
-            (r, ra, upd, mg_groups, mg_asgns, cp_en, lti_ap, disable_ver, file_assoc)
+            let c_fadmin = ctx.course.as_ref().is_some_and(|c| {
+                let cf = &facts.courses[&CourseId(c.id)];
+                p.grants(cf, Some(uid), "read_as_admin")
+                    || p.grants(cf, Some(uid), "manage_files_add")
+            });
+            let g_fadmin = ctx.group.as_ref().is_some_and(|g| {
+                facts.group_facts.groups.get(&g.id).is_some_and(|gf| {
+                    p.grants(gf, Some(uid), "read_as_admin")
+                        || p.grants(gf, Some(uid), "manage_files_add")
+                })
+            });
+            let paced = ctx.course.as_ref().is_some_and(|c| {
+                facts.courses[&CourseId(c.id)]
+                    .settings
+                    .truthy("enable_course_paces")
+            });
+            let cond_rel = course_conditional_release(&facts, ctx.course.as_ref().map(|c| c.id));
+            (
+                r,
+                ra,
+                upd,
+                mg_groups,
+                mg_asgns,
+                cp_en,
+                lti_ap,
+                disable_ver,
+                file_assoc,
+                c_fadmin,
+                g_fadmin,
+                paced,
+                cond_rel,
+            )
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
+    let cond_release_enabled =
+        cond_release_enabled.ok_or(Fallback("graphql: discussion account conditional_release"))?;
 
     if !can_read {
         return null_legacy_node(req);
     }
 
-    ensure_topic_not_locked_for_user(pool, &topic, assignment.as_ref(), can_read_as_admin, now)
-        .await?;
+    let lock_info = compute_topic_lock_info(
+        pool,
+        &topic,
+        root_topic.as_ref(),
+        assignment.as_ref(),
+        course_paces_enabled,
+        can_read_as_admin,
+        now,
+    )
+    .await?;
+    let topic_message_val =
+        if let Some(li) = lock_info.as_ref().filter(|li| li.can_view != Some(true)) {
+            Value::String(format_topic_lock_explanation(
+                li,
+                ctx.course.as_ref().map(|c| c.id),
+                now,
+            ))
+        } else {
+            safe_topic_message(topic.message.as_deref())?
+        };
 
-    let topic_message_val = safe_topic_message(topic.message.as_deref())?;
+    let att_rights = AttachmentAdminRights {
+        course_admin: course_files_admin,
+        group_admin: group_files_admin,
+        user_id: req.user_id,
+    };
 
     let viewer_roles = if let Some(c) = &ctx.course {
         ddb::course_roles_for_users(pool, c.id, &[req.user_id], false)
@@ -3138,7 +3815,9 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
         if let Some(att) = atts.get(&aid) {
-            let url = build_file_url(att, &req.call.origin, !disable_uuid_verifier, None)?;
+            let blocked = compute_attachment_blocked(pool, att, &ctx, &att_rights, now).await?;
+            let url =
+                build_file_url_value(att, blocked, &req.call.origin, !disable_uuid_verifier, None);
             let ur_val = if let Some(ur_id) = att.usage_rights_id {
                 let urs = ddb::usage_rights_by_ids(pool, &[ur_id])
                     .await
@@ -3186,7 +3865,7 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
                     .as_ref()
                     .map_or(Value::Null, |s| Value::String(s.clone())),
             );
-            am.insert("url".into(), Value::String(url));
+            am.insert("url".into(), url);
             am.insert("usageRights".into(), ur_val);
             add_typename(&mut am, with_typename, "File");
             Value::Object(am)
@@ -3235,59 +3914,67 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         ddb::topic_module_ids_without_overrides(pool, topic.id)
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
-    if topic_has_mod_ov {
-        return Err(Fallback("graphql: GetDiscussionTopicForEdit module overrides"));
-    }
+    let topic_mod_ovs = if topic_has_mod_ov {
+        ddb::active_overrides_for_modules(pool, &topic_mod_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+    } else {
+        Vec::new()
+    };
     let topic_has_course_ov = topic_ovs.iter().any(|o| o.set_type == "Course");
     let topic_visible_to_everyone = topic_has_course_ov
         || (!topic.only_visible_to_overrides
             && !topic.is_section_specific
             && (topic_mod_ids.is_empty() || topic_mods_without_ov));
 
-    let ungraded_ovs_val =
-        if assignment.is_some() || topic.context_type == "Group" || topic.is_announcement() {
-            Value::Null
-        } else {
-            if !topic_ovs.is_empty() && !(can_read_as_admin || can_manage_assignments) {
-                return Err(Fallback("graphql: GetDiscussionTopicForEdit student ungraded overrides"));
-            }
-            let mut combined = topic_ovs.clone();
-            if topic.is_section_specific {
-                let existing_sec_ids: HashSet<i64> = combined
-                    .iter()
-                    .filter(|o| o.set_type == "CourseSection")
-                    .filter_map(|o| o.set_id)
-                    .collect();
-                for s in &section_rows {
-                    if !existing_sec_ids.contains(&s.id) {
-                        combined.push(ddb::AssignmentOverrideFullRow {
-                            id: 0,
-                            assignment_id: None,
-                            discussion_topic_id: Some(topic.id),
-                            set_type: "CourseSection".to_string(),
-                            set_id: Some(s.id),
-                            title: None,
-                            due_at: None,
-                            unlock_at: topic.unlock_at,
-                            lock_at: topic.lock_at,
-                            unassign_item: false,
-                            context_module_id: None,
-                        });
-                    }
+    let ungraded_ovs_val = if assignment.is_some()
+        || topic.context_type == "Group"
+        || topic.is_announcement()
+    {
+        Value::Null
+    } else {
+        if (!topic_ovs.is_empty() || !topic_mod_ovs.is_empty())
+            && !(can_read_as_admin || can_manage_assignments)
+        {
+            return Err(Fallback(
+                "graphql: GetDiscussionTopicForEdit student ungraded overrides",
+            ));
+        }
+        let mut combined = merge_admin_overrides(&topic_ovs, &topic_mod_ovs, cond_release_enabled);
+        if topic.is_section_specific {
+            let existing_sec_ids: HashSet<i64> = combined
+                .iter()
+                .filter(|o| o.set_type == "CourseSection")
+                .filter_map(|o| o.set_id)
+                .collect();
+            for s in &section_rows {
+                if !existing_sec_ids.contains(&s.id) {
+                    combined.push(ddb::AssignmentOverrideFullRow {
+                        id: 0,
+                        assignment_id: None,
+                        discussion_topic_id: Some(topic.id),
+                        set_type: "CourseSection".to_string(),
+                        set_id: Some(s.id),
+                        title: None,
+                        due_at: None,
+                        due_at_overridden: false,
+                        unlock_at: topic.unlock_at,
+                        unlock_at_overridden: topic.unlock_at.is_some(),
+                        lock_at: topic.lock_at,
+                        lock_at_overridden: topic.lock_at.is_some(),
+                        unassign_item: false,
+                        context_module_id: None,
+                    });
                 }
             }
-            let nodes = serialize_edit_overrides(
-                pool,
-                &combined,
-                ctx.course.as_ref(),
-                with_typename,
-            )
-            .await?;
-            let mut m = Map::new();
-            m.insert("nodes".into(), Value::Array(nodes));
-            add_typename(&mut m, with_typename, "AssignmentOverrideConnection");
-            Value::Object(m)
-        };
+        }
+        let nodes =
+            serialize_edit_overrides(pool, &combined, ctx.course.as_ref(), with_typename).await?;
+        let mut m = Map::new();
+        m.insert("nodes".into(), Value::Array(nodes));
+        add_typename(&mut m, with_typename, "AssignmentOverrideConnection");
+        Value::Object(m)
+    };
 
     // `assignment` (EditV2Assignment)
     let assignment_val = if let Some(asgn) = &assignment {
@@ -3315,31 +4002,38 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         let all_ovs = ddb::active_overrides_for_assignments(pool, &all_aids)
             .await
             .map_err(|_| Fallback("graphql: db error"))?;
-        if !all_ovs.is_empty() && !(can_read_as_admin || can_manage_assignments) {
+        let (asgn_mod_ids, asgn_mods_without_ov, asgn_has_mod_ov) =
+            ddb::assignment_module_ids_without_overrides(pool, asgn.id, topic.id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+        let asgn_mod_ovs = if asgn_has_mod_ov {
+            ddb::active_overrides_for_modules(pool, &asgn_mod_ids)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+        } else {
+            Vec::new()
+        };
+        if (!all_ovs.is_empty() || !asgn_mod_ovs.is_empty())
+            && !(can_read_as_admin || can_manage_assignments)
+        {
             return Err(Fallback(
                 "graphql: GetDiscussionTopicForEdit student assignment overrides",
             ));
         }
 
-        let main_ovs: Vec<ddb::AssignmentOverrideFullRow> = all_ovs
+        let main_direct: Vec<ddb::AssignmentOverrideFullRow> = all_ovs
             .iter()
             .filter(|o| o.assignment_id == Some(asgn.id))
             .cloned()
             .collect();
+        let main_ovs = merge_admin_overrides(&main_direct, &asgn_mod_ovs, cond_release_enabled);
         let main_ov_nodes =
             serialize_edit_overrides(pool, &main_ovs, ctx.course.as_ref(), with_typename).await?;
         let mut ov_conn = Map::new();
         ov_conn.insert("nodes".into(), Value::Array(main_ov_nodes));
         add_typename(&mut ov_conn, with_typename, "AssignmentOverrideConnection");
 
-        let (asgn_mod_ids, asgn_mods_without_ov, asgn_has_mod_ov) =
-            ddb::assignment_module_ids_without_overrides(pool, asgn.id, topic.id)
-                .await
-                .map_err(|_| Fallback("graphql: db error"))?;
-        if asgn_has_mod_ov {
-            return Err(Fallback("graphql: GetDiscussionTopicForEdit module overrides"));
-        }
-        let asgn_has_course_ov = main_ovs.iter().any(|o| o.set_type == "Course");
+        let asgn_has_course_ov = main_direct.iter().any(|o| o.set_type == "Course");
         let asgn_visible_to_everyone = asgn_has_course_ov
             || (!asgn.only_visible_to_overrides
                 && (asgn_mod_ids.is_empty() || asgn_mods_without_ov));
@@ -3409,17 +4103,22 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         let cp_val = if disc_checkpoints_enabled {
             let mut cp_arr = Vec::with_capacity(checkpoints.len());
             for cp in &checkpoints {
-                let cp_ovs: Vec<ddb::AssignmentOverrideFullRow> = all_ovs
+                let cp_direct: Vec<ddb::AssignmentOverrideFullRow> = all_ovs
                     .iter()
                     .filter(|o| o.assignment_id == Some(cp.id))
                     .cloned()
                     .collect();
+                let cp_ovs = merge_admin_overrides(&cp_direct, &asgn_mod_ovs, cond_release_enabled);
                 let cp_ov_nodes =
                     serialize_edit_overrides(pool, &cp_ovs, ctx.course.as_ref(), with_typename)
                         .await?;
                 let mut cp_ov_conn = Map::new();
                 cp_ov_conn.insert("nodes".into(), Value::Array(cp_ov_nodes));
-                add_typename(&mut cp_ov_conn, with_typename, "AssignmentOverrideConnection");
+                add_typename(
+                    &mut cp_ov_conn,
+                    with_typename,
+                    "AssignmentOverrideConnection",
+                );
 
                 let mut cpm = Map::new();
                 cpm.insert("dueAt".into(), opt_iso8601_utc(cp.due_at));
@@ -3492,7 +4191,10 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
             "onlyVisibleToOverrides".into(),
             Value::Bool(asgn.only_visible_to_overrides),
         );
-        am.insert("visibleToEveryone".into(), Value::Bool(asgn_visible_to_everyone));
+        am.insert(
+            "visibleToEveryone".into(),
+            Value::Bool(asgn_visible_to_everyone),
+        );
         am.insert("dueAt".into(), opt_iso8601_utc(asgn.due_at));
         am.insert("unlockAt".into(), opt_iso8601_utc(asgn.unlock_at));
         am.insert("lockAt".into(), opt_iso8601_utc(asgn.lock_at));
@@ -3500,10 +4202,16 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         am.insert("peerReviews".into(), Value::Object(prm));
         am.insert("assignmentGroup".into(), ag_val);
         am.insert("assignmentOverrides".into(), Value::Object(ov_conn));
-        am.insert("hasSubAssignments".into(), Value::Bool(asgn.has_sub_assignments));
+        am.insert(
+            "hasSubAssignments".into(),
+            Value::Bool(asgn.has_sub_assignments),
+        );
         am.insert("checkpoints".into(), cp_val);
         am.insert("hasSubmittedSubmissions".into(), Value::Bool(asgn_has_subs));
-        am.insert("suppressAssignment".into(), Value::Bool(asgn.suppress_assignment));
+        am.insert(
+            "suppressAssignment".into(),
+            Value::Bool(asgn.suppress_assignment),
+        );
         am.insert("ltiAssetProcessorsConnection".into(), lti_ap_val);
         add_typename(&mut am, with_typename, "Assignment");
         Value::Object(am)
@@ -3552,7 +4260,10 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
         "isSectionSpecific".into(),
         Value::Bool(topic.is_section_specific),
     );
-    dm.insert("isAnnouncement".into(), Value::Bool(topic.is_announcement()));
+    dm.insert(
+        "isAnnouncement".into(),
+        Value::Bool(topic.is_announcement()),
+    );
     dm.insert(
         "discussionType".into(),
         topic
@@ -3585,8 +4296,14 @@ async fn get_discussion_topic_for_edit(req: &GqlRequest, with_typename: bool) ->
     dm.insert("expanded".into(), Value::Bool(topic.expanded));
     dm.insert("expandedLocked".into(), Value::Bool(topic.expanded_locked));
     dm.insert("sortOrder".into(), Value::String(topic.sort_order.clone()));
-    dm.insert("sortOrderLocked".into(), Value::Bool(topic.sort_order_locked));
-    dm.insert("visibleToEveryone".into(), Value::Bool(topic_visible_to_everyone));
+    dm.insert(
+        "sortOrderLocked".into(),
+        Value::Bool(topic.sort_order_locked),
+    );
+    dm.insert(
+        "visibleToEveryone".into(),
+        Value::Bool(topic_visible_to_everyone),
+    );
     dm.insert(
         "onlyVisibleToOverrides".into(),
         Value::Bool(topic.only_visible_to_overrides),
@@ -3621,9 +4338,9 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     let first = var_i64(&req.variables, "first");
     let last = var_i64(&req.variables, "last");
     let relative_entry_id = match var_id(&req.variables, "relativeEntryId") {
-        Some(s) if !s.is_empty() => Some(
-            parse_legacy_id(&s).ok_or(Fallback("graphql: non-integer relativeEntryId"))?,
-        ),
+        Some(s) if !s.is_empty() => {
+            Some(parse_legacy_id(&s).ok_or(Fallback("graphql: non-integer relativeEntryId"))?)
+        }
         _ => None,
     };
     let include_relative = var_bool(&req.variables, "includeRelativeEntry").unwrap_or(true);
@@ -3713,7 +4430,14 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read_entry, viewer_is_ctx_admin, disable_uuid_verifier, _file_assoc_access) = flags
+    let (
+        can_read_entry,
+        viewer_is_ctx_admin,
+        disable_uuid_verifier,
+        _file_assoc_access,
+        course_files_admin,
+        group_files_admin,
+    ) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let uid = UserId(req.user_id);
@@ -3724,7 +4448,9 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
                 .is_some_and(|ef| p.grants(ef, Some(uid), "read"));
             let dt = &facts.coursework.discussion_topics[&topic.id];
             let ctx_admin = match dt.context {
-                TopicContext::Course(cid) => p.grants(&facts.courses[&cid], Some(uid), "read_as_admin"),
+                TopicContext::Course(cid) => {
+                    p.grants(&facts.courses[&cid], Some(uid), "read_as_admin")
+                }
                 TopicContext::Group(gid) => facts
                     .group_facts
                     .groups
@@ -3736,7 +4462,25 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
             let disable_ver = p.feature_enabled(domain_aid, "disable_adding_uuid_verifier_in_api");
             let file_assoc = p.feature_enabled(domain_aid, "file_association_access_conversation")
                 || p.feature_enabled(domain_aid, "file_association_access");
-            (can_r, ctx_admin, disable_ver, file_assoc)
+            let c_fadmin = ctx.course.as_ref().is_some_and(|c| {
+                let cf = &facts.courses[&CourseId(c.id)];
+                p.grants(cf, Some(uid), "read_as_admin")
+                    || p.grants(cf, Some(uid), "manage_files_add")
+            });
+            let g_fadmin = ctx.group.as_ref().is_some_and(|g| {
+                facts.group_facts.groups.get(&g.id).is_some_and(|gf| {
+                    p.grants(gf, Some(uid), "read_as_admin")
+                        || p.grants(gf, Some(uid), "manage_files_add")
+                })
+            });
+            (
+                can_r,
+                ctx_admin,
+                disable_ver,
+                file_assoc,
+                c_fadmin,
+                g_fadmin,
+            )
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
@@ -3754,6 +4498,11 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     };
     let viewer_is_instructor_or_admin =
         is_instructor_role(viewer_roles.get(&req.user_id)) || viewer_is_ctx_admin;
+    let att_rights = AttachmentAdminRights {
+        course_admin: course_files_admin,
+        group_admin: group_files_admin,
+        user_id: req.user_id,
+    };
 
     let ec = load_entry_serializer_context(
         pool,
@@ -3764,6 +4513,8 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
         &[],
         req.user_id,
         viewer_is_instructor_or_admin,
+        &att_rights,
+        now,
     )
     .await?;
 
@@ -3931,7 +4682,14 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
     let now = req.call.ctx.clock.now_naive();
 
-    let (can_read_entry, viewer_is_ctx_admin, disable_uuid_verifier, _file_assoc_access) = flags
+    let (
+        can_read_entry,
+        viewer_is_ctx_admin,
+        disable_uuid_verifier,
+        _file_assoc_access,
+        course_files_admin,
+        group_files_admin,
+    ) = flags
         .settle(&env, |f| {
             let p = Policy::new(&facts, f, now);
             let uid = UserId(req.user_id);
@@ -3942,7 +4700,9 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
                 .is_some_and(|ef| p.grants(ef, Some(uid), "read"));
             let dt = &facts.coursework.discussion_topics[&topic.id];
             let ctx_admin = match dt.context {
-                TopicContext::Course(cid) => p.grants(&facts.courses[&cid], Some(uid), "read_as_admin"),
+                TopicContext::Course(cid) => {
+                    p.grants(&facts.courses[&cid], Some(uid), "read_as_admin")
+                }
                 TopicContext::Group(gid) => facts
                     .group_facts
                     .groups
@@ -3954,7 +4714,25 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
             let disable_ver = p.feature_enabled(domain_aid, "disable_adding_uuid_verifier_in_api");
             let file_assoc = p.feature_enabled(domain_aid, "file_association_access_conversation")
                 || p.feature_enabled(domain_aid, "file_association_access");
-            (can_r, ctx_admin, disable_ver, file_assoc)
+            let c_fadmin = ctx.course.as_ref().is_some_and(|c| {
+                let cf = &facts.courses[&CourseId(c.id)];
+                p.grants(cf, Some(uid), "read_as_admin")
+                    || p.grants(cf, Some(uid), "manage_files_add")
+            });
+            let g_fadmin = ctx.group.as_ref().is_some_and(|g| {
+                facts.group_facts.groups.get(&g.id).is_some_and(|gf| {
+                    p.grants(gf, Some(uid), "read_as_admin")
+                        || p.grants(gf, Some(uid), "manage_files_add")
+                })
+            });
+            (
+                can_r,
+                ctx_admin,
+                disable_ver,
+                file_assoc,
+                c_fadmin,
+                g_fadmin,
+            )
         })
         .await
         .map_err(|_| Fallback("graphql: policy eval error"))?;
@@ -3972,6 +4750,11 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
     };
     let viewer_is_instructor_or_admin =
         is_instructor_role(viewer_roles.get(&req.user_id)) || viewer_is_ctx_admin;
+    let att_rights = AttachmentAdminRights {
+        course_admin: course_files_admin,
+        group_admin: group_files_admin,
+        user_id: req.user_id,
+    };
 
     let ec = load_entry_serializer_context(
         pool,
@@ -3982,6 +4765,8 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
         &[],
         req.user_id,
         viewer_is_instructor_or_admin,
+        &att_rights,
+        now,
     )
     .await?;
 
@@ -4056,5 +4841,407 @@ async fn get_discussion_entry_all_root_entries(req: &GqlRequest, with_typename: 
 
     let mut data = Map::new();
     data.insert("legacyNode".into(), Value::Object(m));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ============================================================================
+// 5. GetStudentEntriesDiscussionQuery (66 cp5 proxied reqs — Course + Group + locked/gated)
+// ============================================================================
+
+async fn get_student_entries_discussion(req: &GqlRequest, with_typename: bool) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "discussionID") else {
+        return Err(Fallback("graphql: missing discussionID variable"));
+    };
+    let Some(per_page) = var_i64(&req.variables, "perPage") else {
+        return Err(Fallback("graphql: missing perPage variable"));
+    };
+    let Some(page_amount) = var_i64(&req.variables, "discussionPageAmount") else {
+        return Err(Fallback("graphql: missing discussionPageAmount variable"));
+    };
+    if per_page <= 0 || page_amount <= 0 {
+        return Err(Fallback("graphql: non-positive pagination size"));
+    }
+    let user_search_id = match var_str(&req.variables, "userSearchId") {
+        Some(s) if !s.is_empty() => match s.parse::<i64>() {
+            Ok(id) => Some(id),
+            Err(_) => return Err(Fallback("graphql: non-integer userSearchId")),
+        },
+        _ => None,
+    };
+    let cursor = var_str(&req.variables, "cursor");
+
+    let Some(topic_id) = parse_legacy_id(&raw_id) else {
+        return null_legacy_node(req);
+    };
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(topic) = ddb::find_topic(pool, topic_id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?
+    else {
+        return null_legacy_node(req);
+    };
+    if topic.workflow_state == "deleted" {
+        return null_legacy_node(req);
+    }
+
+    let ctx = resolve_topic_context(pool, &topic).await?;
+
+    let root_topic = if let Some(rt_id) = topic.root_topic_id {
+        ddb::find_topic(pool, rt_id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+    } else {
+        None
+    };
+    let effective_assignment_id = topic
+        .assignment_id
+        .or_else(|| root_topic.as_ref().and_then(|rt| rt.assignment_id));
+    let assignment = if let Some(aid) = effective_assignment_id {
+        ddb::find_assignment_for_discussion(pool, aid)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+    } else {
+        None
+    };
+
+    let scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        courses: ctx.course.iter().map(|c| CourseId(c.id)).collect(),
+        groups: ctx.group.iter().map(|g| g.id).collect(),
+        accounts: vec![AccountId(ctx.root_account_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    let mut topic_ids_for_policy = vec![topic.id];
+    if let Some(rt) = &root_topic {
+        topic_ids_for_policy.push(rt.id);
+    }
+    let cw_scope = CourseworkScope {
+        discussion_topics: topic_ids_for_policy,
+        assignments: assignment.iter().map(|a| a.id).collect(),
+        ..Default::default()
+    };
+    coursework_facts::load(pool, &mut facts, &cw_scope)
+        .await
+        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+
+    let (can_read, can_read_as_admin, course_paces_enabled) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let Some(dt) = facts.coursework.discussion_topics.get(&topic.id) else {
+                return (false, false, false);
+            };
+            let r = p.grants(dt, Some(UserId(req.user_id)), "read");
+            let ra = p.grants(dt, Some(UserId(req.user_id)), "read_as_admin");
+            let paced = ctx.course.as_ref().is_some_and(|c| {
+                facts.courses[&CourseId(c.id)]
+                    .settings
+                    .truthy("enable_course_paces")
+            });
+            (r, ra, paced)
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))?;
+
+    if !can_read {
+        return null_legacy_node(req);
+    }
+
+    // `DiscussionType#available_for_user` only returns `false` when `locked_info[:unlock_at]` is present!
+    // `DiscussionTopic#low_level_locked_for?` ONLY sets `:unlock_at` on `overridden_unlock_at > now` (not module/locked/lock_at).
+    let available_for_user = if can_read_as_admin {
+        true
+    } else {
+        let check_unlock = |t: &ddb::DiscussionTopicFullRow,
+                            asgn: Option<&ddb::DiscussionAssignmentRow>|
+         -> Option<NaiveDateTime> {
+            if let Some(a) = asgn {
+                a.unlock_at
+            } else {
+                t.effective_delayed_post_at()
+            }
+        };
+        if let Some(a) = &assignment {
+            let ovs = ddb::active_overrides_for_assignments(pool, &[a.id])
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+            if ovs.iter().any(|o| o.unlock_at_overridden) {
+                return Err(Fallback(
+                    "graphql: GetStudentEntriesDiscussionQuery student unlock override",
+                ));
+            }
+        } else {
+            let ovs = ddb::active_overrides_for_topic(pool, topic.id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+            if ovs.iter().any(|o| o.unlock_at_overridden) {
+                return Err(Fallback(
+                    "graphql: GetStudentEntriesDiscussionQuery student unlock override",
+                ));
+            }
+        }
+        let own_locked = !course_paces_enabled
+            && check_unlock(&topic, assignment.as_ref()).is_some_and(|u| u > now);
+        let root_locked = if !own_locked {
+            if let Some(rt) = &root_topic {
+                !course_paces_enabled && check_unlock(rt, None).is_some_and(|u| u > now)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        !(own_locked || root_locked)
+    };
+
+    let initial_post_required =
+        compute_initial_post_required(pool, &topic, &ctx, req.user_id, can_read_as_admin).await?;
+
+    // Compute `sort_order_for_user` without creating a participant row (`DiscussionTopic#sort_order_for_user`).
+    let sort_asc = if topic.sort_order_locked {
+        topic.sort_order == "asc"
+    } else {
+        let part = ddb::find_topic_participant(pool, topic.id, req.user_id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        match part.as_ref().map(|p| p.sort_order.as_str()) {
+            Some("asc") => true,
+            Some("desc") => false,
+            Some("inherit") => topic.sort_order == "asc",
+            _ => false,
+        }
+    };
+
+    let all_entries = if initial_post_required || !available_for_user {
+        Vec::new()
+    } else {
+        ddb::all_entries_for_topic(pool, topic.id, sort_asc)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+    };
+
+    let root_positions: HashMap<i64, usize> = all_entries
+        .iter()
+        .filter(|e| e.parent_id.is_none())
+        .enumerate()
+        .map(|(i, e)| (e.id, i))
+        .collect();
+
+    let filtered: Vec<&ddb::DiscussionEntryFullRow> = match user_search_id {
+        Some(uid) => all_entries
+            .iter()
+            .filter(|e| e.user_id == Some(uid))
+            .collect(),
+        None => all_entries.iter().collect(),
+    };
+
+    let page = paginate_connection(
+        &filtered,
+        Some(per_page),
+        cursor,
+        None,
+        None,
+        DEFAULT_MAX_PAGE_SIZE,
+    );
+    let pa = page_amount as usize;
+    let nodes: Vec<Value> = page
+        .edges
+        .into_iter()
+        .map(|(_, entry)| {
+            let root_id = entry.root_entry_id.unwrap_or(entry.id);
+            let idx = root_positions.get(&root_id).copied().unwrap_or(0);
+            let page_num = (idx / pa) as i64;
+            let mut m = Map::new();
+            m.insert("_id".into(), Value::String(entry.id.to_string()));
+            m.insert(
+                "rootEntryId".into(),
+                entry
+                    .root_entry_id
+                    .map_or(Value::Null, |r| Value::String(r.to_string())),
+            );
+            m.insert("rootEntryPageNumber".into(), json!(page_num));
+            add_typename(&mut m, with_typename, "DiscussionEntry");
+            Value::Object(m)
+        })
+        .collect();
+
+    let mut pi = Map::new();
+    pi.insert(
+        "endCursor".into(),
+        page.end_cursor.map_or(Value::Null, Value::String),
+    );
+    pi.insert("hasNextPage".into(), Value::Bool(page.has_next_page));
+    pi.insert(
+        "hasPreviousPage".into(),
+        Value::Bool(page.has_previous_page),
+    );
+    pi.insert(
+        "startCursor".into(),
+        page.start_cursor.map_or(Value::Null, Value::String),
+    );
+    add_typename(&mut pi, with_typename, "PageInfo");
+
+    let mut conn = Map::new();
+    conn.insert("nodes".into(), Value::Array(nodes));
+    conn.insert("pageInfo".into(), Value::Object(pi));
+    add_typename(&mut conn, with_typename, "DiscussionEntryConnection");
+
+    let mut node = Map::new();
+    node.insert("discussionEntriesConnection".into(), Value::Object(conn));
+    add_typename(&mut node, with_typename, "Discussion");
+
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), Value::Object(node));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ============================================================================
+// 6. GetPreferredLanguage (22 cp5 proxied reqs — Course + Group + auto-create participant)
+// ============================================================================
+
+async fn get_preferred_language(req: &GqlRequest, with_typename: bool) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "discussionTopicId") else {
+        return Err(Fallback("graphql: missing discussionTopicId variable"));
+    };
+    let pool = req.call.ctx.app.db.default_pool();
+
+    let legacy_node = match parse_legacy_id(&raw_id) {
+        None => Value::Null,
+        Some(topic_id) => {
+            let topic_opt = ddb::find_topic(pool, topic_id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+            match topic_opt {
+                None => Value::Null,
+                Some(t) if t.workflow_state == "deleted" => Value::Null,
+                Some(topic) => {
+                    let ctx = resolve_topic_context(pool, &topic).await?;
+                    let scope = GroupScope {
+                        users: vec![UserId(req.user_id)],
+                        courses: ctx.course.iter().map(|c| CourseId(c.id)).collect(),
+                        groups: ctx.group.iter().map(|g| g.id).collect(),
+                        accounts: vec![AccountId(ctx.root_account_id)],
+                        ..Default::default()
+                    };
+                    let mut facts = load_groups(pool, &scope)
+                        .await
+                        .map_err(|_| Fallback("graphql: policy load error"))?;
+                    let cw_scope = CourseworkScope {
+                        discussion_topics: vec![topic.id],
+                        ..Default::default()
+                    };
+                    coursework_facts::load(pool, &mut facts, &cw_scope)
+                        .await
+                        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+                    let env = flag_env(&req.call).await?;
+                    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+                    let now = req.call.ctx.clock.now_naive();
+                    let (can_read, can_read_as_admin) = flags
+                        .settle(&env, |f| {
+                            let p = Policy::new(&facts, f, now);
+                            let Some(dt) = facts.coursework.discussion_topics.get(&topic.id) else {
+                                return (false, false);
+                            };
+                            (
+                                p.grants(dt, Some(UserId(req.user_id)), "read"),
+                                p.grants(dt, Some(UserId(req.user_id)), "read_as_admin"),
+                            )
+                        })
+                        .await
+                        .map_err(|_| Fallback("graphql: policy eval error"))?;
+                    if !can_read {
+                        Value::Null
+                    } else {
+                        let part = match ddb::find_topic_participant(pool, topic.id, req.user_id)
+                            .await
+                            .map_err(|_| Fallback("graphql: db error"))?
+                        {
+                            Some(p) => p,
+                            None => {
+                                let initial_post_req = compute_initial_post_required(
+                                    pool,
+                                    &topic,
+                                    &ctx,
+                                    req.user_id,
+                                    can_read_as_admin,
+                                )
+                                .await?;
+                                let sub_hold = compute_subscription_hold(
+                                    pool,
+                                    &topic,
+                                    req.user_id,
+                                    initial_post_req,
+                                )
+                                .await?;
+                                let counts =
+                                    ddb::entry_counts_for_topics(pool, &[topic.id], req.user_id)
+                                        .await
+                                        .map_err(|_| Fallback("graphql: db error"))?;
+                                let (_, unread_cnt) =
+                                    counts.get(&topic.id).copied().unwrap_or((0, 0));
+                                let default_sub = topic.user_id == Some(req.user_id) && !sub_hold;
+                                ddb::insert_default_topic_participant(
+                                    pool,
+                                    topic.id,
+                                    req.user_id,
+                                    topic.root_account_id,
+                                    unread_cnt as i32,
+                                    default_sub,
+                                    topic.summary_enabled,
+                                )
+                                .await
+                                .map_err(|_| Fallback("graphql: db error"))?
+                            }
+                        };
+                        let mut pm = Map::new();
+                        pm.insert(
+                            "id".into(),
+                            Value::String(encode_relay_id("DiscussionParticipant", part.id)),
+                        );
+                        pm.insert(
+                            "preferredLanguage".into(),
+                            preferred_language_enum(part.preferred_language.as_deref()),
+                        );
+                        add_typename(&mut pm, with_typename, "DiscussionParticipant");
+
+                        let mut dm = Map::new();
+                        dm.insert(
+                            "id".into(),
+                            Value::String(encode_relay_id("Discussion", topic.id)),
+                        );
+                        dm.insert("_id".into(), Value::String(topic.id.to_string()));
+                        dm.insert("participant".into(), Value::Object(pm));
+                        add_typename(&mut dm, with_typename, "Discussion");
+                        Value::Object(dm)
+                    }
+                }
+            }
+        }
+    };
+
+    let enum_vals: Vec<Value> = PREFERRED_LANGUAGES_DESC
+        .iter()
+        .map(|(_, name, desc)| {
+            let mut ev = Map::new();
+            ev.insert("name".into(), Value::String((*name).to_string()));
+            ev.insert("description".into(), Value::String((*desc).to_string()));
+            add_typename(&mut ev, with_typename, "__EnumValue");
+            Value::Object(ev)
+        })
+        .collect();
+    let mut ty_obj = Map::new();
+    ty_obj.insert("name".into(), Value::String("PreferredLanguageType".into()));
+    ty_obj.insert("enumValues".into(), Value::Array(enum_vals));
+    add_typename(&mut ty_obj, with_typename, "__Type");
+
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), legacy_node);
+    data.insert("__type".into(), Value::Object(ty_obj));
     Ok(req.call.json(data_response(data)))
 }

@@ -115,10 +115,72 @@ d_initial = str(setup["d_initial_id"])
 d_group_root = str(setup["d_group_root_id"])
 d_group_child = str(setup["d_group_child_id"])
 d_section = str(setup["d_section_id"])
+d_locked = str(setup["d_locked_id"])
+d_past_lock = str(setup["d_past_lock_id"])
+d_future_unlock = str(setup["d_future_unlock_id"])
+d_locked_att = str(setup["d_locked_att_id"])
+d_mod_ov = str(setup["d_mod_ov_id"])
+d_cp = str(setup["d_cp_id"])
+d_deleted = str(setup["d_deleted_id"])
 e1 = str(setup["e1_id"])
 e2 = str(setup["e2_id"])
 e3 = str(setup["e3_id"])
 sid = str(setup["student_id"])
+
+Q_STUDENT_ENTRIES = """
+  query GetStudentEntriesDiscussionQuery(
+    $discussionID: ID!
+    $perPage: Int!
+    $discussionPageAmount: Int!
+    $userSearchId: String
+    $cursor: String
+  ) {
+    legacyNode(_id: $discussionID, type: Discussion) {
+      ... on Discussion {
+        discussionEntriesConnection(userSearchId: $userSearchId, first: $perPage, after: $cursor) {
+          nodes {
+            _id
+            rootEntryId
+            rootEntryPageNumber(perPage: $discussionPageAmount)
+          }
+          pageInfo {
+            endCursor
+            hasNextPage
+            hasPreviousPage
+            startCursor
+          }
+        }
+      }
+    }
+  }
+"""
+
+Q_PREF_LANG_APOLLO = """
+  query GetPreferredLanguage($discussionTopicId: ID!) {
+    legacyNode(_id: $discussionTopicId, type: Discussion) {
+      ... on Discussion {
+        id
+        _id
+        participant {
+          id
+          preferredLanguage
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+    __type(name: "PreferredLanguageType") {
+      name
+      enumValues {
+        name
+        description
+        __typename
+      }
+      __typename
+    }
+  }
+"""
 
 cases = []
 
@@ -176,6 +238,19 @@ cases.extend([
      {"discussionID": d_section, "page": None, "perPage": 20, "searchTerm": None, "rootEntries": True, "userSearchId": None, "filter": "all", "unreadBefore": None}),
     ("GetDiscussionQuery:teacher:missing", "teacher", "GetDiscussionQuery", q_disc,
      {"discussionID": "9999999", "page": None, "perPage": 20, "searchTerm": None, "rootEntries": True, "userSearchId": None, "filter": "all", "unreadBefore": None}),
+    # Wave 6: locked topics, locked attachments, checkpoints with overrides
+    ("GetDiscussionQuery:student:locked", "student", "GetDiscussionQuery", q_disc,
+     {"discussionID": d_locked, "page": None, "perPage": 20, "searchTerm": None, "rootEntries": True, "userSearchId": None, "filter": "all", "unreadBefore": None}),
+    ("GetDiscussionQuery:student:past_lock", "student", "GetDiscussionQuery", q_disc,
+     {"discussionID": d_past_lock, "page": None, "perPage": 20, "searchTerm": None, "rootEntries": True, "userSearchId": None, "filter": "all", "unreadBefore": None}),
+    ("GetDiscussionQuery:student:future_unlock", "student", "GetDiscussionQuery", q_disc,
+     {"discussionID": d_future_unlock, "page": None, "perPage": 20, "searchTerm": None, "rootEntries": True, "userSearchId": None, "filter": "all", "unreadBefore": None}),
+    ("GetDiscussionQuery:teacher:locked_att", "teacher", "GetDiscussionQuery", q_disc,
+     {"discussionID": d_locked_att, "page": None, "perPage": 20, "searchTerm": None, "rootEntries": True, "userSearchId": None, "filter": "all", "unreadBefore": None}),
+    ("GetDiscussionQuery:student:locked_att", "student", "GetDiscussionQuery", q_disc,
+     {"discussionID": d_locked_att, "page": None, "perPage": 20, "searchTerm": None, "rootEntries": True, "userSearchId": None, "filter": "all", "unreadBefore": None}),
+    ("GetDiscussionQuery:teacher:cp_overrides", "teacher", "GetDiscussionQuery", q_disc,
+     {"discussionID": d_cp, "page": None, "perPage": 20, "searchTerm": None, "rootEntries": True, "userSearchId": None, "filter": "all", "unreadBefore": None}),
 ])
 
 # 2. GetDiscussionTopicForEdit (plain + apollo)
@@ -185,8 +260,47 @@ for variant_key in ["GetDiscussionTopicForEdit_plain", "GetDiscussionTopicForEdi
         cases.append((f"{variant_key}:{who}:basic", who, "GetDiscussionTopicForEdit", q, {"discussionTopicId": d_basic}))
 
 q_edit = docs["GetDiscussionTopicForEdit_apollo"]
-for label, tid in [("graded", d_graded), ("unpub", d_unpub), ("ann", ann), ("group_root", d_group_root), ("section", d_section), ("missing", "9999999")]:
+for label, tid in [("graded", d_graded), ("unpub", d_unpub), ("ann", ann), ("group_root", d_group_root), ("section", d_section), ("locked_att", d_locked_att), ("mod_ov", d_mod_ov), ("cp_ov", d_cp), ("missing", "9999999")]:
     cases.append((f"GetDiscussionTopicForEdit:teacher:{label}", "teacher", "GetDiscussionTopicForEdit", q_edit, {"discussionTopicId": tid}))
+cases.append(("GetDiscussionTopicForEdit:student:locked_att", "student", "GetDiscussionTopicForEdit", q_edit, {"discussionTopicId": d_locked_att}))
+
+# 5. GetStudentEntriesDiscussionQuery (Wave 6: Course, Group, locked, gated, deleted, outsider)
+for label, who, tid in [
+    ("teacher:basic", "teacher", d_basic),
+    ("student:locked", "student", d_locked),
+    ("student:past_lock", "student", d_past_lock),
+    ("student:future_unlock", "student", d_future_unlock),
+    ("student:initial_post", "student", d_initial),
+    ("teacher:initial_post", "teacher", d_initial),
+    ("student:section", "student", d_section),
+    ("student2:section_refused", "student2", d_section),
+    ("student:group_child", "student", d_group_child),
+    ("teacher:deleted", "teacher", d_deleted),
+    ("outsider:refused", "outsider", d_basic),
+]:
+    cases.append((
+        f"GetStudentEntries:{label}",
+        who,
+        "GetStudentEntriesDiscussionQuery",
+        Q_STUDENT_ENTRIES,
+        {"discussionID": tid, "perPage": 20, "discussionPageAmount": 50, "userSearchId": None, "cursor": None},
+    ))
+
+# 6. GetPreferredLanguage (Wave 6: Course + Group + auto-create participant + outsider)
+for label, who, tid in [
+    ("teacher:basic", "teacher", d_basic),
+    ("student:group_child", "student", d_group_child),
+    ("student:locked", "student", d_locked),
+    ("outsider:refused", "outsider", d_basic),
+    ("teacher:deleted", "teacher", d_deleted),
+]:
+    cases.append((
+        f"GetPreferredLanguage:{label}",
+        who,
+        "GetPreferredLanguage",
+        Q_PREF_LANG_APOLLO,
+        {"discussionTopicId": tid},
+    ))
 
 # 3. GetDiscussionSubentriesQuery (plain + apollo)
 for variant_key in ["GetDiscussionSubentriesQuery_plain", "GetDiscussionSubentriesQuery_apollo"]:
