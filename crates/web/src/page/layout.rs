@@ -54,10 +54,43 @@ fn svgs() -> Tpl {
 }
 
 /// Root flags that change the layout in ways the port doesn't render.
-const UNPORTED_ROOT_FLAGS: &[&str] = &[
-    "new_user_tutorial", "product_tours", "widget_dashboard",
-    "educator_dashboard", "restrict_student_access",
-];
+const UNPORTED_ROOT_FLAGS: &[&str] = &["new_user_tutorial", "product_tours"];
+
+/// The `widget_dashboard_overridable` and
+/// `current_user_has_teacher_enrollment` keys `ApplicationController#js_env`
+/// adds after `use_dyslexic_font` (the caller already handed mobile off).
+fn dashboard_env(shell: &Shell) -> Result<Vec<(String, Value)>, Fallback> {
+    use canvas_policy::facts::EnrollmentType as T;
+    let mine = || shell.facts.enrollments.iter().filter(|e| e.user == shell.me());
+    let state_not = |e: &&canvas_policy::facts::Enrollment, states: &[&str]| {
+        !states.contains(&e.workflow_state.as_str())
+    };
+    let mut out = vec![];
+    if shell.flag(Owner::Root, "widget_dashboard") {
+        // widget_dashboard_eligible?
+        let observer = mine().any(|e| {
+            e.kind == T::Observer && state_not(&e, &["rejected", "completed", "deleted", "inactive"])
+        });
+        let non_student = mine().any(|e| {
+            !matches!(e.kind, T::Student | T::StudentView | T::Observer)
+                && state_not(&e, &["rejected", "inactive", "deleted", "completed"])
+        });
+        if observer || (!non_student && !shell.account_membership()) {
+            // User#prefers_widget_dashboard?
+            let pref = match shell.prefs.get("widget_dashboard_user_preference") {
+                None => false,
+                Some(v) => v.as_bool().ok_or(Fallback("widget_dashboard_user_preference value"))?,
+            };
+            out.push(("widget_dashboard_overridable".to_string(), json!(pref)));
+        }
+    }
+    if shell.flag(Owner::Root, "restrict_student_access") {
+        let teacher = mine()
+            .any(|e| e.kind == T::Teacher && state_not(&e, &["rejected", "inactive", "deleted"]));
+        out.push(("current_user_has_teacher_enrollment".to_string(), json!(teacher)));
+    }
+    Ok(out)
+}
 
 pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response, Fallback> {
     let a = assets::get().map_err(Fallback)?;
@@ -75,6 +108,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if ["ipod", "iphone", "ipad", "android"].iter().any(|m| ua.contains(m)) {
         return Err(Fallback("mobile_device?"));
     }
+    let dashboard_env = dashboard_env(shell)?;
     let pool = req.ctx.app.db.default_pool();
     if canvas_db::settings::get(pool, "deferred_js_bundles").await?.is_some_and(|v| !v.is_empty()) {
         return Err(Fallback("deferred_js_bundles"));
@@ -106,6 +140,22 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if instui_topnav {
         let crumbs: Vec<Value> = page.crumbs.iter().map(|c| json!({ "name": c.name, "url": c.url })).collect();
         page.env.insert("breadcrumbs".into(), json!(crumbs));
+    }
+    if !dashboard_env.is_empty() {
+        let after = if js_env.contains_key("use_dyslexic_font") { "use_dyslexic_font" } else { "RAILS_ENVIRONMENT" };
+        let mut extra = Some(dashboard_env);
+        let mut out = serde_json::Map::new();
+        for (k, v) in std::mem::take(&mut js_env) {
+            let here = k == after;
+            out.insert(k, v);
+            if here {
+                out.extend(extra.take().into_iter().flatten());
+            }
+        }
+        if extra.is_some() {
+            return Err(Fallback("js_env order"));
+        }
+        js_env = out;
     }
     if page.context_in_env {
         js_env.insert("context_asset_string".into(), json!(page.context_asset));
