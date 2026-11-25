@@ -418,6 +418,45 @@ pub(crate) async fn english_context(call: &Call, course: &db::Course) -> Result<
 
 pub(crate) type Outcome = Result<Response, Fallback>;
 
+/// Resolves `final_grades_override` for loaded courses that set
+/// `allow_final_grade_override`, so serializers can apply `allow_final_grade_override?`.
+pub(crate) async fn load_final_grades_override(
+    call: &Call,
+    rows: &mut canvas_serializers::Rows,
+) -> Result<(), Fallback> {
+    let cids: Vec<i64> = rows
+        .courses
+        .iter()
+        .filter(|(_, c)| c.settings.truthy("allow_final_grade_override"))
+        .map(|(&cid, _)| cid)
+        .collect();
+    if cids.is_empty() {
+        return Ok(());
+    }
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let fenv = canvas_flags::Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    for cid in cids {
+        let target =
+            canvas_flags::Target::load(&fenv, canvas_db::feature_flags::ContextRef::Course(cid)).await?;
+        let on = match target {
+            Some(t) => fenv.feature_enabled(&t, "final_grades_override").await?,
+            None => false,
+        };
+        rows.final_grades_override.insert(cid, on);
+    }
+    Ok(())
+}
+
 impl From<Unported> for Fallback {
     fn from(Unported(why): Unported) -> Fallback {
         Fallback(why)
@@ -899,7 +938,8 @@ async fn users_action(call: Call, raw: String, lang: Option<String>) -> Outcome 
         observed: has("observed_users"),
         ..Need::default()
     };
-    let rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    load_final_grades_override(&call, &mut rows).await?;
     let mut perm = Perm::load(&call, &rows.policy_scope(me, call.ctx.domain_root_account.id)).await?;
     let no_avatar_fallback = call.params.boolean("no_avatar_fallback");
     let fallback_avatar_url = format!("{}/images/messages/avatar-50.png", call.origin);

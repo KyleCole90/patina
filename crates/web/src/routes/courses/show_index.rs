@@ -170,6 +170,7 @@ async fn api_show_action(
     };
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     apply_test_mode_default_tz(&call, &mut rows);
+    super::load_final_grades_override(&call, &mut rows).await?;
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),
@@ -583,6 +584,7 @@ async fn courses_for_user_response(call: &Call, subject_user_id: i64, paginate_p
     };
     let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
     apply_test_mode_default_tz(&call, &mut rows);
+    super::load_final_grades_override(&call, &mut rows).await?;
     let mut perm = Perm::load(
         &call,
         &rows.policy_scope(me, call.ctx.domain_root_account.id),
