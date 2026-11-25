@@ -143,6 +143,9 @@ pub fn profile_tabs(shell: &Shell) -> Vec<Tab> {
         Tab::link(0, "Files", "files", "/files"),
         Tab::link(0, "Settings", "profile_settings", "/profile/settings"),
     ];
+    if shell.root_settings.truthy("enable_profiles") {
+        tabs.insert(1, Tab::link(0, "Profile", "profile", "/profile"));
+    }
     if shell.eportfolios_enabled() {
         let label = if shell.flag(super::Owner::Root, "eportfolio_deprecation_notice") {
             "ePortfolios (Legacy)"

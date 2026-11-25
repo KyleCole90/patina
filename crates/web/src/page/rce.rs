@@ -161,12 +161,15 @@ pub const SUPPORTED_TOOL_PLACEMENTS: &[&str] = &[
     "assignment_index_menu",
     "assignment_group_menu",
     "discussion_topic_menu",
+    "discussion_topic_index_menu",
     "quiz_menu",
+    "quiz_index_menu",
     "student_context_card",
     "link_selection",
     "homework_submission",
     "assignment_selection",
     "resource_selection",
+    "post_grades",
 ];
 
 /// Context descriptor for LTI tool queries (`external_tools_display_hashes`, `editor_buttons`).

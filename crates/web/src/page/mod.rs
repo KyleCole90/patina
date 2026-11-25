@@ -96,8 +96,12 @@ pub struct Page {
     pub keyboard_navigation: Option<String>,
     /// `add_crumb` calls after the home crumb.
     pub crumbs: Vec<Crumb>,
+    /// Optional `id` attribute for each entry in `crumbs` (e.g. `crumb_account_42`).
+    pub crumb_ids: Vec<Option<String>>,
     /// The left side's section tabs; `None` renders no left side.
     pub tabs: Option<Vec<Tab>>,
+    /// Course enrollment term subtitle above `#section-tabs` when not the default term.
+    pub term_subtitle: Option<String>,
     /// `set_active_tab`.
     pub active_tab: Option<&'static str>,
     /// `@context.asset_string`, for the body class.

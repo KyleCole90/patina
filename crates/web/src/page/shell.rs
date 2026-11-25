@@ -46,6 +46,8 @@ pub struct Shell {
     pub can_see_dyslexic: bool,
     /// `User#current_active_groups?`: shows the Groups link in global nav.
     pub has_groups: bool,
+    /// `Account#open_registration?`: `settings[:open_registration] && canvas_authentication?`.
+    pub open_registration: bool,
     /// Every active LTI tool; [`super::context`] reads their tabs.
     pub tools: Vec<canvas_db::nav_tabs::NavTool>,
 }
@@ -196,13 +198,15 @@ impl Shell {
             return Err(Fallback("root locale, time zone or services"));
         }
         for key in [
-            "open_registration", "dashboard_url", "has_underage_users", "horizon_account_ids",
-            "help_link_name", "help_link_icon", "kill_joy", "avatars", "enable_profiles",
+            "dashboard_url", "horizon_account_ids",
+            "help_link_name", "help_link_icon", "kill_joy", "avatars",
         ] {
             if root_settings.truthy(key) {
                 return Err(Fallback("root account setting"));
             }
         }
+        let open_registration = root_settings.truthy("open_registration")
+            && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         if accounts::any_brand_config(pool).await? {
             return Err(Fallback("brand_config"));
         }
@@ -268,16 +272,18 @@ impl Shell {
         }
         // `brand_config_account`: `any_brand_config` and `javascript_csp` are
         // false, so a subaccount of `root` differs from `root` only if one of
-        // `BRAND_ACCOUNT_FEATURES` differs on it.
+        // `BRAND_ACCOUNT_FEATURES` differs on it. Accounts outside `root` are
+        // ignored by `BrandAccountChainResolver`.
         for &(u, a, _) in &facts.user_accounts {
             if u != UserId(me) || a == AccountId(root.id) {
                 continue;
             }
-            let Some(acc) = facts.accounts.get(&a) else {
-                return Err(Fallback("brand account below the root"));
+            let acc_root = match facts.accounts.get(&a) {
+                Some(acc) => acc.root.map(|r| r.0),
+                None => canvas_db::nav_tabs::account(pool, a.0).await?.and_then(|acc| acc.root_account_id),
             };
-            if acc.root != Some(AccountId(root.id)) {
-                return Err(Fallback("brand account below the root"));
+            if acc_root != Some(root.id) {
+                continue;
             }
             let Some(target) = Target::load(&env, ContextRef::Account(a.0)).await? else {
                 return Err(Fallback("brand account below the root"));
@@ -320,6 +326,7 @@ impl Shell {
             flags,
             can_see_dyslexic,
             has_groups,
+            open_registration,
             tools,
         })
     }
@@ -467,7 +474,9 @@ impl Shell {
 
     /// `potentially_underage_user?` (K-5 users fall back before here).
     pub fn potentially_underage(&self) -> bool {
-        self.prefs.truthy("underage") || self.k12()
+        self.prefs.truthy("underage")
+            || self.k12()
+            || self.root_settings.truthy("has_underage_users")
     }
 
     /// `User#collapse_global_nav?`

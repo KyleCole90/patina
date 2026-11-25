@@ -7,13 +7,22 @@ use canvas_core::token;
 use canvas_db::PgPool;
 use canvas_db::access_tokens::{self, AccessToken};
 use canvas_db::accounts::{self, Account};
+use canvas_db::chrome_counts;
 use canvas_db::developer_keys::{self, DeveloperKey};
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::nav_tabs;
 use canvas_db::pseudonyms::{self, Pseudonym};
 use canvas_db::users::{self, User};
+use canvas_flags::{Env as FlagEnv, EvalError, Target};
+use canvas_policy::Policy;
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::load::{Scope, load as load_facts};
 use serde_json::json;
 
 use crate::App;
 use crate::ctx::{Clock, CtxError};
+use crate::policy_flags::PolicyFlags;
 use crate::session::Session;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +107,7 @@ pub async fn load_user(
         .filter(|_| req.api)
         .or_else(|| session.and_then(|s| s.become_user_id.clone()));
     match target {
-        Some(target) => masquerade(app, login, req.api, &target).await,
+        Some(target) => masquerade(app, clock, root, login, req.api, &target).await,
         None => Ok(login),
     }
 }
@@ -270,14 +279,26 @@ async fn works_for_account(pool: &PgPool, p: &Pseudonym, root: &Account) -> Resu
     Ok(site_admin == Some(p.account_id) && site_admin != Some(root.id))
 }
 
+fn eval_to_ctx(e: EvalError) -> CtxError {
+    match e {
+        EvalError::Db(db) => CtxError::Db(db),
+        EvalError::Unported(why) => CtxError::Unsupported(why),
+    }
+}
+
 /// `as_user_id` (API) or `session[:become_user_id]`.
 async fn masquerade(
     app: &App,
+    clock: &Clock,
+    root: &Account,
     login: Option<Login>,
     api: bool,
     target: &str,
 ) -> Result<Option<Login>, CtxError> {
     let id = GlobalId::parse(target).ok_or(CtxError::Unsupported("non-numeric as_user_id"))?;
+    if id.shard() != 0 {
+        return Err(CtxError::Unsupported("cross-shard masquerade"));
+    }
     let target = match app.db.locate(id).await? {
         Some(shard) => users::find(shard.pool, shard.local_id).await?,
         None => None,
@@ -306,9 +327,83 @@ async fn masquerade(
     if login.user.id == target.id {
         return Ok(Some(login));
     }
-    // `User#can_masquerade?` is a permission check, fake students included
-    // (student view rights on one of their courses), and is not ported yet
-    Err(CtxError::Unsupported("masquerade permission check"))
+    if target.unavailable() {
+        return Err(CtxError::Unsupported("masquerade deleted target"));
+    }
+    let pool = app.db.default_pool();
+    // `User#can_masquerade?(masquerader, @domain_root_account)`
+    let (target_prefs, has_student_view) = chrome_counts::fake_student_facts(pool, target.id).await?;
+    let is_fake_student = has_student_view && Settings::parse(target_prefs.as_deref()).truthy("fake_student");
+    let target_pseudonym = pseudonyms::sis_for(pool, target.id, root.id).await?;
+    if !is_fake_student {
+        // Session masquerade hands `users#masquerade` (stop masquerading) a
+        // masqueraded current user that its port doesn't model yet.
+        if !api {
+            return Err(CtxError::Unsupported("masquerade permission check"));
+        }
+        if target_pseudonym.is_none() {
+            return if api { Err(invalid()) } else { Ok(Some(login)) };
+        }
+        let site_admin_id = accounts::special(pool, "site_admin").await?.map(|a| a.id);
+        let mut scope_accounts = vec![AccountId(root.id)];
+        if let Some(sa) = site_admin_id {
+            scope_accounts.push(AccountId(sa));
+        }
+        let facts = load_facts(
+            pool,
+            &Scope {
+                users: vec![UserId(login.user.id)],
+                accounts: scope_accounts,
+                courses: vec![],
+            },
+        )
+        .await?;
+        let Some(root_acc) = facts.accounts.get(&AccountId(root.id)) else {
+            return Err(CtxError::Unsupported("masquerade root account facts"));
+        };
+        let env = FlagEnv {
+            pool,
+            registry: &app.flags,
+            site_admin_id,
+            domain_root_account_id: Some(root.id),
+            local: app.test_mode,
+        };
+        let now = clock.now_naive();
+        let can_become = PolicyFlags::new(&app.flags)
+            .settle(&env, |flags| {
+                Policy::new(&facts, flags, now).grants(root_acc, Some(UserId(login.user.id)), "become_user")
+            })
+            .await
+            .map_err(eval_to_ctx)?;
+        if !can_become {
+            return if api { Err(invalid()) } else { Ok(Some(login)) };
+        }
+        let root_target = Target::load(&env, ContextRef::Account(root.id))
+            .await
+            .map_err(eval_to_ctx)?
+            .ok_or(CtxError::Unsupported("masquerade root flag target"))?;
+        if env
+            .feature_enabled(&root_target, "course_admin_role_masquerade_permission_check")
+            .await
+            .map_err(eval_to_ctx)?
+        {
+            return Err(CtxError::Unsupported("course_admin_role_masquerade_permission_check"));
+        }
+        // `has_subset_of_account_permissions?`: vacuously true when target has
+        // no active account_users in root/sub-accounts/site_admin; otherwise fall back.
+        if nav_tabs::user_has_account_users_in_root(pool, target.id, root.id, site_admin_id).await? {
+            return Err(CtxError::Unsupported("masquerade as account admin"));
+        }
+    }
+    Ok(Some(Login {
+        user: target,
+        pseudonym: target_pseudonym,
+        source: login.source,
+        real: Some(Real {
+            user: login.user,
+            pseudonym: login.pseudonym,
+        }),
+    }))
 }
 
 #[cfg(test)]

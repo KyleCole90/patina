@@ -28,6 +28,7 @@ pub struct CourseShell {
     rights: HashMap<&'static str, bool>,
     tabs: Vec<Tab>,
     crumb: Crumb,
+    term_subtitle: Option<String>,
     env: ContextEnv,
     editor_buttons: Vec<serde_json::Value>,
     hidden_tabs: Vec<TabId>,
@@ -39,6 +40,7 @@ pub struct AccountShell {
     rights: HashMap<&'static str, bool>,
     tabs: Vec<Tab>,
     crumbs: Vec<Crumb>,
+    crumb_ids: Vec<Option<String>>,
     env: ContextEnv,
     editor_buttons: Vec<serde_json::Value>,
 }
@@ -73,7 +75,11 @@ impl CourseShell {
     /// `page` with the course's tabs, its crumb first, its `INST.editorButtons`, and its `ENV`.
     pub fn page(self, mut page: Page) -> Page {
         page.crumbs.insert(0, self.crumb);
+        if !page.crumb_ids.is_empty() {
+            page.crumb_ids.insert(0, None);
+        }
         page.tabs = Some(self.tabs);
+        page.term_subtitle = self.term_subtitle;
         page.context_asset = Some(self.env.asset_string.clone());
         page.context = Some(self.env);
         if page.editor_buttons.is_empty() {
@@ -168,21 +174,30 @@ impl CourseShell {
             .collect();
         let is_observer = !user_course_enrollments.is_empty()
             && user_course_enrollments.iter().all(|e| e.kind == EnrollmentType::Observer);
-        // set_badge_counts_for: Rails creates the row on a first visit
+        // set_badge_counts_for: Rails creates the row on a first visit and
+        // refreshes stale non-zero rows after the 30-minute TTL.
         let now = req.ctx.clock.now_naive();
         let badge = match db::badge_count(pool, id, me).await? {
             Some(b) if b.unread_count == 0 || (now - b.updated_at).num_seconds() < 1800 => b.unread_count,
-            Some(_) => return Err(Fallback("stale badge count")),
-            None if is_student => {
-                if canvas_db::page_env_store::student_has_course_submissions(pool, id, me).await? {
-                    return Err(Fallback("first badge count for a student"));
+            Some(b) => {
+                let count = if is_student {
+                    db::unread_submission_count(pool, id, me).await?
+                } else {
+                    0
+                };
+                if count != b.unread_count {
+                    db::update_badge_count(pool, id, me, count, now).await?;
                 }
-                db::create_badge_count(pool, id, me, shell.root.id, now).await?;
-                0
+                count
             }
             None => {
-                db::create_badge_count(pool, id, me, shell.root.id, now).await?;
-                0
+                let count = if is_student {
+                    db::unread_submission_count(pool, id, me).await?
+                } else {
+                    0
+                };
+                db::upsert_badge_count(pool, id, me, count, shell.root.id, now).await?;
+                count
             }
         };
         let account_chain = chain(&facts, course.account_id);
@@ -239,9 +254,7 @@ impl CourseShell {
         } else {
             Crumb::text(crumb_name)
         };
-        if course.term_name.as_deref().is_some_and(|n| n != "Default Term") {
-            return Err(Fallback("term subtitle"));
-        }
+        let term_subtitle = course.term_name.clone().filter(|n| n != "Default Term");
         let editor_buttons = if shell.tools.iter().any(|t| t.placements.iter().any(|p| p == "editor_button")) {
             let chain_rows = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
             super::rce::editor_buttons(
@@ -256,7 +269,7 @@ impl CourseShell {
         } else {
             vec![]
         };
-        Ok(CourseShell { course, rights, tabs, crumb, env, editor_buttons, hidden_tabs })
+        Ok(CourseShell { course, rights, tabs, crumb, term_subtitle, env, editor_buttons, hidden_tabs })
     }
 }
 
@@ -274,8 +287,12 @@ impl AccountShell {
     /// `page` with the account's tabs, its crumbs first, its `INST.editorButtons`, and its `ENV`.
     pub fn page(self, mut page: Page) -> Page {
         let mut crumbs = self.crumbs;
+        let mut crumb_ids = self.crumb_ids;
+        crumb_ids.resize(crumbs.len(), None);
         crumbs.append(&mut page.crumbs);
+        crumb_ids.append(&mut page.crumb_ids);
         page.crumbs = crumbs;
+        page.crumb_ids = crumb_ids;
         page.tabs = Some(self.tabs);
         page.context_asset = Some(self.env.asset_string.clone());
         page.context = Some(self.env);
@@ -360,11 +377,37 @@ impl AccountShell {
 
         // get_context's crumbs: the readable ancestors, then the account
         let mut crumbs = vec![];
+        let mut crumb_ids = vec![];
         if !is_root {
-            return Err(Fallback("sub-account crumbs"));
+            let mut readable: Vec<(i64, String)> = vec![];
+            for &aid in &account_chain {
+                let Some(acc) = facts.accounts.get(&AccountId(aid)) else {
+                    return Err(Fallback("sub-account ancestor facts"));
+                };
+                let can_read = if aid == id {
+                    can("read")
+                } else {
+                    flags.rights(&facts, acc, me, &["read"], req.ctx.clock.now_naive()).await?["read"]
+                };
+                if can_read {
+                    let acc_name = if aid == id {
+                        account.name.clone().unwrap_or_default()
+                    } else {
+                        db::account(pool, aid).await?.and_then(|a| a.name).unwrap_or_default()
+                    };
+                    readable.push((aid, acc_name));
+                }
+            }
+            if !readable.is_empty() {
+                readable.remove(0);
+            }
+            let (anc_crumbs, anc_ids) = ancestor_crumbs(readable, &shell.base_url);
+            crumbs.extend(anc_crumbs);
+            crumb_ids.extend(anc_ids);
         }
         let name = account.name.clone().unwrap_or_default();
         crumbs.push(if can("read") { Crumb::link(name.clone(), format!("/accounts/{id}")) } else { Crumb::text(name.clone()) });
+        crumb_ids.push(None);
         let env = ContextEnv {
             asset_string: format!("account_{id}"),
             is_student: false,
@@ -397,7 +440,7 @@ impl AccountShell {
         } else {
             vec![]
         };
-        Ok(AccountShell { account, rights, tabs, crumbs, env, editor_buttons })
+        Ok(AccountShell { account, rights, tabs, crumbs, crumb_ids, env, editor_buttons })
     }
 }
 
@@ -481,13 +524,17 @@ fn tab_configuration(text: Option<&str>) -> Result<Vec<(TabId, bool)>, Fallback>
     Ok(out)
 }
 
-/// Whether the layout can render with these tools: LTI 1.1, no unsupported
-/// placement, and none the tab code treats specially.
+/// Whether the layout can render with these tools: LTI 1.1 with supported
+/// placements (plus `Quizzes 2`, which adds no chrome/tab placements unless it
+/// has `course_navigation`/`account_navigation`, guarded in [`tool_tabs`]).
 pub(super) fn tools_supported(tools: &[NavTool]) -> bool {
     tools.iter().all(|t| {
+        if t.placements.is_empty() && t.tool_id.as_deref() == Some("Quizzes 2") {
+            return true;
+        }
         t.lti_version == "1.1"
             && t.developer_key_id.is_none()
-            && t.tool_id.is_none()
+            && (t.tool_id.is_none() || t.tool_id.as_deref() == Some("Quizzes 2"))
             && t.placements
                 .iter()
                 .all(|p| super::rce::SUPPORTED_TOOL_PLACEMENTS.contains(&p.as_str()))
@@ -499,6 +546,9 @@ pub(super) fn tools_supported(tools: &[NavTool]) -> bool {
 fn tool_tabs(tools: &[NavTool], placement: &str, scope: impl Fn(&NavTool) -> bool) -> Result<Vec<ToolTab>, Fallback> {
     let mut out = vec![];
     for t in tools.iter().filter(|t| scope(t) && t.placements.iter().any(|p| p == placement)) {
+        if t.lti_version != "1.1" || t.developer_key_id.is_some() || t.tool_id.is_some() {
+            return Err(Fallback("LTI tool nav tab"));
+        }
         let s = Settings::parse(t.settings.as_deref());
         let Some(Yaml::Hash(p)) = s.get(placement) else { return Err(Fallback("tool placement settings")) };
         let get = |k: &str| p.get(&Yaml::String(k.into())).filter(|v| !v.is_null());
@@ -585,5 +635,90 @@ impl<'a> Flags<'a> {
             })
             .await?;
         Ok(answers)
+    }
+}
+
+/// `ApplicationController#get_context` sub-account ancestor crumbs (after
+/// `slice!(0)` removed the first readable element), implementing
+/// `MAX_ACCOUNT_LINEAGE_TO_SHOW_IN_CRUMBS = 3`.
+fn ancestor_crumbs(mut readable: Vec<(i64, String)>, base_url: &str) -> (Vec<Crumb>, Vec<Option<String>>) {
+    let mut crumbs = vec![];
+    let mut ids = vec![];
+    let count = readable.len();
+    readable.reverse();
+    for (idx, (aid, acc_name)) in readable.into_iter().enumerate() {
+        if idx == 1 && count >= 3 {
+            crumbs.push(Crumb::text("..."));
+            ids.push(None);
+        } else if count >= 3 && idx > 0 && idx <= count - 3 {
+            continue;
+        } else {
+            crumbs.push(Crumb::link(acc_name, format!("{base_url}/accounts/{aid}")));
+            ids.push(Some(format!("crumb_account_{aid}")));
+        }
+    }
+    (crumbs, ids)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sub_account_ancestor_crumbs_ellipsis_matches_rails() {
+        let base = "http://127.0.0.1:3000";
+        // depth 1: [root]
+        let (c, ids) = ancestor_crumbs(vec![(1, "Root".into())], base);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].name, "Root");
+        assert_eq!(c[0].url.as_deref(), Some("http://127.0.0.1:3000/accounts/1"));
+        assert_eq!(ids, vec![Some("crumb_account_1".into())]);
+
+        // depth 3: [s2, s1, root] -> Root, ..., s2
+        let (c, ids) = ancestor_crumbs(
+            vec![(3, "S2".into()), (2, "S1".into()), (1, "Root".into())],
+            base,
+        );
+        assert_eq!(c.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), vec!["Root", "...", "S2"]);
+        assert_eq!(ids, vec![Some("crumb_account_1".into()), None, Some("crumb_account_3".into())]);
+
+        // depth 5: [s4, s3, s2, s1, root] -> Root, ..., s3, s4
+        let (c, ids) = ancestor_crumbs(
+            vec![
+                (5, "S4".into()),
+                (4, "S3".into()),
+                (3, "S2".into()),
+                (2, "S1".into()),
+                (1, "Root".into()),
+            ],
+            base,
+        );
+        assert_eq!(c.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), vec!["Root", "...", "S3", "S4"]);
+        assert_eq!(
+            ids,
+            vec![Some("crumb_account_1".into()), None, Some("crumb_account_4".into()), Some("crumb_account_5".into())]
+        );
+    }
+
+    #[test]
+    fn tools_supported_allows_quizzes2_and_post_grades_blocks_nav_and_chat() {
+        let mk = |tool_id: Option<&str>, placements: &[&str]| NavTool {
+            id: 1,
+            context_type: "Course".into(),
+            context_id: 1,
+            name: "T".into(),
+            settings: None,
+            lti_version: "1.1".into(),
+            developer_key_id: None,
+            tool_id: tool_id.map(str::to_string),
+            placements: placements.iter().map(|s| s.to_string()).collect(),
+        };
+        assert!(tools_supported(&[mk(Some("Quizzes 2"), &[])]));
+        assert!(tools_supported(&[mk(None, &["post_grades"])]));
+        assert!(tools_supported(&[mk(None, &["quiz_index_menu", "discussion_topic_index_menu"])]));
+        assert!(!tools_supported(&[mk(Some("chat"), &[])]));
+        assert!(!tools_supported(&[mk(None, &["global_navigation"])]));
+        assert!(!tools_supported(&[mk(None, &["module_menu"])]));
+        assert!(!tools_supported(&[mk(None, &["file_menu"])]));
     }
 }

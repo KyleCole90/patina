@@ -164,18 +164,173 @@ pub async fn create_badge_count(
     root_account: i64,
     now: NaiveDateTime,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
-        "INSERT INTO public.content_participation_counts
-           (content_type, context_type, context_id, user_id, unread_count, created_at, updated_at, root_account_id)
-         VALUES ('Submission', 'Course', $1, $2, 0, $3, $3, $4)",
+    upsert_badge_count(pool, course, user, 0, root_account, now).await
+}
+
+/// `ContentParticipationCount.unread_submission_count_for(course, user)` for a
+/// student in the course.
+pub async fn unread_submission_count(
+    pool: &PgPool,
+    course: i64,
+    user: i64,
+) -> Result<i32, sqlx::Error> {
+    sqlx::query_scalar(
+        "WITH potential AS (
+           SELECT s.id
+           FROM public.submissions s
+           JOIN public.assignments a ON a.id = s.assignment_id
+           JOIN public.post_policies pp ON pp.assignment_id = a.id
+           WHERE s.workflow_state <> 'deleted'
+             AND (s.workflow_state = 'graded' OR s.excused = true)
+             AND s.score IS NOT NULL
+             AND s.user_id = $2
+             AND a.context_type = 'Course'
+             AND a.context_id = $1
+             AND a.workflow_state NOT IN ('deleted', 'unpublished')
+             AND a.submission_types <> 'not_graded'
+             AND (s.posted_at IS NOT NULL OR pp.post_manually IS FALSE)
+           UNION
+           SELECT s.id
+           FROM public.submissions s
+           JOIN public.assignments a ON a.id = s.assignment_id
+           JOIN public.post_policies pp ON pp.assignment_id = a.id
+           JOIN public.submission_comments sc ON sc.submission_id = s.id
+           WHERE s.workflow_state <> 'deleted'
+             AND s.user_id = $2
+             AND a.context_type = 'Course'
+             AND a.context_id = $1
+             AND a.workflow_state NOT IN ('deleted', 'unpublished')
+             AND a.submission_types <> 'not_graded'
+             AND (s.posted_at IS NOT NULL OR pp.post_manually IS FALSE)
+             AND (sc.hidden IS NULL OR NOT sc.hidden)
+             AND NOT sc.draft
+             AND sc.provisional_grade_id IS NULL
+             AND sc.author_id <> $2
+           UNION
+           SELECT s.id
+           FROM public.submissions s
+           JOIN public.assignments a ON a.id = s.assignment_id
+           JOIN public.post_policies pp ON pp.assignment_id = a.id
+           JOIN public.rubric_assessments ra
+             ON ra.artifact_type = 'Submission' AND ra.artifact_id = s.id
+           WHERE s.workflow_state <> 'deleted'
+             AND s.user_id = $2
+             AND a.context_type = 'Course'
+             AND a.context_id = $1
+             AND a.workflow_state NOT IN ('deleted', 'unpublished')
+             AND a.submission_types <> 'not_graded'
+             AND (s.posted_at IS NOT NULL OR pp.post_manually IS FALSE)
+             AND ra.data IS NOT NULL
+         ),
+         already_read AS (
+           SELECT cp.content_id
+           FROM public.content_participations cp
+           JOIN potential p ON p.id = cp.content_id
+           WHERE cp.content_type = 'Submission'
+             AND cp.user_id = $2
+           GROUP BY cp.content_id
+           HAVING SUM(CASE cp.workflow_state WHEN 'unread' THEN 1 ELSE 0 END) = 0
+         )
+         SELECT GREATEST(
+           (SELECT COUNT(*) FROM potential) - (SELECT COUNT(*) FROM already_read),
+           0
+         )::int",
     )
     .bind(course)
     .bind(user)
+    .fetch_one(pool)
+    .await
+}
+
+/// Inserts a `Submission` `ContentParticipationCount` row, ignoring conflicts
+/// if a concurrent request created it first.
+pub async fn upsert_badge_count(
+    pool: &PgPool,
+    course: i64,
+    user: i64,
+    unread_count: i32,
+    root_account: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.content_participation_counts
+           (content_type, context_type, context_id, user_id, unread_count, created_at, updated_at, root_account_id)
+         VALUES ('Submission', 'Course', $1, $2, $3, $4, $4, $5)
+         ON CONFLICT (context_id, context_type, user_id, content_type) DO NOTHING",
+    )
+    .bind(course)
+    .bind(user)
+    .bind(unread_count)
     .bind(now)
     .bind(root_account)
     .execute(pool)
     .await
     .map(drop)
+}
+
+/// Updates an existing `Submission` `ContentParticipationCount` row when its
+/// cached `unread_count` changes after the 30-minute TTL expires.
+pub async fn update_badge_count(
+    pool: &PgPool,
+    course: i64,
+    user: i64,
+    unread_count: i32,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.content_participation_counts
+         SET unread_count = $3, updated_at = $4
+         WHERE context_type = 'Course' AND context_id = $1
+           AND user_id = $2 AND content_type = 'Submission'",
+    )
+    .bind(course)
+    .bind(user)
+    .bind(unread_count)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `Account#canvas_authentication?`: an active (non-deleted) `canvas`
+/// authentication provider on the root account.
+pub async fn has_canvas_auth_provider(
+    pool: &PgPool,
+    root_account_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.authentication_providers
+           WHERE account_id = $1 AND workflow_state <> 'deleted' AND auth_type = 'canvas'
+         )",
+    )
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether `user_id` has any active `AccountUser` rows in `root_account_id`,
+/// its sub-accounts, or `site_admin_id` (`Account#all_account_users_for`).
+pub async fn user_has_account_users_in_root(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+    site_admin_id: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.account_users au
+           JOIN public.accounts a ON a.id = au.account_id
+           WHERE au.user_id = $1 AND au.workflow_state = 'active'
+             AND (au.account_id = $2 OR a.root_account_id = $2
+                  OR ($3::bigint IS NOT NULL AND (au.account_id = $3 OR a.root_account_id = $3)))
+         )",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .bind(site_admin_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// LTI 2 message handlers (`Lti::MessageHandler.lti_apps_tabs`) or an

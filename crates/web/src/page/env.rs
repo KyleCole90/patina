@@ -155,7 +155,7 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put(
         "SETTINGS",
         json!({
-            "open_registration": false,
+            "open_registration": s.open_registration,
             "collapse_global_nav": s.collapse_global_nav(),
             "release_notes_badge_disabled": false,
             "can_add_pronouns": s.root_settings.truthy("can_add_pronouns"),

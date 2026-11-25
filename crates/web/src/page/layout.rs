@@ -220,7 +220,15 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .map(|t| Tpl::from_safe_string(t.html(page.active_tab)))
         .collect();
     let enhanced_rubrics = page.context.as_ref().is_some_and(|c| c.enhanced_rubrics);
-    let crumbs: Vec<Tpl> = page.crumbs.iter().map(|c| context! { name => c.name, url => c.url }).collect();
+    let crumbs: Vec<Tpl> = page
+        .crumbs
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let id = page.crumb_ids.get(i).and_then(|o| o.as_deref());
+            context! { name => c.name, url => c.url, id => id }
+        })
+        .collect();
     let path = shell.fullpath.as_str();
     let title = page.title.unwrap_or_else(|| "Canvas LMS".into());
     let fonts_css = a.css_url("fonts", &variant).map_err(Fallback)?;
@@ -267,6 +275,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 observer_picker => course.is_some_and(|c| c.observer_picker),
                 student_view_href => page.student_view_button,
                 tabs => (!tabs.is_empty()).then_some(tabs),
+                term_subtitle => page.term_subtitle,
                 nav_name => nav::nav_name(path),
                 hide_menu_text => if collapse_course_menu { nav::show_menu_text(path) } else { nav::hide_menu_text(path) },
                 left_side_display => if collapse_course_menu { "none" } else { "block" },

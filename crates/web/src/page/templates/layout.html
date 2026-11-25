@@ -83,7 +83,7 @@
 
           <div class="ic-app-crumbs {% if enhanced_rubrics %}ic-app-crumbs-enhanced-rubrics{% endif %}">
               <nav id="breadcrumbs" role="navigation" aria-label="breadcrumbs"><ol><li class="home"><a href="/"><span class="ellipsible"><i class="icon-home" title="My Dashboard"><span class="screenreader-only">My Dashboard</span></i></span></a></li>
-              {%- for c in crumbs %}<li{% if loop.last %} aria-current="page"{% endif %}>{% if c.url %}<a href="{{ c.url }}"><span class="ellipsible">{{ c.name }}</span></a>{% else %}<span class="ellipsible">{{ c.name }}</span>{% endif %}</li>{% endfor %}</ol></nav>
+              {%- for c in crumbs %}<li{% if c.id %} id="{{ c.id }}"{% endif %}{% if loop.last %} aria-current="page"{% endif %}>{% if c.url %}<a href="{{ c.url }}"><span class="ellipsible">{{ c.name }}</span></a>{% else %}<span class="ellipsible">{{ c.name }}</span>{% endif %}</li>{% endfor %}</ol></nav>
           </div>
 
           <div id="nutrition_facts_container"></div>
@@ -114,6 +114,9 @@
           style="display: {{ left_side_display }}"
           >
           <div id="sticky-container" class="ic-sticky-frame">
+{%- if term_subtitle %}
+            <span id="section-tabs-header-subtitle" class="ellipsis">{{ term_subtitle }}</span>
+{%- endif %}
             <nav role="navigation" aria-label="{{ nav_name }}"><ul id="section-tabs">
             {%- for t in tabs %}{{ t }}{% endfor -%}
             </ul></nav>
