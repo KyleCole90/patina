@@ -69,6 +69,45 @@ pub async fn destroy(
     api::serve_json(app, req, move |call| destroy_action(call, course, assignment, lang)).await
 }
 
+pub async fn method_override(
+    State(app): State<AppState>,
+    Path((course, assignment)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let hdr_method = req
+        .headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    let is_form = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.starts_with("application/x-www-form-urlencoded")
+                || ct.starts_with("multipart/form-data")
+        });
+    api::serve_json(app, req, move |call| async move {
+        // Match `Rack::MethodOverride`: `_method` is read from form-encoded POST bodies
+        // (or `X-Http-Method-Override` header), not from query strings on JSON POSTs.
+        let method = if is_form {
+            call.params
+                .get("_method")
+                .map(str::to_ascii_lowercase)
+                .or(hdr_method)
+        } else {
+            hdr_method
+        };
+        match method.as_deref() {
+            Some("put" | "patch") => update_action(call, course, assignment, lang).await,
+            Some("delete") => destroy_action(call, course, assignment, lang).await,
+            _ => Err(Fallback("POST assignment without _method override")),
+        }
+    })
+    .await
+}
+
 pub async fn create_extensions(
     State(app): State<AppState>,
     Path((course, assignment)): Path<(String, String)>,
@@ -184,18 +223,7 @@ async fn show_action(
                 jwt_key,
             };
             let a_row = &rows.assignments[&asg_id];
-            let is_active_observer = me.is_some_and(|uid| {
-                p.facts.coursework.cw_enrollments.iter().any(|e| {
-                    e.course_id == CourseId(course.id)
-                        && e.user_id == UserId(uid)
-                        && e.kind == canvas_policy::facts::EnrollmentType::Observer
-                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive" | "completed")
-                })
-            });
-            if is_active_observer && a_row.only_visible_to_overrides {
-                return Err(Unported("observer differentiated assignment visibility"));
-            }
-            if !av.assignment_visible_to_user(a_row, me) {
+            if !av.assignment_visible_to_viewer_with_observed(a_row, me) {
                 return Ok(Err(()));
             }
 
@@ -956,6 +984,7 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
                 version_number: Some(0),
                 muted,
                 created_at: Some(now),
+                migration_id: None,
             };
             Some(
                 super::overrides::prepare_sync_assignment_overrides(

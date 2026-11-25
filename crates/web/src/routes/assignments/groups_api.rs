@@ -190,11 +190,6 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
         ..AssignmentNeed::default()
     };
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
-    // Rust's count for checkpointed parents differs from Rails here (0 vs 1,
-    // http_diff.py); hand those to Rails until the cause is found.
-    if need.include_needs_grading && rows.assignments.values().any(|a| a.has_sub_assignments) {
-        return Err(Fallback("assignment_groups#show checkpoint needs_grading_count"));
-    }
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(&call)?.to_string();
@@ -220,28 +215,12 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
                         && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
                 })
             });
-            let is_active_observer = me.is_some_and(|uid| {
-                p.facts.coursework.cw_enrollments.iter().any(|e| {
-                    e.course_id == CourseId(course.id)
-                        && e.user_id == UserId(uid)
-                        && e.kind == canvas_policy::facts::EnrollmentType::Observer
-                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive" | "completed")
-                })
-            });
-            if !can_read_all_asgs
-                && is_active_observer
-                && candidate_asgs
-                    .iter()
-                    .any(|a| rows.assignments.get(&a.id).is_some_and(|ar| ar.only_visible_to_overrides))
-            {
-                return Err(Unported("observer differentiated assignment visibility"));
-            }
             let visible_asgs: Vec<i64> = if !can_read_all_asgs && enrolled_in_course {
                 candidate_asgs
                     .iter()
                     .filter(|a| {
                         p.facts.coursework.assignments.get(&a.id).is_some()
-                            && av.assignment_visible_to_user(&rows.assignments[&a.id], me)
+                            && av.assignment_visible_to_viewer_with_observed(&rows.assignments[&a.id], me)
                     })
                     .map(|a| a.id)
                     .collect()

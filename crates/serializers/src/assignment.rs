@@ -2,7 +2,9 @@
 //! `Api::V1::AssignmentOverride#assignment_override_json` (`lib/api/v1/assignment.rb`,
 //! `lib/api/v1/assignment_override.rb`), plus `AssignmentRows` batch preloader.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 
 use canvas_db::serializer_assignment_rows::{self as adb, SimpleVal};
 use canvas_db::serializer_rows as db;
@@ -14,6 +16,7 @@ use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use crate::avatar::{b64url_nopad, hmac_sha1_hex, hmac_sha256_bytes};
+use crate::discussion::{DiscussionNeed, DiscussionRows, DiscussionView, TopicArgs};
 use crate::locked_for::{ContextModuleLock, LockInfo, locked_json};
 use crate::submission::{SubmissionArgs, assignment_expects_submission, assignment_new_quizzes_anonymous_participants};
 use crate::{Json, Need, Rows, Unported, View, opt, time};
@@ -82,6 +85,179 @@ pub struct AssignmentRows {
     pub course_peer_review_enabled: HashSet<i64>,
     pub assignments_with_peer_review_subs: HashSet<i64>,
     pub viewer_has_assigned_assessments: bool,
+    pub viewer_assessment_requests: HashMap<i64, Vec<adb::AssessmentRequestRow>>,
+    pub account_turnitin: HashMap<i64, adb::AccountTurnitinRow>,
+    pub in_closed_grading_period: HashSet<i64>,
+    pub group_in_closed_grading_period: HashSet<i64>,
+    pub discussion_rows: Option<Box<DiscussionRows>>,
+    /// Blueprint child content restrictions YAML keyed by `migration_id`.
+    pub mc_child_restrictions: HashMap<String, Option<String>>,
+    /// Blueprint master template restrictions YAML keyed by `(course_id, content_type, content_id)`.
+    pub mc_master_restrictions: HashMap<(i64, String, i64), Option<String>>,
+    /// Observed student IDs for `viewer` in `course` (for observer differentiated assignment visibility).
+    pub observed_students: Vec<i64>,
+}
+
+fn random_uuid_v4() -> String {
+    let mut b = [0u8; 16];
+    let s1 = RandomState::new();
+    let mut h1 = s1.build_hasher();
+    h1.write_u8(1);
+    let a = h1.finish().to_le_bytes();
+    let s2 = RandomState::new();
+    let mut h2 = s2.build_hasher();
+    h2.write_u8(2);
+    let c = h2.finish().to_le_bytes();
+    b[..8].copy_from_slice(&a);
+    b[8..].copy_from_slice(&c);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15]
+    )
+}
+
+/// Resolve `Account#turnitin_settings` truthiness along the account chain starting at `account_id`.
+pub fn account_chain_turnitin_enabled(
+    accounts: &HashMap<i64, adb::AccountTurnitinRow>,
+    account_id: i64,
+) -> bool {
+    let mut cur = Some(account_id);
+    let mut visited = Vec::new();
+    while let Some(aid) = cur {
+        if visited.contains(&aid) {
+            break;
+        }
+        visited.push(aid);
+        let Some(row) = accounts.get(&aid) else {
+            break;
+        };
+        let has_id = row.turnitin_account_id.as_deref().is_some_and(|s| !s.is_empty());
+        let has_secret = row.turnitin_crypted_secret.as_deref().is_some_and(|s| !s.is_empty());
+        if has_id && has_secret {
+            return Settings::parse(row.settings.as_deref()).truthy("enable_turnitin");
+        }
+        cur = row.parent_account_id;
+    }
+    false
+}
+
+/// Resolve `Account#closest_turnitin_originality` along the account chain (default `"immediate"`).
+pub fn account_chain_closest_turnitin_originality(
+    accounts: &HashMap<i64, adb::AccountTurnitinRow>,
+    account_id: i64,
+) -> String {
+    let mut cur = Some(account_id);
+    let mut visited = Vec::new();
+    while let Some(aid) = cur {
+        if visited.contains(&aid) {
+            break;
+        }
+        visited.push(aid);
+        let Some(row) = accounts.get(&aid) else {
+            break;
+        };
+        if let Some(orig) = row.turnitin_originality.as_deref().filter(|s| !s.is_empty()) {
+            return orig.to_string();
+        }
+        cur = row.parent_account_id;
+    }
+    "immediate".to_string()
+}
+
+fn turnitin_val_to_bool(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_i64().map_or(false, |i| i != 0),
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "t" | "yes" | "y" | "on"
+        ),
+        _ => false,
+    }
+}
+
+/// `Api::V1::Assignment#turnitin_settings_json` (`lib/api/v1/assignment.rb:577-594`).
+pub fn build_turnitin_settings_json(
+    raw_yaml: Option<&str>,
+    default_originality: &str,
+) -> Result<Map<String, Value>, Unported> {
+    let parsed = yaml_hash_to_json_value(raw_yaml)?;
+    let mut settings: Map<String, Value> = match parsed {
+        Value::Object(m) if !m.is_empty() => m,
+        _ => {
+            let mut m = Map::new();
+            m.insert(
+                "originality_report_visibility".into(),
+                Value::String(default_originality.to_string()),
+            );
+            m.insert("s_paper_check".into(), Value::String("1".into()));
+            m.insert("internet_check".into(), Value::String("1".into()));
+            m.insert("journal_check".into(), Value::String("1".into()));
+            m.insert("exclude_biblio".into(), Value::String("1".into()));
+            m.insert("exclude_quoted".into(), Value::String("1".into()));
+            m.insert("exclude_type".into(), Value::String("0".into()));
+            m.insert("exclude_value".into(), Value::String(String::new()));
+            m.insert("submit_papers_to".into(), Value::String("1".into()));
+            m
+        }
+    };
+    for key in [
+        "s_paper_check",
+        "internet_check",
+        "journal_check",
+        "exclude_biblio",
+        "exclude_quoted",
+        "submit_papers_to",
+    ] {
+        let b = settings.get(key).is_some_and(turnitin_val_to_bool);
+        settings.insert(key.into(), Value::Bool(b));
+    }
+    let ex_type = settings.shift_remove("exclude_type");
+    let ex_type_val = match ex_type.as_ref().and_then(|v| v.as_str()) {
+        Some("1") => Value::String("words".into()),
+        Some("2") => Value::String("percent".into()),
+        _ => Value::Null,
+    };
+    settings.insert("exclude_small_matches_type".into(), ex_type_val);
+
+    let ex_val = settings.shift_remove("exclude_value");
+    let ex_val_json = match ex_val {
+        Some(Value::Number(n)) => Value::Number(n),
+        Some(Value::String(s)) if !s.trim().is_empty() => {
+            let trimmed = s.trim();
+            let n: i64 = trimmed
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '-')
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0);
+            Value::Number(n.into())
+        }
+        _ => Value::Null,
+    };
+    settings.insert("exclude_small_matches_value".into(), ex_val_json);
+
+    const ALLOWED: &[&str] = &[
+        "originality_report_visibility",
+        "s_paper_check",
+        "internet_check",
+        "journal_check",
+        "exclude_biblio",
+        "exclude_quoted",
+        "exclude_small_matches_type",
+        "exclude_small_matches_value",
+        "submit_papers_to",
+    ];
+    let mut out = Map::new();
+    for key in ALLOWED {
+        if let Some(v) = settings.get(*key) {
+            out.insert((*key).to_string(), v.clone());
+        }
+    }
+    Ok(out)
 }
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
@@ -288,7 +464,7 @@ impl AssignmentRows {
             r.user_category_groups.entry((uid, cat_id)).or_insert((gid, name));
         }
 
-        // 10. Peer review submissions flag.
+        // 10. Peer review submissions flag & viewer assessment requests.
         let pr_asgs: Vec<i64> = asgs.iter().filter(|a| a.peer_reviews).map(|a| a.id).collect();
         r.assignments_with_peer_review_subs = adb::assignments_with_peer_review_submissions(pool, &pr_asgs)
             .await?
@@ -296,6 +472,91 @@ impl AssignmentRows {
             .collect();
         if let Some(v) = need.viewer {
             r.viewer_has_assigned_assessments = adb::user_has_assigned_assessments(pool, v).await?;
+            if r.viewer_has_assigned_assessments && !asg_ids.is_empty() {
+                for row in adb::viewer_assessment_requests(pool, v, &asg_ids).await? {
+                    r.viewer_assessment_requests
+                        .entry(row.assignment_id)
+                        .or_default()
+                        .push(row);
+                }
+            }
+        }
+
+        // 10b. Discussion rows for graded discussion topics (for `include_discussion_topic`).
+        if !topic_ids.is_empty() {
+            let dneed = DiscussionNeed {
+                course: need.course,
+                topics: topic_ids.clone(),
+                viewer: need.viewer,
+                include_assignment: false,
+                ..DiscussionNeed::default()
+            };
+            let drows = Box::pin(DiscussionRows::load(pool, &dneed, domain_root, now)).await?;
+            r.discussion_rows = Some(Box::new(drows));
+        }
+
+        // 10c. Closed grading periods per assignment / assignment_group.
+        for &cid in &course_ids {
+            let Some(ce) = r.course_extras.get(&cid) else {
+                continue;
+            };
+            if !ce.has_closed_grading_periods {
+                continue;
+            }
+            let c_asgs: Vec<i64> = asgs.iter().filter(|a| a.context_id == cid).map(|a| a.id).collect();
+            if c_asgs.is_empty() {
+                continue;
+            }
+            for aid in adb::assignments_in_closed_grading_period(pool, cid, &c_asgs, now).await? {
+                r.in_closed_grading_period.insert(aid);
+            }
+            for aid in adb::assignment_group_in_closed_grading_period_ids(
+                pool,
+                cid,
+                ce.enrollment_term_id,
+                &c_asgs,
+                now,
+            )
+            .await?
+            {
+                r.group_in_closed_grading_period.insert(aid);
+            }
+        }
+
+        // 10d. Master course (blueprint) child & master restrictions.
+        let mut child_mids: Vec<String> = Vec::new();
+        for &cid in &course_ids {
+            let Some(ce) = r.course_extras.get(&cid) else {
+                continue;
+            };
+            if ce.is_child_course {
+                for a in &asgs {
+                    if a.context_id == cid {
+                        if let Some(mid) = a.migration_id.as_deref() {
+                            if mid.starts_with("master_course_") {
+                                child_mids.push(mid.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if ce.is_master_course {
+                for (ct, obj_id, rest) in adb::master_course_template_restrictions(pool, cid).await? {
+                    r.mc_master_restrictions.insert((cid, ct, obj_id), rest);
+                }
+            }
+        }
+        if !child_mids.is_empty() {
+            child_mids.sort();
+            child_mids.dedup();
+            for (mid, rest) in adb::master_course_child_restrictions_by_mids(pool, &child_mids).await? {
+                r.mc_child_restrictions.insert(mid, rest);
+            }
+        }
+
+        // 10e. Observed students for viewer (used for observer differentiated assignment visibility).
+        if let (Some(cid), Some(uid)) = (need.course.or_else(|| course_ids.first().copied()), need.viewer) {
+            r.observed_students = adb::observed_student_ids(pool, cid, uid).await?;
         }
 
         // 11. Assignment visibility student list.
@@ -332,7 +593,14 @@ impl AssignmentRows {
                     None => None,
                 };
                 // `r.assignments` is filled at the end of `load`, so read `asgs`.
-                let (sub_asgs, normal_asgs): (Vec<i64>, Vec<i64>) = c_asgs
+                let (mod_unpub_asgs, non_mod_asgs): (Vec<i64>, Vec<i64>) = c_asgs
+                    .iter()
+                    .copied()
+                    .partition(|id| {
+                        asgs.iter()
+                            .any(|a| a.id == *id && a.moderated_grading && a.grades_published_at.is_none())
+                    });
+                let (sub_asgs, normal_asgs): (Vec<i64>, Vec<i64>) = non_mod_asgs
                     .iter()
                     .copied()
                     .partition(|id| asgs.iter().any(|a| a.id == *id && a.has_sub_assignments));
@@ -345,17 +613,34 @@ impl AssignmentRows {
                     {
                         r.needs_grading_counts.insert(aid, cnt);
                     }
+                    if let Some(me) = need.viewer {
+                        for (aid, cnt) in adb::needs_moderated_grading_counts(
+                            pool,
+                            cid,
+                            &mod_unpub_asgs,
+                            me,
+                            vis_secs.as_deref(),
+                        )
+                        .await?
+                        {
+                            r.needs_grading_counts.insert(aid, cnt);
+                        }
+                    }
                 }
                 if need.include_needs_grading_by_section {
+                    let (sec_sub_asgs, sec_normal_asgs): (Vec<i64>, Vec<i64>) = c_asgs
+                        .iter()
+                        .copied()
+                        .partition(|id| asgs.iter().any(|a| a.id == *id && a.has_sub_assignments));
                     for (aid, sid, cnt) in
-                        adb::needs_grading_counts_by_section(pool, cid, &normal_asgs, vis_secs.as_deref()).await?
+                        adb::needs_grading_counts_by_section(pool, cid, &sec_normal_asgs, vis_secs.as_deref()).await?
                     {
                         r.needs_grading_by_section.entry(aid).or_default().push((sid, cnt));
                     }
                     for (aid, sid, cnt) in adb::needs_grading_counts_by_section_for_sub_assignments(
                         pool,
                         cid,
-                        &sub_asgs,
+                        &sec_sub_asgs,
                         vis_secs.as_deref(),
                     )
                     .await?
@@ -386,6 +671,9 @@ impl AssignmentRows {
         r.base = Rows::load(pool, &base_need, domain_root).await?;
         let acct_ids: Vec<i64> = r.base.accounts.keys().copied().collect();
         r.has_brand_overrides = adb::accounts_have_brand_overrides(pool, &acct_ids).await?;
+        for trow in adb::accounts_turnitin_info(pool, &acct_ids).await? {
+            r.account_turnitin.insert(trow.id, trow);
+        }
 
         // Resolve course-level `peer_review_allocation_and_grading` flag (state: hidden, applies_to: Course).
         if !course_ids.is_empty() {
@@ -469,16 +757,47 @@ impl AssignmentRows {
             .values()
             .flatten()
             .copied()
+            .chain(self.observed_students.iter().copied())
             .map(UserId)
             .collect();
         gscope.users.extend(extra_users);
         gscope.groups = self.groups.keys().copied().collect();
-        let cw = CourseworkScope {
+        let mut cw = CourseworkScope {
             assignments: self.assignments.keys().copied().collect(),
             submissions: self.submissions.keys().copied().collect(),
             discussion_topics: self.discussion_topics.values().map(|t| t.id).collect(),
             discussion_entries: vec![],
         };
+        if let Some(drows) = &self.discussion_rows {
+            let (dg, dcw, _df) = drows.policy_scopes(viewer, domain_root);
+            let mut users: BTreeSet<i64> = gscope.users.iter().map(|u| u.0).collect();
+            users.extend(dg.users.iter().map(|u| u.0));
+            gscope.users = users.into_iter().map(UserId).collect();
+
+            let mut courses: BTreeSet<i64> = gscope.courses.iter().map(|c| c.0).collect();
+            courses.extend(dg.courses.iter().map(|c| c.0));
+            gscope.courses = courses.into_iter().map(CourseId).collect();
+
+            let mut accounts: BTreeSet<i64> = gscope.accounts.iter().map(|a| a.0).collect();
+            accounts.extend(dg.accounts.iter().map(|a| a.0));
+            gscope.accounts = accounts.into_iter().map(AccountId).collect();
+
+            let mut groups: BTreeSet<i64> = gscope.groups.into_iter().collect();
+            groups.extend(dg.groups);
+            gscope.groups = groups.into_iter().collect();
+
+            let mut sections: BTreeSet<i64> = gscope.course_sections.into_iter().collect();
+            sections.extend(dg.course_sections);
+            gscope.course_sections = sections.into_iter().collect();
+
+            let mut cw_asgs: BTreeSet<i64> = cw.assignments.into_iter().collect();
+            cw_asgs.extend(dcw.assignments);
+            cw.assignments = cw_asgs.into_iter().collect();
+
+            let mut cw_topics: BTreeSet<i64> = cw.discussion_topics.into_iter().collect();
+            cw_topics.extend(dcw.discussion_topics);
+            cw.discussion_topics = cw_topics.into_iter().collect();
+        }
         (gscope, cw)
     }
 }
@@ -514,6 +833,11 @@ pub struct AssignmentArgs<'a> {
     pub include_can_submit: bool,
     pub include_ab_guid: bool,
     pub empty_visibility_when_everyone: bool,
+    /// When `true` (matching `AssignmentVisibilityService` in `assignments_api#index`),
+    /// unpublished assignments return `assignment_visibility: []`.
+    /// When `false` (matching `Assignment#students_with_visibility` in `show`/`assignment_groups`),
+    /// unpublished assignments still check student visibility via overrides.
+    pub visibility_requires_published: bool,
     pub bucket: Option<&'a str>,
     /// Single submission id or array of submission ids (observed_users).
     pub submission: Option<AssignmentSubmission<'a>>,
@@ -557,6 +881,7 @@ impl Default for AssignmentArgs<'_> {
             include_can_submit: false,
             include_ab_guid: false,
             empty_visibility_when_everyone: false,
+            visibility_requires_published: false,
             bucket: None,
             submission: None,
             submission_includes: &[],
@@ -702,17 +1027,11 @@ impl AssignmentView<'_> {
         if args.include_webhook_info {
             return Err(Unported("assignment_json webhook_info"));
         }
-        if args.master_course_status.is_some() {
-            return Err(Unported("assignment_json master_course_status"));
-        }
         if self.rows.active_plugins.contains("assignment_freezer") {
             return Err(Unported("assignment_freezer plugin"));
         }
         if self.rows.active_plugins.contains("vericite") {
             return Err(Unported("vericite plugin"));
-        }
-        if self.rows.course_extras.get(&course_id).is_some_and(|ce| ce.turnitin_id.is_some()) {
-            return Err(Unported("turnitin enabled on course"));
         }
 
         // Check timezone for lock_explanation formatting if locked.
@@ -795,13 +1114,16 @@ impl AssignmentView<'_> {
         let description = api_user_content(raw_desc_for_api.as_deref(), self.rows.has_brand_overrides)?;
 
         // `secure_params` & `lti_context_id`
-        let lti_cid = a.lti_context_id.as_deref().ok_or(Unported("assignment without lti_context_id"))?;
+        let lti_cid_for_jwt = a
+            .lti_context_id
+            .clone()
+            .unwrap_or_else(random_uuid_v4);
         let include_lti_desc = description.as_deref().is_some_and(|d| !d.trim().is_empty());
         hash.insert(
             "secure_params".into(),
-            Value::String(self.secure_params_jwt(lti_cid, a.description.as_deref(), include_lti_desc)),
+            Value::String(self.secure_params_jwt(&lti_cid_for_jwt, a.description.as_deref(), include_lti_desc)),
         );
-        hash.insert("lti_context_id".into(), Value::String(lti_cid.to_string()));
+        hash.insert("lti_context_id".into(), opt(a.lti_context_id.clone()));
         hash.insert("course_id".into(), course_id.into());
         hash.insert("name".into(), opt(a.title.clone()));
         hash.insert("suppress_assignment".into(), a.suppress_assignment.into());
@@ -909,6 +1231,15 @@ impl AssignmentView<'_> {
         hash.insert("omit_from_final_grade".into(), a.omit_from_final_grade.into());
         hash.insert("hide_in_gradebook".into(), a.hide_in_gradebook.into());
 
+        let acct_id = self.course_account_id(course_id);
+        if account_chain_turnitin_enabled(&self.rows.account_turnitin, acct_id) {
+            let default_orig =
+                account_chain_closest_turnitin_originality(&self.rows.account_turnitin, acct_id);
+            let ts = build_turnitin_settings_json(a.turnitin_settings.as_deref(), &default_orig)?;
+            hash.insert("turnitin_enabled".into(), a.turnitin_enabled.into());
+            hash.insert("turnitin_settings".into(), Value::Object(ts));
+        }
+
         let quiz = self.rows.quizzes.get(&a.id).filter(|_| a.submission_types.as_deref() == Some("online_quiz"));
         let is_quiz_asg = quiz.is_some_and(|q| q.quiz_type.as_deref() == Some("assignment"));
         hash.insert("is_quiz_assignment".into(), is_quiz_asg.into());
@@ -991,7 +1322,10 @@ impl AssignmentView<'_> {
                 };
                 tool.insert("external_data".into(), ext_data);
                 tool.insert("resource_link_id".into(), opt(self.lti_resource_link_id(a.id)));
-                let rl = self.rows.resource_links.get(&(a.id, lti_cid.to_string()));
+                let rl = a
+                    .lti_context_id
+                    .as_deref()
+                    .and_then(|cid| self.rows.resource_links.get(&(a.id, cid.to_string())));
                 tool.insert("resource_link_title".into(), opt(rl.and_then(|x| x.title.clone())));
                 if let Some(cid) = tag.content_id {
                     tool.insert("content_type".into(), opt(tag.content_type.clone()));
@@ -1034,9 +1368,6 @@ impl AssignmentView<'_> {
 
         // `needs_grading_count` & `needs_grading_count_by_section`
         if !has(args.exclude_response_fields, "needs_grading_count") && self.view.course_can(course_id, "manage_grades") {
-            if a.moderated_grading && a.grades_published_at.is_none() {
-                return Err(Unported("needs_grading_count for unpublished moderated assignment"));
-            }
             if args.needs_grading_count_by_section {
                 let secs: Vec<Value> = self
                     .rows
@@ -1080,10 +1411,39 @@ impl AssignmentView<'_> {
 
         // Assessment requests
         if args.include_assessment_requests {
-            if self.rows.viewer_has_assigned_assessments {
-                return Err(Unported("assignment_json assessment_requests"));
-            }
-            hash.insert("assessment_requests".into(), json!([]));
+            let non_digital = matches!(
+                a.submission_types.as_deref().unwrap_or("").trim(),
+                "on_paper" | "none" | "not_graded" | ""
+            );
+            let pr_alloc = self.rows.course_peer_review_enabled.contains(&course_id);
+            let list: Vec<Value> = self
+                .rows
+                .viewer_assessment_requests
+                .get(&a.id)
+                .into_iter()
+                .flatten()
+                .map(|ar| {
+                    let asset_submitted = non_digital || ar.asset_submission_type.is_some();
+                    let available = if !asset_submitted {
+                        false
+                    } else if pr_alloc && !a.peer_review_submission_required {
+                        true
+                    } else {
+                        non_digital || ar.assessor_submission_type.is_some()
+                    };
+                    let mut m = Map::new();
+                    m.insert("workflow_state".into(), Value::String(ar.workflow_state.clone()));
+                    if a.anonymous_peer_reviews {
+                        m.insert("anonymous_id".into(), opt(ar.asset_anonymous_id.clone()));
+                    } else {
+                        m.insert("user_id".into(), ar.user_id.into());
+                        m.insert("user_name".into(), opt(ar.user_name.clone()));
+                    }
+                    m.insert("available".into(), available.into());
+                    Value::Object(m)
+                })
+                .collect();
+            hash.insert("assessment_requests".into(), Value::Array(list));
         }
 
         let active_ra = self
@@ -1127,8 +1487,47 @@ impl AssignmentView<'_> {
             }
         }
 
+        if args.include_discussion_topic && a.parent_assignment_id.is_some() {
+            // calendar sub_assignment events still build titles without
+            // `title_with_required_replies`; keep them on Rails.
+            return Err(Unported("assignment_json discussion_topic sub_assignment"));
+        }
         if args.include_discussion_topic && self.assignment_is_discussion_topic(a) {
-            return Err(Unported("assignment_json discussion_topic"));
+            let dt = &self.rows.discussion_topics[&a.id];
+            let drows = self
+                .rows
+                .discussion_rows
+                .as_deref()
+                .ok_or(Unported("assignment_json discussion_topic rows missing"))?;
+            let topic_row = drows
+                .topics
+                .get(&dt.id)
+                .ok_or(Unported("assignment_json discussion_topic row missing"))?;
+            if topic_row.attachment_id.is_some() {
+                return Err(Unported("assignment_json discussion_topic with attachment"));
+            }
+            let dview = View {
+                p: self.view.p,
+                rows: &drows.base,
+                viewer: self.view.viewer,
+                domain_root: self.view.domain_root,
+                origin: self.view.origin,
+            };
+            let dv = DiscussionView {
+                view: &dview,
+                rows: drows,
+                encryption_key: self.encryption_key,
+                jwt_key: self.jwt_key,
+            };
+            let dt_json = dv.discussion_topic_api_json(
+                dt.id,
+                &TopicArgs {
+                    include_assignment: false,
+                    exclude_messages: exclude_desc,
+                    ..TopicArgs::default()
+                },
+            )?;
+            hash.insert("discussion_topic".into(), Value::Object(dt_json));
         }
 
         // `all_dates`
@@ -1200,7 +1599,7 @@ impl AssignmentView<'_> {
             if !(args.empty_visibility_when_everyone && self.assignment_visible_to_everyone(a)) {
                 if let Some(students) = self.rows.course_students.get(&course_id) {
                     for &uid in students {
-                        if self.assignment_visible_to_user(a, Some(uid)) {
+                        if self.assignment_visible_to_student(a, uid, args.visibility_requires_published) {
                             vis_ids.push(Value::String(uid.to_string()));
                         }
                     }
@@ -1279,6 +1678,11 @@ impl AssignmentView<'_> {
             format!("{}/courses/{course_id}/assignments/{}/submissions?zip=1", self.view.origin, a.id)
         };
         hash.insert("submissions_download_url".into(), Value::String(dl_url));
+
+        if let Some(mc_status) = args.master_course_status {
+            let topic = self.rows.discussion_topics.get(&a.id);
+            self.append_master_course_restriction_data(&mut hash, a, quiz, topic, mc_status)?;
+        }
 
         hash.insert("post_manually".into(), self.assignment_post_manually(a).into());
         hash.insert("anonymous_grading".into(), a.anonymous_grading.unwrap_or(false).into());
@@ -1413,15 +1817,15 @@ impl AssignmentView<'_> {
     }
 
     fn assignment_in_closed_grading_period(&self, a: &adb::Assignment) -> Result<bool, Unported> {
-        if self
+        if !self
             .rows
             .course_extras
             .get(&a.context_id)
             .is_some_and(|c| c.has_closed_grading_periods)
         {
-            return Err(Unported("in_closed_grading_period with closed grading periods"));
+            return Ok(false);
         }
-        Ok(false)
+        Ok(self.rows.in_closed_grading_period.contains(&a.id))
     }
 
     fn can_view_speed_grader(&self, course_id: i64) -> bool {
@@ -1568,30 +1972,161 @@ impl AssignmentView<'_> {
             .any(|m| !ovs.iter().any(|o| o.context_module_id == Some(*m)))
     }
 
-    pub fn assignment_visible_to_user(&self, a: &adb::Assignment, user_id: Option<i64>) -> bool {
+    fn append_master_course_restriction_data(
+        &self,
+        hash: &mut Map<String, Value>,
+        a: &adb::Assignment,
+        quiz: Option<&adb::Quiz>,
+        topic: Option<&adb::DiscussionTopic>,
+        status: MasterCourseStatus,
+    ) -> Result<(), Unported> {
+        const ASSIGNMENT_LOCK_KEYS: &[&str] = &[
+            "content",
+            "settings",
+            "due_dates",
+            "availability_dates",
+            "points",
+            "state",
+        ];
+        match status {
+            MasterCourseStatus::Child => {
+                let Some(mid) = a.migration_id.as_deref().filter(|m| m.starts_with("master_course_")) else {
+                    return Ok(());
+                };
+                hash.insert("is_master_course_child_content".into(), Value::Bool(true));
+                let raw = self
+                    .rows
+                    .mc_child_restrictions
+                    .get(mid)
+                    .and_then(|o| o.as_deref());
+                let parsed = yaml_hash_to_json_value(raw)?;
+                let obj = match parsed {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                let is_restricted = obj.get("all").is_some_and(|v| v == &Value::Bool(true))
+                    || ASSIGNMENT_LOCK_KEYS
+                        .iter()
+                        .any(|k| obj.get(*k).is_some_and(|v| v == &Value::Bool(true)));
+                hash.insert("restricted_by_master_course".into(), Value::Bool(is_restricted));
+                if is_restricted {
+                    hash.insert("master_course_restrictions".into(), Value::Object(obj));
+                }
+            }
+            MasterCourseStatus::Master => {
+                let (ct, cid) = if let Some(q) = quiz {
+                    ("Quizzes::Quiz", q.id)
+                } else if let Some(t) = topic {
+                    ("DiscussionTopic", t.id)
+                } else if let Some(&wp_id) = self.rows.wiki_pages.get(&a.id) {
+                    ("WikiPage", wp_id)
+                } else {
+                    ("Assignment", a.id)
+                };
+                hash.insert("is_master_course_master_content".into(), Value::Bool(true));
+                let raw = self
+                    .rows
+                    .mc_master_restrictions
+                    .get(&(a.context_id, ct.to_string(), cid))
+                    .and_then(|o| o.as_deref());
+                let parsed = yaml_hash_to_json_value(raw)?;
+                let obj = match parsed {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                };
+                let is_restricted = obj.values().any(|v| match v {
+                    Value::Bool(b) => *b,
+                    Value::Null => false,
+                    _ => true,
+                });
+                hash.insert("restricted_by_master_course".into(), Value::Bool(is_restricted));
+                if is_restricted {
+                    hash.insert("master_course_restrictions".into(), Value::Object(obj));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn assignment_visible_to_viewer_with_observed(
+        &self,
+        a: &adb::Assignment,
+        viewer: Option<i64>,
+    ) -> bool {
+        let is_active_observer = viewer.is_some_and(|uid| {
+            self.view.p.facts.coursework.cw_enrollments.iter().any(|e| {
+                e.course_id == CourseId(a.context_id)
+                    && e.user_id == UserId(uid)
+                    && e.kind == canvas_policy::facts::EnrollmentType::Observer
+                    && !matches!(
+                        e.workflow_state.as_str(),
+                        "deleted" | "rejected" | "inactive" | "completed"
+                    )
+            })
+        });
+        if is_active_observer {
+            // `DifferentiableAssignment.filter`:
+            // - observer following no students -> don't filter (except unpublished/deleted still hidden)
+            // - observer following students -> visible if visible to self or any observed student
+            if matches!(a.workflow_state.as_str(), "deleted" | "unpublished") {
+                return false;
+            }
+            if self.rows.observed_students.is_empty() {
+                return true;
+            }
+            return self.assignment_visible_to_user(a, viewer)
+                || self
+                    .rows
+                    .observed_students
+                    .iter()
+                    .any(|&sid| self.assignment_visible_to_user(a, Some(sid)));
+        }
+        self.assignment_visible_to_user(a, viewer)
+    }
+
+    /// Student-only visibility for `assignment_visibility` (admin roles do not bypass).
+    /// `require_published == true` matches `AssignmentVisibilityService`;
+    /// `require_published == false` matches `Assignment#students_with_visibility`.
+    pub fn assignment_visible_to_student(&self, a: &adb::Assignment, uid: i64, require_published: bool) -> bool {
+        if require_published && a.workflow_state != "published" {
+            return false;
+        }
+        if a.workflow_state == "deleted" {
+            return false;
+        }
         if self.assignment_visible_to_everyone(a) {
             return true;
         }
-        let Some(uid) = user_id else {
-            return false;
-        };
-        // Check admin/teacher/public first.
-        let c = &self.view.p.facts.courses[&CourseId(a.context_id)];
-        if [
-            "read_as_admin",
-            "manage_grades",
-            "manage_assignments_add",
-            "manage_assignments_edit",
-            "manage_assignments_delete",
-        ]
-        .iter()
-        .any(|r| self.view.p.grants(c, Some(UserId(uid)), r))
-        {
-            return true;
+        self.assignment_visible_to_student_overrides(a, uid)
+    }
+
+    pub fn assignment_visible_to_user(&self, a: &adb::Assignment, user_id: Option<i64>) -> bool {
+        if let Some(uid) = user_id {
+            // Check admin/teacher/public first.
+            let c = &self.view.p.facts.courses[&CourseId(a.context_id)];
+            if [
+                "read_as_admin",
+                "manage_grades",
+                "manage_assignments_add",
+                "manage_assignments_edit",
+                "manage_assignments_delete",
+            ]
+            .iter()
+            .any(|r| self.view.p.grants(c, Some(UserId(uid)), r))
+            {
+                return true;
+            }
         }
         if matches!(a.workflow_state.as_str(), "deleted" | "unpublished") {
             return false;
         }
+        if self.assignment_visible_to_everyone(a) {
+            return true;
+        }
+        user_id.is_some_and(|uid| self.assignment_visible_to_student_overrides(a, uid))
+    }
+
+    fn assignment_visible_to_student_overrides(&self, a: &adb::Assignment, uid: i64) -> bool {
         // Check student enrollments + overrides via Policy's coursework facts.
         let cw = &self.view.p.facts.coursework;
         let student_secs: Vec<i64> = cw

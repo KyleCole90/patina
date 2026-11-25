@@ -84,6 +84,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(pages::show_assignment).delete(web_actions::web_destroy_assignment)),
         )
         .route(
+            "/courses/{course_id}/assignments/{assignment_id}/",
+            ported(get(pages::show_assignment).delete(web_actions::web_destroy_assignment)),
+        )
+        .route(
             "/courses/{course_id}/assignments/{assignment_id}/edit",
             ported(get(pages::edit_assignment)),
         )
@@ -97,7 +101,10 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/peer_reviews/{id}",
-            ported(axum::routing::delete(web_actions::delete_peer_review)),
+            ported(
+                axum::routing::delete(web_actions::delete_peer_review)
+                    .post(web_actions::delete_peer_review_method_override),
+            ),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/assign_peer_reviews",
@@ -141,6 +148,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(assignments_index).post(api_crud::create)),
         )
         .route(
+            "/api/v1/courses/{course_id}/assignments/",
+            ported(get(assignments_index).post(api_crud::create)),
+        )
+        .route(
             "/api/v1/courses/{course_id}/assignments.json",
             ported(get(assignments_index).post(api_crud::create)),
         )
@@ -162,7 +173,12 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}",
-            ported(get(api_crud::show).put(api_crud::update).delete(api_crud::destroy)),
+            ported(
+                get(api_crud::show)
+                    .put(api_crud::update)
+                    .post(api_crud::method_override)
+                    .delete(api_crud::destroy),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/extensions",
@@ -183,7 +199,12 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/overrides/{id}",
-            ported(get(overrides::show).put(overrides::update).delete(overrides::destroy)),
+            ported(
+                get(overrides::show)
+                    .put(overrides::update)
+                    .post(overrides::method_override)
+                    .delete(overrides::destroy),
+            ),
         )
         .route(
             "/api/v1/groups/{group_id}/assignments/{assignment_id}/override",
@@ -879,28 +900,12 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                         && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
                 })
             });
-            let is_active_observer = me.is_some_and(|uid| {
-                p.facts.coursework.cw_enrollments.iter().any(|e| {
-                    e.course_id == CourseId(course.id)
-                        && e.user_id == UserId(uid)
-                        && e.kind == canvas_policy::facts::EnrollmentType::Observer
-                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive" | "completed")
-                })
-            });
-            if !can_read_all_asgs
-                && is_active_observer
-                && candidate_asgs
-                    .iter()
-                    .any(|a| rows.assignments.get(&a.id).is_some_and(|ar| ar.only_visible_to_overrides))
-            {
-                return Err(Unported("observer differentiated assignment visibility"));
-            }
             let visible_asgs: Vec<&adb::CourseAssignmentRef> = if !can_read_all_asgs && enrolled_in_course {
                 candidate_asgs
                     .iter()
                     .filter(|a| {
                         p.facts.coursework.assignments.get(&a.id).is_some()
-                            && av.assignment_visible_to_user(&rows.assignments[&a.id], me)
+                            && av.assignment_visible_to_viewer_with_observed(&rows.assignments[&a.id], me)
                     })
                     .collect()
             } else {
@@ -1129,21 +1134,6 @@ async fn assignments_action(
                         && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
                 })
             });
-            let is_active_observer = me.is_some_and(|uid| {
-                p.facts.coursework.cw_enrollments.iter().any(|e| {
-                    e.course_id == CourseId(course.id)
-                        && e.user_id == UserId(uid)
-                        && e.kind == canvas_policy::facts::EnrollmentType::Observer
-                        && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive" | "completed")
-                })
-            });
-            if is_active_observer
-                && all_ids
-                    .iter()
-                    .any(|id| vis_rows.assignments.get(id).is_some_and(|ar| ar.only_visible_to_overrides))
-            {
-                return Err(Unported("observer differentiated assignment visibility"));
-            }
             if !enrolled_in_course {
                 return Ok(all_ids.clone());
             }
@@ -1158,7 +1148,7 @@ async fn assignments_action(
                 all_ids
                     .iter()
                     .copied()
-                    .filter(|id| av.assignment_visible_to_user(&vis_rows.assignments[id], me))
+                    .filter(|id| av.assignment_visible_to_viewer_with_observed(&vis_rows.assignments[id], me))
                     .collect(),
             )
         })
@@ -1191,7 +1181,9 @@ async fn assignments_action(
     }
 
     let includes = ruby_array(params, "include").unwrap_or_default();
-    let include_peer_review = has_str(&includes, "peer_review");
+    // Note: Rails `AssignmentsApiController#index` does NOT pass `include_peer_review`
+    // to `assignment_json` (unlike `show`/`create`/`update` and `assignment_groups`).
+    let include_peer_review = false;
     let include_submission = has_str(&includes, "submission");
     let observed_users = include_submission && has_str(&includes, "observed_users");
     let override_dates = if params.has("override_assignment_dates") {
@@ -1281,11 +1273,13 @@ async fn assignments_action(
                     needs_grading_count_by_section: needs_grading_by_section,
                     include_can_edit: has_str(&includes, "can_edit"),
                     include_visibility,
+                    visibility_requires_published: true,
                     include_score_statistics: has_str(&includes, "score_statistics"),
                     include_overrides,
                     include_ab_guid: has_str(&includes, "ab_guid"),
                     include_checkpoints: has_str(&includes, "checkpoints"),
                     include_peer_review,
+                    master_course_status: None,
                     submission: sub,
                     submission_includes: &includes,
                     ..AssignmentArgs::default()

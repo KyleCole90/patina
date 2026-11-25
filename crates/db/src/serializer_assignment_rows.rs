@@ -1584,3 +1584,329 @@ pub async fn needs_grading_counts_by_section_for_sub_assignments(
         .await
     }
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AccountTurnitinRow {
+    pub id: i64,
+    pub parent_account_id: Option<i64>,
+    pub turnitin_account_id: Option<String>,
+    pub turnitin_crypted_secret: Option<String>,
+    pub settings: Option<String>,
+    pub turnitin_originality: Option<String>,
+}
+
+/// Loads Turnitin account configuration fields for resolving `Account#turnitin_settings`
+/// and `Account#closest_turnitin_originality`.
+pub async fn accounts_turnitin_info(
+    pool: &PgPool,
+    account_ids: &[i64],
+) -> Result<Vec<AccountTurnitinRow>, sqlx::Error> {
+    if account_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, parent_account_id, turnitin_account_id, turnitin_crypted_secret,
+                settings::text AS settings, turnitin_originality
+         FROM public.accounts
+         WHERE id = ANY($1)",
+    )
+    .bind(account_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssessmentRequestRow {
+    pub assignment_id: i64,
+    pub workflow_state: String,
+    pub user_id: i64,
+    pub user_name: Option<String>,
+    pub asset_anonymous_id: Option<String>,
+    pub asset_submission_type: Option<String>,
+    pub assessor_submission_type: Option<String>,
+}
+
+/// Assigned peer review assessment requests for `viewer_id` on `assignment_ids`,
+/// matching `user.assigned_assessments.where(assessor_asset: submission)`.
+pub async fn viewer_assessment_requests(
+    pool: &PgPool,
+    viewer_id: i64,
+    assignment_ids: &[i64],
+) -> Result<Vec<AssessmentRequestRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT assessor_sub.assignment_id, ar.workflow_state, ar.user_id,
+                u.name AS user_name,
+                asset_sub.anonymous_id AS asset_anonymous_id,
+                asset_sub.submission_type AS asset_submission_type,
+                assessor_sub.submission_type AS assessor_submission_type
+         FROM public.assessment_requests ar
+         JOIN public.submissions assessor_sub
+           ON assessor_sub.id = ar.assessor_asset_id AND ar.assessor_asset_type = 'Submission'
+         JOIN public.submissions asset_sub
+           ON asset_sub.id = ar.asset_id AND ar.asset_type = 'Submission'
+         JOIN public.users u ON u.id = ar.user_id
+         WHERE ar.assessor_id = $1
+           AND assessor_sub.user_id = $1
+           AND assessor_sub.assignment_id = ANY($2)
+           AND assessor_sub.workflow_state <> 'deleted'
+         ORDER BY ar.id",
+    )
+    .bind(viewer_id)
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Assignment IDs in `assignment_ids` that are in a closed grading period per
+/// `AbstractAssignment#in_closed_grading_period?`.
+pub async fn assignments_in_closed_grading_period(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT s.assignment_id
+         FROM public.submissions s
+         JOIN public.grading_periods gp ON gp.id = s.grading_period_id
+         JOIN public.enrollments e ON e.user_id = s.user_id
+         WHERE s.assignment_id = ANY($1)
+           AND s.workflow_state <> 'deleted'
+           AND gp.workflow_state = 'active'
+           AND gp.close_date < $3
+           AND e.course_id = $2
+           AND e.type = 'StudentEnrollment'
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive')",
+    )
+    .bind(assignment_ids)
+    .bind(course_id)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
+
+/// Assignment IDs in `assignment_ids` that are in a closed grading period per
+/// `Api::V1::AssignmentGroup#in_closed_grading_period_hash`.
+pub async fn assignment_group_in_closed_grading_period_ids(
+    pool: &PgPool,
+    course_id: i64,
+    enrollment_term_id: i64,
+    assignment_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    // Resolve GradingPeriodGroup.for_course(context): course's own active group first,
+    // otherwise enrollment_term's active group.
+    let gpg_id: Option<i64> = sqlx::query_scalar(
+        "SELECT COALESCE(
+           (SELECT id FROM public.grading_period_groups
+            WHERE course_id = $1 AND workflow_state = 'active'
+            ORDER BY id LIMIT 1),
+           (SELECT gpg.id FROM public.enrollment_terms et
+            JOIN public.grading_period_groups gpg ON gpg.id = et.grading_period_group_id
+            WHERE et.id = $2 AND gpg.workflow_state = 'active'
+            LIMIT 1)
+         )",
+    )
+    .bind(course_id)
+    .bind(enrollment_term_id)
+    .fetch_one(pool)
+    .await?;
+    let Some(gpg_id) = gpg_id else {
+        return Ok(vec![]);
+    };
+    let periods: Vec<(i64, NaiveDateTime, NaiveDateTime)> = sqlx::query_as(
+        "SELECT id, end_date, COALESCE(close_date, end_date)
+         FROM public.grading_periods
+         WHERE grading_period_group_id = $1 AND workflow_state = 'active'
+         ORDER BY end_date DESC, id ASC",
+    )
+    .bind(gpg_id)
+    .fetch_all(pool)
+    .await?;
+    let closed_ids: Vec<i64> = periods
+        .iter()
+        .filter(|(_, _, close_date)| *close_date < now)
+        .map(|(id, _, _)| *id)
+        .collect();
+    if closed_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let last_close_closed = periods.first().is_some_and(|(_, _, close_date)| now > *close_date);
+    if last_close_closed {
+        sqlx::query_scalar(
+            "SELECT DISTINCT s.assignment_id
+             FROM public.submissions s
+             WHERE s.assignment_id = ANY($1)
+               AND s.workflow_state <> 'deleted'
+               AND (s.grading_period_id = ANY($2) OR s.grading_period_id IS NULL)",
+        )
+        .bind(assignment_ids)
+        .bind(&closed_ids)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT s.assignment_id
+             FROM public.submissions s
+             WHERE s.assignment_id = ANY($1)
+               AND s.workflow_state <> 'deleted'
+               AND s.grading_period_id = ANY($2)",
+        )
+        .bind(assignment_ids)
+        .bind(&closed_ids)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+/// Needs grading count for unpublished moderated assignments per
+/// `NeedsGradingCountQueryLegacy#needs_moderated_grading_count`.
+pub async fn needs_moderated_grading_counts(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_ids: &[i64],
+    viewer_id: i64,
+    visible_section_ids: Option<&[i64]>,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(secs) = visible_section_ids {
+        sqlx::query_as(
+            "WITH graded_by_me AS (
+               SELECT DISTINCT s.id AS sub_id
+               FROM public.submissions s
+               JOIN public.moderated_grading_provisional_grades pg ON pg.submission_id = s.id
+               WHERE s.assignment_id = ANY($1)
+                 AND pg.final = false AND pg.scorer_id = $3 AND pg.score IS NOT NULL
+             ),
+             other_pg_counts AS (
+               SELECT s.id AS sub_id, s.assignment_id, s.user_id, COUNT(*) AS cnt
+               FROM public.submissions s
+               JOIN public.moderated_grading_provisional_grades pg ON pg.submission_id = s.id
+               WHERE s.assignment_id = ANY($1)
+                 AND pg.final = false AND pg.scorer_id <> $3
+               GROUP BY s.id, s.assignment_id, s.user_id
+             ),
+             enough_other_pg AS (
+               SELECT o.sub_id
+               FROM other_pg_counts o
+               LEFT JOIN public.moderated_grading_selections sel
+                 ON sel.assignment_id = o.assignment_id AND sel.student_id = o.user_id
+               WHERE o.cnt >= CASE WHEN sel.id IS NOT NULL THEN 2 ELSE 1 END
+             )
+             SELECT s.assignment_id, COUNT(DISTINCT s.user_id)
+             FROM public.submissions s
+             JOIN public.enrollments e ON e.user_id = s.user_id
+             WHERE s.assignment_id = ANY($1)
+               AND e.course_id = $2
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.workflow_state = 'active'
+               AND e.course_section_id = ANY($4)
+               AND s.submission_type IS NOT NULL
+               AND COALESCE(s.excused, false) = false
+               AND (s.workflow_state = 'pending_review'
+                    OR (s.workflow_state IN ('submitted', 'graded')
+                        AND (s.score IS NULL OR s.grade_matches_current_submission = false)))
+               AND s.id NOT IN (SELECT sub_id FROM graded_by_me)
+               AND s.id NOT IN (SELECT sub_id FROM enough_other_pg)
+             GROUP BY s.assignment_id",
+        )
+        .bind(assignment_ids)
+        .bind(course_id)
+        .bind(viewer_id)
+        .bind(secs)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "WITH graded_by_me AS (
+               SELECT DISTINCT s.id AS sub_id
+               FROM public.submissions s
+               JOIN public.moderated_grading_provisional_grades pg ON pg.submission_id = s.id
+               WHERE s.assignment_id = ANY($1)
+                 AND pg.final = false AND pg.scorer_id = $3 AND pg.score IS NOT NULL
+             ),
+             other_pg_counts AS (
+               SELECT s.id AS sub_id, s.assignment_id, s.user_id, COUNT(*) AS cnt
+               FROM public.submissions s
+               JOIN public.moderated_grading_provisional_grades pg ON pg.submission_id = s.id
+               WHERE s.assignment_id = ANY($1)
+                 AND pg.final = false AND pg.scorer_id <> $3
+               GROUP BY s.id, s.assignment_id, s.user_id
+             ),
+             enough_other_pg AS (
+               SELECT o.sub_id
+               FROM other_pg_counts o
+               LEFT JOIN public.moderated_grading_selections sel
+                 ON sel.assignment_id = o.assignment_id AND sel.student_id = o.user_id
+               WHERE o.cnt >= CASE WHEN sel.id IS NOT NULL THEN 2 ELSE 1 END
+             )
+             SELECT s.assignment_id, COUNT(DISTINCT s.user_id)
+             FROM public.submissions s
+             JOIN public.enrollments e ON e.user_id = s.user_id
+             WHERE s.assignment_id = ANY($1)
+               AND e.course_id = $2
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.workflow_state = 'active'
+               AND s.submission_type IS NOT NULL
+               AND COALESCE(s.excused, false) = false
+               AND (s.workflow_state = 'pending_review'
+                    OR (s.workflow_state IN ('submitted', 'graded')
+                        AND (s.score IS NULL OR s.grade_matches_current_submission = false)))
+               AND s.id NOT IN (SELECT sub_id FROM graded_by_me)
+               AND s.id NOT IN (SELECT sub_id FROM enough_other_pg)
+             GROUP BY s.assignment_id",
+        )
+        .bind(assignment_ids)
+        .bind(course_id)
+        .bind(viewer_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+/// Master course restrictions YAML keyed by `migration_id` for blueprint child content.
+pub async fn master_course_child_restrictions_by_mids(
+    pool: &PgPool,
+    migration_ids: &[String],
+) -> Result<Vec<(String, Option<String>)>, sqlx::Error> {
+    if migration_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT migration_id, restrictions
+         FROM public.master_courses_master_content_tags
+         WHERE migration_id = ANY($1)",
+    )
+    .bind(migration_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Master course restrictions YAML keyed by `(content_type, content_id)` for a blueprint master course.
+pub async fn master_course_template_restrictions(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(String, i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT mct.content_type, mct.content_id, mct.restrictions
+         FROM public.master_courses_master_content_tags mct
+         JOIN public.master_courses_master_templates mt ON mt.id = mct.master_template_id
+         WHERE mt.course_id = $1
+           AND mt.full_course = true
+           AND mt.workflow_state = 'active'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}

@@ -90,6 +90,43 @@ pub async fn destroy(
     api::serve_json(app, req, move |call| destroy_action(call, course, asg, id, lang)).await
 }
 
+pub async fn method_override(
+    State(app): State<AppState>,
+    Path((course, asg, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let hdr_method = req
+        .headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    let is_form = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.starts_with("application/x-www-form-urlencoded")
+                || ct.starts_with("multipart/form-data")
+        });
+    api::serve_json(app, req, move |call| async move {
+        let method = if is_form {
+            call.params
+                .get("_method")
+                .map(str::to_ascii_lowercase)
+                .or(hdr_method)
+        } else {
+            hdr_method
+        };
+        match method.as_deref() {
+            Some("put" | "patch") => update_action(call, course, asg, id, lang).await,
+            Some("delete") => destroy_action(call, course, asg, id, lang).await,
+            _ => Err(Fallback("POST assignment_override without _method override")),
+        }
+    })
+    .await
+}
+
 pub async fn batch_retrieve(
     State(app): State<AppState>,
     Path(course): Path<String>,
@@ -827,7 +864,7 @@ fn title_from_student_count(n: usize) -> String {
 async fn interpret_override_input(
     pool: &canvas_db::PgPool,
     course_id: i64,
-    asg: &store::AssignmentWriteMeta,
+    effective_group_category_id: Option<i64>,
     existing_set_type: Option<&str>,
     existing_title: Option<&str>,
     data_param: Option<&Param>,
@@ -927,7 +964,9 @@ async fn interpret_override_input(
                     } else {
                         errors.push("group_id is not valid".into());
                     }
-                } else if asg.group_category_id.is_some() && g.group_category_id == asg.group_category_id {
+                } else if effective_group_category_id.is_some()
+                    && g.group_category_id == effective_group_category_id
+                {
                     set_type = Some("Group".into());
                     set_id = Some(g.id);
                     set_name = g.name;
@@ -1181,7 +1220,7 @@ async fn create_action(call: Call, raw_course: String, raw_asg: String, lang: Op
     let parsed = match interpret_override_input(
         pool,
         course.id,
-        &asg,
+        asg.group_category_id,
         None,
         None,
         call.params.value("assignment_override"),
@@ -1363,7 +1402,7 @@ async fn update_action(
     let parsed = match interpret_override_input(
         pool,
         course.id,
-        &asg,
+        asg.group_category_id,
         Some(existing_st),
         Some(&existing_ov.title),
         call.params.value("assignment_override"),
@@ -1682,12 +1721,14 @@ impl PreparedOverrideSync {
 }
 
 /// Read-only validation and planning for `assignment_overrides` batch sync
-/// (`prepare_assignment_overrides_for_batch_update`). Any error or unmodeled
-/// edge case returns `Err(Fallback(...))` BEFORE any DB mutation happens.
-pub(super) async fn prepare_sync_assignment_overrides(
+/// (`prepare_assignment_overrides_for_batch_update`) for any learning object.
+/// Any error or unmodeled edge case returns `Err(Fallback(...))` BEFORE any DB mutation happens.
+pub(super) async fn prepare_sync_object_overrides(
     pool: &canvas_db::PgPool,
     course_id: i64,
-    asg: &store::AssignmentWriteMeta,
+    existing: Vec<adb::AssignmentOverride>,
+    effective_group_category_id: Option<i64>,
+    allow_due_at: bool,
     raw_param: Option<&Param>,
     perm: &mut CwPerm<'_>,
     me: i64,
@@ -1699,7 +1740,6 @@ pub(super) async fn prepare_sync_assignment_overrides(
         return Err(Fallback("sync_overrides invalid array"));
     };
 
-    let existing = store::all_active_overrides_for_assignment(pool, asg.id).await?;
     if items.is_empty() && existing.is_empty() {
         return Ok(PreparedOverrideSync {
             to_delete: vec![],
@@ -1731,7 +1771,12 @@ pub(super) async fn prepare_sync_assignment_overrides(
     let mut to_delete: Vec<i64> = Vec::new();
     for ov in existing {
         if ov.context_module_id.is_some() {
-            return Err(Fallback("sync_overrides module override"));
+            if keep_ids.contains(&ov.id) {
+                return Err(Fallback("sync_overrides module override"));
+            }
+            // `learning_object.assignment_overrides.where(id: to_delete).destroy_all`
+            // only destroys direct overrides, never module overrides.
+            continue;
         }
         if store::override_has_children(pool, ov.id).await? {
             return Err(Fallback("sync_overrides override has children"));
@@ -1768,7 +1813,7 @@ pub(super) async fn prepare_sync_assignment_overrides(
         let parsed = match interpret_override_input(
             pool,
             course_id,
-            asg,
+            effective_group_category_id,
             matched.as_ref().and_then(|o| o.set_type.as_deref()),
             matched.as_ref().map(|o| o.title.as_str()),
             Some(*item),
@@ -1780,6 +1825,10 @@ pub(super) async fn prepare_sync_assignment_overrides(
             Ok(p) => p,
             Err(_) => return Err(Fallback("sync_overrides validation error")),
         };
+
+        if !allow_due_at && parsed.due_at.is_some() {
+            return Err(Fallback("sync_overrides due_at on ungraded object"));
+        }
 
         // Check duplicate set_type + set_id across final set of overrides
         let eff_set_id = parsed.set_id.or_else(|| matched.as_ref().and_then(|o| o.set_id));
@@ -1816,7 +1865,9 @@ pub(super) async fn prepare_sync_assignment_overrides(
         }
 
         // Validate date ordering on effective override dates
-        let eff_due = if parsed.due_at_overridden {
+        let eff_due = if !allow_due_at {
+            None
+        } else if parsed.due_at_overridden {
             parsed.due_at.map(fancy_midnight)
         } else {
             base_due
@@ -1860,23 +1911,20 @@ pub(super) async fn prepare_sync_assignment_overrides(
     })
 }
 
-/// Apply a validated [`PreparedOverrideSync`] (delete -> update -> create -> touch assignment).
-pub(super) async fn apply_sync_assignment_overrides(
+/// Apply a validated [`PreparedOverrideSync`] for any learning object (`Assignment`, `Quiz`, `WikiPage`, `DiscussionTopic`).
+pub(super) async fn apply_sync_object_overrides(
     pool: &canvas_db::PgPool,
-    course_root_account_id: i64,
-    asg_id: i64,
-    asg_version: i32,
-    asg_root_account_id: Option<i64>,
+    root_account_id: Option<i64>,
+    target: store::OverrideObjectTarget,
     plan: &PreparedOverrideSync,
     now: NaiveDateTime,
 ) -> Result<usize, Fallback> {
     if plan.affected_count() == 0 {
         return Ok(0);
     }
-    let root_acct = asg_root_account_id.or(Some(course_root_account_id));
 
     for &del_id in &plan.to_delete {
-        store::destroy_assignment_override(pool, del_id, asg_id, now).await?;
+        store::destroy_object_override(pool, del_id, now).await?;
     }
 
     for (ov_id, ex, parsed) in &plan.to_update {
@@ -1893,15 +1941,12 @@ pub(super) async fn apply_sync_assignment_overrides(
         } else {
             (Some(false), None)
         };
-        store::update_assignment_override(
+        store::update_object_override(
             pool,
             *ov_id,
-            &store::OverrideWrite {
-                assignment_id: asg_id,
-                assignment_version: asg_version,
-                quiz_id: ex.quiz_id,
-                quiz_version: None,
-                root_account_id: root_acct,
+            &store::ObjectOverrideWrite {
+                target,
+                root_account_id,
                 set_type: ex.set_type.as_deref().unwrap_or(&parsed.set_type),
                 set_id: ex.set_id,
                 title: &parsed.title,
@@ -1930,14 +1975,11 @@ pub(super) async fn apply_sync_assignment_overrides(
         } else {
             (Some(false), None)
         };
-        store::create_assignment_override(
+        store::create_object_override(
             pool,
-            &store::OverrideWrite {
-                assignment_id: asg_id,
-                assignment_version: asg_version,
-                quiz_id: None,
-                quiz_version: None,
-                root_account_id: root_acct,
+            &store::ObjectOverrideWrite {
+                target,
+                root_account_id,
                 set_type: &parsed.set_type,
                 set_id: parsed.set_id,
                 title: &parsed.title,
@@ -1957,6 +1999,59 @@ pub(super) async fn apply_sync_assignment_overrides(
         .await?;
     }
 
-    store::touch_assignment(pool, asg_id, now).await?;
+    store::touch_override_object(pool, target, now).await?;
     Ok(plan.affected_count())
+}
+
+/// Read-only validation and planning for `assignment_overrides` batch sync on an Assignment.
+pub(super) async fn prepare_sync_assignment_overrides(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    asg: &store::AssignmentWriteMeta,
+    raw_param: Option<&Param>,
+    perm: &mut CwPerm<'_>,
+    me: i64,
+    base_due: Option<NaiveDateTime>,
+    base_unlock: Option<NaiveDateTime>,
+    base_lock: Option<NaiveDateTime>,
+) -> Result<PreparedOverrideSync, Fallback> {
+    let existing = store::all_active_overrides_for_assignment(pool, asg.id).await?;
+    prepare_sync_object_overrides(
+        pool,
+        course_id,
+        existing,
+        asg.group_category_id,
+        true,
+        raw_param,
+        perm,
+        me,
+        base_due,
+        base_unlock,
+        base_lock,
+    )
+    .await
+}
+
+/// Apply a validated [`PreparedOverrideSync`] (delete -> update -> create -> touch assignment).
+pub(super) async fn apply_sync_assignment_overrides(
+    pool: &canvas_db::PgPool,
+    course_root_account_id: i64,
+    asg_id: i64,
+    asg_version: i32,
+    asg_root_account_id: Option<i64>,
+    plan: &PreparedOverrideSync,
+    now: NaiveDateTime,
+) -> Result<usize, Fallback> {
+    if plan.affected_count() == 0 {
+        return Ok(0);
+    }
+    let root_acct = asg_root_account_id.or(Some(course_root_account_id));
+    let quiz_info = store::find_quiz_for_assignment(pool, asg_id).await?;
+    let target = store::OverrideObjectTarget::Assignment {
+        id: asg_id,
+        version: asg_version,
+        quiz_id: quiz_info.map(|(qid, _)| qid),
+        quiz_version: quiz_info.map(|(_, qv)| qv),
+    };
+    apply_sync_object_overrides(pool, root_acct, target, plan, now).await
 }

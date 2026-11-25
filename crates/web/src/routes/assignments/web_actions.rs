@@ -51,6 +51,43 @@ pub async fn delete_peer_review(
     .await
 }
 
+pub async fn delete_peer_review_method_override(
+    State(app): State<AppState>,
+    Path((course, asg, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let wants_json = wants_json_request(&req);
+    let hdr_method = req
+        .headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    let is_form = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.starts_with("application/x-www-form-urlencoded")
+                || ct.starts_with("multipart/form-data")
+        });
+    api::serve_json(app, req, move |call| async move {
+        let method = if is_form {
+            call.params
+                .get("_method")
+                .map(str::to_ascii_lowercase)
+                .or(hdr_method)
+        } else {
+            hdr_method
+        };
+        match method.as_deref() {
+            Some("delete") => delete_peer_review_action(call, course, asg, id, wants_json, lang).await,
+            _ => Err(Fallback("POST peer_review without _method override")),
+        }
+    })
+    .await
+}
+
 pub async fn assign_peer_reviews(
     State(app): State<AppState>,
     Path((course, asg)): Path<(String, String)>,

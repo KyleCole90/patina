@@ -2057,6 +2057,37 @@ async fn show_assignment_inner(
 // 4. `assignments#new` & `assignments#edit`
 // ---------------------------------------------------------------------------
 
+/// `AssignmentsController#normalize_title_param` + `#index_edit_params`, encoded as
+/// a query string (empty if none of the permitted params are present).
+fn index_edit_query(params: &crate::api::Params) -> String {
+    let mut ser = form_urlencoded::Serializer::new(String::new());
+    if let Some(v) = params.get("assignment_group_id") {
+        ser.append_pair("assignment_group_id", v);
+    }
+    if let Some(v) = params.get("due_at") {
+        ser.append_pair("due_at", v);
+    }
+    if let Some(v) = params.get("points_possible") {
+        ser.append_pair("points_possible", v);
+    }
+    if let Some(v) = params.get("return_to") {
+        ser.append_pair("return_to", v);
+    }
+    if let Some(v) = params.get("title").or_else(|| params.get("name")) {
+        ser.append_pair("title", v);
+    }
+    ser.finish()
+}
+
+fn append_index_edit_query(mut loc: String, params: &crate::api::Params) -> String {
+    let q = index_edit_query(params);
+    if !q.is_empty() {
+        loc.push('?');
+        loc.push_str(&q);
+    }
+    loc
+}
+
 async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("assignments#new format suffix"));
@@ -2069,18 +2100,9 @@ async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, 
         return Err(Fallback("assignments#new quiz_lti"));
     }
     if req.params.get("submission_types") == Some("discussion_topic") {
-        if req.params.has("title")
-            || req.params.has("name")
-            || req.params.has("due_at")
-            || req.params.has("points_possible")
-            || req.params.has("assignment_group_id")
-            || req.params.has("return_to")
-        {
-            return Err(Fallback("assignments#new discussion_topic redirect with params"));
-        }
-        let loc = format!(
-            "{}/courses/{course_id}/discussion_topics/new",
-            shell.base_url
+        let loc = append_index_edit_query(
+            format!("{}/courses/{course_id}/discussion_topics/new", shell.base_url),
+            &req.params,
         );
         return Ok(crate::redirect::found(&loc));
     }
@@ -2177,29 +2199,23 @@ async fn edit_assignment_inner(
     }
 
     // Redirect linked quiz / discussion_topic edit pages
-    let linked_redirect = matches!(
-        asg.submission_types.as_deref(),
-        Some("online_quiz" | "discussion_topic")
-    );
-    if linked_redirect
-        && ["title", "due_at", "points_possible", "assignment_group_id", "return_to"]
-            .iter()
-            .any(|k| req.params.has(k))
-    {
-        // Rails appends `index_edit_params` to the redirect
-        return Err(Fallback("assignments#edit redirect with index_edit_params"));
-    }
     if asg.submission_types.as_deref() == Some("online_quiz") {
         if let Some(quiz_id) = asg.quiz_id {
-            let loc = format!("{}/courses/{course_id}/quizzes/{quiz_id}/edit", shell.base_url);
+            let loc = append_index_edit_query(
+                format!("{}/courses/{course_id}/quizzes/{quiz_id}/edit", shell.base_url),
+                &req.params,
+            );
             return Ok(crate::redirect::found(&loc));
         }
     }
     if asg.submission_types.as_deref() == Some("discussion_topic") {
         if let Some(topic_id) = asg.discussion_topic_id {
-            let loc = format!(
-                "{}/courses/{course_id}/discussion_topics/{topic_id}/edit",
-                shell.base_url
+            let loc = append_index_edit_query(
+                format!(
+                    "{}/courses/{course_id}/discussion_topics/{topic_id}/edit",
+                    shell.base_url
+                ),
+                &req.params,
             );
             return Ok(crate::redirect::found(&loc));
         }
@@ -2249,10 +2265,16 @@ async fn render_classic_edit_or_new(
         .map(|a| Settings::parse(a.settings.as_deref()))
         .unwrap_or_else(|| Settings::parse(None));
 
-    // `context.turnitin_enabled?` adds turnitin_enabled to the assignment json
-    if store::accounts_have_turnitin_credentials(pool, &account_ids).await? {
-        return Err(Fallback("assignments#edit/new turnitin account"));
-    }
+    let turnitin_rows: std::collections::HashMap<i64, canvas_db::serializer_assignment_rows::AccountTurnitinRow> =
+        canvas_db::serializer_assignment_rows::accounts_turnitin_info(pool, &account_ids)
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+    let course_turnitin_enabled =
+        canvas_serializers::assignment::account_chain_turnitin_enabled(&turnitin_rows, course_env.account_id);
+    let default_turnitin_orig =
+        canvas_serializers::assignment::account_chain_closest_turnitin_originality(&turnitin_rows, course_env.account_id);
 
     // Narrow fallbacks for rare/complex cases
     if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
@@ -2613,6 +2635,15 @@ async fn render_classic_edit_or_new(
             m.insert("graded_submissions_exist".into(), json!(false));
             m.insert("omit_from_final_grade".into(), json!(false));
             m.insert("hide_in_gradebook".into(), json!(false));
+            if course_turnitin_enabled {
+                m.insert("turnitin_enabled".into(), json!(false));
+                let ts = canvas_serializers::assignment::build_turnitin_settings_json(
+                    None,
+                    &default_turnitin_orig,
+                )
+                .map_err(|_| Fallback("assignments#new turnitin settings"))?;
+                m.insert("turnitin_settings".into(), Value::Object(ts));
+            }
             m.insert("is_quiz_assignment".into(), json!(false));
             m.insert("can_duplicate".into(), json!(true));
             m.insert("original_course_id".into(), Value::Null);
@@ -2787,9 +2818,16 @@ async fn render_classic_edit_or_new(
         && fenv
             .feature_enabled(&course_target, "new_quizzes_by_default")
             .await?;
+    let report_vis = env
+        .get("ASSIGNMENT")
+        .and_then(|v| v.get("turnitin_settings"))
+        .and_then(|v| v.get("originality_report_visibility"))
+        .and_then(|v| v.as_str())
+        .unwrap_or(&default_turnitin_orig)
+        .to_string();
     env.insert("SELECTED_CONFIG_TOOL_ID".into(), Value::Null);
     env.insert("SELECTED_CONFIG_TOOL_TYPE".into(), Value::Null);
-    env.insert("REPORT_VISIBILITY_SETTING".into(), json!("immediate"));
+    env.insert("REPORT_VISIBILITY_SETTING".into(), Value::String(report_vis));
     env.insert("NEW_QUIZZES_BY_DEFAULT".into(), json!(new_quizzes_by_default));
     env.insert("SHOW_SPEED_GRADER_LINK".into(), json!(show_sg_link));
     if let Some(due_time) =

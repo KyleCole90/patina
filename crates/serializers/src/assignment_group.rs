@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use serde_json::{Map, Value};
 
 use crate::assignment::{AssignmentArgs, AssignmentSubmission, AssignmentView, MasterCourseStatus, yaml_hash_to_json_value};
-use crate::{Json, Unported, opt};
+use crate::{Json, opt};
 
 #[derive(Clone, Debug)]
 pub struct AssignmentGroupArgs<'a> {
@@ -125,9 +125,6 @@ impl AssignmentView<'_> {
                 .course_extras
                 .get(&g.context_id)
                 .is_some_and(|c| c.has_closed_grading_periods);
-            if !exclude_closed && has_closed_gps && !args.assignments.is_empty() {
-                return Err(Unported("assignment_group_json in_closed_grading_period with closed grading periods"));
-            }
 
             let mut asg_excludes = args.exclude_response_fields.to_vec();
             if !asg_excludes.iter().any(|x| x == "in_closed_grading_period") {
@@ -174,7 +171,8 @@ impl AssignmentView<'_> {
                 })?;
 
                 if !exclude_closed {
-                    let in_closed = false;
+                    let in_closed =
+                        has_closed_gps && self.rows.group_in_closed_grading_period.contains(&aid);
                     aj.insert("in_closed_grading_period".into(), in_closed.into());
                     any_in_closed = any_in_closed || in_closed;
                 }

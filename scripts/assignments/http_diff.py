@@ -80,13 +80,21 @@ def normalize_read_body(status, body):
                 return json.dumps(obj, sort_keys=False).encode()
         except Exception:
             pass
-    if b'"assignment_visibility":[' in body:
+    if b'"assignment_visibility":[' in body or b'"checkpoints":[' in body:
         try:
             def norm(v):
                 if isinstance(v, list):
                     return [norm(x) for x in v]
                 if isinstance(v, dict):
-                    return {k: (sorted(val) if k == "assignment_visibility" and isinstance(val, list) else norm(val)) for k, val in v.items()}
+                    out = {}
+                    for k, val in v.items():
+                        if k == "assignment_visibility" and isinstance(val, list):
+                            out[k] = sorted(val)
+                        elif k == "checkpoints" and isinstance(val, list):
+                            out[k] = sorted([norm(x) for x in val], key=lambda item: str(item.get("tag", "")) if isinstance(item, dict) else str(item))
+                        else:
+                            out[k] = norm(val)
+                    return out
                 return v
             return json.dumps(norm(json.loads(body)), separators=(",", ":")).encode()
         except Exception:
@@ -126,8 +134,9 @@ for c in world["courses"]:
             reads.append((who, f"/api/v1/courses/{c}/assignment_groups/{g0}"))
             reads.append((who, f"/api/v1/courses/{c}/assignment_groups/{g0}.json?include[]=assignments&include[]=submission"))
             reads.append((who, f"/api/v1/courses/{c}/assignment_groups/{g0}?include[]=assignments&include[]=assignment_visibility"))
-        # assignments_api#index with .json, search_term, order_by=name
+        # assignments_api#index with .json, trailing slash, search_term, order_by=name
         reads.append((who, f"/api/v1/courses/{c}/assignments.json?per_page=50"))
+        reads.append((who, f"/api/v1/courses/{c}/assignments/?per_page=50"))
         reads.append((who, f"/api/v1/courses/{c}/assignments?search_term=a&order_by=name&per_page=50"))
         # assignments_api#show
         if aids:
@@ -196,6 +205,7 @@ if fx.get("pr_cp_read"):
         reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['pr_plain_id']}?include[]=peer_review"))
         reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['cp_asg_id']}?include[]=checkpoints"))
         reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['cp_asg_id']}?include[]=checkpoints&needs_grading_count_by_section=true"))
+        reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['cp_asg_id']}/date_details"))
 
 read_same = read_diffs = 0
 for who, path in reads:
@@ -356,14 +366,27 @@ write_cases = [
      lambda t: {"assignment_overrides": [{"assignment_id": t["a_ov_id"]}]}),
     ("date_details_update_page", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/pages/{t['page_url']}/date_details", "teacher",
      lambda t: {"unlock_at": "2027-02-01T00:00:00Z", "lock_at": "2027-02-28T23:59:00Z", "only_visible_to_overrides": False}),
+    ("date_details_update_page_ov", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/pages/{t['page_url']}/date_details", "teacher",
+     lambda t: {"unlock_at": "2027-02-02T00:00:00Z", "lock_at": "2027-02-28T23:59:00Z", "only_visible_to_overrides": False,
+                "assignment_overrides": [{"course_section_id": t["sec1_id"], "unlock_at": "2027-02-03T00:00:00Z"}]}),
     ("date_details_update_disc", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/discussion_topics/{t['disc_id']}/date_details", "teacher",
      lambda t: {"unlock_at": "2027-02-01T00:00:00Z", "lock_at": "2027-02-28T23:59:00Z"}),
+    ("date_details_update_disc_ov", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/discussion_topics/{t['disc_id']}/date_details", "teacher",
+     lambda t: {"unlock_at": "2027-02-02T00:00:00Z", "lock_at": "2027-02-28T23:59:00Z",
+                "assignment_overrides": [{"course_section_id": t["sec1_id"], "unlock_at": "2027-02-04T00:00:00Z"}]}),
     ("date_details_update_asg", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/assignments/{t['a_upd_id']}/date_details", "teacher",
      lambda t: {"due_at": "2027-07-01T12:00:00Z", "unlock_at": "2027-06-01T00:00:00Z"}),
     ("date_details_update_asg_student_403", "PUT", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/date_details", "student",
      lambda t: {"due_at": "2027-07-01T12:00:00Z"}),
     ("date_details_update_quiz", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/quizzes/{t['quiz_id']}/date_details", "teacher",
      lambda t: {"due_at": "2027-07-02T12:00:00Z"}),
+    ("date_details_update_quiz_ov", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/quizzes/{t['quiz_id']}/date_details", "teacher",
+     lambda t: {"due_at": "2027-07-03T12:00:00Z",
+                "assignment_overrides": [{"course_section_id": t["sec1_id"], "due_at": "2027-07-05T12:00:00Z"}]}),
+    ("asg_update_method_override", "POST", lambda t: f"/api/v1/courses/{t['course_id']}/assignments/{t['a_upd_id']}", "teacher",
+     None, lambda t: "_method=PUT&assignment[name]=Updated+Via+Method+Override&assignment[points_possible]=18"),
+    ("ov_update_method_override", "POST", lambda t: f"/api/v1/courses/{t['course_id']}/assignments/{t['a_ov_id']}/overrides/{t['ov_sec_id']}", "teacher",
+     None, lambda t: "_method=PUT&assignment_override[due_at]=2027-06-06T15%3A00%3A00Z"),
     ("convert_tag_overrides_asg", "PUT", lambda t: f"/api/v1/courses/{t['course_id']}/assignments/{t['a_upd_id']}/date_details/convert_tag_overrides", "teacher",
      lambda t: {}),
     ("convert_tag_overrides_student_403", "PUT", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/date_details/convert_tag_overrides", "student",
@@ -410,8 +433,10 @@ write_cases = [
 ]
 
 write_same = write_diffs = 0
-for name, method, pfn, actor, jbfn in write_cases:
-    probs = run_write_case(name, method, pfn, actor, json_body_fn=jbfn)
+for case in write_cases:
+    name, method, pfn, actor, jbfn = case[:5]
+    fbfn = case[5] if len(case) > 5 else None
+    probs = run_write_case(name, method, pfn, actor, json_body_fn=jbfn, form_body_fn=fbfn)
     if probs:
         write_diffs += 1
         print(f"WRITE DIFF {name}:\n  " + "\n  ".join(probs))
@@ -477,8 +502,10 @@ if fx.get("rails"):
     logins[str(t["teacher_id"])] = str(t["teacher_pseudonym"])
     logins[str(t["student1_id"])] = str(t["student1_pseudonym"])
     html_cases.append((str(t["teacher_id"]), f"/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}"))
+    html_cases.append((str(t["teacher_id"]), f"/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/"))
     html_cases.append((str(t["student1_id"]), f"/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}"))
     html_cases.append((str(t["teacher_id"]), f"/courses/{t['course_s_id']}/assignments/new"))
+    html_cases.append((str(t["teacher_id"]), f"/courses/{t['course_s_id']}/assignments/new?submission_types=discussion_topic&name=My+Disc&points_possible=10"))
     html_cases.append((str(t["teacher_id"]), f"/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/edit"))
     html_cases.append((str(t["student1_id"]), f"/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/edit"))
 
