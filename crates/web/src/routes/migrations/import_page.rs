@@ -1,0 +1,207 @@
+//! `GET /courses/:course_id/content_migrations` (`content_migrations#index`,
+//! HTML) with `instui_for_import_page` on. The legacy page stays on Rails.
+
+use axum::Router;
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use axum::routing::get;
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::migrations_rows as db;
+use canvas_flags::{Env, Target};
+use canvas_policy::Policy;
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::load::{Scope, load};
+use serde_json::{Map, Value, json};
+use canvas_db::PgPool;
+
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::env_helpers::insert_tutorial_js_env;
+use crate::page::{CourseShell, Page, Shell};
+use crate::policy_flags::PolicyFlags;
+use crate::routes::ported;
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/courses/{course_id}/content_migrations", ported(get(index_html)))
+}
+
+async fn index_html(State(app): State<AppState>, Path(raw_cid): Path<String>, req: Request) -> Response {
+    crate::page::serve(app, req, move |req| index_page(req, raw_cid)).await
+}
+
+async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, Fallback> {
+    let cid: i64 = raw_cid.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let extra = &[
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+        "manage",
+    ];
+    let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    // `authorized_action(@context, @current_user, GRANULAR_MANAGE_COURSE_CONTENT_PERMISSIONS)`
+    if !(ctx.can("manage_course_content_add")
+        || ctx.can("manage_course_content_edit")
+        || ctx.can("manage_course_content_delete"))
+    {
+        return Err(Fallback("content_migrations#index unauthorized"));
+    }
+
+    let fenv = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let site_admin = target(&fenv, ContextRef::Account(shell.site_admin)).await?;
+    if !fenv.feature_enabled(&site_admin, "instui_for_import_page").await? {
+        return Err(Fallback("content_migrations#index legacy page"));
+    }
+
+    let course = canvas_db::page_env_store::course_env(pool, cid)
+        .await?
+        .ok_or(Fallback("course env row"))?;
+    if course.start_at.is_some() || course.conclude_at.is_some() {
+        return Err(Fallback("content_migrations#index datetime_string course dates"));
+    }
+    // `QUESTION_BANKS` is an unordered relation whose ids `js_env` leaves as
+    // integers; the layout here stringifies every `id`.
+    if !db::course_question_banks_active(pool, cid).await?.is_empty() {
+        return Err(Fallback("content_migrations#index question banks"));
+    }
+
+    let now = req.ctx.clock.now_naive();
+    // `Folder.root_folders(@context)`
+    canvas_db::files_store::get_or_create_root_folder(pool, "Course", cid, course.root_account_id, now).await?;
+    let folder_options = folder_options(pool, cid).await?;
+
+    let (quota, used) = canvas_db::files_store::get_quota(pool, "Course", cid, Some(shell.site_admin)).await?;
+    let upload_limit = (quota - used).max(0);
+
+    let course_t = target(&fenv, ContextRef::Course(cid)).await?;
+    let root_t = target(&fenv, ContextRef::Account(course.root_account_id)).await?;
+    let quizzes_next = fenv.feature_enabled(&course_t, "quizzes_next").await?;
+    let chain = canvas_db::page_env_store::account_chain_settings(pool, course.account_id).await?;
+    let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+    let quizzes_next_enabled =
+        quizzes_next && canvas_db::lti_rows::has_quiz_lti_tool(pool, cid, &account_ids).await?;
+    let nq_migration_flag = fenv.feature_enabled(&root_t, "new_quizzes_migration").await?;
+    let nq_migration =
+        fenv.feature_allowed(&root_t, "quizzes_next").await? && nq_migration_flag;
+    let require_migration = fenv.feature_enabled(&root_t, "require_migration_to_new_quizzes").await?;
+    let migration_default =
+        fenv.feature_enabled(&root_t, "migrate_to_new_quizzes_by_default").await? || require_migration;
+    let unattached_bank = quizzes_next
+        && nq_migration_flag
+        && fenv.feature_enabled(&site_admin, "new_quizzes_bank_migrations").await?
+        && fenv.feature_enabled(&site_admin, "new_quizzes_unattached_bank_migrations").await?;
+
+    let blueprint_eligible = db::blueprint_eligible(pool, cid).await?;
+    let show_bp = if blueprint_eligible {
+        let me = UserId(shell.user.id);
+        let account = AccountId(course.account_id);
+        let facts = load(
+            pool,
+            &Scope {
+                users: vec![me],
+                accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin), account],
+                courses: vec![],
+            },
+        )
+        .await?;
+        let mut pf = PolicyFlags::new(&req.ctx.app.flags);
+        pf.settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            let a = p.account(account);
+            p.grants(a, Some(me), "manage_courses_admin") && p.grants(a, Some(me), "manage_master_courses")
+        })
+        .await?
+    } else {
+        false
+    };
+
+    let expire_days: i64 = db::setting_value(pool, "content_migrations_expire_after_days")
+        .await?
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(30);
+
+    let mut env = Map::new();
+    env.insert("COURSE_ID".into(), json!(cid));
+    env.insert("UPLOAD_LIMIT".into(), json!(upload_limit));
+    env.insert("QUESTION_BANKS".into(), json!([]));
+    env.insert("SHOW_BP_SETTINGS_IMPORT_OPTION".into(), json!(show_bp));
+    env.insert("QUIZZES_NEXT_ENABLED".into(), json!(quizzes_next_enabled));
+    env.insert("NEW_QUIZZES_IMPORT".into(), json!(quizzes_next));
+    env.insert("NEW_QUIZZES_MIGRATION".into(), json!(nq_migration));
+    env.insert("NEW_QUIZZES_MIGRATION_DEFAULT".into(), json!(migration_default));
+    env.insert("NEW_QUIZZES_MIGRATION_REQUIRED".into(), json!(require_migration));
+    env.insert("NEW_QUIZZES_UNATTACHED_BANK_MIGRATIONS".into(), json!(unattached_bank));
+    env.insert("CONTENT_MIGRATIONS_EXPIRE_DAYS".into(), json!(expire_days));
+    env.insert("OLD_START_DATE".into(), Value::Null);
+    env.insert("OLD_END_DATE".into(), Value::Null);
+    env.insert("SHOW_SELECT".into(), json!(show_course_copy_dropdown(pool, shell.user.id).await?));
+    env.insert(
+        "MISSING_POLICY_ENABLED".into(),
+        json!(db::course_missing_policy_enabled(pool, cid).await?),
+    );
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+    env.insert("FOLDER_OPTIONS".into(), json!(folder_options));
+
+    let title = format!("Import Content: {}", course.name.as_deref().unwrap_or(""));
+    let page = ctx.page(Page {
+        title: Some(title),
+        js_bundles: vec!["content_migrations"],
+        css_bundles: vec!["content_migrations"],
+        env,
+        context_in_env: true,
+        content: "<div id=\"instui_content_migrations\"></div>".into(),
+        ..Page::default()
+    });
+    crate::page::render(&req, &shell, page).await
+}
+
+/// `should_show_course_copy_dropdown`.
+async fn show_course_copy_dropdown(pool: &PgPool, user_id: i64) -> Result<bool, Fallback> {
+    let admin = db::user_has_adminable_accounts(pool, user_id).await?;
+    if admin {
+        return Ok(false);
+    }
+    // `manageable_courses(include_concluded: true).count`; with no active
+    // admin row the account half of the union is empty.
+    let count = db::enrollment_manageable_course_count(pool, user_id).await?;
+    Ok(count <= 100)
+}
+
+/// `folders_as_options(root_folders, all_folders: @context.active_folders.by_position)`:
+/// one `<option>` per folder, depth-first, joined into one string.
+async fn folder_options(pool: &PgPool, cid: i64) -> Result<String, Fallback> {
+    let rows = db::course_active_folders_by_name(pool, cid).await?;
+    for w in rows.windows(2) {
+        if w[0].1 == w[1].1 && w[0].3 == w[1].3 {
+            return Err(Fallback("content_migrations#index folders tie on name and position"));
+        }
+    }
+    fn walk(rows: &[(i64, String, Option<i64>, Option<i32>)], parent: Option<i64>, depth: usize, out: &mut String) {
+        for (id, name, _, _) in rows.iter().filter(|r| r.2 == parent) {
+            out.push_str("<option value=\"");
+            out.push_str(&id.to_string());
+            out.push_str("\">");
+            out.push_str(&"&nbsp;".repeat(3 * depth));
+            if depth > 0 {
+                out.push_str("- ");
+            }
+            out.push_str(&crate::redirect::html_escape(name));
+            out.push_str("</option>");
+            walk(rows, Some(*id), depth + 1, out);
+        }
+    }
+    let mut out = String::new();
+    walk(&rows, None, 0, &mut out);
+    Ok(out)
+}
+
+async fn target(fenv: &Env<'_>, c: ContextRef) -> Result<Target, Fallback> {
+    Target::load(fenv, c).await?.ok_or(Fallback("content_migrations#index flag target"))
+}

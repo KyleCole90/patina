@@ -10,6 +10,7 @@ mod content_exports;
 mod content_imports;
 mod content_migrations;
 mod epub_exports;
+mod import_page;
 mod master_courses;
 mod migration_issues;
 
@@ -58,6 +59,7 @@ pub fn routes() -> Router<AppState> {
         .merge(content_exports::routes())
         .merge(master_courses::routes())
         .merge(epub_exports::routes())
+        .merge(import_page::routes())
 }
 
 // ---------------------------------------------------------------------------

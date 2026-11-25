@@ -4607,3 +4607,45 @@ pub async fn user_has_any_admin_accounts(pool: &PgPool, user_id: i64) -> Result<
     .fetch_one(pool)
     .await
 }
+
+/// `@current_user.adminable_accounts.any?`.
+pub async fn user_has_adminable_accounts(pool: &PgPool, user_id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM account_users au JOIN accounts a ON a.id = au.account_id \
+         WHERE au.user_id = $1 AND au.workflow_state = 'active' AND a.workflow_state <> 'deleted')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// The enrollment half of `manageable_courses(include_concluded: true).count`.
+pub async fn enrollment_manageable_course_count(pool: &PgPool, user_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT c.id) FROM courses c \
+         JOIN enrollments e ON e.course_id = c.id AND e.user_id = $1 \
+           AND e.workflow_state IN ('active', 'completed') \
+           AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment') \
+         JOIN enrollment_states es ON es.enrollment_id = e.id AND es.state IN ('active', 'completed') \
+         WHERE c.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `@context.active_folders.by_position` (`ORDER BY name, position`):
+/// `(id, name, parent_folder_id, position)`.
+pub async fn course_active_folders_by_name(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, String, Option<i64>, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, parent_folder_id, position FROM folders \
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
+         ORDER BY name, position",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
