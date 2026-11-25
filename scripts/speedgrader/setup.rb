@@ -229,11 +229,41 @@ def build_course_suite(account:, name:, teacher:, ta1:, ta2:, ta3:, student1:, s
     workflow_state: "unpublished"
   )
 
+  # 7. Attachment + turnitin_data assignment
+  att_asg = c.assignments.create!(
+    title: "Upload Essay",
+    points_possible: 10,
+    grading_type: "points",
+    submission_types: "online_upload",
+    workflow_state: "published"
+  )
+  att1 = Attachment.create!(
+    context: student1,
+    user: student1,
+    display_name: "paper.txt",
+    filename: "paper.txt",
+    content_type: "text/plain",
+    size: 45,
+    file_state: "available"
+  )
+  att_s1 = att_asg.submit_homework(student1, submission_type: "online_upload", attachments: [att1])
+  att_s1.update_column(:turnitin_data, { "submission_#{att_s1.id}" => { similarity_score: 42, state: "scored" } })
+
+  # 8. Classic quiz assignment
+  quiz = c.quizzes.create!(title: "Classic Quiz 1", quiz_type: "assignment", points_possible: 10, workflow_state: "available")
+  quiz.publish!
+  quiz_asg = quiz.assignment
+  qs1 = quiz.quiz_submissions.create!(user: student1, attempt: 1, workflow_state: "complete", score: 8, kept_score: 8, finished_at: Time.utc(2026, 11, 20, 12, 0, 0))
+  qs1.submission.update_columns(quiz_submission_id: qs1.id, submission_type: "online_quiz", score: 8, grade: "8", workflow_state: "graded", attempt: 1, submitted_at: Time.utc(2026, 11, 20, 12, 0, 0))
+  qs1.with_versioning(explicit: true) { qs1.save! }
+
   {
     course_id: c.id,
     sec1_id: sec1.id,
     sec2_id: sec2.id,
     basic: { id: basic.id, s1_id: basic_s1.id, ra_id: basic_ra.id, rubric_id: rubric.id },
+    att: { id: att_asg.id },
+    quiz: { id: quiz_asg.id },
     mod: {
       id: mod_asg.id,
       s1_id: mod_s1.id, s1_updated_at: mod_s1.reload.updated_at.iso8601,
@@ -263,6 +293,68 @@ read_course = build_course_suite(account: sub_acct, name: "SG Read Course #{suff
 write_rails = build_course_suite(account: sub_acct, name: "SG Write Rails #{suffix}", **common_args)
 write_rust  = build_course_suite(account: sub_acct, name: "SG Write Rust #{suffix}", **common_args)
 
+def build_nolp_suite(account:, name:, teacher:, ta1:, ta2:, student1:)
+  c = account.courses.create!(name:, course_code: name[0..12], workflow_state: "available")
+  c.enable_feature!(:enhanced_rubrics)
+  c.enroll_user(teacher, "TeacherEnrollment", enrollment_state: "active")
+  c.enroll_user(ta1, "TaEnrollment", enrollment_state: "active")
+  c.enroll_user(ta2, "TaEnrollment", enrollment_state: "active")
+  c.enroll_user(student1, "StudentEnrollment", enrollment_state: "active")
+
+  # Enhanced rubrics + outcome HTML test
+  lo = c.learning_outcomes.create!(title: "Outcome Alpha", short_description: "Alpha")
+  er_asg = c.assignments.create!(title: "ER Outcome Asg", points_possible: 10, grading_type: "points", submission_types: "online_text_entry", workflow_state: "published")
+  er_rubric = c.rubrics.create!(
+    title: "Outcome Rubric",
+    points_possible: 10,
+    data: [{ id: "oc_1", points: 10.0, learning_outcome_id: lo.id, description: "Alpha", ratings: [{ id: "or_1", points: 10.0, description: "Full" }] }]
+  )
+  er_rubric.associate_with(er_asg, c, purpose: "grading", use_for_grading: false)
+
+  # Moderated assignment (no late policy) for Rust provisional_grades#publish + POST _method=put select
+  mod_asg = c.assignments.create!(
+    title: "NoLP Moderated",
+    points_possible: 20,
+    grading_type: "points",
+    submission_types: "online_text_entry",
+    workflow_state: "published",
+    moderated_grading: true,
+    grader_count: 2,
+    final_grader_id: teacher.id
+  )
+  ms1 = mod_asg.submit_homework(student1, submission_type: "online_text_entry", body: "<p>NoLP sub</p>")
+  mod_asg.grade_student(student1, grader: ta1, score: 15, provisional: true)
+  mod_asg.grade_student(student1, grader: ta2, score: 18, provisional: true)
+  ms1.add_comment(author: ta2, comment: "TA2 chosen comment", provisional: true)
+  pg1 = ms1.provisional_grade(ta1)
+  pg2 = ms1.provisional_grade(ta2)
+
+  # Non-moderated assignment with use_for_grading rubric (no late policy)
+  ufg_asg = c.assignments.create!(title: "UFG Rubric Asg", points_possible: 10, grading_type: "points", submission_types: "online_text_entry", workflow_state: "published")
+  ufg_s1 = ufg_asg.submit_homework(student1, submission_type: "online_text_entry", body: "<p>UFG sub</p>")
+  ufg_rubric = c.rubrics.create!(
+    title: "UFG Rubric",
+    points_possible: 10,
+    data: [{ id: "uc_1", points: 10.0, description: "Quality", ratings: [{ id: "ur_1", points: 10.0, description: "Great" }, { id: "ur_2", points: 5.0, description: "Ok" }] }]
+  )
+  ufg_ra = ufg_rubric.associate_with(ufg_asg, c, purpose: "grading", use_for_grading: true)
+
+  {
+    course_id: c.id,
+    er_asg_id: er_asg.id,
+    mod_id: mod_asg.id,
+    pg1_id: pg1.id,
+    pg2_id: pg2.id,
+    ufg_asg_id: ufg_asg.id,
+    ufg_s1_id: ufg_s1.id,
+    ufg_ra_id: ufg_ra.id,
+    ufg_rubric_id: ufg_rubric.id,
+  }
+end
+
+nolp_rails = build_nolp_suite(account: sub_acct, name: "SG NoLP Rails #{suffix}", teacher:, ta1:, ta2:, student1:)
+nolp_rust  = build_nolp_suite(account: sub_acct, name: "SG NoLP Rust #{suffix}", teacher:, ta1:, ta2:, student1:)
+
 out = {
   users: {
     teacher: { id: teacher.id, pseudonym: teacher_p, name: teacher.name },
@@ -280,7 +372,9 @@ out = {
   },
   read: read_course,
   write_rails:,
-  write_rust:
+  write_rust:,
+  nolp_rails:,
+  nolp_rust:
 }
 
 puts "SPEEDGRADER_FIXTURES=#{JSON.generate(out)}"

@@ -5,6 +5,7 @@ require "json"
 ActiveRecord::Base.connection.disable_referential_integrity do
   %w[
     assessment_requests allocation_rules rubric_assessments rubric_associations rubrics
+    discussion_entry_participants discussion_entries discussion_topics
     viewed_submission_comments submission_comments content_participations
     content_participation_counts versions submissions attachments folders
     assignments assignment_groups enrollments enrollment_states scores
@@ -23,15 +24,15 @@ def mk_user(root, name, short, sortable, login_id)
   u = User.create!(name:, short_name: short, sortable_name: sortable, workflow_state: "registered")
   p = root.pseudonyms.create!(user: u, unique_id: login_id, sis_user_id: "sis_#{login_id}")
   tok = u.access_tokens.create!(developer_key: DeveloperKey.default, purpose: "test")
-  [u, tok.full_token]
+  [u, tok.full_token, p.id]
 end
 
-teacher, teacher_tok = mk_user(root, "Prof Ada", "Ada", "Ada, Prof", "teacher_sub")
-student1, student1_tok = mk_user(root, "Bob Student", "Bob", "Student, Bob", "student1_sub")
-student2, student2_tok = mk_user(root, "Cara Learner", "Cara", "Learner, Cara", "student2_sub")
-student3, student3_tok = mk_user(root, "Drew Inactive", "Drew", "Inactive, Drew", "student3_sub")
-observer, observer_tok = mk_user(root, "Dan Observer", "Dan", "Observer, Dan", "observer_sub")
-admin, admin_tok = mk_user(root, "Eve Admin", "Eve", "Admin, Eve", "admin_sub")
+teacher, teacher_tok, teacher_pid = mk_user(root, "Prof Ada", "Ada", "Ada, Prof", "teacher_sub")
+student1, student1_tok, student1_pid = mk_user(root, "Bob Student", "Bob", "Student, Bob", "student1_sub")
+student2, student2_tok, student2_pid = mk_user(root, "Cara Learner", "Cara", "Learner, Cara", "student2_sub")
+student3, student3_tok, _student3_pid = mk_user(root, "Drew Inactive", "Drew", "Inactive, Drew", "student3_sub")
+observer, observer_tok, observer_pid = mk_user(root, "Dan Observer", "Dan", "Observer, Dan", "observer_sub")
+admin, admin_tok, admin_pid = mk_user(root, "Eve Admin", "Eve", "Admin, Eve", "admin_sub")
 root.account_users.create!(user: admin)
 
 course = root.courses.create!(name: "Submissions Parity 101", workflow_state: "available")
@@ -178,8 +179,53 @@ a_alloc = course_alloc.assignments.create!(
   peer_review_submission_required: true,
   peer_review_across_sections: true
 )
+a_alloc.create_peer_review_sub_assignment!(
+  peer_reviews: true,
+  points_possible: 5,
+  unlock_at: 1.day.ago,
+  lock_at: 2.days.from_now
+)
 a_alloc.submit_homework(student1, submission_type: "online_text_entry", body: "<p>Alloc 1</p>")
 a_alloc.submit_homework(student2, submission_type: "online_text_entry", body: "<p>Alloc 2</p>")
+
+# Checkpointed discussion assignment with discussion entries for Target 1 parity
+root.enable_feature!(:discussion_checkpoints)
+a_ckpt = course.assignments.create!(
+  title: "Checkpointed Discussion",
+  points_possible: 20,
+  grading_type: "points",
+  submission_types: "discussion_topic",
+  workflow_state: "published",
+  has_sub_assignments: true
+)
+ckpt1 = a_ckpt.sub_assignments.create!(
+  context: course,
+  title: "Reply to Topic",
+  points_possible: 10,
+  sub_assignment_tag: CheckpointLabels::REPLY_TO_TOPIC,
+  due_at: 2.days.from_now,
+  workflow_state: "published"
+)
+ckpt2 = a_ckpt.sub_assignments.create!(
+  context: course,
+  title: "Reply to Entry",
+  points_possible: 10,
+  sub_assignment_tag: CheckpointLabels::REPLY_TO_ENTRY,
+  due_at: 3.days.from_now,
+  workflow_state: "published"
+)
+topic_ckpt = a_ckpt.discussion_topic || course.discussion_topics.create!(
+  title: "Checkpointed Topic",
+  assignment: a_ckpt,
+  workflow_state: "active"
+)
+topic_ckpt.update!(title: "Checkpointed Topic", reply_to_entry_required_count: 1, workflow_state: "active")
+entry_root = topic_ckpt.discussion_entries.create!(user: student1, message: "<p>Root post</p>")
+topic_ckpt.discussion_entries.create!(user: student2, parent_id: entry_root.id, root_entry_id: entry_root.id, message: "<p>Peer reply</p>")
+topic_ckpt.discussion_entries.create!(user: student1, parent_id: entry_root.id, root_entry_id: entry_root.id, message: "<p>Follow up</p>")
+ckpt1.submissions.find_or_create_by!(user: student1)
+ckpt2.submissions.find_or_create_by!(user: student1)
+a_ckpt.submissions.find_or_create_by!(user: student1)
 
 # Draft (unpublished) assignment in course_alloc for 403 comment parity
 a_draft = course_alloc.assignments.create!(
@@ -209,7 +255,9 @@ puts({
   course_id: course.id,
   course_alloc_id: course_alloc.id,
   a_alloc_id: a_alloc.id,
+  a_ckpt_id: a_ckpt.id,
   a_draft_id: a_draft.id,
+  a_pr_parent_id: a_pr_parent.id,
   a_pr_sub_id: a_pr_sub.id,
   s_pr_sub_id: s_pr_sub.id,
   s_pr_sub_anon_id: s_pr_sub.anonymous_id,
@@ -227,6 +275,13 @@ puts({
     student2: student2_tok,
     observer: observer_tok,
     admin: admin_tok
+  },
+  pseudonyms: {
+    teacher: teacher_pid,
+    student1: student1_pid,
+    student2: student2_pid,
+    observer: observer_pid,
+    admin: admin_pid
   },
   a1_id: a1.id,
   a2_id: a2.id,

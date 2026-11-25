@@ -375,6 +375,8 @@ def main():
         for label, role, asg, expect, forbid, use_accept in [
             ("basic teacher (.json)", "teacher", a_basic, 200, (), False),
             ("basic teacher (Accept json)", "teacher", a_basic, 200, (), True),
+            ("attachments + turnitin_data teacher", "teacher", r["att"]["id"], 200, (), False),
+            ("classic quiz teacher", "teacher", r["quiz"]["id"], 200, (), False),
             ("mod teacher", "teacher", a_mod, 200, (), False),
             ("mod ta1", "ta1", a_mod, 200, (), False),
             ("mod ta3 (slots full)", "ta3", a_mod, 200, (), False),
@@ -632,7 +634,7 @@ def main():
             expect_status=403,
         )
 
-        # 5g. provisional_grades#publish (complete with graded subs -> fallback to Rails)
+        # 5g. provisional_grades#publish (complete with graded subs -> fallback to Rails due to late_policy)
         compare_json(
             "pg_publish teacher complete",
             "POST",
@@ -641,6 +643,62 @@ def main():
             pseudonym=ps("teacher"),
             ignore_keys=("grades_published_at", "updated_at", "lti_context_id", "created_at"),
             twin_map=twin_map,
+            expect_status=200,
+        )
+
+        # 5h. NoLP suite: POST _method=put select, Rust provisional_grades#publish, Rust use_for_grading rubric
+        na = fx["nolp_rails"]
+        nb = fx["nolp_rust"]
+        nolp_map = {
+            nb["course_id"]: na["course_id"],
+            nb["mod_id"]: na["mod_id"],
+            nb["pg1_id"]: na["pg1_id"],
+            nb["pg2_id"]: na["pg2_id"],
+            nb["ufg_asg_id"]: na["ufg_asg_id"],
+            nb["ufg_s1_id"]: na["ufg_s1_id"],
+            nb["ufg_ra_id"]: na["ufg_ra_id"],
+            nb["ufg_rubric_id"]: na["ufg_rubric_id"],
+        }
+        compare_json(
+            "nolp pg_select POST _method=put",
+            "POST",
+            f"/api/v1/courses/{na['course_id']}/assignments/{na['mod_id']}/provisional_grades/{na['pg2_id']}/select",
+            f"/api/v1/courses/{nb['course_id']}/assignments/{nb['mod_id']}/provisional_grades/{nb['pg2_id']}/select",
+            pseudonym=ps("teacher"),
+            body="_method=put",
+            twin_map=nolp_map,
+            expect_status=200,
+        )
+        compare_json(
+            "nolp pg_publish teacher complete (in Rust)",
+            "POST",
+            f"/api/v1/courses/{na['course_id']}/assignments/{na['mod_id']}/provisional_grades/publish",
+            f"/api/v1/courses/{nb['course_id']}/assignments/{nb['mod_id']}/provisional_grades/publish",
+            pseudonym=ps("teacher"),
+            ignore_keys=("grades_published_at", "updated_at", "lti_context_id", "created_at", "assignment_group_id"),
+            twin_map=nolp_map,
+            expect_status=200,
+        )
+        ufg_form = urllib.parse.urlencode({
+            "rubric_assessment[user_id]": str(uid("student1")),
+            "rubric_assessment[assessment_type]": "grading",
+            "rubric_assessment[criterion_uc_1][points]": "10",
+            "rubric_assessment[criterion_uc_1][rating_id]": "ur_1",
+            "rubric_assessment[criterion_uc_1][comments]": "Awesome",
+        })
+        compare_json(
+            "nolp rubric_assessments#create use_for_grading (in Rust)",
+            "POST",
+            f"/courses/{na['course_id']}/rubric_associations/{na['ufg_ra_id']}/assessments",
+            f"/courses/{nb['course_id']}/rubric_associations/{nb['ufg_ra_id']}/assessments",
+            pseudonym=ps("teacher"),
+            body=ufg_form,
+            headers={"Accept": "application/json"},
+            ignore_keys=(
+                "id", "created_at", "updated_at", "graded_at", "submitted_at", "posted_at",
+                "last_comment_at", "artifact_id", "lti_context_id", "lti_id", "rubric_id", "anonymous_id",
+            ),
+            twin_map=nolp_map,
             expect_status=200,
         )
 
@@ -661,6 +719,12 @@ def main():
                 pseudonym=ps(role),
                 forbid_substrings=forbid,
             )
+        na = fx["nolp_rails"]
+        compare_html(
+            "sg_html enhanced_rubrics outcome_data teacher",
+            f"/courses/{na['course_id']}/gradebook/speed_grader?assignment_id={na['er_asg_id']}",
+            pseudonym=ps("teacher"),
+        )
 
     print(f"\nSUMMARY: {PASS} passed, {FAIL} failed (total {PASS + FAIL})")
     if DIFFS:

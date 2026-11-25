@@ -118,6 +118,8 @@ def main():
     c = s["course_id"]
     sec1 = s["sec1_id"]
     a1, a2, a3 = s["a1_id"], s["a2_id"], s["a3_id"]
+    a_ckpt = s["a_ckpt_id"]
+    c_alloc, a_pr_parent = s["course_alloc_id"], s["a_pr_parent_id"]
     u1, u2, u3 = s["student1_id"], s["student2_id"], s["student3_id"]
     s1, s2_1 = s["s1_id"], s["s2_1_id"]
     anon_s2_1 = s["s2_1_anon_id"]
@@ -131,7 +133,7 @@ def main():
         ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&include[]=submission_history&include[]=user&include[]=assignment"),
         ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&include[]=course&include[]=visibility&include[]=group"),
         ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&grouped=true&include[]=total_scores&include[]=submission_comments"),
-        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&order=graded_at&order_direction=descending"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&order=graded_at&order_direction=descending&per_page=50"),
         ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&workflow_state=graded"),
         ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&enrollment_state=active"),
         ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&enrollment_state=active&state_based_on_date=false"),
@@ -200,6 +202,15 @@ def main():
         ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}/rubric_assessments/read"),
         ("student1", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}/rubric_comments/read"),
         ("student2", f"/api/v1/courses/{c}/assignments/{a1}/submissions/{u1}/rubric_assessments/read"),
+        # --- checkpointed discussions & discussion_entries ---
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a_ckpt}/submissions/{u1}?include[]=sub_assignment_submissions&include[]=discussion_entries"),
+        ("student1", f"/api/v1/courses/{c}/assignments/{a_ckpt}/submissions/{u1}?include[]=sub_assignment_submissions&include[]=discussion_entries"),
+        ("teacher", f"/api/v1/courses/{c}/students/submissions?student_ids[]=all&assignment_ids[]={a_ckpt}&include[]=sub_assignment_submissions&include[]=discussion_entries"),
+        ("teacher", f"/api/v1/courses/{c}/assignments/{a_ckpt}/submissions?include[]=sub_assignment_submissions"),
+        # --- peer_review_submissions include ---
+        ("teacher", f"/api/v1/courses/{c_alloc}/assignments/{a_pr_parent}/submissions/{u1}?include[]=peer_review_submissions"),
+        ("student1", f"/api/v1/courses/{c_alloc}/assignments/{a_pr_parent}/submissions/{u1}?include[]=peer_review_submissions"),
+        ("teacher", f"/api/v1/courses/{c_alloc}/students/submissions?student_ids[]=all&assignment_ids[]={a_pr_parent}&include[]=peer_review_submissions"),
     ]
 
     same_r = diff_r = 0
@@ -226,6 +237,18 @@ def main():
                         d["submissions"] = sorted(d["submissions"], key=lambda s: str(s.get("id")))
                     out.append(d)
                 return out
+        elif "include[]=sub_assignment_submissions" in path:
+            def norm(val):
+                def fix(obj):
+                    if isinstance(obj, dict):
+                        d = dict(obj)
+                        if isinstance(d.get("sub_assignment_submissions"), list):
+                            d["sub_assignment_submissions"] = sorted(
+                                d["sub_assignment_submissions"], key=lambda s: str(s.get("id"))
+                            )
+                        return d
+                    return obj
+                return [fix(x) for x in val] if isinstance(val, list) else fix(val)
         elif "/assignments/gradeable_students?" in path:
             def norm(arr):
                 if not isinstance(arr, list):
@@ -294,23 +317,38 @@ def main():
         ("sub_update_draft_comment_teacher_403", "PUT", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_draft_id']}/submissions/{x['student1_id']}", "teacher", {"comment[text_comment]": "Draft comment"}, None),
         ("sub_update_draft_comment_student_403", "PUT", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_draft_id']}/submissions/{x['student1_id']}", "student1", {"comment[text_comment]": "Draft comment"}, None),
         ("sub_update_anon_pr_sub_grade", "PUT", lambda x: f"/api/v1/courses/{x['course_alloc_id']}/assignments/{x['a_pr_sub_id']}/anonymous_submissions/{x['s_pr_sub_anon_id']}.json", "teacher", {"submission[posted_grade]": "8"}, None),
+        # --- _method override POST routes & trailing-slash PUT ---
+        ("method_override_read_comment", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/read/comment", "student1", {"_method": "put"}, None),
+        ("method_override_read_rubric", "POST", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/read/rubric", "student1", {"_method": "put"}, None),
+        ("method_override_reassign_ok", "POST", lambda x: f"/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/reassign", "teacher", {"_method": "put"}, None),
+        ("method_override_reassign_403", "POST", lambda x: f"/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/reassign", "student1", {"_method": "put"}, None),
+        ("method_override_comment_destroy", "POST", lambda x: f"/submission_comments/{x['c1_id']}", "teacher", {"_method": "delete"}, None),
+        ("method_override_comment_destroy_403", "POST", lambda x: f"/submission_comments/{x['c1_id']}", "student1", {"_method": "delete"}, None),
+        ("sub_update_trailing_slash", "PUT", lambda x: f"/api/v1/courses/{x['course_id']}/assignments/{x['a1_id']}/submissions/{x['student1_id']}/", "teacher", {"comment[text_comment]": "Trailing slash ok"}, lambda o: {**o, "submission_comments": [{**c, "id": "<cid>"} for c in o.get("submission_comments", [])]} if isinstance(o, dict) else o),
     ]
 
     same_w = diff_w = 0
     for name, method, path_fn, who, data_spec, norm in write_tests:
         sx = seed()
+        pa = path_fn(sx)
+        is_web = not pa.startswith("/api/")
+        extra_a = {"Accept": "application/json", "X-Canvas-Test-Pseudonym": str(sx["pseudonyms"][who])} if is_web else None
+        tok_a = None if is_web else sx["tokens"][who]
         d_a = data_spec(sx) if callable(data_spec) else {k: (v(sx) if callable(v) else v) for k, v in data_spec.items()}
-        a = req(RAILS_URL, method, path_fn(sx), sx["tokens"][who], data=d_a)
+        a = req(RAILS_URL, method, pa, tok_a, data=d_a, extra=extra_a)
 
         sy = seed()
+        pb = path_fn(sy)
+        extra_b = {"Accept": "application/json", "X-Canvas-Test-Pseudonym": str(sy["pseudonyms"][who])} if is_web else None
+        tok_b = None if is_web else sy["tokens"][who]
         d_b = data_spec(sy) if callable(data_spec) else {k: (v(sy) if callable(v) else v) for k, v in data_spec.items()}
-        b = req(RUST_URL, method, path_fn(sy), sy["tokens"][who], data=d_b)
+        b = req(RUST_URL, method, pb, tok_b, data=d_b, extra=extra_b)
         if a[0] == 401 or b[0] == 401:
             raise RuntimeError(f"Unexpected 401 for write {name}: rails={a[0]} rust={b[0]}")
 
         # Normalize generated IDs across separate seeds
         def norm_ids(val, base_seed):
-            id_keys = ("course_id", "course_alloc_id", "a_alloc_id", "a_draft_id", "a_pr_sub_id", "s_pr_sub_id", "s_pr_sub_anon_id", "sec1_id", "sec2_id",
+            id_keys = ("course_id", "course_alloc_id", "a_alloc_id", "a_ckpt_id", "a_draft_id", "a_pr_parent_id", "a_pr_sub_id", "s_pr_sub_id", "s_pr_sub_anon_id", "sec1_id", "sec2_id",
                        "teacher_id", "student1_id", "student2_id",
                        "student3_id", "observer_id", "admin_id", "a1_id", "a2_id", "a3_id",
                        "s1_id", "s1_2_id", "s2_1_id", "s2_2_id", "s3_1_id",
@@ -319,10 +357,12 @@ def main():
             by_int = {base_seed[k]: f"<{k}>" for k in id_keys if base_seed.get(k) is not None}
             by_str = [(str(base_seed[k]), f"<{k}>") for k in id_keys if base_seed.get(k) is not None]
 
-            def walk(x):
+            def walk(x, key=None):
                 if isinstance(x, bool) or x is None:
                     return x
                 if isinstance(x, int):
+                    if key in ("size", "attempt", "seconds_late", "points_possible", "position"):
+                        return x
                     return by_int.get(x, x)
                 if isinstance(x, str):
                     s = x
@@ -343,7 +383,7 @@ def main():
                         elif k == "uuid" and isinstance(v, str):
                             d[k] = "<uuid>"
                         else:
-                            d[k] = walk(v)
+                            d[k] = walk(v, k)
                     return d
                 return x
             return walk(val)
@@ -360,8 +400,12 @@ def main():
         for h in HEADERS:
             if a[1].get(h) != b[1].get(h):
                 problems.append(f"header {h}: rails={a[1].get(h)!r} rust={b[1].get(h)!r}")
-        ja = make_norm(sx)(json.loads(a[2] or b"null"))
-        jb = make_norm(sy)(json.loads(b[2] or b"null"))
+        try:
+            ja = make_norm(sx)(json.loads(a[2] or b"null"))
+            jb = make_norm(sy)(json.loads(b[2] or b"null"))
+        except ValueError:
+            ja = a[2].decode("utf-8", "replace")
+            jb = b[2].decode("utf-8", "replace")
         if ja != jb:
             problems.append(f"body differs:\n  rails={ja}\n  rust ={jb}")
         if problems:
