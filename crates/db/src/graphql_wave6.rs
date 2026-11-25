@@ -1044,8 +1044,10 @@ pub async fn insert_student_submission_comment(
         "INSERT INTO public.submission_comments
             (submission_id, context_id, context_type, root_account_id,
              author_id, author_name, comment, attempt, hidden, draft,
+             anonymous, attachment_ids, cached_attachments,
              created_at, updated_at)
-         VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, FALSE, $9, $9)
+         VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, FALSE,
+                 FALSE, '', E'--- []\n', $9, $9)
          RETURNING id, updated_at",
     )
     .bind(submission_id)
