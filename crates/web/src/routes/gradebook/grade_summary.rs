@@ -716,6 +716,9 @@ async fn handle_grade_summary(
         {
             return Err(Fallback("gradebooks#grade_summary comment attachments or media"));
         }
+        if c.author_maybe_anonymous && c.author_id != Some(me) {
+            return Err(Fallback("gradebooks#grade_summary anonymous comment author"));
+        }
     }
     let mut comments_by_sub: HashMap<i64, Vec<&GradeSummaryCommentRow>> = HashMap::new();
     for c in &comments {
@@ -726,8 +729,14 @@ async fn handle_grade_summary(
     if stats_rows.iter().any(|st| st.median.is_none()) {
         return Err(Fallback("gradebooks#grade_summary stale score_statistics"));
     }
-    let stats_map: HashMap<i64, &GradeSummaryStatRow> =
-        stats_rows.iter().map(|st| (st.assignment_id, st)).collect();
+    // Rails `Assignment#can_view_score_statistics?`
+    let stats_visible_to_all = ctx.can("read_as_admin");
+    let hide_distribution_graphs = course_settings.truthy("hide_distribution_graphs");
+    let stats_map: HashMap<i64, &GradeSummaryStatRow> = stats_rows
+        .iter()
+        .filter(|st| stats_visible_to_all || (st.count >= 5 && !hide_distribution_graphs))
+        .map(|st| (st.assignment_id, st))
+        .collect();
 
     let unread_items_raw = if student_is_user {
         db::grade_summary_unread_items(pool, &sub_ids, me).await?
@@ -1052,7 +1061,6 @@ async fn handle_grade_summary(
         ctx.can("manage_grades"),
         course_post_manually,
         enhanced_stats,
-        course_settings.truthy("hide_distribution_graphs"),
     );
 
     let mut js_bundles = vec!["grade_summary", "rubric_assessment"];
@@ -1318,7 +1326,6 @@ fn render_grade_summary_body(
     can_manage_grades: bool,
     course_post_manually: bool,
     enhanced_stats: bool,
-    hide_distribution_graphs: bool,
 ) -> (String, bool) {
     let student_name_esc = html_escape(student.user_name.as_deref().unwrap_or(""));
     let cid = course.id;
@@ -1620,8 +1627,7 @@ fn render_grade_summary_body(
             let has_scoring_details = sub.is_some_and(|s| s.score.is_some())
                 && a.points_possible.is_some_and(|p| p > 0.0)
                 && !hide
-                && stat.is_some()
-                && !hide_distribution_graphs;
+                && stat.is_some();
             let sub_comments = sub
                 .and_then(|s| comments_by_sub.get(&s.id))
                 .map(Vec::as_slice)

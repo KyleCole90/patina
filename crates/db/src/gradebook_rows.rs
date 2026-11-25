@@ -2650,6 +2650,8 @@ pub struct GradeSummaryCommentRow {
     pub media_comment_id: Option<String>,
     pub media_comment_type: Option<String>,
     pub viewed_by_me: bool,
+    /// Rails may print "Anonymous User" (`SubmissionComment#can_read_author?`).
+    pub author_maybe_anonymous: bool,
 }
 
 pub async fn grade_summary_comments(
@@ -2668,8 +2670,12 @@ pub async fn grade_summary_comments(
                 EXISTS (
                     SELECT 1 FROM public.viewed_submission_comments v
                     WHERE v.submission_comment_id = sc.id AND v.user_id = $2
-                ) AS viewed_by_me
+                ) AS viewed_by_me,
+                (COALESCE(sc.anonymous, FALSE) OR a.anonymous_peer_reviews
+                 OR COALESCE(a.anonymous_grading, FALSE)) AS author_maybe_anonymous
          FROM public.submission_comments sc
+         JOIN public.submissions s ON s.id = sc.submission_id
+         JOIN public.assignments a ON a.id = s.assignment_id
          LEFT JOIN public.users u ON u.id = sc.author_id
          WHERE sc.submission_id = ANY($1)
            AND sc.provisional_grade_id IS NULL
@@ -2692,6 +2698,7 @@ pub struct GradeSummaryStatRow {
     pub median: Option<f64>,
     pub lower_q: Option<f64>,
     pub upper_q: Option<f64>,
+    pub count: i64,
 }
 
 pub async fn grade_summary_stats(
@@ -2705,7 +2712,8 @@ pub async fn grade_summary_stats(
         "SELECT assignment_id,
                 minimum::float8 AS minimum, maximum::float8 AS maximum,
                 mean::float8 AS mean, median::float8 AS median,
-                lower_q::float8 AS lower_q, upper_q::float8 AS upper_q
+                lower_q::float8 AS lower_q, upper_q::float8 AS upper_q,
+                count::int8 AS count
          FROM public.score_statistics
          WHERE assignment_id = ANY($1)",
     )
