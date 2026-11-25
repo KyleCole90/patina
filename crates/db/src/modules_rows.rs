@@ -2573,6 +2573,81 @@ pub async fn module_non_deleted_tags(
     .await
 }
 
+/// `ContextModule#content_tags` (`order("content_tags.position, content_tags.title")`, deleted included).
+pub async fn module_all_tags_ordered(
+    pool: &PgPool,
+    module_id: i64,
+) -> Result<Vec<ContentTagRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, content_id, content_type, context_id, context_type, title, tag, url, \
+                created_at, updated_at, comments, tag_type, context_module_id, position, indent, \
+                learning_outcome_id, context_code, workflow_state, associated_asset_id, \
+                associated_asset_type, new_tab, link_settings::text AS link_settings, \
+                root_account_id, external_data::text AS external_data \
+         FROM public.content_tags \
+         WHERE context_module_id = $1 \
+         ORDER BY content_tags.position, content_tags.title",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn modules_have_active_overrides(
+    pool: &PgPool,
+    module_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.assignment_overrides \
+         WHERE context_module_id = ANY($1) AND workflow_state = 'active')",
+    )
+    .bind(module_ids)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_tag_position_and_module(
+    pool: &PgPool,
+    tag_id: i64,
+    position: i32,
+    module_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.content_tags SET position = $2, context_module_id = $3, updated_at = $4 \
+         WHERE id = $1",
+    )
+    .bind(tag_id)
+    .bind(position)
+    .bind(module_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `klass.where(id:).update_all(could_be_locked: true)` for one asset table.
+pub async fn mark_could_be_locked(
+    pool: &PgPool,
+    table: &str,
+    ids: &[i64],
+) -> Result<(), sqlx::Error> {
+    let table = match table {
+        "assignments" | "attachments" | "discussion_topics" | "quizzes" | "wiki_pages" => table,
+        _ => return Ok(()),
+    };
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(&format!(
+        "UPDATE public.{table} SET could_be_locked = TRUE WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
 pub async fn update_tag_workflow_state(
     conn: &mut sqlx::PgConnection,
     tag_id: i64,

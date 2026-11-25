@@ -167,7 +167,23 @@ masg = master_course.assignments.create!(title: "Master Asg", workflow_state: "p
 mt_asg = mm1.add_item(type: "assignment", id: masg.id)
 tmpl.create_content_tag_for!(masg, restrictions: { content: true, points: false })
 
-# Extra disposable modules/items for write parity (relock, destroy, batch_update, overrides)
+# Assignment with section override for assignment_info override parity
+asg_ov = course.assignments.create!(
+  title: "Overridden HW",
+  points_possible: 30,
+  due_at: 5.days.from_now.change(usec: 0),
+  workflow_state: "published",
+  submission_types: "online_text_entry"
+)
+asg_ov.assignment_overrides.create!(
+  course_section: sec1,
+  title: sec1.name,
+  due_at: 4.days.from_now.change(usec: 0),
+  due_at_overridden: true
+)
+t_asg_ov = m1.add_item(type: "assignment", id: asg_ov.id)
+
+# Extra disposable modules/items for write parity (relock, destroy, batch_update, overrides, web writes)
 m_relock = course.context_modules.create!(name: "Relock Mod", position: 4, workflow_state: "unpublished")
 m_del_api_rails = course.context_modules.create!(name: "Del API R", position: 5, workflow_state: "unpublished")
 m_del_api_rust = course.context_modules.create!(name: "Del API U", position: 6, workflow_state: "unpublished")
@@ -177,10 +193,31 @@ m_batch_rails = course.context_modules.create!(name: "Batch R", position: 9, wor
 m_batch_rust = course.context_modules.create!(name: "Batch U", position: 10, workflow_state: "unpublished")
 m_ov_rails = course.context_modules.create!(name: "Ov Mod R", position: 11, workflow_state: "unpublished")
 m_ov_rust = course.context_modules.create!(name: "Ov Mod U", position: 12, workflow_state: "unpublished")
+m_upd_web_rails = course.context_modules.create!(name: "Upd Web R", position: 13, workflow_state: "unpublished")
+m_upd_web_rust = course.context_modules.create!(name: "Upd Web U", position: 14, workflow_state: "unpublished")
+m_del_ov_rails = course.context_modules.create!(name: "Del Ov R", position: 15, workflow_state: "unpublished")
+m_del_ov_rust = course.context_modules.create!(name: "Del Ov U", position: 16, workflow_state: "unpublished")
+m_reord_rails = course.context_modules.create!(name: "Reord R", position: 17, workflow_state: "unpublished")
+t_reord_r1 = m_reord_rails.add_item(type: "sub_header", title: "R1")
+t_reord_r2 = m_reord_rails.add_item(type: "sub_header", title: "R2")
+m_reord_rust = course.context_modules.create!(name: "Reord U", position: 18, workflow_state: "unpublished")
+t_reord_u1 = m_reord_rust.add_item(type: "sub_header", title: "U1")
+t_reord_u2 = m_reord_rust.add_item(type: "sub_header", title: "U2")
 t_del_api_rails = m1.add_item(type: "sub_header", title: "Temp Del API R")
 t_del_api_rust = m1.add_item(type: "sub_header", title: "Temp Del API U")
 t_del_web_rails = m1.add_item(type: "sub_header", title: "Temp Del Web R")
 t_del_web_rust = m1.add_item(type: "sub_header", title: "Temp Del Web U")
+t_upd_web_rails = m1.add_item(type: "external_url", title: "Upd Link R", url: "https://example.org/r", new_tab: false)
+t_upd_web_rust = m1.add_item(type: "external_url", title: "Upd Link U", url: "https://example.org/u", new_tab: false)
+t_del_ov_rails = m1.add_item(type: "sub_header", title: "Temp Del Ov R")
+t_del_ov_rust = m1.add_item(type: "sub_header", title: "Temp Del Ov U")
+
+# checkpointed discussion (selenium "with discussion_checkpoints enabled")
+root.enable_feature!(:discussion_checkpoints)
+ck_topic = DiscussionTopic.create_graded_topic!(course:, title: "checkpointed topic")
+m1.add_item({ id: ck_topic.id, type: "discussion_topic" })
+Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ck_topic, checkpoint_label: CheckpointLabels::REPLY_TO_TOPIC, dates: [{ type: "everyone", due_at: 5.years.ago }], points_possible: 5)
+Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ck_topic, checkpoint_label: CheckpointLabels::REPLY_TO_ENTRY, dates: [{ type: "everyone", due_at: 5.years.ago }], points_possible: 5, replies_required: 2)
 
 puts({
   course: course.id,
@@ -215,6 +252,22 @@ puts({
   m_batch_rust: m_batch_rust.id,
   m_ov_rails: m_ov_rails.id,
   m_ov_rust: m_ov_rust.id,
+  m_upd_web_rails: m_upd_web_rails.id,
+  m_upd_web_rust: m_upd_web_rust.id,
+  m_del_ov_rails: m_del_ov_rails.id,
+  m_del_ov_rust: m_del_ov_rust.id,
+  m_reord_rails: m_reord_rails.id,
+  m_reord_rust: m_reord_rust.id,
+  t_reord_r1: t_reord_r1.id,
+  t_reord_r2: t_reord_r2.id,
+  t_reord_u1: t_reord_u1.id,
+  t_reord_u2: t_reord_u2.id,
+  t_upd_web_rails: t_upd_web_rails.id,
+  t_upd_web_rust: t_upd_web_rust.id,
+  t_del_ov_rails: t_del_ov_rails.id,
+  t_del_ov_rust: t_del_ov_rust.id,
+  t_asg_ov: t_asg_ov.id,
+  asg_ov: asg_ov.id,
   pm1: pm1.id,
   t_sub: t_sub.id,
   t_asg1: t_asg1.id,

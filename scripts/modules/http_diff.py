@@ -47,8 +47,8 @@ m1, m2, m3 = s["m1"], s["m2"], s["m3"]
 
 read_cases = []
 
-# 1. content_tag_assignment_data (1,358 reqs)
-for who in ["teacher", "student1", "observer", "outsider", None]:
+# 1. content_tag_assignment_data (1,358 reqs) — includes assignment overrides
+for who in ["teacher", "student1", "student2", "observer", "outsider", None]:
     read_cases.append(("GET", f"/courses/{c}/modules/items/assignment_info", who, "session"))
 read_cases.append(("GET", f"/courses/{pc}/modules/items/assignment_info", None, "session"))
 
@@ -66,10 +66,11 @@ for who in ["student1", "teacher"]:
     read_cases.append(("GET", f"/courses/{c}/modules/{m1}/prerequisites/content_tag_{s['t_wp2']}", who, "session"))
     read_cases.append(("GET", f"/courses/{c}/modules/{m2}/prerequisites/content_tag_{s['t2_url']}", who, "session"))
 
-# 5. progressions (297 reqs)
-for who in ["teacher", "student1", "observer", "outsider", None]:
+# 5. progressions (297 reqs) — student2 triggers fresh progression evaluation write!
+for who in ["teacher", "student1", "student2", "observer", "outsider", None]:
     read_cases.append(("GET", f"/courses/{c}/modules/progressions.json", who, "session"))
 read_cases.append(("GET", f"/courses/{c}/modules/progressions.json?user_id={s['student1_id']}", "teacher", "session"))
+read_cases.append(("GET", f"/courses/{c}/modules/progressions.json?user_id={s['student2_id']}", "teacher", "session"))
 read_cases.append(("GET", f"/courses/{pc}/modules/progressions.json", None, "session"))
 
 # 6. item_sequence (778 reqs)
@@ -172,6 +173,14 @@ error_cases = [
     ("GET", f"/api/v1/courses/{c}/mastery_paths/stats/students_per_range", "teacher", "session", None, None),
     ("GET", f"/api/v1/courses/{c}/mastery_paths/stats/students_per_range", "student1", "session", None, None),
     ("GET", f"/api/v1/courses/{c}/mastery_paths/stats/student_details?trigger_assignment={s['asg1']}", "teacher", "session", None, None),
+    # Web write auth & validation parity (no DB mutation)
+    ("POST", f"/courses/{c}/modules", "student1", "session", "context_module[name]=Nope", "application/x-www-form-urlencoded"),
+    ("POST", f"/courses/{c}/modules/", "student1", "session", "context_module[name]=Nope", "application/x-www-form-urlencoded"),
+    ("PUT", f"/courses/{c}/modules/{m1}", "student1", "session", "context_module[name]=Nope", "application/x-www-form-urlencoded"),
+    ("POST", f"/courses/{c}/modules/{m1}/items", "student1", "session", "item[type]=SubHeader&item[title]=Nope", "application/x-www-form-urlencoded"),
+    ("PUT", f"/courses/{c}/modules/items/{s['t_sub']}", "student1", "session", "content_tag[title]=Nope", "application/x-www-form-urlencoded"),
+    ("POST", f"/courses/{c}/modules/items/{s['t_sub']}", "student1", "session", "_method=put&content_tag[title]=Nope", "application/x-www-form-urlencoded"),
+    ("POST", f"/courses/{c}/modules/{m1}/reorder", "student1", "session", f"order={s['t_sub']}", "application/x-www-form-urlencoded"),
 ]
 
 diffs = 0
@@ -199,9 +208,14 @@ def check_pair(label, a, b, allow_order_path=None):
         jb_n = {**jb, "modules": sorted(jb.get("modules", []), key=lambda x: x["id"])}
         if ja_n != jb_n:
             problems.append(f"body differs: rails {a[2][:400]!r}\n      rust  {b[2][:400]!r}")
+    elif allow_order_path == "progressions" and isinstance(ja, list) and isinstance(jb, list):
+        # Rails `context_module_progressions` has no ORDER BY: compare as sets
+        key = lambda x: json.dumps(x, sort_keys=True)
+        if sorted(ja, key=key) != sorted(jb, key=key):
+            problems.append(f"body differs: rails {a[2][:400]!r}\n      rust  {b[2][:400]!r}")
     elif ja != jb:
         problems.append(f"body differs: rails {a[2][:400]!r}\n      rust  {b[2][:400]!r}")
-    elif a[2] != b[2] and allow_order_path != "item_sequence":
+    elif a[2] != b[2] and allow_order_path not in ("item_sequence", "progressions"):
         problems.append(f"body bytes differ (key order/escaping):\n      rails {a[2][:300]!r}\n      rust  {b[2][:300]!r}")
     if problems:
         diffs += 1
@@ -211,7 +225,7 @@ def check_pair(label, a, b, allow_order_path=None):
 
 
 for method, path, who, mode in read_cases:
-    norm = "item_sequence" if "module_item_sequence" in path else None
+    norm = "item_sequence" if "module_item_sequence" in path else ("progressions" if "progressions.json" in path else None)
     for extra in [None, {"Accept": "application/json+canvas-string-ids"}]:
         a = send(rails, method, path, who, mode, extra)
         b = send(rust, method, path, who, mode, extra)
@@ -377,6 +391,155 @@ if a[0] == b[0] == 204 and a[2] == b[2]:
 else:
     write_diffs += 1
     print(f"WRITE DIFF overrides bulk_update: rails=({a[0]}, {a[2]!r}) rust=({b[0]}, {b[2]!r})")
+
+# Wave 5 web writes parity: create_module, trailing-slash create, update_module, _method=put/delete, add_item, update_item, reorder_items
+for label, path in [("web_create_mod", f"/courses/{c}/modules"), ("web_create_mod_slash", f"/courses/{c}/modules/")]:
+    a = send(rails, "POST", path, "teacher", "session", extra={"Accept": "application/json"},
+             body="context_module[name]=WebCreated", content_type="application/x-www-form-urlencoded")
+    b = send(rust, "POST", path, "teacher", "session", extra={"Accept": "application/json"},
+             body="context_module[name]=WebCreated", content_type="application/x-www-form-urlencoded")
+    ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+    if a[0] == b[0] == 200 and ja == jb:
+        write_same += 1
+    else:
+        write_diffs += 1
+        print(f"WRITE DIFF {label}: rails=({a[0]}, {str(ja)[:300]}) rust=({b[0]}, {str(jb)[:300]})")
+
+for label, method, body in [
+    ("web_update_mod", "PUT", "context_module[name]=RenamedMod"),
+    ("web_update_mod_override", "POST", "_method=put&context_module[name]=RenamedMod2"),
+]:
+    a = send(rails, method, f"/courses/{c}/modules/{s['m_upd_web_rails']}", "teacher", "session",
+             extra={"Accept": "application/json"}, body=body, content_type="application/x-www-form-urlencoded")
+    b = send(rust, method, f"/courses/{c}/modules/{s['m_upd_web_rust']}", "teacher", "session",
+             extra={"Accept": "application/json"}, body=body, content_type="application/x-www-form-urlencoded")
+    ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+    if a[0] == b[0] == 200 and ja == jb:
+        write_same += 1
+    else:
+        write_diffs += 1
+        print(f"WRITE DIFF {label}: rails=({a[0]}, {str(ja)[:300]}) rust=({b[0]}, {str(jb)[:300]})")
+
+# POST /modules/:id _method=delete
+a = send(rails, "POST", f"/courses/{c}/modules/{s['m_del_ov_rails']}", "teacher", "session",
+         extra={"Accept": "application/json"}, body="_method=delete", content_type="application/x-www-form-urlencoded")
+b = send(rust, "POST", f"/courses/{c}/modules/{s['m_del_ov_rust']}", "teacher", "session",
+         extra={"Accept": "application/json"}, body="_method=delete", content_type="application/x-www-form-urlencoded")
+ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+for d in (ja, jb):
+    if isinstance(d.get("context_module"), dict):
+        d["context_module"]["name"] = "<NORM>"
+        d["context_module"]["deleted_at"] = "<NORM>"
+if a[0] == b[0] == 200 and ja == jb:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF web_del_mod_override: rails=({a[0]}, {ja}) rust=({b[0]}, {jb})")
+
+# web add_item (SubHeader & ExternalUrl)
+for label, body in [
+    ("web_add_subheader", "item[type]=SubHeader&item[title]=NewHeader&item[indent]=1"),
+    ("web_add_exturl", "item[type]=ExternalUrl&item[title]=Ext&item[url]=https://example.org/new&item[new_tab]=true"),
+]:
+    a = send(rails, "POST", f"/courses/{c}/modules/{m1}/items", "teacher", "session",
+             extra={"Accept": "application/json"}, body=body, content_type="application/x-www-form-urlencoded")
+    b = send(rust, "POST", f"/courses/{c}/modules/{m1}/items", "teacher", "session",
+             extra={"Accept": "application/json"}, body=body, content_type="application/x-www-form-urlencoded")
+    ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+    for d in (ja, jb):
+        if isinstance(d.get("content_tag"), dict):
+            d["content_tag"]["publishable_id"] = "<NORM>"
+    if a[0] == b[0] == 200 and ja == jb:
+        write_same += 1
+    else:
+        write_diffs += 1
+        print(f"WRITE DIFF {label}: rails=({a[0]}, {str(ja)[:350]}) rust=({b[0]}, {str(jb)[:350]})")
+
+# web update_item (PUT and POST _method=put) + POST _method=delete
+for label, method, body in [
+    ("web_update_item_put", "PUT", "content_tag[title]=UpdatedLink&content_tag[indent]=2&content_tag[new_tab]=true"),
+    ("web_update_item_override", "POST", "_method=put&content_tag[title]=UpdatedLink2&content_tag[indent]=1"),
+]:
+    a = send(rails, method, f"/courses/{c}/modules/items/{s['t_upd_web_rails']}", "teacher", "session",
+             extra={"Accept": "application/json"}, body=body, content_type="application/x-www-form-urlencoded")
+    b = send(rust, method, f"/courses/{c}/modules/items/{s['t_upd_web_rust']}", "teacher", "session",
+             extra={"Accept": "application/json"}, body=body, content_type="application/x-www-form-urlencoded")
+    ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+    for d in (ja, jb):
+        if isinstance(d.get("content_tag"), dict):
+            d["content_tag"]["url"] = "<NORM>"
+    if a[0] == b[0] == 200 and ja == jb:
+        write_same += 1
+    else:
+        write_diffs += 1
+        print(f"WRITE DIFF {label}: rails=({a[0]}, {str(ja)[:350]}) rust=({b[0]}, {str(jb)[:350]})")
+
+a = send(rails, "POST", f"/courses/{c}/modules/items/{s['t_del_ov_rails']}", "teacher", "session",
+         extra={"Accept": "application/json"}, body="_method=delete", content_type="application/x-www-form-urlencoded")
+b = send(rust, "POST", f"/courses/{c}/modules/items/{s['t_del_ov_rust']}", "teacher", "session",
+         extra={"Accept": "application/json"}, body="_method=delete", content_type="application/x-www-form-urlencoded")
+ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+for d in (ja, jb):
+    if isinstance(d.get("content_tag"), dict):
+        d["content_tag"]["title"] = "<NORM>"
+if a[0] == b[0] == 200 and ja == jb:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF web_del_item_override: rails=({a[0]}, {ja}) rust=({b[0]}, {jb})")
+
+# web reorder_items
+a = send(rails, "POST", f"/courses/{c}/modules/{s['m_reord_rails']}/reorder", "teacher", "session",
+         extra={"Accept": "application/json"}, body=f"order={s['t_reord_r2']},{s['t_reord_r1']}",
+         content_type="application/x-www-form-urlencoded")
+b = send(rust, "POST", f"/courses/{c}/modules/{s['m_reord_rust']}/reorder", "teacher", "session",
+         extra={"Accept": "application/json"}, body=f"order={s['t_reord_u2']},{s['t_reord_u1']}",
+         content_type="application/x-www-form-urlencoded")
+# positions are normalized below; compare (position, title minus R/U prefix) first
+def _order(raw):
+    tags = json.loads(raw).get("context_module", {}).get("content_tags", [])
+    return [(t["content_tag"]["position"], t["content_tag"]["title"][1:]) for t in tags]
+if _order(a[2]) != _order(b[2]):
+    write_diffs += 1
+    print(f"WRITE DIFF web_reorder_items order: rails={_order(a[2])} rust={_order(b[2])}")
+ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+for d in (ja, jb):
+    if isinstance(d.get("context_module"), dict):
+        d["context_module"]["name"] = "<NORM>"
+        for tag in d["context_module"].get("content_tags", []):
+            inner = tag.get("content_tag") if isinstance(tag, dict) else None
+            if isinstance(inner, dict):
+                inner["context_module_id"] = "<NORM>"
+                inner["title"] = "<NORM>"
+if a[0] == b[0] == 200 and ja == jb:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF web_reorder_items: rails=({a[0]}, {str(ja)[:350]}) rust=({b[0]}, {str(jb)[:350]})")
+    ra, ru = ja.get("context_module", {}), jb.get("context_module", {})
+    for k in sorted(set(ra) | set(ru)):
+        if ra.get(k) != ru.get(k):
+            x, y = ra.get(k), ru.get(k)
+            if k == "content_tags" and isinstance(x, list) and isinstance(y, list):
+                for i, (p, q) in enumerate(zip(x, y)):
+                    p, q = p.get("content_tag", p), q.get("content_tag", q)
+                    for kk in sorted(set(p) | set(q)):
+                        if p.get(kk) != q.get(kk):
+                            print(f"  tag[{i}].{kk}: rails={p.get(kk)!r} rust={q.get(kk)!r}")
+                print(f"  tag counts rails={len(x)} rust={len(y)}")
+            else:
+                print(f"  key {k}: rails={str(x)[:600]} rust={str(y)[:600]}")
+
+# HTML index + items_html + bulk_items_html status & auth parity
+for path in [f"/courses/{c}/modules", f"/courses/{c}/modules/", f"/courses/{c}/modules/{m1}/items_html", f"/courses/{c}/modules/bulk_items_html?module_ids[]={m1}"]:
+    for who in ["teacher", "student1", "outsider", None]:
+        a = send(rails, "GET", path, who, "session", extra={"Accept": "text/html"})
+        b = send(rust, "GET", path, who, "session", extra={"Accept": "text/html"})
+        if a[0] == b[0] and (a[1].get("location") == b[1].get("location")):
+            write_same += 1
+        else:
+            write_diffs += 1
+            print(f"HTML DIFF GET {path} who={who}: rails=({a[0]}, loc={a[1].get('location')}) rust=({b[0]}, loc={b[1].get('location')})")
 
 print(f"reads: {same} same, {diffs} differ | writes: {write_same} same, {write_diffs} differ")
 sys.exit(1 if (diffs or write_diffs) else 0)

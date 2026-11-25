@@ -21,6 +21,7 @@ use super::{
     modules_visible_to, no_content, parse_id, progression_is_outdated, redirect_302,
     require_web_user, wants_json, web_json, web_status_json, web_unauthorized,
 };
+use super::web_writes;
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
 
@@ -83,11 +84,38 @@ pub(crate) async fn show_module(
 
 pub(crate) async fn create_module(
     State(app): State<AppState>,
-    Path(_course): Path<String>,
+    Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("context_modules#create web write"))
+    let lang = accept_language(&req);
+    let accept = accept_header(&req);
+    api::serve_json(app, req, move |call| {
+        web_writes::create_module_action(call, course, lang, accept)
+    })
+    .await
+}
+
+pub(crate) async fn module_post(
+    State(app): State<AppState>,
+    Path((course, module_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let accept = accept_header(&req);
+    api::serve_json(app, req, move |call| {
+        web_writes::module_method_override_action(call, course, module_id, lang, accept)
+    })
+    .await
+}
+
+pub(crate) async fn item_post(
+    State(app): State<AppState>,
+    Path((course, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        web_writes::item_method_override_action(call, course, id, lang)
     })
     .await
 }
@@ -116,7 +144,7 @@ pub(crate) async fn destroy_module(
     .await
 }
 
-async fn destroy_module_action(
+pub(super) async fn destroy_module_action(
     call: Call,
     raw_course: String,
     raw_module: String,
@@ -195,7 +223,7 @@ pub(crate) async fn remove_item(
     api::serve(app, req, move |call| remove_item_action(call, course, id, lang)).await
 }
 
-async fn remove_item_action(
+pub(super) async fn remove_item_action(
     call: Call,
     raw_course: String,
     raw_id: String,
@@ -254,11 +282,13 @@ async fn remove_item_action(
 
 pub(crate) async fn reorder_items(
     State(app): State<AppState>,
-    Path((_course, _module_id)): Path<(String, String)>,
+    Path((course, module_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("context_modules#reorder_items web write"))
+    let lang = accept_language(&req);
+    let accept = accept_header(&req);
+    api::serve_json(app, req, move |call| {
+        web_writes::reorder_items_action(call, course, module_id, lang, accept)
     })
     .await
 }
@@ -958,7 +988,7 @@ fn progression_as_json(p: &ProgressionRow) -> Result<Value, Fallback> {
     Ok(Value::Object(outer))
 }
 
-fn content_tag_as_json(t: &mdb::ContentTagRow, quiz_lti: bool) -> Result<Value, Fallback> {
+pub(super) fn content_tag_as_json(t: &mdb::ContentTagRow, quiz_lti: bool) -> Result<Value, Fallback> {
     let link_settings: Value = match &t.link_settings {
         Some(raw) => serde_json::from_str(raw).unwrap_or(Value::Null),
         None => Value::Null,
@@ -1006,7 +1036,7 @@ fn content_tag_as_json(t: &mdb::ContentTagRow, quiz_lti: bool) -> Result<Value, 
     Ok(Value::Object(outer))
 }
 
-fn context_module_as_json(cm: &mdb::ContextModuleRow) -> Result<Value, Fallback> {
+pub(super) fn context_module_as_json(cm: &mdb::ContextModuleRow) -> Result<Value, Fallback> {
     let prereqs = mdb::parse_prerequisites(cm.prerequisites.as_deref())
         .map_err(|_| Fallback("context_module prerequisites yaml"))?;
     let prereqs_json: Vec<Value> = prereqs

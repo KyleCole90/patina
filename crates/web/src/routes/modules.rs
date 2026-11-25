@@ -11,6 +11,7 @@ mod assignment_info;
 mod overrides_and_rules;
 pub(crate) mod progression;
 mod web_actions;
+mod web_writes;
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -82,6 +83,7 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/modules/items/{id}",
             ported(
                 get(web_actions::item_redirect)
+                    .post(web_actions::item_post)
                     .put(web_actions::update_item)
                     .delete(web_actions::remove_item),
             ),
@@ -94,6 +96,7 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/modules/{module_id}",
             ported(
                 get(web_actions::show_module)
+                    .post(web_actions::module_post)
                     .put(web_actions::update_module)
                     .delete(web_actions::destroy_module),
             ),
