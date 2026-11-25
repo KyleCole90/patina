@@ -1,0 +1,6 @@
+spec/apis/v1/appointment_groups_api_spec.rb[1:32:2:1]
+spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb[1:6:1]
+spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb[1:6:2]
+spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb[1:6:3]
+spec/selenium/context_modules/selective_release/module_selective_release_item_assign_to_spec.rb[1:6:4]
+spec/selenium/quizzes/quizzes_question_banks_spec.rb[1:1:5]
