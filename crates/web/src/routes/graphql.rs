@@ -139,6 +139,9 @@ async fn execute_action(call: Call, accept_json: bool) -> Outcome {
     if let Some(res) = ops_modules::dispatch(&gql).await {
         return res;
     }
+    if let Some(res) = ops_discussions::dispatch(&gql).await {
+        return res;
+    }
     if let Some(res) = ops_extra::dispatch(&gql).await {
         return res;
     }
@@ -146,9 +149,6 @@ async fn execute_action(call: Call, accept_json: bool) -> Outcome {
         return res;
     }
     if let Some(res) = ops_batch3::dispatch(&gql).await {
-        return res;
-    }
-    if let Some(res) = ops_discussions::dispatch(&gql).await {
         return res;
     }
     if let Some(res) = ops_dashboard::dispatch(&gql).await {
