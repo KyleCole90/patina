@@ -273,6 +273,16 @@ pub(super) async fn load_fragment_data(
     }
     let parent_asg_ids = uniq_i64(parent_asg_ids);
     let sub_rows = mhdb::sub_assignments_for_parents(pool, &parent_asg_ids).await?;
+    // Teacher peer review info doesn't render like Rails yet. A
+    // PeerReviewSubAssignment is the sub-assignment without a tag.
+    // (context_modules_teacher_spec "peer review info display").
+    if peer_review_alloc_enabled
+        && sub_rows
+            .iter()
+            .any(|s| s.sub_assignment_tag.is_none())
+    {
+        return Err(Fallback("modules peer review sub_assignment info"));
+    }
     let mut sub_asg_ids_with_subs = HashSet::new();
     if can_view && !sub_rows.is_empty() {
         let sub_ids: Vec<i64> = sub_rows.iter().map(|s| s.id).collect();

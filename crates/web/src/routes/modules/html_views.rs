@@ -781,6 +781,11 @@ async fn index_page(
         )
         .await?
     };
+    // Rust-served V2 student page loses the module expand state after a
+    // reload (course_modules2_student_spec :82, :413); Rails keeps it.
+    if use_rewrite && !can_read_as_admin {
+        return Err(Fallback("context_modules#index V2 student view"));
+    }
 
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
