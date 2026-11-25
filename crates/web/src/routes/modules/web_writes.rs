@@ -17,6 +17,7 @@ use super::{
     ModPerm, Outcome, check_english, course_has_course_paces_setting, find_course, parse_id,
     redirect_302, require_web_user, wants_json, web_json, web_unauthorized,
 };
+use crate::api::params::Param;
 use crate::api::{ApiError, Call, Fallback};
 
 /// Rails routes `POST /modules/:id` only through the `_method` override.
@@ -92,7 +93,8 @@ pub(crate) async fn create_module_action(
         "completion_requirements",
         "prerequisites",
     ] {
-        if call.params.has(&format!("context_module[{key}]")) {
+        let value = call.params.value(&format!("context_module[{key}]"));
+        if value.is_some_and(|v| !is_default_module_param(key, v)) {
             return Err(Fallback("context_modules#create complex params"));
         }
     }
@@ -337,4 +339,21 @@ async fn mark_could_be_locked(
         mdb::mark_could_be_locked(pool, table, &uniq_i64(ids)).await?;
     }
     Ok(())
+}
+
+/// A value the new-module form sends that leaves the row as if the key were
+/// absent: Rails' before_save sets prerequisites and completion_requirements
+/// to `[]`, a blank `requirement_count` or `unlock_at` is nil, and a false
+/// `publish_final_grade` leaves `completion_events` nil.
+fn is_default_module_param(key: &str, v: &Param) -> bool {
+    let blank = matches!(v, Param::Null) || matches!(v, Param::Str(s) if s.is_empty());
+    match key {
+        "unlock_at" | "requirement_count" | "prerequisites" => blank,
+        "completion_requirements" => blank || matches!(v, Param::Hash(h) if h.is_empty()),
+        "publish_final_grade" => {
+            matches!(v, Param::Null | Param::Bool(false))
+                || matches!(v, Param::Str(s) if s == "false" || s == "0")
+        }
+        _ => false,
+    }
 }

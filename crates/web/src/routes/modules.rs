@@ -95,6 +95,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(html_views::index).post(web_actions::create_module)),
         )
         .route(
+            "/courses/{course_id}/modules/",
+            ported(get(html_views::index).post(web_actions::create_module)),
+        )
+        .route(
             "/courses/{course_id}/modules/{module_id}",
             ported(
                 get(web_actions::show_module)

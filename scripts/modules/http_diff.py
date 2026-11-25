@@ -392,6 +392,21 @@ else:
     write_diffs += 1
     print(f"WRITE DIFF overrides bulk_update: rails=({a[0]}, {a[2]!r}) rust=({b[0]}, {b[2]!r})")
 
+# Wave 7: the new-module form's JSON body (blank/default extras), slash path
+form_body = json.dumps({"context_module": {"unlock_at": None, "prerequisites": "", "completion_requirements": {},
+                        "requirement_count": "", "require_sequential_progress": False,
+                        "publish_final_grade": False, "name": "FormCreated"}})
+a = send(rails, "POST", f"/courses/{c}/modules/", "teacher", "session", extra={"Accept": "application/json"},
+         body=form_body, content_type="application/json")
+b = send(rust, "POST", f"/courses/{c}/modules/", "teacher", "session", extra={"Accept": "application/json"},
+         body=form_body, content_type="application/json")
+ja, jb = norm_dynamic(json.loads(a[2])), norm_dynamic(json.loads(b[2]))
+if a[0] == b[0] == 200 and ja == jb:
+    write_same += 1
+else:
+    write_diffs += 1
+    print(f"WRITE DIFF web_create_form_json: rails=({a[0]}, {str(ja)[:300]}) rust=({b[0]}, {str(jb)[:300]})")
+
 # Wave 5 web writes parity: create_module, trailing-slash create, update_module, _method=put/delete, add_item, update_item, reorder_items
 for label, path in [("web_create_mod", f"/courses/{c}/modules"), ("web_create_mod_slash", f"/courses/{c}/modules/")]:
     a = send(rails, "POST", path, "teacher", "session", extra={"Accept": "application/json"},
