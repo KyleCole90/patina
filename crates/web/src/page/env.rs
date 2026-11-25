@@ -51,6 +51,17 @@ pub struct CourseEnv {
     pub badge: i32,
     /// `@context_enrollment&.observer?`: renders `#observer-picker-mountpoint`.
     pub observer_picker: bool,
+    /// `show_blueprint_button?`: `MasterTemplate.is_master_course?`.
+    pub master_course: bool,
+    /// `load_blueprint_courses_ui`, which the layout runs for every course page.
+    pub blueprint: Option<BlueprintUi>,
+}
+
+/// A blueprint master or child course, for a user who can manage it.
+pub struct BlueprintUi {
+    pub is_master: bool,
+    /// `ENV.BLUEPRINT_COURSES_DATA`.
+    pub data: Value,
 }
 
 pub struct AccountEnv {

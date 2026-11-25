@@ -16,7 +16,7 @@ use canvas_policy::{Model, Policy};
 use serde_json::json;
 use yaml_rust2::Yaml;
 
-use super::env::ContextEnv;
+use super::env::{BlueprintUi, ContextEnv};
 use super::nav::{self, AccountFacts, CourseFacts, Crumb, Tab, TabId, ToolTab};
 use super::{Owner, Page, Req, Shell};
 use crate::api::Fallback;
@@ -136,7 +136,7 @@ impl CourseShell {
             || flags.get(account, "a11y_checker_ga1").await?;
 
         let mut names = nav::rights::course();
-        names.extend_from_slice(&["direct_share", "use_student_view"]);
+        names.extend_from_slice(&["direct_share", "use_student_view", "manage"]);
         names.extend_from_slice(extra);
         let c = &facts.courses[&CourseId(id)];
         let rights = flags.rights(&facts, c, me, &names, req.ctx.clock.now_naive()).await?;
@@ -225,6 +225,12 @@ impl CourseShell {
         features.push(("a11y_checker_close_issues", json!(sa_on["a11y_checker_close_issues"] && ga2)));
         features.push(("a11y_checker_additional_resources", json!(sa_on["a11y_checker_additional_resources"] && ga2)));
         features.push(("peer_review_allocation_and_grading", json!(peer_review)));
+        let (is_master, is_child) = canvas_db::blueprint_ui::master_and_child(pool, id).await?;
+        let blueprint = if can("manage") && (is_master || is_child) {
+            blueprint_ui(pool, &facts, &mut flags, &course, is_master, is_child, me, req.ctx.clock.now_naive()).await?
+        } else {
+            None
+        };
         let name = course.name.clone().unwrap_or_default();
         let env = ContextEnv {
             asset_string: format!("course_{id}"),
@@ -242,6 +248,8 @@ impl CourseShell {
                 features,
                 badge,
                 observer_picker: is_observer,
+                master_course: is_master,
+                blueprint,
             }),
             account: None,
             current_context: (can("read") || can("read_as_admin")).then(|| {
@@ -636,6 +644,56 @@ impl<'a> Flags<'a> {
             .await?;
         Ok(answers)
     }
+}
+
+/// `ApplicationController#load_blueprint_courses_ui` after its `:manage` and
+/// master-or-child checks.
+#[allow(clippy::too_many_arguments)]
+async fn blueprint_ui(
+    pool: &canvas_db::PgPool,
+    facts: &Facts,
+    flags: &mut Flags<'_>,
+    course: &NavCourse,
+    is_master: bool,
+    is_child: bool,
+    me: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<Option<BlueprintUi>, Fallback> {
+    use canvas_db::blueprint_ui as bdb;
+    let slice = |c: bdb::CourseSlice| json!({ "id": c.id, "name": c.name, "enrollment_term_id": c.enrollment_term_id });
+    let this = slice(bdb::course_slice(pool, course.id).await?.ok_or(Fallback("course row"))?);
+    let master = if is_master {
+        this.clone()
+    } else {
+        // Rails clears a stale is_child_course? cache entry and renders nothing
+        let Some(m) = bdb::master_course_for_child(pool, course.id).await? else { return Ok(None) };
+        slice(m)
+    };
+    let mut data = json!({
+        "isMasterCourse": is_master,
+        "isChildCourse": is_child,
+        "accountId": course.account_id,
+        "masterCourse": master,
+        "course": this,
+    });
+    if is_master {
+        let account = facts.accounts.get(&AccountId(course.account_id)).ok_or(Fallback("course account facts"))?;
+        let can_manage = flags.rights(facts, account, me, &["manage_master_courses"], now).await?["manage_master_courses"];
+        let pairs = |rows: Vec<(i64, Option<String>)>| -> Vec<serde_json::Value> {
+            rows.into_iter().map(|(id, name)| json!({ "id": id, "name": name })).collect()
+        };
+        let extra = json!({
+            "subAccounts": pairs(bdb::sub_accounts(pool, course.account_id).await?),
+            "terms": pairs(bdb::active_terms(pool, course.root_account_id).await?),
+            "canManageCourse": can_manage,
+            "canAutoPublishCourses": can_manage,
+            "itemNotificationFeatureEnabled": flags.get(ContextRef::Account(course.account_id), "blueprint_item_notifications").await?,
+        });
+        for (k, v) in extra.as_object().expect("object") {
+            data[k] = v.clone();
+        }
+    }
+    Ok(Some(BlueprintUi { is_master, data }))
 }
 
 /// `ApplicationController#get_context` sub-account ancestor crumbs (after

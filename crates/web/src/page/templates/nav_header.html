@@ -27,6 +27,11 @@
 {%- if top_nav %}
     <div id="mobile-top-nav-tools-mount-point"></div>
 {%- endif %}
+{%- if blueprint_button %}
+    <button class="mobile-header-blueprint-button Button Button--icon-action-rev Button--large" aria-label="Open Blueprint Sidebar">
+      <i class="icon-blueprint"></i>
+    </button>
+{%- endif %}
 {%- if crumbs %}
     <button type="button" class="Button Button--icon-action-rev Button--large mobile-header-arrow" aria-label="Navigation Menu">
       <i class="icon-arrow-open-down" id="mobileHeaderArrowIcon"></i>

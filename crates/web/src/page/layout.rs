@@ -124,6 +124,18 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     if top_nav {
         js_env.insert("INIT_DRAWER_LAYOUT_MUTEX".into(), json!("init-drawer-layout"));
     }
+    // load_blueprint_courses_ui, skipped when the action set the key itself
+    let blueprint = course
+        .and_then(|c| c.blueprint.as_ref())
+        .filter(|_| !js_env.get("BLUEPRINT_COURSES_DATA").is_some_and(|v| !v.is_null() && v != &json!(false)));
+    if let Some(bp) = blueprint {
+        js_env.insert("BLUEPRINT_COURSES_DATA".into(), bp.data.clone());
+        if bp.is_master {
+            if let Some(t) = js_env.get_mut("NEW_USER_TUTORIALS").and_then(Value::as_object_mut) {
+                t.insert("is_enabled".into(), json!(false));
+            }
+        }
+    }
     if let Some(c) = course {
         js_env.insert("badge_counts".into(), json!({ "submissions": c.badge }));
     }
@@ -140,6 +152,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .copied()
         .chain((!page.no_headers).then_some("navigation_header"))
         .chain(top_nav.then_some("top_navigation_tools"))
+        .chain(blueprint.map(|bp| if bp.is_master { "blueprint_course_master" } else { "blueprint_course_child" }))
     {
         if !bundles.contains(&b) {
             bundles.push(b);
@@ -152,7 +165,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .filter(|p| !entries.contains(p))
         .collect();
     let mut css = vec![];
-    for b in &page.css_bundles {
+    for b in page.css_bundles.iter().copied().chain(blueprint.map(|_| "blueprint_courses")) {
         css.push(a.css_url(b, &variant).map_err(Fallback)?);
     }
     if !css.is_empty() && std::env::var("DISABLE_CSS_TRANSITIONS").as_deref().unwrap_or("1") == "1" && req.ctx.app.test_mode {
@@ -274,6 +287,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 enhanced_rubrics,
                 observer_picker => course.is_some_and(|c| c.observer_picker),
                 student_view_href => page.student_view_button,
+                blueprint_button => course.is_some_and(|c| c.master_course),
                 tabs => (!tabs.is_empty()).then_some(tabs),
                 term_subtitle => page.term_subtitle,
                 nav_name => nav::nav_name(path),
