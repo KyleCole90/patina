@@ -73,7 +73,14 @@ scans[2]&.update!(workflow_state: "queued")
 scans[3]&.update!(closed_at: Time.zone.parse("2025-04-01 10:00:00.5"))
 scans.each(&:update_issue_count!)
 
+Account.site_admin.enable_feature!(:a11y_checker_account_statistics)
+AccessibilityCourseStatistic.create!(course: scanned, active_issue_count: 3, resolved_issue_count: 1, workflow_state: "active")
+AccessibilityCourseStatistic.create!(course: empty, active_issue_count: 7, resolved_issue_count: 2, workflow_state: "deleted")
+other_term = root.enrollment_terms.create!(name: "other term")
+off.update!(enrollment_term: other_term)
+
 puts JSON.generate({
+                     root: root.id, sub: sub.id, term: other_term.id,
                      teacher: teacher_p.id, student: student_p.id, admin: admin_p.id,
                      scanned: scanned.id, empty: empty.id, off: off.id,
                      scans: scans.size, issues: issues.size,

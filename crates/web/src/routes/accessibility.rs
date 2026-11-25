@@ -17,7 +17,7 @@ use canvas_core::id::GlobalId;
 use canvas_db::accessibility_scans::{self as db, Filters, ResourceColumn, ResourceTable, Scan, Sort, SortKey};
 use canvas_db::feature_flags::ContextRef;
 use canvas_flags::{Env, Kind, Lookup, Target};
-use canvas_policy::ids::{CourseId, UserId};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::load::{Scope, load};
 use canvas_policy::Policy;
 use chrono::{NaiveDateTime, TimeZone, Utc};
@@ -25,7 +25,8 @@ use serde_json::{Map, Value, json};
 
 use super::ported;
 use crate::AppState;
-use crate::api::{self, Call, Fallback, Page, Param};
+use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::page::{AccountShell, Crumb, Page as HtmlPage, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 pub fn routes() -> Router<AppState> {
@@ -35,6 +36,15 @@ pub fn routes() -> Router<AppState> {
         .route("/courses/{course_id}/accessibility/resource_scan", ported(get(resource_scan)))
         .route("/courses/{course_id}/accessibility/preview", ported(get(preview_show).post(preview_create)))
         .route("/courses/{course_id}/accessibility_issues/{id}", ported(patch(update_issue)))
+        .route("/accounts/{account_id}/accessibility", ported(get(account_accessibility_html)))
+        .route(
+            "/api/v1/accounts/{account_id}/accessibility_issue_summary",
+            ported(get(account_issue_summary)),
+        )
+        .route(
+            "/api/v1/accounts/{account_id}/accessibility_issue_summary.json",
+            ported(get(account_issue_summary)),
+        )
 }
 
 type Outcome = Result<Response, Fallback>;
@@ -794,4 +804,173 @@ async fn patch_issue(call: Call, x: Extra, raw_id: String) -> Outcome {
     }
 
     Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `GET /accounts/:account_id/accessibility` (`AccountsController#accessibility`).
+async fn account_accessibility_html(
+    State(app): State<AppState>,
+    Path(raw_account): Path<String>,
+    req: Request,
+) -> Response {
+    crate::page::serve(app, req, move |req| account_accessibility_page(req, raw_account)).await
+}
+
+async fn account_accessibility_page(req: Req, raw_account: String) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let aid = match raw_account.as_str() {
+        "self" => shell.root.id,
+        "default" => canvas_db::accounts::special(pool, "default")
+            .await?
+            .ok_or(Fallback("Account.default missing"))?
+            .id,
+        raw => raw.parse::<i64>().map_err(|_| Fallback("non-numeric account id"))?,
+    };
+    let ctx = AccountShell::load(&req, &shell, aid, &["read_course_list"]).await?;
+    if !ctx.can("read_course_list") {
+        return Err(Fallback("account accessibility unauthorized"));
+    }
+    let env = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let sa_target = Target::load(&env, ContextRef::Account(shell.site_admin))
+        .await?
+        .ok_or(Fallback("site_admin target"))?;
+    let acct_target = Target::load(&env, ContextRef::Account(aid))
+        .await?
+        .ok_or(Fallback("account target"))?;
+    let enabled = env
+        .feature_enabled(&sa_target, "a11y_checker_account_statistics")
+        .await?
+        && (env.feature_enabled(&acct_target, "a11y_checker").await?
+            || env
+                .feature_enabled(&sa_target, "a11y_checker_ga2_features")
+                .await?);
+    if !enabled {
+        return Err(Fallback("account accessibility unauthorized"));
+    }
+    let page = ctx.page(HtmlPage {
+        title: Some("Accessibility".into()),
+        crumbs: vec![Crumb::text("Accessibility")],
+        instui_topnav: true,
+        active_tab: Some("accessibility"),
+        js_bundles: vec!["accessibility_course_statistics"],
+        content: String::new(),
+        ..HtmlPage::default()
+    });
+    crate::page::render(&req, &shell, page).await
+}
+
+/// `GET /api/v1/accounts/:account_id/accessibility_issue_summary`
+/// (`AccountsController#accessibility_issue_summary`).
+async fn account_issue_summary(
+    State(app): State<AppState>,
+    Path(raw_account): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, move |call| show_account_issue_summary(call, raw_account)).await
+}
+
+async fn show_account_issue_summary(call: Call, raw_account: String) -> Outcome {
+    let Some(login) = call.ctx.login.as_ref() else {
+        return Ok(call.error(ApiError::Unauthenticated));
+    };
+    if login.pseudonym.is_none() {
+        return Err(Fallback("require_user without a pseudonym"));
+    }
+    if login.real.is_some() {
+        return Err(Fallback("masquerading"));
+    }
+    let me = login.user.id;
+    let pool = call.ctx.app.db.default_pool();
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+    let aid = match raw_account.as_str() {
+        "self" => call.ctx.domain_root_account.id,
+        "site_admin" => site_admin_id,
+        "default" => canvas_db::accounts::special(pool, "default")
+            .await?
+            .ok_or(Fallback("Account.default missing"))?
+            .id,
+        raw => {
+            let gid = GlobalId::parse(raw).ok_or(Fallback("api_find with a non-numeric id"))?;
+            if gid.shard() != 0 {
+                return Err(Fallback("cross-shard id"));
+            }
+            gid.0
+        }
+    };
+    let Some(acct) = db::find_account(pool, aid).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let root_id = acct.root_account_id.filter(|&r| r != 0).unwrap_or(acct.id);
+    let is_root = acct.root_account_id.is_none() || acct.root_account_id == Some(0);
+
+    let env = Env {
+        pool,
+        registry: &call.ctx.app.flags,
+        site_admin_id: Some(site_admin_id),
+        domain_root_account_id: Some(call.ctx.domain_root_account.id),
+        local: call.ctx.app.test_mode,
+    };
+    let facts = load(
+        pool,
+        &Scope {
+            users: vec![UserId(me)],
+            accounts: vec![AccountId(aid), AccountId(root_id), AccountId(site_admin_id)],
+            courses: vec![],
+        },
+    )
+    .await?;
+    let now = call.ctx.clock.now_naive();
+    let (can_read, can_read_course_list) = PolicyFlags::new(env.registry)
+        .settle(&env, |flags| {
+            let p = Policy::new(&facts, flags, now);
+            let a = p.account(AccountId(aid));
+            (p.grants(a, Some(UserId(me)), "read"), p.grants(a, Some(UserId(me)), "read_course_list"))
+        })
+        .await?;
+    if !can_read {
+        return Ok(call.error(ApiError::Unauthorized));
+    }
+
+    let sa_target = Target::load(&env, ContextRef::Account(site_admin_id))
+        .await?
+        .ok_or(Fallback("site_admin target"))?;
+    let acct_target = Target::load(&env, ContextRef::Account(aid))
+        .await?
+        .ok_or(Fallback("account target"))?;
+    let can_see_tab = can_read_course_list
+        && env.feature_enabled(&sa_target, "a11y_checker_account_statistics").await?
+        && (env.feature_enabled(&acct_target, "a11y_checker").await?
+            || env.feature_enabled(&sa_target, "a11y_checker_ga2_features").await?);
+    if !can_see_tab {
+        return Ok(call.error(ApiError::Json(
+            StatusCode::UNAUTHORIZED,
+            json!({ "error": "Not authorized to view accessibility data" }),
+        )));
+    }
+
+    let term_id = match call.params.get("enrollment_term_id") {
+        Some(raw) => {
+            let gid = GlobalId::parse(raw).ok_or(Fallback("non-numeric enrollment_term_id"))?;
+            if gid.shard() != 0 {
+                return Err(Fallback("cross-shard enrollment_term_id"));
+            }
+            let Some(tid) = db::find_enrollment_term_id(pool, root_id, gid.0).await? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            Some(tid)
+        }
+        None => None,
+    };
+
+    let (active, resolved) = db::account_issue_summary(pool, aid, is_root, term_id).await?;
+    Ok(call.json(json!({ "active": active, "resolved": resolved })))
 }

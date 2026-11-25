@@ -535,3 +535,71 @@ pub async fn update_issue_and_scan_count(
     .await?;
     Ok(())
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AccountBasic {
+    pub id: i64,
+    pub root_account_id: Option<i64>,
+    pub workflow_state: String,
+}
+
+pub async fn find_account(pool: &PgPool, id: i64) -> Result<Option<AccountBasic>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, root_account_id, workflow_state
+         FROM public.accounts
+         WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_enrollment_term_id(
+    pool: &PgPool,
+    root_account_id: i64,
+    term_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.enrollment_terms WHERE root_account_id = $1 AND id = $2",
+    )
+    .bind(root_account_id)
+    .bind(term_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// `AccountsController#accessibility_issue_summary` aggregate across
+/// `@account.associated_courses.where.not(workflow_state: "deleted")`
+/// (optionally filtered by `enrollment_term_id`).
+pub async fn account_issue_summary(
+    pool: &PgPool,
+    account_id: i64,
+    is_root: bool,
+    enrollment_term_id: Option<i64>,
+) -> Result<(i64, i64), sqlx::Error> {
+    let mut q = QueryBuilder::new(
+        "SELECT
+            COALESCE(SUM(s.active_issue_count), 0)::bigint,
+            COALESCE(SUM(s.resolved_issue_count), 0)::bigint
+         FROM public.courses c
+         LEFT OUTER JOIN public.accessibility_course_statistics s ON s.course_id = c.id
+         WHERE c.workflow_state <> 'deleted'
+           AND (s.workflow_state = 'active' OR s.id IS NULL)",
+    );
+    if is_root {
+        q.push(" AND c.root_account_id = ").push_bind(account_id);
+    } else {
+        q.push(
+            " AND EXISTS (
+                SELECT 1 FROM public.course_account_associations caa
+                WHERE caa.account_id = ",
+        )
+        .push_bind(account_id)
+        .push(" AND caa.course_section_id IS NULL AND caa.course_id = c.id)");
+    }
+    if let Some(tid) = enrollment_term_id {
+        q.push(" AND c.enrollment_term_id = ").push_bind(tid);
+    }
+    let row: (i64, i64) = q.build_query_as().fetch_one(pool).await?;
+    Ok(row)
+}

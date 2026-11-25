@@ -49,6 +49,14 @@ for who in ["teacher", "admin", "student", None]:
         cases += [(who, f"{base}/resource_scan?{q}") for q in scans]
 cases += [("teacher", "/courses/999999/accessibility/course_scan"),
           ("teacher", "/courses/abc/accessibility/issue_summary")]
+# account summary (AccountsController#accessibility_issue_summary) and page
+for who in ["teacher", "admin", "student", None]:
+    for a in [s["root"], s["sub"], "self", 999999, "abc"]:
+        cases.append((who, f"/api/v1/accounts/{a}/accessibility_issue_summary"))
+    cases += [(who, f"/api/v1/accounts/{s['root']}/accessibility_issue_summary?enrollment_term_id={s['term']}"),
+              (who, f"/api/v1/accounts/{s['sub']}/accessibility_issue_summary.json?enrollment_term_id=999999")]
+html_cases = [(who, f"/accounts/{a}/accessibility") for who in ["admin", "teacher", "student"]
+              for a in [s["root"], s["sub"]]]
 
 diffs = same = rust_served = 0
 for who, path in cases:
@@ -82,4 +90,14 @@ for who, path in cases:
             print(f"{who} {path} {extra or ''}\n  " + "\n  ".join(problems))
         else:
             same += 1
+for who, path in html_cases:
+    nav = {"Accept": "text/html", "X-Requested-With": ""}
+    a, b = get(rails, path, who, nav), get(rust, path, who, nav)
+    if a[0] != b[0]:
+        diffs += 1
+        print(f"{who} {path} HTML status rails {a[0]} rust {b[0]}")
+    else:
+        same += 1
+        if "x-request-context-id" not in b[1]:
+            rust_served += 1
 print(f"{same} same, {diffs} differ, {rust_served} served by Rust")
