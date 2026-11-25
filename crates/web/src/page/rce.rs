@@ -11,12 +11,24 @@
 
 use canvas_db::PgPool;
 use canvas_db::page_env_store::{self as db, AccountSettingRow, ExternalToolRow};
+use canvas_flags::Env as FlagEnv;
+use canvas_policy::Policy;
 use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::load::{Scope, load as load_facts};
 use serde_json::{Map, Value, json};
 use yaml_rust2::Yaml;
 
-use super::env_helpers::{account_inherited_bool, account_inherited_i64_list};
+use super::env::ContextEnv;
+use super::env_helpers::{account_inherited_bool, account_inherited_i64_list, course_inherited_bool};
+use super::services_jwt::{encode_services_jwt, random_uuid_v4};
+use super::{Owner, Req, Shell};
 use crate::api::Fallback;
+use crate::policy_flags::PolicyFlags;
+
+/// Fixed test-mode secret used by `rust/harness/rails_test_mode.rb` when
+/// `X-Canvas-Test-Rcs-Host` is sent (`stub_rcs_config`).
+pub const TEST_RCS_SECRET: &[u8; 32] = b"astringthatisactually32byteslong";
 
 /// Context facts needed by `rce_js_env` / `rce_js_env_base`.
 #[derive(Clone, Debug)]
@@ -146,6 +158,141 @@ pub async fn insert_rce_js_env(
     for (k, v) in rce {
         env.insert(k, v);
     }
+    Ok(())
+}
+
+/// Applies `X-Canvas-Test-Rcs-Host` (`stub_rcs_config`) to an RCE `js_env`
+/// map: replaces `RICH_CONTENT_APP_HOST` with the test host and builds the
+/// symmetric encrypted `CanvasSecurity::ServicesJwt` (`workflows: [:rich_content, :ui]`)
+/// with the fixed test secret.
+pub async fn apply_rcs_test_host(
+    req: &Req,
+    shell: &Shell,
+    context: Option<&ContextEnv>,
+    env: &mut Map<String, Value>,
+) -> Result<(), Fallback> {
+    let Some(rcs_host) = req.ctx.rcs_host.as_deref() else {
+        return Ok(());
+    };
+    if !env.contains_key("RICH_CONTENT_APP_HOST") {
+        return Ok(());
+    }
+    env.insert("RICH_CONTENT_APP_HOST".into(), Value::String(rcs_host.to_string()));
+    if !env.contains_key("JWT") {
+        return Ok(());
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let can_upload_files = env
+        .get("RICH_CONTENT_CAN_UPLOAD_FILES")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let use_high_contrast = shell.flag(Owner::User, "high_contrast");
+
+    let ctx_asset = context
+        .map(|c| c.asset_string.as_str())
+        .or_else(|| env.get("context_asset_string").and_then(Value::as_str));
+
+    let (context_type, context_id, usage_rights_required, can_create_pages) = match ctx_asset {
+        Some(s) if s.starts_with("course_") => {
+            let cid: i64 = s["course_".len()..].parse().map_err(|_| Fallback("rcs course_id"))?;
+            let course = db::course_env(pool, cid)
+                .await?
+                .ok_or(Fallback("rcs course row"))?;
+            let chain = db::account_chain_settings(pool, course.account_id).await?;
+            let usage_rights = course_inherited_bool(
+                course.settings.as_deref(),
+                &chain,
+                "usage_rights_required",
+                false,
+            );
+            let can_create_pages = if course.wiki_id.is_some() {
+                let facts = load_facts(
+                    pool,
+                    &Scope {
+                        users: vec![UserId(me)],
+                        accounts: vec![
+                            AccountId(shell.root.id),
+                            AccountId(shell.site_admin),
+                            AccountId(course.account_id),
+                        ],
+                        courses: vec![CourseId(cid)],
+                    },
+                )
+                .await?;
+                let c_row = &facts.courses[&CourseId(cid)];
+                let flag_env = FlagEnv {
+                    pool,
+                    registry: &req.ctx.app.flags,
+                    site_admin_id: Some(shell.site_admin),
+                    domain_root_account_id: Some(shell.root.id),
+                    local: req.ctx.app.test_mode,
+                };
+                let now = req.ctx.clock.now_naive();
+                let (manage_create, student) = PolicyFlags::new(&req.ctx.app.flags)
+                    .settle(&flag_env, |flags| {
+                        let p = Policy::new(&facts, flags, now);
+                        (
+                            p.grants(c_row, Some(UserId(me)), "manage_wiki_create"),
+                            p.grants(c_row, Some(UserId(me)), "participate_as_student"),
+                        )
+                    })
+                    .await?;
+                let allow_student = course
+                    .default_wiki_editing_roles
+                    .as_deref()
+                    .is_some_and(|r| r.split(',').any(|role| role == "students"));
+                manage_create || (student && allow_student)
+            } else {
+                false
+            };
+            (Some("Course"), Some(cid.to_string()), usage_rights, can_create_pages)
+        }
+        Some(s) if s.starts_with("account_") => {
+            let aid: i64 = s["account_".len()..].parse().map_err(|_| Fallback("rcs account_id"))?;
+            let chain = db::account_chain_settings(pool, aid).await?;
+            let usage_rights = account_inherited_bool(&chain, "usage_rights_required", false);
+            (Some("Account"), Some(aid.to_string()), usage_rights, false)
+        }
+        Some(s) if s.starts_with("group_") => {
+            return Err(Fallback("rcs services jwt group context"));
+        }
+        _ => (None, None, false, false),
+    };
+
+    let now = req.ctx.clock.now().timestamp();
+    let mut payload = Map::new();
+    payload.insert("sub".into(), json!(shell.global_id(me)));
+    payload.insert("user_uuid".into(), json!(shell.user.uuid.as_deref().unwrap_or_default()));
+    payload.insert("domain".into(), json!(shell.host));
+    payload.insert("workflows".into(), json!(["rich_content", "ui"]));
+    payload.insert(
+        "workflow_state".into(),
+        json!({
+            "usage_rights_required": usage_rights_required,
+            "can_upload_files": can_upload_files,
+            "can_create_pages": can_create_pages,
+            "use_high_contrast": use_high_contrast,
+        }),
+    );
+    if let (Some(ct), Some(cid)) = (context_type, context_id) {
+        payload.insert("context_type".into(), json!(ct));
+        payload.insert("context_id".into(), json!(cid));
+    }
+    payload.insert("iss".into(), json!("Canvas"));
+    payload.insert("aud".into(), json!(["Instructure"]));
+    payload.insert("exp".into(), json!(now + 3600));
+    payload.insert("nbf".into(), json!(now - 30));
+    payload.insert("iat".into(), json!(now));
+    payload.insert("jti".into(), json!(random_uuid_v4()));
+
+    let jwt = encode_services_jwt(
+        &Value::Object(payload),
+        TEST_RCS_SECRET,
+        TEST_RCS_SECRET,
+        req.ctx.app.test_mode.then_some("test"),
+    );
+    env.insert("JWT".into(), Value::String(jwt));
     Ok(())
 }
 

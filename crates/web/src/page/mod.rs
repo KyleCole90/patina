@@ -14,6 +14,7 @@ pub mod env_helpers;
 mod layout;
 pub mod nav;
 pub mod rce;
+pub mod services_jwt;
 mod shell;
 pub mod wiki_env;
 

@@ -91,6 +91,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let variant = shell.css_variant(false);
     let missing = |what| Fallback(what);
 
+    super::rce::apply_rcs_test_host(req, shell, page.context.as_ref(), &mut page.env).await?;
     let mut js_env = env::base(&Inputs {
         shell,
         assets: a,
