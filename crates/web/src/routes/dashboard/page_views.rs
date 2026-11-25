@@ -672,7 +672,9 @@ fn html_escape_attr(s: &str) -> String {
 
 /// Renders `app/views/shared/_new_course_form.html.erb`.
 fn render_new_course_form(csrf_raw: &canvas_core::csrf::Raw, can_manage_vis: bool) -> String {
-    let masked = canvas_core::csrf::mask(csrf_raw, [0u8; 32]);
+    let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+    getrandom::fill(&mut pad).expect("OS randomness");
+    let masked = canvas_core::csrf::mask(csrf_raw, pad);
     let tok = html_escape_attr(&masked);
     let vis_checkbox = if can_manage_vis {
         r#"        <label class="checkbox" for="course_is_public">
