@@ -40,9 +40,18 @@ pub(crate) async fn load_menu_courses(
     observee_user_id: Option<i64>,
     limit_override: Option<usize>,
 ) -> Result<(Vec<MenuCourseRow>, HashSet<i64>), Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    if call
-        .ctx
+    load_menu_courses_from_ctx(&call.ctx, user_id, observee_user_id, limit_override).await
+}
+
+/// Context-based `User#menu_courses` callable from both API (`Call`) and HTML (`Req`) handlers.
+pub(crate) async fn load_menu_courses_from_ctx(
+    ctx: &crate::ctx::Ctx,
+    user_id: i64,
+    observee_user_id: Option<i64>,
+    limit_override: Option<usize>,
+) -> Result<(Vec<MenuCourseRow>, HashSet<i64>), Fallback> {
+    let pool = ctx.app.db.default_pool();
+    if ctx
         .session
         .as_ref()
         .is_some_and(|s| s.unported_page_state)
@@ -77,7 +86,7 @@ pub(crate) async fn load_menu_courses(
     }
 
     // Sort by [primary_enrollment_rank, now - primary_enrollment_date] -> newest first within rank.
-    let now = call.ctx.clock.now_naive();
+    let now = ctx.clock.now_naive();
     courses.sort_by(|a, b| {
         a.primary_enrollment_rank.cmp(&b.primary_enrollment_rank).then_with(|| {
             let da = now - a.primary_enrollment_date.unwrap_or(now);
@@ -121,9 +130,21 @@ pub(crate) async fn load_menu_courses(
         courses: all_course_ids.iter().copied().map(CourseId).collect(),
         ..GroupScope::default()
     };
-    let mut perm = Perm::load(call, &scope).await?;
-    let (k5_map, root_map): (HashMap<i64, bool>, HashMap<i64, i64>) = perm
-        .ask(|p| {
+    let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
+    let site_admin_id_for_flags = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+    let flag_env = canvas_flags::Env {
+        pool,
+        registry: &ctx.app.flags,
+        site_admin_id: site_admin_id_for_flags,
+        domain_root_account_id: Some(ctx.domain_root_account.id),
+        local: ctx.app.test_mode,
+    };
+    let mut pflags = crate::policy_flags::PolicyFlags::new(&ctx.app.flags);
+    let (k5_map, root_map): (HashMap<i64, bool>, HashMap<i64, i64>) = pflags
+        .settle(&flag_env, |features| {
+            let p = canvas_policy::Policy::new(&facts, features, now);
             let mut km = HashMap::new();
             let mut rm = HashMap::new();
             for c in courses.iter().chain(favorites.iter()) {
@@ -153,9 +174,7 @@ pub(crate) async fn load_menu_courses(
             .await?
             .into_iter()
             .collect();
-        let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .map(|a| a.id);
+        let site_admin_id = site_admin_id_for_flags;
         let mut teacher_roots: HashSet<i64> = HashSet::new();
         let unique_roots: HashSet<i64> = root_map.values().copied().collect();
         for rid in unique_roots {
@@ -202,8 +221,9 @@ pub(crate) async fn load_menu_courses(
 
     // Reject horizon courses unless user has :read_as_admin.
     if menu.iter().any(|c| c.horizon_course) {
-        let allowed: HashSet<i64> = perm
-            .ask(|p| {
+        let allowed: HashSet<i64> = pflags
+            .settle(&flag_env, |features| {
+                let p = canvas_policy::Policy::new(&facts, features, now);
                 menu.iter()
                     .filter(|c| {
                         !c.horizon_course

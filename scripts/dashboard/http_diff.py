@@ -207,11 +207,21 @@ write_cases = [
     ("DELETE", "/api/v1/users/self/activity_stream", "student", None),
     ("DELETE", f"/api/v1/users/self/todo/assignment_{s['assign1']}/grading?permanent=1", "teacher", None),
     ("DELETE", f"/api/v1/users/self/todo/assignment_{s['assign1']}/bogus", "teacher", None),
+    # Rack::MethodOverride: POST with _method
+    ("POST", f"/api/v1/planner_notes/{s['note1']}", "student", "_method=PUT&title=Via+Override"),
+    ("POST", f"/api/v1/planner_notes/{s['note2']}", "student", "_method=delete"),
+    ("POST", f"/api/v1/planner_notes/{s['note1']}", "teacher", "_method=PUT&title=Not+Mine"),
+    ("POST", f"/api/v1/planner_notes/{s['note2']}", None, "_method=DELETE"),
+    ("POST", f"/api/v1/users/self/todo/assignment_{s['assign1']}/grading", "teacher", "_method=DELETE&permanent=1"),
+    ("POST", f"/api/v1/users/self/todo/assignment_{s['assign1']}/grading", None, "_method=DELETE"),
+    ("POST", f"/dashboard/ignore_stream_item/{s['si_ann']}", "student", "_method=DELETE"),
+    ("POST", f"/dashboard/ignore_stream_item/{s['si_ann']}", "outsider", "_method=DELETE"),
+    ("DELETE", f"/dashboard/ignore_stream_item/{s['si_ann']}", "student", None),
 ]
 
 write_same = write_diff = 0
 for method, path, who, body in write_cases:
-    use_cookie = path == "/dashboard/view"
+    use_cookie = path == "/dashboard/view" or (path.startswith("/dashboard/ignore_stream_item") and method == "POST")
     subprocess.run(restore_cmd, shell=True, check=True)
     a = req(rails, method, path, who, body=body, use_cookie=use_cookie)
     sa = subprocess.check_output(state_cmd, shell=True, text=True)
@@ -293,6 +303,11 @@ html_cases = [
     ("outsider", "/dashboard-sidebar"),
     ("clean_student", "/dashboard/stream_items"),
     ("outsider", "/dashboard/stream_items"),
+    ("widget_student", "/"),
+    ("widget_student", "/dashboard"),
+    ("teacher", "/"),
+    ("teacher", "/dashboard-sidebar"),
+    ("admin", "/dashboard-sidebar"),
 ]
 html_same = html_diff = 0
 for who, path in html_cases:
@@ -304,7 +319,7 @@ for who, path in html_cases:
     if a[0] == 301 and a[1].get("location") != b[1].get("location"):
         probs.append(f"location rails={a[1].get('location')} rust={b[1].get('location')}")
     sa, sb = a[2].decode("utf-8", "replace"), b[2].decode("utf-8", "replace")
-    if path == "/":
+    if path in ("/", "/dashboard"):
         ea, eb = extract_env(sa), extract_env(sb)
         if ea != eb:
             ka, kb = set(ea or {}), set(eb or {})

@@ -42,6 +42,9 @@ observer = mk_user(root, "Observer User")
 tz_student = mk_user(root, "TZ Student")
 User.find(tz_student[:id]).update!(time_zone: "Asia/Tokyo")
 outsider = mk_user(root, "Outsider User")
+widget_student = mk_user(root, "Widget Student")
+root.enable_feature!(:widget_dashboard)
+User.find(widget_student[:id]).tap { |u| u.preferences[:widget_dashboard_user_preference] = true; u.save! }
 
 c1 = Course.create!(name: "Biology 101", course_code: "BIO101", account: root, root_account: root, workflow_state: "available")
 c2 = Course.create!(name: "Chemistry 201", course_code: "CHM201", account: root, root_account: root, workflow_state: "available")
@@ -58,6 +61,7 @@ end
   c.enroll_student(User.find(student[:id]), enrollment_state: "active")
 end
 c1.enroll_student(User.find(clean_student[:id]), enrollment_state: "active")
+c1.enroll_student(User.find(widget_student[:id]), enrollment_state: "active")
 c1.enroll_user(User.find(observer[:id]), "ObserverEnrollment", enrollment_state: "active", associated_user_id: student[:id])
 c2.enroll_student(User.find(tz_student[:id]), enrollment_state: "active")
 
@@ -204,7 +208,7 @@ PageView.create!(
 )
 
 # Force clean_student browser_locale="en" so GET / doesn't mutate on first call
-User.where(id: [admin[:id], teacher[:id], student[:id], clean_student[:id], observer[:id], tz_student[:id], outsider[:id]]).update_all(browser_locale: "en")
+User.where(id: [admin[:id], teacher[:id], student[:id], clean_student[:id], observer[:id], tz_student[:id], outsider[:id], widget_student[:id]]).update_all(browser_locale: "en")
 
 puts JSON.generate({
   root_id: root.id,
@@ -215,6 +219,7 @@ puts JSON.generate({
   observer: observer,
   tz_student: tz_student,
   outsider: outsider,
+  widget_student: widget_student,
   c1: c1.id,
   c2: c2.id,
   c3: c3.id,

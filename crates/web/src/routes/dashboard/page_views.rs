@@ -6,7 +6,7 @@
 //! - `GET/PUT /dashboard/view` (`users#dashboard_view`)
 //! - `GET /api/v1/show_k5_dashboard` (`users#show_k5_dashboard`)
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
@@ -22,33 +22,66 @@ use canvas_policy::ids::{AccountId, CourseId, UserId};
 use chrono::{Datelike, Duration, NaiveTime};
 use serde_json::{Map, Value, json};
 
-use super::cards::map_courses_for_menu_parts;
+use super::cards::{load_menu_courses_from_ctx, map_courses_for_menu_parts};
 use super::{
-    Outcome, Perm, decode_prefs_hash, pref_hash_get, pref_hash_set, read_pref_map, require_user,
+    Outcome, Perm, decode_prefs_hash, pref_hash_get, pref_hash_set, read_all_nicknames,
+    read_pref_map, require_user, resolve_course_image,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback};
+use crate::page::rce::{RceContext, RceInputs, rce_js_env_base};
 use crate::page::{self, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
 // ============================================================================
-// GET /dashboard -> 301 Moved Permanently to /
+// GET /dashboard -> widget/educator dashboard OR 301 Moved Permanently to /
 // ============================================================================
 
 pub async fn dashboard_redirect(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, dashboard_redirect_action).await
+    let cookie_hdr = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    page::serve(app, req, move |req| dashboard_redirect_action(req, cookie_hdr)).await
 }
 
-async fn dashboard_redirect_action(req: Req) -> Outcome {
+async fn dashboard_redirect_action(req: Req, cookie_hdr: Option<String>) -> Outcome {
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
-    if shell.flag(Owner::Root, "widget_dashboard") || shell.flag(Owner::Root, "educator_dashboard") {
-        return Err(Fallback("widget or educator dashboard"));
+    let root_id = shell.root.id;
+    let flag_env = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(root_id),
+        local: req.ctx.app.test_mode,
+    };
+    let root_target = Target::account(&flag_env, root_id).await?;
+    if shell.flag(Owner::Root, "widget_dashboard")
+        || shell.flag(Owner::Root, "educator_dashboard")
+        || flag_env.feature_allowed(&root_target, "widget_dashboard").await?
+    {
+        let me = shell.user.id;
+        let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+        let prefs_vec = decode_prefs_hash(user_row.preferences.as_deref())?;
+        let obs = load_observed_users(pool, &req, &shell, cookie_hdr.as_deref()).await?;
+        if let Some(res) = try_render_widget_or_educator_dashboard(
+            &req,
+            &shell,
+            &flag_env,
+            &root_target,
+            &prefs_vec,
+            &obs,
+        )
+        .await?
+        {
+            return Ok(res);
+        }
     }
     if req.ctx.session.as_ref().is_some_and(|s| s.unported_page_state) {
         return Err(Fallback("session state"));
     }
-    let _ = pool;
     let location = format!("{}/", shell.base_url);
     let mut res = (StatusCode::MOVED_PERMANENTLY, "").into_response();
     let h = res.headers_mut();
@@ -63,10 +96,15 @@ async fn dashboard_redirect_action(req: Req) -> Outcome {
 // ============================================================================
 
 pub async fn user_dashboard(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, user_dashboard_action).await
+    let cookie_hdr = req
+        .headers()
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    page::serve(app, req, move |req| user_dashboard_action(req, cookie_hdr)).await
 }
 
-async fn user_dashboard_action(req: Req) -> Outcome {
+async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome {
     // Allow clean `GET /`, `/?login_success=1` (when pseudonym present), and
     // `/?registration_success=1` (when user is not `pre_registered`).
     let mut has_reg_success = false;
@@ -94,14 +132,48 @@ async fn user_dashboard_action(req: Req) -> Outcome {
         }
     }
     let shell = Shell::load(&req).await?;
-    if shell.flag(Owner::Root, "widget_dashboard") || shell.flag(Owner::Root, "educator_dashboard") {
-        return Err(Fallback("widget or educator dashboard"));
-    }
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
-    if has_reg_success && db::user_is_pre_registered(pool, me).await? {
-        return Err(Fallback("dashboard incomplete registration"));
+    let root_id = shell.root.id;
+
+    let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let prefs_vec = decode_prefs_hash(user_row.preferences.as_deref())?;
+
+    let flag_env = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(root_id),
+        local: req.ctx.app.test_mode,
+    };
+    let root_target = Target::account(&flag_env, root_id).await?;
+
+    let obs = load_observed_users(pool, &req, &shell, cookie_hdr.as_deref()).await?;
+
+    // Widget / Educator Dashboard (`UsersController#user_dashboard:410-475`)
+    if shell.flag(Owner::Root, "widget_dashboard")
+        || shell.flag(Owner::Root, "educator_dashboard")
+        || flag_env.feature_allowed(&root_target, "widget_dashboard").await?
+    {
+        if let Some(res) = try_render_widget_or_educator_dashboard(
+            &req,
+            &shell,
+            &flag_env,
+            &root_target,
+            &prefs_vec,
+            &obs,
+        )
+        .await?
+        {
+            return Ok(res);
+        }
     }
+
+    let incomplete_reg = if has_reg_success {
+        Value::Bool(db::user_is_pre_registered(pool, me).await?)
+    } else {
+        Value::Null
+    };
     if canvas_db::settings::get(pool, "allow_microfrontend_release_tag_override")
         .await?
         .as_deref()
@@ -109,10 +181,9 @@ async fn user_dashboard_action(req: Req) -> Outcome {
     {
         return Err(Fallback("microfrontend release tag override"));
     }
-    let root_id = shell.root.id;
 
     // Check unported dashboard state: global announcements, pending invitations, conferences,
-    // observers, athena_learning_agent_button, or custom colors / high contrast.
+    // athena_learning_agent_button, or custom colors / high contrast.
     if unported::account_notifications(pool).await? {
         return Err(Fallback("dashboard announcements"));
     }
@@ -122,19 +193,13 @@ async fn user_dashboard_action(req: Req) -> Outcome {
         return Err(Fallback("dashboard invitations or conferences"));
     }
     let roles = shell.roles();
-    if roles.contains(&"observer") {
+    let is_observer = roles.contains(&"observer");
+    // Classic observer dashboard: the To Do sidebar for observed students' overrides diverges.
+    if is_observer {
         return Err(Fallback("observer dashboard"));
     }
 
     // Check athena_learning_agent_button flag on root account.
-    let flag_env = Env {
-        pool,
-        registry: &req.ctx.app.flags,
-        site_admin_id: Some(shell.site_admin),
-        domain_root_account_id: Some(root_id),
-        local: req.ctx.app.test_mode,
-    };
-    let root_target = Target::account(&flag_env, root_id).await?;
     if flag_env.feature_allowed(&root_target, "athena_learning_agent_button").await? {
         return Err(Fallback("athena_learning_agent_button"));
     }
@@ -143,8 +208,6 @@ async fn user_dashboard_action(req: Req) -> Outcome {
         return Err(Fallback("allow_limited_access_for_students"));
     }
 
-    let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
-    let prefs_vec = decode_prefs_hash(user_row.preferences.as_deref())?;
     let custom_colors = read_pref_map(pool, me, &prefs_vec, "custom_colors").await?;
     if !custom_colors.is_empty() && shell.flag(Owner::User, "high_contrast") {
         return Err(Fallback("high contrast custom colors"));
@@ -314,10 +377,7 @@ async fn user_dashboard_action(req: Req) -> Outcome {
 
     // `check_incomplete_registration` (`ApplicationController`):
     let mut env = Map::new();
-    env.insert(
-        "INCOMPLETE_REGISTRATION".into(),
-        if has_reg_success { Value::Bool(false) } else { Value::Null },
-    );
+    env.insert("INCOMPLETE_REGISTRATION".into(), incomplete_reg);
     env.insert("USER_EMAIL".into(), json!(shell.email));
     env.insert("K5_USER".into(), json!(false));
     env.insert(
@@ -341,53 +401,10 @@ async fn user_dashboard_action(req: Req) -> Outcome {
         }),
     );
 
-    // `observed_users(@current_user, session)`: observer_enrollments is already checked empty;
-    // when user has own active/pending enrollments, prepend `@current_user` via `user_json`.
-    let observed_list = if facts.has_active_enrollment || facts.has_future_enrollment {
-        let need = canvas_serializers::Need {
-            users: vec![me],
-            viewer: Some(me),
-            ..canvas_serializers::Need::default()
-        };
-        let srows = canvas_serializers::Rows::load(pool, &need, root_id).await?;
-        let sscope = srows.policy_scope(Some(me), root_id);
-        let sfacts = load_groups(pool, &sscope).await?;
-        let mut sflags = PolicyFlags::new(&req.ctx.app.flags);
-        let senv = Env {
-            pool,
-            registry: &req.ctx.app.flags,
-            site_admin_id: Some(shell.site_admin),
-            domain_root_account_id: Some(root_id),
-            local: req.ctx.app.test_mode,
-        };
-        let includes = vec!["avatar_url".to_string()];
-        let excludes = vec!["pseudonym".to_string()];
-        let origin = req.base_url();
-        let ujson: Result<Map<String, Value>, canvas_serializers::Unported> = sflags
-            .settle(&senv, |f| {
-                let p = Policy::new(&sfacts, f, now);
-                let view = canvas_serializers::View {
-                    p: &p,
-                    rows: &srows,
-                    viewer: Some(me),
-                    domain_root: root_id,
-                    origin: &origin,
-                };
-                view.user_json(&canvas_serializers::user::UserArgs {
-                    user: me,
-                    includes: &includes,
-                    course: None,
-                    enrollments: None,
-                    excludes: &excludes,
-                })
-            })
-            .await?;
-        Value::Array(vec![Value::Object(ujson?)])
-    } else {
-        json!([])
-    };
-    env.insert("OBSERVED_USERS_LIST".into(), observed_list);
-    env.insert("CAN_ADD_OBSERVEE".into(), json!(false));
+    let can_add_observee = db::user_has_active_observer_links(pool, me).await?;
+    env.insert("OBSERVED_USERS_LIST".into(), Value::Array(obs.users_json.clone()));
+    env.insert("CAN_ADD_OBSERVEE".into(), json!(can_add_observee));
+    let cards_prefetch_obs = if is_observer { obs.selected_id } else { None };
 
     // CSS and JS bundles (in Rails order!)
     let mut css_bundles = Vec::new();
@@ -417,21 +434,53 @@ async fn user_dashboard_action(req: Req) -> Outcome {
         let six_months_ago = subtract_months_utc(today, 6);
         let six_mo_esc = url_escape_iso(six_months_ago);
         let bod_esc = url_escape_iso(today);
-        if !graphql_dash {
-            content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+        if !is_observer || cards_prefetch_obs == Some(me) {
+            if !graphql_dash {
+                content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+            }
+            content.push_str(&prefetch_xhr_tag(&format!(
+                "/api/v1/planner/items?start_date={six_mo_esc}&filter=new_activity&order=asc"
+            )));
+            content.push_str(&prefetch_xhr_tag(&format!(
+                "/api/v1/planner/items?end_date={bod_esc}&order=desc&per_page=1"
+            )));
+            content.push_str(&prefetch_xhr_tag(&format!(
+                "/api/v1/planner/items?start_date={bod_esc}"
+            )));
+            content.push_str(&prefetch_xhr_tag(
+                "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable",
+            ));
+        } else {
+            let obs_param = cards_prefetch_obs.map(|id| id.to_string()).unwrap_or_default();
+            let mut obs_cids = if let Some(oid) = obs.selected_id {
+                db::observer_course_ids(pool, me, oid).await?
+            } else {
+                vec![]
+            };
+            obs_cids.sort_unstable();
+            let obs_cids_qs: String = obs_cids
+                .iter()
+                .map(|cid| format!("course_ids%5B%5D={cid}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            if !graphql_dash {
+                content.push_str(&prefetch_xhr_tag(&format!(
+                    "/api/v1/dashboard/dashboard_cards?observed_user_id={obs_param}"
+                )));
+            }
+            content.push_str(&prefetch_xhr_tag(&format!(
+                "/api/v1/planner/items?start_date={six_mo_esc}&include%5B%5D=account_calendars&include%5B%5D=all_courses&filter=new_activity&order=asc&observed_user_id={obs_param}"
+            )));
+            content.push_str(&prefetch_xhr_tag(&format!(
+                "/api/v1/planner/items?end_date={bod_esc}&include%5B%5D=account_calendars&include%5B%5D=all_courses&order=desc&per_page=1&observed_user_id={obs_param}"
+            )));
+            content.push_str(&prefetch_xhr_tag(&format!(
+                "/api/v1/planner/items?start_date={bod_esc}&include%5B%5D=account_calendars&include%5B%5D=all_courses&observed_user_id={obs_param}"
+            )));
+            content.push_str(&prefetch_xhr_tag(&format!(
+                "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable&observed_user_id={obs_param}&{obs_cids_qs}"
+            )));
         }
-        content.push_str(&prefetch_xhr_tag(&format!(
-            "/api/v1/planner/items?start_date={six_mo_esc}&filter=new_activity&order=asc"
-        )));
-        content.push_str(&prefetch_xhr_tag(&format!(
-            "/api/v1/planner/items?end_date={bod_esc}&order=desc&per_page=1"
-        )));
-        content.push_str(&prefetch_xhr_tag(&format!(
-            "/api/v1/planner/items?start_date={bod_esc}"
-        )));
-        content.push_str(&prefetch_xhr_tag(
-            "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable",
-        ));
     }
 
     content.push_str("<div id=\"dashboard\" class=\"ic-dashboard-app\">\n");
@@ -500,10 +549,22 @@ async fn user_dashboard_action(req: Req) -> Outcome {
 
     // shared/_dashboard_card
     if show_cards {
-        if !graphql_dash {
-            content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+        if is_observer && cards_prefetch_obs.is_some() {
+            let obs_param = cards_prefetch_obs.unwrap();
+            if !graphql_dash {
+                content.push_str(&prefetch_xhr_tag(&format!(
+                    "/api/v1/dashboard/dashboard_cards?observed_user_id={obs_param}"
+                )));
+            }
+            content.push_str(&prefetch_xhr_tag(&format!(
+                "/dashboard-sidebar?observed_user_id={obs_param}"
+            )));
+        } else {
+            if !graphql_dash {
+                content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+            }
+            content.push_str(&prefetch_xhr_tag("/dashboard-sidebar"));
         }
-        content.push_str(&prefetch_xhr_tag("/dashboard-sidebar"));
     }
     content.push_str(&format!(
         "<div id=\"DashboardCard_Container\" style=\"display: {}\">\n  <div class=\"ic-DashboardCard__box\">\n",
@@ -548,7 +609,579 @@ async fn user_dashboard_action(req: Req) -> Outcome {
         head_extra,
         ..Page::default()
     };
-    page::render(&req, &shell, page).await
+    let mut res = page::render(&req, &shell, page).await?;
+    apply_clear_observer_cookie(&mut res, &obs);
+    Ok(res)
+}
+
+struct ObservedUsersState {
+    users_json: Vec<Value>,
+    selected_id: Option<i64>,
+    clear_cookie_name: Option<String>,
+}
+
+fn apply_clear_observer_cookie(res: &mut Response, obs: &ObservedUsersState) {
+    if let Some(ref name) = obs.clear_cookie_name {
+        let val = format!("{name}=; path=/; max-age=0; expires=Thu, 01 Jan 1970 00:00:00 GMT");
+        if let Ok(hv) = HeaderValue::from_str(&val) {
+            res.headers_mut().append(header::SET_COOKIE, hv);
+        }
+    }
+}
+
+/// `ObserverEnrollmentsHelper#observed_users(@current_user, session)`.
+async fn load_observed_users(
+    pool: &canvas_db::PgPool,
+    req: &Req,
+    shell: &Shell,
+    cookie_hdr: Option<&str>,
+) -> Result<ObservedUsersState, Fallback> {
+    let me = shell.user.id;
+    let root_id = shell.root.id;
+    let now = req.ctx.clock.now_naive();
+    let (has_own, mut obs_rows) = db::observer_k5_users(pool, me).await?;
+
+    if obs_rows.len() > 1 {
+        let mut keyed = Vec::with_capacity(obs_rows.len());
+        for (uid, sname) in obs_rows.drain(..) {
+            let k = crate::routes::calendar::ascii_collation_key(sname.as_deref().unwrap_or(""))
+                .ok_or(Fallback("non-ASCII observed user sort"))?;
+            keyed.push((k, uid, sname));
+        }
+        keyed.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        obs_rows = keyed.into_iter().map(|(_, uid, sname)| (uid, sname)).collect();
+    }
+
+    let mut uids: Vec<i64> = Vec::with_capacity(obs_rows.len() + usize::from(has_own));
+    if has_own {
+        uids.push(me);
+    }
+    for (uid, _) in &obs_rows {
+        if !uids.contains(uid) {
+            uids.push(*uid);
+        }
+    }
+
+    let cookie_name = format!("k5_observed_user_for_{me}");
+    let cookie_val = cookie_value(cookie_hdr, &cookie_name);
+    let selected_id = cookie_val
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|id| uids.contains(id))
+        .or_else(|| uids.first().copied());
+    let clear_cookie_name = if cookie_val.is_some() && selected_id.is_some() && selected_id == uids.first().copied() {
+        Some(cookie_name)
+    } else {
+        None
+    };
+
+    if uids.is_empty() {
+        return Ok(ObservedUsersState {
+            users_json: vec![],
+            selected_id: None,
+            clear_cookie_name,
+        });
+    }
+
+    let need = canvas_serializers::Need {
+        users: uids.clone(),
+        viewer: Some(me),
+        ..canvas_serializers::Need::default()
+    };
+    let srows = canvas_serializers::Rows::load(pool, &need, root_id).await?;
+    let sscope = srows.policy_scope(Some(me), root_id);
+    let sfacts = load_groups(pool, &sscope).await?;
+    let mut sflags = PolicyFlags::new(&req.ctx.app.flags);
+    let senv = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(root_id),
+        local: req.ctx.app.test_mode,
+    };
+    let includes = vec!["avatar_url".to_string()];
+    let excludes = vec!["pseudonym".to_string()];
+    let origin = req.base_url();
+    let users_json: Result<Vec<Value>, canvas_serializers::Unported> = sflags
+        .settle(&senv, |f| {
+            let p = Policy::new(&sfacts, f, now);
+            let view = canvas_serializers::View {
+                p: &p,
+                rows: &srows,
+                viewer: Some(me),
+                domain_root: root_id,
+                origin: &origin,
+            };
+            let mut out = Vec::with_capacity(uids.len());
+            for &uid in &uids {
+                let uj = view.user_json(&canvas_serializers::user::UserArgs {
+                    user: uid,
+                    includes: &includes,
+                    course: None,
+                    enrollments: None,
+                    excludes: &excludes,
+                })?;
+                out.push(Value::Object(uj));
+            }
+            Ok(out)
+        })
+        .await?;
+
+    Ok(ObservedUsersState {
+        users_json: users_json?,
+        selected_id,
+        clear_cookie_name,
+    })
+}
+
+fn yaml_to_json_any(val: &Yaml) -> Result<Value, Fallback> {
+    match val {
+        Yaml::Nil => Ok(Value::Null),
+        Yaml::Bool(b) => Ok(Value::Bool(*b)),
+        Yaml::Int(n) => Ok(Value::Number((*n).into())),
+        Yaml::Float(f) => Ok(serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)),
+        Yaml::Str(s) | Yaml::Symbol(s) => Ok(Value::String(s.clone())),
+        Yaml::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                out.push(yaml_to_json_any(item)?);
+            }
+            Ok(Value::Array(out))
+        }
+        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
+            let mut map = Map::new();
+            for (k, v) in entries {
+                let ks = match k {
+                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+                    Yaml::Int(n) => n.to_string(),
+                    _ => return Err(Fallback("non-string yaml map key")),
+                };
+                map.insert(ks, yaml_to_json_any(v)?);
+            }
+            Ok(Value::Object(map))
+        }
+        _ => Err(Fallback("unsupported yaml value in pref")),
+    }
+}
+
+async fn read_pref_json_value(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    prefs: &[(Yaml, Yaml)],
+    key: &str,
+) -> Result<Option<Value>, Fallback> {
+    match pref_hash_get(prefs, key) {
+        None | Some(Yaml::Nil) => Ok(None),
+        Some(Yaml::Symbol(s)) if s == "external" => {
+            let Some(row) = db::get_pref_value(pool, user_id, key, None).await? else {
+                return Ok(None);
+            };
+            let Some(raw) = row.value.filter(|v| !v.trim().is_empty()) else {
+                return Ok(None);
+            };
+            let parsed = yaml::decode(&raw).map_err(|_| Fallback("unparseable pref value YAML"))?;
+            if parsed == Yaml::Nil {
+                return Ok(None);
+            }
+            Ok(Some(yaml_to_json_any(&parsed)?))
+        }
+        Some(other) => Ok(Some(yaml_to_json_any(other)?)),
+    }
+}
+
+fn default_educator_layout() -> Value {
+    json!({
+        "columns": 2,
+        "widgets": [
+            {
+                "id": "educator-announcement-creation-widget",
+                "type": "educator_announcement_creation",
+                "position": { "col": 1, "row": 1, "relative": 1 },
+                "title": "Announcement Creation"
+            },
+            {
+                "id": "educator-todo-list-widget",
+                "type": "educator_todo_list",
+                "position": { "col": 2, "row": 1, "relative": 2 },
+                "title": "Todo List"
+            },
+            {
+                "id": "educator-content-quality-widget",
+                "type": "educator_content_quality",
+                "position": { "col": 1, "row": 2, "relative": 3 },
+                "title": "Content Quality"
+            }
+        ]
+    })
+}
+
+fn sanitize_educator_config(mut config: Map<String, Value>) -> Value {
+    let has_layout_obj = config.get("layout").is_some_and(Value::is_object);
+    if !has_layout_obj {
+        config.insert("layout".into(), default_educator_layout());
+    }
+    if let Some(Value::Object(layout)) = config.get_mut("layout") {
+        let filtered: Vec<Value> = match layout.get("widgets") {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter(|w| {
+                    w.as_object()
+                        .and_then(|o| o.get("type"))
+                        .and_then(Value::as_str)
+                        .is_some_and(|t| {
+                            matches!(
+                                t,
+                                "educator_announcement_creation"
+                                    | "educator_todo_list"
+                                    | "educator_content_quality"
+                            )
+                        })
+                })
+                .cloned()
+                .collect(),
+            _ => vec![],
+        };
+        layout.insert("widgets".into(), Value::Array(filtered));
+    }
+    Value::Object(config)
+}
+
+/// Renders the Widget or Educator Dashboard (`UsersController#user_dashboard:410-475`)
+/// when `should_show_widget_dashboard?` is true; returns `Ok(None)` otherwise.
+async fn try_render_widget_or_educator_dashboard(
+    req: &Req,
+    shell: &Shell,
+    flag_env: &Env<'_>,
+    root_target: &Target,
+    prefs_vec: &[(Yaml, Yaml)],
+    obs: &ObservedUsersState,
+) -> Result<Option<Response>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let wf = db::user_widget_dashboard_flags(pool, me).await?;
+
+    let show_educator = shell.flag(Owner::Root, "educator_dashboard") && wf.is_educator;
+    let show_widget = if show_educator {
+        true
+    } else {
+        let widget_allowed = shell.flag(Owner::Root, "widget_dashboard")
+            || flag_env.feature_allowed(root_target, "widget_dashboard").await?;
+        let prefers_widget = matches!(
+            pref_hash_get(prefs_vec, "widget_dashboard_user_preference"),
+            Some(Yaml::Bool(true))
+        );
+        if !widget_allowed || !prefers_widget {
+            false
+        } else if wf.has_observer_enrollment {
+            obs.selected_id.is_some_and(|id| id != me)
+        } else {
+            !wf.has_active_non_student && !wf.has_account_membership
+        }
+    };
+
+    if !show_widget {
+        return Ok(None);
+    }
+    // `page::render` hands the flag-on layout to Rails; the allowed-but-off state would render
+    // here without that check, and no parity case covers it yet.
+    if !(shell.flag(Owner::Root, "widget_dashboard") || shell.flag(Owner::Root, "educator_dashboard")) {
+        return Err(Fallback("widget_dashboard allowed, not on"));
+    }
+
+    let custom_colors = read_pref_map(pool, me, prefs_vec, "custom_colors").await?;
+    let root_default_view = shell
+        .root_settings
+        .get("default_dashboard_view")
+        .and_then(|v| v.as_str());
+    let pref_dashboard_view = pref_hash_get(prefs_vec, "dashboard_view").and_then(|v| v.as_str());
+    let dashboard_view = pref_dashboard_view.or(root_default_view).unwrap_or("cards");
+    let hide_overlays = match pref_hash_get(prefs_vec, "hide_dashcard_color_overlays") {
+        None | Some(Yaml::Nil) => Value::Null,
+        Some(Yaml::Bool(b)) => Value::Bool(*b),
+        _ => return Err(Fallback("non-bool hide_dashcard_color_overlays")),
+    };
+    let learner_tab = match read_pref_json_value(pool, me, prefs_vec, "learner_dashboard_tab_selection").await? {
+        Some(Value::String(s)) if !s.is_empty() => s,
+        _ => "dashboard".to_string(),
+    };
+    let sa_target = Target::account(flag_env, shell.site_admin).await?;
+    let unified_flag = flag_env
+        .feature_enabled(&sa_target, "platform_ui_unified_widgets_dashboard")
+        .await?;
+
+    let mut env = Map::new();
+    let (css_bundles, body_classes) = if show_educator {
+        let raw_cfg = match read_pref_json_value(pool, me, prefs_vec, "educator_dashboard_config").await? {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        let educator_config = sanitize_educator_config(raw_cfg);
+        let rce = rce_js_env_base(&RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: true,
+            context: RceContext::User,
+            account_chain: None,
+        })
+        .await?;
+        for (k, v) in rce {
+            env.insert(k, v);
+        }
+        env.insert("RICH_CONTENT_CAN_UPLOAD_FILES".into(), json!(false));
+        env.insert("RICH_CONTENT_CAN_EDIT_FILES".into(), json!(false));
+        env.insert("RICH_CONTENT_FILES_TAB_DISABLED".into(), json!(true));
+        env.insert("RICH_CONTENT_INST_RECORD_TAB_DISABLED".into(), json!(true));
+        env.insert("RICH_CONTENT_AI_TEXT_TOOLS".into(), json!(false));
+        env.insert("context_asset_string".into(), json!(format!("user_{me}")));
+        env.insert(
+            "PREFERENCES".into(),
+            json!({
+                "dashboard_view": dashboard_view,
+                "hide_dashcard_color_overlays": hide_overlays,
+                "custom_colors": custom_colors,
+                "learner_dashboard_tab_selection": learner_tab,
+                "widget_dashboard_config": educator_config,
+            }),
+        );
+        env.insert(
+            "DASHBOARD_FEATURES".into(),
+            json!({
+                "platform_ui_unified_widgets_dashboard": unified_flag,
+                "educator_dashboard": true,
+            }),
+        );
+        (vec!["dashboard_card", "educator_dashboard"], vec!["educator-dashboard"])
+    } else {
+        let observed_user = obs.selected_id.filter(|&id| id != me);
+        let course_data = fetch_courses_with_grades(
+            req,
+            shell,
+            flag_env,
+            me,
+            observed_user,
+            prefs_vec,
+            &custom_colors,
+        )
+        .await?;
+        let widget_config = match read_pref_json_value(pool, me, prefs_vec, "widget_dashboard_config").await? {
+            Some(v) if !v.is_null() => v,
+            _ => json!({}),
+        };
+        let can_add_observee = db::user_has_active_observer_links(pool, me).await?;
+        let dark_mode_pref = matches!(
+            pref_hash_get(prefs_vec, "widget_dashboard_dark_mode"),
+            Some(Yaml::Bool(true))
+        );
+        let dark_mode_flag = flag_env
+            .feature_enabled(root_target, "widget_dashboard_dark_mode")
+            .await?;
+
+        env.insert(
+            "PREFERENCES".into(),
+            json!({
+                "dashboard_view": dashboard_view,
+                "hide_dashcard_color_overlays": hide_overlays,
+                "custom_colors": custom_colors,
+                "learner_dashboard_tab_selection": learner_tab,
+                "widget_dashboard_config": widget_config,
+            }),
+        );
+        env.insert("OBSERVED_USERS_LIST".into(), Value::Array(obs.users_json.clone()));
+        env.insert("OBSERVED_USER_ID".into(), json!(observed_user));
+        env.insert("CAN_ADD_OBSERVEE".into(), json!(can_add_observee));
+        env.insert("SHARED_COURSE_DATA".into(), Value::Array(course_data));
+        env.insert("WIDGET_DASHBOARD_DARK_MODE".into(), json!(dark_mode_pref));
+        env.insert(
+            "DASHBOARD_FEATURES".into(),
+            json!({
+                "widget_dashboard_dark_mode": dark_mode_flag,
+                "platform_ui_unified_widgets_dashboard": unified_flag,
+                "educator_dashboard": false,
+            }),
+        );
+        (vec!["dashboard_card"], vec![])
+    };
+
+    let page = Page {
+        title: None,
+        js_bundles: vec!["widget_dashboard"],
+        css_bundles,
+        env,
+        crumbs: vec![],
+        tabs: None,
+        active_tab: None,
+        context_asset: None,
+        context_in_env: false,
+        content: String::new(),
+        right_side: None,
+        show_footer: false,
+        context: None,
+        instui_topnav: false,
+        body_classes,
+        ..Page::default()
+    };
+    let mut res = page::render(req, shell, page).await?;
+    apply_clear_observer_cookie(&mut res, obs);
+    Ok(Some(res))
+}
+
+/// `UsersController#fetch_courses_with_grades(observed_user = nil)`.
+async fn fetch_courses_with_grades(
+    req: &Req,
+    shell: &Shell,
+    flag_env: &Env<'_>,
+    me: i64,
+    observed_user: Option<i64>,
+    prefs_vec: &[(Yaml, Yaml)],
+    custom_colors: &Map<String, Value>,
+) -> Result<Vec<Value>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let now = req.ctx.clock.now_naive();
+    let target_user = observed_user.unwrap_or(me);
+
+    let (menu_courses, _) = load_menu_courses_from_ctx(&req.ctx, target_user, observed_user, Some(50)).await?;
+    if menu_courses.is_empty() {
+        return Ok(vec![]);
+    }
+    let menu_ids: Vec<i64> = menu_courses.iter().map(|c| c.id).collect();
+    let grade_rows = db::widget_course_grade_rows(pool, target_user, &menu_ids).await?;
+    let by_course: HashMap<i64, db::WidgetCourseGradeRow> = grade_rows
+        .into_iter()
+        .map(|r| (r.course_id, r))
+        .collect();
+
+    let obs_linked_set: Option<HashSet<i64>> = if let Some(obs_uid) = observed_user {
+        Some(db::observer_course_ids(pool, me, obs_uid).await?.into_iter().collect())
+    } else {
+        None
+    };
+
+    let mut filtered_rows: Vec<&db::WidgetCourseGradeRow> = Vec::new();
+    for mc in &menu_courses {
+        let Some(row) = by_course.get(&mc.id) else {
+            continue;
+        };
+        if matches!(row.enrollment_workflow_state.as_str(), "invited" | "creation_pending") {
+            continue;
+        }
+        let date_in_past = if let Some(end_at) = row.section_end_at {
+            end_at < now
+        } else if let Some(conclude_at) = row.course_conclude_at {
+            conclude_at < now
+        } else {
+            false
+        };
+        if date_in_past || row.homeroom_course {
+            continue;
+        }
+        if let Some(ref obs_set) = obs_linked_set {
+            if !obs_set.contains(&row.course_id) {
+                continue;
+            }
+        }
+        filtered_rows.push(row);
+    }
+
+    if filtered_rows.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let cids: Vec<CourseId> = filtered_rows.iter().map(|r| CourseId(r.course_id)).collect();
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        courses: cids,
+        accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
+        ..GroupScope::default()
+    };
+    let pfacts = load_groups(pool, &scope).await?;
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+
+    let can_read_map: HashMap<i64, bool> = pflags
+        .settle(flag_env, |features| {
+            let p = Policy::new(&pfacts, features, now);
+            let mut m = HashMap::new();
+            for row in &filtered_rows {
+                let Some(course) = p.facts.courses.get(&CourseId(row.course_id)) else {
+                    continue;
+                };
+                let is_admin_viewer = p.grants(course, Some(UserId(me)), "view_all_grades")
+                    || p.grants(course, Some(UserId(me)), "manage_grades");
+                let c_settings = canvas_policy::facts::Settings::parse(row.course_settings.as_deref());
+                let can_read = if target_user == me {
+                    !c_settings.truthy("hide_final_grades") || is_admin_viewer
+                } else {
+                    // `observer_enrollment.user == @current_user` always satisfies `Enrollment#read_grades`.
+                    true
+                };
+                m.insert(row.course_id, can_read);
+            }
+            m
+        })
+        .await?;
+
+    let nicks = read_all_nicknames(pool, me, prefs_vec).await?;
+    let image_origin = format!("http://{}", shell.default_host);
+
+    let mut items: Vec<(String, Value)> = Vec::with_capacity(filtered_rows.len());
+    for row in &filtered_rows {
+        let can_read = can_read_map.get(&row.course_id).copied().unwrap_or(false);
+        let settings = canvas_policy::facts::Settings::parse(row.course_settings.as_deref());
+
+        let (display_grade, grading_scheme, last_updated) = if can_read {
+            let allow_override = settings.truthy("allow_final_grade_override");
+            let score = if allow_override && row.override_score.is_some() {
+                row.override_score
+            } else {
+                row.current_score
+            };
+            let scheme = if settings.truthy("grading_standard_enabled") && row.grading_standard_id.is_some() {
+                if let Some(raw_gs) = row.grading_standard_data.as_deref() {
+                    let parsed = yaml::decode(raw_gs)
+                        .map_err(|_| Fallback("unparseable grading_standard data"))?;
+                    yaml_to_json_any(&parsed)?
+                } else {
+                    json!("percentage")
+                }
+            } else {
+                json!("percentage")
+            };
+            let upd = row
+                .score_updated_at
+                .map(|t| Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()))
+                .unwrap_or(Value::Null);
+            (json!(score), scheme, upd)
+        } else {
+            (Value::Null, json!("percentage"), Value::Null)
+        };
+
+        let orig_name = row.course_name.as_deref().unwrap_or("");
+        let display_name = nicks
+            .get(&row.course_id)
+            .map(String::as_str)
+            .unwrap_or(orig_name);
+        let asset_key = format!("course_{}", row.course_id);
+        let color = custom_colors.get(&asset_key).cloned().unwrap_or(Value::Null);
+        let img = resolve_course_image(pool, row.course_id, &settings, &image_origin).await?;
+
+        let obj = json!({
+            "courseId": row.course_id.to_string(),
+            "courseCode": row.course_code.as_deref().unwrap_or("N/A"),
+            "courseName": display_name,
+            "originalName": orig_name,
+            "currentGrade": display_grade,
+            "gradingScheme": grading_scheme,
+            "lastUpdated": last_updated,
+            "courseColor": color,
+            "term": row.term_name,
+            "image": img,
+        });
+        items.push((display_name.to_lowercase(), obj));
+    }
+
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(items.into_iter().map(|(_, v)| v).collect())
 }
 
 fn create_courses_right(
@@ -839,29 +1472,682 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
         !(planner_enabled && render_student_todo)
     };
 
-    // If teacher todo list / coming up is rendered, check if any upcoming events or todo items exist.
-    if render_teacher_todo {
+    // Teacher To Do + Coming Up (`courses/_to_do_list` + `shared/_event_list` + `courses/_recent_event`).
+    let teacher_todo_and_coming_up_html: Option<String> = if render_teacher_todo {
+        let now = call.ctx.clock.now_naive();
+        let end_at = now + Duration::days(7);
         let cids = match obs_course_ids {
             Some(ref cids) => cids.clone(),
             None => db::participating_course_ids(pool, target_user).await?,
         };
-        let now = call.ctx.clock.now_naive();
-        if db::has_any_upcoming_or_todo_for_sidebar(pool, target_user, &cids, now, now + Duration::days(7)).await? {
-            return Err(Fallback("dashboard_sidebar teacher todo/coming up items"));
-        }
-    }
+        let has_any = db::has_any_upcoming_or_todo_for_sidebar(pool, target_user, &cids, now, end_at).await?;
+        if !has_any {
+            let cal_url = format!("{}/calendar", call.origin);
+            Some(format!(
+                "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n  </ul>\n</div>\n"
+            ))
+        } else if target_user != me {
+            // `dashboard_sidebar` skips `prepare_current_user_dashboard_items` when observing
+            return Err(Fallback("dashboard_sidebar observing teacher todo"));
+        } else {
+            // Verify UTC user TZ (so `datetime_string_event` matches Rails `Time.zone`)
+            let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+            let root_layout_tz = canvas_db::accounts::layout(pool, root_id)
+                .await?
+                .ok_or(Fallback("root account row"))?;
+            let tz_name = me_row
+                .time_zone
+                .as_deref()
+                .or(root_layout_tz.default_time_zone.as_deref())
+                .unwrap_or("UTC");
+            if !matches!(tz_name, "UTC" | "Etc/UTC" | "GMT" | "") {
+                return Err(Fallback("dashboard_sidebar non-UTC tz"));
+            }
+            let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
+            let nicks = read_all_nicknames(pool, me, &me_prefs).await?;
 
-    // If student has recent feedback, fallback to Rails' shared/_event_list partial.
-    if facts.has_active_student_enrollment {
+            // Guard unported todo/upcoming item types (moderated grading, peer reviews, ungraded quizzes, checkpoints)
+            let (uc_cids, uc_gids) = db::user_cached_context_ids(pool, me).await?;
+            let student_cids = db::participating_student_course_ids(pool, me).await?;
+            if db::ungraded_quizzes_needing_submitting_count(pool, me, &student_cids, now - Duration::days(28), end_at, now).await? > 0 {
+                return Err(Fallback("dashboard_sidebar ungraded quizzes"));
+            }
+            let pr_rows = db::planner_peer_reviews(pool, me, &student_cids, &[], now - Duration::days(14), now + Duration::days(14), None).await?;
+            if !pr_rows.is_empty() {
+                return Err(Fallback("dashboard_sidebar peer reviews"));
+            }
+            if db::has_active_peer_review_sub_assignments(pool, &cids).await? {
+                return Err(Fallback("dashboard_sidebar peer review sub assignments"));
+            }
+
+            // Compute manage_grades course IDs for To Do list
+            let mg_scope = GroupScope {
+                users: vec![UserId(me)],
+                courses: cids.iter().copied().map(CourseId).collect(),
+                accounts: vec![AccountId(root_id)],
+                ..GroupScope::default()
+            };
+            let mut mg_perm = Perm::load(&call, &mg_scope).await?;
+            let grading_cids: Vec<i64> = mg_perm
+                .ask(|p| {
+                    cids.iter()
+                        .copied()
+                        .filter(|&cid| {
+                            p.facts
+                                .courses
+                                .get(&CourseId(cid))
+                                .is_some_and(|c| p.grants(c, Some(UserId(me)), "manage_grades"))
+                        })
+                        .collect()
+                })
+                .await?;
+
+            // Check checkpointed courses
+            let mut cp_cids: Vec<i64> = Vec::new();
+            let cinfo = db::course_basic_info(pool, &cids).await?;
+            let mut acct_cp: HashMap<i64, bool> = HashMap::new();
+            for &(cid, ..) in &cinfo {
+                let Some(aid) = mg_perm.facts.courses.get(&CourseId(cid)).map(|c| c.account.0) else {
+                    continue;
+                };
+                let on = if let Some(&v) = acct_cp.get(&aid) {
+                    v
+                } else {
+                    let t = Target::account(&flag_env, aid).await?;
+                    let v = flag_env.feature_enabled(&t, "discussion_checkpoints").await?;
+                    acct_cp.insert(aid, v);
+                    v
+                };
+                if on {
+                    cp_cids.push(cid);
+                }
+            }
+            if !cp_cids.is_empty() {
+                let sub_g = db::todo_assignments_needing_grading(pool, me, &grading_cids, &cp_cids, true).await?;
+                let sub_s = db::todo_assignments_needing_submitting(pool, me, &student_cids, &cp_cids, true, now - Duration::days(28), end_at, now).await?;
+                let sub_u = db::upcoming_assignment_ids(pool, &cp_cids, now, end_at, "SubAssignment").await?;
+                if !sub_g.is_empty() || !sub_s.is_empty() || !sub_u.is_empty() {
+                    return Err(Fallback("dashboard_sidebar discussion checkpoints"));
+                }
+            }
+
+            let mut grading_rows = db::todo_assignments_needing_grading(pool, me, &grading_cids, &cp_cids, false).await?;
+            let mut submitting_rows = db::todo_assignments_needing_submitting(
+                pool,
+                me,
+                &student_cids,
+                &cp_cids,
+                false,
+                now - Duration::days(28),
+                end_at,
+                now,
+            )
+            .await?;
+
+            // Upcoming calendar events + assignments (next 7 days)
+            let mut context_codes: Vec<String> = vec![format!("user_{me}")];
+            context_codes.extend(uc_cids.iter().map(|id| format!("course_{id}")));
+            context_codes.extend(uc_gids.iter().map(|id| format!("group_{id}")));
+            let section_codes =
+                crate::routes::calendar::user_section_context_codes(&call, me, &context_codes, false, false).await?;
+            let user_asset = format!("user_{me}");
+            let mut cal_events = canvas_db::calendar_rows::list_calendar_events(
+                pool,
+                &canvas_db::calendar_rows::CalendarEventQuery {
+                    user_asset: Some(&user_asset),
+                    context_codes: &context_codes,
+                    section_codes: &section_codes,
+                    date_filter: canvas_db::calendar_rows::DateFilter::Between(now, end_at),
+                    important_dates: false,
+                    blackout_date: false,
+                },
+            )
+            .await?;
+            if !cal_events.is_empty() {
+                let ev_ids: Vec<i64> = cal_events.iter().map(|e| e.id).collect();
+                let children = canvas_db::calendar_rows::calendar_events_by_parent_ids(pool, &ev_ids).await?;
+                let with_children: HashSet<i64> = children
+                    .into_iter()
+                    .filter_map(|c| c.parent_calendar_event_id)
+                    .collect();
+                cal_events.retain(|e| e.context_type == "AppointmentGroup" || !with_children.contains(&e.id));
+            }
+            cal_events.truncate(20);
+            let upcoming_asg_ids = db::upcoming_assignment_ids(pool, &uc_cids, now, end_at, "Assignment").await?;
+
+            // Load AssignmentRows for all referenced assignments (grading, submitting, upcoming)
+            let mut all_asg_ids: Vec<i64> = Vec::new();
+            for r in &grading_rows {
+                all_asg_ids.push(r.id);
+            }
+            for r in &submitting_rows {
+                all_asg_ids.push(r.id);
+            }
+            for &aid in &upcoming_asg_ids {
+                all_asg_ids.push(aid);
+            }
+            all_asg_ids.sort_unstable();
+            all_asg_ids.dedup();
+
+            // Check if any assignment has moderated_grading (needs_moderation)
+            let arows_opt = if all_asg_ids.is_empty() {
+                None
+            } else {
+                let need = canvas_serializers::assignment::AssignmentNeed {
+                    assignments: all_asg_ids.clone(),
+                    viewer: Some(me),
+                    include_needs_grading: true,
+                    ..canvas_serializers::assignment::AssignmentNeed::default()
+                };
+                let rows = canvas_serializers::assignment::AssignmentRows::load(pool, &need, root_id, now).await?;
+                if rows.assignments.values().any(|a| a.moderated_grading) {
+                    return Err(Fallback("dashboard_sidebar moderated grading"));
+                }
+                Some(rows)
+            };
+
+            let open_in_new_tab = match Target::load(
+                &flag_env,
+                canvas_db::feature_flags::ContextRef::User(me),
+            )
+            .await?
+            {
+                Some(ut) => flag_env.feature_enabled(&ut, "open_todos_in_new_tab").await?,
+                None => false,
+            };
+
+            // Filter submitting_rows by DA visibility + compute per-assignment metadata via AssignmentView
+            let mut grading_counts: HashMap<i64, i64> = HashMap::new();
+            let mut asg_due_label: HashMap<i64, String> = HashMap::new();
+            let mut upcoming_asg_list: Vec<(i64, chrono::NaiveDateTime, String, i64, Option<f64>, Option<String>)> = Vec::new();
+            let mut course_short_names: HashMap<i64, String> = HashMap::new();
+            let mut all_sn_cids: Vec<i64> = cids.clone();
+            all_sn_cids.extend(uc_cids.iter().copied());
+            all_sn_cids.sort_unstable();
+            all_sn_cids.dedup();
+            for (cid, name, _, code, _, _) in db::course_sidebar_info(pool, &all_sn_cids).await? {
+                let sn = nicks
+                    .get(&cid)
+                    .map(String::as_str)
+                    .or(code.as_deref())
+                    .or(name.as_deref())
+                    .unwrap_or("")
+                    .to_string();
+                course_short_names.insert(cid, sn);
+            }
+
+            if let Some(ref arows) = arows_opt {
+                let (gscope, cw_scope) = arows.policy_scopes(Some(me), root_id);
+                let mut cw_perm = crate::routes::calendar::assignments_cal::CwCalPerm::load(&call, &gscope, &cw_scope).await?;
+                let enc_key = crate::routes::calendar::assignments_cal::encryption_key(&call)?.to_string();
+                let jwt_key = crate::routes::calendar::assignments_cal::jwt_encryption_key()?;
+                let (vis_sub, g_cnts, due_lbls, up_asgs) = cw_perm
+                    .ask(|p| {
+                        let v = canvas_serializers::View {
+                            p,
+                            rows: &arows.base,
+                            viewer: Some(me),
+                            domain_root: root_id,
+                            origin: &call.origin,
+                        };
+                        let av = canvas_serializers::assignment::AssignmentView {
+                            view: &v,
+                            rows: arows,
+                            encryption_key: &enc_key,
+                            jwt_key,
+                        };
+                        let mut vis: HashSet<i64> = HashSet::new();
+                        for r in &submitting_rows {
+                            if let Some(a) = arows.assignments.get(&r.id) {
+                                if av.assignment_visible_to_user(a, Some(me)) {
+                                    vis.insert(r.id);
+                                }
+                            }
+                        }
+                        let mut gcnt: HashMap<i64, i64> = HashMap::new();
+                        let mut dlbl: HashMap<i64, String> = HashMap::new();
+                        for &aid in &all_asg_ids {
+                            if let Some(a) = arows.assignments.get(&aid) {
+                                if let Some(c) = arows.needs_grading_counts.get(&aid) {
+                                    gcnt.insert(aid, *c);
+                                }
+                                let has_ovs = arows
+                                    .overrides
+                                    .iter()
+                                    .any(|o| o.assignment_id == Some(aid) && o.workflow_state == "active");
+                                if has_ovs {
+                                    return Err(Fallback("dashboard_sidebar overridden assignment"));
+                                }
+                                let lbl = match a.due_at {
+                                    Some(dt) => canvas_serializers::locked_for::datetime_string_event(dt, now),
+                                    None => "No Due Date".to_string(),
+                                };
+                                dlbl.insert(aid, lbl);
+                            }
+                        }
+                        let mut ulist = Vec::new();
+                        for &aid in &upcoming_asg_ids {
+                            let Some(a) = arows.assignments.get(&aid) else { continue };
+                            if !av.assignment_visible_to_user(a, Some(me)) {
+                                continue;
+                            }
+                            let Some(due) = a.due_at else { continue };
+                            if due < now || due > end_at {
+                                continue;
+                            }
+                            ulist.push((
+                                a.id,
+                                due,
+                                a.title.clone().unwrap_or_default(),
+                                a.context_id,
+                                a.points_possible,
+                                a.submission_types.clone(),
+                            ));
+                        }
+                        Ok::<_, Fallback>((vis, gcnt, dlbl, ulist))
+                    })
+                    .await??;
+                submitting_rows.retain(|r| vis_sub.contains(&r.id));
+                grading_counts = g_cnts;
+                asg_due_label = due_lbls;
+                upcoming_asg_list = up_asgs;
+            }
+
+            // Sort grading & submitting matching `ToDoListPresenter`
+            grading_rows.sort_by_key(|r| (r.due_at.or(r.created_at), r.id));
+            submitting_rows.sort_by_key(|r| (r.due_at.or(r.created_at), r.id));
+
+            // Render `courses/_to_do_list.html.erb`
+            let mut out = String::new();
+            let visible_limit = 5usize;
+            if !grading_rows.is_empty() || !submitting_rows.is_empty() {
+                let heading = if render_both && facts.has_student_enrollment {
+                    "Teacher To Do"
+                } else {
+                    "To Do"
+                };
+                out.push_str(&format!(
+                    "\n      <h2 class=\"todo-list-header\" tabindex=\"-1\">\n          {heading}\n      </h2>\n      <ul class=\"right-side-list to-do-list\">\n"
+                ));
+                for (i, r) in grading_rows.iter().enumerate() {
+                    let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
+                    let target_attr = if open_in_new_tab { "target=\"_blank\"" } else { "" };
+                    let cnt = grading_counts.get(&r.id).copied().unwrap_or(0);
+                    let badge = if cnt > 999 { "999+".to_string() } else { cnt.to_string() };
+                    let sr_label = if cnt > 999 {
+                        "More than 999 submissions need grading".to_string()
+                    } else if cnt == 1 {
+                        "1 submission needs grading".to_string()
+                    } else {
+                        format!("{cnt} submissions need grading")
+                    };
+                    let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
+                    let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
+                    let ctx_sn = nicks
+                        .get(&r.context_id)
+                        .map(String::as_str)
+                        .or(r.course_short_name.as_deref())
+                        .or(r.course_name.as_deref())
+                        .unwrap_or("");
+                    let due_lbl = asg_due_label.get(&r.id).map(String::as_str).unwrap_or("No Due Date");
+                    let pts_html = if let Some(pp) = a_opt.and_then(|a| a.points_possible) {
+                        let pts_txt = if (pp - 1.0).abs() < 1e-9 {
+                            "1 point".to_string()
+                        } else {
+                            format!("{} points", fmt_score_num(pp))
+                        };
+                        format!("{pts_txt}\n                    &bullet;\n                  ")
+                    } else {
+                        String::new()
+                    };
+                    let href = format!("/courses/{}/gradebook/speed_grader?assignment_id={}", r.context_id, r.id);
+                    let ignore_href = format!("{}/api/v1/users/self/todo/assignment_{}/grading", call.origin, r.id);
+                    let sr_ignore = format!("Ignore {title} until new submission");
+                    out.push_str(&format!(
+                        "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              {target_attr}\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs grading\"\n            >\n              <div class=\"todo-badge-wrapper\">\n                <div class=\"todo-badge\">\n                  <span aria-hidden=\"true\">{badge}</span>\n                  <span class=\"screenreader-only\">{sr_label}</span>\n                </div>\n              </div>\n              <div class=\"todo-details\">\n                  <b class=\"todo-details__title\">Grade {}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore until new submission\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"This item will reappear when a new submission is made.\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
+                        html_escape_attr(title),
+                        html_escape_attr(ctx_sn),
+                        html_escape_attr(due_lbl),
+                        html_escape_attr(&sr_ignore),
+                    ));
+                }
+                for (i, r) in submitting_rows.iter().enumerate() {
+                    let hidden_style = if i >= visible_limit { "display: none;" } else { "" };
+                    let a_opt = arows_opt.as_ref().and_then(|ar| ar.assignments.get(&r.id));
+                    let st = a_opt.and_then(|a| a.submission_types.as_deref()).unwrap_or("");
+                    let (icon_aria, icon_class) = match st {
+                        "online_quiz" => ("Quiz", "icon-quiz"),
+                        "discussion_topic" => ("Discussion", "icon-discussion"),
+                        "peer_review" => ("Peer Review", "icon-peer-review"),
+                        _ => ("Assignment", "icon-assignment"),
+                    };
+                    let title = a_opt.and_then(|a| a.title.as_deref()).unwrap_or("");
+                    let action_str = if st == "online_quiz" {
+                        format!("Take {title}")
+                    } else if a_opt.is_some_and(|a| a.grading_type.as_deref() != Some("not_graded"))
+                        && !matches!(st, "" | "none" | "not_graded" | "on_paper" | "wiki_page")
+                    {
+                        format!("Turn in {title}")
+                    } else {
+                        format!("Complete {title}")
+                    };
+                    let ctx_sn = nicks
+                        .get(&r.context_id)
+                        .map(String::as_str)
+                        .or(r.course_short_name.as_deref())
+                        .or(r.course_name.as_deref())
+                        .unwrap_or("");
+                    let due_lbl = asg_due_label.get(&r.id).map(String::as_str).unwrap_or("No Due Date");
+                    let pts_html = if let Some(pp) = a_opt.and_then(|a| a.points_possible) {
+                        let pts_txt = if (pp - 1.0).abs() < 1e-9 {
+                            "1 point".to_string()
+                        } else {
+                            format!("{} points", fmt_score_num(pp))
+                        };
+                        format!("{pts_txt}\n                    &bullet;\n                  ")
+                    } else {
+                        String::new()
+                    };
+                    let href = format!("/courses/{}/assignments/{}#submit", r.context_id, r.id);
+                    let ignore_href = format!("{}/api/v1/users/self/todo/assignment_{}/submitting?permanent=1", call.origin, r.id);
+                    let sr_ignore = format!("Ignore {title}");
+                    out.push_str(&format!(
+                        "          <li class=\"todo\" style=\"{hidden_style}\">\n            <a\n              class=\"item\"\n              href=\"{href}\"\n              data-track-category=\"dashboard\"\n              data-track-label=\"todo needs submitting\"\n            >\n              <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n              <div class=\"todo-details\">\n                  <b  class=\"todo-details__title\">{}</b>\n                  <p class=\"todo-details__context\">\n                    {}\n                  </p>\n                <p>\n                  {pts_html}{}\n                </p>\n              </div>\n            </a>\n            <button type=\"button\" class=\"Button Button--icon-action disable_item_link disable-todo-item-link\"\n   title=\"Ignore this assignment\"\n   href=\"#\"\n   data-api-href=\"{ignore_href}\"\n   data-flash-message=\"\"\n>\n  <i class=\"icon-x\" style=\"margin-top:6px\"></i>\n  <span class=\"screenreader-only\">{}</span>\n</button>\n          </li>\n",
+                        html_escape_attr(&action_str),
+                        html_escape_attr(ctx_sn),
+                        html_escape_attr(due_lbl),
+                        html_escape_attr(&sr_ignore),
+                    ));
+                }
+                let hidden_count = grading_rows.len().saturating_sub(visible_limit)
+                    + submitting_rows.len().saturating_sub(visible_limit);
+                if hidden_count > 0 {
+                    out.push_str(&format!(
+                        "          <li>\n          <a href=\"#\" class=\"more_link\">\n            {hidden_count} more...\n          </a>\n          </li>\n"
+                    ));
+                }
+                out.push_str("      </ul>\n");
+            }
+
+            // Render Coming Up (`shared/_event_list` + `courses/_recent_event`)
+            enum UpcomingItem {
+                Cal {
+                    id: i64,
+                    start_at: chrono::NaiveDateTime,
+                    title: String,
+                    ctx_name: String,
+                },
+                Asg {
+                    id: i64,
+                    due_at: chrono::NaiveDateTime,
+                    title: String,
+                    course_id: i64,
+                    ctx_name: String,
+                    points_possible: Option<f64>,
+                    submission_types: Option<String>,
+                    due_label: String,
+                },
+            }
+            let mut up_items: Vec<UpcomingItem> = Vec::new();
+            let mut group_names_cache: HashMap<i64, String> = HashMap::new();
+            let ev_gids: Vec<i64> = cal_events
+                .iter()
+                .filter(|e| e.context_type == "Group")
+                .map(|e| e.context_id)
+                .collect();
+            if !ev_gids.is_empty() {
+                for (gid, gname) in db::group_names(pool, &ev_gids).await? {
+                    group_names_cache.insert(gid, gname.unwrap_or_default());
+                }
+            }
+            for ev in &cal_events {
+                let Some(sa) = ev.start_at else { continue };
+                let cname = match ev.context_type.as_str() {
+                    "Course" => course_short_names.get(&ev.context_id).cloned().unwrap_or_default(),
+                    "User" => canvas_db::users::profile(pool, me)
+                        .await?
+                        .map(|p| p.short_name().to_string())
+                        .unwrap_or_default(),
+                    "Group" => group_names_cache.get(&ev.context_id).cloned().unwrap_or_default(),
+                    _ => return Err(Fallback("dashboard_sidebar coming_up context")),
+                };
+                up_items.push(UpcomingItem::Cal {
+                    id: ev.id,
+                    start_at: sa,
+                    title: ev.title.clone().unwrap_or_default(),
+                    ctx_name: cname,
+                });
+            }
+            for (aid, due, title, cid, pp, st) in upcoming_asg_list {
+                let cname = course_short_names.get(&cid).cloned().unwrap_or_default();
+                let due_label = asg_due_label
+                    .get(&aid)
+                    .cloned()
+                    .unwrap_or_else(|| canvas_serializers::locked_for::datetime_string_event(due, now));
+                up_items.push(UpcomingItem::Asg {
+                    id: aid,
+                    due_at: due,
+                    title,
+                    course_id: cid,
+                    ctx_name: cname,
+                    points_possible: pp,
+                    submission_types: st,
+                    due_label,
+                });
+            }
+            up_items.sort_by(|a, b| {
+                let ka = match a {
+                    UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
+                    UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
+                };
+                let kb = match b {
+                    UpcomingItem::Cal { start_at, title, .. } => (*start_at, title.to_lowercase()),
+                    UpcomingItem::Asg { due_at, title, .. } => (*due_at, title.to_lowercase()),
+                };
+                ka.cmp(&kb)
+            });
+            up_items.truncate(20);
+
+            let cal_url = format!("{}/calendar", call.origin);
+            out.push_str(&format!(
+                "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n"
+            ));
+            if up_items.is_empty() {
+                out.push_str("    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n");
+            } else {
+                let mut display_count = 3usize;
+                if up_items.len() == display_count + 1 {
+                    display_count += 1;
+                }
+                for (i, item) in up_items.iter().enumerate() {
+                    let hidden_style = if i >= display_count { "display: none;" } else { "" };
+                    match item {
+                        UpcomingItem::Cal { start_at, title, ctx_name, .. } => {
+                            let href = format!(
+                                "{}/calendar?month={}&year={}",
+                                call.origin,
+                                start_at.month(),
+                                start_at.year()
+                            );
+                            let dt_str = canvas_serializers::locked_for::datetime_string_event(*start_at, now);
+                            out.push_str(&format!(
+                                "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"icon-calendar-day\" aria-label=\"Event\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {}\n      </p>\n    </div>\n  </a>\n</li>\n",
+                                html_escape_attr(title),
+                                html_escape_attr(ctx_name),
+                                html_escape_attr(&dt_str),
+                            ));
+                        }
+                        UpcomingItem::Asg { id, title, course_id, ctx_name, points_possible, submission_types, due_label, .. } => {
+                            let href = format!("/courses/{course_id}/assignments/{id}");
+                            let (icon_aria, icon_class) = match submission_types.as_deref() {
+                                Some("online_quiz") => ("Quiz", "icon-quiz"),
+                                Some("discussion_topic") => ("Discussion", "icon-discussion"),
+                                Some("peer_review") => ("Peer Review", "icon-peer-review"),
+                                _ => ("Assignment", "icon-assignment"),
+                            };
+                            let pts_html = if let Some(pp) = points_possible {
+                                let pts_txt = if (*pp - 1.0).abs() < 1e-9 {
+                                    "1 point".to_string()
+                                } else {
+                                    format!("{} points", fmt_score_num(*pp))
+                                };
+                                format!("{pts_txt}\n            &bullet;\n          ")
+                            } else {
+                                String::new()
+                            };
+                            out.push_str(&format!(
+                                "    <li style=\"{hidden_style}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent event\"\n    href=\"{href}\"\n  >\n    <i class=\"{icon_class}\" aria-label=\"{icon_aria}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title\">{}</b>\n        <p>{}</p>\n      <p>\n          {pts_html}{}\n      </p>\n    </div>\n  </a>\n</li>\n",
+                                html_escape_attr(title),
+                                html_escape_attr(ctx_name),
+                                html_escape_attr(due_label),
+                            ));
+                        }
+                    }
+                }
+                if up_items.len() > display_count {
+                    let more = up_items.len() - display_count;
+                    let more_txt = if up_items.len() >= 20 {
+                        format!("at least {more} more in the next week")
+                    } else {
+                        format!("{more} more in the next week")
+                    };
+                    out.push_str(&format!(
+                        "    <li>\n      <a href=\"#\" class=\"more_link\">\n        {more_txt}\n        &hellip;</a>\n    </li>\n"
+                    ));
+                }
+            }
+            out.push_str("  </ul>\n</div>\n");
+            Some(out)
+        }
+    } else {
+        None
+    };
+
+    // Recent feedback items (`User#recent_feedback` -> `shared/_event_list` + `courses/_recent_feedback`).
+    let recent_feedback_html: Option<String> = if facts.has_active_student_enrollment {
         let scids = match obs_course_ids {
             Some(ref cids) => cids.clone(),
             None => db::participating_student_course_ids(pool, target_user).await?,
         };
         let since = call.ctx.clock.now_naive() - Duration::days(28);
-        if db::has_recent_feedback(pool, target_user, &scids, since).await? {
-            return Err(Fallback("dashboard_sidebar recent feedback items"));
+        let rows = db::recent_feedback_rows(pool, target_user, &scids, since, 20).await?;
+        if rows.is_empty() {
+            Some("\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n".to_string())
+        } else {
+            // Check for edge cases needing Rails helpers (media comments, RQD, A2 assignments, HTML entities in comments)
+            let rqd_flag = flag_env
+                .feature_enabled(&root_target, "restrict_quantitative_data")
+                .await?;
+            let mut needs_fallback = false;
+            for r in &rows {
+                if r.last_comment_media_id.is_some()
+                    || r.last_comment_text
+                        .as_deref()
+                        .is_some_and(|t| t.contains('<') || t.contains('&') || t.chars().count() > 120)
+                {
+                    needs_fallback = true;
+                    break;
+                }
+                let cs = canvas_policy::facts::Settings::parse(r.course_settings.as_deref());
+                if rqd_flag && cs.truthy("restrict_quantitative_data") {
+                    needs_fallback = true;
+                    break;
+                }
+                let a_settings = canvas_policy::facts::Settings::parse(r.assignment_settings.as_deref());
+                if a_settings.truthy("a2_enabled") {
+                    needs_fallback = true;
+                    break;
+                }
+            }
+            if needs_fallback {
+                return Err(Fallback("dashboard_sidebar recent feedback items"));
+            }
+            let me_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+            let me_prefs = decode_prefs_hash(me_row.preferences.as_deref())?;
+            let nicks = read_all_nicknames(pool, me, &me_prefs).await?;
+            let mut out = String::from(
+                "\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n",
+            );
+            let mut display_count = 3usize;
+            if rows.len() == display_count + 1 {
+                display_count += 1;
+            }
+            for (idx, r) in rows.iter().enumerate() {
+                let hidden_attr = if idx >= display_count { "display: none;" } else { "" };
+                let is_sub = r.assignment_type.as_deref() == Some("SubAssignment");
+                let link_aid = if is_sub {
+                    r.parent_assignment_id.unwrap_or(r.assignment_id)
+                } else {
+                    r.assignment_id
+                };
+                let url = format!(
+                    "/courses/{}/assignments/{}/submissions/{}",
+                    r.course_id, link_aid, target_user
+                );
+                let base_title = r.assignment_title.as_deref().unwrap_or("");
+                let title = if is_sub {
+                    match r.sub_assignment_tag.as_deref() {
+                        Some("reply_to_topic") => format!("{base_title} Reply to Topic"),
+                        Some("reply_to_entry") => {
+                            format!("{base_title} Required Replies ({})", r.required_replies.unwrap_or(1))
+                        }
+                        _ => base_title.to_string(),
+                    }
+                } else {
+                    base_title.to_string()
+                };
+                let short_ctx = nicks
+                    .get(&r.course_id)
+                    .map(String::as_str)
+                    .or(r.course_code.as_deref())
+                    .or(r.course_name.as_deref())
+                    .unwrap_or("");
+                let icon_class = if r.workflow_state != "unsubmitted" {
+                    "icon-check"
+                } else {
+                    match r.submission_types.as_deref() {
+                        Some("online_quiz") => "icon-quiz",
+                        Some("discussion_topic") => "icon-discussion",
+                        Some("peer_review") => "icon-peer-review",
+                        _ => "icon-assignment",
+                    }
+                };
+                let grade_str = format_readable_grade(
+                    r.grade.as_deref(),
+                    &r.workflow_state,
+                    r.grading_type.as_deref(),
+                    r.points_possible,
+                );
+                out.push_str(&format!(
+                    "    <li style=\"{hidden_attr}\" class=\"event\">\n  <a\n    data-track-category=\"dashboard\"\n    data-track-label=\"recent feedback\"\n    class=\"recent_feedback_icon\" href=\"{url}\"\n  >\n    <i class=\"{icon_class}\"></i>\n    <div class=\"event-details\">\n      <b class=\"event-details__title recent_feedback_title\">\n        {}\n      </b>\n        <p class=\"event-details__context\">\n          {}\n        </p>\n",
+                    html_escape_attr(&title),
+                    html_escape_attr(short_ctx),
+                ));
+                if let Some(g) = grade_str {
+                    out.push_str(&format!("          <p><strong>{}</strong></p>\n", html_escape_attr(&g)));
+                }
+                if let Some(ref cmt) = r.last_comment_text {
+                    out.push_str(&format!("        <p>&quot;{}&quot;</p>\n", html_escape_attr(cmt)));
+                }
+                out.push_str("    </div>\n    <div class=\"clear\"></div>\n  </a>\n  <div class=\"clear\"></div>\n</li>\n");
+            }
+            if rows.len() > display_count {
+                let more = rows.len() - display_count;
+                let more_txt = if rows.len() >= 20 {
+                    format!("at least {more} more in the past two weeks")
+                } else {
+                    format!("{more} more in the past two weeks")
+                };
+                out.push_str(&format!(
+                    "    <li>\n      <a href=\"#\" class=\"more_link\">\n        {more_txt}\n        &hellip;</a>\n    </li>\n"
+                ));
+            }
+            out.push_str("  </ul>\n</div>\n");
+            Some(out)
         }
-    }
+    } else {
+        None
+    };
 
     // If !instui_header, check if Start a New Course button is visible.
     let mut show_create_btn = false;
@@ -913,14 +2199,11 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
     if planner_enabled && render_student_todo {
         html.push_str("\n  <div class=\"Sidebar__TodoListContainer\"></div>\n");
     }
-    if render_teacher_todo {
-        let cal_url = format!("{}/calendar", call.origin);
-        html.push_str(&format!(
-            "\n<div class=\"events_list\n  coming_up\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Coming Up</h2>\n      <a\n        class='event-list-view-calendar icon-calendar-day standalone-icon element_toggler_inst_focus_ring'\n        href='{cal_url}'\n      >\n        View Calendar\n      </a>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for the next week\n      </small>\n    </li>\n  </ul>\n</div>\n"
-        ));
+    if let Some(tt_html) = teacher_todo_and_coming_up_html {
+        html.push_str(&tt_html);
     }
-    if facts.has_active_student_enrollment {
-        html.push_str("\n<div class=\"events_list\n  recent_feedback\"\n>\n  <div class=\"h2 shared-space\">\n    <h2>Recent Feedback</h2>\n  </div>\n  <ul class=\"right-side-list events\">\n    <li>\n      <small>\n          Nothing for now\n      </small>\n    </li>\n  </ul>\n</div>\n");
+    if let Some(rf_html) = recent_feedback_html {
+        html.push_str(&rf_html);
     }
     if !instui_header {
         html.push_str("\n\n<div>\n\n");
@@ -943,6 +2226,50 @@ async fn dashboard_sidebar_action(call: Call) -> Outcome {
     Ok(res)
 }
 
+fn fmt_score_num(n: f64) -> String {
+    let rounded = (n * 100.0).round() / 100.0;
+    if (rounded.fract()).abs() < 1e-9 {
+        format!("{}", rounded as i64)
+    } else {
+        let s = format!("{rounded:.2}");
+        s.trim_end_matches('0').trim_end_matches('.').to_string()
+    }
+}
+
+fn format_readable_grade(
+    grade: Option<&str>,
+    workflow_state: &str,
+    grading_type: Option<&str>,
+    points_possible: Option<f64>,
+) -> Option<String> {
+    let g = grade?;
+    if workflow_state != "graded" {
+        return None;
+    }
+    let gt = grading_type.unwrap_or("points");
+    if gt == "points" {
+        if let (Ok(num), Some(pp)) = (g.parse::<f64>(), points_possible) {
+            return Some(format!("{} out of {}", fmt_score_num(num), fmt_score_num(pp)));
+        }
+    }
+    if gt == "pass_fail" {
+        return match g {
+            "complete" => Some("Complete".to_string()),
+            "incomplete" => Some("Incomplete".to_string()),
+            _ => Some(g.to_string()),
+        };
+    }
+    if gt == "percent" {
+        if let Ok(num) = g.trim_end_matches('%').parse::<f64>() {
+            return Some(format!("{}%", fmt_score_num(num)));
+        }
+    }
+    if gt == "letter_grade" {
+        return Some(g.replace('-', "\u{2212}"));
+    }
+    Some(g.to_string())
+}
+
 // ============================================================================
 // GET /dashboard/stream_items (`users#dashboard_stream_items`)
 // ============================================================================
@@ -956,13 +2283,27 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
-    if call.params.get("observed_user_id").is_some() {
-        return Err(Fallback("dashboard_stream_items observed_user_id"));
-    }
     let pool = call.ctx.app.db.default_pool();
-    if db::has_visible_stream_items(pool, me, None, None).await? {
-        return Err(Fallback("dashboard_stream_items non-empty partial"));
-    }
+    let (target_user, obs_course_ids): (i64, Option<Vec<i64>>) =
+        if let Some(obs_raw) = call.params.get("observed_user_id").filter(|s| !s.is_empty()) {
+            let obs_id = super::parse_local_id(obs_raw)?;
+            if db::user_prefs(pool, obs_id).await?.is_none() {
+                return Err(Fallback("dashboard_stream_items observed_user not found"));
+            }
+            if obs_id != me {
+                let cids = db::observer_course_ids(pool, me, obs_id).await?;
+                if cids.is_empty() {
+                    return Err(Fallback("dashboard_stream_items unauthorized HTML"));
+                }
+                (obs_id, Some(cids))
+            } else {
+                (me, None)
+            }
+        } else {
+            (me, None)
+        };
+    let is_observing = target_user != me;
+
     let root_id = call.ctx.domain_root_account.id;
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
@@ -977,14 +2318,302 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
     };
     let target = Target::account(&fenv, root_id).await?;
     let instui_nav = fenv.feature_enabled(&target, "instui_nav").await?;
-    let facts = db::dashboard_html_facts(pool, me, None).await?;
+
+    let limit: i64 = canvas_db::settings::get(pool, "recent_stream_item_limit")
+        .await?
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(100);
+    if db::has_cross_shard_stream_items(pool, target_user, None, obs_course_ids.as_deref()).await? {
+        return Err(Fallback("dashboard_stream_items cross-shard"));
+    }
+    let (_, raw_rows) = db::visible_stream_items_page(
+        pool,
+        target_user,
+        None,
+        obs_course_ids.as_deref(),
+        None,
+        None,
+        limit,
+        0,
+    )
+    .await?;
+
+    let participating_cids: HashSet<i64> = db::participating_course_ids(pool, target_user)
+        .await?
+        .into_iter()
+        .collect();
+
+    // Collect course IDs referenced by stream items to check concluded/horizon/tz
+    let ref_cids: Vec<i64> = raw_rows
+        .iter()
+        .filter(|r| r.context_type.as_deref() == Some("Course"))
+        .filter_map(|r| r.context_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let course_info: HashMap<i64, (Option<String>, Option<String>, Option<String>, Option<String>, String)> =
+        db::course_sidebar_info(pool, &ref_cids)
+            .await?
+            .into_iter()
+            .map(|(id, name, settings, code, tz, ws)| (id, (name, settings, code, tz, ws)))
+            .collect();
+
+    let now = call.ctx.clock.now_naive();
+    let user_row = db::user_prefs(pool, me).await?.ok_or(Fallback("user row"))?;
+    let root_layout = canvas_db::accounts::layout(pool, root_id)
+        .await?
+        .ok_or(Fallback("root account row"))?;
+    let user_tz = user_row
+        .time_zone
+        .as_deref()
+        .or(root_layout.default_time_zone.as_deref())
+        .unwrap_or("UTC");
+    let non_utc_user = !matches!(user_tz, "UTC" | "Etc/UTC" | "GMT" | "");
+
+    struct StreamPresenter {
+        stream_item_id: i64,
+        updated_at: chrono::NaiveDateTime,
+        unread: bool,
+        path: String,
+        ctx_name: String,
+        ctx_linked_to: Option<String>,
+        summary: String,
+    }
+    let mut categorized: HashMap<&'static str, Vec<StreamPresenter>> = HashMap::new();
+    let mut topic_ids_to_check: Vec<i64> = Vec::new();
+
+    for r in &raw_rows {
+        let Some(si_id) = r.stream_item_id else { continue };
+        let at = r.asset_type.as_deref().unwrap_or("");
+        if at == "Submission" {
+            continue;
+        }
+        if is_observing && at == "Conversation" {
+            continue;
+        }
+        if r.context_type.as_deref() == Some("Course") {
+            let Some(cid) = r.context_id else { continue };
+            if !participating_cids.contains(&cid) {
+                continue;
+            }
+            if let Some((_, settings, _, ctz, ws)) = course_info.get(&cid) {
+                if ws == "completed" || ws == "deleted" {
+                    continue;
+                }
+                let cs = canvas_policy::facts::Settings::parse(settings.as_deref());
+                if cs.truthy("horizon_course") {
+                    return Err(Fallback("dashboard_stream_items horizon course"));
+                }
+                if let Some(tz) = ctz.as_deref().filter(|s| !s.is_empty()) {
+                    if tz != user_tz && !matches!(tz, "UTC" | "Etc/UTC") {
+                        return Err(Fallback("dashboard_stream_items non-UTC course tz"));
+                    }
+                }
+            }
+        }
+        let raw_yaml = r
+            .data
+            .as_deref()
+            .ok_or(Fallback("dashboard_stream_items empty data"))?;
+        let yv = yaml::decode(raw_yaml).map_err(|_| Fallback("dashboard_stream_items yaml"))?;
+        let data_type = yv.get("type").and_then(|v| v.as_str()).unwrap_or(at);
+        let category: &'static str = if data_type == "Message" {
+            match yv.get("notification_name").and_then(|v| v.as_str()) {
+                Some("Assignment Created" | "Assignment Changed" | "Assignment Due Date Changed") => {
+                    "Assignment"
+                }
+                _ => continue,
+            }
+        } else {
+            match data_type {
+                "Announcement" => "Announcement",
+                "DiscussionTopic" => "DiscussionTopic",
+                "Conversation" => return Err(Fallback("dashboard_stream_items conversation")),
+                "DiscussionEntry" => return Err(Fallback("dashboard_stream_items discussion_entry")),
+                "AssessmentRequest" => return Err(Fallback("dashboard_stream_items assessment_request")),
+                _ => continue,
+            }
+        };
+        if non_utc_user {
+            return Err(Fallback("dashboard_stream_items non-UTC user tz"));
+        }
+        let Some(ctx_type) = r.context_type.as_deref() else { continue };
+        let Some(ctx_id) = r.context_id else { continue };
+        let ctx_plural = match ctx_type {
+            "Course" => "courses",
+            "Group" => "groups",
+            "Account" => "accounts",
+            _ => return Err(Fallback("dashboard_stream_items unknown context_type")),
+        };
+        let unread = r.instance_workflow_state.as_deref() == Some("unread");
+        let updated_at = yv
+            .get("updated_at")
+            .and_then(yaml_time_to_naive)
+            .or(r.updated_at)
+            .unwrap_or(now);
+        let ctx_short_name = yv
+            .get("context_short_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let (path, ctx_linked_to, summary) = match category {
+            "Announcement" => {
+                let aid = r.asset_id.ok_or(Fallback("dashboard_stream_items asset_id"))?;
+                topic_ids_to_check.push(aid);
+                (
+                    format!("/{ctx_plural}/{ctx_id}/announcements/{aid}"),
+                    Some(format!("/{ctx_plural}/{ctx_id}/announcements")),
+                    yv.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            }
+            "DiscussionTopic" => {
+                let aid = r.asset_id.ok_or(Fallback("dashboard_stream_items asset_id"))?;
+                topic_ids_to_check.push(aid);
+                (
+                    format!("/{ctx_plural}/{ctx_id}/discussion_topics/{aid}"),
+                    Some(format!("/{ctx_plural}/{ctx_id}/discussion_topics")),
+                    yv.get("title").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            }
+            "Assignment" => {
+                let target_aid = yv
+                    .get("context_id")
+                    .and_then(|v| v.as_i64())
+                    .ok_or(Fallback("dashboard_stream_items assignment context_id"))?;
+                (
+                    format!("/{ctx_plural}/{ctx_id}/assignments/{target_aid}"),
+                    Some(format!("/{ctx_plural}/{ctx_id}/assignments")),
+                    yv.get("subject").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                )
+            }
+            _ => unreachable!(),
+        };
+        categorized.entry(category).or_default().push(StreamPresenter {
+            stream_item_id: si_id,
+            updated_at,
+            unread,
+            path,
+            ctx_name: ctx_short_name,
+            ctx_linked_to,
+            summary,
+        });
+    }
+
+    // Guard section-specific / delayed / locked discussion topics & announcements (`visible_for?`)
+    if !topic_ids_to_check.is_empty()
+        && db::has_special_stream_topic(pool, &topic_ids_to_check, now).await?
+    {
+        return Err(Fallback("dashboard_stream_items special topic visibility"));
+    }
+
     let mut html = if instui_nav {
-        "<div class=\"page_header_container\">\n    <h1 class=\"page_header\">\n        Recent Activity\n    </h1>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n</ul>\n\n".to_string()
+        "<div class=\"page_header_container\">\n    <h1 class=\"page_header\">\n        Recent Activity\n    </h1>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n".to_string()
     } else {
-        "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity\n    </h2>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n</ul>\n\n".to_string()
+        "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity\n    </h2>\n</div>\n\n<ul class=\"recent_activity unstyled_list\">\n".to_string()
     };
-    if facts.has_active_enrollment {
-        html.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n\n      </span>\n    </div>\n  </div>\n</div>\n");
+
+    let mut total_items = 0usize;
+    for &(cat, cat_class, icon_class, details_label, a11y_label) in &[
+        ("Announcement", "announcement", "icon-announcement", "Announcement Details", "Visit Course Announcements"),
+        ("Conversation", "conversation", "icon-message", "Conversation Details", "Visit Conversations"),
+        ("Assignment", "assignment", "icon-assignment", "Assignment Details", "Visit Course Assignments"),
+        ("DiscussionTopic", "discussion_topic", "icon-discussion", "Discussion Details", "Visit Course Discussions"),
+        ("AssessmentRequest", "assessment_request", "icon-peer-review", "Peer Review Details", "Visit Course Peer Reviews"),
+    ] {
+        let Some(items) = categorized.get(cat).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        total_items += items.len();
+        let count = items.len();
+        let cat_title = match (cat, count) {
+            ("Announcement", 1) => "<b class=\"count\">1</b> Announcement".to_string(),
+            ("Announcement", n) => format!("<b class=\"count\">{n}</b> Announcements"),
+            ("Conversation", 1) => "<b class=\"count\">1</b> Conversation Message".to_string(),
+            ("Conversation", n) => format!("<b class=\"count\">{n}</b> Conversation Messages"),
+            ("Assignment", 1) => "<b class=\"count\">1</b> Assignment Notification".to_string(),
+            ("Assignment", n) => format!("<b class=\"count\">{n}</b> Assignment Notifications"),
+            ("DiscussionTopic", 1) => "<b class=\"count\">1</b> Discussion".to_string(),
+            ("DiscussionTopic", n) => format!("<b class=\"count\">{n}</b> Discussions"),
+            ("AssessmentRequest", 1) => "<b class=\"count\">1</b> Peer Review".to_string(),
+            ("AssessmentRequest", n) => format!("<b class=\"count\">{n}</b> Peer Reviews"),
+            _ => String::new(),
+        };
+        let unread_count = items.iter().filter(|i| i.unread).count();
+        let unread_html = if unread_count > 0 {
+            let sr = if unread_count == 1 {
+                "1 <span>unread item</span>".to_string()
+            } else {
+                format!("{unread_count} <span>unread items</span>")
+            };
+            format!(
+                "\n              <strong class=\"unread-count\">\n                <span aria-hidden=\"true\">{unread_count}</span>\n                <span class=\"screenreader-only\">{sr}\n                </span>\n              </strong>"
+            )
+        } else {
+            String::new()
+        };
+
+        // activity_category_links
+        let mut uniq_ctxs: Vec<(&str, Option<&str>)> = Vec::new();
+        for it in items {
+            let pair = (it.ctx_name.as_str(), it.ctx_linked_to.as_deref());
+            if !uniq_ctxs.contains(&pair) {
+                uniq_ctxs.push(pair);
+            }
+        }
+        let mut link_parts: Vec<String> = Vec::new();
+        let show_ctxs = if uniq_ctxs.len() > 4 { &uniq_ctxs[..4] } else { &uniq_ctxs[..] };
+        for &(cname, url) in show_ctxs {
+            if let Some(u) = url {
+                link_parts.push(format!(
+                    "<a aria-label=\"{a11y_label} for {}\" href=\"{}\">{}</a>",
+                    html_escape_attr(cname),
+                    html_escape_attr(u),
+                    html_escape_attr(cname),
+                ));
+            } else {
+                link_parts.push(html_escape_attr(cname));
+            }
+        }
+        if uniq_ctxs.len() > 4 {
+            link_parts.push(format!("{} more...", uniq_ctxs.len() - 4));
+        }
+        let links_sentence = to_sentence(&link_parts);
+
+        html.push_str(&format!(
+            "    <li class=\"stream-category stream-{cat_class}\" data-category=\"{cat}\">\n      <div class=\"stream_header\">\n        <div class=\"image-block\">\n          <div class=image-block-image>\n            <i class=\"{icon_class}\"></i>\n          </div>\n          <div class=image-block-content>\n            <div class=title>\n              {cat_title}\n            </div>{unread_html}\n            <div class=\"links\">\n              {links_sentence}\n            </div>\n          </div>\n        </div>\n        <div class=header-right-side>\n          <a href=\"#\" role=\"button\" class=\"toggle-details\" aria-controls=\"details_container\"></a>\n        </div>\n      </div>\n\n      <div class='details_container'>\n        <table id=\"{cat_class}-details\" class=\"stream-details\">\n          <caption class=\"screenreader-only\">{details_label}</caption>\n          <thead class=\"screenreader-only\">\n            <tr>\n              <th scope=\"col\">Unread</th>\n              <th scope=\"col\">Message</th>\n              <th scope=\"col\">Date</th>\n              <th scope=\"col\"></th>\n            </tr>\n          </thead>\n          <tbody>\n"
+        ));
+
+        for it in items {
+            let unread_td = if it.unread {
+                "\n      <div class=\"unread\">\n        <span class=\"screenreader-only\">Unread</span>\n      </div>\n    "
+            } else {
+                "\n  "
+            };
+            let dt_str = canvas_serializers::locked_for::datetime_string_event(it.updated_at, now);
+            let close_label = format!("Ignore {}", it.summary);
+            let ignore_url = format!("{}/dashboard/ignore_stream_item/{}", call.origin, it.stream_item_id);
+            html.push_str(&format!(
+                "<tr>\n  <td>{unread_td}</td>\n  <td>\n    <a href=\"{}\" class=\"content_summary\">\n      <span class=\"fake-link\">{}</span>\n      <strong></strong>\n      {}\n    </a>\n  </td>\n  <td class=\"date\">\n    <span data-html-tooltip-title=\"{}\" data-tooltip=\"top\">{}</span>\n  </td>\n  <td class=\"remove\">\n    <a class=\"close ignore-item\" href=\"#\" data-url=\"{}\" data-remove='tr' title=\"{}\" aria-label=\"{}\" role=\"button\">\n      <i class=\"icon-x\" aria-hidden=\"true\"></i>\n    </a>\n  </td>\n</tr>\n",
+                html_escape_attr(&it.path),
+                html_escape_attr(&it.ctx_name),
+                html_escape_attr(&it.summary),
+                html_escape_attr(&dt_str),
+                html_escape_attr(&dt_str),
+                html_escape_attr(&ignore_url),
+                html_escape_attr(&close_label),
+                html_escape_attr(&close_label),
+            ));
+        }
+
+        html.push_str("          </tbody>\n        </table>\n      </div>\n    </li>\n");
+    }
+
+    html.push_str("</ul>\n\n");
+    if total_items == 0 {
+        let facts = db::dashboard_html_facts(pool, target_user, None).await?;
+        if facts.has_active_enrollment {
+            html.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n\n      </span>\n    </div>\n  </div>\n</div>\n");
+        }
     }
     let mut res = (StatusCode::OK, html).into_response();
     res.headers_mut().insert(
@@ -992,6 +2621,34 @@ async fn dashboard_stream_items_action(call: Call) -> Outcome {
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
     Ok(res)
+}
+
+fn to_sentence(parts: &[String]) -> String {
+    match parts.len() {
+        0 => String::new(),
+        1 => parts[0].clone(),
+        2 => format!("{} and {}", parts[0], parts[1]),
+        n => format!("{}, and {}", parts[..n - 1].join(", "), parts[n - 1]),
+    }
+}
+
+fn yaml_time_to_naive(v: &Yaml) -> Option<chrono::NaiveDateTime> {
+    match v {
+        Yaml::Time(t) | Yaml::DateTime(t) => {
+            let naive = chrono::NaiveDate::from_ymd_opt(t.year, u32::from(t.month), u32::from(t.day))?
+                .and_hms_opt(u32::from(t.hour), u32::from(t.min), u32::from(t.sec))?;
+            if t.utc || t.utc_offset == 0 {
+                Some(naive)
+            } else {
+                Some(naive - Duration::seconds(i64::from(t.utc_offset)))
+            }
+        }
+        Yaml::Object { ivars, .. } => ivars.iter().find_map(|(k, v)| match k {
+            Yaml::Str(s) | Yaml::Symbol(s) if s == "utc" || s == "time" => yaml_time_to_naive(v),
+            _ => None,
+        }),
+        _ => None,
+    }
 }
 
 // ============================================================================
