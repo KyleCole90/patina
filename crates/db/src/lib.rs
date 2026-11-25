@@ -14,6 +14,7 @@ pub mod auth_rows;
 pub mod calendar_rows;
 pub mod chrome_counts;
 pub mod courses_rows;
+pub mod courses_settings_rows;
 pub mod dashboard_rows;
 pub mod config;
 pub mod developer_keys;

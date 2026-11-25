@@ -168,8 +168,9 @@ pub(crate) async fn index(
     let pages = db::list_pages(pool, &lq, pager.per_page, range.start as i64).await?;
 
     let page_ids: Vec<i64> = pages.iter().map(|p| p.id).collect();
-    let page_asg_ids: Vec<i64> = pages.iter().filter_map(|p| p.assignment_id).collect();
-    let asg_json = super::assignment_json::page_assignments_json(&call, &ctx, &page_asg_ids).await?;
+    if ctx.conditional_release() && pages.iter().any(|p| p.assignment_id.is_some()) {
+        return Err(Fallback("wiki_page assignment_json"));
+    }
     if include_body && !db::pages_with_module_tags(pool, &page_ids).await?.is_empty() {
         return Err(Fallback("context_module_action read"));
     }
@@ -238,10 +239,6 @@ pub(crate) async fn index(
                         &rows,
                         opts.clone(),
                     )
-                    .map(|mut v| {
-                        insert_assignment(&mut v, pg.assignment_id.and_then(|a| asg_json.get(&a)));
-                        v
-                    })
                 })
                 .collect::<Result<Vec<_>, Fallback>>()
         })
@@ -1978,8 +1975,9 @@ async fn render_single_page(
     use_block_editor: bool,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
-    let page_asg_ids: Vec<i64> = page.assignment_id.into_iter().collect();
-    let asg_json = super::assignment_json::page_assignments_json(call, ctx, &page_asg_ids).await?;
+    if ctx.conditional_release() && page.assignment_id.is_some() {
+        return Err(Fallback("wiki_page assignment_json"));
+    }
     let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let page_is_locked = perm
         .ask(|p| {
@@ -2092,16 +2090,7 @@ async fn render_single_page(
             )
         })
         .await??;
-    let mut body = body;
-    insert_assignment(&mut body, page.assignment_id.and_then(|a| asg_json.get(&a)));
     Ok(call.json(body))
-}
-
-/// `hash["assignment"] = ...` in `wiki_page_json`.
-fn insert_assignment(page_json: &mut Value, assignment: Option<&Value>) {
-    if let (Some(obj), Some(a)) = (page_json.as_object_mut(), assignment) {
-        obj.insert("assignment".into(), a.clone());
-    }
 }
 
 fn ends_with_dash_digits(s: &str) -> bool {

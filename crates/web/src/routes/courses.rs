@@ -9,6 +9,7 @@ mod home_html;
 mod html;
 mod misc;
 mod settings;
+mod settings_html;
 pub(crate) use settings::new_quizzes_selection_update;
 mod show_index;
 mod tabs;
@@ -38,6 +39,7 @@ use crate::{AppState, Source};
 
 pub fn routes() -> Router<AppState> {
     Router::new()
+        .route("/courses/{id}/settings", ported(get(settings_html::course_settings)))
         // Settings & New Quizzes selection
         .route(
             "/api/v1/courses/{course_id}/settings",
