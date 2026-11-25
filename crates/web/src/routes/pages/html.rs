@@ -11,7 +11,7 @@ use canvas_db::pages_store::{self as db, CourseRow, PageCommentRow, WikiPageRow,
 use canvas_flags::{Env, Target};
 use canvas_policy::Policy;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
-use canvas_policy::wiki_page::{WikiScope, load_wiki};
+use canvas_policy::wiki_page::{WikiPageLockInfo, WikiScope, load_wiki};
 use canvas_serializers::{Need, Rows};
 use serde_json::{Map, Value, json};
 
@@ -250,6 +250,7 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
     .await?;
     let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
 
+    let needs_prereq_js = needs_prerequisites_lookup(&page_json);
     let mut env = Map::new();
     insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
     insert_js_rights(&mut env, "PAGE_RIGHTS", &page_rights.expect("page rights"));
@@ -292,9 +293,14 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
         .then(|| format!("/courses/{cid}/student_view/1"));
     let pages_crumb = pages_crumb_for(&ctx, cid);
     let title = join_title(pg.title.as_deref().unwrap_or(""), course.name.as_deref().unwrap_or(""));
+    let mut js_bundles = Vec::new();
+    if needs_prereq_js {
+        js_bundles.push("prerequisites_lookup");
+    }
+    js_bundles.push("wiki_page_show");
     let page = ctx.page(Page {
         title: Some(title),
-        js_bundles: vec!["wiki_page_show"],
+        js_bundles,
         css_bundles: vec!["wiki_page"],
         env,
         crumbs: vec![pages_crumb],
@@ -525,15 +531,6 @@ async fn course_show_inner(
     guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
     let is_student = ctx.can("participate_as_student");
     guard_show_flags(&fenv, &shell, &course, is_student).await?;
-    // locked_for? checks module progressions (prerequisites, sequential
-    // progress), which the policy doesn't model; Rails then hides mark as
-    // done and the page JS renders the lock explanation.
-    if pg.could_be_locked.unwrap_or(false)
-        && !ctx.can("read_as_admin")
-        && db::page_in_progression_locked_module(pool, pg.id).await?
-    {
-        return Err(Fallback("wiki_pages#show page in progression-locked module"));
-    }
 
     let wiki = db::find_wiki(pool, wid).await?.ok_or(Fallback("wiki row"))?;
     let me = UserId(shell.user.id);
@@ -545,6 +542,8 @@ async fn course_show_inner(
     if !can_read_page {
         return Err(Fallback("wiki_pages#show not authorized"));
     }
+
+    let page_is_locked = eval_page_locked_deep(&req, &fenv, &facts, pg.id, me, now).await?;
 
     let editor_feature = determine_editor_feature(&fenv, &course).await?;
     if editor_feature == EditorFeature::BlockEditor {
@@ -569,6 +568,7 @@ async fn course_show_inner(
     .await?;
     let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
 
+    let needs_prereq_js = needs_prerequisites_lookup(&page_json);
     let mut env = Map::new();
     // 1. before_action :set_js_rights
     insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
@@ -620,17 +620,21 @@ async fn course_show_inner(
     )
     .await?;
 
-    let mark_done = render_mark_as_done(
-        pool,
-        cid,
-        "WikiPage",
-        pg.id,
-        req.params.get("module_item_id"),
-        shell.user.id,
-        ctx.can("participate_as_student"),
-        ctx.can("view_unpublished_items"),
-    )
-    .await?;
+    let mark_done = if page_is_locked {
+        String::new()
+    } else {
+        render_mark_as_done(
+            pool,
+            cid,
+            "WikiPage",
+            pg.id,
+            req.params.get("module_item_id"),
+            shell.user.id,
+            ctx.can("participate_as_student"),
+            ctx.can("view_unpublished_items"),
+        )
+        .await?
+    };
     let content = format!(
         "{mark_done}<div id=\"wiki_page_show\"></div>\n<div id=\"module_navigation_target\"></div>"
     );
@@ -641,9 +645,14 @@ async fn course_show_inner(
     let pages_crumb = pages_crumb_for(&ctx, cid);
     let page_title = pg.title.as_deref().unwrap_or("");
     let title = join_title(page_title, course.name.as_deref().unwrap_or(""));
+    let mut js_bundles = Vec::new();
+    if needs_prereq_js {
+        js_bundles.push("prerequisites_lookup");
+    }
+    js_bundles.push("wiki_page_show");
     let page = ctx.page(Page {
         title: Some(title),
-        js_bundles: vec!["wiki_page_show"],
+        js_bundles,
         css_bundles: vec!["wiki_page"],
         env,
         crumbs: vec![pages_crumb, Crumb::text(page_title)],
@@ -1343,6 +1352,37 @@ async fn eval_wiki_and_page_rights(
     Ok(res)
 }
 
+async fn eval_page_locked_deep(
+    req: &Req,
+    fenv: &Env<'_>,
+    facts: &canvas_policy::facts::Facts,
+    page_id: i64,
+    me: UserId,
+    now: chrono::NaiveDateTime,
+) -> Result<bool, Fallback> {
+    if page_id == 0 {
+        return Ok(false);
+    }
+    let outcome = PolicyFlags::new(&req.ctx.app.flags)
+        .settle(fenv, |fl| {
+            let p = Policy::new(facts, fl, now);
+            facts
+                .wiki
+                .wiki_pages
+                .get(&page_id)
+                .map(|wp| p.wiki_page_lock_info(wp, Some(me), true, true))
+                .unwrap_or(WikiPageLockInfo::Unlocked)
+        })
+        .await?;
+    match outcome {
+        WikiPageLockInfo::Unlocked => Ok(false),
+        WikiPageLockInfo::NeedsEvaluation => {
+            Err(Fallback("wiki_page locked_for deep_check needs eval"))
+        }
+        _ => Ok(true),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn build_html_wiki_page_json(
     req: &Req,
@@ -1357,7 +1397,10 @@ async fn build_html_wiki_page_json(
     is_student: bool,
 ) -> Result<(Value, String), Fallback> {
     let pool = req.ctx.app.db.default_pool();
-    if pg.id != 0 {
+    let now = req.ctx.clock.now_naive();
+    let page_is_locked =
+        eval_page_locked_deep(req, fenv, facts, pg.id, UserId(shell.user.id), now).await?;
+    if pg.id != 0 && !page_is_locked {
         guard_context_module_read_action(pool, course.id, pg.id, is_student).await?;
     }
     let lookup_slug = if perm_links && pg.id != 0 {
@@ -1409,7 +1452,7 @@ async fn build_html_wiki_page_json(
                 .any(|r| p.grants(cp, u, r))
         })
         .await?;
-    let rewritten_body = if !(editor_feature != EditorFeature::None && block_editor.is_some()) {
+    let rewritten_body = if !page_is_locked && !(editor_feature != EditorFeature::None && block_editor.is_some()) {
         Some(
             super::json::resolve_api_user_content(
                 pool,
@@ -1435,11 +1478,11 @@ async fn build_html_wiki_page_json(
         block_content_editor_enabled: editor_feature == EditorFeature::BlockContentEditor,
         permanent_page_links: perm_links,
         has_brand_overrides,
+        deep_check_if_needed: true,
         rewritten_body,
     };
     let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
     let ctx_wrap = PageContext::Course(course.clone());
-    let now = req.ctx.clock.now_naive();
     let page_json = PolicyFlags::new(&req.ctx.app.flags)
         .settle(fenv, |fl| {
             let p = Policy::new(facts, fl, now);
@@ -1615,6 +1658,17 @@ fn page_comment_json(c: &PageCommentRow) -> Value {
             "updated_at": iso8601(c.updated_at),
         }
     })
+}
+
+/// `Canvas::LockExplanation#lock_explanation` adds `js_bundle :prerequisites_lookup`
+/// whenever a page is locked by a non-unpublished context module.
+fn needs_prerequisites_lookup(page_json: &Value) -> bool {
+    page_json
+        .get("lock_info")
+        .and_then(|l| l.get("context_module"))
+        .and_then(|cm| cm.get("workflow_state"))
+        .and_then(|s| s.as_str())
+        .is_some_and(|s| s != "unpublished")
 }
 
 fn parse_id(raw: &str) -> Result<i64, Fallback> {

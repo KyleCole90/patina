@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use canvas_core::yaml::{self, Value as YVal};
 use canvas_db::pages_store::{BlockEditorRow, VersionRow, WikiPageRow, WikiRow};
 use canvas_policy::ids::UserId;
+use canvas_policy::wiki_page::WikiPageLockInfo;
 use canvas_policy::Policy;
+use canvas_serializers::locked_for::{ContextModuleLock, LockInfo, locked_json};
 use canvas_serializers::{Need, Rows, Unported, View};
 use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
@@ -393,6 +395,7 @@ pub(crate) struct PageJsonOpts {
     pub block_content_editor_enabled: bool,
     pub permanent_page_links: bool,
     pub has_brand_overrides: bool,
+    pub deep_check_if_needed: bool,
     /// When `Some`, overrides `safe_api_user_content(page.body)` with pre-rewritten HTML.
     pub rewritten_body: Option<Option<String>>,
 }
@@ -679,15 +682,60 @@ pub(crate) fn build_wiki_page_json_raw(
     let is_front_page = page.workflow_state != "deleted"
         && wiki.get_front_page_url().is_some_and(|fu| fu == effective_url);
 
-    // Check locked_for?(current_user, check_policies: true)
-    let is_locked = if let Some(wp) = policy.facts.wiki.wiki_pages.get(&page.id) {
-        policy.wiki_page_locked_for(wp, viewer.map(UserId), true)
+    // Check locked_for?(current_user, check_policies: true, deep_check_if_needed:)
+    let lock_info: Option<LockInfo> = if let Some(wp) = policy.facts.wiki.wiki_pages.get(&page.id) {
+        match policy.wiki_page_lock_info(wp, viewer.map(UserId), true, opts.deep_check_if_needed) {
+            WikiPageLockInfo::Unlocked => None,
+            WikiPageLockInfo::UnlockAt {
+                asset_string,
+                unlock_at,
+            } => Some(LockInfo {
+                asset_string,
+                unlock_at: Some(unlock_at),
+                lock_at: None,
+                can_view: None,
+                context_module: None,
+                manually_locked: None,
+                missing_permission: None,
+            }),
+            WikiPageLockInfo::LockAt {
+                asset_string,
+                lock_at,
+            } => Some(LockInfo {
+                asset_string,
+                unlock_at: None,
+                lock_at: Some(lock_at),
+                can_view: None,
+                context_module: None,
+                manually_locked: None,
+                missing_permission: None,
+            }),
+            WikiPageLockInfo::Module {
+                asset_string,
+                module,
+            } => Some(LockInfo {
+                asset_string,
+                unlock_at: None,
+                lock_at: None,
+                can_view: None,
+                context_module: Some(ContextModuleLock {
+                    id: module.id,
+                    name: module.name,
+                    context_type: module.context_type,
+                    context_id: module.context_id,
+                    workflow_state: module.workflow_state,
+                    unlock_at: module.unlock_at,
+                }),
+                manually_locked: None,
+                missing_permission: None,
+            }),
+            WikiPageLockInfo::NeedsEvaluation => {
+                return Err(Fallback("wiki_page locked_for deep_check needs eval"));
+            }
+        }
     } else {
-        false
+        None
     };
-    if is_locked {
-        return Err(Fallback("locked wiki page lock_info/explanation"));
-    }
 
     // Key order matches `api_json(wiki_page, ..., only: %w[url title created_at editing_roles])`
     // followed by wiki_page_json assignments.
@@ -775,9 +823,17 @@ pub(crate) fn build_wiki_page_json_raw(
     }
 
     h.insert("updated_at".into(), opt_time(page.revised_at));
-    h.insert("locked_for_user".into(), json!(false));
+    locked_json(
+        &mut h,
+        lock_info.as_ref(),
+        "page",
+        ctx.course().map(|c| c.id),
+        origin,
+        policy.now(),
+    )
+    .map_err(|Unported(why)| Fallback(why))?;
 
-    if opts.include_body {
+    if opts.include_body && lock_info.is_none() {
         if opts.block_content_editor_enabled && block_editor.is_some() {
             let be = block_editor.unwrap();
             let blocks: Value =

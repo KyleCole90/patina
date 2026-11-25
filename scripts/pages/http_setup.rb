@@ -83,6 +83,37 @@ a11y_page = course.wiki_pages.create!(
 deleted_page = course.wiki_pages.create!(title: "Deleted Page", body: "Gone", workflow_state: "active", user: teacher[:user])
 deleted_page.destroy!
 
+# Locked pages (date-locked, prereq-locked, sequential-locked)
+locked_future = course.wiki_pages.create!(
+  title: "Locked Future Page",
+  body: "Future body",
+  workflow_state: "active",
+  unlock_at: Time.zone.parse("2026-12-01T12:00:00Z"),
+  user: teacher[:user]
+)
+m_pre = course.context_modules.create!(name: "Prereq Mod", workflow_state: "active")
+p_pre = course.wiki_pages.create!(title: "Prereq Item", body: "Do me first", workflow_state: "active", user: teacher[:user])
+t_pre = m_pre.add_item(type: "wiki_page", id: p_pre.id)
+m_pre.completion_requirements = { t_pre.id => { type: "must_mark_done" } }
+m_pre.save!
+
+m_dep = course.context_modules.create!(name: "Dep Mod", workflow_state: "active")
+m_dep.prerequisites = "module_#{m_pre.id}"
+m_dep.save!
+p_dep = course.wiki_pages.create!(title: "Prereq Locked Page", body: "Locked by prereq", workflow_state: "active", user: teacher[:user])
+m_dep.add_item(type: "wiki_page", id: p_dep.id)
+
+m_seq = course.context_modules.create!(name: "Seq Mod", workflow_state: "active", require_sequential_progress: true)
+p_seq1 = course.wiki_pages.create!(title: "Seq First Page", body: "First in seq", workflow_state: "active", user: teacher[:user])
+p_seq2 = course.wiki_pages.create!(title: "Seq Locked Page", body: "Second in seq", workflow_state: "active", user: teacher[:user])
+t_seq1 = m_seq.add_item(type: "wiki_page", id: p_seq1.id)
+m_seq.add_item(type: "wiki_page", id: p_seq2.id)
+m_seq.completion_requirements = { t_seq1.id => { type: "must_mark_done" } }
+m_seq.save!
+m_pre.evaluate_for(student[:user])
+m_dep.evaluate_for(student[:user])
+m_seq.evaluate_for(student[:user])
+
 # Group pages
 gpage = group.wiki_pages.create!(title: "Group Page", body: "Group body", workflow_state: "active", user: student[:user])
 gpage.update!(body: "Group body v2", user: student[:user])
@@ -113,6 +144,10 @@ puts JSON.generate({
   rev_url: rev_page.url,
   a11y_url: a11y_page.url,
   deleted_url: deleted_page.url,
+  locked_future_url: locked_future.url,
+  prereq_locked_url: p_dep.url,
+  seq_first_url: p_seq1.url,
+  seq_locked_url: p_seq2.url,
   group_page_url: gpage.url,
   ep_id: ep.id,
   ep_entry_id: ep_entry.id,

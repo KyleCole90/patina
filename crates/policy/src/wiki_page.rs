@@ -39,6 +39,27 @@ pub struct WikiFacts {
     pub override_students: HashMap<i64, Vec<UserId>>,
     /// Active context_module_tags for wiki pages that `could_be_locked`.
     pub page_module_tags: HashMap<i64, Vec<PageModuleLock>>,
+    /// Progression-aware module lock facts for `could_be_locked` wiki pages.
+    pub module_locks: crate::module_lock::ModuleLockFacts,
+}
+
+/// Detailed result of `WikiPage#low_level_locked_for?(user, check_policies:, deep_check_if_needed:)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WikiPageLockInfo {
+    Unlocked,
+    UnlockAt {
+        asset_string: String,
+        unlock_at: NaiveDateTime,
+    },
+    LockAt {
+        asset_string: String,
+        lock_at: NaiveDateTime,
+    },
+    Module {
+        asset_string: String,
+        module: crate::module_lock::LockedModuleInfo,
+    },
+    NeedsEvaluation,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -438,6 +459,64 @@ impl<'a> Policy<'a> {
         !self.wiki_page_locked_for(wp, user, false)
     }
 
+    /// `WikiPage#low_level_locked_for?(user, check_policies:, deep_check_if_needed:)`
+    pub fn wiki_page_lock_info(
+        &self,
+        wp: &WikiPage,
+        user: Option<UserId>,
+        check_policies: bool,
+        deep_check_if_needed: bool,
+    ) -> WikiPageLockInfo {
+        if check_policies && self.grants(self.wiki(wp.wiki_id), user, "view_unpublished_items") {
+            return WikiPageLockInfo::Unlocked;
+        }
+        let (unlock_at, lock_at, paces) = self.wiki_page_effective_dates(wp, user);
+        let date_asset_string = || {
+            if let Some(aid) = wp.assignment_id {
+                format!("assignment_{aid}")
+            } else {
+                format!("wiki_page_{}", wp.id)
+            }
+        };
+        if !paces {
+            if let Some(u) = unlock_at.filter(|t| *t > self.now()) {
+                return WikiPageLockInfo::UnlockAt {
+                    asset_string: date_asset_string(),
+                    unlock_at: u,
+                };
+            }
+        }
+        if wp.could_be_locked {
+            match self.item_locked_by_module(
+                &self.facts.wiki.module_locks,
+                "WikiPage",
+                wp.id,
+                user,
+                deep_check_if_needed,
+            ) {
+                crate::module_lock::ModuleLockOutcome::Locked(module) => {
+                    return WikiPageLockInfo::Module {
+                        asset_string: format!("wiki_page_{}", wp.id),
+                        module,
+                    };
+                }
+                crate::module_lock::ModuleLockOutcome::NeedsEvaluation => {
+                    return WikiPageLockInfo::NeedsEvaluation;
+                }
+                crate::module_lock::ModuleLockOutcome::Unlocked => {}
+            }
+        }
+        if !paces {
+            if let Some(l) = lock_at.filter(|t| *t < self.now()) {
+                return WikiPageLockInfo::LockAt {
+                    asset_string: date_asset_string(),
+                    lock_at: l,
+                };
+            }
+        }
+        WikiPageLockInfo::Unlocked
+    }
+
     /// `WikiPage#low_level_locked_for?(user, check_policies:)`
     pub fn wiki_page_locked_for(
         &self,
@@ -445,20 +524,10 @@ impl<'a> Policy<'a> {
         user: Option<UserId>,
         check_policies: bool,
     ) -> bool {
-        if check_policies && self.grants(self.wiki(wp.wiki_id), user, "view_unpublished_items") {
-            return false;
-        }
-        let (unlock_at, lock_at, paces) = self.wiki_page_effective_dates(wp, user);
-        if !paces && unlock_at.is_some_and(|t| t > self.now()) {
-            return true;
-        }
-        if wp.could_be_locked && self.wiki_page_locked_by_module(wp, user) {
-            return true;
-        }
-        if !paces && lock_at.is_some_and(|t| t < self.now()) {
-            return true;
-        }
-        false
+        !matches!(
+            self.wiki_page_lock_info(wp, user, check_policies, false),
+            WikiPageLockInfo::Unlocked
+        )
     }
 
     /// Computes effective `(unlock_at, lock_at, course_paces_enabled)` for a WikiPage.
@@ -585,28 +654,17 @@ impl<'a> Policy<'a> {
         matched
     }
 
-    fn wiki_page_locked_by_module(&self, wp: &WikiPage, user: Option<UserId>) -> bool {
-        let Some(tags) = self.facts.wiki.page_module_tags.get(&wp.id) else {
-            return false;
-        };
-        if tags.is_empty() {
-            return false;
-        }
-        // If user has read_as_admin on the course, modules are never locked for them
-        if let WikiContext::Course(cid) = wp.context {
-            if self.grants(&self.facts.courses[&cid], user, "read_as_admin") {
-                return false;
-            }
-        }
-        tags.iter().all(|t| {
-            if t.workflow_state != "active" {
-                return true;
-            }
-            if t.unlock_at.is_some_and(|u| u > self.now()) {
-                return true;
-            }
-            false
-        })
+    pub fn wiki_page_locked_by_module(&self, wp: &WikiPage, user: Option<UserId>) -> bool {
+        matches!(
+            self.item_locked_by_module(
+                &self.facts.wiki.module_locks,
+                "WikiPage",
+                wp.id,
+                user,
+                false,
+            ),
+            crate::module_lock::ModuleLockOutcome::Locked(_)
+        )
     }
 }
 
@@ -672,17 +730,6 @@ struct OverrideRow {
     lock_at: Option<NaiveDateTime>,
     lock_at_overridden: Option<bool>,
     unassign_item: bool,
-}
-
-#[derive(FromRow)]
-struct ModuleLockRow {
-    content_id: i64,
-    module_id: i64,
-    workflow_state: String,
-    unlock_at: Option<NaiveDateTime>,
-    prerequisites: Option<String>,
-    require_sequential_progress: Option<bool>,
-    completion_requirements: Option<String>,
 }
 
 /// Loads `Facts` with `group_facts` and `wiki` facts populated for `scope`.
@@ -919,37 +966,12 @@ pub async fn load_wiki(pool: &PgPool, scope: &WikiScope) -> Result<Facts, sqlx::
     }
 
     if !lockable_page_ids.is_empty() {
-        let mrows: Vec<ModuleLockRow> = sqlx::query_as(
-            "SELECT ct.content_id, cm.id AS module_id, cm.workflow_state, cm.unlock_at,
-                    cm.prerequisites, cm.require_sequential_progress, cm.completion_requirements
-             FROM public.content_tags ct
-             JOIN public.context_modules cm ON cm.id = ct.context_module_id
-             WHERE ct.content_type = 'WikiPage'
-               AND ct.content_id = ANY($1)
-               AND ct.tag_type = 'context_module'
-               AND ct.workflow_state <> 'deleted'
-               AND cm.workflow_state <> 'deleted'",
-        )
-        .bind(&lockable_page_ids)
-        .fetch_all(pool)
-        .await?;
-        for r in mrows {
-            let non_empty = |s: &Option<String>| {
-                s.as_deref()
-                    .is_some_and(|v| !v.trim().is_empty() && v.trim() != "--- []")
-            };
-            wf.page_module_tags
-                .entry(r.content_id)
-                .or_default()
-                .push(PageModuleLock {
-                    module_id: r.module_id,
-                    workflow_state: r.workflow_state,
-                    unlock_at: r.unlock_at,
-                    has_prerequisites: non_empty(&r.prerequisites),
-                    require_sequential_progress: r.require_sequential_progress.unwrap_or(false),
-                    has_completion_requirements: non_empty(&r.completion_requirements),
-                });
-        }
+        let lock_items: Vec<(&str, i64)> = lockable_page_ids
+            .iter()
+            .map(|&id| ("WikiPage", id))
+            .collect();
+        wf.module_locks =
+            crate::module_lock::load_module_locks(pool, &lock_items, &scope.users).await?;
     }
 
     facts.wiki = wf;

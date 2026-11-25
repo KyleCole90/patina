@@ -215,6 +215,7 @@ pub(crate) async fn index(
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: permanent_links,
         has_brand_overrides: has_brand,
+        deep_check_if_needed: false,
         rewritten_body: None,
     };
 
@@ -1977,7 +1978,17 @@ async fn render_single_page(
     if ctx.conditional_release() && page.assignment_id.is_some() {
         return Err(Fallback("wiki_page assignment_json"));
     }
-    if !db::pages_with_module_tags(pool, &[page.id]).await?.is_empty() {
+    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
+    let page_is_locked = perm
+        .ask(|p| {
+            p.facts
+                .wiki
+                .wiki_pages
+                .get(&page.id)
+                .is_some_and(|wp| p.wiki_page_locked_for(wp, me, true))
+        })
+        .await?;
+    if !page_is_locked && !db::pages_with_module_tags(pool, &[page.id]).await?.is_empty() {
         return Err(Fallback("context_module_action read"));
     }
     if use_block_editor && perm.horizon_block_content_editor(ctx).await? {
@@ -2024,7 +2035,6 @@ async fn render_single_page(
         )
         .await?;
     let no_verifiers = call.params.has("no_verifiers") && call.params.boolean("no_verifiers");
-    let me = call.ctx.login.as_ref().map(|l| UserId(l.user.id));
     let is_file_admin = perm
         .ask(|p| match ctx {
             PageContext::Course(c) => {
@@ -2036,7 +2046,7 @@ async fn render_single_page(
             PageContext::Group(_) => false,
         })
         .await?;
-    let rewritten_body = if !(bce_enabled && be.is_some()) && !(be_flag && be.is_some()) {
+    let rewritten_body = if !page_is_locked && !(bce_enabled && be.is_some()) && !(be_flag && be.is_some()) {
         Some(
             super::json::resolve_api_user_content(
                 pool,
@@ -2062,6 +2072,7 @@ async fn render_single_page(
         block_content_editor_enabled: bce_enabled,
         permanent_page_links: permanent_links,
         has_brand_overrides: has_brand,
+        deep_check_if_needed: false,
         rewritten_body,
     };
     let body = perm

@@ -95,4 +95,47 @@ g1.wiki_pages.create!(title: "G1 Active", body: "body", workflow_state: "active"
 g1.wiki_pages.create!(title: "G1 Unpublished", body: "body", workflow_state: "unpublished")
 g2.wiki_pages.create!(title: "G2 Active", body: "body", workflow_state: "active")
 
+# Module progression locks in c1 (prerequisites, sequential progress, unpublished, unlock_at)
+u_student_done = User.create!(name: "Student Done")
+c1.enroll_student(u_student_done, enrollment_state: "active")
+
+m_prereq = c1.context_modules.create!(name: "Prereq Module", workflow_state: "active")
+p_prereq = c1.wiki_pages.create!(title: "Prereq Page", body: "body", workflow_state: "active", editing_roles: "teachers,students")
+t_prereq = m_prereq.add_item(type: "wiki_page", id: p_prereq.id)
+m_prereq.completion_requirements = { t_prereq.id => { type: "must_mark_done" } }
+m_prereq.save!
+
+m_dep = c1.context_modules.create!(name: "Dependent Module", workflow_state: "active")
+m_dep.prerequisites = "module_#{m_prereq.id}"
+m_dep.save!
+p_dep = c1.wiki_pages.create!(title: "Dependent Page", body: "body", workflow_state: "active", editing_roles: "teachers,students")
+m_dep.add_item(type: "wiki_page", id: p_dep.id)
+
+m_seq = c1.context_modules.create!(name: "Sequential Module", workflow_state: "active", require_sequential_progress: true)
+p_seq1 = c1.wiki_pages.create!(title: "Seq Page 1", body: "body", workflow_state: "active", editing_roles: "teachers,students")
+p_seq2 = c1.wiki_pages.create!(title: "Seq Page 2", body: "body", workflow_state: "active", editing_roles: "teachers,students")
+t_seq1 = m_seq.add_item(type: "wiki_page", id: p_seq1.id)
+m_seq.add_item(type: "wiki_page", id: p_seq2.id)
+m_seq.completion_requirements = { t_seq1.id => { type: "must_mark_done" } }
+m_seq.save!
+
+m_unpub = c1.context_modules.create!(name: "Unpub Module", workflow_state: "unpublished")
+p_unpub_mod = c1.wiki_pages.create!(title: "Unpub Mod Page", body: "body", workflow_state: "active", editing_roles: "teachers,students")
+m_unpub.add_item(type: "wiki_page", id: p_unpub_mod.id)
+
+m_future = c1.context_modules.create!(name: "Future Module", workflow_state: "active", unlock_at: 2.days.from_now)
+p_future_mod = c1.wiki_pages.create!(title: "Future Mod Page", body: "body", workflow_state: "active", editing_roles: "teachers,students")
+m_future.add_item(type: "wiki_page", id: p_future_mod.id)
+
+# Evaluate progressions: u_student has nothing done, u_student_done completed m_prereq & t_seq1
+m_prereq.evaluate_for(u_student)
+m_dep.evaluate_for(u_student)
+m_seq.evaluate_for(u_student)
+
+m_prereq.update_for(u_student_done, :done, t_prereq)
+m_prereq.evaluate_for(u_student_done)
+m_dep.evaluate_for(u_student_done)
+m_seq.update_for(u_student_done, :done, t_seq1)
+m_seq.evaluate_for(u_student_done)
+
 puts "Built wiki policy world: #{Wiki.count} wikis, #{WikiPage.count} wiki_pages, #{User.count} users"
