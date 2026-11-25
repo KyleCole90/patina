@@ -10,8 +10,8 @@ use axum::http::HeaderMap;
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as YamlValue};
 use canvas_db::quizzes_store::{
-    self as qdb, QuizAssignmentMeta, QuizGroupRow, QuizOverrideRow, QuizQuestionRow, QuizRow,
-    QuizSubmissionRow,
+    self as qdb, GradingPeriodRow, NewQuizFullRow, QuizAssignmentMeta, QuizGroupRow,
+    QuizOverrideRow, QuizQuestionRow, QuizRow, QuizSubmissionRow,
 };
 use canvas_db::serializer_rows::Course;
 use canvas_db::feature_flags::ContextRef;
@@ -19,7 +19,7 @@ use canvas_flags::{Env, Target};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::locked_for::{LockInfo, locked_json};
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Number, Value, json};
 
 use super::super::courses::{Perm, strip_json};
@@ -156,7 +156,8 @@ pub async fn quizzes_tab_enabled(
     let can_manage = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
-            p.grants(c, me.map(UserId), "manage_content")
+            p.grants(c, me.map(UserId), "manage")
+                || p.grants(c, me.map(UserId), "manage_course_content_edit")
                 || p.grants(c, me.map(UserId), "read_as_admin")
         })
         .await?;
@@ -293,6 +294,10 @@ pub struct CoursePerms {
     pub user_is_observer: bool,
     pub has_limited_section_visibility: bool,
     pub visible_section_ids: Vec<i64>,
+    pub observer_loaded: bool,
+    pub observed_student_ids: Vec<i64>,
+    pub observed_active_student_ids: Vec<i64>,
+    pub observed_student_sections: HashMap<i64, Vec<i64>>,
 }
 
 impl CoursePerms {
@@ -305,6 +310,40 @@ impl CoursePerms {
     pub fn is_teacher_or_admin_for_da(&self) -> bool {
         self.read_as_admin || self.manage_grades || self.may_manage_assignments()
     }
+}
+
+/// Populate observer-specific student & section lists on `CoursePerms` when
+/// the viewer is an observer (no-op for non-observers).
+pub async fn load_observer_context(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    me: Option<i64>,
+    cp: &mut CoursePerms,
+) -> Result<(), Fallback> {
+    if !cp.user_is_observer {
+        return Ok(());
+    }
+    let Some(uid) = me else {
+        cp.observer_loaded = true;
+        return Ok(());
+    };
+    let obs_ids = qdb::observed_student_ids_for_observer(pool, course_id, uid).await?;
+    let active_ids = qdb::observed_active_student_ids_for_observer(pool, course_id, uid).await?;
+    let mut all_uids = obs_ids.clone();
+    for &id in &active_ids {
+        if !all_uids.contains(&id) {
+            all_uids.push(id);
+        }
+    }
+    if !all_uids.contains(&uid) {
+        all_uids.push(uid);
+    }
+    let sec_map = qdb::user_student_section_ids_multi(pool, course_id, &all_uids).await?;
+    cp.observed_student_ids = obs_ids;
+    cp.observed_active_student_ids = active_ids;
+    cp.observed_student_sections = sec_map;
+    cp.observer_loaded = true;
+    Ok(())
 }
 
 pub async fn eval_course_perms(
@@ -337,6 +376,10 @@ pub async fn eval_course_perms(
                 user_is_observer: false,
                 has_limited_section_visibility: false,
                 visible_section_ids: Vec::new(),
+                observer_loaded: false,
+                observed_student_ids: Vec::new(),
+                observed_active_student_ids: Vec::new(),
+                observed_student_sections: HashMap::new(),
             };
 
             if let Some(uid) = u {
@@ -384,6 +427,61 @@ pub async fn eval_course_perms(
     Ok(cp)
 }
 
+/// Helper: check if `overrides` grant visibility to a specific student user `uid`
+/// with student section IDs `secs`.
+pub fn overrides_grant_visibility_to_user(
+    uid: i64,
+    overrides: &[&QuizOverrideRow],
+    override_students: &HashMap<i64, Vec<i64>>,
+    secs: &[i64],
+) -> Result<bool, Fallback> {
+    let mut unassigned_section = false;
+    let mut unassigned_adhoc = false;
+    let mut matched_section = false;
+    let mut matched_adhoc = false;
+    let mut matched_course = false;
+    for o in overrides {
+        match o.set_type.as_str() {
+            "Course" => {
+                if !o.unassign_item {
+                    matched_course = true;
+                }
+            }
+            "CourseSection" => {
+                if let Some(sid) = o.set_id {
+                    if secs.contains(&sid) {
+                        if o.unassign_item {
+                            unassigned_section = true;
+                        } else {
+                            matched_section = true;
+                        }
+                    }
+                }
+            }
+            "ADHOC" => {
+                if override_students
+                    .get(&o.id)
+                    .is_some_and(|uids| uids.contains(&uid))
+                {
+                    if o.unassign_item {
+                        unassigned_adhoc = true;
+                    } else {
+                        matched_adhoc = true;
+                    }
+                }
+            }
+            "Group" | "GroupCategory" => {
+                return Err(Fallback("quiz group override visibility"));
+            }
+            "Noop" => {}
+            _ => {}
+        }
+    }
+    Ok(matched_course
+        || (matched_section && !unassigned_section)
+        || (matched_adhoc && !unassigned_adhoc))
+}
+
 /// Evaluate `Quizzes::Quiz#visible_to_user?(user)` for a single quiz.
 pub fn quiz_visible_to_user(
     quiz: &QuizRow,
@@ -399,11 +497,6 @@ pub fn quiz_visible_to_user(
     if overrides.iter().any(|o| o.context_module_id.is_some()) {
         return Err(Fallback("quiz module overrides visibility"));
     }
-    if cp.user_is_observer {
-        if quiz.only_visible_to_overrides || !overrides.is_empty() {
-            return Err(Fallback("observer differentiated quiz visibility"));
-        }
-    }
     if !quiz.only_visible_to_overrides {
         return Ok(true);
     }
@@ -413,34 +506,80 @@ pub fn quiz_visible_to_user(
     if !quiz.is_published() {
         return Ok(false);
     }
-    for o in overrides {
-        if o.unassign_item {
-            continue;
+    if cp.user_is_observer {
+        if !cp.observer_loaded {
+            return Err(Fallback("observer differentiated quiz visibility"));
         }
-        match o.set_type.as_str() {
-            "Course" => return Ok(true),
-            "CourseSection" => {
-                if let Some(sid) = o.set_id {
-                    if student_section_ids.contains(&sid) {
-                        return Ok(true);
-                    }
-                }
-            }
-            "ADHOC" => {
-                if override_students
-                    .get(&o.id)
-                    .is_some_and(|uids| uids.contains(&uid))
-                {
-                    return Ok(true);
-                }
-            }
-            "Group" | "GroupCategory" | "Noop" => {
-                return Err(Fallback("quiz group override visibility"));
-            }
-            _ => {}
+        // Observer following no students -> DifferentiableAssignment.filter does not filter.
+        if cp.observed_student_ids.is_empty() {
+            return Ok(true);
         }
+        // Observer following students -> visible if visible to observer OR any observed student.
+        if overrides_grant_visibility_to_user(uid, overrides, override_students, student_section_ids)? {
+            return Ok(true);
+        }
+        for &obs_stu in &cp.observed_student_ids {
+            let secs = cp
+                .observed_student_sections
+                .get(&obs_stu)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if overrides_grant_visibility_to_user(obs_stu, overrides, override_students, secs)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
     }
-    Ok(false)
+    overrides_grant_visibility_to_user(uid, overrides, override_students, student_section_ids)
+}
+
+/// Evaluate `Assignment#visible_to_user?(user)` for a New Quiz assignment.
+pub fn new_quiz_visible_to_user(
+    asg: &NewQuizFullRow,
+    cp: &CoursePerms,
+    me: Option<i64>,
+    overrides: &[&QuizOverrideRow],
+    override_students: &HashMap<i64, Vec<i64>>,
+    student_section_ids: &[i64],
+) -> Result<bool, Fallback> {
+    if cp.is_teacher_or_admin_for_da() {
+        return Ok(true);
+    }
+    if overrides.iter().any(|o| o.context_module_id.is_some()) {
+        return Err(Fallback("new quiz module overrides visibility"));
+    }
+    if !asg.only_visible_to_overrides {
+        return Ok(true);
+    }
+    let Some(uid) = me else {
+        return Ok(false);
+    };
+    if asg.workflow_state != "published" {
+        return Ok(false);
+    }
+    if cp.user_is_observer {
+        if !cp.observer_loaded {
+            return Err(Fallback("observer differentiated quiz visibility"));
+        }
+        if cp.observed_student_ids.is_empty() {
+            return Ok(true);
+        }
+        if overrides_grant_visibility_to_user(uid, overrides, override_students, student_section_ids)? {
+            return Ok(true);
+        }
+        for &obs_stu in &cp.observed_student_ids {
+            let secs = cp
+                .observed_student_sections
+                .get(&obs_stu)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if overrides_grant_visibility_to_user(obs_stu, overrides, override_students, secs)? {
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+    overrides_grant_visibility_to_user(uid, overrides, override_students, student_section_ids)
 }
 
 /// Exact port of `Quizzes::Quiz#set_policy` (`app/models/quizzes/quiz.rb:1135-1189`).
@@ -498,6 +637,40 @@ impl QuizRights {
     }
 }
 
+fn trunc_seconds(dt: NaiveDateTime) -> NaiveDateTime {
+    dt.with_second(0).and_then(|d| d.with_nanosecond(0)).unwrap_or(dt)
+}
+
+pub fn grading_period_is_closed(gp: &GradingPeriodRow, now: NaiveDateTime) -> bool {
+    let close = gp.close_date.unwrap_or(gp.end_date);
+    now > close
+}
+
+pub fn grading_period_in_date_range(gp: &GradingPeriodRow, date: NaiveDateTime) -> bool {
+    let d = trunc_seconds(date);
+    trunc_seconds(gp.start_date) < d && d <= trunc_seconds(gp.end_date)
+}
+
+/// Exact port of `GradingPeriodHelper.date_in_closed_grading_period?(date, periods)`.
+pub fn date_in_closed_grading_period(
+    date: Option<NaiveDateTime>,
+    periods: &[GradingPeriodRow],
+    now: NaiveDateTime,
+) -> bool {
+    if periods.is_empty() {
+        return false;
+    }
+    match date {
+        None => periods
+            .iter()
+            .max_by_key(|p| p.end_date)
+            .is_some_and(|p| grading_period_is_closed(p, now)),
+        Some(d) => periods
+            .iter()
+            .any(|p| grading_period_in_date_range(p, d) && grading_period_is_closed(p, now)),
+    }
+}
+
 pub async fn eval_quiz_rights(
     pool: &canvas_db::PgPool,
     _course: &Course,
@@ -520,18 +693,6 @@ pub async fn eval_quiz_rights(
 
     let delete = if cp.manage_assignments_delete {
         if cp.account_membership_allows || !course_has_grading_periods {
-            true
-        } else if quiz.due_at.is_none()
-            && !qdb::quiz_has_active_overrides(pool, quiz.id, quiz.assignment_id).await?
-        {
-            true
-        } else if !qdb::course_has_closed_grading_periods(
-            pool,
-            _course.id,
-            chrono::Utc::now().naive_utc(),
-        )
-        .await?
-        {
             true
         } else {
             // Closed grading period check needed for non-admin with closed grading periods
@@ -690,19 +851,71 @@ pub fn resolve_dates_visible_to(
     if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
         return Err(Fallback("dates_hash_visible_to with module overrides"));
     }
-    if all_ovs
-        .iter()
-        .any(|o| !matches!(o.set_type.as_str(), "CourseSection" | "ADHOC" | "Course"))
+
+    let is_admin = include_all_dates
+        || me.is_none()
+        || cp.user_has_been_admin
+        || (!cp.user_has_been_student && !cp.user_is_observer);
+
+    if !is_admin
+        && all_ovs
+            .iter()
+            .any(|o| !matches!(o.set_type.as_str(), "CourseSection" | "ADHOC" | "Course" | "Noop"))
     {
         return Err(Fallback("dates_hash_visible_to with group/noop overrides"));
     }
-    if cp.user_is_observer && !cp.user_has_been_admin && !all_ovs.is_empty() {
-        return Err(Fallback("dates_hash_visible_to for observer with overrides"));
+
+    // Observer with active observed students (not admin): union of each observed student's dates.
+    if !include_all_dates && cp.user_is_observer && !cp.user_has_been_admin {
+        if !cp.observer_loaded {
+            if !all_ovs.is_empty() {
+                return Err(Fallback("dates_hash_visible_to for observer with overrides"));
+            }
+        } else if !cp.observed_active_student_ids.is_empty() {
+            let mut combined: Vec<ResolvedDate> = Vec::new();
+            let mut seen_ids: HashSet<Option<i64>> = HashSet::new();
+            for &stu_id in &cp.observed_active_student_ids {
+                let secs = cp
+                    .observed_student_sections
+                    .get(&stu_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut stu_cp = CoursePerms {
+                    user_has_been_student: true,
+                    user_is_student: true,
+                    ..CoursePerms::default()
+                };
+                stu_cp.observer_loaded = true;
+                let dates = resolve_dates_visible_to(
+                    base,
+                    all_ovs,
+                    override_students,
+                    &stu_cp,
+                    Some(stu_id),
+                    secs,
+                    active_sections_count,
+                    false,
+                )?;
+                for d in dates {
+                    let key = if d.base { None } else { d.id };
+                    if seen_ids.insert(key) {
+                        combined.push(d);
+                    }
+                }
+            }
+            combined.sort_by(|a, b| match (a.due_at, b.due_at) {
+                (Some(da), Some(db)) => da.cmp(&db),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            });
+            return Ok(combined);
+        }
     }
 
     let selected_ovs: Vec<&QuizOverrideRow> = if include_all_dates || cp.user_has_been_admin || me.is_none() {
         all_ovs.to_vec()
-    } else if cp.user_has_been_student {
+    } else if cp.user_has_been_student || cp.user_is_observer {
         let uid = me.unwrap();
         let mut matched = Vec::new();
         for &o in all_ovs {
@@ -726,10 +939,6 @@ pub fn resolve_dates_visible_to(
         all_ovs.to_vec()
     };
 
-    let is_admin = include_all_dates
-        || me.is_none()
-        || cp.user_has_been_admin
-        || (!cp.user_has_been_student && !cp.user_is_observer);
     let include_base = !base.only_visible_to_overrides && (selected_ovs.is_empty() || is_admin);
 
     let mut result: Vec<ResolvedDate> = Vec::new();
@@ -1003,7 +1212,22 @@ pub async fn serialize_quiz_json_parts(
                 missing_permission: None,
             })
         } else if in_module && !cp.read_as_admin {
-            return Err(Fallback("quiz locked_for module check"));
+            if qdb::quiz_modules_have_locks(pool, course.id, quiz.id, now).await? {
+                return Err(Fallback("quiz locked_for module check"));
+            }
+            if !cp.course_is_public && !cp.participate_as_student && !cp.user_is_observer {
+                Some(LockInfo {
+                    asset_string: format!("quizzes:quiz_{}", quiz.id),
+                    unlock_at: None,
+                    lock_at: None,
+                    can_view: None,
+                    context_module: None,
+                    manually_locked: None,
+                    missing_permission: Some("participate_as_student".to_string()),
+                })
+            } else {
+                None
+            }
         } else if !cp.course_is_public && !cp.participate_as_student && !cp.user_is_observer {
             Some(LockInfo {
                 asset_string: format!("quizzes:quiz_{}", quiz.id),
@@ -1705,4 +1929,162 @@ pub fn group_overrides_by_quiz(
         }
     }
     map
+}
+
+// ============================================================================
+// Historical `Quizzes::QuizSubmission` attempt reconstruction (`versions` YAML)
+// ============================================================================
+
+fn yaml_opt_i32(v: Option<&YamlValue>) -> Option<i32> {
+    match v? {
+        YamlValue::Int(i) => i32::try_from(*i).ok(),
+        YamlValue::Str(s) => s.trim().parse::<i32>().ok(),
+        _ => None,
+    }
+}
+
+fn yaml_opt_i64(v: Option<&YamlValue>) -> Option<i64> {
+    match v? {
+        YamlValue::Int(i) => Some(*i),
+        YamlValue::Str(s) => s.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn yaml_opt_f64(v: Option<&YamlValue>) -> Option<f64> {
+    match v? {
+        YamlValue::Float(f) => Some(*f),
+        YamlValue::Int(i) => Some(*i as f64),
+        YamlValue::BigDecimal(s) => yaml::parse_bigdecimal(s).ok(),
+        YamlValue::Str(s) => s.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+fn yaml_opt_bool(v: Option<&YamlValue>) -> Option<bool> {
+    match v? {
+        YamlValue::Bool(b) => Some(*b),
+        _ => None,
+    }
+}
+
+fn yaml_opt_str(v: Option<&YamlValue>) -> Option<String> {
+    match v? {
+        YamlValue::Str(s) | YamlValue::Symbol(s) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+fn yaml_opt_dt(v: Option<&YamlValue>) -> Option<NaiveDateTime> {
+    match v? {
+        YamlValue::Time(t) | YamlValue::DateTime(t) => chrono::NaiveDate::from_ymd_opt(
+            t.year as i32,
+            t.month as u32,
+            t.day as u32,
+        )
+        .and_then(|d| d.and_hms_opt(t.hour as u32, t.min as u32, t.sec as u32)),
+        YamlValue::Str(s) => parse_iso8601_utc(s),
+        _ => None,
+    }
+}
+
+fn yaml_opt_encoded(v: Option<&YamlValue>) -> Option<String> {
+    match v? {
+        YamlValue::Nil => None,
+        YamlValue::Str(s) => Some(s.clone()),
+        other => Some(yaml::encode(other)),
+    }
+}
+
+/// Parse a `versions.yaml` snapshot of a `Quizzes::QuizSubmission` into a `QuizSubmissionRow`.
+fn parse_version_quiz_submission(
+    base: &QuizSubmissionRow,
+    raw_yaml: &str,
+) -> Option<QuizSubmissionRow> {
+    let y = yaml::decode(raw_yaml).ok()?;
+    let mut qs = base.clone();
+    qs.attempt = yaml_opt_i32(y.get("attempt")).or(qs.attempt);
+    qs.quiz_version = yaml_opt_i32(y.get("quiz_version")).or(qs.quiz_version);
+    qs.user_id = yaml_opt_i64(y.get("user_id")).or(qs.user_id);
+    qs.submission_id = yaml_opt_i64(y.get("submission_id")).or(qs.submission_id);
+    qs.score = yaml_opt_f64(y.get("score"));
+    qs.kept_score = yaml_opt_f64(y.get("kept_score"));
+    qs.fudge_points = yaml_opt_f64(y.get("fudge_points"));
+    qs.quiz_points_possible = yaml_opt_f64(y.get("quiz_points_possible")).or(qs.quiz_points_possible);
+    qs.score_before_regrade = yaml_opt_f64(y.get("score_before_regrade"));
+    qs.started_at = yaml_opt_dt(y.get("started_at"));
+    qs.end_at = yaml_opt_dt(y.get("end_at"));
+    qs.finished_at = yaml_opt_dt(y.get("finished_at"));
+    if let Some(ws) = yaml_opt_str(y.get("workflow_state")) {
+        qs.workflow_state = ws;
+    }
+    qs.extra_attempts = yaml_opt_i32(y.get("extra_attempts")).or(qs.extra_attempts);
+    qs.extra_time = yaml_opt_i32(y.get("extra_time")).or(qs.extra_time);
+    qs.manually_unlocked = yaml_opt_bool(y.get("manually_unlocked"));
+    qs.manually_scored = yaml_opt_bool(y.get("manually_scored"));
+    qs.has_seen_results = yaml_opt_bool(y.get("has_seen_results"));
+    qs.was_preview = yaml_opt_bool(y.get("was_preview"));
+    if let Some(tok) = yaml_opt_str(y.get("validation_token")) {
+        qs.validation_token = Some(tok);
+    }
+    if y.get("quiz_data").is_some() {
+        qs.quiz_data = yaml_opt_encoded(y.get("quiz_data"));
+    }
+    if y.get("submission_data").is_some() {
+        qs.submission_data = yaml_opt_encoded(y.get("submission_data"));
+    }
+    if let Some(ca) = yaml_opt_dt(y.get("created_at")) {
+        qs.created_at = ca;
+    }
+    if let Some(ua) = yaml_opt_dt(y.get("updated_at")) {
+        qs.updated_at = ua;
+    }
+    Some(qs)
+}
+
+/// Port of `Quizzes::QuizSubmissionHistory#version_models` (`submitted_attempts`).
+/// Returns `(version_number, QuizSubmissionRow)` for the latest version of each attempt,
+/// ordered by attempt ascending.
+pub async fn load_submitted_attempts(
+    pool: &canvas_db::PgPool,
+    current: &QuizSubmissionRow,
+) -> Result<Vec<(i64, QuizSubmissionRow)>, Fallback> {
+    let rows = qdb::list_quiz_submission_versions(pool, current.id).await?;
+    let mut by_attempt: std::collections::BTreeMap<i32, (i64, QuizSubmissionRow)> =
+        std::collections::BTreeMap::new();
+    for (num, raw_yaml_opt) in rows {
+        let Some(raw_yaml) = raw_yaml_opt.as_deref() else {
+            continue;
+        };
+        let Some(model) = parse_version_quiz_submission(current, raw_yaml) else {
+            continue;
+        };
+        let Some(att) = model.attempt else {
+            continue;
+        };
+        let chosen = if current.attempt == Some(att) {
+            current.clone()
+        } else {
+            model
+        };
+        by_attempt.insert(att, (i64::from(num), chosen));
+    }
+    Ok(by_attempt.into_values().collect())
+}
+
+/// Port of `Quizzes::QuizSubmission#model_for_attempt(attempt)`.
+/// Returns `Ok(Some((version_number, row)))` if found, `Ok(None)` if no such attempt exists.
+pub async fn load_quiz_submission_for_attempt(
+    pool: &canvas_db::PgPool,
+    current: &QuizSubmissionRow,
+    attempt: i32,
+) -> Result<Option<(i64, QuizSubmissionRow)>, Fallback> {
+    if current.attempt == Some(attempt) {
+        let ver = qdb::version_number(pool, "Quizzes::QuizSubmission", current.id).await?;
+        return Ok(Some((ver, current.clone())));
+    }
+    let attempts = load_submitted_attempts(pool, current).await?;
+    Ok(attempts
+        .into_iter()
+        .find(|(_, qs)| qs.attempt == Some(attempt)))
 }

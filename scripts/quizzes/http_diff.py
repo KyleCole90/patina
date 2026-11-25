@@ -6,7 +6,7 @@ import datetime, json, re, sys, urllib.error, urllib.request
 rails, rust = sys.argv[1], sys.argv[2]
 fx = json.load(sys.stdin if sys.argv[3] == "-" else open(sys.argv[3]))
 
-NOW = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+NOW = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
 HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate", "location"]
 
 
@@ -48,7 +48,7 @@ def norm_json(val, strip_ids=False):
     if isinstance(val, dict):
         out = {}
         for k, v in val.items():
-            if strip_ids and k in ("id", "quiz_id", "quiz_submission_id", "course_id", "assessment_question_id", "asset_string", "created_at", "updated_at", "url", "progress_url", "html_url", "mobile_url", "preview_url", "speed_grader_url", "message_students_url", "quiz_reports_url", "quiz_statistics_url", "quiz_submission_versions_html_url", "validation_token", "client_timestamp", "end_at", "started_at", "time_left"):
+            if strip_ids and k in ("id", "quiz_id", "quiz_submission_id", "course_id", "assignment_id", "assignment_group_id", "assessment_question_id", "asset_string", "created_at", "updated_at", "published_at", "url", "progress_url", "html_url", "mobile_url", "preview_url", "speed_grader_url", "message_students_url", "quiz_reports_url", "quiz_statistics_url", "quiz_submission_versions_html_url", "validation_token", "client_timestamp", "end_at", "started_at", "time_left", "hard_time_left"):
                 out[k] = "<NORM>"
             elif strip_ids and k == "quiz_submission_questions" and isinstance(v, list):
                 # Rails queries `quiz_questions.where(id: answers.keys)` without ORDER BY.
@@ -150,6 +150,7 @@ read_specs = [
     ("questions_show_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/questions/{qmc}"),
     ("questions_show_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/questions/{qmc}"),
     ("submissions_index_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/submissions"),
+    ("submissions_index_teacher_inc_user_sub", tp, f"/api/v1/courses/{c}/quizzes/{qp}/submissions?include[]=user&include[]=submission"),
     ("submissions_index_student1", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submissions"),
     ("submission_self_student1", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submission"),
     ("submission_show_own_student1", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs1}"),
@@ -167,6 +168,8 @@ read_specs = [
     ("statistics_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/statistics"),
     ("outstanding_index_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/outstanding_quiz_submissions"),
     ("outstanding_index_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/outstanding_quiz_submissions"),
+    ("submission_users_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/submission_users"),
+    ("submission_users_teacher_inc_qs", tp, f"/api/v1/courses/{c}/quizzes/{qp}/submission_users?include[]=quiz_submissions"),
     ("submission_users_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/submission_users"),
 ]
 
@@ -176,6 +179,23 @@ failed = []
 for label, who, path in read_specs:
     ra = send(rails, "GET", path, pseudonym=who)
     rb = send(rust, "GET", path, pseudonym=who)
+    probs = compare_resp(label, ra, rb)
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+# Section-limited TA (section A) against student2 (section B): Rust must
+# answer exactly as Rails does, which scopes by section.
+tap = fx["ta_limited_p"]
+for label, method, path, body in [
+    ("SEC section TA student2 submission", "GET", f"/api/v1/courses/{c}/quizzes/{qp}/submissions/{qs2}", None),
+    ("SEC section TA submissions index", "GET", f"/api/v1/courses/{c}/quizzes/{qp}/submissions", None),
+    ("SEC section TA student2 extension", "POST", f"/api/v1/courses/{c}/quizzes/{qp}/extensions",
+     {"quiz_extensions": [{"user_id": fx["student2_id"], "extra_attempts": 1}]}),
+]:
+    ra = send(rails, method, path, pseudonym=tap, json_body=body)
+    rb = send(rust, method, path, pseudonym=tap, json_body=body)
     probs = compare_resp(label, ra, rb)
     if probs:
         failed.append((label, probs))
@@ -215,6 +235,15 @@ if sq2[0] != 200 or leaks:
 else:
     passed += 1
 
+# Verify evil return_to values are NEVER reflected in quizzes#edit HTML!
+for bad_rt in ("/%5Cevil.host", "javascript:alert(1)", "https://evil.example/x"):
+    r_edit = send(rust, "GET", f"/courses/{c}/quizzes/{qd}/edit?return_to={bad_rt}", pseudonym=tp, accept="text/html")
+    body_edit = r_edit[2].decode("utf-8", errors="replace")
+    if r_edit[0] != 200 or "evil.host" in body_edit or "javascript:alert" in body_edit or "evil.example" in body_edit:
+        failed.append((f"SEC quizzes#edit reject return_to={bad_rt}", [f"status={r_edit[0]} reflected bad return_to"]))
+    else:
+        passed += 1
+
 # 3. HTML page parity: quizzes#index, quizzes#show, quizzes#submission_versions
 html_specs = [
     ("html_quizzes_index_teacher", tp, f"/courses/{c}/quizzes", [b"ENV = ", b"QUIZZES", b"quizzes_index", b"with_item_groups"]),
@@ -228,6 +257,9 @@ html_specs = [
     ("html_submission_versions_student2", s2p, f"/courses/{c}/quizzes/{qp}/submission_versions", [b"Attempt History"]),
     ("html_submission_versions_teacher", tp, f"/courses/{c}/quizzes/{qp}/submission_versions", [b"Attempt History"]),
     ("html_quizzes_edit_draft_teacher", tp, f"/courses/{c}/quizzes/{qd}/edit", [b"ENV = ", b"quiz_form", b"Draft Unpublished Quiz", b"ASSIGNMENT_OVERRIDES"]),
+    ("html_quizzes_edit_return_to_valid", tp, f"/courses/{c}/quizzes/{qd}/edit?return_to=/courses/{c}/quizzes", [b"ENV = ", b"quiz_form"]),
+    ("html_quizzes_edit_return_to_evil_backslash", tp, f"/courses/{c}/quizzes/{qd}/edit?return_to=/%5Cevil.host", [b"ENV = ", b"quiz_form"]),
+    ("html_quizzes_edit_return_to_evil_js", tp, f"/courses/{c}/quizzes/{qd}/edit?return_to=javascript:alert(1)", [b"ENV = ", b"quiz_form"]),
     ("html_quizzes_edit_pub_student1_refused", s1p, f"/courses/{c}/quizzes/{qp}/edit", []),
     ("html_quizzes_take_student2", s2p, f"/courses/{c}/quizzes/{qp}/take", [b"ENV = ", b"Published Graded Quiz"]),
 ]
@@ -316,6 +348,14 @@ write_specs = [
      f"/api/v1/courses/{tr['course_id']}/quizzes.json",
      f"/api/v1/courses/{tu['course_id']}/quizzes.json",
      {"quiz": {"title": "API Created Quiz", "allowed_attempts": 3, "scoring_policy": "keep_latest", "hide_results": "until_after_last_attempt"}}, True, False),
+    ("quizzes_api_create_bare_graded", "POST", tp,
+     f"/api/v1/courses/{tr['course_id']}/quizzes",
+     f"/api/v1/courses/{tu['course_id']}/quizzes",
+     {"quiz": {"title": "API Bare Graded Quiz", "quiz_type": "assignment", "published": True, "ip_filter": "127.0.0.1"}}, True, False),
+    ("quizzes_api_create_bad_ip", "POST", tp,
+     f"/api/v1/courses/{tr['course_id']}/quizzes",
+     f"/api/v1/courses/{tu['course_id']}/quizzes",
+     {"quiz": {"title": "Bad IP Quiz", "ip_filter": "999.999.999.999"}}, False, False),
 ]
 
 for label, method, who, p_rails, p_rust, body, strip, xhr in write_specs:

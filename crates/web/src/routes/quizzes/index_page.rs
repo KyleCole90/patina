@@ -39,7 +39,7 @@ const EXTRA_RIGHTS: &[&'static str] = &[
     "read",
     "read_as_admin",
     "manage",
-    "manage_content",
+    "manage_course_content_edit",
     "manage_assignments_add",
     "manage_assignments_edit",
     "manage_assignments_delete",
@@ -54,7 +54,7 @@ const EXTRA_RIGHTS: &[&'static str] = &[
     "manage_files_add",
     "manage_files_edit",
     "manage_tags_add",
-    "manage_tags_edit",
+    "manage_tags_manage",
     "manage_tags_delete",
     "use_student_view",
 ];
@@ -181,7 +181,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
     let asg_meta_map = qdb::quiz_assignments_meta(pool, &aids).await?;
 
     // Build CoursePerms from CourseShell.
-    let cp = CoursePerms {
+    let mut cp = CoursePerms {
         read: ctx.can("read"),
         read_as_admin,
         manage_assignments_add: ctx.can("manage_assignments_add"),
@@ -201,7 +201,9 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
         user_is_observer: qdb::is_course_observer(pool, course_id, me).await?,
         has_limited_section_visibility: false,
         visible_section_ids: Vec::new(),
+        ..CoursePerms::default()
     };
+    super::common::load_observer_context(pool, course_id, Some(me), &mut cp).await?;
 
     // Filter visible quizzes and sort by (due_date || Last, lowercase title).
     let mut visible: Vec<&QuizRow> = Vec::new();
@@ -335,7 +337,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
     let assign_to_tags =
         account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
     let can_manage_tags = ctx.can("manage_tags_add")
-        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_manage")
         || ctx.can("manage_tags_delete");
     let large_roster_default =
         account_inherited_bool(&account_chain, "large_course_rosters", false);

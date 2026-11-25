@@ -8,16 +8,17 @@ use std::collections::HashMap;
 use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
-use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow};
+use canvas_db::quizzes_store::{self as qdb, NewQuizFullRow, QuizOverrideRow};
 use serde_json::{Map, Value, json};
 
 use super::super::courses::{
     Outcome, accept_language, english, english_context, find_course, require_user, unauthorized,
 };
 use super::common::{
-    BaseDates, QuizJsonOpts, eval_course_perms, eval_quiz_rights, group_overrides_by_quiz,
-    load_course_perm, quiz_visible_to_user, resolve_dates_visible_to, serialize_quiz_json,
-    quizzes_tab_enabled,
+    BaseDates, QuizJsonOpts, eval_course_perms, eval_quiz_rights, fmt_opt_f64, fmt_opt_str,
+    fmt_time, group_overrides_by_quiz, load_course_perm, load_observer_context,
+    new_quiz_visible_to_user, quiz_visible_to_user, resolve_dates_visible_to,
+    serialize_quiz_json, quizzes_tab_enabled,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
@@ -117,7 +118,8 @@ async fn overrides_action(
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let pool = call.ctx.app.db.default_pool();
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
 
     if !cp.read {
         return Ok(unauthorized(&call));
@@ -336,7 +338,8 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let pool = call.ctx.app.db.default_pool();
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
 
     if !cp.read {
         return Ok(unauthorized(&call));
@@ -363,45 +366,56 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
     }
 
     let search = call.params.get("search_term").filter(|s| !s.is_empty());
-    let new_quizzes = qdb::list_course_new_quiz_assignments(
-        pool,
-        course.id,
-        !cp.read_as_admin,
-        search,
-        None,
-    )
-    .await?;
-    if !new_quizzes.is_empty() {
-        // New Quizzes external service `ListNewQuizzesWithQuestionCountService` + `QuizzesNext::QuizSerializer`
-        return Err(Fallback("all_quizzes with quiz_lti assignments"));
-    }
-
     if qdb::course_has_master_course(pool, course.id).await? {
         return Err(Fallback("all_quizzes master course restrictions"));
     }
 
     let quizzes =
         qdb::list_course_quizzes(pool, course.id, !cp.read_as_admin, search, None).await?;
+    let only_pub_nq = !(cp.read_as_admin || cp.may_manage_assignments());
+    let new_quizzes =
+        qdb::list_course_new_quiz_assignments_full(pool, course.id, only_pub_nq, search).await?;
+
     let qids: Vec<i64> = quizzes.iter().map(|q| q.id).collect();
-    let aids: Vec<i64> = quizzes.iter().filter_map(|q| q.assignment_id).collect();
+    let mut aids: Vec<i64> = quizzes.iter().filter_map(|q| q.assignment_id).collect();
+    for nq in &new_quizzes {
+        aids.push(nq.id);
+    }
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &qids, &aids).await?;
     let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
     let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
     let ovs_by_quiz = group_overrides_by_quiz(&quizzes, &all_ovs);
+    let mut ovs_by_asg: HashMap<i64, Vec<&QuizOverrideRow>> = HashMap::new();
+    for o in &all_ovs {
+        if let Some(aid) = o.assignment_id {
+            ovs_by_asg.entry(aid).or_default().push(o);
+        }
+    }
     let student_secs = if let Some(uid) = me {
         qdb::user_student_section_ids(pool, course.id, uid).await?
     } else {
         Vec::new()
     };
 
-    let mut visible = Vec::new();
+    enum AllQuizItem<'a> {
+        Classic(&'a qdb::QuizRow, Vec<&'a QuizOverrideRow>),
+        NewQuiz(&'a NewQuizFullRow, Vec<&'a QuizOverrideRow>),
+    }
+
+    let mut visible: Vec<AllQuizItem<'_>> = Vec::with_capacity(quizzes.len() + new_quizzes.len());
     for q in &quizzes {
         let q_ovs: Vec<&QuizOverrideRow> = ovs_by_quiz
             .get(&q.id)
             .map(|idxs| idxs.iter().map(|&i| &all_ovs[i]).collect())
             .unwrap_or_default();
         if quiz_visible_to_user(q, &cp, me, &q_ovs, &ov_students, &student_secs)? {
-            visible.push((q, q_ovs));
+            visible.push(AllQuizItem::Classic(q, q_ovs));
+        }
+    }
+    for nq in &new_quizzes {
+        let nq_ovs = ovs_by_asg.get(&nq.id).cloned().unwrap_or_default();
+        if new_quiz_visible_to_user(nq, &cp, me, &nq_ovs, &ov_students, &student_secs)? {
+            visible.push(AllQuizItem::NewQuiz(nq, nq_ovs));
         }
     }
 
@@ -417,38 +431,292 @@ async fn all_quizzes_action(call: Call, raw_course_id: String, lang: Option<Stri
     let mod_quiz_ids = qdb::quiz_ids_in_modules(pool, course.id, &qids).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let periods = if has_gp {
+        qdb::course_grading_periods(pool, course.id).await?
+    } else {
+        Vec::new()
+    };
+    let now = call.ctx.clock.now_naive();
 
     let opts = QuizJsonOpts::default();
     let mut out = Vec::new();
-    for (q, q_ovs) in page.slice(&visible) {
-        let am = q.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
-        let rights = eval_quiz_rights(pool, &course, q, &cp, me, true, has_gp).await?;
-        let can_unpub = !subs_quiz_ids.contains(&q.id)
-            && q.assignment_id.is_none_or(|aid| !subs_asg_ids.contains(&aid));
-        let ver = ver_map.get(&q.id).copied().unwrap_or(0);
-        let v = serialize_quiz_json(
-            &call,
-            pool,
-            &course,
-            q,
-            am,
-            &cp,
-            &rights,
-            q_ovs,
-            &ov_students,
-            &student_secs,
-            active_sections_count,
-            ver,
-            can_unpub,
-            mod_quiz_ids.contains(&q.id),
-            in_paced,
-            &opts,
-        )
-        .await?;
-        out.push(v);
+    for item in page.slice(&visible) {
+        match item {
+            AllQuizItem::Classic(q, q_ovs) => {
+                let am = q.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
+                let rights = eval_quiz_rights(pool, &course, q, &cp, me, true, has_gp).await?;
+                let can_unpub = !subs_quiz_ids.contains(&q.id)
+                    && q.assignment_id.is_none_or(|aid| !subs_asg_ids.contains(&aid));
+                let ver = ver_map.get(&q.id).copied().unwrap_or(0);
+                let v = serialize_quiz_json(
+                    &call,
+                    pool,
+                    &course,
+                    q,
+                    am,
+                    &cp,
+                    &rights,
+                    q_ovs,
+                    &ov_students,
+                    &student_secs,
+                    active_sections_count,
+                    ver,
+                    can_unpub,
+                    mod_quiz_ids.contains(&q.id),
+                    in_paced,
+                    &opts,
+                )
+                .await?;
+                out.push(v);
+            }
+            AllQuizItem::NewQuiz(nq, nq_ovs) => {
+                let v = serialize_new_quiz_json(
+                    &call,
+                    pool,
+                    &mut perm,
+                    &course,
+                    nq,
+                    &cp,
+                    nq_ovs,
+                    &ov_students,
+                    &student_secs,
+                    active_sections_count,
+                    in_paced,
+                    &periods,
+                    now,
+                )
+                .await?;
+                out.push(v);
+            }
+        }
     }
 
     let base_url = format!("{}/api/v1/courses/{}/all_quizzes", call.origin, course.id);
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(call.json(Value::Array(out)), &link))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serialize_new_quiz_json(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    perm: &mut super::super::courses::Perm<'_>,
+    course: &canvas_db::serializer_rows::Course,
+    nq: &NewQuizFullRow,
+    cp: &super::common::CoursePerms,
+    nq_ovs: &[&QuizOverrideRow],
+    ov_students: &HashMap<i64, Vec<i64>>,
+    student_secs: &[i64],
+    active_sections_count: i64,
+    in_paced: bool,
+    periods: &[qdb::GradingPeriodRow],
+    now: chrono::NaiveDateTime,
+) -> Result<Value, Fallback> {
+    if let Some(desc) = &nq.description {
+        if desc.contains("/files/")
+            || desc.contains("$CANVAS_")
+            || desc.contains("instructure_file_link")
+        {
+            return Err(Fallback("new quiz description user_content rewrite"));
+        }
+    }
+
+    let base = BaseDates {
+        due_at: nq.due_at,
+        unlock_at: nq.unlock_at,
+        lock_at: nq.lock_at,
+        only_visible_to_overrides: nq.only_visible_to_overrides,
+    };
+    let due_dates = resolve_dates_visible_to(
+        &base,
+        nq_ovs,
+        ov_students,
+        cp,
+        call.ctx.login.as_ref().map(|l| l.user.id),
+        student_secs,
+        active_sections_count,
+        false,
+    )?;
+    let (eff_due, eff_lock, eff_unlock) = if cp.user_has_been_student && !due_dates.is_empty() {
+        (due_dates[0].due_at, due_dates[0].lock_at, due_dates[0].unlock_at)
+    } else {
+        (nq.due_at, nq.lock_at, nq.unlock_at)
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let u = me.map(canvas_policy::ids::UserId);
+    let cid = canvas_policy::ids::CourseId(course.id);
+    let (
+        can_set_gs,
+        can_view_unpub,
+        can_read_content,
+        can_select_final,
+    ) = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&cid];
+            (
+                p.grants(c, u, "set_grading_scheme"),
+                p.grants(c, u, "view_unpublished_items"),
+                p.grants(c, u, "read_course_content"),
+                p.grants(c, u, "select_final_grade"),
+            )
+        })
+        .await?;
+
+    let published = nq.workflow_state == "published";
+    let read_asg = (published && cp.read)
+        || (!published && can_view_unpub && (can_read_content || cp.read))
+        || cp.manage_assignments_add;
+    let can_update = cp.manage_assignments_edit
+        && (!nq.moderated_grading || nq.final_grader_id.is_none() || can_select_final);
+    let in_closed_gp = !periods.is_empty()
+        && ((!nq.only_visible_to_overrides
+            && super::common::date_in_closed_grading_period(nq.due_at, periods, now))
+            || nq_ovs
+                .iter()
+                .any(|o| super::common::date_in_closed_grading_period(o.due_at, periods, now)));
+    let can_delete =
+        cp.manage_assignments_delete && (cp.account_membership_allows || !in_closed_gp);
+
+    let date_locked = !in_paced
+        && (eff_unlock.is_some_and(|u| u > now) || eff_lock.is_some_and(|l| l <= now));
+    let excused = if published && cp.participate_as_student {
+        if let Some(uid) = me {
+            qdb::submission_excused_for_student(pool, nq.id, uid).await?
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    let can_submit = published
+        && cp.participate_as_student
+        && !date_locked
+        && !excused
+        && !cp.user_is_observer;
+
+    let permissions = json!({
+        "read": read_asg,
+        "read_own_submission": published && cp.read,
+        "submit": can_submit,
+        "attach_submission_comment_files": cp.manage_grades || cp.participate_as_student,
+        "grade": cp.manage_grades,
+        "manage_files_add": cp.manage_grades,
+        "manage_files_edit": cp.manage_grades,
+        "manage_files_delete": cp.manage_grades,
+        "set_grading_scheme": can_set_gs,
+        "create": cp.manage_assignments_add,
+        "update": can_update,
+        "delete": can_delete,
+        "manage_assign_to": me.is_some() && cp.manage_assignments_edit,
+    });
+
+    let settings_json: Value = nq
+        .settings
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    let ldb = settings_json.get("lockdown_browser");
+    let req_ldb = ldb
+        .and_then(|v| v.get("require_lockdown_browser"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let req_ldb_res = ldb
+        .and_then(|v| v.get("require_lockdown_browser_for_results"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let req_ldb_mon = ldb
+        .and_then(|v| v.get("require_lockdown_browser_monitor"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let ldb_mon_data = ldb
+        .and_then(|v| v.get("lockdown_browser_monitor_data"))
+        .cloned()
+        .unwrap_or(Value::Null);
+    let access_code = ldb
+        .and_then(|v| v.get("access_code"))
+        .cloned()
+        .unwrap_or(Value::Null);
+
+    let html_url = format!("{}/courses/{}/assignments/{}", call.origin, course.id, nq.id);
+    let mobile_url = format!(
+        "{}/courses/{}/assignments/{}?force_user=1&persist_headless=1",
+        call.origin, course.id, nq.id
+    );
+
+    let mut m = Map::new();
+    m.insert("id".into(), Value::Number(nq.id.into()));
+    m.insert("title".into(), fmt_opt_str(nq.title.as_deref()));
+    m.insert("description".into(), fmt_opt_str(nq.description.as_deref()));
+    m.insert("quiz_type".into(), Value::String("quizzes.next".into()));
+    m.insert("due_at".into(), fmt_time(eff_due));
+    m.insert("lock_at".into(), fmt_time(eff_lock));
+    m.insert("unlock_at".into(), fmt_time(eff_unlock));
+    m.insert("published".into(), Value::Bool(published));
+    m.insert("points_possible".into(), fmt_opt_f64(nq.points_possible));
+    m.insert("can_update".into(), Value::Bool(can_update));
+    m.insert("assignment_id".into(), Value::Number(nq.id.into()));
+    m.insert(
+        "assignment_group_id".into(),
+        nq.assignment_group_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert("migration_id".into(), fmt_opt_str(nq.migration_id.as_deref()));
+    m.insert(
+        "only_visible_to_overrides".into(),
+        Value::Bool(nq.only_visible_to_overrides),
+    );
+    m.insert("post_to_sis".into(), Value::Bool(nq.post_to_sis));
+    m.insert(
+        "allowed_attempts".into(),
+        nq.allowed_attempts
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert("permissions".into(), permissions);
+    m.insert("html_url".into(), Value::String(html_url));
+    m.insert("mobile_url".into(), Value::String(mobile_url));
+    m.insert("can_duplicate".into(), Value::Bool(true));
+    m.insert("course_id".into(), Value::Number(nq.context_id.into()));
+    m.insert(
+        "original_course_id".into(),
+        nq.duplicate_of_context_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "original_assignment_id".into(),
+        nq.duplicate_of_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert(
+        "workflow_state".into(),
+        Value::String(nq.workflow_state.clone()),
+    );
+    m.insert(
+        "original_assignment_name".into(),
+        fmt_opt_str(nq.duplicate_of_title.as_deref()),
+    );
+    m.insert(
+        "original_quiz_id".into(),
+        nq.migrate_from_id
+            .map(|v| Value::Number(v.into()))
+            .unwrap_or(Value::Null),
+    );
+    m.insert("require_lockdown_browser".into(), Value::Bool(req_ldb));
+    m.insert(
+        "require_lockdown_browser_for_results".into(),
+        Value::Bool(req_ldb_res),
+    );
+    m.insert(
+        "require_lockdown_browser_monitor".into(),
+        Value::Bool(req_ldb_mon),
+    );
+    m.insert("lockdown_browser_monitor_data".into(), ldb_mon_data);
+    m.insert("access_code".into(), access_code);
+    m.insert("in_paced_course".into(), Value::Bool(in_paced));
+    m.insert("question_count".into(), Value::Number(0.into()));
+    Ok(Value::Object(m))
 }

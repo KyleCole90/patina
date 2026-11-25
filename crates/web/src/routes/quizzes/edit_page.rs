@@ -46,7 +46,7 @@ const EDIT_RIGHTS: &[&'static str] = &[
     "read",
     "read_as_admin",
     "manage",
-    "manage_content",
+    "manage_course_content_edit",
     "manage_assignments_add",
     "manage_assignments_edit",
     "manage_assignments_delete",
@@ -61,7 +61,7 @@ const EDIT_RIGHTS: &[&'static str] = &[
     "manage_files_add",
     "manage_files_edit",
     "manage_tags_add",
-    "manage_tags_edit",
+    "manage_tags_manage",
     "manage_tags_delete",
     "use_student_view",
 ];
@@ -262,8 +262,10 @@ async fn quizzes_edit_inner(
 
     // Validate overrides for `ENV.ASSIGNMENT_OVERRIDES`.
     for ov in &all_ovs {
-        if !matches!(ov.set_type.as_str(), "CourseSection" | "ADHOC")
-            || ov.context_module_id.is_some()
+        if !matches!(
+            ov.set_type.as_str(),
+            "CourseSection" | "ADHOC" | "Course" | "Group" | "Noop"
+        ) || ov.context_module_id.is_some()
         {
             return Err(Fallback("quizzes#edit non-standard override"));
         }
@@ -325,7 +327,7 @@ async fn quizzes_edit_inner(
     let assign_to_tags =
         account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
     let can_manage_tags = ctx.can("manage_tags_add")
-        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_manage")
         || ctx.can("manage_tags_delete");
     let timer_without_autosubmission = fenv
         .feature_enabled(&root_target, "timer_without_autosubmission")
@@ -376,6 +378,14 @@ async fn quizzes_edit_inner(
     adhoc_uids.sort_unstable();
     adhoc_uids.dedup();
     let student_names = qdb::user_names_by_ids(pool, &adhoc_uids).await?;
+
+    // Load group metadata for any Group overrides.
+    let group_ids: Vec<i64> = all_ovs
+        .iter()
+        .filter(|ov| ov.set_type == "Group")
+        .filter_map(|ov| ov.set_id)
+        .collect();
+    let groups_meta = qdb::groups_override_meta(pool, &group_ids).await?;
 
     // Build `ASSIGNMENT_OVERRIDES` JSON matching `Api::V1::AssignmentOverride#assignment_overrides_json`.
     let mut ovs_json = Vec::new();
@@ -429,6 +439,29 @@ async fn quizzes_edit_inner(
                     })
                     .collect();
                 o.insert("students".into(), Value::Array(stu_arr));
+            }
+            "Course" => {
+                if let Some(cid) = ov.set_id {
+                    o.insert("course_id".into(), json!(cid));
+                }
+            }
+            "Noop" => {
+                if let Some(nid) = ov.set_id {
+                    o.insert("noop_id".into(), json!(nid));
+                }
+            }
+            "Group" => {
+                if let Some(gid) = ov.set_id {
+                    let Some(gm) = groups_meta.get(&gid) else {
+                        continue;
+                    };
+                    o.insert("group_id".into(), json!(gid));
+                    o.insert("non_collaborative".into(), json!(gm.non_collaborative));
+                    o.insert("group_category_id".into(), json!(gm.group_category_id));
+                    if let Some(name) = &gm.name {
+                        o.insert("title".into(), json!(name));
+                    }
+                }
             }
             _ => {}
         }

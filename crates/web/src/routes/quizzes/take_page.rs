@@ -47,7 +47,7 @@ const TAKE_RIGHTS: &[&'static str] = &[
     "read",
     "read_as_admin",
     "manage",
-    "manage_content",
+    "manage_course_content_edit",
     "manage_assignments_add",
     "manage_assignments_edit",
     "manage_assignments_delete",
@@ -62,7 +62,7 @@ const TAKE_RIGHTS: &[&'static str] = &[
     "manage_files_add",
     "manage_files_edit",
     "manage_tags_add",
-    "manage_tags_edit",
+    "manage_tags_manage",
     "manage_tags_delete",
     "use_student_view",
 ];
@@ -742,7 +742,7 @@ async fn quizzes_take_get_inner(
     let assign_to_tags =
         account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
     let can_manage_tags = ctx.can("manage_tags_add")
-        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_manage")
         || ctx.can("manage_tags_delete");
 
     let asg_meta_map = qdb::quiz_assignments_meta(pool, &aids).await?;

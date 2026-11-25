@@ -26,13 +26,15 @@ use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow, QuizRow, QuizSubmis
 use canvas_db::feature_flags::ContextRef;
 use serde_json::{Map, Value, json};
 
+use super::super::assignments::{CwPerm, jwt_encryption_key};
 use super::super::courses::{
-    Outcome, accept_language, english, english_context, find_course, require_user, ruby_array,
-    unauthorized,
+    Outcome, Perm, accept_language, english, english_context, find_course, require_user,
+    ruby_array, unauthorized, view,
 };
 use super::common::{
     QuizJsonOpts, decode_yaml_json, eval_course_perms, eval_quiz_rights, feature_enabled,
-    fmt_time, json_to_yaml, load_course_perm, parse_id, parse_iso8601_utc,
+    fmt_time, json_to_yaml, load_course_perm, load_observer_context,
+    load_quiz_submission_for_attempt, load_submitted_attempts, parse_id, parse_iso8601_utc,
     quiz_submission_grants_right, quiz_visible_to_user, serialize_question_json,
     serialize_quiz_json, serialize_quiz_submission_json,
 };
@@ -303,12 +305,19 @@ async fn events_index_action(
         ));
     }
 
-    if let Some(raw_att) = call.params.get("attempt") {
+    let qs = if let Some(raw_att) = call.params.get("attempt").filter(|s| !s.trim().is_empty()) {
         let req_att = raw_att.trim().parse::<i32>().unwrap_or(-1);
         if qs.attempt != Some(req_att) {
-            return Err(Fallback("quiz_submission_events historical attempt"));
+            match load_quiz_submission_for_attempt(pool, &qs, req_att).await? {
+                Some((_, hist_qs)) => hist_qs,
+                None => return Ok(call.error(ApiError::NotFound)),
+            }
+        } else {
+            qs
         }
-    }
+    } else {
+        qs
+    };
 
     let Some(started_at) = qs.started_at else {
         return Err(Fallback("quiz_submission_events nil started_at"));
@@ -429,13 +438,11 @@ async fn render_quiz_submissions_payload(
     course: &canvas_db::serializer_rows::Course,
     quiz: &QuizRow,
     subs: &[QuizSubmissionRow],
+    version_overrides: Option<&[i64]>,
     cp: &super::common::CoursePerms,
     rights: &super::common::QuizRights,
 ) -> Result<Value, Fallback> {
     let includes = ruby_array(&call.params, "include").unwrap_or_default();
-    if includes.iter().any(|i| i == "submission" || i == "user") {
-        return Err(Fallback("quiz_submissions include submission/user"));
-    }
 
     let now = call.ctx.clock.now_naive();
     let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
@@ -447,15 +454,21 @@ async fn render_quiz_submissions_payload(
         .await?;
 
     let qs_ids: Vec<i64> = subs.iter().map(|s| s.id).collect();
-    let ver_map = qdb::version_numbers_batch(pool, "Quizzes::QuizSubmission", &qs_ids).await?;
+    let ver_map = if version_overrides.is_none() {
+        qdb::version_numbers_batch(pool, "Quizzes::QuizSubmission", &qs_ids).await?
+    } else {
+        HashMap::new()
+    };
 
     let mut serialized_subs = Vec::with_capacity(subs.len());
-    for qs in subs {
+    for (idx, qs) in subs.iter().enumerate() {
         let excused = match qs.submission_id {
             Some(sid) => qdb::submission_is_excused(pool, sid).await?,
             None => false,
         };
-        let ver = ver_map.get(&qs.id).copied().unwrap_or(0);
+        let ver = version_overrides
+            .and_then(|vo| vo.get(idx).copied())
+            .unwrap_or_else(|| ver_map.get(&qs.id).copied().unwrap_or(0));
         serialized_subs.push(serialize_quiz_submission_json(
             &call.origin,
             course.id,
@@ -470,6 +483,74 @@ async fn render_quiz_submissions_payload(
 
     let mut root = Map::new();
     root.insert("quiz_submissions".into(), Value::Array(serialized_subs));
+
+    if includes.iter().any(|i| i == "submission") {
+        let with_subs: Vec<&QuizSubmissionRow> = subs
+            .iter()
+            .filter(|qs| qs.submission_id.is_some())
+            .collect();
+        let mut out_subs: Vec<Value> = Vec::new();
+        if !with_subs.is_empty() {
+            let Some(aid) = quiz.assignment_id else {
+                return Err(Fallback("quiz_submissions include submission without assignment"));
+            };
+            let me = call.ctx.login.as_ref().map(|l| l.user.id);
+            let sub_ids: Vec<i64> = with_subs.iter().filter_map(|qs| qs.submission_id).collect();
+            let need = canvas_serializers::assignment::AssignmentNeed {
+                course: Some(course.id),
+                assignments: vec![aid],
+                submissions: sub_ids.clone(),
+                viewer: me,
+                ..canvas_serializers::assignment::AssignmentNeed::default()
+            };
+            let arows = canvas_serializers::assignment::AssignmentRows::load(
+                pool,
+                &need,
+                call.ctx.domain_root_account.id,
+                now,
+            )
+            .await?;
+            let (gscope, cw_scope) = arows.policy_scopes(me, call.ctx.domain_root_account.id);
+            let mut cw_perm = CwPerm::load(call, &gscope, &cw_scope).await?;
+            let enc_key = call
+                .ctx
+                .app
+                .encryption_keys
+                .first()
+                .map(String::as_str)
+                .ok_or(Fallback("encryption_key missing"))?;
+            let jwt_key = jwt_encryption_key()?;
+            out_subs = cw_perm
+                .ask(|p| {
+                    let v = view(call, p, &arows.base);
+                    let av = canvas_serializers::assignment::AssignmentView {
+                        view: &v,
+                        rows: &arows,
+                        encryption_key: enc_key,
+                        jwt_key,
+                    };
+                    let mut list = Vec::with_capacity(sub_ids.len());
+                    for &sid in &sub_ids {
+                        if !arows.submissions.contains_key(&sid) {
+                            continue;
+                        }
+                        let obj = av.submission_json(
+                            &canvas_serializers::submission::SubmissionArgs {
+                                submission: sid,
+                                assignment: aid,
+                                includes: &includes,
+                                ..canvas_serializers::submission::SubmissionArgs::default()
+                            },
+                        )?;
+                        list.push(Value::Object(obj));
+                    }
+                    Ok::<_, canvas_serializers::Unported>(list)
+                })
+                .await?
+                .map_err(|canvas_serializers::Unported(why)| Fallback(why))?;
+        }
+        root.insert("submissions".into(), Value::Array(out_subs));
+    }
 
     if includes.iter().any(|i| i == "quiz") {
         let me = call.ctx.login.as_ref().map(|l| l.user.id);
@@ -514,6 +595,52 @@ async fn render_quiz_submissions_payload(
         root.insert("quizzes".into(), Value::Array(vec![q_json]));
     }
 
+    if includes.iter().any(|i| i == "user") {
+        let me = call.ctx.login.as_ref().map(|l| l.user.id);
+        let domain_root = call.ctx.domain_root_account.id;
+        let mut uids: Vec<i64> = Vec::new();
+        for qs in subs {
+            let Some(uid) = qs.user_id else {
+                return Err(Fallback("quiz_submissions include user nil user_id"));
+            };
+            if !uids.contains(&uid) {
+                uids.push(uid);
+            }
+        }
+        let users_out: Vec<Value> = if uids.is_empty() {
+            Vec::new()
+        } else {
+            let need = canvas_serializers::Need {
+                users: uids.clone(),
+                course_json: vec![course.id],
+                ..canvas_serializers::Need::default()
+            };
+            let rows = canvas_serializers::Rows::load(pool, &need, domain_root).await?;
+            let mut uperm = Perm::load(call, &rows.policy_scope(me, domain_root)).await?;
+            let avatar_inc = vec!["avatar_url".to_string()];
+            uperm
+                .ask(|p| {
+                    let v = view(call, p, &rows);
+                    let mut out = Vec::with_capacity(subs.len());
+                    for qs in subs {
+                        let uid = qs.user_id.unwrap();
+                        let obj = v.user_json(&canvas_serializers::user::UserArgs {
+                            user: uid,
+                            includes: &avatar_inc,
+                            course: Some(course.id),
+                            enrollments: None,
+                            excludes: &[],
+                        })?;
+                        out.push(Value::Object(obj));
+                    }
+                    Ok::<_, canvas_serializers::Unported>(out)
+                })
+                .await?
+                .map_err(|canvas_serializers::Unported(why)| Fallback(why))?
+        };
+        root.insert("users".into(), Value::Array(users_out));
+    }
+
     if !includes.is_empty() {
         root.insert(
             "meta".into(),
@@ -551,7 +678,8 @@ async fn submissions_index_action(
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
 
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
@@ -568,7 +696,7 @@ async fn submissions_index_action(
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, visible, has_gp).await?;
 
     let now = call.ctx.clock.now_naive();
-    let (subs, link_opt) = if cp.manage_grades || cp.view_all_grades {
+    let (subs, ver_overrides, link_opt) = if cp.manage_grades || cp.view_all_grades {
         let limited_secs: Option<Vec<i64>> = if cp.user_has_been_admin {
             if let Some(uid) = me {
                 let limits = qdb::user_admin_section_limits(pool, course.id, uid).await?;
@@ -593,18 +721,25 @@ async fn submissions_index_action(
             call.origin, course.id, quiz.id
         );
         let link = page.link_header(&base_url, &call.params);
-        (page.slice(&all_subs).to_vec(), Some(link))
+        (page.slice(&all_subs).to_vec(), None, Some(link))
     } else if rights.submit {
         let Some(uid) = me else {
             return Ok(unauthorized(&call));
         };
         match qdb::find_quiz_submission_for_user(pool, quiz.id, uid, false).await? {
-            Some(qs) if qs.is_untaken() => (vec![qs], None),
-            Some(_qs) => {
-                // `submission.submitted_attempts` deserializes `versions`
-                return Err(Fallback("quiz_submissions index student submitted_attempts"));
+            Some(qs) if qs.is_untaken() => (vec![qs], None, None),
+            Some(qs) => {
+                let attempts = load_submitted_attempts(pool, &qs).await?;
+                if attempts.is_empty() {
+                    (vec![qs], None, None)
+                } else {
+                    let vers: Vec<i64> = attempts.iter().map(|(v, _)| *v).collect();
+                    let rows: Vec<QuizSubmissionRow> =
+                        attempts.into_iter().map(|(_, r)| r).collect();
+                    (rows, Some(vers), None)
+                }
             }
-            None => (Vec::new(), None),
+            None => (Vec::new(), None, None),
         }
     } else {
         return Ok(unauthorized(&call));
@@ -618,8 +753,17 @@ async fn submissions_index_action(
         return Err(Fallback("quiz_submissions index overdue needs_grading"));
     }
 
-    let body = render_quiz_submissions_payload(&call, pool, &course, &quiz, &subs, &cp, &rights)
-        .await?;
+    let body = render_quiz_submissions_payload(
+        &call,
+        pool,
+        &course,
+        &quiz,
+        &subs,
+        ver_overrides.as_deref(),
+        &cp,
+        &rights,
+    )
+    .await?;
     let mut res = call.json(body);
     if let Some(link) = link_opt {
         res = api::with_link(res, &link);
@@ -654,7 +798,8 @@ async fn submission_self_action(
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
@@ -680,7 +825,7 @@ async fn submission_self_action(
             .collect(),
         None => Vec::new(),
     };
-    let body = render_quiz_submissions_payload(&call, pool, &course, &quiz, &subs, &cp, &rights)
+    let body = render_quiz_submissions_payload(&call, pool, &course, &quiz, &subs, None, &cp, &rights)
         .await?;
     Ok(call.json(body))
 }
@@ -731,15 +876,31 @@ async fn submissions_show_action(
         return Ok(unauthorized(&call));
     }
 
-    if let Some(raw_att) = call.params.get("attempt") {
+    let (qs, ver_override) = if let Some(raw_att) = call.params.get("attempt").filter(|s| !s.trim().is_empty()) {
         let req_att = raw_att.trim().parse::<i32>().unwrap_or(-1);
         if qs.attempt != Some(req_att) {
-            return Err(Fallback("quiz_submissions show historical attempt"));
+            match load_quiz_submission_for_attempt(pool, &qs, req_att).await? {
+                Some((ver, hist_qs)) => (hist_qs, Some(vec![ver])),
+                None => return Ok(call.error(ApiError::NotFound)),
+            }
+        } else {
+            (qs, None)
         }
-    }
+    } else {
+        (qs, None)
+    };
 
-    let body = render_quiz_submissions_payload(&call, pool, &course, &quiz, &[qs], &cp, &rights)
-        .await?;
+    let body = render_quiz_submissions_payload(
+        &call,
+        pool,
+        &course,
+        &quiz,
+        &[qs],
+        ver_override.as_deref(),
+        &cp,
+        &rights,
+    )
+    .await?;
     Ok(call.json(body))
 }
 
@@ -855,7 +1016,8 @@ async fn submissions_complete_action(
     };
 
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
@@ -1104,7 +1266,7 @@ async fn extensions_create_action(
 
             out.push(json!({
                 "user_id": saved.user_id.map(|u| u.to_string()),
-                "quiz_id": saved.quiz_id,
+                "quiz_id": saved.quiz_id.to_string(),
                 "extra_attempts": saved.extra_attempts,
                 "extra_time": saved.extra_time,
                 "manually_unlocked": saved.manually_unlocked,
@@ -1213,12 +1375,19 @@ async fn submission_questions_index_action(
     };
     english_context(&call, &course).await?;
 
-    if let Some(raw_att) = call.params.get("quiz_submission_attempt") {
+    let qs = if let Some(raw_att) = call.params.get("quiz_submission_attempt").filter(|s| !s.trim().is_empty()) {
         let req_att = raw_att.trim().parse::<i32>().unwrap_or(-1);
         if qs.attempt != Some(req_att) {
-            return Err(Fallback("quiz_submission_questions historical attempt"));
+            match load_quiz_submission_for_attempt(pool, &qs, req_att).await? {
+                Some((_, hist_qs)) => hist_qs,
+                None => return Ok(call.error(ApiError::NotFound)),
+            }
+        } else {
+            qs
         }
-    }
+    } else {
+        qs
+    };
 
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
     let cp = eval_course_perms(&mut perm, &course, me).await?;
@@ -1726,7 +1895,8 @@ async fn submissions_create_action(
         return Ok(unauthorized(&call));
     };
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
+    load_observer_context(pool, course.id, Some(me), &mut cp).await?;
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
     let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
@@ -1902,6 +2072,7 @@ async fn submissions_create_action(
         &course,
         &quiz,
         &[created_qs],
+        None,
         &cp,
         &rights,
     )

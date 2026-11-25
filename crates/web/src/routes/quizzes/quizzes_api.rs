@@ -18,11 +18,91 @@ use super::super::courses::{
     Outcome, accept_language, english, english_context, find_course, require_user, unauthorized,
 };
 use super::common::{
-    QuizJsonOpts, accepts_jsonapi, eval_course_perms, eval_quiz_rights, group_overrides_by_quiz,
-    load_course_perm, parse_id, quiz_visible_to_user, quizzes_tab_enabled, serialize_quiz_json,
+    QuizJsonOpts, accepts_jsonapi, date_in_closed_grading_period, eval_course_perms,
+    eval_quiz_rights, group_overrides_by_quiz, load_course_perm, load_observer_context, parse_id,
+    parse_iso8601_utc, quiz_visible_to_user, quizzes_tab_enabled, serialize_quiz_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+
+/// Render ActiveModel/Canvas API errors matching `Api::Errors::Reporter.to_json`.
+fn render_quiz_errors(
+    call: &Call,
+    status: StatusCode,
+    errs: &[(&str, &str, &str)],
+) -> Response {
+    let mut map: serde_json::Map<String, Value> = serde_json::Map::new();
+    for &(key, attr, msg) in errs {
+        let entry = map
+            .entry(key.to_string())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if let Value::Array(arr) = entry {
+            arr.push(json!({
+                "attribute": if attr == "base" { Value::Null } else { Value::String(attr.to_string()) },
+                "type": msg,
+                "message": msg,
+            }));
+        }
+    }
+    call.enc.render(status, json!({ "errors": Value::Object(map) }))
+}
+
+/// Validate a comma-separated IP/CIDR/netmask filter like Ruby's `IPAddr.new`.
+fn valid_ip_filter(raw: &str) -> bool {
+    if raw.trim().is_empty() {
+        return true;
+    }
+    for part in raw.split(',') {
+        let token = part.trim();
+        if token.is_empty() {
+            return false;
+        }
+        let ok = if let Some((addr_s, mask_s)) = token.split_once('/') {
+            let Ok(ip) = addr_s.trim().parse::<std::net::IpAddr>() else {
+                return false;
+            };
+            let m = mask_s.trim();
+            if let Ok(prefix) = m.parse::<u32>() {
+                match ip {
+                    std::net::IpAddr::V4(_) => prefix <= 32,
+                    std::net::IpAddr::V6(_) => prefix <= 128,
+                }
+            } else if let Ok(mask_ip) = m.parse::<std::net::IpAddr>() {
+                matches!(
+                    (ip, mask_ip),
+                    (std::net::IpAddr::V4(_), std::net::IpAddr::V4(_))
+                        | (std::net::IpAddr::V6(_), std::net::IpAddr::V6(_))
+                )
+            } else {
+                false
+            }
+        } else {
+            token.parse::<std::net::IpAddr>().is_ok()
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+fn parse_quiz_datetime(p: &Param, fallback_label: &'static str) -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+    match p {
+        Param::Null => Ok(None),
+        _ => {
+            let s = p.text().unwrap_or("").trim();
+            if s.is_empty() {
+                return Ok(None);
+            }
+            if !s.contains(':') {
+                return Err(Fallback(fallback_label));
+            }
+            parse_iso8601_utc(s)
+                .map(Some)
+                .ok_or(Fallback(fallback_label))
+        }
+    }
+}
 
 pub async fn index(
     State(app): State<AppState>,
@@ -145,7 +225,8 @@ async fn index_action(
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let pool = call.ctx.app.db.default_pool();
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
 
     if !cp.read {
         return Ok(unauthorized(&call));
@@ -289,9 +370,6 @@ async fn create_action(
 
     let now = call.ctx.clock.now_naive();
     let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
-    if has_gp && qdb::course_has_closed_grading_periods(pool, course.id, now).await? {
-        return Err(Fallback("quizzes_api create closed grading periods"));
-    }
 
     let empty_obj = indexmap::IndexMap::new();
     let obj = match call.params.value("quiz") {
@@ -300,31 +378,6 @@ async fn create_action(
         _ => return Err(Fallback("quizzes_api create non-hash quiz param")),
     };
 
-    // Fallback on fields that trigger assignment creation, publish callbacks, HTML sanitization,
-    // IP/date validations, or LDB settings.
-    for complex_key in [
-        "ip_filter",
-        "show_correct_answers_at",
-        "hide_correct_answers_at",
-        "require_lockdown_browser",
-        "require_lockdown_browser_for_results",
-        "require_lockdown_browser_monitor",
-        "lockdown_browser_monitor_data",
-    ] {
-        if obj.contains_key(complex_key) {
-            return Err(Fallback("quizzes_api create complex field"));
-        }
-    }
-    if let Some(p) = obj.get("published") {
-        let non_blank = match p {
-            Param::Null => false,
-            Param::Bool(_) => true,
-            _ => p.text().is_some_and(|s| !s.trim().is_empty()),
-        };
-        if non_blank {
-            return Err(Fallback("quizzes_api create published param"));
-        }
-    }
     if let Some(desc_p) = obj.get("description") {
         if let Some(s) = desc_p.text() {
             if s.contains('<') || s.contains("/files/") || s.contains("$CANVAS_") {
@@ -333,37 +386,78 @@ async fn create_action(
         }
     }
 
-    // Check explicit quiz_type: if explicitly graded ("assignment" or "graded_survey"),
-    // Rails `before_save :build_assignment` runs before `set_defaults` and creates a linked
-    // Assignment; fall back so Rails handles assignment creation & callbacks.
-    let quiz_type = if let Some(p) = obj.get("quiz_type") {
-        match p {
-            Param::Null => "assignment".to_string(),
-            _ => {
-                let s = p.text().unwrap_or("");
-                if matches!(s, "assignment" | "graded_survey") {
-                    return Err(Fallback("quizzes_api create explicit graded quiz_type"));
-                } else if matches!(s, "practice_quiz" | "survey") {
-                    s.to_string()
-                } else if s.is_empty() {
-                    "assignment".to_string()
-                } else {
-                    return Err(Fallback("quizzes_api create invalid quiz_type"));
-                }
-            }
-        }
-    } else {
-        "assignment".to_string()
+    // Parse due_at/lock_at/unlock_at/show_correct_answers_at/hide_correct_answers_at early
+    // so SubmittablesGradingPeriodProtection runs BEFORE save (exact Rails order!).
+    let due_at = match obj.get("due_at") {
+        Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
+        None => None,
+    };
+    let lock_at = match obj.get("lock_at") {
+        Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
+        None => None,
+    };
+    let unlock_at = match obj.get("unlock_at") {
+        Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
+        None => None,
     };
 
-    // Title (validate max 255; blank -> "Unnamed Quiz")
+    // Determine quiz_type (blank/null -> "assignment")
+    let raw_quiz_type_opt = obj.get("quiz_type").and_then(|p| match p {
+        Param::Null => None,
+        _ => p.text().filter(|s| !s.is_empty()),
+    });
+    let explicit_graded = matches!(raw_quiz_type_opt, Some("assignment" | "graded_survey"));
+    let quiz_type = match raw_quiz_type_opt {
+        None => "assignment".to_string(),
+        Some(s) if matches!(s, "practice_quiz" | "assignment" | "graded_survey" | "survey") => {
+            s.to_string()
+        }
+        Some(_) => {
+            return Ok(render_quiz_errors(
+                &call,
+                StatusCode::BAD_REQUEST,
+                &[("invalid_quiz_type", "invalid_quiz_type", "Quiz type is not valid")],
+            ));
+        }
+    };
+    let is_graded = matches!(quiz_type.as_str(), "assignment" | "graded_survey");
+    let only_visible_to_overrides = obj
+        .get("only_visible_to_overrides")
+        .and_then(param_bool_opt)
+        .unwrap_or(false);
+
+    // Exact port of `SubmittablesGradingPeriodProtection#grading_periods_allow_submittable_create?`
+    // Note: on a brand-new `Quizzes::Quiz`, `submittable.quiz_type` is assigned from params
+    // (`submittable.quiz_type = submittable_params[:quiz_type]`), and `graded?` is true when
+    // `quiz_type.blank? || %w[assignment graded_survey].include?(quiz_type)` (actually nil/blank
+    // defaults to "assignment" via schema default `'assignment'`!).
+    if has_gp && is_graded && !cp.account_membership_allows && !only_visible_to_overrides {
+        let periods = qdb::course_grading_periods(pool, course.id).await?;
+        if date_in_closed_grading_period(due_at, &periods, now) {
+            return Ok(render_quiz_errors(
+                &call,
+                StatusCode::FORBIDDEN,
+                &[(
+                    "due_at",
+                    "due_at",
+                    "Cannot set the due date to a date within a closed grading period",
+                )],
+            ));
+        }
+    }
+
+    // Validate title (max 255; blank -> "Unnamed Quiz")
     let title = if let Some(p) = obj.get("title") {
         match p {
             Param::Null => "Unnamed Quiz".to_string(),
             _ => {
                 let t = p.text().unwrap_or("");
                 if t.chars().count() > 255 {
-                    return Err(Fallback("quizzes_api create title validation"));
+                    return Ok(render_quiz_errors(
+                        &call,
+                        StatusCode::BAD_REQUEST,
+                        &[("title", "title", "is too long (maximum is 255 characters)")],
+                    ));
                 }
                 if t.trim().is_empty() {
                     "Unnamed Quiz".to_string()
@@ -382,7 +476,7 @@ async fn create_action(
     });
 
     // Verify assignment_group_id belongs to course
-    let assignment_group_id = if let Some(p) = obj.get("assignment_group_id") {
+    let mut assignment_group_id = if let Some(p) = obj.get("assignment_group_id") {
         match p.text().and_then(|s| s.trim().parse::<i64>().ok()) {
             Some(ag_id) => qdb::find_course_assignment_group_id(pool, course.id, ag_id).await?,
             None => None,
@@ -421,8 +515,14 @@ async fn create_action(
                     if allowed_attempts > 1 {
                         hide_results = Some("until_after_last_attempt".to_string());
                     }
+                } else if matches!(s, "until_after_due_date" | "until_after_available_date") {
+                    hide_results = Some(s.to_string());
                 } else {
-                    return Err(Fallback("quizzes_api create invalid hide_results"));
+                    return Ok(render_quiz_errors(
+                        &call,
+                        StatusCode::BAD_REQUEST,
+                        &[("invalid_hide_results", "invalid_hide_results", "Hide results is not valid")],
+                    ));
                 }
             }
         }
@@ -436,6 +536,32 @@ async fn create_action(
             if let Some(b) = param_bool_opt(p) {
                 show_correct_answers = b;
             }
+        }
+    }
+
+    let show_correct_answers_at = if show_correct_answers {
+        match obj.get("show_correct_answers_at") {
+            Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    let hide_correct_answers_at = if show_correct_answers {
+        match obj.get("hide_correct_answers_at") {
+            Some(p) => parse_quiz_datetime(p, "quizzes_api create unparseable datetime")?,
+            None => None,
+        }
+    } else {
+        None
+    };
+    if let (Some(sa), Some(ha)) = (show_correct_answers_at, hide_correct_answers_at) {
+        if ha <= sa {
+            return Ok(render_quiz_errors(
+                &call,
+                StatusCode::BAD_REQUEST,
+                &[("show_correct_answers", "show_correct_answers", "bad_range")],
+            ));
         }
     }
 
@@ -492,10 +618,6 @@ async fn create_action(
         .get("disable_timer_autosubmission")
         .and_then(param_bool_opt)
         .unwrap_or(false);
-    let only_visible_to_overrides = obj
-        .get("only_visible_to_overrides")
-        .and_then(param_bool_opt)
-        .unwrap_or(false);
     let anonymous_submissions = obj
         .get("anonymous_submissions")
         .and_then(param_bool_opt)
@@ -523,50 +645,113 @@ async fn create_action(
         _ => p.text().filter(|s| !s.is_empty()).map(str::to_string),
     });
 
-    let parse_dt_opt = |key: &str| -> Result<Option<chrono::NaiveDateTime>, Fallback> {
-        let Some(p) = obj.get(key) else {
-            return Ok(None);
-        };
-        match p {
-            Param::Null => Ok(None),
-            _ => {
-                let s = p.text().unwrap_or("").trim();
-                if s.is_empty() {
-                    return Ok(None);
-                }
-                if !s.contains(':') {
-                    return Err(Fallback("quizzes_api create date without time"));
-                }
-                super::common::parse_iso8601_utc(s)
-                    .map(Some)
-                    .ok_or(Fallback("quizzes_api create unparseable datetime"))
-            }
+    let ip_filter = obj.get("ip_filter").and_then(|p| match p {
+        Param::Null => None,
+        _ => p.text().filter(|s| !s.is_empty()).map(str::to_string),
+    });
+    if let Some(ref ipf) = ip_filter {
+        if !valid_ip_filter(ipf) {
+            return Ok(render_quiz_errors(
+                &call,
+                StatusCode::BAD_REQUEST,
+                &[("invalid_ip_filter", "invalid_ip_filter", "IP filter is not valid")],
+            ));
         }
-    };
-    let due_at = parse_dt_opt("due_at")?;
-    let lock_at = parse_dt_opt("lock_at")?;
-    let unlock_at = parse_dt_opt("unlock_at")?;
+    }
 
-    let points_possible = if quiz_type == "survey" {
+    let require_lockdown_browser = obj
+        .get("require_lockdown_browser")
+        .and_then(param_bool_opt)
+        .unwrap_or(false);
+    let require_lockdown_browser_for_results = obj
+        .get("require_lockdown_browser_for_results")
+        .and_then(param_bool_opt)
+        .unwrap_or(false);
+    let require_lockdown_browser_monitor = obj
+        .get("require_lockdown_browser_monitor")
+        .and_then(param_bool_opt)
+        .unwrap_or(false);
+    let lockdown_browser_monitor_data = obj.get("lockdown_browser_monitor_data").and_then(|p| match p {
+        Param::Null => None,
+        _ => p.text().map(str::to_string),
+    });
+
+    let publish_requested = obj.get("published").and_then(|p| match p {
+        Param::Null => None,
+        _ => {
+            let empty = p.text().is_some_and(|s| s.trim().is_empty());
+            if empty { None } else { param_bool_opt(p) }
+        }
+    });
+
+    let points_possible = if quiz_type == "survey" || quiz_type == "graded_survey" {
         if let Some(p) = obj.get("points_possible") {
             match p {
                 Param::Null => None,
                 _ => {
                     let v = p.text().and_then(|s| s.trim().parse::<f64>().ok());
                     if v.is_some_and(|x| x > 2_000_000_000.0) {
-                        return Err(Fallback("quizzes_api create points_possible overflow"));
+                        return Ok(render_quiz_errors(
+                            &call,
+                            StatusCode::BAD_REQUEST,
+                            &[("points_possible", "points_possible", "must be less than or equal to 2000000000")],
+                        ));
                     }
                     v
                 }
             }
-        } else {
+        } else if quiz_type == "survey" {
             None
+        } else {
+            Some(0.0)
         }
     } else {
         Some(0.0)
     };
 
-    let quiz = qdb::insert_api_quiz(
+    // If explicitly graded (`assignment` or `graded_survey`), Rails `before_save :build_assignment`
+    // creates a linked `Assignment` (using specified `assignment_group_id` or default group).
+    // When `quiz_type` was NOT explicitly passed on create, Rails `build_assignment` runs before
+    // `set_defaults` (when `quiz_type` is still nil), so NO assignment is created unless `published`
+    // is also passed (which triggers a second save after `set_defaults`!).
+    let should_build_assignment = is_graded && (explicit_graded || publish_requested.is_some());
+    let created_asg_id = if should_build_assignment {
+        let ag_id = match assignment_group_id {
+            Some(id) => id,
+            None => {
+                let def = qdb::ensure_default_assignment_group_id(pool, course.id, course.root_account_id).await?;
+                assignment_group_id = Some(def);
+                def
+            }
+        };
+        let asg_ws = if publish_requested == Some(true) {
+            "published"
+        } else {
+            "unpublished"
+        };
+        let aid = qdb::insert_quiz_linked_assignment(
+            pool,
+            course.id,
+            course.root_account_id,
+            ag_id,
+            &title,
+            description.as_deref(),
+            due_at,
+            lock_at,
+            unlock_at,
+            points_possible,
+            asg_ws,
+            only_visible_to_overrides,
+            Some(allowed_attempts),
+            now,
+        )
+        .await?;
+        Some(aid)
+    } else {
+        None
+    };
+
+    let mut quiz = qdb::insert_api_quiz(
         pool,
         course.id,
         course.root_account_id,
@@ -580,14 +765,14 @@ async fn create_action(
         hide_results.as_deref(),
         show_correct_answers,
         show_correct_answers_last_attempt,
-        None,
-        None,
+        show_correct_answers_at,
+        hide_correct_answers_at,
         allowed_attempts,
         &scoring_policy,
         one_question_at_a_time,
         cant_go_back,
         access_code.as_deref(),
-        None,
+        ip_filter.as_deref(),
         due_at,
         lock_at,
         unlock_at,
@@ -599,11 +784,74 @@ async fn create_action(
     )
     .await?;
 
-    let _ = qdb::insert_initial_quiz_version(pool, quiz.id, now).await;
+    if created_asg_id.is_some()
+        || publish_requested == Some(true)
+        || require_lockdown_browser
+        || require_lockdown_browser_for_results
+        || require_lockdown_browser_monitor
+        || lockdown_browser_monitor_data.is_some()
+    {
+        quiz.assignment_id = created_asg_id;
+        if publish_requested == Some(true) {
+            let _ = qdb::insert_initial_quiz_version(pool, quiz.id, now).await;
+            quiz.workflow_state = "available".to_string();
+            quiz.published_at = Some(now);
+            quiz.quiz_data = Some("--- []\n".to_string());
+        }
+        quiz.require_lockdown_browser = require_lockdown_browser;
+        quiz.require_lockdown_browser_for_results = require_lockdown_browser_for_results;
+        quiz.require_lockdown_browser_monitor = require_lockdown_browser_monitor;
+        quiz.lockdown_browser_monitor_data = lockdown_browser_monitor_data;
+        qdb::update_quiz_full_fields(
+            pool,
+            quiz.id,
+            quiz.title.as_deref(),
+            quiz.description.as_deref(),
+            quiz.quiz_type.as_deref(),
+            quiz.assignment_group_id,
+            quiz.assignment_id,
+            &quiz.workflow_state,
+            quiz.published_at,
+            quiz.points_possible,
+            quiz.due_at,
+            quiz.lock_at,
+            quiz.unlock_at,
+            quiz.time_limit,
+            quiz.disable_timer_autosubmission,
+            quiz.shuffle_answers,
+            quiz.hide_results.as_deref(),
+            quiz.show_correct_answers,
+            quiz.show_correct_answers_last_attempt,
+            quiz.show_correct_answers_at,
+            quiz.hide_correct_answers_at,
+            quiz.allowed_attempts,
+            quiz.scoring_policy.as_deref(),
+            quiz.one_question_at_a_time,
+            quiz.cant_go_back,
+            quiz.access_code.as_deref(),
+            quiz.ip_filter.as_deref(),
+            quiz.one_time_results,
+            quiz.only_visible_to_overrides,
+            quiz.anonymous_submissions,
+            quiz.require_lockdown_browser,
+            quiz.require_lockdown_browser_for_results,
+            quiz.require_lockdown_browser_monitor,
+            quiz.lockdown_browser_monitor_data.as_deref(),
+            quiz.quiz_data.as_deref(),
+            now,
+        )
+        .await?;
+    } else {
+        let _ = qdb::insert_initial_quiz_version(pool, quiz.id, now).await;
+    }
 
     let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp).await?;
     let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;
     let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+    let asg_meta_map = qdb::quiz_assignments_meta(pool, &aids).await?;
+    let am = quiz.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
+    let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
     let opts = QuizJsonOpts {
         include_question_types: true,
         jsonapi: false,
@@ -614,14 +862,14 @@ async fn create_action(
         pool,
         &course,
         &quiz,
-        None,
+        am,
         &cp,
         &rights,
         &[],
         &HashMap::new(),
         &[],
         active_sections_count,
-        1,
+        ver.max(1),
         true,
         false,
         in_paced,
@@ -659,7 +907,8 @@ async fn show_action(
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
 
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
@@ -794,12 +1043,8 @@ async fn update_action(
     if !rights.update {
         return Ok(unauthorized(&call));
     }
-    if (has_gp
-        && qdb::course_has_closed_grading_periods(pool, course.id, call.ctx.clock.now_naive())
-            .await?)
-        || qdb::course_has_master_course(pool, course.id).await?
-    {
-        return Err(Fallback("quizzes_api update grading_periods or master_course"));
+    if qdb::course_has_master_course(pool, course.id).await? {
+        return Err(Fallback("quizzes_api update master_course"));
     }
 
     let qparams = if jsonapi {
@@ -810,41 +1055,74 @@ async fn update_action(
     } else {
         call.params.value("quiz")
     };
-    let Some(Param::Hash(obj)) = qparams else {
-        // No quiz params -> no-op save, return current quiz (or fallback if unusual)
-        return Err(Fallback("quizzes_api update without quiz hash"));
+    let empty_obj = indexmap::IndexMap::new();
+    let obj = match qparams {
+        Some(Param::Hash(h)) => h,
+        None | Some(Param::Null) => &empty_obj,
+        _ => return Err(Fallback("quizzes_api update non-hash quiz param")),
     };
 
-    // Changes that trigger Assignment sync, publish/unpublish, validation errors, or HTML sanitization -> fallback to Rails.
-    for complex_key in [
-        "published",
-        "due_at",
-        "lock_at",
-        "unlock_at",
-        "assignment_group_id",
-        "quiz_type",
-        "points_possible",
-        "locked",
-        "notify_of_update",
-        "ip_filter",
-        "show_correct_answers_at",
-        "hide_correct_answers_at",
-        "require_lockdown_browser",
-        "require_lockdown_browser_for_results",
-        "require_lockdown_browser_monitor",
-        "lockdown_browser_monitor_data",
-    ] {
-        if obj.contains_key(complex_key) {
-            return Err(Fallback("quizzes_api update complex or synced field"));
+    // Exact port of `SubmittablesGradingPeriodProtection#grading_periods_allow_submittable_update?`
+    let now = call.ctx.clock.now_naive();
+    let old_due_at = quiz.due_at;
+    let old_ov_only = quiz.only_visible_to_overrides;
+    let proposed_due_at = if let Some(p) = obj.get("due_at") {
+        parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?
+    } else {
+        old_due_at
+    };
+    let proposed_ov_only = if let Some(p) = obj.get("only_visible_to_overrides") {
+        param_bool_opt(p).unwrap_or(old_ov_only)
+    } else {
+        old_ov_only
+    };
+    let due_changed = old_due_at.map(|d| d.and_utc().timestamp())
+        != proposed_due_at.map(|d| d.and_utc().timestamp());
+    let ov_only_changed = old_ov_only != proposed_ov_only;
+    if quiz.is_graded() && (due_changed || ov_only_changed) && has_gp && !cp.account_membership_allows
+    {
+        let periods = qdb::course_grading_periods(pool, course.id).await?;
+        let old_in_closed = date_in_closed_grading_period(old_due_at, &periods, now);
+        if old_in_closed && !old_ov_only {
+            let (attr, msg) = if due_changed {
+                ("due_at", "Cannot change the due date when due in a closed grading period")
+            } else {
+                (
+                    "only_visible_to_overrides",
+                    "Cannot set only visible to overrides when due in a closed grading period",
+                )
+            };
+            return Ok(render_quiz_errors(&call, StatusCode::FORBIDDEN, &[(attr, attr, msg)]));
+        }
+        if !(proposed_ov_only && old_ov_only)
+            && date_in_closed_grading_period(proposed_due_at, &periods, now)
+        {
+            return Ok(render_quiz_errors(
+                &call,
+                StatusCode::FORBIDDEN,
+                &[(
+                    "due_at",
+                    "due_at",
+                    "Cannot change the due date to a date within a closed grading period",
+                )],
+            ));
         }
     }
-    // If linked to an assignment and changing title/only_visible_to_overrides/allowed_attempts, sync via Rails.
-    if quiz.assignment_id.is_some()
-        && (obj.contains_key("title")
-            || obj.contains_key("only_visible_to_overrides")
-            || obj.contains_key("allowed_attempts"))
+
+    // Narrow fallbacks for side-effect-heavy operations:
+    // - `locked` param triggers module lock logic
+    // - `notify_of_update=true` on a published quiz triggers notifications
+    // - changing `quiz_type` across graded/ungraded boundary recomputes student scores / cleans submissions
+    if obj.contains_key("locked") {
+        return Err(Fallback("quizzes_api update locked field"));
+    }
+    if obj
+        .get("notify_of_update")
+        .and_then(param_bool_opt)
+        .unwrap_or(false)
+        && quiz.is_published()
     {
-        return Err(Fallback("quizzes_api update linked assignment field"));
+        return Err(Fallback("quizzes_api update notify_of_update"));
     }
     // If description contains anything needing HTML sanitization / user_content processing, fallback.
     if let Some(desc_p) = obj.get("description") {
@@ -859,13 +1137,41 @@ async fn update_action(
         return Err(Fallback("quizzes_api update time_limit with submissions"));
     }
 
+    let was_graded = quiz.is_graded();
+    if let Some(p) = obj.get("quiz_type") {
+        match p {
+            Param::Null => {}
+            _ => {
+                let s = p.text().unwrap_or("");
+                if !s.is_empty() {
+                    if !matches!(s, "practice_quiz" | "assignment" | "graded_survey" | "survey") {
+                        return Ok(render_quiz_errors(
+                            &call,
+                            StatusCode::BAD_REQUEST,
+                            &[("invalid_quiz_type", "invalid_quiz_type", "Quiz type is not valid")],
+                        ));
+                    }
+                    let will_be_graded = matches!(s, "assignment" | "graded_survey");
+                    if will_be_graded != was_graded {
+                        return Err(Fallback("quizzes_api update graded transition"));
+                    }
+                    quiz.quiz_type = Some(s.to_string());
+                }
+            }
+        }
+    }
+
     if let Some(p) = obj.get("title") {
         match p {
             Param::Null => quiz.title = None,
             _ => {
                 let t = p.text().unwrap_or("");
                 if t.chars().count() > 255 {
-                    return Err(Fallback("quizzes_api update title validation"));
+                    return Ok(render_quiz_errors(
+                        &call,
+                        StatusCode::BAD_REQUEST,
+                        &[("title", "title", "is too long (maximum is 255 characters)")],
+                    ));
                 }
                 quiz.title = Some(t.to_string());
             }
@@ -876,6 +1182,39 @@ async fn update_action(
             Param::Null => None,
             _ => p.text().map(str::to_string),
         };
+    }
+    if obj.contains_key("due_at") {
+        quiz.due_at = proposed_due_at;
+    }
+    if let Some(p) = obj.get("lock_at") {
+        quiz.lock_at = parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?;
+    }
+    if let Some(p) = obj.get("unlock_at") {
+        quiz.unlock_at = parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?;
+    }
+    if let Some(p) = obj.get("assignment_group_id") {
+        quiz.assignment_group_id = match p.text().and_then(|s| s.trim().parse::<i64>().ok()) {
+            Some(ag_id) => qdb::find_course_assignment_group_id(pool, course.id, ag_id).await?,
+            None => None,
+        };
+    }
+    if let Some(p) = obj.get("points_possible") {
+        match p {
+            Param::Null => quiz.points_possible = None,
+            _ => {
+                let v = p.text().and_then(|s| s.trim().parse::<f64>().ok());
+                if v.is_some_and(|x| x > 2_000_000_000.0) {
+                    return Ok(render_quiz_errors(
+                        &call,
+                        StatusCode::BAD_REQUEST,
+                        &[("points_possible", "points_possible", "must be less than or equal to 2000000000")],
+                    ));
+                }
+                if v.is_some() {
+                    quiz.points_possible = v;
+                }
+            }
+        }
     }
     if let Some(p) = obj.get("allowed_attempts") {
         let aa = match p {
@@ -903,8 +1242,14 @@ async fn update_action(
                     if eff_attempts > 1 {
                         quiz.hide_results = Some("until_after_last_attempt".to_string());
                     }
+                } else if matches!(s, "until_after_due_date" | "until_after_available_date") {
+                    quiz.hide_results = Some(s.to_string());
                 } else {
-                    return Err(Fallback("quizzes_api update invalid hide_results"));
+                    return Ok(render_quiz_errors(
+                        &call,
+                        StatusCode::BAD_REQUEST,
+                        &[("invalid_hide_results", "invalid_hide_results", "Hide results is not valid")],
+                    ));
                 }
             }
         }
@@ -915,6 +1260,25 @@ async fn update_action(
             if let Some(b) = param_bool_opt(p) {
                 quiz.show_correct_answers = b;
             }
+        }
+    }
+    if quiz.show_correct_answers {
+        if let Some(p) = obj.get("show_correct_answers_at") {
+            quiz.show_correct_answers_at =
+                parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?;
+        }
+        if let Some(p) = obj.get("hide_correct_answers_at") {
+            quiz.hide_correct_answers_at =
+                parse_quiz_datetime(p, "quizzes_api update unparseable datetime")?;
+        }
+    }
+    if let (Some(sa), Some(ha)) = (quiz.show_correct_answers_at, quiz.hide_correct_answers_at) {
+        if ha <= sa {
+            return Ok(render_quiz_errors(
+                &call,
+                StatusCode::BAD_REQUEST,
+                &[("show_correct_answers", "show_correct_answers", "bad_range")],
+            ));
         }
     }
     if let Some(p) = obj.get("show_correct_answers_last_attempt") {
@@ -985,6 +1349,22 @@ async fn update_action(
             _ => p.text().filter(|s| !s.is_empty()).map(str::to_string),
         };
     }
+    if let Some(p) = obj.get("ip_filter") {
+        let new_ipf = match p {
+            Param::Null => None,
+            _ => p.text().filter(|s| !s.is_empty()).map(str::to_string),
+        };
+        if let Some(ref ipf) = new_ipf {
+            if !valid_ip_filter(ipf) {
+                return Ok(render_quiz_errors(
+                    &call,
+                    StatusCode::BAD_REQUEST,
+                    &[("invalid_ip_filter", "invalid_ip_filter", "IP filter is not valid")],
+                ));
+            }
+        }
+        quiz.ip_filter = new_ipf;
+    }
     if let Some(p) = obj.get("only_visible_to_overrides") {
         if let Some(b) = param_bool_opt(p) {
             quiz.only_visible_to_overrides = b;
@@ -1017,37 +1397,116 @@ async fn update_action(
         };
     }
 
-    let now = call.ctx.clock.now_naive();
-    qdb::update_quiz_simple_fields(
-        pool,
-        quiz.id,
-        quiz.title.as_deref(),
-        quiz.description.as_deref(),
-        quiz.time_limit,
-        quiz.disable_timer_autosubmission,
-        quiz.shuffle_answers,
-        quiz.hide_results.as_deref(),
-        quiz.show_correct_answers,
-        quiz.show_correct_answers_last_attempt,
-        quiz.show_correct_answers_at,
-        quiz.hide_correct_answers_at,
-        quiz.allowed_attempts,
-        quiz.scoring_policy.as_deref(),
-        quiz.one_question_at_a_time,
-        quiz.cant_go_back,
-        quiz.access_code.as_deref(),
-        quiz.ip_filter.as_deref(),
-        quiz.one_time_results,
-        quiz.only_visible_to_overrides,
-        quiz.anonymous_submissions,
-        quiz.require_lockdown_browser,
-        quiz.require_lockdown_browser_for_results,
-        quiz.require_lockdown_browser_monitor,
-        quiz.lockdown_browser_monitor_data.as_deref(),
-        now,
-    )
-    .await?;
-    quiz.updated_at = now;
+    // Handle `published` transitions
+    let mut new_quiz_data: Option<String> = None;
+    if let Some(p) = obj.get("published") {
+        let non_blank = match p {
+            Param::Null => false,
+            Param::Bool(_) => true,
+            _ => p.text().is_some_and(|s| !s.trim().is_empty()),
+        };
+        if non_blank {
+            if let Some(want_pub) = param_bool_opt(p) {
+                if want_pub && !quiz.is_published() {
+                    if qdb::count_active_quiz_questions(pool, quiz.id).await? > 0
+                        || !qdb::list_quiz_groups(pool, quiz.id).await?.is_empty()
+                    {
+                        // Publishing a quiz with questions generates quiz_data & runs regrade hooks.
+                        return Err(Fallback("quizzes_api update publish with questions"));
+                    }
+                    quiz.workflow_state = "available".to_string();
+                    quiz.published_at = Some(now);
+                    new_quiz_data = Some("--- []\n".to_string());
+                    quiz.quiz_data = new_quiz_data.clone();
+                } else if !want_pub && quiz.is_published() {
+                    let aids_chk: Vec<i64> = quiz.assignment_id.into_iter().collect();
+                    let has_subs = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
+                    let asg_subs = qdb::assignment_ids_with_submissions(pool, &aids_chk).await?;
+                    let can_unpub = !has_subs
+                        && quiz.assignment_id.is_none_or(|aid| !asg_subs.contains(&aid));
+                    if !can_unpub {
+                        return Ok(render_quiz_errors(
+                            &call,
+                            StatusCode::BAD_REQUEST,
+                            &[(
+                                "published",
+                                "workflow_state",
+                                "Can't unpublish if there are student submissions",
+                            )],
+                        ));
+                    }
+                    quiz.workflow_state = "unpublished".to_string();
+                }
+            }
+        }
+    }
+
+    if !obj.is_empty() {
+        qdb::update_quiz_full_fields(
+            pool,
+            quiz.id,
+            quiz.title.as_deref(),
+            quiz.description.as_deref(),
+            quiz.quiz_type.as_deref(),
+            quiz.assignment_group_id,
+            quiz.assignment_id,
+            &quiz.workflow_state,
+            quiz.published_at,
+            quiz.points_possible,
+            quiz.due_at,
+            quiz.lock_at,
+            quiz.unlock_at,
+            quiz.time_limit,
+            quiz.disable_timer_autosubmission,
+            quiz.shuffle_answers,
+            quiz.hide_results.as_deref(),
+            quiz.show_correct_answers,
+            quiz.show_correct_answers_last_attempt,
+            quiz.show_correct_answers_at,
+            quiz.hide_correct_answers_at,
+            quiz.allowed_attempts,
+            quiz.scoring_policy.as_deref(),
+            quiz.one_question_at_a_time,
+            quiz.cant_go_back,
+            quiz.access_code.as_deref(),
+            quiz.ip_filter.as_deref(),
+            quiz.one_time_results,
+            quiz.only_visible_to_overrides,
+            quiz.anonymous_submissions,
+            quiz.require_lockdown_browser,
+            quiz.require_lockdown_browser_for_results,
+            quiz.require_lockdown_browser_monitor,
+            quiz.lockdown_browser_monitor_data.as_deref(),
+            new_quiz_data.as_deref(),
+            now,
+        )
+        .await?;
+        quiz.updated_at = now;
+
+        if let Some(aid) = quiz.assignment_id {
+            let asg_ws = if quiz.is_published() {
+                "published"
+            } else {
+                "unpublished"
+            };
+            qdb::sync_quiz_linked_assignment(
+                pool,
+                aid,
+                quiz.title.as_deref(),
+                quiz.description.as_deref(),
+                quiz.due_at,
+                quiz.lock_at,
+                quiz.unlock_at,
+                quiz.points_possible,
+                quiz.assignment_group_id,
+                asg_ws,
+                quiz.only_visible_to_overrides,
+                quiz.allowed_attempts,
+                now,
+            )
+            .await?;
+        }
+    }
 
     if jsonapi {
         return Ok(StatusCode::NO_CONTENT.into_response());
@@ -1136,10 +1595,7 @@ async fn destroy_action(
         return Ok(unauthorized(&call));
     }
 
-    // If linked to an assignment, master course, or modules, let Rails handle cascading destroy callbacks
-    if quiz.assignment_id.is_some() {
-        return Err(Fallback("quizzes_api destroy with linked assignment"));
-    }
+    // If master course, in modules, or has linked assignment submissions, let Rails handle cascading destroy callbacks
     if qdb::course_has_master_course(pool, course.id).await? {
         return Err(Fallback("quizzes_api destroy master course"));
     }
@@ -1147,9 +1603,16 @@ async fn destroy_action(
     if mod_ids.contains(&quiz.id) {
         return Err(Fallback("quizzes_api destroy module item"));
     }
+    let has_subs = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
+    if quiz.assignment_id.is_some() && has_subs {
+        return Err(Fallback("quizzes_api destroy linked assignment with submissions"));
+    }
 
     let now = call.ctx.clock.now_naive();
     qdb::soft_delete_quiz(pool, quiz.id, now).await?;
+    if let Some(aid) = quiz.assignment_id {
+        qdb::soft_delete_assignment(pool, aid, now).await?;
+    }
     quiz.workflow_state = "deleted".into();
     quiz.deleted_at = Some(now);
     quiz.updated_at = now;
@@ -1159,15 +1622,17 @@ async fn destroy_action(
     }
 
     let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;
-    let has_subs = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
     let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
     let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+    let asg_meta_map = qdb::quiz_assignments_meta(pool, &aids).await?;
+    let am = quiz.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
     let serialized = serialize_quiz_json(
         &call,
         pool,
         &course,
         &quiz,
-        None,
+        am,
         &cp,
         &rights,
         &[],
@@ -1305,7 +1770,8 @@ async fn validate_access_code_action(
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
     let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();

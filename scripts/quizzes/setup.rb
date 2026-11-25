@@ -24,6 +24,9 @@ outsider, outsider_p = make_user(account, "Quiz Outsider", "quiz_out_#{SecureRan
 course.enroll_teacher(teacher, enrollment_state: "active")
 course.enroll_student(student1, enrollment_state: "active", section: section_a)
 course.enroll_student(student2, enrollment_state: "active", section: section_b)
+# TA limited to section A: must not reach student2 (section B)
+ta_limited, ta_limited_p = make_user(account, "Quiz Section TA", "quiz_ta_#{SecureRandom.hex(4)}@example.com")
+course.enroll_ta(ta_limited, enrollment_state: "active", section: section_a, limit_privileges_to_course_section: true)
 
 # Published graded quiz with groups, questions, overrides, submissions, events
 quiz_pub = course.quizzes.create!(
@@ -168,6 +171,7 @@ puts JSON.generate(
   student2_p: student2_p.id,
   student2_id: student2.id,
   outsider_p: outsider_p.id,
+  ta_limited_p: ta_limited_p.id,
   twin_rails:,
   twin_rust:
 )

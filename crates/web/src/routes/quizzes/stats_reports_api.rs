@@ -9,20 +9,31 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use canvas_db::quizzes_store::{self as qdb, QuizRow, QuizStatisticsRow};
+use canvas_flags::Env as FlagEnv;
 use canvas_jobs::progress::{self, Progress};
 use canvas_jobs::ruby::{self, Target};
 use canvas_jobs::queue::Strand;
+use canvas_policy::Policy;
+use canvas_policy::files_facts::load_files;
+use canvas_policy::ids::AccountId;
+use canvas_serializers::attachment::{
+    AttachmentNeed, AttachmentOpts, AttachmentRows, AttachmentUrlOpts, attachment_json,
+};
+use canvas_serializers::user::UserArgs;
+use canvas_serializers::{Need, Rows, Unported};
 use serde_json::{Map, Value, json};
 
 use super::super::courses::{
-    Outcome, accept_language, english, english_context, find_course, require_user, unauthorized,
+    Outcome, Perm, accept_language, english, english_context, find_course, require_user,
+    ruby_array, unauthorized, view,
 };
 use super::common::{
-    accepts_jsonapi, eval_course_perms, eval_quiz_rights, fmt_time, load_course_perm, parse_id,
-    quiz_visible_to_user,
+    accepts_jsonapi, eval_course_perms, eval_quiz_rights, fmt_time, load_course_perm,
+    overrides_grant_visibility_to_user, parse_id, serialize_quiz_submission_json,
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page, Param};
+use crate::policy_flags::PolicyFlags;
 
 const REPORT_TYPES: &[&str] = &["student_analysis", "item_analysis"];
 const DEFAULT_MAX_QUESTIONS: i64 = 100;
@@ -254,13 +265,61 @@ async fn serialize_quiz_report(
     includes: &[&str],
     jsonapi: bool,
 ) -> Result<Value, Fallback> {
-    // If a CSV attachment exists, fall back to Rails so AttachmentSerializer matches byte-for-byte.
-    if qdb::find_quiz_statistics_attachment_id(pool, stat.id)
-        .await?
-        .is_some()
-    {
-        return Err(Fallback("quiz_report with csv attachment"));
-    }
+    let att_id = qdb::find_quiz_statistics_attachment_id(pool, stat.id).await?;
+    let file_json: Option<Value> = if let Some(aid) = att_id {
+        if includes.contains(&"file") {
+            let me = call.ctx.login.as_ref().map(|l| l.user.id);
+            let domain_root = call.ctx.domain_root_account.id;
+            let arows = AttachmentRows::load(
+                pool,
+                &AttachmentNeed {
+                    attachments: vec![aid],
+                    ..AttachmentNeed::default()
+                },
+                domain_root,
+            )
+            .await?;
+            let site_admin = canvas_db::accounts::special(pool, "site_admin")
+                .await?
+                .ok_or(Fallback("no site admin"))?
+                .id;
+            let mut fscope = arows.policy_scope(me, domain_root);
+            fscope.accounts.push(AccountId(site_admin));
+            let facts = load_files(pool, &fscope).await?;
+            let mut pflags = PolicyFlags::new(&call.ctx.app.flags);
+            let fenv = FlagEnv {
+                pool,
+                registry: &call.ctx.app.flags,
+                site_admin_id: Some(site_admin),
+                domain_root_account_id: Some(domain_root),
+                local: call.ctx.app.test_mode,
+            };
+            let now = call.ctx.clock.now_naive();
+            let url_opts = AttachmentUrlOpts::default();
+            let att_opts = AttachmentOpts::default();
+            let obj = pflags
+                .settle(&fenv, |features| {
+                    let p = Policy::new(&facts, features, now);
+                    attachment_json(
+                        &p,
+                        &arows,
+                        me,
+                        domain_root,
+                        &call.origin,
+                        aid,
+                        &url_opts,
+                        &att_opts,
+                    )
+                })
+                .await?
+                .map_err(|Unported(why)| Fallback(why))?;
+            Some(Value::Object(obj))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let mut conn = pool.acquire().await?;
     let prog: Option<Progress> =
@@ -317,6 +376,9 @@ async fn serialize_quiz_report(
         if includes.contains(&"progress") {
             m.insert("progress".into(), p.json(None, &call.origin));
         }
+    }
+    if let Some(fval) = file_json {
+        m.insert("file".into(), fval);
     }
     if jsonapi {
         m.insert(
@@ -666,18 +728,83 @@ async fn outstanding_index_action(
         return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
     };
     let slice = page.slice(&outstanding);
-    // If there are outstanding rows with users to sideload, fall back so `user_json` sideload matches exactly.
-    if !slice.is_empty() {
-        return Err(Fallback("outstanding_quiz_submissions non-empty user sideload"));
+
+    let qs_ids: Vec<i64> = slice.iter().map(|s| s.id).collect();
+    let ver_map = qdb::version_numbers_batch(pool, "Quizzes::QuizSubmission", &qs_ids).await?;
+    let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
+        && super::common::feature_enabled(
+            &call,
+            canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
+            "timer_without_autosubmission",
+        )
+        .await?;
+
+    let mut subs_out = Vec::with_capacity(slice.len());
+    let mut uids: Vec<i64> = Vec::new();
+    for qs in slice {
+        let excused = match qs.submission_id {
+            Some(sid) => qdb::submission_is_excused(pool, sid).await?,
+            None => false,
+        };
+        let ver = ver_map.get(&qs.id).copied().unwrap_or(0);
+        subs_out.push(serialize_quiz_submission_json(
+            &call.origin,
+            course.id,
+            &quiz,
+            qs,
+            excused,
+            ver,
+            now,
+            timer_autosubmit_disabled,
+        ));
+        let Some(uid) = qs.user_id else {
+            return Err(Fallback("outstanding_quiz_submissions nil user_id"));
+        };
+        if !uids.contains(&uid) {
+            uids.push(uid);
+        }
     }
+
+    let users_out: Vec<Value> = if uids.is_empty() {
+        Vec::new()
+    } else {
+        let domain_root = call.ctx.domain_root_account.id;
+        let need = Need {
+            users: uids.clone(),
+            course_json: vec![course.id],
+            ..Need::default()
+        };
+        let rows = Rows::load(pool, &need, domain_root).await?;
+        let mut uperm = Perm::load(&call, &rows.policy_scope(me, domain_root)).await?;
+        let avatar_inc = vec!["avatar_url".to_string()];
+        uperm
+            .ask(|p| {
+                let v = view(&call, p, &rows);
+                let mut out = Vec::with_capacity(slice.len());
+                for qs in slice {
+                    let uid = qs.user_id.unwrap();
+                    let obj = v.user_json(&UserArgs {
+                        user: uid,
+                        includes: &avatar_inc,
+                        course: Some(course.id),
+                        enrollments: None,
+                        excludes: &[],
+                    })?;
+                    out.push(Value::Object(obj));
+                }
+                Ok::<_, Unported>(out)
+            })
+            .await?
+            .map_err(|Unported(why)| Fallback(why))?
+    };
 
     let base_url = format!("{}/api/v1/courses/{}/quizzes", call.origin, course.id);
     let link = page.link_header(&base_url, &call.params);
     Ok(api::with_link(
         call.json(json!({
             "meta": { "primaryCollection": "quiz_submissions" },
-            "quiz_submissions": [],
-            "users": []
+            "quiz_submissions": subs_out,
+            "users": users_out
         })),
         &link,
     ))
@@ -766,45 +893,74 @@ async fn submission_users_index_action(
         return Ok(unauthorized(&call));
     }
 
-    // Check if there are any students; for non-empty or complex includes/DA, fall back to Rails.
-    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
-    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
-    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
-    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
-    let q_ovs: Vec<&_> = all_ovs.iter().collect();
-    let _ = quiz_visible_to_user(&quiz, &cp, me, &q_ovs, &ov_students, &[])?;
+    // Respect limited section visibility for TAs/teachers with section restrictions.
+    let limited_secs: Option<Vec<i64>> = if cp.user_has_been_admin {
+        if let Some(uid) = me {
+            let limits = qdb::user_admin_section_limits(pool, course.id, uid).await?;
+            if !limits.is_empty() && limits.iter().all(|(lim, _)| *lim) {
+                Some(limits.into_iter().filter_map(|(_, sid)| sid).collect())
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
-    if quiz.only_visible_to_overrides || !all_ovs.is_empty() {
-        return Err(Fallback("quiz_submission_users differentiated assignments"));
-    }
-    let student_ids = qdb::course_student_user_ids(pool, course.id, None).await?;
+    let all_student_ids =
+        qdb::course_students_ordered_with_inactive(pool, course.id, limited_secs.as_deref())
+            .await?;
+
+    // Differentiated assignments filter (`able_to_see_quiz_in_course_with_da`)
+    let visible_student_ids: Vec<i64> = if quiz.only_visible_to_overrides {
+        let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+        let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
+        if all_ovs.iter().any(|o| o.context_module_id.is_some()) {
+            return Err(Fallback("quiz_submission_users module overrides"));
+        }
+        let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
+        let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+        let q_ovs: Vec<&_> = all_ovs.iter().collect();
+        let sec_map =
+            qdb::user_student_section_ids_multi(pool, course.id, &all_student_ids).await?;
+        let mut out = Vec::new();
+        for uid in all_student_ids {
+            let secs = sec_map.get(&uid).map(Vec::as_slice).unwrap_or(&[]);
+            if overrides_grant_visibility_to_user(uid, &q_ovs, &ov_students, secs)? {
+                out.push(uid);
+            }
+        }
+        out
+    } else {
+        all_student_ids
+    };
+
     let submitted_param = call.params.get("submitted");
     let filtered_ids: Vec<i64> = if let Some(s) = submitted_param {
         let want_submitted = parse_bool_str(Some(s));
-        let subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &student_ids).await?;
+        let subs =
+            qdb::list_quiz_submissions_for_users(pool, quiz.id, &visible_student_ids).await?;
         let sub_uids: HashMap<i64, ()> = subs
             .iter()
             .filter(|qs| qs.workflow_state != "settings_only")
             .filter_map(|qs| qs.user_id.map(|u| (u, ())))
             .collect();
-        student_ids
+        visible_student_ids
             .into_iter()
             .filter(|uid| sub_uids.contains_key(uid) == want_submitted)
             .collect()
     } else {
-        student_ids
+        visible_student_ids
     };
-
-    if !filtered_ids.is_empty() {
-        return Err(Fallback("quiz_submission_users non-empty user serializer"));
-    }
 
     let per_page = call
         .params
         .get("per_page")
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(10)
+        .unwrap_or(30)
         .min(100);
     let page_num = call
         .params
@@ -812,20 +968,169 @@ async fn submission_users_index_action(
         .and_then(|s| s.parse::<usize>().ok())
         .filter(|&n| n > 0)
         .unwrap_or(1);
-    let template = format!(
-        "{}/api/v1/courses/{}/quizzes/{}/submission_users?page={{page}}",
+    let total_count = filtered_ids.len();
+    let page_count = if total_count == 0 {
+        0
+    } else {
+        total_count.div_ceil(per_page)
+    };
+    let start = (page_num - 1).saturating_mul(per_page);
+    let page_uids: Vec<i64> = if start >= total_count {
+        Vec::new()
+    } else {
+        let end = (start + per_page).min(total_count);
+        filtered_ids[start..end].to_vec()
+    };
+
+    let includes = ruby_array(&call.params, "include").unwrap_or_default();
+    let inc_qs = includes.iter().any(|i| i == "quiz_submissions");
+    let user_includes: Vec<String> = includes
+        .iter()
+        .filter(|i| i.as_str() != "quiz_submissions")
+        .cloned()
+        .collect();
+
+    let mut qs_by_uid: HashMap<i64, qdb::QuizSubmissionRow> = HashMap::new();
+    let mut qs_sideload: Vec<Value> = Vec::new();
+    if inc_qs && !page_uids.is_empty() {
+        let subs = qdb::list_quiz_submissions_for_users(pool, quiz.id, &page_uids).await?;
+        let qs_ids: Vec<i64> = subs.iter().map(|s| s.id).collect();
+        let ver_map = qdb::version_numbers_batch(pool, "Quizzes::QuizSubmission", &qs_ids).await?;
+        let now = call.ctx.clock.now_naive();
+        let timer_autosubmit_disabled = quiz.disable_timer_autosubmission
+            && super::common::feature_enabled(
+                &call,
+                canvas_db::feature_flags::ContextRef::Account(course.root_account_id),
+                "timer_without_autosubmission",
+            )
+            .await?;
+        for qs in subs {
+            if let Some(uid) = qs.user_id {
+                qs_by_uid.insert(uid, qs);
+            }
+        }
+        for &uid in &page_uids {
+            if let Some(qs) = qs_by_uid.get(&uid) {
+                let excused = match qs.submission_id {
+                    Some(sid) => qdb::submission_is_excused(pool, sid).await?,
+                    None => false,
+                };
+                let ver = ver_map.get(&qs.id).copied().unwrap_or(0);
+                let mut val = serialize_quiz_submission_json(
+                    &call.origin,
+                    course.id,
+                    &quiz,
+                    qs,
+                    excused,
+                    ver,
+                    now,
+                    timer_autosubmit_disabled,
+                );
+                if let Some(m) = val.as_object_mut() {
+                    m.insert("id".into(), Value::String(qs.id.to_string()));
+                    // `Quizzes::QuizSubmissionSerializer` invokes `quiz_submission_json`
+                    // without a scope user, so `score`/`kept_score` are omitted here.
+                    m.remove("score");
+                    m.remove("kept_score");
+                }
+                qs_sideload.push(val);
+            }
+        }
+    }
+
+    let users_out: Vec<Value> = if page_uids.is_empty() {
+        Vec::new()
+    } else {
+        let domain_root = call.ctx.domain_root_account.id;
+        let need = Need {
+            users: page_uids.clone(),
+            ..Need::default()
+        };
+        let rows = Rows::load(pool, &need, domain_root).await?;
+        let mut uperm = Perm::load(&call, &rows.policy_scope(me, domain_root)).await?;
+        uperm
+            .ask(|p| {
+                let v = view(&call, p, &rows);
+                let mut out = Vec::with_capacity(page_uids.len());
+                for &uid in &page_uids {
+                    let mut obj = v.user_json(&UserArgs {
+                        user: uid,
+                        includes: &user_includes,
+                        course: None,
+                        enrollments: None,
+                        excludes: &[],
+                    })?;
+                    obj.insert("id".into(), Value::String(uid.to_string()));
+                    if inc_qs {
+                        let qs_link = qs_by_uid
+                            .get(&uid)
+                            .map(|qs| Value::String(qs.id.to_string()))
+                            .unwrap_or(Value::Null);
+                        obj.insert("links".into(), json!({ "quiz_submission": qs_link }));
+                    }
+                    out.push(Value::Object(obj));
+                }
+                Ok::<_, Unported>(out)
+            })
+            .await?
+            .map_err(|Unported(why)| Fallback(why))?
+    };
+
+    let base_url = format!(
+        "{}/api/v1/courses/{}/quizzes/{}/submission_users",
         call.origin, course.id, quiz.id
     );
-    Ok(call.json(json!({
-        "meta": {
-            "pagination": {
-                "per_page": per_page,
-                "page": page_num,
-                "template": template,
-                "page_count": 0,
-                "count": 0
-            }
-        },
-        "users": []
-    })))
+    let build_page_url = |page_str: &str| -> String {
+        let mut qs_parts: Vec<String> = Vec::new();
+        for inc in &includes {
+            qs_parts.push(format!(
+                "include%5B%5D={}",
+                form_urlencoded::byte_serialize(inc.as_bytes()).collect::<String>()
+            ));
+        }
+        qs_parts.push(format!("page={page_str}"));
+        qs_parts.push(format!("per_page={per_page}"));
+        if let Some(s) = submitted_param {
+            let b = if parse_bool_str(Some(s)) { "true" } else { "false" };
+            qs_parts.push(format!("submitted={b}"));
+        }
+        format!("{base_url}?{}", qs_parts.join("&"))
+    };
+    let last_page = page_count.max(1);
+    let cur_url = build_page_url(&page_num.to_string());
+    let first_url = build_page_url("1");
+    let last_url = build_page_url(&last_page.to_string());
+    let template = build_page_url("{page}");
+
+    let mut pag = Map::new();
+    pag.insert("per_page".into(), Value::Number(per_page.into()));
+    pag.insert("page".into(), Value::Number(page_num.into()));
+    pag.insert("template".into(), Value::String(template));
+    pag.insert("page_count".into(), Value::Number(page_count.into()));
+    pag.insert("count".into(), Value::Number(total_count.into()));
+    pag.insert("current".into(), Value::String(cur_url.clone()));
+    pag.insert("first".into(), Value::String(first_url.clone()));
+    pag.insert("last".into(), Value::String(last_url.clone()));
+    let mut link_parts = vec![format!("<{cur_url}>; rel=\"current\"")];
+    if page_num < last_page {
+        let next_url = build_page_url(&(page_num + 1).to_string());
+        pag.insert("next".into(), Value::String(next_url.clone()));
+        link_parts.push(format!("<{next_url}>; rel=\"next\""));
+    }
+    if page_num > 1 {
+        let prev_url = build_page_url(&(page_num - 1).to_string());
+        pag.insert("prev".into(), Value::String(prev_url.clone()));
+        link_parts.push(format!("<{prev_url}>; rel=\"prev\""));
+    }
+    link_parts.push(format!("<{first_url}>; rel=\"first\""));
+    link_parts.push(format!("<{last_url}>; rel=\"last\""));
+
+    let mut root = Map::new();
+    root.insert("meta".into(), json!({ "pagination": Value::Object(pag) }));
+    if inc_qs {
+        root.insert("quiz_submissions".into(), Value::Array(qs_sideload));
+    }
+    root.insert("users".into(), Value::Array(users_out));
+    let res = call.json(Value::Object(root));
+    Ok(api::with_link(res, &link_parts.join(",")))
 }

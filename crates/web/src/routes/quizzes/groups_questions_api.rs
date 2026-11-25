@@ -20,7 +20,8 @@ use super::super::courses::{
     unauthorized,
 };
 use super::common::{
-    decode_yaml_json, eval_course_perms, eval_quiz_rights, load_course_perm, parse_id,
+    decode_yaml_json, eval_course_perms, eval_quiz_rights, load_course_perm,
+    load_observer_context, load_quiz_submission_for_attempt, parse_id,
     quiz_submission_grants_right, quiz_visible_to_user, serialize_question_json,
     serialize_quiz_group_json, site_admin_feature_enabled,
 };
@@ -130,7 +131,8 @@ async fn groups_index_action(
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
     let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
@@ -184,7 +186,8 @@ async fn groups_show_action(
 
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let mut perm = load_course_perm(&call, course.id, &[]).await?;
-    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
     let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
     let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
     let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
@@ -327,9 +330,41 @@ async fn groups_create_action(
     let bank_id = match fields.bank_id_raw.as_deref().filter(|s| !s.trim().is_empty()) {
         None => None,
         Some(raw_b) => {
-            // Finding a bank checks account/course/user read permissions; fallback when a bank is specified
-            let _ = raw_b;
-            return Err(Fallback("quiz_groups create with assessment_question_bank_id"));
+            if let Ok(bid) = raw_b.trim().parse::<i64>() {
+                if let Some((ctx_type, ctx_id)) =
+                    qdb::find_assessment_question_bank_ctx(pool, bid).await?
+                {
+                    let can_read_course_banks = perm
+                        .ask(|p| {
+                            p.grants(
+                                &p.facts.courses[&canvas_policy::ids::CourseId(course.id)],
+                                me.map(canvas_policy::ids::UserId),
+                                "read_question_banks",
+                            )
+                        })
+                        .await?;
+                    let bookmarked = match me {
+                        Some(uid) => qdb::user_has_bookmarked_bank(pool, bid, uid).await?,
+                        None => false,
+                    };
+                    let readable = match ctx_type.as_str() {
+                        "Course" if ctx_id == course.id => can_read_course_banks || bookmarked,
+                        "User" if me == Some(ctx_id) => true,
+                        "Account" => {
+                            let chain = qdb::account_chain_for_ip_filters(pool, course.account_id)
+                                .await?;
+                            let inherited = chain.iter().any(|a| a.id == ctx_id);
+                            inherited && (can_read_course_banks || bookmarked)
+                        }
+                        _ => false,
+                    };
+                    if readable { Some(bid) } else { None }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
         }
     };
 
@@ -661,8 +696,8 @@ async fn questions_index_action(
 
     // Branch 1: submission-scoped question list (`quiz_submission_id` + `quiz_submission_attempt`)
     if let (Some(raw_qsid), Some(raw_att)) = (
-        call.params.get("quiz_submission_id"),
-        call.params.get("quiz_submission_attempt"),
+        call.params.get("quiz_submission_id").filter(|s| !s.trim().is_empty()),
+        call.params.get("quiz_submission_attempt").filter(|s| !s.trim().is_empty()),
     ) {
         let qs = if raw_qsid == "self" {
             let Some(uid) = me else {
@@ -689,10 +724,14 @@ async fn questions_index_action(
         }
 
         let requested_attempt = raw_att.trim().parse::<i32>().unwrap_or(-1);
-        if qs.attempt != Some(requested_attempt) {
-            // Historical attempt lookup via `versions` YAML
-            return Err(Fallback("quiz_questions historical submission attempt"));
-        }
+        let qs = if qs.attempt != Some(requested_attempt) {
+            match load_quiz_submission_for_attempt(pool, &qs, requested_attempt).await? {
+                Some((_, hist_qs)) => hist_qs,
+                None => return Ok(call.error(ApiError::NotFound)),
+            }
+        } else {
+            qs
+        };
 
         // Security: check `results_visible?` before exposing submission questions!
         if !rights.review_grades {
