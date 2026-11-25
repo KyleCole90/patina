@@ -1,0 +1,290 @@
+{% if omit_from_final_grade %}<div class="alert alert-info omit-from-final-warning">
+    This assignment does not count toward the final grade.
+  </div>
+{% endif %}<div id="edit_assignment_header" class="{% if is_quiz_lti %}no-line{% endif %}"></div>
+
+
+  <div id="select_context_content_dialog" style="display: none;">
+    <div style="margin-bottom: 5px; display: none;">
+      <a href="/courses/{{ course_id }}/external_tools/%7B%7B%20id%20%7D%7D/resource_selection" id="select_content_resource_selection_url" style="display: none;">&nbsp;</a>
+Add       <select style="margin-bottom: 0px" id="add_module_item_select" aria-label="Select the type of content to add.">
+        <option value="context_external_tool" class="context_module_content">External Tool</option>
+      </select>
+ to <span class="holder_name">module</span>    </div>
+      <div id="context_external_tools_select" class="module_item_option">
+        <div style="font-size: 0.8em;" role="alert">
+          <i class="icon-link"></i>
+          Select a tool from the list below, or enter a URL for an external tool you already know is configured with Basic LTI to add a link to it to this <span class="holder_type">module</span>.
+        </div>
+        <a href="/api/v1/courses/{{ course_id }}/lti_apps/launch_definitions?per_page=100&amp;placements%5B%5D=assignment_selection&amp;placements%5B%5D=resource_selection" class="external_tools_url" style="display: none;">&nbsp;</a>
+        <input type="hidden" name="custom_params" id="external_tool_create_custom_params" />
+        <input type="hidden" name="assignment_id" id="external_tool_create_assignment_id" />
+        <input type="hidden" name="iframe_width" id="external_tool_create_iframe_width"/>
+        <input type="hidden" name="iframe_height" id="external_tool_create_iframe_height"/>
+        <input type="hidden" name="line_item" id="external_tool_create_line_item"/>
+        <input type="hidden" name="description" id="external_tool_create_description"/>
+        <input type="hidden" name="available" id="external_tool_create_available"/>
+        <input type="hidden" name="submission" id="external_tool_create_submission"/>
+        <input type="hidden" id="external_tool_create_preserve_existing_assignment_name" />
+        <table>
+          <tr>
+            <td colspan="2">
+              <ul class="tools" style="max-height: 250px; overflow: auto;">
+                <li class="message" style="margin: 10px 0;">Loading...</li>
+                <li class="tool" style="display: none;">
+                  <a href="#" class="name"></a>
+                  <div class="description"></div>
+                </li>
+              </ul>
+            </td>
+          </tr>
+          <tr>
+            <td><label for="external_tool_create_url">URL:</label></td>
+            <td>
+              <input type="text" name="url" id="external_tool_create_url" style="width: 200px;"/>
+              <div class="domain_message" style="font-size: 0.8em; display: none;">
+                to use this tool the domain must match <span class="domain">&nbsp;</span>
+              </div>
+            </td>
+          </tr>
+          <tr class='select_item_name'>
+            <td><label for="external_tool_create_title">Page Name:</label></td>
+            <td><input type="text" name="title" id="external_tool_create_title" style="width: 120px;"/></td>
+          </tr>
+          <tr>
+              <td colspan="2">
+              <input type="checkbox" name="new_tab" id="external_tool_create_new_tab" {% if module_links_default_new_tab %}checked{% endif %} />
+              <label for="external_tool_create_new_tab">Load in a new tab</label>
+            </td>
+          </tr>
+        </table>
+      </div>
+    <div class="button-container">
+      <button type="button" class="cancel_button btn">Cancel</button>
+      <button type="button" class="add_item_button btn btn-primary">Add Item</button>
+    </div>
+  </div>
+
+<div id="edit_letter_grades_form" style="display: none;">
+  <div class="grading_standard" id="grading_standard_{{ gs_id }}">
+  <div class="display_grading_standard">
+    <div class="standard_title text-center">
+      <div style="float: right;" class="displaying links">
+        <a href="#"
+           class="find_grading_standard_link no-hover"
+           aria-label="Find an Existing Grading Scheme"
+           title="Find an Existing Grading Scheme">
+          <img alt="Find" src="{{ find_png }}" /> Select Another Scheme
+        </a>
+        <a
+          aria-label="Edit Grading Scheme {{ gs_title }}"
+          class="edit_grading_standard_link no-hover {% if gs_read_only %}read_only{% endif %}"
+          href="#"
+          title="Edit Grading Scheme {{ gs_title }}"
+        >
+          <i class="icon-edit standalone-icon"></i>
+        </a>
+        <a
+          aria-label="Remove Grading Scheme {{ gs_title }}"
+          class="remove_grading_standard_link no-hover "
+          href="#"
+          title="Remove Grading Scheme {{ gs_title }}"
+        >
+         <i class="icon-end standalone-icon"></i>
+        </a>
+      </div>
+      <strong class="displaying title">{{ gs_title }}</strong>
+      <div class="editing_box">
+        <label for="grading_standard_title">Scheme Name:</label>
+        <input type="text"
+               id="grading_standard_title"
+               name="grading_standard[title]"
+               class="scheme_name"
+               value="{{ gs_title }}"
+               style="width: 200px;"/>
+      </div>
+    </div>
+    <table style="width: 100%; margin-bottom: 20px;" class="grading_standard_data">
+      <caption class="screenreader-only">
+        Current grading scheme for this assignment
+      </caption>
+      <thead>
+        <tr>
+          <th id="name_header" style="text-align: left; padding-right: 10px; width: 25%;">Name:</th>
+          <th colspan="3" style="width: 75%;">
+            <div style="float: left; margin-left: 10px;">Range:</div>
+            <div class="clear"></div>
+          </th>
+        </tr>
+      </thead>
+      <tr class="insert_grading_standard" style="display: none; font-size: 0.7em; line-height: 0.6em;">
+        <td colspan="4">
+          <a
+            aria-label="insert above {{ gs_first_name }}"
+            class="insert_grading_standard_link"
+            href="#"
+          >
+            insert here
+          </a>
+        </td>
+      </tr>
+      {% for row in gs_rows %}
+        <tr class="grading_standard_row">
+          <td style="width: 25%;">
+            <div class="editing_box">
+              <input type="text" class="standard_name" name="grading_standard[standard_data][scheme_{{ loop.index0 }}][name]" value="{{ row.name }}" style="width: 100px;" aria-labelledby="name_header"/>
+            </div>
+            <div class="displaying name">
+              {{ row.name }}
+            </div>
+          </td>
+          <td style="padding: 2px 5px; width: 25%;" class="max_score_cell" aria-label="Upper limit of range">
+            <div class="editing_box" aria-hidden="true">
+              <span class="edit_max_score">
+                {{ row.upper }}
+              </span>%
+            </div>
+            <div class="displaying">
+              <span class="max_score">
+                {% if loop.first %}{{ row.upper }}{% else %}&lt; {{ row.upper }}{% endif %}
+              </span>%
+            </div>
+          </td>
+          <td style="padding: 2px 5px; width: 25%;">
+            <div class="editing_box">
+              <span style="padding-right: 5px;" aria-hidden="true"> to </span>
+              <input
+                type="text"
+                class="standard_value"
+                title="Lower limit of range"
+                aria-label="Lower limit of range"
+                name="grading_standard[standard_data][scheme_{{ loop.index0 }}][value]"
+                value="{{ row.lower_raw }}"
+                style="width: 37px;"/>%
+            </div>
+            <div class="displaying">
+              <span style="padding-right: 5px;"> to </span>
+              <span class="min_score">{{ row.lower }}</span>%
+            </div>
+          </td>
+          <td class="editing_box" style="padding: 2px 5px 2px 15px; width: 25%;">
+            <a
+              aria-label="Remove row {{ row.name }}"
+              class="delete_row_link no-hover"
+              href="#"
+              tabindex="0"
+              title="Remove row"
+            >
+              <i class="icon-end standalone-icon"></i>
+            </a>
+          </td>
+        </tr>
+        <tr class="insert_grading_standard" style="display: none; font-size: 0.7em; line-height: 0.6em;">
+          <td colspan="4">
+            <a
+              aria-label="insert below {{ row.name }}"
+              class="insert_grading_standard_link"
+              href="#"
+            >
+              insert here
+            </a>
+          </td>
+        </tr>
+      {% endfor %}
+      <tr class="grading_standard_row blank" style="display: none;">
+        <td>
+          <div class="editing_box">
+            <input type="text" class="standard_name" name="grading_standard[standard_data][scheme_blank][name]" value="" style="width: 100px;"/>
+          </div>
+          <div class="displaying">
+            &nbsp;
+          </div>
+        </td>
+        <td style="padding: 2px 5px;">
+          <div class="editing_box">
+            <span style="padding-right: 5px;"> to </span>
+            <span class="edit_max_score">&nbsp;</span>%
+          </div>
+          <div class="displaying">
+            <span style="padding-right: 5px;"> to </span>
+            <span class="max_score">&nbsp;</span>%
+          </div>
+        </td>
+        <td style="padding: 2px 5px;">
+          <div class="editing_box">
+            <input type="text" class="standard_value" name="grading_standard[standard_data][scheme_blank][value]" value="" style="width: 30px;"/>%
+          </div>
+          <div class="displaying">
+            <span class="min_score">&nbsp;</span>%
+          </div>
+        </td>
+        <td class="editing_box" style="padding: 2px 5px 2px 15px;">
+          <a href="#" class="delete_row_link no-hover"><i class="icon-end standalone-icon"></i></a>
+        </td>
+      </tr>
+    </table>
+    <div class="displaying" style="text-align: right;">
+        <a href="/courses/{{ course_id }}/grading_standards">manage grading schemes</a>
+      <button type="button" class="done_button btn">Done</button>
+    </div>
+    <div class="editing_box form-actions">
+      <button type="button" class="btn cancel_button">Cancel</button>
+      <button type="button" class="btn btn-primary save_button">Save</button>
+    </div>
+  </div>
+  <div style="display: none;" class="find_grading_standard">
+    <a href="/courses/{{ course_id }}/grading_standards" rel="nofollow" class="grading_standards_url" style="display: none;">&nbsp;</a>
+    <div class="loading_message" style="margin: 10px; text-align: center;">
+      Loading Grading Schemes...
+    </div>
+    <table class="side_tabs_table grading_standards_holder" style="display: none;">
+      <tr>
+        <td class="left">
+          <ul class="grading_standards_select unstyled_list side_tabs">
+            <li class="grading_standard_select blank" style="display: none;">
+              <a href="#">
+                <span class="title">Some standard</span>
+                <span class="id" style="display: none;">&nbsp;</span>
+              </a>
+              <div class="display_name" style="font-size: 0.8em;">Full name, smaller text</div>
+            </li>
+          </ul>
+        </td>
+        <td class="right">
+          <div class="side_tabs_content grading_standards">
+            <div style="margin-bottom: 10px; display: none;" class="grading_standard_brief blank">
+              <span class="id" style="display: none;">&nbsp;</span>
+              <div>
+                <div class="pull-left">
+                  <a href="#" class="select_grading_standard_link"><b class="title">&nbsp;</b></a>
+                  <span class="user_name" style="padding-left: 10px; font-size: 0.8em; color: #888;">
+                    &nbsp;
+                  </span>
+                </div>
+                <div class="clear"></div>
+              </div>
+              <div class="clear"></div>
+              <div style="margin-left: 30px;" class="details">
+                <table style="font-size: 0.8em;">
+                  <tr class="details_row blank" style="display: none;">
+                    <td class="name" style="padding-right: 20px;">&nbsp;</td>
+                    <td style="padding: 2px 5px;"><span class="value">&nbsp;</span>%</td>
+                    <td style="padding: 2px 5px;"> to </td>
+                    <td style="padding: 2px 5px;"><span class="next_value">&nbsp;</span>%</td>
+                  </tr>
+                </table>
+              </div>
+              <button type="button" class="btn select_grading_standard_link">Use This Grading Scheme</button>
+            </div>
+          </div>
+        </td>
+      </tr>
+    </table>
+    <div style="margin-top: 5px; text-align: right"><a href="#" class="cancel_find_grading_standard_link">Cancel</a></div>
+  </div>
+  <a href="{{ gs_update_url }}" style="display: none;" class="update_grading_standard_url">&nbsp;</a>
+  <textarea id="default_grading_standard_data" style="display: none;">[[&quot;A&quot;,0.94],[&quot;A-&quot;,0.9],[&quot;B+&quot;,0.87],[&quot;B&quot;,0.84],[&quot;B-&quot;,0.8],[&quot;C+&quot;,0.77],[&quot;C&quot;,0.74],[&quot;C-&quot;,0.7],[&quot;D+&quot;,0.67],[&quot;D&quot;,0.64],[&quot;D-&quot;,0.61],[&quot;F&quot;,0.0]]</textarea>
+</div>
+  <a href="/courses/{{ course_id }}/grading_standards" style="display: none;" class="create_grading_standard_url">&nbsp;</a>
+  <a href="/courses/{{ course_id }}/grading_standards/%7B%7B%20id%20%7D%7D" style="display: none;" id="update_grading_standard_url">&nbsp;</a>
+</div>

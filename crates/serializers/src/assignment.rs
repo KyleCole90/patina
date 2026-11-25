@@ -331,14 +331,33 @@ impl AssignmentRows {
                     }
                     None => None,
                 };
+                let (sub_asgs, normal_asgs): (Vec<i64>, Vec<i64>) = c_asgs
+                    .iter()
+                    .copied()
+                    .partition(|id| r.assignments.get(id).is_some_and(|a| a.has_sub_assignments));
                 if need.include_needs_grading {
-                    for (aid, cnt) in adb::needs_grading_counts(pool, cid, &c_asgs, vis_secs.as_deref()).await? {
+                    for (aid, cnt) in adb::needs_grading_counts(pool, cid, &normal_asgs, vis_secs.as_deref()).await? {
+                        r.needs_grading_counts.insert(aid, cnt);
+                    }
+                    for (aid, cnt) in
+                        adb::needs_grading_counts_for_sub_assignments(pool, cid, &sub_asgs, vis_secs.as_deref()).await?
+                    {
                         r.needs_grading_counts.insert(aid, cnt);
                     }
                 }
                 if need.include_needs_grading_by_section {
                     for (aid, sid, cnt) in
-                        adb::needs_grading_counts_by_section(pool, cid, &c_asgs, vis_secs.as_deref()).await?
+                        adb::needs_grading_counts_by_section(pool, cid, &normal_asgs, vis_secs.as_deref()).await?
+                    {
+                        r.needs_grading_by_section.entry(aid).or_default().push((sid, cnt));
+                    }
+                    for (aid, sid, cnt) in adb::needs_grading_counts_by_section_for_sub_assignments(
+                        pool,
+                        cid,
+                        &sub_asgs,
+                        vis_secs.as_deref(),
+                    )
+                    .await?
                     {
                         r.needs_grading_by_section.entry(aid).or_default().push((sid, cnt));
                     }
@@ -1010,9 +1029,6 @@ impl AssignmentView<'_> {
         if !has(args.exclude_response_fields, "needs_grading_count") && self.view.course_can(course_id, "manage_grades") {
             if a.moderated_grading && a.grades_published_at.is_none() {
                 return Err(Unported("needs_grading_count for unpublished moderated assignment"));
-            }
-            if a.has_sub_assignments {
-                return Err(Unported("needs_grading_count for assignment with sub_assignments"));
             }
             if args.needs_grading_count_by_section {
                 let secs: Vec<Value> = self

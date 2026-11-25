@@ -8,25 +8,44 @@
 //! - `GET /courses/:course_id/assignments/:assignment_id/rubric` (`assignments#rubric`)
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD as B64_STD, URL_SAFE_NO_PAD};
 use canvas_db::assignments_store as store;
 use canvas_db::feature_flags::ContextRef;
+use canvas_db::files_store;
+use canvas_db::outcomes_rubrics_rows as ordb;
+use canvas_db::outcomes_rubrics_writes as orw;
 use canvas_db::page_env_store as penv;
+use canvas_db::serializer_assignment_rows as adb;
 use canvas_flags::{Env as FlagEnv, Target};
 use canvas_policy::Policy;
 use canvas_policy::coursework_facts::{CourseworkScope, load as load_coursework};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_serializers::assignment::{AssignmentArgs, AssignmentNeed, AssignmentRows, AssignmentView};
+use canvas_serializers::assignment_group::AssignmentGroupArgs;
+use canvas_serializers::{Unported, View};
+use chrono::{Datelike, NaiveDateTime, Timelike};
+use hmac::{Hmac, Mac};
+use minijinja::{Environment, context};
 use serde_json::{Map, Value, json};
+use sha2::Sha256;
 use yaml_rust2::Yaml;
 
-use super::parse_id;
+use super::{jwt_encryption_key, parse_id, random_uuid_v4};
 use crate::AppState;
 use crate::api::Fallback;
-use crate::page::{self, CourseShell, Crumb, Page, Req, Shell};
+use crate::page::env_helpers::{
+    ConditionalReleaseOpts, account_inherited_bool, course_date_range_json, course_inherited_bool,
+    insert_conditional_release_js_env, section_list_json,
+};
+use crate::page::rce::{RceContext, RceInputs, ToolContext, external_tools_display_hashes, insert_rce_js_env};
+use crate::page::{self, CourseShell, Crumb, Page, Req, Shell, assets};
 use crate::policy_flags::PolicyFlags;
 
 const SHOW_RIGHTS: &[&'static str] = &[
@@ -44,7 +63,77 @@ const SHOW_RIGHTS: &[&'static str] = &[
     "manage_tags_add",
     "manage_tags_edit",
     "manage_tags_delete",
+    "manage_files_add",
+    "manage_files_edit",
+    "manage_grading_schemes",
+    "set_grading_scheme",
+    "manage_outcomes",
+    "manage_groups_add",
+    "manage_groups_manage",
+    "direct_share",
+    "use_student_view",
 ];
+
+const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
+    ("A", 0.94),
+    ("A-", 0.9),
+    ("B+", 0.87),
+    ("B", 0.84),
+    ("B-", 0.8),
+    ("C+", 0.77),
+    ("C", 0.74),
+    ("C-", 0.7),
+    ("D+", 0.67),
+    ("D", 0.64),
+    ("D-", 0.61),
+    ("F", 0.0),
+];
+
+fn templates() -> &'static Environment<'static> {
+    static ENV: OnceLock<Environment<'static>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut e = Environment::new();
+        // Match Rails ERB::Util.html_escape: escape & < > " ' (as &#39;), never `/`
+        e.set_formatter(|out, state, value| {
+            if matches!(state.auto_escape(), minijinja::AutoEscape::Html) && !value.is_safe() {
+                let s = value.to_string();
+                let mut escaped = String::with_capacity(s.len());
+                for ch in s.chars() {
+                    match ch {
+                        '&' => escaped.push_str("&amp;"),
+                        '<' => escaped.push_str("&lt;"),
+                        '>' => escaped.push_str("&gt;"),
+                        '"' => escaped.push_str("&quot;"),
+                        '\'' => escaped.push_str("&#39;"),
+                        _ => escaped.push(ch),
+                    }
+                }
+                out.write_str(&escaped)?;
+            } else {
+                minijinja::escape_formatter(out, state, value)?;
+            }
+            Ok(())
+        });
+        e.add_template("edit.html", include_str!("../../../templates/assignments/edit.html"))
+            .expect("edit.html template");
+        e.add_template(
+            "show_teacher.html",
+            include_str!("../../../templates/assignments/show_teacher.html"),
+        )
+        .expect("show_teacher.html template");
+        e.add_template(
+            "show_sidebar.html",
+            include_str!("../../../templates/assignments/show_sidebar.html"),
+        )
+        .expect("show_sidebar.html template");
+        e.add_template(
+            "rubrics_component.html",
+            include_str!("../../../templates/assignments/rubrics_component.html"),
+        )
+        .expect("rubrics_component.html template");
+        e
+    })
+}
 
 // ---------------------------------------------------------------------------
 // Entry points
@@ -493,6 +582,336 @@ async fn peer_reviews_inner(
 }
 
 // ---------------------------------------------------------------------------
+// Shared page helpers for `#show`, `#new`, and `#edit`
+// ---------------------------------------------------------------------------
+
+fn sign_secure_params_jwt(lti_assignment_id: &str) -> Result<String, Fallback> {
+    let jwt_key = jwt_encryption_key()?;
+    let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"HS256"}"#);
+    let mut payload_map = Map::new();
+    payload_map.insert(
+        "lti_assignment_id".into(),
+        Value::String(lti_assignment_id.to_string()),
+    );
+    let raw_json = Value::Object(payload_map).to_string();
+    let payload = URL_SAFE_NO_PAD.encode(raw_json.as_bytes());
+    let signing_input = format!("{header}.{payload}");
+    let mut mac = Hmac::<Sha256>::new_from_slice(jwt_key.as_bytes())
+        .map_err(|_| Fallback("jwt hmac init"))?;
+    mac.update(signing_input.as_bytes());
+    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
+    Ok(format!("{signing_input}.{sig}"))
+}
+
+fn account_inherited_i64(chain: &[penv::AccountSettingRow], key: &str) -> i64 {
+    let mut value: i64 = 0;
+    for acc in chain {
+        let s = Settings::parse(acc.settings.as_deref());
+        let Some(raw) = s.get(key) else { continue };
+        if raw.is_null() {
+            continue;
+        }
+        let (val_yaml, locked) = match raw {
+            Yaml::Hash(h) => {
+                let v = h
+                    .get(&Yaml::String("value".into()))
+                    .or_else(|| h.get(&Yaml::String(":value".into())));
+                let locked = h
+                    .get(&Yaml::String("locked".into()))
+                    .or_else(|| h.get(&Yaml::String(":locked".into())))
+                    .is_some_and(|l| matches!(l, Yaml::Boolean(true)));
+                (v, locked)
+            }
+            other => (Some(other), false),
+        };
+        let parsed = match val_yaml {
+            Some(Yaml::Integer(n)) => *n,
+            Some(Yaml::String(s)) => s.parse().unwrap_or(0),
+            _ => 0,
+        };
+        if locked {
+            return parsed;
+        }
+        value = parsed;
+    }
+    value
+}
+
+fn course_inherited_string(
+    course_settings: Option<&str>,
+    account_chain: &[penv::AccountSettingRow],
+    key: &str,
+) -> Option<String> {
+    let mut acc_val: Option<String> = None;
+    for acc in account_chain {
+        let s = Settings::parse(acc.settings.as_deref());
+        let Some(raw) = s.get(key) else { continue };
+        if raw.is_null() {
+            continue;
+        }
+        let (val_yaml, locked) = match raw {
+            Yaml::Hash(h) => {
+                let v = h
+                    .get(&Yaml::String("value".into()))
+                    .or_else(|| h.get(&Yaml::String(":value".into())));
+                let locked = h
+                    .get(&Yaml::String("locked".into()))
+                    .or_else(|| h.get(&Yaml::String(":locked".into())))
+                    .is_some_and(|l| matches!(l, Yaml::Boolean(true)));
+                (v, locked)
+            }
+            other => (Some(other), false),
+        };
+        let parsed = match val_yaml {
+            Some(Yaml::String(s)) => Some(s.clone()),
+            _ => None,
+        };
+        if locked {
+            return parsed;
+        }
+        if parsed.is_some() {
+            acc_val = parsed;
+        }
+    }
+    let cs = Settings::parse(course_settings);
+    match cs.get(key) {
+        Some(Yaml::String(s)) => Some(s.clone()),
+        _ => acc_val,
+    }
+}
+
+/// `Course#usage_rights_required?`: an inherited setting. `chain` runs root
+/// first; the first locked account value wins, then the course's own value,
+/// then the nearest account's value.
+fn inherited_usage_rights_required<'a>(
+    course_settings: Option<&str>,
+    chain: impl Iterator<Item = Option<&'a str>>,
+) -> bool {
+    let mut account_val = false;
+    for s in chain {
+        if let Some((val, locked)) = Settings::parse(s).inheritable("usage_rights_required") {
+            if locked {
+                return val;
+            }
+            account_val = val;
+        }
+    }
+    Settings::parse(course_settings)
+        .inheritable("usage_rights_required")
+        .map_or(account_val, |(val, _)| val)
+}
+
+fn course_setting_bool(course_settings: Option<&str>, key: &str) -> bool {
+    let cs = Settings::parse(course_settings);
+    match cs.get(key) {
+        Some(Yaml::Boolean(b)) => *b,
+        Some(Yaml::String(s)) => matches!(s.as_str(), "true" | "1" | "yes"),
+        _ => false,
+    }
+}
+
+async fn root_outcome_group_json_for_course(
+    req: &Req,
+    course_id: i64,
+    course_name: Option<&str>,
+    root_account_id: i64,
+    can_manage_outcomes: bool,
+) -> Result<Value, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let group = match ordb::find_root_outcome_group(pool, Some(("Course", course_id))).await? {
+        Some(g) => g,
+        None => {
+            orw::create_outcome_group(
+                pool,
+                Some(("Course", course_id)),
+                None,
+                None,
+                course_name.unwrap_or(""),
+                None,
+                None,
+                root_account_id,
+                req.ctx.clock.now_naive(),
+            )
+            .await?
+        }
+    };
+    let prefix = format!("/api/v1/courses/{course_id}");
+    let mut h = Map::new();
+    h.insert("id".into(), json!(group.id));
+    h.insert("title".into(), Value::String(group.title));
+    h.insert("vendor_guid".into(), group.vendor_guid.map_or(Value::Null, Value::String));
+    h.insert("url".into(), Value::String(format!("{prefix}/outcome_groups/{}", group.id)));
+    h.insert("subgroups_url".into(), Value::String(format!("{prefix}/outcome_groups/{}/subgroups", group.id)));
+    h.insert("outcomes_url".into(), Value::String(format!("{prefix}/outcome_groups/{}/outcomes", group.id)));
+    h.insert("can_edit".into(), json!(can_manage_outcomes));
+    h.insert("import_url".into(), Value::String(format!("{prefix}/outcome_groups/{}/import", group.id)));
+    h.insert("context_id".into(), group.context_id.map_or(Value::Null, Value::from));
+    h.insert("context_type".into(), group.context_type.map_or(Value::Null, Value::String));
+    h.insert("description".into(), group.description.map_or(Value::Null, Value::String));
+    Ok(Value::Object(h))
+}
+
+fn default_grading_scheme_json() -> Value {
+    Value::Array(
+        DEFAULT_GRADING_SCHEME
+            .iter()
+            .map(|(label, bound)| json!([label, bound]))
+            .collect(),
+    )
+}
+
+fn default_grading_scheme_template_rows() -> Vec<Value> {
+    let mut rows = Vec::with_capacity(DEFAULT_GRADING_SCHEME.len());
+    let mut prev_pct: f64 = 100.0;
+    for &(name, bound) in DEFAULT_GRADING_SCHEME {
+        let lower_pct = (bound * 100.0 * 100.0).round() / 100.0;
+        let fmt_pct = |v: f64| -> String {
+            if (v - v.round()).abs() < 1e-9 {
+                format!("{}", v.round() as i64)
+            } else {
+                format!("{v}")
+            }
+        };
+        let lower_str = fmt_pct(lower_pct);
+        let upper_str = fmt_pct(prev_pct);
+        rows.push(json!({
+            "name": name,
+            "upper": upper_str,
+            "lower": lower_str,
+            "lower_raw": lower_str,
+        }));
+        prev_pct = lower_pct;
+    }
+    rows
+}
+
+fn page_encryption_key(req: &Req) -> Result<&str, Fallback> {
+    req.ctx
+        .app
+        .encryption_keys
+        .first()
+        .map(String::as_str)
+        .ok_or(Fallback("no encryption key"))
+}
+
+fn readable_submission_types(raw: Option<&str>) -> Option<String> {
+    let s = raw.unwrap_or("").trim();
+    if s.is_empty() || matches!(s, "none" | "not_graded" | "wiki_page") {
+        return None;
+    }
+    let parts: Vec<&str> = s
+        .split(',')
+        .filter_map(|t| match t.trim() {
+            "online_quiz" => Some("a quiz"),
+            "online_upload" => Some("a file upload"),
+            "online_text_entry" => Some("a text entry box"),
+            "online_url" => Some("a website url"),
+            "student_annotation" => Some("a student annotation"),
+            "discussion_topic" => Some("a discussion post"),
+            "wiki_page" => Some("a content page"),
+            "media_recording" => Some("a media recording"),
+            "on_paper" => Some("on paper"),
+            "external_tool" => Some("an external tool"),
+            "peer_review" => Some("a peer review"),
+            _ => None,
+        })
+        .collect();
+    to_sentence(&parts, " or ")
+}
+
+fn to_sentence(parts: &[&str], last_sep: &str) -> Option<String> {
+    match parts.len() {
+        0 => None,
+        1 => Some(parts[0].to_string()),
+        2 => Some(format!("{}{}{}", parts[0], last_sep, parts[1])),
+        n => {
+            let head = parts[..n - 1].join(", ");
+            let connector = if last_sep == " or " { ", or " } else { ", and " };
+            Some(format!("{head}{connector}{}", parts[n - 1]))
+        }
+    }
+}
+
+fn format_points_display(pts: Option<f64>) -> String {
+    match pts {
+        None => "None".into(),
+        Some(v) => {
+            if (v - v.round()).abs() < 1e-9 {
+                format!("{}", v.round() as i64)
+            } else {
+                format!("{v}")
+            }
+        }
+    }
+}
+
+fn present_time_utc(dt: NaiveDateTime) -> String {
+    let (is_pm, hour12) = dt.hour12();
+    let ampm = if is_pm { "pm" } else { "am" };
+    if dt.minute() == 0 {
+        format!("{hour12}{ampm}")
+    } else {
+        format!("{hour12}:{:02}{ampm}", dt.minute())
+    }
+}
+
+fn present_date_utc(dt: NaiveDateTime, now: NaiveDateTime, no_words: bool) -> String {
+    let d = dt.date();
+    let today = now.date();
+    if !no_words {
+        let diff = (d - today).num_days();
+        if diff == 0 {
+            return "Today".into();
+        } else if diff == 1 {
+            return "Tomorrow".into();
+        } else if diff == -1 {
+            return "Yesterday".into();
+        } else if (0..7).contains(&diff) {
+            return dt.format("%A").to_string();
+        }
+    }
+    if d.year() == today.year() {
+        dt.format("%b %-d").to_string()
+    } else {
+        dt.format("%b %-d, %Y").to_string()
+    }
+}
+
+fn datetime_string_utc(dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    format!("{} at {}", present_date_utc(dt, now, false), present_time_utc(dt))
+}
+
+fn is_fancy_midnight(dt: NaiveDateTime) -> bool {
+    dt.hour() == 23 && dt.minute() == 59 && dt.second() == 59
+}
+
+fn format_override_date_cell(
+    dt: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+    is_due: bool,
+) -> (String, String, Option<String>) {
+    match dt {
+        None => ("-".into(), "N/A".into(), None),
+        Some(t) => {
+            let full = datetime_string_utc(t, now);
+            let display = if is_due && is_fancy_midnight(t) {
+                present_date_utc(t, now, true)
+            } else {
+                full.clone()
+            };
+            (display, full.clone(), Some(full))
+        }
+    }
+}
+
+fn ruby_round_if_whole_attr(pts: Option<f64>) -> String {
+    match pts {
+        None => String::new(),
+        Some(v) => format!("{v}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 3. `assignments#show` (`GET /courses/:id/assignments/:id`)
 // ---------------------------------------------------------------------------
 
@@ -508,26 +927,121 @@ async fn show_assignment_inner(
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
-
     let pool = req.ctx.app.db.default_pool();
-    let Some(asg) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
+    let fenv = flag_env(&req, &shell);
+    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
+        .await?
+        .ok_or(Fallback("assignments#show course flag target"))?;
+
+    // `before_action :redirect_peer_review_sub_assignment`
+    let pr_alloc = fenv
+        .feature_enabled(&course_target, "peer_review_allocation_and_grading")
+        .await?;
+    if pr_alloc {
+        if let Some(parent_id) = store::find_peer_review_sub_parent(pool, course_id, asg_id).await? {
+            let loc = format!("{}/courses/{course_id}/assignments/{parent_id}", shell.base_url);
+            return Ok(crate::redirect::found(&loc));
+        }
+    }
+
+    let Some(asg_page) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
         return Err(Fallback("assignments HTML 404 error page"));
     };
-    if asg.workflow_state == "deleted" {
+    if asg_page.workflow_state == "deleted" {
         return Err(Fallback("assignments#show deleted flash redirect"));
     }
 
-    let can_read = assignment_perm(&req, &shell, course_id, asg.id, "read").await?;
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+
+    // Load full assignment rows & policy once so visibility, lock_info, and permissions match Rails.
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: vec![asg_id],
+        viewer: Some(me),
+        include_peer_review: pr_alloc,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, shell.root.id, now).await?;
+    let (mut gscope, cw_scope) = rows.policy_scopes(Some(me), shell.root.id);
+    gscope.accounts.push(AccountId(shell.site_admin));
+    let mut facts = load_groups(pool, &gscope).await?;
+    load_coursework(pool, &mut facts, &cw_scope).await?;
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+    let enc_key = page_encryption_key(&req)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let (
+        can_read,
+        visible,
+        locked_is_some,
+        can_update,
+        can_grade,
+        can_manage_assign_to,
+        can_submit,
+        can_read_own_sub,
+    ) = pflags
+        .settle(&fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            let a_fact = facts
+                .coursework
+                .assignments
+                .get(&asg_id)
+                .ok_or(Unported("show assignment policy fact missing"))?;
+            let can_read = p.grants(a_fact, Some(UserId(me)), "read");
+            if !can_read {
+                return Ok((false, false, false, false, false, false, false, false));
+            }
+            let v = View {
+                p: &p,
+                rows: &rows.base,
+                viewer: Some(me),
+                domain_root: shell.root.id,
+                origin: &shell.base_url,
+            };
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let a_row = &rows.assignments[&asg_id];
+            let visible = av.assignment_visible_to_user(a_row, Some(me));
+            let lock = av.assignment_lock_info(a_row)?;
+            let can_update = p.grants(a_fact, Some(UserId(me)), "update");
+            let can_grade = p.grants(a_fact, Some(UserId(me)), "grade");
+            let can_manage_assign_to = p.grants(a_fact, Some(UserId(me)), "manage_assign_to");
+            let can_submit = p.grants(a_fact, Some(UserId(me)), "submit");
+            let can_read_own_sub = p.grants(a_fact, Some(UserId(me)), "read_own_submission");
+            Ok::<_, Unported>((
+                true,
+                visible,
+                lock.is_some(),
+                can_update,
+                can_grade,
+                can_manage_assign_to,
+                can_submit,
+                can_read_own_sub,
+            ))
+        })
+        .await??;
+
     if !can_read {
         return Err(Fallback("assignments#show unauthorized HTML"));
     }
+    if !visible {
+        return Err(Fallback("assignments#show not visible flash redirect"));
+    }
+    if req.params.has("submitted") || req.params.has("confetti") {
+        return Err(Fallback("assignments#show flash or confetti param"));
+    }
 
-    // Redirect linked quiz / discussion_topic (avoiding classic HTML rendering!)
-    if let Some(quiz_id) = asg.quiz_id {
+    // Redirect linked quiz / discussion_topic (before view rendering).
+    if let Some(quiz_id) = asg_page.quiz_id {
         let loc = format!("{}/courses/{course_id}/quizzes/{quiz_id}", shell.base_url);
         return Ok(crate::redirect::found(&loc));
     }
-    if let Some(topic_id) = asg.discussion_topic_id {
+    if let Some(topic_id) = asg_page.discussion_topic_id {
         let loc = format!(
             "{}/courses/{course_id}/discussion_topics/{topic_id}",
             shell.base_url
@@ -535,23 +1049,1008 @@ async fn show_assignment_inner(
         return Ok(crate::redirect::found(&loc));
     }
 
-    let fenv = flag_env(&req, &shell);
-    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
+    let a_row = rows
+        .assignments
+        .get(&asg_id)
+        .ok_or(Fallback("assignments#show row missing"))?;
+
+    let is_external_tool = a_row.submission_types.as_deref() == Some("external_tool");
+    let is_wiki_page = a_row.submission_types.as_deref() == Some("wiki_page");
+    let is_quiz_lti = is_external_tool && rows.external_tool_tags.get(&asg_id).is_some_and(|t| t.url.as_deref().is_some_and(|u| u.contains("quizzes")));
+    if is_external_tool || is_wiki_page {
+        return Err(Fallback("assignments#show external_tool or wiki_page"));
+    }
+    if locked_is_some {
+        return Err(Fallback("assignments#show locked"));
+    }
+
+    let course_env = penv::course_env(pool, course_id)
         .await?
-        .ok_or(Fallback("assignments#show course flag target"))?;
+        .ok_or(Fallback("assignments#show course row"))?;
+    let index_meta = store::course_index_meta(pool, course_id)
+        .await?
+        .ok_or(Fallback("assignments#show course meta"))?;
+    let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?
+        .ok_or(Fallback("assignments#show root flag target"))?;
+    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
+        .await?
+        .ok_or(Fallback("assignments#show site_admin flag target"))?;
+    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
+        .await?
+        .ok_or(Fallback("assignments#show account flag target"))?;
+
+    // Narrow fallbacks for unmodeled course/assignment features
+    if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
+        return Err(Fallback("assignments#show grading periods"));
+    }
+    if store::course_is_blueprint_child(pool, course_id).await?
+        || store::course_is_blueprint_master(pool, course_id).await?
+    {
+        return Err(Fallback("assignments#show blueprint course"));
+    }
+    if fenv.feature_enabled(&course_target, "horizon_course").await? {
+        return Err(Fallback("assignments#show horizon course"));
+    }
+    if a_row.turnitin_enabled
+        || a_row.vericite_enabled
+        || a_row.annotatable_attachment_id.is_some()
+        || store::assignment_has_config_tool_lookup(pool, asg_id).await?
+        || store::assignment_has_active_asset_processors(pool, asg_id).await?
+    {
+        return Err(Fallback("assignments#show plagiarism or annotation or asset_processor"));
+    }
+
+    let is_admin = ctx.can("read_as_admin");
+    let in_module = store::assignment_in_any_context_module(pool, asg_id).await?;
+    // `context_module_action(:read)` updates progressions for students when in a module.
+    if in_module && !is_admin {
+        return Err(Fallback("assignments#show module progression"));
+    }
+
+    let a2_student = fenv
+        .feature_enabled(&course_target, "assignments_2_student")
+        .await?;
     let a2_teacher = fenv
         .feature_enabled(&course_target, "assignments_2_teacher")
         .await?;
     let a2_enh_teacher = fenv
         .feature_enabled(&course_target, "assignment_enhancements_teacher_view")
         .await?;
-    let a2_student = fenv
-        .feature_enabled(&course_target, "assignments_2_student")
+    let a2_param_ok = req
+        .params
+        .get("assignments_2")
+        .map_or(true, |v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "0" | "f" | "no"));
+
+    let has_pr_sub = store::peer_review_sub_for_parent(pool, asg_id).await?.is_some();
+    let title = a_row.title.clone().unwrap_or_default();
+
+    // --- Branch A: A2 Student View (`render_a2_student_view?`) ---
+    if a2_student
+        && !is_admin
+        && !is_quiz_lti
+        && a2_param_ok
+        && req.params.get("display") != Some("borderless")
+    {
+        if store::user_is_active_observer(pool, course_id, me).await? {
+            return Err(Fallback("assignments#show a2 observer"));
+        }
+        if req.params.has("reviewee_id")
+            || req.params.has("anonymous_asset_id")
+            || req.params.has("module_item_id")
+        {
+            return Err(Fallback("assignments#show a2 peer_review or module_item"));
+        }
+        if index_meta.grading_standard_id.is_some()
+            || store::account_chain_has_default_grading_standard(pool, &account_ids).await?
+        {
+            return Err(Fallback("assignments#show a2 custom grading standard"));
+        }
+        let user_sub = store::find_user_submission_page(pool, asg_id, me).await?;
+        let has_submitted_or_graded = user_sub.as_ref().is_some_and(|s| {
+            s.submission_type.is_some() || s.grade.is_some() || s.score.is_some() || s.excused == Some(true)
+        });
+        if has_submitted_or_graded && can_read_own_sub && ctx.can("read_grades") && in_module {
+            return Err(Fallback("assignments#show a2 submission module action"));
+        }
+        if !store::user_has_active_student_enrollment(pool, course_id, me).await? {
+            return Err(Fallback("assignments#show a2 non-student enrollment"));
+        }
+
+        // Log asset access just like Rails `log_asset_access(@assignment, "assignments", @assignment.assignment_group)`
+        let ag_code = a_row
+            .assignment_group_id
+            .map(|gid| format!("assignment_group_{gid}"))
+            .unwrap_or_else(|| "unknown".into());
+        let _ = canvas_db::courses_rows::log_course_asset_access(
+            pool,
+            me,
+            course_id,
+            course_env.root_account_id,
+            &format!("assignment_{asg_id}"),
+            "assignments",
+            &ag_code,
+            None,
+            Some(&title),
+            now,
+        )
+        .await;
+
+        let stickers = fenv
+            .feature_enabled(&course_target, "submission_stickers")
+            .await?;
+        let orig_reports = fenv
+            .feature_enabled(&site_admin_target, "originality_reports_for_a2")
+            .await?;
+        let enhanced_rubrics = fenv
+            .feature_enabled(&course_target, "enhanced_rubrics")
+            .await?;
+        let confetti = fenv
+            .feature_enabled(&root_target, "confetti_for_assignments")
+            .await?;
+        let emojis = fenv
+            .feature_enabled(&course_target, "submission_comment_emojis")
+            .await?;
+        let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id)
+            .await?;
+        let course_pacing = course_setting_bool(course_env.settings.as_deref(), "enable_course_paces");
+        let graphql_sub_id = user_sub
+            .as_ref()
+            .map(|s| Value::String(B64_STD.encode(format!("Submission-{}", s.id))))
+            .unwrap_or(Value::Null);
+        let peer_display_name = if user_sub.is_some() {
+            if a_row.anonymous_peer_reviews {
+                Value::String("Anonymous student".into())
+            } else {
+                Value::String(shell.user.name.clone().unwrap_or_default())
+            }
+        } else {
+            Value::Null
+        };
+
+        let mut env = Map::new();
+        env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), Value::Null);
+        env.insert(
+            "media_comment_asset_string".into(),
+            Value::String(format!("user_{me}")),
+        );
+        env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
+        env.insert(
+            "OBSERVER_OPTIONS".into(),
+            json!({
+                "OBSERVED_USERS_LIST": [],
+                "CAN_ADD_OBSERVEE": false,
+            }),
+        );
+        env.insert("enrollment_state".into(), json!("active"));
+        env.insert("can_submit_assignment_from_section".into(), json!(true));
+        env.insert("stickers_enabled".into(), json!(stickers));
+
+        let files_tab_enabled = ctx.tab_enabled(page::nav::TAB_FILES);
+        insert_rce_js_env(
+            &mut env,
+            &RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &req.host,
+                has_user: true,
+                context: RceContext::Course {
+                    account_id: course_env.account_id,
+                    can_upload_files: ctx.can("manage_files_add"),
+                    can_edit_files: ctx.can("manage_files_edit"),
+                    read_as_admin: false,
+                    files_tab_enabled,
+                },
+                account_chain: Some(&account_chain),
+            },
+        )
         .await?;
 
-    // If neither A2 teacher nor A2 student shell applies (or query overrides it), hand classic ERB to Rails.
-    let _ = (a2_teacher, a2_enh_teacher, a2_student, ctx);
-    Err(Fallback("assignments#show html view"))
+        env.insert("a2_student_view".into(), json!(true));
+        env.insert("peer_review_mode_enabled".into(), json!(false));
+        env.insert("peer_review_available".into(), json!(false));
+        env.insert("peer_display_name".into(), peer_display_name);
+        env.insert("originality_reports_for_a2_enabled".into(), json!(orig_reports));
+        env.insert("restrict_quantitative_data".into(), json!(rqd));
+        env.insert("grading_scheme".into(), default_grading_scheme_json());
+        env.insert("points_based".into(), json!(false));
+        env.insert("scaling_factor".into(), json!(1.0));
+        env.insert("enhanced_rubrics_enabled".into(), json!(enhanced_rubrics));
+        env.insert("course_pacing_enabled".into(), json!(course_pacing));
+        env.insert(
+            "peer_review_allocation_and_grading".into(),
+            json!(pr_alloc && has_pr_sub),
+        );
+        env.insert("belongs_to_unpublished_module".into(), json!(false));
+        env.insert("ASSIGNMENT_ID".into(), Value::String(raw_asg));
+        env.insert("CONFETTI_ENABLED".into(), json!(confetti));
+        env.insert("EMOJIS_ENABLED".into(), json!(emojis));
+        env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list(&account_chain));
+        env.insert("COURSE_ID".into(), json!(course_id));
+        env.insert("ISOBSERVER".into(), json!(false));
+        env.insert("ORIGINALITY_REPORTS_FOR_A2".into(), json!(orig_reports));
+        env.insert("PREREQS".into(), json!({}));
+        env.insert("SUBMISSION_ID".into(), graphql_sub_id);
+
+        let page = ctx.page(Page {
+            title: Some(title.clone()),
+            js_bundles: vec!["assignments_show_student"],
+            css_bundles: vec!["assignments_2_student"],
+            env,
+            crumbs: vec![
+                Crumb::link(
+                    "Assignments",
+                    format!("{}/courses/{course_id}/assignments", shell.base_url),
+                ),
+                Crumb::link(
+                    title,
+                    format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+                ),
+            ],
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content: String::new(),
+            ..Page::default()
+        });
+        return page::render(&req, &shell, page).await;
+    }
+
+    // Classic student view (when `assignments_2_student` is off) stays a narrow fallback.
+    if !is_admin {
+        return Err(Fallback("assignments#show classic student view"));
+    }
+
+    // --- Teacher / Admin Views (A2 Teacher OR Classic Teacher) ---
+    if store::user_has_limited_section_visibility(pool, course_id, me).await? {
+        return Err(Fallback("assignments#show limited section visibility"));
+    }
+    let filter_sg_flag = fenv
+        .feature_enabled(&root_target, "filter_speed_grader_by_student_group")
+        .await?;
+    let filter_sg_enabled = filter_sg_flag
+        && course_setting_bool(
+            course_env.settings.as_deref(),
+            "filter_speed_grader_by_student_group",
+        )
+        && !(a_row.group_category_id.is_some() && !a_row.grade_group_students_individually);
+    if filter_sg_enabled {
+        return Err(Fallback("assignments#show filter_speed_grader_by_student_group"));
+    }
+
+    let assign_to_tags =
+        account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
+    let can_manage_tags = ctx.can("manage_tags_add")
+        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_delete");
+    let post_grades_flag = fenv.feature_enabled(&course_target, "post_grades").await?;
+    let post_to_sis = post_grades_flag
+        || store::has_post_grades_lti_tool(pool, course_id, &account_ids).await?;
+    let new_sis_integrations = fenv
+        .feature_enabled(&account_target, "new_sis_integrations")
+        .await?;
+    let sis_syncing = account_inherited_bool(&account_chain, "sis_syncing", false);
+    let sis_due_date_flag =
+        account_inherited_bool(&account_chain, "sis_require_assignment_due_date", false);
+    let due_date_required = sis_syncing && sis_due_date_flag && new_sis_integrations;
+
+    let root_og = root_outcome_group_json_for_course(
+        &req,
+        course_id,
+        course_env.name.as_deref(),
+        course_env.root_account_id,
+        ctx.can("manage_outcomes"),
+    )
+    .await?;
+    let sections = penv::active_course_sections(pool, course_id).await?;
+    let user_sub = store::find_user_submission_page(pool, asg_id, me).await?;
+
+    let large_roster_default =
+        account_inherited_bool(&account_chain, "large_course_rosters", false);
+    let large_roster = course_inherited_bool(
+        course_env.settings.as_deref(),
+        &account_chain,
+        "large_roster",
+        large_roster_default,
+    );
+    let can_view_sg_link = !large_roster
+        && a_row.grading_type.as_deref() != Some("not_graded")
+        && (ctx.can("manage_grades") || ctx.can("view_all_grades"));
+
+    let mut env = Map::new();
+    env.insert("ASSIGNMENT_POINTS_POSSIBLE".into(), Value::Null);
+    env.insert(
+        "media_comment_asset_string".into(),
+        Value::String(format!("user_{me}")),
+    );
+    env.insert("COURSE_ID".into(), json!(course_id));
+    env.insert(
+        "MODULE_ITEM_ID".into(),
+        req.params
+            .get("module_item_id")
+            .map_or(Value::Null, |s| Value::String(s.to_string())),
+    );
+    env.insert("ROOT_OUTCOME_GROUP".into(), root_og);
+    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
+    env.insert("POST_TO_SIS".into(), json!(post_to_sis));
+    env.insert("DUE_DATE_REQUIRED_FOR_ACCOUNT".into(), json!(due_date_required));
+    env.insert(
+        "ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(),
+        json!(assign_to_tags),
+    );
+    env.insert(
+        "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
+        json!(can_manage_tags),
+    );
+    env.insert(
+        "PEER_REVIEW_ALLOCATION_AND_GRADING_ENABLED".into(),
+        json!(pr_alloc),
+    );
+    env.insert("HAS_PEER_REVIEW_SUB_ASSIGNMENT".into(), json!(has_pr_sub));
+    env.insert(
+        "CAN_EDIT_ASSIGNMENTS".into(),
+        json!(ctx.can("manage_assignments_edit")),
+    );
+    env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
+    if let Some(ref s) = user_sub {
+        env.insert("SUBMISSION_ID".into(), json!(s.id));
+    }
+    let a11y_checker = (fenv.feature_enabled(&account_target, "a11y_checker").await?
+        && fenv.feature_enabled(&course_target, "a11y_checker_eap").await?)
+        || fenv.feature_enabled(&account_target, "a11y_checker_ga1").await?;
+    env.insert("FIRST_ANNOTATION_SUBMISSION".into(), json!(false));
+    env.insert(
+        "SETTINGS".into(),
+        json!({
+            "open_registration": false,
+            "collapse_global_nav": shell.prefs.truthy("collapse_global_nav"),
+            "release_notes_badge_disabled": false,
+            "can_add_pronouns": shell.root_settings.truthy("can_add_pronouns"),
+            "show_sections_in_course_tray": shell.root_settings.not_false("show_sections_in_course_tray"),
+            "enable_content_a11y_checker": a11y_checker,
+            "suppress_assignments": shell.root_settings.truthy("suppress_assignments"),
+            "filter_speed_grader_by_student_group": false,
+        }),
+    );
+    if can_view_sg_link && a_row.workflow_state != "unpublished" {
+        env.insert(
+            "speed_grader_url".into(),
+            Value::String(format!(
+                "/courses/{course_id}/gradebook/speed_grader?assignment_id={asg_id}"
+            )),
+        );
+    }
+
+    let files_tab_enabled = ctx.tab_enabled(page::nav::TAB_FILES);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &req.host,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course_env.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: true,
+                files_tab_enabled,
+            },
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    env.insert("ASSIGNMENT_ID".into(), json!(asg_id));
+    env.insert("PREREQS".into(), json!({}));
+
+    // Log asset access
+    let ag_code = a_row
+        .assignment_group_id
+        .map(|gid| format!("assignment_group_{gid}"))
+        .unwrap_or_else(|| "unknown".into());
+    let _ = canvas_db::courses_rows::log_course_asset_access(
+        pool,
+        me,
+        course_id,
+        course_env.root_account_id,
+        &format!("assignment_{asg_id}"),
+        "assignments",
+        &ag_code,
+        None,
+        Some(&title),
+        now,
+    )
+    .await;
+
+    let student_view_button = ctx
+        .can("use_student_view")
+        .then(|| format!("/courses/{course_id}/student_view/1"));
+
+    // --- Branch B: A2 Teacher View ---
+    if a2_teacher && a2_param_ok {
+        let page = ctx.page(Page {
+            title: Some(title.clone()),
+            js_bundles: vec!["assignments_show_teacher_deprecated"],
+            css_bundles: vec!["assignments_2_teacher"],
+            env,
+            crumbs: vec![
+                Crumb::link(
+                    "Assignments",
+                    format!("{}/courses/{course_id}/assignments", shell.base_url),
+                ),
+                Crumb::link(
+                    title,
+                    format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+                ),
+            ],
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content: String::new(),
+            student_view_button,
+            ..Page::default()
+        });
+        return page::render(&req, &shell, page).await;
+    }
+    if a2_enh_teacher {
+        let page = ctx.page(Page {
+            title: Some(title.clone()),
+            js_bundles: vec!["assignments_show_teacher"],
+            css_bundles: vec!["assignment_enhancements_teacher_view"],
+            env,
+            crumbs: vec![
+                Crumb::link(
+                    "Assignments",
+                    format!("{}/courses/{course_id}/assignments", shell.base_url),
+                ),
+                Crumb::link(
+                    title,
+                    format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+                ),
+            ],
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content: String::new(),
+            student_view_button,
+            ..Page::default()
+        });
+        return page::render(&req, &shell, page).await;
+    }
+
+    // --- Branch C: Classic Teacher View ---
+    let has_active_rubric = store::assignment_has_active_rubric_association(pool, asg_id).await?;
+    let enh_rubrics_site = fenv
+        .feature_enabled(&site_admin_target, "enhanced_rubrics_assignments")
+        .await?;
+    let enh_rubrics_course = fenv
+        .feature_enabled(&course_target, "enhanced_rubrics")
+        .await?;
+    let enhanced_rubrics = enh_rubrics_site && enh_rubrics_course;
+    if has_active_rubric {
+        return Err(Fallback("assignments#show active rubric association"));
+    }
+    if !enhanced_rubrics && !can_update {
+        return Err(Fallback("assignments#show legacy rubric read-only"));
+    }
+    if fenv
+        .feature_enabled(&root_target, "account_level_mastery_scales")
+        .await?
+    {
+        return Err(Fallback("assignments#show account_level_mastery_scales"));
+    }
+    if can_submit {
+        return Err(Fallback("assignments#show teacher can_submit"));
+    }
+    if store::assignment_has_reupload_progress(pool, asg_id).await? {
+        return Err(Fallback("assignments#show reupload progress"));
+    }
+    // If description contains Canvas links or images that `user_content` rewrites, fall back.
+    let desc_raw = a_row.description.as_deref().unwrap_or("");
+    if desc_raw.contains("data-api-endpoint")
+        || desc_raw.contains("/courses/")
+        || desc_raw.contains("/files/")
+        || desc_raw.contains("<iframe")
+        || desc_raw.contains("<script")
+    {
+        return Err(Fallback("assignments#show complex description html"));
+    }
+    // Check if dates exist and course/user timezone is non-UTC
+    let active_ovs: Vec<&adb::AssignmentOverride> = rows
+        .overrides
+        .iter()
+        .filter(|o| o.assignment_id == Some(asg_id) && o.workflow_state == "active")
+        .collect();
+    let has_any_date = a_row.due_at.is_some()
+        || a_row.unlock_at.is_some()
+        || a_row.lock_at.is_some()
+        || active_ovs
+            .iter()
+            .any(|o| o.due_at.is_some() || o.unlock_at.is_some() || o.lock_at.is_some());
+    if has_any_date {
+        let cmeta = store::course_write_meta(pool, course_id).await?;
+        if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+            return Err(Fallback("assignments#show non-UTC course time zone"));
+        }
+        if let Some(u) = canvas_db::users::profile(pool, me).await? {
+            if u.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+                return Err(Fallback("assignments#show non-UTC user time zone"));
+            }
+        }
+    }
+    // Module overrides or differentiation tags in override table -> narrow fallback
+    if active_ovs
+        .iter()
+        .any(|o| o.context_module_id.is_some() || o.unassign_item || o.set_type.as_deref() == Some("Noop"))
+    {
+        return Err(Fallback("assignments#show complex override table"));
+    }
+    if in_module {
+        let mod_ids = store::assignment_context_module_ids(pool, asg_id).await?;
+        if !mod_ids.is_empty()
+            && store::active_overrides_for_object_with_modules(pool, "assignment_id", asg_id, &mod_ids)
+                .await?
+                .iter()
+                .any(|o| o.context_module_id.is_some())
+        {
+            return Err(Fallback("assignments#show module overrides"));
+        }
+    }
+
+    let tool_ctx = ToolContext::Course(course_id);
+    let can_right = |r: &str| ctx.try_can(r);
+    let assignment_menu_tools = external_tools_display_hashes(
+        pool,
+        &shell.base_url,
+        "assignment_menu",
+        tool_ctx,
+        &account_ids,
+        &[],
+        can_right,
+    )
+    .await?;
+    if !assignment_menu_tools.is_empty() {
+        return Err(Fallback("assignments#show assignment_menu external tools"));
+    }
+    let hw_tools = if a_row
+        .submission_types
+        .as_deref()
+        .is_some_and(|st| st.contains("online_upload") || st.contains("online_url"))
+    {
+        external_tools_display_hashes(
+            pool,
+            &shell.base_url,
+            "homework_submission",
+            tool_ctx,
+            &account_ids,
+            &[],
+            can_right,
+        )
+        .await?
+    } else {
+        vec![]
+    };
+    if !hw_tools.is_empty() {
+        return Err(Fallback("assignments#show homework_submission external tools"));
+    }
+
+    let confetti = fenv
+        .feature_enabled(&root_target, "confetti_for_assignments")
+        .await?;
+    let emojis = fenv
+        .feature_enabled(&course_target, "submission_comment_emojis")
+        .await?;
+    let outcomes_decay = fenv
+        .feature_enabled(&root_target, "outcomes_new_decaying_average_calculation")
+        .await?;
+    let can_manage_groups = ctx.can("manage_groups_add") || ctx.can("manage_groups_manage");
+    let show_additional_sg = fenv
+        .feature_enabled(&site_admin_target, "additional_speedgrader_links")
+        .await?;
+
+    env.insert("EULA_URL".into(), Value::Null);
+    env.insert("EXTERNAL_TOOLS".into(), json!([]));
+    env.insert(
+        "PERMISSIONS".into(),
+        json!({
+            "context": {
+                "read_as_admin": is_admin,
+                "manage_assignments_edit": ctx.can("manage_assignments_edit"),
+            },
+            "assignment": {
+                "update": can_update,
+                "submit": can_submit,
+            },
+            "can_manage_groups": can_manage_groups,
+            "manage_rubrics": can_update,
+        }),
+    );
+    env.insert("SIMILARITY_PLEDGE".into(), Value::Null);
+    env.insert("CONFETTI_ENABLED".into(), json!(confetti));
+    env.insert("EMOJIS_ENABLED".into(), json!(emojis));
+    env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list(&account_chain));
+    env.insert(
+        "USER_ASSET_STRING".into(),
+        Value::String(format!("user_{me}")),
+    );
+    env.insert(
+        "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
+        json!(outcomes_decay),
+    );
+    if let Some(due_time) =
+        course_inherited_string(course_env.settings.as_deref(), &account_chain, "default_due_time")
+    {
+        if !due_time.is_empty() {
+            env.insert("DEFAULT_DUE_TIME".into(), json!(due_time));
+        }
+    }
+    if enhanced_rubrics {
+        let rubric_self_assess = enh_rubrics_course
+            && a2_student
+            && fenv
+                .feature_enabled(&root_target, "rubric_self_assessment")
+                .await?;
+        let ai_rubrics = enh_rubrics_course
+            && fenv.feature_enabled(&root_target, "ai_rubrics").await?;
+        env.insert("ASSIGNMENT_POINTS".into(), json!(a_row.points_possible));
+        env.insert("assigned_rubric".into(), Value::Null);
+        env.insert("rubric_association".into(), Value::Null);
+        env.insert("rubric_self_assessment_enabled".into(), json!(false));
+        env.insert("can_update_rubric_self_assessment".into(), json!(false));
+        env.insert("ACCOUNT_LEVEL_MASTERY_SCALES".into(), json!(false));
+        env.insert("ai_rubrics_enabled".into(), json!(ai_rubrics));
+        env.insert(
+            "rubric_self_assessment_ff_enabled".into(),
+            json!(rubric_self_assess),
+        );
+    } else {
+        env.insert(
+            "context_rubric_associations_url".into(),
+            Value::String(format!("/courses/{course_id}/rubric_associations")),
+        );
+    }
+    env.insert(
+        "AI_FEEDBACK_LINK".into(),
+        json!("https://inst.bid/ai/feedback"),
+    );
+
+    insert_conditional_release_js_env(
+        &mut env,
+        pool,
+        &course_env,
+        &account_chain,
+        true,
+        &ConditionalReleaseOpts {
+            include_active_rules: false,
+            can_read_or_manage_assignments: true,
+        },
+    )
+    .await?;
+    if env.contains_key("CONDITIONAL_RELEASE_ENV") {
+        return Err(Fallback("assignments#show conditional_release rule"));
+    }
+
+    // Build OverrideListPresenter rows
+    let adhoc_counts: HashMap<i64, i64> = if active_ovs
+        .iter()
+        .any(|o| o.set_type.as_deref() == Some("ADHOC"))
+    {
+        store::adhoc_current_override_counts(pool, course_id, asg_id)
+            .await?
+            .into_iter()
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut ov_rows_with_due: Vec<(Option<NaiveDateTime>, Value)> = Vec::new();
+    let mut section_ov_count = 0usize;
+    let mut has_course_ov = false;
+    let mut course_ov_ref: Option<&adb::AssignmentOverride> = None;
+    for o in &active_ovs {
+        match o.set_type.as_deref() {
+            Some("Course") => {
+                has_course_ov = true;
+                course_ov_ref = Some(*o);
+            }
+            Some("CourseSection") => {
+                section_ov_count += 1;
+                let (due, unlock, lock) = (o.due_at, o.unlock_at, o.lock_at);
+                let sec_name = o
+                    .set_id
+                    .and_then(|sid| rows.base.sections.get(&sid))
+                    .map(|s| s.name.clone())
+                    .unwrap_or_else(|| o.title.clone());
+                let (d_str, d_sr, d_tip) = format_override_date_cell(due, now, true);
+                let (u_str, u_sr, u_tip) = format_override_date_cell(unlock, now, false);
+                let (l_str, l_sr, l_tip) = format_override_date_cell(lock, now, false);
+                ov_rows_with_due.push((due, json!({
+                    "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
+                    "due_for": sec_name,
+                    "unlock_at": u_str, "unlock_sr": u_sr, "unlock_title": u_tip,
+                    "lock_at": l_str, "lock_sr": l_sr, "lock_title": l_tip,
+                })));
+            }
+            Some("Group") => {
+                let (due, unlock, lock) = (o.due_at, o.unlock_at, o.lock_at);
+                let grp_name = o
+                    .set_id
+                    .and_then(|gid| rows.groups.get(&gid))
+                    .and_then(|g| g.name.clone())
+                    .unwrap_or_else(|| o.title.clone());
+                let (d_str, d_sr, d_tip) = format_override_date_cell(due, now, true);
+                let (u_str, u_sr, u_tip) = format_override_date_cell(unlock, now, false);
+                let (l_str, l_sr, l_tip) = format_override_date_cell(lock, now, false);
+                ov_rows_with_due.push((due, json!({
+                    "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
+                    "due_for": grp_name,
+                    "unlock_at": u_str, "unlock_sr": u_sr, "unlock_title": u_tip,
+                    "lock_at": l_str, "lock_sr": l_sr, "lock_title": l_tip,
+                })));
+            }
+            Some("ADHOC") => {
+                let (due, unlock, lock) = (o.due_at, o.unlock_at, o.lock_at);
+                let due_for = if let Some(&cnt) = adhoc_counts.get(&o.id) {
+                    if cnt == 0 {
+                        "No Students".into()
+                    } else if cnt == 1 {
+                        "1 student".into()
+                    } else {
+                        format!("{cnt} students")
+                    }
+                } else {
+                    if o.title.is_empty() {
+                        "No Students".into()
+                    } else {
+                        o.title.clone()
+                    }
+                };
+                let (d_str, d_sr, d_tip) = format_override_date_cell(due, now, true);
+                let (u_str, u_sr, u_tip) = format_override_date_cell(unlock, now, false);
+                let (l_str, l_sr, l_tip) = format_override_date_cell(lock, now, false);
+                ov_rows_with_due.push((due, json!({
+                    "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
+                    "due_for": due_for,
+                    "unlock_at": u_str, "unlock_sr": u_sr, "unlock_title": u_tip,
+                    "lock_at": l_str, "lock_sr": l_sr, "lock_title": l_tip,
+                })));
+            }
+            _ => return Err(Fallback("assignments#show unknown override set_type")),
+        }
+    }
+    let active_sec_count = store::course_active_section_count(pool, course_id).await? as usize;
+    let has_base = !a_row.only_visible_to_overrides;
+    let include_everyone = (has_base || has_course_ov)
+        && !(active_sec_count > 0 && section_ov_count == active_sec_count);
+    if include_everyone {
+        let (due, unlock, lock) = if let Some(co) = course_ov_ref {
+            (co.due_at, co.unlock_at, co.lock_at)
+        } else {
+            (a_row.due_at, a_row.unlock_at, a_row.lock_at)
+        };
+        let label = if ov_rows_with_due.is_empty() {
+            "Everyone"
+        } else {
+            "Everyone else"
+        };
+        let (d_str, d_sr, d_tip) = format_override_date_cell(due, now, true);
+        let (u_str, u_sr, u_tip) = format_override_date_cell(unlock, now, false);
+        let (l_str, l_sr, l_tip) = format_override_date_cell(lock, now, false);
+        ov_rows_with_due.push((due, json!({
+            "due_at": d_str, "due_sr": d_sr, "due_title": d_tip,
+            "due_for": label,
+            "unlock_at": u_str, "unlock_sr": u_sr, "unlock_title": u_tip,
+            "lock_at": l_str, "lock_sr": l_sr, "lock_title": l_tip,
+        })));
+    }
+    // `dates_hash_visible_to` sorts dated overrides ascending first, undated (`None`) last.
+    ov_rows_with_due.sort_by_key(|(due, _)| (due.is_none(), *due));
+    let ov_rows: Vec<Value> = ov_rows_with_due.into_iter().map(|(_, v)| v).collect();
+
+    // Sidebar data
+    let can_view_grades = ctx.can("view_all_grades");
+    let mut submitted_count = 0usize;
+    let mut graded_count = 0usize;
+    let mut resubmitted_count = 0usize;
+    let mut downloadable = false;
+    if can_view_grades || can_grade {
+        let student_ids = store::course_all_student_user_ids(pool, course_id).await?;
+        let subs = store::assignment_sidebar_submissions(pool, asg_id, &student_ids).await?;
+        submitted_count = subs.len();
+        for s in &subs {
+            let is_graded = s.workflow_state == "graded"
+                || s.grade.is_some()
+                || s.excused == Some(true);
+            if is_graded {
+                graded_count += 1;
+            }
+            if is_graded && s.grade_matches_current_submission == Some(false) {
+                resubmitted_count += 1;
+            }
+            if matches!(
+                s.submission_type.as_deref(),
+                Some("online_upload" | "online_url" | "online_text_entry")
+            ) {
+                downloadable = true;
+            }
+        }
+    }
+    let st_supports_dl = a_row.submission_types.as_deref().is_some_and(|st| {
+        st.contains("online_upload") || st.contains("online_text_entry") || st.contains("online_url")
+    });
+    let show_download_submissions = submitted_count > 0 && st_supports_dl && downloadable;
+    if show_download_submissions && can_grade {
+        // `_grade_assignment.html.erb` renders a full CSRF `form_tag` when downloadable + can_grade.
+        return Err(Fallback("assignments#show download reupload form"));
+    }
+    let submissions_downloaded = if show_download_submissions {
+        store::assignment_submissions_downloads(pool, asg_id).await? > 0
+    } else {
+        false
+    };
+
+    let show_moderation_link = if asg_page.moderated_grading {
+        let acct_sf =
+            account_allows_right(&req, &shell, course_env.account_id, "select_final_grade").await?;
+        asg_page.final_grader_id == Some(me) || acct_sf
+    } else {
+        false
+    };
+    let published = a_row.workflow_state == "published";
+    let can_direct_share = ctx.can("direct_share");
+    let can_link_to_sg = show_additional_sg && can_view_sg_link;
+    let show_more_menu = can_direct_share;
+    let show_peer_review_widget = can_grade && pr_alloc && a_row.peer_reviews && has_pr_sub;
+    let show_legacy_pr_link = can_grade && a_row.peer_reviews && (!pr_alloc || !has_pr_sub);
+    let show_paces_notice =
+        course_setting_bool(course_env.settings.as_deref(), "enable_course_paces") && in_module;
+    let description_html = if desc_raw.trim().is_empty() {
+        "No additional details were added for this assignment.".to_string()
+    } else {
+        desc_raw.to_string()
+    };
+    let file_types_display = if a_row
+        .submission_types
+        .as_deref()
+        .is_some_and(|st| st.contains("online_upload"))
+    {
+        a_row.allowed_extensions.as_deref().and_then(|ext| {
+            let parts: Vec<&str> = ext
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            to_sentence(&parts, " and ")
+        })
+    } else {
+        None
+    };
+    let allowed_attempts = a_row.allowed_attempts.filter(|&n| n > 0);
+    let due_timestamp = a_row.due_at.map_or(0, |d| d.and_utc().timestamp());
+    let due_date_string = a_row
+        .due_at
+        .map(|d| d.format("%m/%d/%Y").to_string())
+        .unwrap_or_default();
+    let due_time_string = a_row
+        .due_at
+        .map(|d| d.format("%I:%M%p").to_string().to_lowercase())
+        .unwrap_or_default();
+
+    let asset_manifest = assets::get().map_err(Fallback)?;
+    let find_png = asset_manifest
+        .url_for("images/find.png")
+        .unwrap_or_else(|| "/images/find.png".into());
+    let rubric_comment_png = asset_manifest
+        .url_for("images/rubric_comment.png")
+        .unwrap_or_else(|| "/images/rubric_comment.png".into());
+
+    let legacy_rubrics_html = if !enhanced_rubrics {
+        templates()
+            .get_template("rubrics_component.html")
+            .map_err(|_| Fallback("rubrics_component template"))?
+            .render(context! {
+                course_id => course_id,
+                assignment_id => asg_id,
+                base_url => &shell.base_url,
+                find_png => &find_png,
+                rubric_comment_png => &rubric_comment_png,
+                has_module_tags => in_module,
+            })
+            .map_err(|_| Fallback("rubrics_component render"))?
+    } else {
+        String::new()
+    };
+
+    let content = templates()
+        .get_template("show_teacher.html")
+        .map_err(|_| Fallback("show_teacher template"))?
+        .render(context! {
+            omit_from_final_grade => a_row.omit_from_final_grade,
+            title => &title,
+            assignment_id => asg_id,
+            course_id => course_id,
+            base_url => &shell.base_url,
+            published => published,
+            can_publish_toggle => can_update,
+            can_manage_assign_to => can_manage_assign_to,
+            points_possible_attr => ruby_round_if_whole_attr(a_row.points_possible),
+            can_manage_assignments_edit => ctx.can("manage_assignments_edit"),
+            can_update => can_update,
+            show_moderation_link => show_moderation_link,
+            show_more_menu => show_more_menu,
+            can_link_to_speed_grader => can_link_to_sg,
+            can_direct_share => can_direct_share,
+            description_html => &description_html,
+            restrict_quantitative_data => false,
+            points_display => format_points_display(a_row.points_possible),
+            submitting_display => readable_submission_types(a_row.submission_types.as_deref()).unwrap_or_else(|| "Nothing".into()),
+            file_types_display => file_types_display,
+            allowed_attempts => allowed_attempts,
+            show_paces_notice => show_paces_notice,
+            override_rows => ov_rows,
+            enhanced_rubrics => enhanced_rubrics,
+            show_rubric_section => can_update,
+            has_active_rubric => false,
+            show_peer_review_widget => show_peer_review_widget,
+            due_timestamp => due_timestamp,
+            due_date_string => &due_date_string,
+            due_time_string => &due_time_string,
+            legacy_rubrics_html => &legacy_rubrics_html,
+            show_rubric_self_assessment => false,
+            has_module_tags => in_module,
+        })
+        .map_err(|_| Fallback("show_teacher render"))?;
+
+    let right_side = templates()
+        .get_template("show_sidebar.html")
+        .map_err(|_| Fallback("show_sidebar template"))?
+        .render(context! {
+            course_id => course_id,
+            assignment_id => asg_id,
+            can_view_grades => can_view_grades,
+            can_grade => can_grade,
+            can_view_speed_grader_link => can_view_sg_link,
+            show_download_submissions => show_download_submissions,
+            submissions_downloaded => submissions_downloaded,
+            show_legacy_peer_reviews_link => show_legacy_pr_link,
+            submitted_count => submitted_count,
+            graded_count => graded_count,
+            resubmitted_count => resubmitted_count,
+            show_crs_graphs => false,
+        })
+        .map_err(|_| Fallback("show_sidebar render"))?;
+
+    let (js_bundles, css_bundles) = if enhanced_rubrics {
+        (vec!["assignment_show"], vec!["assignments"])
+    } else {
+        (
+            vec!["assignment_show", "edit_rubric"],
+            vec!["assignments", "learning_outcomes", "side_tabs_table"],
+        )
+    };
+
+    let page = ctx.page(Page {
+        title: Some(title.clone()),
+        js_bundles,
+        css_bundles,
+        env,
+        crumbs: vec![
+            Crumb::link(
+                "Assignments",
+                format!("{}/courses/{course_id}/assignments", shell.base_url),
+            ),
+            Crumb::link(
+                title,
+                format!("{}/courses/{course_id}/assignments/{asg_id}", shell.base_url),
+            ),
+        ],
+        active_tab: Some("assignments"),
+        context_in_env: true,
+        content,
+        right_side: Some(right_side),
+        student_view_button,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
 
 // ---------------------------------------------------------------------------
@@ -564,14 +2063,33 @@ async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, 
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let shell = Shell::load(&req).await?;
-    let _ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
 
+    if req.params.has("quiz_lti") {
+        return Err(Fallback("assignments#new quiz_lti"));
+    }
     if req.params.get("submission_types") == Some("discussion_topic") {
+        if req.params.has("title")
+            || req.params.has("name")
+            || req.params.has("due_at")
+            || req.params.has("points_possible")
+            || req.params.has("assignment_group_id")
+            || req.params.has("return_to")
+        {
+            return Err(Fallback("assignments#new discussion_topic redirect with params"));
+        }
         let loc = format!(
             "{}/courses/{course_id}/discussion_topics/new",
             shell.base_url
         );
         return Ok(crate::redirect::found(&loc));
+    }
+    if req.params.get("submission_types") == Some("wiki_page") {
+        return Err(Fallback("assignments#new wiki_page redirect"));
+    }
+
+    if !ctx.can("manage_assignments_add") {
+        return Err(Fallback("assignments#new unauthorized HTML"));
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -585,12 +2103,12 @@ async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, 
     let enh_edit = fenv
         .feature_enabled(&root_target, "assignment_edit_enhancements_teacher_view")
         .await?;
-    if enh_edit && _ctx.can("manage_assignments_add") {
+    if enh_edit {
         let mut env = Map::new();
         env.insert("ASSIGNMENT_EDIT_ENHANCEMENTS_TEACHER_VIEW".into(), json!(true));
         env.insert("ASSIGNMENT_ID".into(), Value::Null);
         env.insert("COURSE_ID".into(), json!(course_id));
-        let page = _ctx.page(Page {
+        let page = ctx.page(Page {
             title: Some("Assignments".into()),
             css_bundles: vec!["assignment_enhancements_teacher_view"],
             env,
@@ -602,7 +2120,7 @@ async fn new_assignment_inner(req: Req, raw_course: String) -> Result<Response, 
         return page::render(&req, &shell, page).await;
     }
 
-    Err(Fallback("assignments#new classic edit form"))
+    render_classic_edit_or_new(&req, &shell, ctx, course_id, None).await
 }
 
 async fn edit_assignment_inner(
@@ -674,9 +2192,830 @@ async fn edit_assignment_inner(
             return Ok(crate::redirect::found(&loc));
         }
     }
+    if asg.submission_types.as_deref() == Some("wiki_page") {
+        return Err(Fallback("assignments#edit wiki_page redirect"));
+    }
 
-    let _ = emoji_deny_list;
-    Err(Fallback("assignments#edit classic edit form"))
+    render_classic_edit_or_new(&req, &shell, ctx, course_id, Some(asg_id)).await
+}
+
+async fn render_classic_edit_or_new(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    course_id: i64,
+    asg_id: Option<i64>,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+
+    // Query params that pre-populate `@assignment` fields on `#new`/`#edit`
+    if req.params.has("title")
+        || req.params.has("name")
+        || req.params.has("due_at")
+        || req.params.has("points_possible")
+        || req.params.has("submission_types")
+        || req.params.has("assignment_group_id")
+        || req.params.has("suppress_assignment")
+        || req.params.has("post_to_sis")
+        || req.params.has("quiz_lti")
+    {
+        return Err(Fallback("assignments#edit/new query prefill params"));
+    }
+
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("assignments#edit course row"))?;
+    let index_meta = store::course_index_meta(pool, course_id)
+        .await?
+        .ok_or(Fallback("assignments#edit course meta"))?;
+    let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
+    let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+    let root_settings = account_chain
+        .first()
+        .map(|a| Settings::parse(a.settings.as_deref()))
+        .unwrap_or_else(|| Settings::parse(None));
+
+    // Narrow fallbacks for rare/complex cases
+    if store::course_has_grading_periods(pool, course_id, index_meta.enrollment_term_id).await? {
+        return Err(Fallback("assignments#edit grading periods"));
+    }
+    if index_meta.grading_standard_id.is_some()
+        || store::account_chain_has_default_grading_standard(pool, &account_ids).await?
+    {
+        return Err(Fallback("assignments#edit custom grading standard"));
+    }
+    if store::course_is_blueprint_child(pool, course_id).await?
+        || store::course_is_blueprint_master(pool, course_id).await?
+    {
+        return Err(Fallback("assignments#edit blueprint course"));
+    }
+    if root_settings
+        .get("default_assignment_tool_url")
+        .is_some_and(|v| !v.is_null())
+    {
+        return Err(Fallback("assignments#edit default_assignment_tool"));
+    }
+    if store::course_has_active_lti2_tool_proxy(pool, course_id, &account_ids).await? {
+        return Err(Fallback("assignments#edit similarity lti2 proxy"));
+    }
+
+    let fenv = flag_env(req, shell);
+    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
+        .await?
+        .ok_or(Fallback("assignments#edit course flag target"))?;
+    let account_target = Target::load(&fenv, ContextRef::Account(course_env.account_id))
+        .await?
+        .ok_or(Fallback("assignments#edit account flag target"))?;
+    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?
+        .ok_or(Fallback("assignments#edit root flag target"))?;
+    let site_admin_target = Target::load(&fenv, ContextRef::Account(shell.site_admin))
+        .await?
+        .ok_or(Fallback("assignments#edit site_admin flag target"))?;
+
+    if fenv.feature_enabled(&course_target, "horizon_course").await? {
+        return Err(Fallback("assignments#edit horizon course"));
+    }
+
+    // Load assignment groups; Rails `#new` calls `ensure_assignment_group(save: false)` which calls
+    // `context.require_assignment_group` (creating the default `"Assignments"` group if none exist).
+    let mut active_group_ids: Vec<i64> = adb::course_active_assignment_group_ids(pool, course_id).await?;
+    if active_group_ids.is_empty() && asg_id.is_none() {
+        let g = store::ensure_default_assignment_group(
+            pool,
+            course_id,
+            Some(course_env.root_account_id),
+            now,
+        )
+        .await?;
+        active_group_ids.push(g.id);
+    }
+
+    let need = AssignmentNeed {
+        course: Some(course_id),
+        assignments: asg_id.into_iter().collect(),
+        assignment_groups: active_group_ids.clone(),
+        viewer: Some(me),
+        include_peer_review: true,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, shell.root.id, now).await?;
+    let (mut gscope, cw_scope) = rows.policy_scopes(Some(me), shell.root.id);
+    gscope.accounts.push(AccountId(shell.site_admin));
+
+    // Also load participating instructors into policy scope so we can check `select_final_grade`.
+    let instructors = store::course_participating_instructors(pool, course_id).await?;
+    for &(uid, _) in &instructors {
+        if !gscope.users.contains(&UserId(uid)) {
+            gscope.users.push(UserId(uid));
+        }
+    }
+
+    if let Some(aid) = asg_id {
+        let a_row = rows
+            .assignments
+            .get(&aid)
+            .ok_or(Fallback("assignments#edit row missing"))?;
+        if a_row.grading_standard_id.is_some()
+            || a_row.annotatable_attachment_id.is_some()
+            || a_row.turnitin_enabled
+            || a_row.vericite_enabled
+            || store::assignment_has_config_tool_lookup(pool, aid).await?
+            || store::assignment_has_active_asset_processors(pool, aid).await?
+        {
+            return Err(Fallback("assignments#edit complex assignment settings"));
+        }
+        let is_quiz_lti = a_row.submission_types.as_deref() == Some("external_tool")
+            && rows
+                .external_tool_tags
+                .get(&aid)
+                .is_some_and(|t| t.url.as_deref().is_some_and(|u| u.contains("quizzes")));
+        if is_quiz_lti {
+            return Err(Fallback("assignments#edit quiz_lti"));
+        }
+    }
+
+    let mut facts = load_groups(pool, &gscope).await?;
+    load_coursework(pool, &mut facts, &cw_scope).await?;
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+    let enc_key = page_encryption_key(req)?.to_string();
+    let jwt_key = jwt_encryption_key()?;
+
+    let (groups_json, existing_asg_json, available_moderators, can_manage_rubrics) = pflags
+        .settle(&fenv, |features| {
+            let p = Policy::new(&facts, features, now);
+            let v = View {
+                p: &p,
+                rows: &rows.base,
+                viewer: Some(me),
+                domain_root: shell.root.id,
+                origin: &shell.base_url,
+            };
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &enc_key,
+                jwt_key,
+            };
+            let mut gjson = Vec::with_capacity(active_group_ids.len());
+            for &gid in &active_group_ids {
+                let obj = av.assignment_group_json(&AssignmentGroupArgs {
+                    group: gid,
+                    stringify_json_ids: true,
+                    ..AssignmentGroupArgs::default()
+                })?;
+                gjson.push(Value::Object(obj));
+            }
+            let asg_json = if let Some(aid) = asg_id {
+                let obj = av.assignment_json(&AssignmentArgs {
+                    assignment: aid,
+                    include_discussion_topic: false,
+                    override_dates: false,
+                    include_peer_review: true,
+                    ..AssignmentArgs::default()
+                })?;
+                Some(obj)
+            } else {
+                None
+            };
+            let c_fact = &p.facts.courses[&CourseId(course_id)];
+            let mods: Vec<Value> = instructors
+                .iter()
+                .filter(|&&(uid, _)| p.grants(c_fact, Some(UserId(uid)), "select_final_grade"))
+                .map(|(uid, name)| json!({ "name": name, "id": uid }))
+                .collect();
+            if let Some(aid) = asg_id {
+                if let Some(fg_id) = rows.assignments.get(&aid).and_then(|a| a.final_grader_id) {
+                    if !mods.iter().any(|m| m.get("id").and_then(Value::as_i64) == Some(fg_id)) {
+                        return Err(Unported("assignments#edit inactive final_grader"));
+                    }
+                }
+            }
+            let can_rubrics = if let Some(aid) = asg_id {
+                facts
+                    .coursework
+                    .assignments
+                    .get(&aid)
+                    .is_some_and(|a| p.grants(a, Some(UserId(me)), "update"))
+            } else {
+                // `temp_record.grants_right?(user, :update)` -> course `manage_assignments_edit`
+                p.grants(c_fact, Some(UserId(me)), "manage_assignments_edit")
+            };
+            Ok::<_, Unported>((gjson, asg_json, mods, can_rubrics))
+        })
+        .await??;
+
+    // Build `ASSIGNMENT_OVERRIDES` (with `include_names: true`)
+    let overrides_json: Vec<Value> = if let Some(aid) = asg_id {
+        let mod_ids = store::assignment_context_module_ids(pool, aid).await?;
+        if !mod_ids.is_empty()
+            && store::active_overrides_for_object_with_modules(pool, "assignment_id", aid, &mod_ids)
+                .await?
+                .iter()
+                .any(|o| o.context_module_id.is_some())
+        {
+            return Err(Fallback("assignments#edit module overrides"));
+        }
+        let active_ovs: Vec<&adb::AssignmentOverride> = rows
+            .overrides
+            .iter()
+            .filter(|o| o.assignment_id == Some(aid) && o.workflow_state == "active")
+            .collect();
+        if active_ovs.is_empty() {
+            vec![]
+        } else {
+            if store::user_has_limited_section_visibility(pool, course_id, me).await? {
+                return Err(Fallback("assignments#edit overrides limited section visibility"));
+            }
+            let pr_alloc_on = fenv
+                .feature_enabled(&course_target, "peer_review_allocation_and_grading")
+                .await?;
+            let has_pr_sub = store::peer_review_sub_for_parent(pool, aid).await?.is_some();
+            if pr_alloc_on && has_pr_sub {
+                return Err(Fallback("assignments#edit peer_review child override dates"));
+            }
+            build_edit_overrides_json(pool, &rows, &active_ovs).await?
+        }
+    } else {
+        vec![]
+    };
+
+    // Group categories
+    let group_cats: Vec<Value> = store::course_collaborative_group_categories(pool, course_id)
+        .await?
+        .into_iter()
+        .map(|(id, name)| json!({ "id": id, "name": name }))
+        .collect();
+    if let Some(aid) = asg_id {
+        if let Some(gc_id) = rows.assignments.get(&aid).and_then(|a| a.group_category_id) {
+            if !group_cats.iter().any(|c| c.get("id").and_then(Value::as_i64) == Some(gc_id)) {
+                return Err(Fallback("assignments#edit deleted group_category with submissions"));
+            }
+        }
+    }
+
+    let root_folder = files_store::get_or_create_root_folder(
+        pool,
+        "Course",
+        course_id,
+        course_env.root_account_id,
+        now,
+    )
+    .await?;
+    let root_og = root_outcome_group_json_for_course(
+        req,
+        course_id,
+        course_env.name.as_deref(),
+        course_env.root_account_id,
+        ctx.can("manage_outcomes"),
+    )
+    .await?;
+
+    let post_grades_flag = fenv.feature_enabled(&course_target, "post_grades").await?;
+    let post_to_sis = post_grades_flag
+        || store::has_post_grades_lti_tool(pool, course_id, &account_ids).await?;
+    let post_to_sis_default =
+        account_inherited_bool(&account_chain, "sis_default_grade_export", false);
+    let new_sis_integrations = fenv
+        .feature_enabled(&account_target, "new_sis_integrations")
+        .await?;
+    let sis_syncing = account_inherited_bool(&account_chain, "sis_syncing", false);
+    let sis_name_len_flag =
+        account_inherited_bool(&account_chain, "sis_assignment_name_length", false);
+    let sis_due_date_flag =
+        account_inherited_bool(&account_chain, "sis_require_assignment_due_date", false);
+    let max_name_length_required = sis_syncing && sis_name_len_flag && new_sis_integrations;
+    let due_date_required = sis_syncing && sis_due_date_flag && new_sis_integrations;
+    let max_name_length = account_inherited_i64(&account_chain, "sis_assignment_name_length_input");
+    let sis_name = root_settings
+        .get("sis_name")
+        .and_then(|v| match v {
+            Yaml::String(s) if !s.is_empty() => Some(s.as_str()),
+            _ => None,
+        })
+        .unwrap_or("SIS");
+    let assign_to_tags =
+        account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
+    let can_manage_tags = ctx.can("manage_tags_add")
+        || ctx.can("manage_tags_edit")
+        || ctx.can("manage_tags_delete");
+
+    let nq_build_btn = fenv
+        .feature_enabled(&site_admin_target, "new_quizzes_assignment_build_button")
+        .await?;
+    let hide_zero_pt = fenv
+        .feature_enabled(&site_admin_target, "hide_zero_point_quizzes_option")
+        .await?;
+    let gs_updates = fenv
+        .feature_enabled(&site_admin_target, "grading_scheme_updates")
+        .await?;
+    let archived_gs = fenv
+        .feature_enabled(&site_admin_target, "archived_grading_schemes")
+        .await?;
+    let outcomes_decay = fenv
+        .feature_enabled(&root_target, "outcomes_new_decaying_average_calculation")
+        .await?;
+    let pr_alloc = fenv
+        .feature_enabled(&course_target, "peer_review_allocation_and_grading")
+        .await?;
+    let anon_marking = fenv
+        .feature_enabled(&course_target, "anonymous_marking")
+        .await?;
+    let mod_grading = fenv
+        .feature_enabled(&course_target, "moderated_grading")
+        .await?;
+    let anon_inst_ann = fenv
+        .feature_enabled(&course_target, "anonymous_instructor_annotations")
+        .await?;
+    let nq_anon_grading = fenv
+        .feature_enabled(&site_admin_target, "anonymous_grading_with_new_quizzes")
+        .await?;
+    let add_sg_links = fenv
+        .feature_enabled(&site_admin_target, "additional_speedgrader_links")
+        .await?;
+    let instui_nav = fenv.feature_enabled(&root_target, "instui_nav").await?;
+
+    let instructor_count = instructors.len();
+    let max_grader_count = if instructor_count < 2 {
+        1
+    } else {
+        std::cmp::min(10, instructor_count - 1)
+    };
+
+    let has_graded_subs = match asg_id {
+        Some(aid) => store::assignment_has_graded_submissions(pool, aid).await?,
+        None => false,
+    };
+    let has_submitted_subs = match asg_id {
+        Some(aid) => store::assignment_has_submitted_submissions(pool, aid).await?,
+        None => false,
+    };
+    let is_module_item = match asg_id {
+        Some(aid) => store::assignment_in_any_context_module(pool, aid).await?,
+        None => false,
+    };
+
+    let mut asg_val = match existing_asg_json {
+        Some(mut m) => {
+            m.insert("has_submitted_submissions".into(), json!(has_submitted_subs));
+            Value::Object(m)
+        }
+        None => {
+            let first_gid = active_group_ids.first().copied();
+            let lti_uuid = random_uuid_v4()?;
+            let secure_jwt = sign_secure_params_jwt(&lti_uuid)?;
+            let mut m = Map::new();
+            m.insert("graders_anonymous_to_graders".into(), json!(false));
+            m.insert("grader_comments_visible_to_graders".into(), json!(true));
+            m.insert("grader_names_visible_to_final_grader".into(), json!(true));
+            m.insert("points_possible".into(), Value::Null);
+            m.insert("due_at".into(), Value::Null);
+            m.insert("assignment_group_id".into(), json!(first_gid));
+            m.insert("post_to_sis".into(), json!(post_to_sis_default));
+            m.insert("annotatable_attachment_id".into(), Value::Null);
+            m.insert("secure_params".into(), Value::String(secure_jwt));
+            m.insert("lti_context_id".into(), Value::Null);
+            m.insert("course_id".into(), json!(course_id));
+            m.insert("name".into(), Value::Null);
+            m.insert("suppress_assignment".into(), json!(false));
+            m.insert("submission_types".into(), json!([]));
+            m.insert("has_submitted_submissions".into(), json!(false));
+            m.insert("due_date_required".into(), json!(due_date_required));
+            m.insert(
+                "max_name_length".into(),
+                json!(if max_name_length_required && max_name_length > 0 {
+                    max_name_length
+                } else {
+                    255
+                }),
+            );
+            m.insert("allowed_attempts".into(), json!(-1));
+            m.insert("in_closed_grading_period".into(), json!(false));
+            m.insert("graded_submissions_exist".into(), json!(false));
+            m.insert("omit_from_final_grade".into(), json!(false));
+            m.insert("hide_in_gradebook".into(), json!(false));
+            m.insert("is_quiz_assignment".into(), json!(false));
+            m.insert("can_duplicate".into(), json!(true));
+            m.insert("original_course_id".into(), Value::Null);
+            m.insert("original_assignment_id".into(), Value::Null);
+            m.insert("original_lti_resource_link_id".into(), Value::Null);
+            m.insert("original_assignment_name".into(), Value::Null);
+            m.insert("original_quiz_id".into(), Value::Null);
+            m.insert("workflow_state".into(), json!("unpublished"));
+            m.insert("important_dates".into(), json!(false));
+            Value::Object(m)
+        }
+    };
+    let _ = &mut asg_val;
+
+    let cancel_to = match asg_id {
+        Some(aid) => format!("{}/courses/{course_id}/assignments/{aid}", shell.base_url),
+        None => format!("{}/courses/{course_id}/assignments", shell.base_url),
+    };
+    let large_roster_default =
+        account_inherited_bool(&account_chain, "large_course_rosters", false);
+    let large_roster = course_inherited_bool(
+        course_env.settings.as_deref(),
+        &account_chain,
+        "large_roster",
+        large_roster_default,
+    );
+    let show_sg_link = add_sg_links
+        && asg_id.is_some_and(|aid| {
+            rows.assignments
+                .get(&aid)
+                .is_some_and(|a| a.workflow_state == "published" && a.grading_type.as_deref() != Some("not_graded"))
+        })
+        && !large_roster
+        && (ctx.can("manage_grades") || ctx.can("view_all_grades"));
+
+    let tool_ctx = ToolContext::Course(course_id);
+    let can_right = |r: &str| ctx.try_can(r);
+    let sub_type_tools = external_tools_display_hashes(
+        pool,
+        &shell.base_url,
+        "submission_type_selection",
+        tool_ctx,
+        &account_ids,
+        &["base_title", "external_url", "selection_width", "selection_height"],
+        can_right,
+    )
+    .await?;
+
+    let mut env = Map::new();
+    let files_tab_enabled = ctx.tab_enabled(page::nav::TAB_FILES);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &req.host,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course_env.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled,
+            },
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+
+    let can_manage_groups = ctx.can("manage_groups_add") || ctx.can("manage_groups_manage");
+    let usage_rights_required = inherited_usage_rights_required(
+        course_env.settings.as_deref(),
+        account_chain.iter().map(|a| a.settings.as_deref()),
+    );
+    let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id)
+        .await?
+        && !ctx.can("read_as_admin");
+
+    env.insert("ROOT_FOLDER_ID".into(), json!(root_folder.id));
+    env.insert("ROOT_OUTCOME_GROUP".into(), root_og);
+    env.insert(
+        "ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(),
+        json!(assign_to_tags),
+    );
+    env.insert(
+        "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
+        json!(can_manage_tags),
+    );
+    env.insert("ASSIGNMENT_GROUPS".into(), Value::Array(groups_json));
+    env.insert(
+        "ASSIGNMENT_INDEX_URL".into(),
+        Value::String(format!("{}/courses/{course_id}/assignments", shell.base_url)),
+    );
+    env.insert("ASSIGNMENT_OVERRIDES".into(), Value::Array(overrides_json));
+    env.insert(
+        "AVAILABLE_MODERATORS".into(),
+        Value::Array(available_moderators),
+    );
+    env.insert("COURSE_ID".into(), json!(course_id));
+    env.insert("GROUP_CATEGORIES".into(), Value::Array(group_cats));
+    env.insert("HAS_GRADED_SUBMISSIONS".into(), json!(has_graded_subs));
+    env.insert("KALTURA_ENABLED".into(), json!(false));
+    env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+    env.insert(
+        "MODERATED_GRADING_MAX_GRADER_COUNT".into(),
+        json!(max_grader_count),
+    );
+    env.insert(
+        "PERMISSIONS".into(),
+        json!({
+            "can_manage_groups": can_manage_groups,
+            "can_edit_grades": ctx.can("manage_grades"),
+            "manage_grading_schemes": ctx.can("manage_grading_schemes"),
+            "set_grading_scheme": ctx.can("set_grading_scheme"),
+            "manage_rubrics": can_manage_rubrics,
+        }),
+    );
+    env.insert("PLAGIARISM_DETECTION_PLATFORM".into(), json!(false));
+    env.insert("POST_TO_SIS".into(), json!(post_to_sis));
+    env.insert("SIS_NAME".into(), json!(sis_name));
+    env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
+    env.insert(
+        "NEW_QUIZZES_ASSIGNMENT_BUILD_BUTTON_ENABLED".into(),
+        json!(nq_build_btn),
+    );
+    env.insert(
+        "HIDE_ZERO_POINT_QUIZZES_OPTION_ENABLED".into(),
+        json!(hide_zero_pt),
+    );
+    env.insert("GRADING_SCHEME_UPDATES_ENABLED".into(), json!(gs_updates));
+    env.insert(
+        "ARCHIVED_GRADING_SCHEMES_ENABLED".into(),
+        json!(archived_gs),
+    );
+    env.insert(
+        "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
+        json!(outcomes_decay),
+    );
+    env.insert(
+        "PEER_REVIEW_ALLOCATION_AND_GRADING_ENABLED".into(),
+        json!(pr_alloc),
+    );
+    if post_to_sis && asg_id.is_none() {
+        env.insert("POST_TO_SIS_DEFAULT".into(), json!(post_to_sis_default));
+    }
+    env.insert("ASSIGNMENT".into(), asg_val);
+    env.insert(
+        "URL_ROOT".into(),
+        Value::String(format!(
+            "{}/api/v1/courses/{course_id}/assignments",
+            shell.base_url
+        )),
+    );
+    env.insert("CANCEL_TO".into(), Value::String(cancel_to.clone()));
+    env.insert("CAN_CANCEL_TO".into(), json!([cancel_to]));
+    env.insert("CONTEXT_ID".into(), json!(course_id));
+    env.insert("CONTEXT_ACTION_SOURCE".into(), json!("assignments"));
+    env.insert("MODERATED_GRADING_GRADER_LIMIT".into(), json!(10));
+    env.insert(
+        "DUE_DATE_REQUIRED_FOR_ACCOUNT".into(),
+        json!(due_date_required),
+    );
+    env.insert(
+        "MAX_NAME_LENGTH_REQUIRED_FOR_ACCOUNT".into(),
+        json!(max_name_length_required),
+    );
+    env.insert("MAX_NAME_LENGTH".into(), json!(max_name_length));
+    env.insert("IS_MODULE_ITEM".into(), json!(is_module_item));
+    let new_quizzes_by_default = fenv
+        .feature_enabled(&course_target, "quizzes_next")
+        .await?
+        && fenv
+            .feature_enabled(&course_target, "new_quizzes_by_default")
+            .await?;
+    env.insert("SELECTED_CONFIG_TOOL_ID".into(), Value::Null);
+    env.insert("SELECTED_CONFIG_TOOL_TYPE".into(), Value::Null);
+    env.insert("REPORT_VISIBILITY_SETTING".into(), json!("immediate"));
+    env.insert("NEW_QUIZZES_BY_DEFAULT".into(), json!(new_quizzes_by_default));
+    env.insert("SHOW_SPEED_GRADER_LINK".into(), json!(show_sg_link));
+    if let Some(due_time) =
+        course_inherited_string(course_env.settings.as_deref(), &account_chain, "default_due_time")
+    {
+        if !due_time.is_empty() {
+            env.insert("DEFAULT_DUE_TIME".into(), json!(due_time));
+        }
+    }
+    env.insert("ANONYMOUS_GRADING_ENABLED".into(), json!(anon_marking));
+    env.insert("MODERATED_GRADING_ENABLED".into(), json!(mod_grading));
+    env.insert(
+        "ANONYMOUS_INSTRUCTOR_ANNOTATIONS_ENABLED".into(),
+        json!(anon_inst_ann),
+    );
+    env.insert(
+        "NEW_QUIZZES_ANONYMOUS_GRADING_ENABLED".into(),
+        json!(nq_anon_grading),
+    );
+    env.insert("ASSET_PROCESSORS".into(), json!([]));
+    env.insert(
+        "SUBMISSION_TYPE_SELECTION_TOOLS".into(),
+        Value::Array(sub_type_tools),
+    );
+    env.insert("allow_self_signup".into(), json!(true));
+    env.insert("group_user_type".into(), json!("student"));
+    if gs_updates {
+        env.insert("COURSE_DEFAULT_GRADING_SCHEME_ID".into(), Value::Null);
+    }
+    env.insert("USAGE_RIGHTS_REQUIRED".into(), json!(usage_rights_required));
+    env.insert("restrict_quantitative_data".into(), json!(rqd));
+
+    insert_conditional_release_js_env(
+        &mut env,
+        pool,
+        &course_env,
+        &account_chain,
+        true,
+        &ConditionalReleaseOpts {
+            include_active_rules: false,
+            can_read_or_manage_assignments: true,
+        },
+    )
+    .await?;
+    let sections = penv::active_course_sections(pool, course_id).await?;
+    env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
+    env.insert("assignment_attempts_enabled".into(), json!(true));
+
+    let omit_from_final = asg_id
+        .and_then(|aid| rows.assignments.get(&aid))
+        .is_some_and(|a| a.omit_from_final_grade);
+    let module_links_new_tab = fenv
+        .feature_enabled(&root_target, "module_links_default_new_tab")
+        .await
+        .unwrap_or(false);
+    let asset_manifest = assets::get().map_err(Fallback)?;
+    let find_png = asset_manifest
+        .url_for("images/find.png")
+        .unwrap_or_else(|| "/images/find.png".into());
+
+    let content = templates()
+        .get_template("edit.html")
+        .map_err(|_| Fallback("edit.html template"))?
+        .render(context! {
+            omit_from_final_grade => omit_from_final,
+            is_quiz_lti => false,
+            course_id => course_id,
+            module_links_default_new_tab => module_links_new_tab,
+            gs_id => "blank",
+            gs_update_url => "#",
+            gs_title => "Default Grading Scheme",
+            gs_read_only => false,
+            gs_first_name => "A",
+            gs_rows => default_grading_scheme_template_rows(),
+            find_png => &find_png,
+        })
+        .map_err(|_| Fallback("edit.html render"))?;
+
+    let page_title = match asg_id {
+        None => "Create Assignment".to_string(),
+        Some(aid) => {
+            if rows.assignments.get(&aid).and_then(|a| a.title.as_deref()).is_none() {
+                "Create Assignment".to_string()
+            } else {
+                "Edit Assignment".to_string()
+            }
+        }
+    };
+    let mut crumbs = vec![Crumb::link(
+        "Assignments",
+        format!("{}/courses/{course_id}/assignments", shell.base_url),
+    )];
+    match asg_id {
+        None => {
+            crumbs.push(Crumb::text(if instui_nav {
+                "Create New Assignment"
+            } else {
+                "Create new"
+            }));
+        }
+        Some(aid) => {
+            if instui_nav {
+                crumbs.push(Crumb::text("Edit Assignment"));
+            } else {
+                let t = rows
+                    .assignments
+                    .get(&aid)
+                    .and_then(|a| a.title.clone())
+                    .unwrap_or_default();
+                crumbs.push(Crumb::link(
+                    t,
+                    format!("{}/courses/{course_id}/assignments/{aid}", shell.base_url),
+                ));
+            }
+        }
+    }
+
+    let page = ctx.page(Page {
+        title: Some(page_title),
+        js_bundles: vec!["select_content_dialog"],
+        css_bundles: vec![
+            "assignments",
+            "assignments_edit",
+            "conditional_release_editor",
+            "tinymce",
+            "select_content_dialog",
+            "react_files",
+            "side_tabs_table",
+        ],
+        env,
+        crumbs,
+        active_tab: Some("assignments"),
+        context_in_env: true,
+        content,
+        ..Page::default()
+    });
+    page::render(req, shell, page).await
+}
+
+async fn build_edit_overrides_json(
+    pool: &canvas_db::PgPool,
+    rows: &AssignmentRows,
+    overrides: &[&adb::AssignmentOverride],
+) -> Result<Vec<Value>, Fallback> {
+    let fmt_time = |dt: Option<NaiveDateTime>| -> Value {
+        match dt {
+            Some(t) => Value::String(t.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+            None => Value::Null,
+        }
+    };
+    let mut all_sids: Vec<i64> = Vec::new();
+    for o in overrides {
+        if o.set_type.as_deref() == Some("ADHOC") {
+            if let Some(sids) = rows.override_students.get(&o.id) {
+                all_sids.extend(sids.iter().copied());
+            }
+        }
+    }
+    all_sids.sort();
+    all_sids.dedup();
+    let user_names: HashMap<i64, Option<String>> = store::user_names_by_ids(pool, &all_sids)
+        .await?
+        .into_iter()
+        .collect();
+
+    let mut out = Vec::with_capacity(overrides.len());
+    for o in overrides {
+        if o.context_module_id.is_some() {
+            return Err(Fallback("assignments#edit module override"));
+        }
+        let mut m = Map::new();
+        m.insert("id".into(), json!(o.id));
+        if let Some(aid) = o.assignment_id {
+            m.insert("assignment_id".into(), json!(aid));
+        }
+        m.insert("title".into(), json!(o.title));
+        m.insert("unassign_item".into(), json!(o.unassign_item));
+        if o.due_at_overridden {
+            m.insert("due_at".into(), fmt_time(o.due_at));
+            m.insert("all_day".into(), o.all_day.map_or(Value::Null, Value::Bool));
+            m.insert(
+                "all_day_date".into(),
+                o.all_day_date
+                    .map_or(Value::Null, |d| Value::String(d.format("%Y-%m-%d").to_string())),
+            );
+        }
+        if o.unlock_at_overridden {
+            m.insert("unlock_at".into(), fmt_time(o.unlock_at));
+        }
+        if o.lock_at_overridden {
+            m.insert("lock_at".into(), fmt_time(o.lock_at));
+        }
+        match o.set_type.as_deref() {
+            Some("ADHOC") => {
+                let sids = rows.override_students.get(&o.id).cloned().unwrap_or_default();
+                let students: Vec<Value> = sids
+                    .iter()
+                    .map(|uid| {
+                        json!({
+                            "id": uid,
+                            "name": user_names.get(uid).and_then(|n| n.as_deref()),
+                        })
+                    })
+                    .collect();
+                m.insert("student_ids".into(), json!(sids));
+                m.insert("students".into(), Value::Array(students));
+            }
+            Some("CourseSection") => {
+                let sid = o.set_id.ok_or(Fallback("edit override missing section id"))?;
+                m.insert("course_section_id".into(), json!(sid));
+                if let Some(sec) = rows.base.sections.get(&sid) {
+                    m.insert("title".into(), Value::String(sec.name.clone()));
+                }
+            }
+            Some("Group") => {
+                let gid = o.set_id.ok_or(Fallback("edit override missing group id"))?;
+                let g = rows
+                    .groups
+                    .get(&gid)
+                    .ok_or(Fallback("edit override group not loaded"))?;
+                if g.non_collaborative {
+                    return Err(Fallback("assignments#edit non_collaborative group override"));
+                }
+                m.insert("group_id".into(), json!(gid));
+                m.insert("non_collaborative".into(), json!(false));
+                m.insert("group_category_id".into(), json!(g.group_category_id));
+                if let Some(ref name) = g.name {
+                    m.insert("title".into(), Value::String(name.clone()));
+                }
+            }
+            Some("Course") => {
+                let cid = o.set_id.ok_or(Fallback("edit override missing course id"))?;
+                m.insert("course_id".into(), json!(cid));
+            }
+            Some("Noop") => {
+                let nid = o.set_id.ok_or(Fallback("edit override missing noop id"))?;
+                m.insert("noop_id".into(), json!(nid));
+            }
+            _ => return Err(Fallback("assignments#edit unknown override set_type")),
+        }
+        out.push(Value::Object(m));
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------

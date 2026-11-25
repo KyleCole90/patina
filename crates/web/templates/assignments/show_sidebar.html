@@ -1,0 +1,26 @@
+<div id="sidebar_content">
+{% if can_view_grades or can_grade %}<ul class='page-action-list'>
+  <h2>Related Items</h2>
+  {% if can_view_speed_grader_link %}<li id="assignment-speedgrader-link">
+      <div id="student_group_filter_mount_point"></div>
+      <div id="speed_grader_link_mount_point"></div>
+    </li>
+  {% endif %}{% if show_download_submissions %}<li>
+        <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions?zip=1"
+          id="download_submission_button"
+          class="download_submissions_link icon-download">Download Submissions</a>
+        {% if can_grade %}<a href="#" class="upload_submissions_link icon-upload" style="{% if not submissions_downloaded %}display: none;{% endif %}">Re-Upload Submissions</a>
+        {% endif %}</li>
+  {% endif %}{% if show_legacy_peer_reviews_link %}<li>
+      <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/peer_reviews"
+        class="assignment_peer_reviews_link icon-peer-review">Peer Reviews</a>
+    </li>
+  {% endif %}</ul>
+{% if can_grade and submitted_count > 0 %}<div style="margin-top: 10px;">
+    <span class="graded_count" id="ratio_of_submissions_graded" style="{% if graded_count < submitted_count %}font-weight: bold;{% endif %}">
+      {{ graded_count }} <span style="font-size: 0.8em;">out of</span> {{ submitted_count }} Submissions Graded
+    </span>
+    {% if resubmitted_count == 1 %}<b><br />1 Ungraded Re-submission</b>
+    {% elif resubmitted_count > 1 %}<b><br />{{ resubmitted_count }} Ungraded Re-submissions</b>
+    {% endif %}</div>
+{% endif %}{% endif %}{% if show_crs_graphs %}<div id="crs-graphs"></div>{% endif %}</div>

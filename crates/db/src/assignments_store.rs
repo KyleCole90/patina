@@ -2764,3 +2764,374 @@ pub async fn convert_tag_overrides_tx(
     tx.commit().await?;
     Ok(())
 }
+
+
+// ---------------------------------------------------------------------------
+// Wave 5: HTML show/new/edit pages & assignment_overrides sync helpers
+// ---------------------------------------------------------------------------
+
+/// `Course#participating_instructors` (`TaEnrollment`, `TeacherEnrollment`, `workflow_state = 'active'`).
+pub async fn course_participating_instructors(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT u.id, COALESCE(u.name, '') \
+         FROM public.users u \
+         JOIN public.enrollments e ON e.user_id = u.id \
+         WHERE e.course_id = $1 \
+           AND e.type IN ('TaEnrollment', 'TeacherEnrollment') \
+           AND e.workflow_state = 'active' \
+         ORDER BY u.id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Active collaborative (non-student-organized, non-differentiation-tag) group categories for a course.
+pub async fn course_collaborative_group_categories(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '') FROM public.group_categories \
+         WHERE context_type = 'Course' AND context_id = $1 \
+           AND deleted_at IS NULL \
+           AND COALESCE(role, '') <> 'student_organized' \
+           AND COALESCE(non_collaborative, false) = false \
+         ORDER BY id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `assignment_id` has any non-deleted submission with a non-null `submission_type`.
+pub async fn assignment_has_submitted_submissions(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.submissions \
+           WHERE assignment_id = $1 AND workflow_state <> 'deleted' AND submission_type IS NOT NULL \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether `assignment_id` has an active rubric association.
+pub async fn assignment_has_active_rubric_association(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.rubric_associations \
+           WHERE association_type = 'Assignment' AND association_id = $1 \
+             AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether `assignment_id` has any active `lti_asset_processors`.
+pub async fn assignment_has_active_asset_processors(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.lti_asset_processors \
+           WHERE assignment_id = $1 AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether `assignment_id` has an `assignment_configuration_tool_lookups` row (`tool_settings_tool`).
+pub async fn assignment_has_config_tool_lookup(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.assignment_configuration_tool_lookups \
+           WHERE assignment_id = $1 \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether any active LTI 2.0 `lti_tool_proxies` exist in the course or account chain.
+pub async fn course_has_active_lti2_tool_proxy(
+    pool: &PgPool,
+    course_id: i64,
+    account_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.lti_tool_proxies \
+           WHERE workflow_state = 'active' \
+             AND ((context_type = 'Course' AND context_id = $1) \
+                  OR (context_type = 'Account' AND context_id = ANY($2))) \
+         )",
+    )
+    .bind(course_id)
+    .bind(account_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// Whether `course_id` is a blueprint master course.
+pub async fn course_is_blueprint_master(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.master_courses_master_templates \
+           WHERE course_id = $1 AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// If `id` is an active `PeerReviewSubAssignment` in `course_id`, return its `parent_assignment_id`.
+pub async fn find_peer_review_sub_parent(
+    pool: &PgPool,
+    course_id: i64,
+    id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT parent_assignment_id FROM public.assignments \
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course' \
+           AND type = 'PeerReviewSubAssignment' AND workflow_state <> 'deleted' \
+         LIMIT 1",
+    )
+    .bind(id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+    .map(Option::flatten)
+}
+
+/// Check if an assignment already exists with `lti_context_id`.
+pub async fn find_assignment_by_lti_context_id(
+    pool: &PgPool,
+    lti_context_id: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.assignments WHERE lti_context_id = $1 LIMIT 1",
+    )
+    .bind(lti_context_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct UserSubmissionPageRow {
+    pub id: i64,
+    pub submission_type: Option<String>,
+    pub workflow_state: String,
+    pub grade: Option<String>,
+    pub score: Option<f64>,
+    pub excused: Option<bool>,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub graded_at: Option<NaiveDateTime>,
+    pub grade_matches_current_submission: Option<bool>,
+}
+
+/// Find a user's submission for an assignment (`@assignment.submissions.find_by(user: ...)`).
+pub async fn find_user_submission_page(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<UserSubmissionPageRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, submission_type, workflow_state, grade, score, excused, \
+                submitted_at, graded_at, grade_matches_current_submission \
+         FROM public.submissions \
+         WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Non-deleted submissions with `submission_type IS NOT NULL` for sidebar grading counts & download button.
+pub async fn assignment_sidebar_submissions(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_ids: &[i64],
+) -> Result<Vec<UserSubmissionPageRow>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, submission_type, workflow_state, grade, score, excused, \
+                submitted_at, graded_at, grade_matches_current_submission \
+         FROM public.submissions \
+         WHERE assignment_id = $1 AND user_id = ANY($2) \
+           AND workflow_state <> 'deleted' AND submission_type IS NOT NULL \
+         ORDER BY id ASC",
+    )
+    .bind(assignment_id)
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// All student user IDs in a course (`@context.all_student_enrollments`).
+pub async fn course_all_student_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT user_id FROM public.enrollments \
+         WHERE course_id = $1 \
+           AND type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND workflow_state NOT IN ('deleted', 'rejected')",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Whether `user_id` has `limit_privileges_to_course_section` on all active enrollments in `course_id`.
+pub async fn user_has_limited_section_visibility(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let flags: Vec<bool> = sqlx::query_scalar(
+        "SELECT COALESCE(limit_privileges_to_course_section, false) \
+         FROM public.enrollments \
+         WHERE course_id = $1 AND user_id = $2 \
+           AND workflow_state NOT IN ('deleted', 'rejected', 'inactive', 'completed')",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(!flags.is_empty() && flags.iter().all(|&b| b))
+}
+
+/// Whether `assignment_id` has a `submission_reupload` progress row.
+pub async fn assignment_has_reupload_progress(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.progresses \
+           WHERE context_type = 'Assignment' AND context_id = $1 \
+             AND tag = 'submission_reupload' \
+         )",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// `assignments.submissions_downloads` count.
+pub async fn assignment_submissions_downloads(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<i32, sqlx::Error> {
+    let count: Option<i32> = sqlx::query_scalar(
+        "SELECT COALESCE(submissions_downloads, 0) FROM public.assignments WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(count.unwrap_or(0))
+}
+
+/// Wiki page ID linked to `assignment_id` (if `submission_types == 'wiki_page'`).
+pub async fn assignment_wiki_page_id(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.wiki_pages \
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted' LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Count of active course sections in `course_id`.
+pub async fn course_active_section_count(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.course_sections \
+         WHERE course_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `OverrideListPresenter#adhoc_current_override_count_hash`:
+/// count of `assignment_override_students` whose user has a current/invited enrollment in `course_id`.
+pub async fn adhoc_current_override_counts(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT aos.assignment_override_id, COUNT(*) \
+         FROM public.assignment_override_students aos \
+         JOIN public.assignment_overrides ao ON ao.id = aos.assignment_override_id \
+         WHERE ao.assignment_id = $1 AND ao.workflow_state = 'active' \
+           AND aos.workflow_state = 'active' \
+           AND aos.user_id IN ( \
+             SELECT DISTINCT user_id FROM public.enrollments \
+             WHERE course_id = $2 \
+               AND workflow_state IN ('active', 'invited', 'creation_pending') \
+           ) \
+         GROUP BY aos.assignment_override_id",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Touch `assignments.updated_at = now` after override changes.
+pub async fn touch_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET updated_at = $2 WHERE id = $1")
+        .bind(assignment_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

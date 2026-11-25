@@ -1,0 +1,173 @@
+<style>
+  #right-side-wrapper {
+    height: 100%;
+  }
+
+  .assignment_header {
+    border-bottom: 1px solid #a4a4a4;
+    overflow: hidden;
+  }
+
+  #assignment_head {
+    margin-top: 0;
+    font-weight: bold;
+  }
+
+  .lock_explanation {
+    text-align: left;
+    margin-top: 20px;
+  }
+</style>
+
+{% if omit_from_final_grade %}<div class="alert alert-info omit-from-final-warning">
+    This assignment does not count toward the final grade.
+  </div>
+{% endif %}<div id="assignment_show" class="assignment content_underline_links" data-lti-page-content="true">
+    <div class='assignment-title'>
+      <div class='title-content'>
+        <h1 class="title">
+          {{ title }}
+        </h1>
+      </div>
+      <div class='assignment-buttons'>
+        <span id="overlay-loading-spinner"></span>
+        <button
+          id="assignment_publish_button"
+          data-id='{{ assignment_id }}'
+          class='btn {% if published %}published{% endif %} {% if not can_publish_toggle %}disabled{% endif %}'
+        </button>
+        {% if can_manage_assign_to %}<button
+            class='btn assign-to-link'
+          >
+          <span class='assign-to-link-resources'
+            translate="no"
+            data-assignment-name="{{ title }}"
+            data-assignment-context-id="{{ course_id }}"
+            data-assignment-id="{{ assignment_id }}"
+            data-assignment-points-possible="{{ points_possible_attr }}"></span>
+            <i class='icon-permissions'></i> Assign To
+          </button>
+        {% endif %}{% if can_manage_assignments_edit %}<a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/edit" class='btn edit_assignment_link{% if not can_update %} disabled{% endif %}'>
+            <i class='icon-edit'></i> Edit
+            {% if not can_update %}<span class="screenreader-only">You do not have permissions to edit this moderated assignment</span>{% endif %}
+          </a>
+        {% endif %}{% if show_moderation_link %}<a
+            href='{{ base_url }}/courses/{{ course_id }}/assignments/{{ assignment_id }}/moderate'
+            id="moderated_grading_button"
+            class='Button'
+            style='{% if not published %}display:none{% endif %}'
+          >
+            Moderate
+          </a>
+        {% endif %}{% if show_more_menu %}<button class="al-trigger btn" aria-haspopup="true" aria-owns="toolbar-1">
+            <i class="icon-more" aria-hidden="true"></i>
+            <span class="screenreader-only">Manage</span>
+          </button>
+          <ul id="toolbar-1" class="al-options" role="menu" tabindex="0" aria-hidden="true" aria-expanded="false">
+            {% if can_link_to_speed_grader %}<li id="speed-grader-link-container" role="presentation" class='{% if not published %}hidden{% endif %}'>
+                <a href="/courses/{{ course_id }}/gradebook/speed_grader?assignment_id={{ assignment_id }}" target="_blank" rel="noopener" class="speed-grader-link-assignment icon-speed-grader">
+                  SpeedGrader
+                </a>
+              </li>
+            {% endif %}{% if can_direct_share %}<li role="presentation">
+                <a href="#" class="icon-user direct-share-send-to-menu-item">Send To...</a>
+              </li>
+              <li role="presentation">
+                <a href="#" class="icon-duplicate direct-share-copy-to-menu-item">Copy To...</a>
+              </li>
+            {% endif %}</ul>
+        {% endif %}</div>
+    </div>
+    <div id="direct-share-mount-point"></div>
+    <div id="assign-to-mount-point"></div>
+
+  <div class="clear"></div>
+
+  <div class="clear"></div>
+
+  <div class="description user_content teacher-version" data-resource-type="assignment.body" data-resource-id={{ assignment_id }}>{{ description_html|safe }}</div>
+
+    <!--Teacher view-->
+
+    <form class="form-horizontal bootstrap-form display-only" style="margin-top:18px;">
+      <fieldset>
+      {% if not restrict_quantitative_data %}<div class="control-group">
+          <div class="control-label">Points</div>
+          <div class="controls">
+            <span class="value points_possible">{{ points_display }}</span>
+          </div>
+        </div>
+        {% endif %}<div class="control-group">
+          <div class="control-label">Submitting</div>
+          <div class="controls">
+            <span class="value">{{ submitting_display }}</span>
+          </div>
+        </div>
+        {% if file_types_display %}<div class="control-group">
+            <div class="control-label">File Types</div>
+            <div class="controls">
+              <span class="value">{{ file_types_display }}</span>
+            </div>
+          </div>
+        {% endif %}{% if allowed_attempts %}<div class="control-group">
+            <div class="control-label">Allowed Attempts</div>
+            <div class="controls">
+              <span class="value">{{ allowed_attempts }}</span>
+            </div>
+          </div>
+        {% endif %}</fieldset>
+    </form>
+
+    {% if show_paces_notice %}<div id="course_paces_due_date_notice"></div>
+    {% else %}<table class="ic-Table assignment_dates">
+        <thead>
+          <tr>
+            <th scope="col">Due</th>
+            <th scope="col">For</th>
+            <th scope="col">Available from</th>
+            <th scope="col">Until</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for row in override_rows %}<tr>
+              <td {% if row.due_title %}data-tooltip data-html-tooltip-title="{{ row.due_title }}"{% endif %}>
+                <span aria-hidden="true">{{ row.due_at }}</span>
+                <span class="screenreader-only">{{ row.due_sr }}</span>
+              </td>
+              <td>{{ row.due_for }}</td>
+              <td {% if row.unlock_title %}data-tooltip data-html-tooltip-title="{{ row.unlock_title }}"{% endif %}>
+                <span aria-hidden="true">{{ row.unlock_at }}</span>
+                <span class="screenreader-only">{{ row.unlock_sr }}</span>
+              </td>
+              <td {% if row.lock_title %}data-tooltip data-html-tooltip-title="{{ row.lock_title }}"{% endif %}>
+                <span aria-hidden="true">{{ row.lock_at }}</span>
+                <span class="screenreader-only">{{ row.lock_sr }}</span>
+              </td>
+            </tr>
+          {% endfor %}</tbody>
+      </table>
+    {% endif %}
+
+    {% if enhanced_rubrics %}<div id="enhanced-rubric-assignment-edit-mount-point"></div>
+      <div id="assignment_external_tools"></div>
+    {% else %}{% if show_rubric_section %}<div class="content-box" id="assignment-rubric-section">
+        <a
+          href="/courses/{{ course_id }}/rubrics"
+          class="add_rubric_link Button icon-plus"
+          style="{% if has_active_rubric %}display: none;{% endif %}"
+        >
+          <span aria-hidden="true">Rubric</span>
+          <span class="screenreader-only">Add Rubric</span>
+        </a>
+      </div>
+    {% endif %}{% endif %}{% if show_peer_review_widget %}<div id="peer-review-assignment-widget-mount-point"></div>
+    {% endif %}<div class="course_id" style="display: none;">{{ course_id }}</div>
+
+  <div style="display: none;">
+    <span class="timestamp">{{ due_timestamp }}</span>
+    <span class="due_date_string">{{ due_date_string }}</span>
+    <span class="due_time_string">{{ due_time_string }}</span>
+  </div>
+</div>
+{% if not enhanced_rubrics %}{{ legacy_rubrics_html|safe }}{% if show_rubric_self_assessment %}<div id="enhanced-rubric-self-assessment-edit"></div>{% endif %}{% endif %}
+{% if enhanced_rubrics and has_module_tags %}<div id="sequence_footer" data-course-id="{{ course_id }}" data-asset-id="{{ assignment_id }}" data-asset-type="Assignment"></div>{% endif %}

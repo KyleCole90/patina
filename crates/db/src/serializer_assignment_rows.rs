@@ -1462,3 +1462,125 @@ pub fn parse_yaml_hash(raw: Option<&str>) -> Result<Vec<(String, SimpleVal)>, St
         _ => Err("expected YAML hash".into()),
     }
 }
+
+/// Needs grading count per parent assignment for assignments with `has_sub_assignments = true`,
+/// matching `NeedsGradingCountQuery#sub_assignment_submissions`.
+pub async fn needs_grading_counts_for_sub_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    parent_ids: &[i64],
+    visible_section_ids: Option<&[i64]>,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(secs) = visible_section_ids {
+        sqlx::query_as(
+            "SELECT sa.parent_assignment_id, COUNT(DISTINCT s.user_id)
+             FROM public.submissions s
+             JOIN public.assignments sa ON sa.id = s.assignment_id
+             JOIN public.enrollments e ON e.user_id = s.user_id
+             WHERE sa.parent_assignment_id = ANY($1)
+               AND sa.workflow_state <> 'deleted'
+               AND e.course_id = $2
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.workflow_state = 'active'
+               AND e.course_section_id = ANY($3)
+               AND s.submission_type IS NOT NULL
+               AND COALESCE(s.excused, false) = false
+               AND (s.workflow_state = 'pending_review'
+                    OR (s.workflow_state IN ('submitted', 'graded')
+                        AND (s.score IS NULL OR s.grade_matches_current_submission = false)))
+             GROUP BY sa.parent_assignment_id",
+        )
+        .bind(parent_ids)
+        .bind(course_id)
+        .bind(secs)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT sa.parent_assignment_id, COUNT(DISTINCT s.user_id)
+             FROM public.submissions s
+             JOIN public.assignments sa ON sa.id = s.assignment_id
+             JOIN public.enrollments e ON e.user_id = s.user_id
+             WHERE sa.parent_assignment_id = ANY($1)
+               AND sa.workflow_state <> 'deleted'
+               AND e.course_id = $2
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.workflow_state = 'active'
+               AND s.submission_type IS NOT NULL
+               AND COALESCE(s.excused, false) = false
+               AND (s.workflow_state = 'pending_review'
+                    OR (s.workflow_state IN ('submitted', 'graded')
+                        AND (s.score IS NULL OR s.grade_matches_current_submission = false)))
+             GROUP BY sa.parent_assignment_id",
+        )
+        .bind(parent_ids)
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+    }
+}
+
+/// Needs grading count per `(parent_assignment_id, course_section_id)` for assignments
+/// with `has_sub_assignments = true`.
+pub async fn needs_grading_counts_by_section_for_sub_assignments(
+    pool: &PgPool,
+    course_id: i64,
+    parent_ids: &[i64],
+    visible_section_ids: Option<&[i64]>,
+) -> Result<Vec<(i64, i64, i64)>, sqlx::Error> {
+    if parent_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    if let Some(secs) = visible_section_ids {
+        sqlx::query_as(
+            "SELECT sa.parent_assignment_id, e.course_section_id, COUNT(DISTINCT s.user_id)
+             FROM public.submissions s
+             JOIN public.assignments sa ON sa.id = s.assignment_id
+             JOIN public.enrollments e ON e.user_id = s.user_id
+             WHERE sa.parent_assignment_id = ANY($1)
+               AND sa.workflow_state <> 'deleted'
+               AND e.course_id = $2
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.workflow_state = 'active'
+               AND e.course_section_id = ANY($3)
+               AND s.submission_type IS NOT NULL
+               AND COALESCE(s.excused, false) = false
+               AND (s.workflow_state = 'pending_review'
+                    OR (s.workflow_state IN ('submitted', 'graded')
+                        AND (s.score IS NULL OR s.grade_matches_current_submission = false)))
+             GROUP BY sa.parent_assignment_id, e.course_section_id
+             ORDER BY sa.parent_assignment_id, e.course_section_id",
+        )
+        .bind(parent_ids)
+        .bind(course_id)
+        .bind(secs)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT sa.parent_assignment_id, e.course_section_id, COUNT(DISTINCT s.user_id)
+             FROM public.submissions s
+             JOIN public.assignments sa ON sa.id = s.assignment_id
+             JOIN public.enrollments e ON e.user_id = s.user_id
+             WHERE sa.parent_assignment_id = ANY($1)
+               AND sa.workflow_state <> 'deleted'
+               AND e.course_id = $2
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.workflow_state = 'active'
+               AND s.submission_type IS NOT NULL
+               AND COALESCE(s.excused, false) = false
+               AND (s.workflow_state = 'pending_review'
+                    OR (s.workflow_state IN ('submitted', 'graded')
+                        AND (s.score IS NULL OR s.grade_matches_current_submission = false)))
+             GROUP BY sa.parent_assignment_id, e.course_section_id
+             ORDER BY sa.parent_assignment_id, e.course_section_id",
+        )
+        .bind(parent_ids)
+        .bind(course_id)
+        .fetch_all(pool)
+        .await
+    }
+}

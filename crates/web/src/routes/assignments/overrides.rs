@@ -651,7 +651,7 @@ async fn section_alias_action(
 }
 
 /// Deserialize `params[:assignment_overrides]` matching `Api::V1::AssignmentOverride#deserialize_overrides`.
-fn deserialize_overrides_param(param: Option<&Param>) -> Option<Vec<&Param>> {
+pub(super) fn deserialize_overrides_param(param: Option<&Param>) -> Option<Vec<&Param>> {
     match param? {
         Param::List(items) => Some(items.iter().collect()),
         Param::Hash(map) => {
@@ -911,9 +911,23 @@ async fn interpret_override_input(
         match group_opt {
             Some(g) => {
                 if g.non_collaborative {
-                    return Err(Fallback("override create/update non_collaborative group"));
-                }
-                if asg.group_category_id.is_some() && g.group_category_id == asg.group_category_id {
+                    let cenv = canvas_db::page_env_store::course_env(pool, course_id)
+                        .await?
+                        .ok_or(Fallback("override group course_env"))?;
+                    let chain = canvas_db::page_env_store::account_chain_settings(pool, cenv.account_id).await?;
+                    let allow_tags = crate::page::env_helpers::account_inherited_bool(
+                        &chain,
+                        "allow_assign_to_differentiation_tags",
+                        false,
+                    );
+                    if allow_tags {
+                        set_type = Some("Group".into());
+                        set_id = Some(g.id);
+                        set_name = g.name;
+                    } else {
+                        errors.push("group_id is not valid".into());
+                    }
+                } else if asg.group_category_id.is_some() && g.group_category_id == asg.group_category_id {
                     set_type = Some("Group".into());
                     set_id = Some(g.id);
                     set_name = g.name;
@@ -966,11 +980,22 @@ async fn interpret_override_input(
     }
 
     if set_type.is_none() && data.get("course_id").and_then(Param::text).is_some_and(|s| !s.is_empty()) {
-        return Err(Fallback("override Course set_type"));
+        let cenv = canvas_db::page_env_store::course_env(pool, course_id)
+            .await?
+            .ok_or(Fallback("override Course course_env"))?;
+        set_type = Some("Course".into());
+        set_id = Some(course_id);
+        set_name = cenv.name;
     }
 
     if set_type.is_none() && data.contains_key("noop_id") {
-        return Err(Fallback("override Noop set_type"));
+        let nid = data
+            .get("noop_id")
+            .and_then(Param::text)
+            .and_then(|s| s.parse::<i64>().ok())
+            .ok_or(Fallback("override Noop non-int noop_id"))?;
+        set_type = Some("Noop".into());
+        set_id = Some(nid);
     }
 
     if set_type.is_none() && errors.is_empty() {
@@ -1005,14 +1030,20 @@ async fn interpret_override_input(
     }
 
     let st = set_type.unwrap();
-    let title = if st == "ADHOC" {
+    let title = if st == "ADHOC" || st == "Noop" {
         if let Some(t) = data.get("title").and_then(Param::text) {
             if t.is_empty() {
                 return Err(Fallback("override blank title validation"));
             }
             t.to_string()
-        } else if let Some(ref sids) = student_ids {
-            title_from_student_count(sids.len())
+        } else if st == "ADHOC" {
+            if let Some(ref sids) = student_ids {
+                title_from_student_count(sids.len())
+            } else if let Some(prev) = existing_title {
+                prev.to_string()
+            } else {
+                "No Title".into()
+            }
         } else if let Some(prev) = existing_title {
             prev.to_string()
         } else {
@@ -1028,6 +1059,9 @@ async fn interpret_override_input(
     }
 
     let unassign_item = data.get("unassign_item").is_some_and(param_to_bool);
+    if st == "Course" && unassign_item {
+        return Err(Fallback("override Course unassign_item validation"));
+    }
 
     Ok(Ok(ParsedOverrideInput {
         set_type: st,
@@ -1629,4 +1663,300 @@ async fn batch_edit_action(
     } else {
         "assignment_overrides batch_create write"
     }))
+}
+
+// ---------------------------------------------------------------------------
+// Shared `batch_update_assignment_overrides` helper for `api_crud` & `date_details`
+// ---------------------------------------------------------------------------
+
+pub(super) struct PreparedOverrideSync {
+    to_delete: Vec<i64>,
+    to_update: Vec<(i64, adb::AssignmentOverride, ParsedOverrideInput)>,
+    to_create: Vec<ParsedOverrideInput>,
+}
+
+impl PreparedOverrideSync {
+    pub(super) fn affected_count(&self) -> usize {
+        self.to_delete.len() + self.to_update.len() + self.to_create.len()
+    }
+}
+
+/// Read-only validation and planning for `assignment_overrides` batch sync
+/// (`prepare_assignment_overrides_for_batch_update`). Any error or unmodeled
+/// edge case returns `Err(Fallback(...))` BEFORE any DB mutation happens.
+pub(super) async fn prepare_sync_assignment_overrides(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    asg: &store::AssignmentWriteMeta,
+    raw_param: Option<&Param>,
+    perm: &mut CwPerm<'_>,
+    me: i64,
+    base_due: Option<NaiveDateTime>,
+    base_unlock: Option<NaiveDateTime>,
+    base_lock: Option<NaiveDateTime>,
+) -> Result<PreparedOverrideSync, Fallback> {
+    let Some(items) = deserialize_overrides_param(raw_param) else {
+        return Err(Fallback("sync_overrides invalid array"));
+    };
+
+    let existing = store::all_active_overrides_for_assignment(pool, asg.id).await?;
+    if items.is_empty() && existing.is_empty() {
+        return Ok(PreparedOverrideSync {
+            to_delete: vec![],
+            to_update: vec![],
+            to_create: vec![],
+        });
+    }
+
+    if store::user_has_limited_section_visibility(pool, course_id, me).await? {
+        return Err(Fallback("sync_overrides limited section visibility"));
+    }
+
+    // Collect requested IDs and split existing into keep vs delete.
+    let mut keep_ids: HashSet<i64> = HashSet::new();
+    for item in &items {
+        let Param::Hash(h) = item else {
+            return Err(Fallback("sync_overrides non-hash item"));
+        };
+        if let Some(id) = h
+            .get("id")
+            .and_then(Param::text)
+            .and_then(|s| s.parse::<i64>().ok())
+        {
+            keep_ids.insert(id);
+        }
+    }
+
+    let mut existing_by_id: HashMap<i64, adb::AssignmentOverride> = HashMap::new();
+    let mut to_delete: Vec<i64> = Vec::new();
+    for ov in existing {
+        if ov.context_module_id.is_some() {
+            return Err(Fallback("sync_overrides module override"));
+        }
+        if store::override_has_children(pool, ov.id).await? {
+            return Err(Fallback("sync_overrides override has children"));
+        }
+        if keep_ids.contains(&ov.id) {
+            existing_by_id.insert(ov.id, ov);
+        } else {
+            to_delete.push(ov.id);
+        }
+    }
+
+    let mut to_update: Vec<(i64, adb::AssignmentOverride, ParsedOverrideInput)> = Vec::new();
+    let mut to_create: Vec<ParsedOverrideInput> = Vec::new();
+    let mut seen_sets: HashSet<(String, i64)> = HashSet::new();
+    let mut seen_adhoc_students: HashSet<i64> = HashSet::new();
+    let mut seen_existing_ids: HashSet<i64> = HashSet::new();
+
+    for item in &items {
+        let Param::Hash(h) = item else {
+            return Err(Fallback("sync_overrides non-hash item"));
+        };
+        let req_id = h
+            .get("id")
+            .and_then(Param::text)
+            .and_then(|s| s.parse::<i64>().ok());
+        let matched = req_id.and_then(|id| {
+            if seen_existing_ids.insert(id) {
+                existing_by_id.get(&id).cloned()
+            } else {
+                None
+            }
+        });
+
+        let parsed = match interpret_override_input(
+            pool,
+            course_id,
+            asg,
+            matched.as_ref().and_then(|o| o.set_type.as_deref()),
+            matched.as_ref().map(|o| o.title.as_str()),
+            Some(*item),
+            perm,
+            me,
+        )
+        .await?
+        {
+            Ok(p) => p,
+            Err(_) => return Err(Fallback("sync_overrides validation error")),
+        };
+
+        // Check duplicate set_type + set_id across final set of overrides
+        let eff_set_id = parsed.set_id.or_else(|| matched.as_ref().and_then(|o| o.set_id));
+        if matches!(parsed.set_type.as_str(), "CourseSection" | "Group" | "Course") {
+            if let Some(sid) = eff_set_id {
+                if !seen_sets.insert((parsed.set_type.clone(), sid)) {
+                    return Err(Fallback("sync_overrides duplicate set validation"));
+                }
+            }
+        }
+        if parsed.set_type == "ADHOC" {
+            let sids = match &parsed.student_ids {
+                Some(list) => list.clone(),
+                None => {
+                    if let Some(ref ex) = matched {
+                        adb::override_students(pool, &[ex.id])
+                            .await?
+                            .into_iter()
+                            .map(|r| r.user_id)
+                            .collect()
+                    } else {
+                        vec![]
+                    }
+                }
+            };
+            if sids.is_empty() {
+                return Err(Fallback("sync_overrides empty adhoc students"));
+            }
+            for uid in sids {
+                if !seen_adhoc_students.insert(uid) {
+                    return Err(Fallback("sync_overrides duplicate adhoc student"));
+                }
+            }
+        }
+
+        // Validate date ordering on effective override dates
+        let eff_due = if parsed.due_at_overridden {
+            parsed.due_at.map(fancy_midnight)
+        } else {
+            base_due
+        };
+        let eff_unlock = if parsed.unlock_at_overridden {
+            parsed.unlock_at
+        } else {
+            base_unlock
+        };
+        let eff_lock = if parsed.lock_at_overridden {
+            parsed.lock_at.map(fancy_midnight)
+        } else {
+            base_lock
+        };
+        if let (Some(u), Some(d)) = (eff_unlock, eff_due) {
+            if u > d {
+                return Err(Fallback("sync_overrides date ordering validation"));
+            }
+        }
+        if let (Some(d), Some(l)) = (eff_due, eff_lock) {
+            if d > l {
+                return Err(Fallback("sync_overrides date ordering validation"));
+            }
+        }
+        if let (Some(u), Some(l)) = (eff_unlock, eff_lock) {
+            if u > l {
+                return Err(Fallback("sync_overrides date ordering validation"));
+            }
+        }
+
+        match matched {
+            Some(ex) => to_update.push((ex.id, ex, parsed)),
+            None => to_create.push(parsed),
+        }
+    }
+
+    Ok(PreparedOverrideSync {
+        to_delete,
+        to_update,
+        to_create,
+    })
+}
+
+/// Apply a validated [`PreparedOverrideSync`] (delete -> update -> create -> touch assignment).
+pub(super) async fn apply_sync_assignment_overrides(
+    pool: &canvas_db::PgPool,
+    course_root_account_id: i64,
+    asg_id: i64,
+    asg_version: i32,
+    asg_root_account_id: Option<i64>,
+    plan: &PreparedOverrideSync,
+    now: NaiveDateTime,
+) -> Result<usize, Fallback> {
+    if plan.affected_count() == 0 {
+        return Ok(0);
+    }
+    let root_acct = asg_root_account_id.or(Some(course_root_account_id));
+
+    for &del_id in &plan.to_delete {
+        store::destroy_assignment_override(pool, del_id, asg_id, now).await?;
+    }
+
+    for (ov_id, ex, parsed) in &plan.to_update {
+        let due_at = parsed.due_at.map(fancy_midnight);
+        let lock_at = parsed.lock_at.map(fancy_midnight);
+        let (all_day, all_day_date) = if parsed.due_at_overridden {
+            let (ad, add) = all_day_interpretation(
+                due_at,
+                ex.due_at,
+                ex.all_day.unwrap_or(false),
+                ex.all_day_date,
+            );
+            (Some(ad), add)
+        } else {
+            (Some(false), None)
+        };
+        store::update_assignment_override(
+            pool,
+            *ov_id,
+            &store::OverrideWrite {
+                assignment_id: asg_id,
+                assignment_version: asg_version,
+                quiz_id: ex.quiz_id,
+                quiz_version: None,
+                root_account_id: root_acct,
+                set_type: ex.set_type.as_deref().unwrap_or(&parsed.set_type),
+                set_id: ex.set_id,
+                title: &parsed.title,
+                due_at_overridden: parsed.due_at_overridden,
+                due_at,
+                all_day,
+                all_day_date,
+                unlock_at_overridden: parsed.unlock_at_overridden,
+                unlock_at: parsed.unlock_at,
+                lock_at_overridden: parsed.lock_at_overridden,
+                lock_at,
+                unassign_item: parsed.unassign_item,
+                student_ids: parsed.student_ids.as_deref(),
+                now,
+            },
+        )
+        .await?;
+    }
+
+    for parsed in &plan.to_create {
+        let due_at = parsed.due_at.map(fancy_midnight);
+        let lock_at = parsed.lock_at.map(fancy_midnight);
+        let (all_day, all_day_date) = if parsed.due_at_overridden {
+            let (ad, add) = all_day_interpretation(due_at, None, false, None);
+            (Some(ad), add)
+        } else {
+            (Some(false), None)
+        };
+        store::create_assignment_override(
+            pool,
+            &store::OverrideWrite {
+                assignment_id: asg_id,
+                assignment_version: asg_version,
+                quiz_id: None,
+                quiz_version: None,
+                root_account_id: root_acct,
+                set_type: &parsed.set_type,
+                set_id: parsed.set_id,
+                title: &parsed.title,
+                due_at_overridden: parsed.due_at_overridden,
+                due_at,
+                all_day,
+                all_day_date,
+                unlock_at_overridden: parsed.unlock_at_overridden,
+                unlock_at: parsed.unlock_at,
+                lock_at_overridden: parsed.lock_at_overridden,
+                lock_at,
+                unassign_item: parsed.unassign_item,
+                student_ids: parsed.student_ids.as_deref(),
+                now,
+            },
+        )
+        .await?;
+    }
+
+    store::touch_assignment(pool, asg_id, now).await?;
+    Ok(plan.affected_count())
 }

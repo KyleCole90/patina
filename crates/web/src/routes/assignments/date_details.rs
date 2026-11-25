@@ -1112,12 +1112,16 @@ async fn update_assignment_action(
         return Ok(unauthorized(&call));
     }
 
+    let has_non_null_param = |k: &str| {
+        call.params
+            .value(k)
+            .is_some_and(|v| !matches!(v, Param::Null) && v.text() != Some(""))
+    };
     let cmeta = store::course_write_meta(pool, course.id).await?;
     if existing.has_sub_assignments
-        || call.params.has("peer_review")
-        || call.params.has("reply_to_topic_due_at")
-        || call.params.has("required_replies_due_at")
-        || call.params.has("assignment_overrides")
+        || has_non_null_param("peer_review")
+        || has_non_null_param("reply_to_topic_due_at")
+        || has_non_null_param("required_replies_due_at")
         || store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await?
         || store::course_is_blueprint_child(pool, course.id).await?
         || store::is_master_course_child_content(pool, "Assignment", asg_id).await?
@@ -1167,14 +1171,56 @@ async fn update_assignment_action(
             return Err(Fallback("date_details assignment date ordering validation"));
         }
     }
-    let new_ov = call
+    let mut new_ov = call
         .params
         .value("only_visible_to_overrides")
         .map(param_to_bool)
         .unwrap_or(existing.only_visible_to_overrides);
+    if call
+        .params
+        .value("due_at")
+        .and_then(Param::text)
+        .is_some_and(|s| !s.is_empty())
+        && existing.only_visible_to_overrides
+    {
+        let dates_unchanged = new_due == existing.due_at;
+        let param_ov = call
+            .params
+            .value("only_visible_to_overrides")
+            .is_some_and(param_to_bool);
+        let vis_unchanged = param_ov == existing.only_visible_to_overrides;
+        if !vis_unchanged || (!dates_unchanged && !param_ov) {
+            new_ov = false;
+        }
+    }
     let vis_changed = new_ov != existing.only_visible_to_overrides;
-    if vis_changed && store::course_has_graded_submissions(pool, course.id).await? {
-        return Err(Fallback("date_details assignment visibility graded recomputation"));
+
+    // Validate & plan `assignment_overrides` BEFORE mutating anything.
+    let ov_plan = if call.params.has("assignment_overrides") {
+        let uid = me.ok_or(Fallback("date_details overrides no user"))?;
+        Some(
+            super::overrides::prepare_sync_assignment_overrides(
+                pool,
+                course.id,
+                &existing,
+                call.params.value("assignment_overrides"),
+                &mut perm,
+                uid,
+                new_due,
+                new_unlock,
+                new_lock,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+    let overrides_affected = ov_plan.as_ref().map_or(0, |p| p.affected_count());
+    let dates_changed = new_due != existing.due_at || new_unlock != existing.unlock_at || new_lock != existing.lock_at;
+    if (vis_changed || overrides_affected > 0 || dates_changed)
+        && store::course_has_graded_submissions(pool, course.id).await?
+    {
+        return Err(Fallback("date_details assignment graded recomputation"));
     }
 
     let (all_day, all_day_date) = all_day_interpretation(
@@ -1196,6 +1242,19 @@ async fn update_assignment_action(
     )
     .await?;
 
+    if let Some(ref plan) = ov_plan {
+        super::overrides::apply_sync_assignment_overrides(
+            pool,
+            course.root_account_id,
+            asg_id,
+            existing.version_number.unwrap_or(0),
+            existing.root_account_id,
+            plan,
+            now,
+        )
+        .await?;
+    }
+
     if store::course_has_student_enrollments(pool, course.id).await?
         || store::assignment_has_any_submissions(pool, asg_id).await?
     {
@@ -1203,7 +1262,7 @@ async fn update_assignment_action(
             pool,
             course.id,
             vec![asg_id],
-            vis_changed,
+            vis_changed || overrides_affected > 0,
             me,
             "rust:learning_object_dates#update_assignment",
             now,
