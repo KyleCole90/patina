@@ -277,6 +277,51 @@ check("rubrics create", ra_create, ru_create)
 check("rubrics update", ra_update, ru_update)
 check("rubrics destroy", ra_destroy, ru_destroy)
 
+# 12b. Web POST /courses/:id/rubrics/ trailing slash + POST _method=put/delete override
+def req_web(base, method, path, pid, body=None, content_type="application/json"):
+    h = {
+        "Host": "www.example.com",
+        "Accept": "application/json",
+        "X-Canvas-Test-Reset": "1",
+        "X-Canvas-Test-Now": NOW,
+        "X-Canvas-Test-Time-Frozen": "1",
+        "X-Canvas-Test-Pseudonym": str(setup[pid]),
+    }
+    if body is not None and content_type:
+        h["Content-Type"] = content_type
+    data = body.encode() if isinstance(body, str) else body
+    r = urllib.request.Request(base + path, data=data, headers=h, method=method)
+    try:
+        resp = urllib.request.urlopen(r)
+    except urllib.error.HTTPError as e:
+        resp = e
+    return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
+
+upd_override_body = (
+    "_method=put"
+    "&rubric%5Btitle%5D=Parity+Rubric+Edited"
+    "&rubric%5Bcriteria%5D%5B0%5D%5Bdescription%5D=Quality+Edited"
+    "&rubric%5Bcriteria%5D%5B0%5D%5Bpoints%5D=10"
+    "&rubric%5Bcriteria%5D%5B0%5D%5Bratings%5D%5B0%5D%5Bdescription%5D=Full"
+    "&rubric%5Bcriteria%5D%5B0%5D%5Bratings%5D%5B0%5D%5Bpoints%5D=10"
+    "&rubric%5Bcriteria%5D%5B0%5D%5Bratings%5D%5B1%5D%5Bdescription%5D=None"
+    "&rubric%5Bcriteria%5D%5B0%5D%5Bratings%5D%5B1%5D%5Bpoints%5D=0"
+)
+del_override_body = "_method=delete"
+wa_c = req_web(rails, "POST", f"/courses/{c1}/rubrics/", "teacher_pid", rubric_create_body)
+wa_id = json.loads(wa_c[2])["rubric"]["id"] if wa_c[0] == 200 else 0
+wa_u = req_web(rails, "POST", f"/courses/{c1}/rubrics/{wa_id}", "teacher_pid", upd_override_body, "application/x-www-form-urlencoded")
+wa_d = req_web(rails, "POST", f"/courses/{c1}/rubrics/{wa_id}", "teacher_pid", del_override_body, "application/x-www-form-urlencoded")
+
+wu_c = req_web(rust, "POST", f"/courses/{c1}/rubrics/", "teacher_pid", rubric_create_body)
+wu_id = json.loads(wu_c[2])["rubric"]["id"] if wu_c[0] == 200 else 0
+wu_u = req_web(rust, "POST", f"/courses/{c1}/rubrics/{wu_id}", "teacher_pid", upd_override_body, "application/x-www-form-urlencoded")
+wu_d = req_web(rust, "POST", f"/courses/{c1}/rubrics/{wu_id}", "teacher_pid", del_override_body, "application/x-www-form-urlencoded")
+
+check("rubrics web create trailing slash", wa_c, wu_c)
+check("rubrics web POST _method=put", wa_u, wu_u)
+check("rubrics web POST _method=delete", wa_d, wu_d)
+
 # 13. rubric_associations create (404 + unauthorized)
 ra_404 = json.dumps({"rubric_association": {"rubric_id": 9999999, "association_type": "Assignment", "association_id": s["a1_id"], "purpose": "grading"}})
 check("rubric_associations create 404",

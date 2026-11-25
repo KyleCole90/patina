@@ -61,6 +61,10 @@ cases = [
     ("admin", s["admin_pid"], f"/courses/{c1}/rubrics/{r1}"),
     ("admin", s["admin_pid"], f"/accounts/{root}/rubrics"),
     ("outsider", s["outsider_pid"], f"/accounts/{root}/rubrics"),
+    ("teacher", s["teacher_pid"], f"/courses/{s['c_legacy_id']}/rubrics"),
+    ("outsider", s["outsider_pid"], f"/courses/{s['c_legacy_id']}/rubrics"),
+    ("teacher", s["teacher_pid"], f"/courses/{s['c_legacy_id']}/rubrics/{s['r_legacy_id']}"),
+    ("outsider", s["outsider_pid"], f"/courses/{s['c_legacy_id']}/rubrics/{s['r_legacy_id']}"),
 ]
 
 same = diffs = 0

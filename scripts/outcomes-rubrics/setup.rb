@@ -45,6 +45,30 @@ c1.enroll_student(student2, enrollment_state: "active", section: sec2)
 c2 = Course.create!(name: "Unpublished Outcomes", account: root, workflow_state: "created")
 c2.enroll_teacher(teacher, enrollment_state: "active")
 
+# Legacy rubrics course (enhanced_rubrics disabled) for legacy rubrics#index/show HTML parity
+c_legacy = Course.create!(name: "Legacy Rubrics 101", account: root, workflow_state: "available")
+c_legacy.disable_feature!(:enhanced_rubrics)
+c_legacy.enroll_teacher(teacher, enrollment_state: "active")
+c_legacy.enroll_student(student1, enrollment_state: "active")
+r_legacy = c_legacy.rubrics.create!(
+  title: "Legacy Rubric One",
+  points_possible: 10.0,
+  data: [
+    {
+      id: "lcrit_1",
+      description: "Clarity",
+      long_description: "Clear writing",
+      points: 10.0,
+      mastery_points: 7.0,
+      ratings: [
+        { id: "lrat_1", description: "Excellent", long_description: "Very clear", points: 10.0 },
+        { id: "lrat_2", description: "Needs Work", long_description: "", points: 0.0 }
+      ]
+    }
+  ]
+)
+c_legacy.rubric_associations.create!(rubric: r_legacy, association_object: c_legacy, purpose: "bookmark", bookmarked: true)
+
 # Root outcome groups
 global_root = LearningOutcomeGroup.global_root_outcome_group
 acct_root = root.root_outcome_group
@@ -351,6 +375,8 @@ puts JSON.pretty_generate(
   sub_acct_id: sub_acct.id,
   c1_id: c1.id,
   c2_id: c2.id,
+  c_legacy_id: c_legacy.id,
+  r_legacy_id: r_legacy.id,
   sec1_id: sec1.id,
   sec2_id: sec2.id,
   site_admin: site_admin_tok,

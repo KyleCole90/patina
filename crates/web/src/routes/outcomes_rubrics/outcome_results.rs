@@ -1917,23 +1917,36 @@ async fn rollups(call: Call, raw_course_id: String) -> Outcome {
     let sort_by = call.params.get("sort_by").map(str::to_string);
     let sort_order_desc = call.params.get("sort_order") == Some("desc");
 
-    if sort_by.as_deref() == Some("contributing_score") {
-        // Complex alignment-score sorting: handle cleanly or fallback if needed
-        return Err(Fallback("outcome_rollups sort_by=contributing_score"));
-    }
-
-    let (mut rollups, results) = compute_user_rollups(&call, &mut setup, false).await?;
-
-    let (page, paginated_users, paginated_rollups) = if sort_by.as_deref() == Some("outcome") {
-        let sort_oid = api::paginate::ruby_to_i(call.params.get("sort_outcome_id").unwrap_or("0"));
-        let umap: HashMap<i64, StudentRow> = setup
-            .users
-            .iter()
-            .map(|u| (u.id, u.clone()))
-            .collect();
-        rollups.sort_by(|a, b| {
-            let sa = a.scores.iter().find(|s| s.outcome_id == sort_oid).and_then(|s| s.score);
-            let sb = b.scores.iter().find(|s| s.outcome_id == sort_oid).and_then(|s| s.score);
+    let (page, paginated_users, paginated_rollups, results) = if sort_by.as_deref() == Some("contributing_score") {
+        let alignment_id_param = call.params.get("sort_alignment_id").unwrap_or("");
+        let content_tag_id: i64 = alignment_id_param
+            .rsplit('_')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        let all_user_ids: Vec<i64> = setup.users.iter().map(|u| u.id).collect();
+        let all_outcome_ids: Vec<i64> = setup.outcomes.iter().map(|o| o.id).collect();
+        let all_canvas_results = db::find_outcome_results_for_course(
+            pool,
+            setup.course.id,
+            &all_user_ids,
+            &all_outcome_ids,
+            false,
+            !setup.can_view_all_grades,
+        )
+        .await?;
+        let mut score_by_user: HashMap<i64, Option<f64>> = HashMap::new();
+        for r in &all_canvas_results {
+            if r.content_tag_id == Some(content_tag_id) {
+                if let Some(uid) = r.user_id {
+                    score_by_user.insert(uid, r.score);
+                }
+            }
+        }
+        let mut sorted_users = setup.users.clone();
+        sorted_users.sort_by(|a, b| {
+            let sa = score_by_user.get(&a.id).copied().flatten();
+            let sb = score_by_user.get(&b.id).copied().flatten();
             let ord = match (sa, sb) {
                 (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
                 (Some(_), None) => if sort_order_desc { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
@@ -1941,49 +1954,91 @@ async fn rollups(call: Call, raw_course_id: String) -> Outcome {
                 (None, None) => std::cmp::Ordering::Equal,
             };
             ord.then_with(|| {
-                let na = umap.get(&a.user_id).and_then(|u| u.sortable_name.as_deref()).unwrap_or("").to_lowercase();
-                let nb = umap.get(&b.user_id).and_then(|u| u.sortable_name.as_deref()).unwrap_or("").to_lowercase();
+                let na = a.sortable_name.as_deref().unwrap_or("").to_lowercase();
+                let nb = b.sortable_name.as_deref().unwrap_or("").to_lowercase();
                 na.cmp(&nb)
             })
         });
         if sort_order_desc {
-            rollups.reverse();
+            sorted_users.reverse();
         }
-        let ordered_users: Vec<StudentRow> = rollups
-            .iter()
-            .filter_map(|r| umap.get(&r.user_id).cloned())
-            .collect();
-        let Some(page) = Page::from_params(&call.params, ordered_users.len()) else {
+        let excludes = call.params.array("exclude");
+        if excludes.iter().any(|e| *e == "missing_user_rollups") {
+            let with_res: HashSet<i64> = all_canvas_results.iter().filter_map(|r| r.user_id).collect();
+            sorted_users.retain(|u| with_res.contains(&u.id));
+        }
+        let Some(page) = Page::from_params(&call.params, sorted_users.len()) else {
             return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
         };
-        let p_users = page.slice(&ordered_users).to_vec();
-        let p_ids: HashSet<i64> = p_users.iter().map(|u| u.id).collect();
-        let p_rollups: Vec<ComputedRollup> = rollups
-            .into_iter()
-            .filter(|r| p_ids.contains(&r.user_id))
-            .collect();
-        (page, p_users, p_rollups)
+        let p_users = page.slice(&sorted_users).to_vec();
+        setup.users = p_users.clone();
+        let (rollups, res) = compute_user_rollups(&call, &mut setup, true).await?;
+        (page, p_users, rollups, res)
     } else {
-        let Some(page) = Page::from_params(&call.params, setup.users.len()) else {
-            return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
-        };
-        let p_users = page.slice(&setup.users).to_vec();
-        let p_rollups = if sort_by.as_deref() == Some("student") {
-            let mut rmap: HashMap<i64, ComputedRollup> =
-                rollups.into_iter().map(|r| (r.user_id, r)).collect();
-            p_users
+        let (mut rollups, results) = compute_user_rollups(&call, &mut setup, false).await?;
+
+        let (page, paginated_users, paginated_rollups) = if sort_by.as_deref() == Some("outcome") {
+            let sort_oid = api::paginate::ruby_to_i(call.params.get("sort_outcome_id").unwrap_or("0"));
+            let umap: HashMap<i64, StudentRow> = setup
+                .users
                 .iter()
-                .filter_map(|u| rmap.remove(&u.id))
-                .collect()
+                .map(|u| (u.id, u.clone()))
+                .collect();
+            rollups.sort_by(|a, b| {
+                let sa = a.scores.iter().find(|s| s.outcome_id == sort_oid).and_then(|s| s.score);
+                let sb = b.scores.iter().find(|s| s.outcome_id == sort_oid).and_then(|s| s.score);
+                let ord = match (sa, sb) {
+                    (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
+                    (Some(_), None) => if sort_order_desc { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
+                    (None, Some(_)) => if sort_order_desc { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater },
+                    (None, None) => std::cmp::Ordering::Equal,
+                };
+                ord.then_with(|| {
+                    let na = umap.get(&a.user_id).and_then(|u| u.sortable_name.as_deref()).unwrap_or("").to_lowercase();
+                    let nb = umap.get(&b.user_id).and_then(|u| u.sortable_name.as_deref()).unwrap_or("").to_lowercase();
+                    na.cmp(&nb)
+                })
+            });
+            if sort_order_desc {
+                rollups.reverse();
+            }
+            let ordered_users: Vec<StudentRow> = rollups
+                .iter()
+                .filter_map(|r| umap.get(&r.user_id).cloned())
+                .collect();
+            let Some(page) = Page::from_params(&call.params, ordered_users.len()) else {
+                return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+            };
+            let p_users = page.slice(&ordered_users).to_vec();
+            let p_ids: HashSet<i64> = p_users.iter().map(|u| u.id).collect();
+            let p_rollups: Vec<ComputedRollup> = rollups
+                .into_iter()
+                .filter(|r| p_ids.contains(&r.user_id))
+                .collect();
+            (page, p_users, p_rollups)
         } else {
-            // Note: in Rails `user_rollups_json` without `sort_by=student`, `rollups` is NOT sliced
-            // to `@users` unless paginated — wait: `Api.paginate(@users)` paginates `@users`, and
-            // `outcome_results_rollups_json(rollups)` returns all `rollups` in Rails?!
-            // Let's match Rails: if total_users <= per_page, all rollups match; if paginated without
-            // sort_by, Rails still returns `rollups` (only `meta` & `linked.users` use paginated `@users`)!
-            rollups
+            let Some(page) = Page::from_params(&call.params, setup.users.len()) else {
+                return Ok(call.error(ApiError::Status(StatusCode::NOT_FOUND)));
+            };
+            let p_users = page.slice(&setup.users).to_vec();
+            let p_rollups = if sort_by.as_deref() == Some("student") {
+                let mut rmap: HashMap<i64, ComputedRollup> =
+                    rollups.into_iter().map(|r| (r.user_id, r)).collect();
+                p_users
+                    .iter()
+                    .filter_map(|u| rmap.remove(&u.id))
+                    .collect()
+            } else {
+                // Note: in Rails `user_rollups_json` without `sort_by=student`, `rollups` is NOT sliced
+                // to `@users` unless paginated — wait: `Api.paginate(@users)` paginates `@users`, and
+                // `outcome_results_rollups_json(rollups)` returns all `rollups` in Rails?!
+                // Let's match Rails: if total_users <= per_page, all rollups match; if paginated without
+                // sort_by, Rails still returns `rollups` (only `meta` & `linked.users` use paginated `@users`)!
+                rollups
+            };
+            (page, p_users, p_rollups)
         };
-        (page, p_users, p_rollups)
+        (page, paginated_users, paginated_rollups, results)
     };
 
     let link = page.link_header(&base_url, &call.params);

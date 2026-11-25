@@ -2181,3 +2181,76 @@ pub async fn has_aligned_rubrics_for_proficiency(
         .await
     }
 }
+
+/// Bookmarked rubric associations with their rubric rows for legacy `rubrics#index` HTML.
+pub async fn list_bookmarked_rubrics(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<RubricRow>, Error> {
+    sqlx::query_as(
+        "SELECT r.id, r.user_id, r.rubric_id, r.context_id, r.context_type, r.data, \
+         r.points_possible, r.title, r.description, r.reusable, r.public, r.read_only, \
+         r.free_form_criterion_comments, r.hide_score_total, r.workflow_state, \
+         r.rating_order, r.button_display, r.rubric_imports_id \
+         FROM public.rubric_associations ra \
+         INNER JOIN public.rubrics r ON r.id = ra.rubric_id \
+         WHERE ra.context_type = $1 AND ra.context_id = $2 \
+           AND ra.workflow_state = 'active' AND ra.bookmarked = true \
+         ORDER BY ra.id ASC",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Count of active `purpose = 'grading'` rubric associations per rubric ID.
+pub async fn rubric_for_grading_association_counts(
+    pool: &PgPool,
+    rubric_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, Error> {
+    if rubric_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT rubric_id, COUNT(*) \
+         FROM public.rubric_associations \
+         WHERE rubric_id = ANY($1) AND workflow_state = 'active' AND purpose = 'grading' \
+         GROUP BY rubric_id",
+    )
+    .bind(rubric_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// Distinct `learning_outcome_id`s that already have results for `rubric_id`
+/// (`Rubric#learning_outcome_ids_from_results`).
+pub async fn rubric_learning_outcome_ids_from_results(
+    pool: &PgPool,
+    rubric_id: i64,
+) -> Result<Vec<i64>, Error> {
+    let has_alignments: bool = sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.content_tags \
+           WHERE content_type = 'Rubric' AND content_id = $1 \
+             AND tag_type = 'learning_outcome' AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(rubric_id)
+    .fetch_one(pool)
+    .await?;
+    if !has_alignments {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT lor.learning_outcome_id \
+         FROM public.learning_outcome_results lor \
+         INNER JOIN public.rubric_assessments ra \
+           ON lor.associated_asset_type = 'RubricAssessment' AND lor.associated_asset_id = ra.id \
+         WHERE ra.rubric_id = $1 AND lor.workflow_state <> 'deleted'",
+    )
+    .bind(rubric_id)
+    .fetch_all(pool)
+    .await
+}

@@ -37,6 +37,7 @@ const COURSE_OUTCOMES_RIGHTS: &[&str] = &[
     "manage_outcomes",
     "manage_rubrics",
     "read_rubrics",
+    "manage_assignments_edit",
     "manage_courses_admin",
     "import_outcomes",
     "manage_proficiency_scales",
@@ -50,6 +51,7 @@ const ACCOUNT_OUTCOMES_RIGHTS: &[&str] = &[
     "manage_outcomes",
     "manage_rubrics",
     "read_rubrics",
+    "manage_assignments_edit",
     "manage_courses_admin",
     "import_outcomes",
     "manage_proficiency_scales",
@@ -96,15 +98,15 @@ pub async fn course_rubrics_index(
     Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_rubrics_page(req, course_id, false)).await
+    page::serve(app, req, move |req| course_rubrics_page(req, course_id, None)).await
 }
 
 pub async fn course_rubrics_show(
     State(app): State<AppState>,
-    Path((course_id, _id)): Path<(String, String)>,
+    Path((course_id, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_rubrics_page(req, course_id, true)).await
+    page::serve(app, req, move |req| course_rubrics_page(req, course_id, Some(id))).await
 }
 
 pub async fn account_rubrics_index(
@@ -112,7 +114,15 @@ pub async fn account_rubrics_index(
     Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| account_rubrics_page(req, account_id)).await
+    page::serve(app, req, move |req| account_rubrics_page(req, account_id, None)).await
+}
+
+pub async fn account_rubrics_show(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| account_rubrics_page(req, account_id, Some(id))).await
 }
 
 fn flag_env<'a>(req: &'a Req, shell: &'a Shell) -> FlagEnv<'a> {
@@ -577,8 +587,13 @@ async fn account_outcomes_page(req: Req, raw_account: String) -> Result<Response
     page::render(&req, &shell, page_spec).await
 }
 
-async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Result<Response, Fallback> {
+async fn course_rubrics_page(
+    req: Req,
+    raw_course: String,
+    rubric_id_opt: Option<String>,
+) -> Result<Response, Fallback> {
     let course_id: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let is_show = rubric_id_opt.is_some();
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, COURSE_OUTCOMES_RIGHTS).await?;
     if !ctx.can("manage_rubrics") && !ctx.can("read_rubrics") {
@@ -586,13 +601,10 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
     }
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Course(course_id), "enhanced_rubrics").await?;
-    if !enhanced {
-        return Err(Fallback(if is_show {
-            "legacy rubrics#show HTML view"
-        } else {
-            "legacy rubrics#index HTML view"
-        }));
-    }
+    let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
+        (Some(raw), false) => Some(raw.parse().map_err(|_| Fallback("rubrics#show non-numeric id"))?),
+        _ => None,
+    };
 
     let pool = req.ctx.app.db.default_pool();
     let root_group = ensure_root_outcome_group(
@@ -609,6 +621,9 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
     let domain_root_t = load_account_target(&fenv, shell.root.id).await?;
     let ctx_root_t = load_account_target(&fenv, ctx.course.root_account_id).await?;
     let mastery_scales = flag_on_target(&fenv, &ctx_root_t, "account_level_mastery_scales").await?;
+    let non_scoring = flag_on_target(&fenv, &domain_root_t, "non_scoring_rubrics").await?;
+    let range_rating = flag_on_target(&fenv, &domain_root_t, "rubric_criterion_range").await?;
+    let instui_nav = flag_on_target(&fenv, &ctx_root_t, "instui_nav").await?;
 
     let mut env = Map::new();
     env.insert("ROOT_OUTCOME_GROUP".into(), root_group_json);
@@ -625,10 +640,7 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
                 "manage_rubrics": ctx.can("manage_rubrics"),
             }),
         );
-        env.insert(
-            "NON_SCORING_RUBRICS".into(),
-            json!(flag_on_target(&fenv, &domain_root_t, "non_scoring_rubrics").await?),
-        );
+        env.insert("NON_SCORING_RUBRICS".into(), json!(non_scoring));
     }
     env.insert(
         "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
@@ -645,6 +657,25 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
     .await?;
     if !is_show {
         insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+    }
+
+    if !enhanced {
+        let legacy = build_legacy_rubrics_page(
+            pool,
+            &shell,
+            "Course",
+            course_id,
+            ctx.can("manage_rubrics"),
+            ctx.can("manage_assignments_edit"),
+            instui_nav,
+            non_scoring,
+            range_rating,
+            rubric_id_num,
+            env,
+        )
+        .await?;
+        let page_spec = ctx.page(legacy);
+        return page::render(&req, &shell, page_spec).await;
     }
 
     let course_crumb_name = ctx
@@ -677,8 +708,13 @@ async fn course_rubrics_page(req: Req, raw_course: String, is_show: bool) -> Res
     page::render(&req, &shell, page_spec).await
 }
 
-async fn account_rubrics_page(req: Req, raw_account: String) -> Result<Response, Fallback> {
+async fn account_rubrics_page(
+    req: Req,
+    raw_account: String,
+    rubric_id_opt: Option<String>,
+) -> Result<Response, Fallback> {
     let account_id: i64 = raw_account.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let is_show = rubric_id_opt.is_some();
     let shell = Shell::load(&req).await?;
     let ctx = AccountShell::load(&req, &shell, account_id, ACCOUNT_OUTCOMES_RIGHTS).await?;
     if !ctx.can("manage_rubrics") && !ctx.can("read_rubrics") {
@@ -686,9 +722,10 @@ async fn account_rubrics_page(req: Req, raw_account: String) -> Result<Response,
     }
     let fenv = flag_env(&req, &shell);
     let enhanced = flag_on(&fenv, ContextRef::Account(account_id), "enhanced_rubrics").await?;
-    if !enhanced {
-        return Err(Fallback("legacy rubrics#index HTML view"));
-    }
+    let rubric_id_num: Option<i64> = match (&rubric_id_opt, enhanced) {
+        (Some(raw), false) => Some(raw.parse().map_err(|_| Fallback("rubrics#show non-numeric id"))?),
+        _ => None,
+    };
 
     let pool = req.ctx.app.db.default_pool();
     let root_acct_id = ctx.account.root_account_id.filter(|&r| r != 0).unwrap_or(account_id);
@@ -706,27 +743,55 @@ async fn account_rubrics_page(req: Req, raw_account: String) -> Result<Response,
     let domain_root_t = load_account_target(&fenv, shell.root.id).await?;
     let ctx_root_t = load_account_target(&fenv, root_acct_id).await?;
     let mastery_scales = flag_on_target(&fenv, &ctx_root_t, "account_level_mastery_scales").await?;
+    let non_scoring = flag_on_target(&fenv, &domain_root_t, "non_scoring_rubrics").await?;
+    let range_rating = flag_on_target(&fenv, &domain_root_t, "rubric_criterion_range").await?;
+    let instui_nav = flag_on_target(&fenv, &ctx_root_t, "instui_nav").await?;
 
     let mut env = Map::new();
     env.insert("ROOT_OUTCOME_GROUP".into(), root_group_json);
-    env.insert(
-        "PERMISSIONS".into(),
-        json!({
-            "manage_outcomes": ctx.can("manage_outcomes"),
-            "manage_rubrics": ctx.can("manage_rubrics"),
-        }),
-    );
-    env.insert(
-        "NON_SCORING_RUBRICS".into(),
-        json!(flag_on_target(&fenv, &domain_root_t, "non_scoring_rubrics").await?),
-    );
+    if is_show {
+        env.insert(
+            "PERMISSIONS".into(),
+            json!({ "manage_rubrics": ctx.can("manage_rubrics") }),
+        );
+    } else {
+        env.insert(
+            "PERMISSIONS".into(),
+            json!({
+                "manage_outcomes": ctx.can("manage_outcomes"),
+                "manage_rubrics": ctx.can("manage_rubrics"),
+            }),
+        );
+        env.insert("NON_SCORING_RUBRICS".into(), json!(non_scoring));
+    }
     env.insert(
         "OUTCOMES_NEW_DECAYING_AVERAGE_CALCULATION".into(),
         json!(flag_on_target(&fenv, &domain_root_t, "outcomes_new_decaying_average_calculation").await?),
     );
     insert_mastery_scales_js_env(&mut env, &req, mastery_scales, "Account", account_id, account_id)
         .await?;
-    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, false, false).await?;
+    if !is_show {
+        insert_tutorial_js_env(&mut env, pool, &fenv, &shell, false, false).await?;
+    }
+
+    if !enhanced {
+        let legacy = build_legacy_rubrics_page(
+            pool,
+            &shell,
+            "Account",
+            account_id,
+            ctx.can("manage_rubrics"),
+            ctx.can("manage_assignments_edit"),
+            instui_nav,
+            non_scoring,
+            range_rating,
+            rubric_id_num,
+            env,
+        )
+        .await?;
+        let page_spec = ctx.page(legacy);
+        return page::render(&req, &shell, page_spec).await;
+    }
 
     let rubrics_url = format!("/accounts/{account_id}/rubrics");
     env.insert(
@@ -750,6 +815,872 @@ async fn account_rubrics_page(req: Req, raw_account: String) -> Result<Response,
         ..Page::default()
     });
     page::render(&req, &shell, page_spec).await
+}
+
+fn round_if_whole(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v.round() as i64)
+    } else {
+        let s = format!("{v}");
+        s
+    }
+}
+
+fn format_criterion_number(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 {
+        format!("{}", v.round() as i64)
+    } else {
+        format!("{v}")
+    }
+}
+
+fn json_as_f64(v: &Value) -> Option<f64> {
+    v.as_f64()
+        .or_else(|| v.as_i64().map(|n| n as f64))
+        .or_else(|| v.as_str().and_then(|s| s.parse::<f64>().ok()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_legacy_rubric_criterion(
+    out: &mut String,
+    criterion: Option<&Value>,
+    rubric: Option<&db::RubricRow>,
+    edit_view: bool,
+    range_rating_enabled: bool,
+    learning_outcome_ids: &[i64],
+    comment_img: &str,
+) -> Result<(), Fallback> {
+    let cid = criterion.and_then(|c| c.get("id")).and_then(Value::as_str);
+    let ignore_for_scoring = criterion
+        .and_then(|c| c.get("ignore_for_scoring"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let learning_outcome_id = criterion
+        .and_then(|c| c.get("learning_outcome_id"))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    let should_show_delete = if edit_view {
+        if !learning_outcome_ids.is_empty() {
+            learning_outcome_id.map_or(true, |id| !learning_outcome_ids.contains(&id))
+        } else {
+            true
+        }
+    } else {
+        false
+    };
+    let range_rating_visible = range_rating_enabled && learning_outcome_id.is_none();
+    let long_desc = criterion
+        .and_then(|c| c.get("long_description"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if learning_outcome_id.is_some() && long_desc.contains('<') {
+        return Err(Fallback("legacy rubric outcome long_description sanitize"));
+    }
+    let desc = criterion
+        .and_then(|c| c.get("description"))
+        .and_then(Value::as_str)
+        .unwrap_or("Description of criterion");
+    let mastery_pts = criterion
+        .and_then(|c| c.get("mastery_points"))
+        .and_then(json_as_f64)
+        .unwrap_or(5.0);
+    let crit_pts = criterion
+        .and_then(|c| c.get("points"))
+        .and_then(json_as_f64)
+        .unwrap_or(5.0);
+    let use_range_flag = criterion
+        .and_then(|c| c.get("criterion_use_range"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let free_form = rubric.and_then(|r| r.free_form_criterion_comments).unwrap_or(false);
+
+    let tr_id = cid.unwrap_or("blank");
+    let blank_cls = if criterion.is_none() { "blank" } else { "" };
+    let ignore_cls = if ignore_for_scoring { "ignore_criterion_for_scoring" } else { "" };
+    let lo_cls = if learning_outcome_id.is_some() { "learning_outcome_criterion" } else { "" };
+    let tr_style = if criterion.is_none() { "display: none;" } else { "" };
+    let lo_id_str = learning_outcome_id.map(|id| id.to_string()).unwrap_or_default();
+    let cid_str = cid.unwrap_or("");
+    let range_vis_cls = if range_rating_visible { "" } else { "hidden" };
+    let range_checked = if use_range_flag && range_rating_enabled { "checked" } else { "" };
+
+    let _ = write!(
+        out,
+        "<tr id=\"criterion_{}\" class=\"criterion {blank_cls} {ignore_cls} {lo_cls}\" style=\"{tr_style}\">\n\
+           <td class=\"criterion_description hover-container pad-box-micro\"\n\
+               aria-label=\"description of criterion\">\n\
+             <div class=\"criterion_description_container\">\n\
+               <div class=\"description_content\">\n\
+                 <span class=\"outcome_sr_content\" aria-hidden=\"{}\">\n\
+                   <i class=\"learning_outcome_flag icon-outcomes\" aria-hidden=\"true\"></i>\n\
+                   <span class=\"screenreader-only\">This criterion is linked to a Learning Outcome</span>\n\
+                 </span>\n\
+                 <span role=\"text\">\n\
+                   <span class=\"description description_title\">{}</span>\n\
+                   <span class=\"learning_outcome_id\" style=\"display: none;\">{lo_id_str}</span>\n\
+                   <span class=\"criterion_id\" style=\"display: none;\">{}</span>\n\
+                   <div class=\"long_description small_description\">{long_desc}</div>\n\
+                   <div role=\"text\" class=\"threshold toggle_for_hide_points \">\n\
+                     threshold:\n\
+                     <span class=\"mastery_points\">{}</span> pts\n\
+                   </div>\n\
+                 </span>\n\
+                 <div class=\"hide_when_learning_outcome {range_vis_cls}\">\n\
+                   <div class=\"criterion_use_range_div editing toggle_for_hide_points \">\n\
+                     <label class=\"criterion_range_label\" aria-label=\"Range\">\n\
+                       <input type=\"checkbox\" class=\"criterion_use_range\" {range_checked}/>\n\
+                       <span aria-hidden=\"true\">Range</span>\n\
+                     </label>\n\
+                   </div>\n\
+                 </div>\n\
+               </div>\n\
+               <div class=\"links editing\">\n",
+        escape_html(tr_id),
+        learning_outcome_id.is_none(),
+        escape_html(desc),
+        escape_html(cid_str),
+        format_criterion_number(mastery_pts),
+    );
+    if learning_outcome_id.is_none() {
+        out.push_str(
+            "        <a href=\"#\" class=\"edit_criterion_link\" role=\"button\"><i class=\"icon-edit standalone-icon\"></i><span class=\"screenreader-only\">Edit criterion description</span></a>\n",
+        );
+    }
+    if should_show_delete || rubric.is_none() {
+        out.push_str(
+            "        <a href=\"#\" class=\"delete_criterion_link\" role=\"button\"><i class=\"icon-trash standalone-icon\"></i><span class=\"screenreader-only\">Delete criterion row</span></a>\n",
+        );
+    }
+    out.push_str("      </div>\n    </div>\n  </td>\n  <td style=\"padding: 0;\" aria-label=\"criterion ratings\">\n");
+
+    let ratings_style = if free_form { "display: none;" } else { "" };
+    let _ = writeln!(out, "    <div class=\"ratings\" style=\"{ratings_style}\">");
+
+    let default_ratings = vec![
+        json!({"id": "blank", "description": "Full Marks", "long_description": "", "points": 5.0}),
+        json!({"id": "blank_2", "description": "No Marks", "long_description": "", "points": 0.0}),
+    ];
+    let ratings: &[Value] = criterion
+        .and_then(|c| c.get("ratings"))
+        .and_then(Value::as_array)
+        .filter(|a| !a.is_empty())
+        .map(Vec::as_slice)
+        .unwrap_or(&default_ratings);
+
+    for (idx, rating) in ratings.iter().enumerate() {
+        let last_rating = idx + 1 == ratings.len();
+        let edge = idx == 0 || last_rating;
+        let pts = rating.get("points").and_then(json_as_f64).unwrap_or(0.0);
+        let next_pts = ratings
+            .get(idx + 1)
+            .and_then(|nr| nr.get("points"))
+            .and_then(json_as_f64)
+            .unwrap_or(0.0);
+        let infinitesimal = (next_pts - pts).abs() < 1e-9;
+        let use_range = use_range_flag && !infinitesimal && range_rating_enabled;
+        let r_desc = rating.get("description").and_then(Value::as_str).unwrap_or("");
+        let r_long = rating.get("long_description").and_then(Value::as_str).unwrap_or("");
+        let r_id = rating.get("id").and_then(Value::as_str).unwrap_or("");
+        let edge_cls = if edge { "edge_rating" } else { "" };
+        let inf_cls = if infinitesimal { "infinitesimal" } else { "" };
+        let range_style = if !use_range { "display: none;" } else { "" };
+        let del_aria = if edge { "aria-hidden=true" } else { "" };
+        let _ = write!(
+            out,
+            "      <div class=\"rating {edge_cls} {inf_cls} \">\n\
+                     <div class=\"container\">\n\
+                       <div class=\"rating-main\">\n\
+                         <span role=\"text\" class=\"rating-content-wrapper\">\n\
+                           <span class=\"nobr toggle_for_hide_points \">\n\
+                             <span class=\"points\">{}</span>\n\
+                             <span class=\"range_rating\" style=\"{range_style}\">to &gt;<span class=\"min_points\">{}</span></span> pts\n\
+                           </span>\n\
+                           <span class=\"description rating_description_value\">{}</span>\n\
+                           <span class=\"rating_long_description small_description\">{}</span>\n\
+                         </span>\n\
+                         <span class=\"rating_id\" style=\"display: none;\">{}</span>\n",
+            round_if_whole(pts),
+            format_criterion_number(next_pts),
+            escape_html(r_desc),
+            escape_html(r_long),
+            escape_html(r_id),
+        );
+        if learning_outcome_id.is_none() {
+            let _ = write!(
+                out,
+                "          <div class=\"editing links\">\n\
+                             <a href=\"#\" class=\"edit_rating_link\" role=\"button\" aria-label=\"Edit rating\">\n\
+                               <i class=\"icon-edit standalone-icon\" aria-hidden=\"true\"></i>\n\
+                             </a>\n\
+                             <a href=\"#\" class=\"delete_rating_link\" role=\"button\" aria-label=\"Delete rating\" {del_aria} >\n\
+                               <i class=\"icon-trash standalone-icon\" aria-hidden=\"true\"></i>\n\
+                             </a>\n\
+                           </div>\n"
+            );
+        }
+        out.push_str("        </div>\n");
+        if learning_outcome_id.is_none() && !last_rating {
+            out.push_str(
+                "        <div class=\"editing links add_rating_link\">\n\
+                   <a href=\"#\" class=\"add_rating_link_after\" aria-label=\"Add rating\" role=\"button\"><i class=\"icon-add icon-Solid\"></i></a>\n\
+                 </div>\n",
+            );
+        }
+        out.push_str("      </div>\n    </div>\n");
+    }
+    let custom_style = if free_form { "" } else { "display: none;" };
+    let pts_rounded = round_if_whole(crit_pts);
+    let _ = write!(
+        out,
+        "    </div>\n\
+             <div style=\"{custom_style} font-size: 0.8em; margin: 5px;\" class=\"custom_ratings\">\n\
+               This area will be used by the assessor to leave comments related to this criterion.\n\
+             </div>\n\
+           </td>\n\
+           <td class=\"nobr points_form toggle_for_hide_points \" aria-label=\"criterion points\">\n\
+             <div class=\"editing\" style=\"white-space: normal\">\n\
+               <span style=\"white-space: nowrap; font-size: 0.8em\">\n\
+                 <input type=\"text\" aria-label=\"Points\" value=\"{pts_rounded}\" class=\"criterion_points span1 no-margin-bottom\" /> pts\n\
+               </span><br />\n\
+             </div>\n\
+             <div class=\"displaying\" role=\"text\">\n\
+               <span style=\"white-space: nowrap;\">\n\
+                 <span class=\"criterion_rating_points_holder\" style=\"display: none;\">\n\
+                   <span class=\"criterion_rating_points\">&nbsp;</span> /\n\
+                 </span>\n\
+                 <span class=\"display_criterion_points\">{pts_rounded}</span> pts<br />\n\
+               </span>\n\
+             </div>\n\
+             <div class=\"ignoring\">\n\
+               <span> -- </span>\n\
+             </div>\n\
+             <div class=\"criterion_comments\">\n"
+    );
+    if !free_form {
+        let _ = write!(
+            out,
+            "      <a href=\"#\" class=\"no-hover criterion_comments_link\" title=\"Additional Comments\">\n\
+                     <img alt=\"Additional Comments\" src=\"{}\" />\n\
+                   </a>\n\
+                   <div class=\"custom_rating\" style=\"display: none;\"></div>\n",
+            escape_html(comment_img),
+        );
+    }
+    out.push_str("    </div>\n  </td>\n</tr>\n");
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_legacy_rubric_partial(
+    out: &mut String,
+    ctx_prefix: &str,
+    base_url: &str,
+    rubric: Option<&db::RubricRow>,
+    criteria: &[Value],
+    editable: bool,
+    edit_view: bool,
+    for_context: bool,
+    can_update_rubric: bool,
+    non_scoring_rubrics: bool,
+    range_rating_enabled: bool,
+    learning_outcome_ids: &[i64],
+    find_img: &str,
+    comment_img: &str,
+) -> Result<(), Fallback> {
+    let div_id = rubric
+        .map(|r| format!("rubric_{}", r.id))
+        .unwrap_or_else(|| "default_rubric".to_string());
+    let div_style = if rubric.is_some() { "" } else { "display: none;" };
+    let title_input = rubric
+        .and_then(|r| r.title.as_deref())
+        .unwrap_or("Some Rubric");
+    let title_disp = rubric.and_then(|r| r.title.as_deref()).unwrap_or("Title");
+    let search_url = format!("{base_url}/search/rubrics?q=");
+    let find_link_style = if rubric.is_some() { "display: none;" } else { "" };
+    let links_style = if editable && edit_view { "" } else { "display: none;" };
+    let rubric_id_tpl = rubric
+        .map(|r| r.id.to_string())
+        .unwrap_or_else(|| "%7B%7B%20id%20%7D%7D".to_string());
+    let copy_edit_cls = if rubric.is_some() && !can_update_rubric { "copy_edit" } else { "" };
+    let delete_href = if for_context {
+        format!("{ctx_prefix}/rubrics/{rubric_id_tpl}")
+    } else {
+        format!("{ctx_prefix}/rubric_associations/%7B%7B%20rubric_association_id%20%7D%7D")
+    };
+    let delete_url_href = if for_context {
+        format!("{ctx_prefix}/rubrics/{rubric_id_tpl}")
+    } else {
+        format!("{ctx_prefix}/rubric_associations/%7B%7B%20association_id%20%7D%7D")
+    };
+    let free_form = rubric.and_then(|r| r.free_form_criterion_comments).unwrap_or(false);
+    let hide_score = rubric.and_then(|r| r.hide_score_total).unwrap_or(false);
+    let locked_span_style = if editable { "display: none;" } else { "" };
+    let total_pts = round_if_whole(rubric.and_then(|r| r.points_possible).unwrap_or(5.0));
+
+    let _ = write!(
+        out,
+        "<div class=\"rubric_container rubric  \" id=\"{div_id}\" style=\"{div_style}\">\n\
+           <div class=\"screenreader-only rubric-screenreader-title\">\n\
+             <h2>Rubric</h2>\n\
+           </div>\n\
+           <div class=\"rubric_title\">\n\
+             <div class=\"editing\" style=\"text-align: left\">\n\
+               <label class=\"rubric-title-label\">\n\
+                 Title:\n\
+                 <input id=\"rubric-title\" type=\"text\" class=\"no-margin-bottom\" name=\"title\"\n\
+                       value=\"{}\" style=\"width: 200px;\" maxlength=\"255\" />\n\
+               </label>\n\
+               <a href=\"{search_url}\" style=\"display: none;\" aria-hidden=\"true\">\n\
+                 <img alt=\"\" src=\"{}\" /> Find Rubric\n\
+               </a>\n\
+               <div class=\"editing\">\n\
+                 <i class=\"icon-warning icon-Solid title_error_message\"\n\
+                   aria-hidden=\"true\"\n\
+                   style=\"color: #AE1B1F; padding: 5px 0 5px 35px; vertical-align: middle; font-weight: normal;\n\
+                           display: none; align-items: center; gap: 5px; font-size: 14px;\">\n\
+                   Please include a title\n\
+                 </i>\n\
+               </div>\n\
+             </div>\n\
+             <div class=\"editing\">\n\
+               <a href=\"{search_url}\" class=\"find_rubric_link icon-search\" role=\"button\"\n\
+                  style=\"{find_link_style}\" title=\"Find Existing Rubric\">Find a Rubric</a>\n\
+             </div>\n\
+             <div class=\"displaying\">\n\
+               <span class=\"title\" tabindex=\"-1\">{}</span>\n\
+             </div>\n\
+             <div class=\"has-assessments-warning\" style=\"display: none;\">\n\
+               You've already rated students with this rubric.  Any major changes could affect their assessment results.\n\
+             </div>\n\
+             <div style=\"{links_style}\" class=\"links displaying pull-right\">\n\
+               <a href=\"{ctx_prefix}/rubrics/{rubric_id_tpl}\"\n\
+                  class=\"{copy_edit_cls} edit_rubric_link no-print no-hover\"\n\
+                  style=\"{find_link_style}\" title=\"Edit Rubric\" aria-label=\"Edit Rubric\" role=\"button\"><i class=\"icon-edit standalone-icon\"></i></a>\n\
+               <a href=\"{search_url}\" class=\"find_rubric_link no-print no-hover\"\n\
+                  style=\"{find_link_style}\" title=\"Find Another Rubric\" aria-label=\"Find Another Rubric\" role=\"button\"><i class=\"icon-search standalone-icon\"></i></a>\n\
+               <a href=\"{delete_href}\" class=\"delete_rubric_link no-print no-hover\"\n\
+                  style=\"{find_link_style}\" title=\"Delete Rubric\" aria-label=\"Delete Rubric\" role=\"button\"><i class=\"icon-trash standalone-icon\"></i></a>\n\
+               <div style=\"display: none;\">\n\
+                 <div class=\"use_for_grading\">&nbsp;</div>\n\
+                 <div class=\"free_form_criterion_comments\">{}</div>\n\
+                 <div class=\"hide_score_total\">{}</div>\n\
+                 <div class=\"hide_outcome_results\">&nbsp;</div>\n\
+                 <div class=\"hide_points\">&nbsp;</div>\n\
+                 <div class=\"rubric_association_id\">&nbsp;</div>\n\
+                 <div class=\"user_id\">&nbsp;</div>\n\
+                 <div class=\"assessment_type\"></div>\n\
+                 <a href=\"{ctx_prefix}/rubric_associations/%7B%7B%20rubric_association_id%20%7D%7D/assessments/%7B%7B%20assessment_id%20%7D%7D\" rel=\"nofollow\" class=\"edit_assessment_link\">&nbsp;</a>\n\
+                 <a href=\"{ctx_prefix}/rubrics/%7B%7B%20rubric_id%20%7D%7D\" class=\"edit_rubric_url\">&nbsp;</a>\n\
+                 <a href=\"{delete_url_href}\" class=\"delete_rubric_url\">&nbsp;</a>\n\
+               </div>\n\
+             </div>\n\
+             <div style=\"font-size: 0.8em; display: none\" class=\"links displaying locked\">\n\
+               <span style=\"{locked_span_style}\">Can't change a rubric once you've started using it.</span>\n\
+               <a href=\"{delete_url_href}\" class=\"delete_rubric_url\" style=\"display: none;\">&nbsp;</a>\n\
+             </div>\n\
+           </div>\n\
+           <table class=\"rubric_table\">\n\
+             <caption><div class=\"screenreader-only\"><span class=\"title\">{}</span></div></caption>\n\
+             <thead>\n\
+               <tr>\n\
+                 <th scope=\"col\">Criteria</th>\n\
+                 <th scope=\"col\">Ratings</th>\n\
+                 <th scope=\"col\" class=\"toggle_for_hide_points \">Pts</th>\n\
+               </tr>\n\
+             </thead>\n\
+             <tbody>\n",
+        escape_html(title_input),
+        escape_html(find_img),
+        escape_html(title_disp),
+        if free_form { "true" } else { "&nbsp;" },
+        if hide_score { "true" } else { "&nbsp;" },
+        escape_html(title_disp),
+    );
+    if rubric.is_some() {
+        for c in criteria {
+            render_legacy_rubric_criterion(
+                out,
+                Some(c),
+                rubric,
+                edit_view,
+                range_rating_enabled,
+                learning_outcome_ids,
+                comment_img,
+            )?;
+        }
+    }
+    render_legacy_rubric_criterion(
+        out,
+        None,
+        None,
+        false,
+        range_rating_enabled,
+        &[],
+        comment_img,
+    )?;
+
+    let free_form_checked = if free_form { "checked" } else { "" };
+    let _ = write!(
+        out,
+        "    </tbody>\n\
+           </table>\n\
+           <div class=\"rubric-footer\" aria-label=\"Rubric criteria configuration\">\n\
+             <div class=\"editing pull-left\">\n\
+               <span id=\"add_criterion_holder\" class=\"criterion_link\"></span>\n\
+             </div>\n\
+             <div class=\"total_points_holder toggle_for_hide_points \" style=\"\">\n\
+               <span role=\"text\">Total Points:\n\
+                 <span class=\"rubric_total\">{total_pts}</span> <span class=\"assessing\">out of {total_pts}</span>\n\
+               </span>\n\
+             </div>\n\
+           </div>\n\
+         </div>\n\
+         <div id=\"edit_rubric\" style=\"display: none;\">\n\
+           <form id=\"edit_rubric_form\" class=\"edit-rubric-form no-margin-bottom\" aria-label=\"Rubric configuration\">\n\
+             <div class=\"rubric_custom_ratings\" style=\"display: none;\">\n\
+               <label>\n\
+                 <input type=\"checkbox\" id=\"rubric_custom_rating\" class=\"rubric_custom_rating\" {free_form_checked}/>\n\
+                 I'll write free-form comments when assessing students\n\
+               </label>\n\
+             </div>\n"
+    );
+    if non_scoring_rubrics {
+        out.push_str(
+            "    <div class=\"hide_points\" style=\"display: none;\">\n\
+                   <label>\n\
+                     <input type=\"checkbox\" id=\"hide_points\" name=\"hide_points\" class=\"hide_points_checkbox\" />\n\
+                     Remove points from rubric\n\
+                   </label>\n\
+                 </div>\n\
+                 <div class=\"hide_outcome_results\" style=\"display: none;\">\n\
+                   <label>\n\
+                     <input type=\"checkbox\" id=\"hide_outcome_results\" class=\"hide_outcome_results_checkbox\" />\n\
+                     Don't post Outcomes results to Learning Mastery Gradebook\n\
+                   </label>\n\
+                 </div>\n",
+        );
+    }
+    out.push_str(
+        "    <div class=\"rubric_grading\" style=\"display: none;\">\n\
+               <label>\n\
+                 <input type=\"checkbox\" id=\"grading_rubric\" class=\"grading_rubric_checkbox\" />\n\
+                 Use this rubric for assignment grading\n\
+               </label>\n\
+             </div>\n\
+             <div class=\"totalling_rubric\" style=\"display: none;\">\n\
+               <label>\n\
+                 <input type=\"checkbox\" id=\"totalling_rubric\" class=\"totalling_rubric_checkbox\" />\n\
+                 Hide score total for assessment results\n\
+               </label>\n\
+             </div>\n\
+             <div class=\"ic-Action-header ic-Action-header--half-margin\">\n\
+               <div class=\"ic-Action-header__Primary\">\n\
+                 <button type=\"button\" class=\"Button cancel_button\">Cancel</button>\n\
+                 <button type=\"submit\" class=\"Button Button--primary save_button\">Create Rubric</button>\n\
+               </div>\n\
+             </div>\n\
+           </form>\n\
+         </div>\n",
+    );
+    Ok(())
+}
+
+fn render_find_outcome_partial(out: &mut String, ctx_prefix: &str) {
+    let _ = write!(
+        out,
+        "<div id=\"find_outcome_criterion_dialog\" style=\"display: none;\" class=\"find_outcome\">\n\
+           <div class=\"loading_message\" style=\"margin: 10px; text-align: center;\"></div>\n\
+           <table style=\"border-collapse: collapse;\" class=\"outcomes_holder side_tabs_table\">\n\
+             <tr>\n\
+               <td class=\"left\">\n\
+                 <ul class=\"outcomes_selects unstyled_list side_tabs\" style=\"max-height: 350px; width: 200px;\">\n\
+                   <li class=\"outcomes_select blank\" style=\"display: none;\">\n\
+                     <a href=\"#\">\n\
+                       <span class=\"title\">&nbsp;</span>\n\
+                       <span class=\"id\" style=\"display: none;\">&nbsp;</span>\n\
+                     </a>\n\
+                     <div class=\"display_name\" style=\"font-size: 0.8em;\">&nbsp;</div>\n\
+                   </li>\n\
+                 </ul>\n\
+               </td>\n\
+               <td class=\"right\">\n\
+                 <div class=\"side_tabs_content outcomes_list\" style=\"max-height: 350px;\">\n\
+                   <div class=\"outcome blank\" style=\"display: none; cursor: pointer;\" title=\"Select and Add Criterion\">\n\
+                     <div class=\"learning_outcome_id\" style=\"display: none;\"></div>\n\
+                     <div class=\"header short_description\" style=\"font-weight: bold; font-size: 1.2em;\"></div>\n\
+                     <div class=\"body description\" style=\"margin: 10px 0; font-size: 0.8em;\"></div>\n\
+                     <div>Criterion Ratings:</div>\n\
+                     <table>\n\
+                       <tr>\n\
+                         <td class=\"rating blank\" style=\"display: none; padding: 2px 5px;\">\n\
+                           <div class=\"description\"></div>\n\
+                           <div class=\"long_description\" style=\"font-size: 0.8em;\"></div>\n\
+                           <div><span class=\"points\"></span> pts</div>\n\
+                         </td>\n\
+                       </tr>\n\
+                     </table>\n\
+                     <div style=\"font-size: 0.8em; margin-bottom: 10px;\">\n\
+                       threshold: <span class=\"mastery_points\">&nbsp;</span> pts\n\
+                     </div>\n\
+                     <div class=\"button-container\">\n\
+                       <button type=\"button\" class=\"btn select_outcome_link\" style=\"float: right; margin: 0 0.5em 0.5em 0.5em;\">Add Outcome</button>\n\
+                       <div style=\"float: right; margin-top: 0.5em;\">\n\
+                         <input type=\"checkbox\" class=\"criterion_for_scoring\" checked /><label>use this criterion for scoring</label>\n\
+                       </div>\n\
+                     </div>\n\
+                   </div>\n\
+                 </div>\n\
+               </td>\n\
+             </tr>\n\
+           </table>\n\
+           <a href=\"{ctx_prefix}/outcomes/list\" style=\"display: none;\" class=\"outcomes_list_url\">&nbsp;</a>\n\
+         </div>\n"
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn build_legacy_rubrics_page(
+    pool: &canvas_db::PgPool,
+    shell: &Shell,
+    ctx_type: &str,
+    ctx_id: i64,
+    can_manage_rubrics: bool,
+    can_manage_assignments_edit: bool,
+    instui_nav: bool,
+    non_scoring_rubrics: bool,
+    range_rating_enabled: bool,
+    rubric_id_opt: Option<i64>,
+    env: Map<String, Value>,
+) -> Result<Page, Fallback> {
+    let assets = page::assets::get().map_err(Fallback)?;
+    let find_img = assets
+        .url_for("images/find.png")
+        .ok_or(Fallback("find.png asset"))?;
+    let comment_img = assets
+        .url_for("images/rubric_comment.png")
+        .ok_or(Fallback("rubric_comment.png asset"))?;
+    let ctx_prefix = if ctx_type == "Course" {
+        format!("/courses/{ctx_id}")
+    } else {
+        format!("/accounts/{ctx_id}")
+    };
+    let me = shell.user.id;
+    let can_rubric_ctx_edit = can_manage_rubrics || can_manage_assignments_edit;
+
+    if let Some(rid) = rubric_id_opt {
+        let Some(rubric) = db::find_bookmarked_rubric(pool, ctx_type, ctx_id, rid).await? else {
+            return Err(Fallback("legacy rubrics#show not found"));
+        };
+        if rubric.context_type.as_deref() != Some(ctx_type) || rubric.context_id != Some(ctx_id) {
+            return Err(Fallback("legacy rubrics#show cross-context rubric"));
+        }
+        let grading_counts: HashMap<i64, i64> =
+            db::rubric_for_grading_association_counts(pool, &[rubric.id])
+                .await?
+                .into_iter()
+                .collect();
+        let grading_cnt = grading_counts.get(&rubric.id).copied().unwrap_or(0);
+        let can_update =
+            !rubric.read_only.unwrap_or(false) && grading_cnt < 2 && can_rubric_ctx_edit;
+        let can_delete = can_rubric_ctx_edit;
+        let lo_ids = db::rubric_learning_outcome_ids_from_results(pool, rubric.id).await?;
+        let criteria = match super::rubrics_api::decode_rubric_data(rubric.data.as_deref())? {
+            Value::Array(arr) => arr,
+            _ => vec![],
+        };
+        let r_title = rubric.title.clone().unwrap_or_default();
+        let r_title_esc = escape_html(&r_title);
+
+        let mut content = String::with_capacity(8192);
+        content.push_str(
+            "<style>\n\
+               #rubrics .find_rubric_link { display: none; }\n\
+               #rubrics .rubric_title .links { display: none; }\n\
+               #right-side-wrapper { height: 100%; }\n\
+             </style>\n",
+        );
+        let mut right_side: Option<String> = None;
+        let mut action_btns = String::new();
+        if can_manage_rubrics {
+            if can_update {
+                action_btns.push_str(
+                    "<a href=\"#\" class=\"edit_rubric_link Button button-sidebar-wide\"><i class=\"icon-edit\" aria-hidden=\"true\" style=\"margin-right: 7px;\"></i> Edit Rubric</a>\n",
+                );
+            } else {
+                action_btns.push_str(
+                    "Rubrics cannot be modified once they have been used in more than one place.\n",
+                );
+            }
+            if can_delete {
+                let del_style = if instui_nav { " style=\"margin-left: 12px\"" } else { "" };
+                let _ = writeln!(
+                    action_btns,
+                    "<a href=\"#\"{del_style} class=\"delete_rubric_link Button button-sidebar-wide\"><i class=\"icon-trash\" aria-hidden=\"true\" style=\"margin-right: 7px;\"></i> Delete Rubric</a>"
+                );
+            }
+        }
+        let _ = writeln!(
+            action_btns,
+            "<a href=\"{ctx_prefix}/rubrics\" class=\"rubrics_url\" style=\"display: none;\">&nbsp;</a>"
+        );
+        if instui_nav {
+            let _ = write!(
+                content,
+                "<div class=\"rubric-header\">\n\
+                   <div class=\"rubric-header-left\">\n\
+                     <h1 class=\"rubric-title\">{r_title_esc}</h1>\n\
+                   </div>\n\
+                   <div class=\"rubric-header-right\" id=\"rubric-action-buttons\">\n\
+                     {action_btns}\n\
+                   </div>\n\
+                 </div>\n"
+            );
+        } else {
+            right_side = Some(format!(
+                "<div id=\"rubric-action-buttons\">\n{action_btns}</div>\n"
+            ));
+        }
+
+        content.push_str("<div id=\"rubrics\" class=\"raw_listing\">\n");
+        render_legacy_rubric_partial(
+            &mut content,
+            &ctx_prefix,
+            &shell.base_url,
+            Some(&rubric),
+            &criteria,
+            can_update,
+            true,
+            true,
+            can_update,
+            non_scoring_rubrics,
+            range_rating_enabled,
+            &lo_ids,
+            &find_img,
+            &comment_img,
+        )?;
+        let _ = write!(
+            content,
+            "  <div style=\"display: none;\" id=\"rubric_parameters\">\n\
+                 <input type=\"hidden\" name=\"rubric_association[association_type]\" value=\"{ctx_type}\"/>\n\
+                 <input type=\"hidden\" name=\"rubric_association[association_id]\" value=\"{ctx_id}\"/>\n\
+                 <input type=\"hidden\" name=\"rubric_association[purpose]\" value=\"bookmark\"/>\n\
+               </div>\n\
+               <span class=\"current_user_id\" style=\"display: none;\">{me}</span>\n\
+               <a href=\"{ctx_prefix}/rubrics\" class=\"add_rubric_association_url\" style=\"display: none;\">&nbsp;</a>\n\
+             </div>\n"
+        );
+        render_find_outcome_partial(&mut content, &ctx_prefix);
+        render_legacy_rubric_partial(
+            &mut content,
+            &ctx_prefix,
+            &shell.base_url,
+            None,
+            &[],
+            false,
+            false,
+            false,
+            false,
+            non_scoring_rubrics,
+            range_rating_enabled,
+            &[],
+            &find_img,
+            &comment_img,
+        )?;
+        content.push_str(RUBRIC_CRITERION_DIALOG_HTML);
+
+        Ok(Page {
+            title: Some(r_title.clone()),
+            js_bundles: vec!["edit_rubric", "rubrics_show"],
+            css_bundles: vec!["learning_outcomes", "side_tabs_table"],
+            env,
+            crumbs: vec![
+                Crumb::link("Rubrics", format!("{ctx_prefix}/rubrics")),
+                Crumb::text(r_title),
+            ],
+            active_tab: Some("rubrics"),
+            context_in_env: true,
+            content,
+            right_side,
+            ..Page::default()
+        })
+    } else {
+        let raw_rubrics = db::list_bookmarked_rubrics(pool, ctx_type, ctx_id).await?;
+        let mut seen = std::collections::HashSet::new();
+        let mut rubrics: Vec<db::RubricRow> = Vec::with_capacity(raw_rubrics.len());
+        for r in raw_rubrics {
+            if seen.insert(r.id) {
+                if r.context_type.as_deref() != Some(ctx_type) || r.context_id != Some(ctx_id) {
+                    return Err(Fallback("legacy rubrics#index cross-context rubric"));
+                }
+                if r.title.as_deref().is_some_and(|t| !t.is_ascii()) {
+                    return Err(Fallback("legacy rubrics#index non-ASCII ICU sort"));
+                }
+                rubrics.push(r);
+            }
+        }
+        rubrics.sort_by(|a, b| {
+            let ta = a.title.as_deref().unwrap_or("");
+            let tb = b.title.as_deref().unwrap_or("");
+            ta.to_ascii_lowercase()
+                .cmp(&tb.to_ascii_lowercase())
+                .then_with(|| ta.cmp(tb))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+
+        let rids: Vec<i64> = rubrics.iter().map(|r| r.id).collect();
+        let grading_counts: HashMap<i64, i64> =
+            db::rubric_for_grading_association_counts(pool, &rids)
+                .await?
+                .into_iter()
+                .collect();
+
+        let mut content = String::with_capacity(8192);
+        content.push_str(
+            "<style>\n\
+               #rubrics .find_rubric_link { display: none; }\n\
+               #right-side-wrapper { height: 100%; }\n\
+             </style>\n",
+        );
+        let mut right_side: Option<String> = None;
+        if instui_nav {
+            content.push_str(
+                "<div class=\"rubric-header\">\n\
+                   <div class=\"rubric-header-left\">\n\
+                     <h1 class=\"rubric-title\">Rubrics</h1>\n\
+                   </div>\n",
+            );
+            if can_manage_rubrics {
+                let _ = write!(
+                    content,
+                    "  <a href=\"{ctx_prefix}/rubrics\" role=\"button\" class=\"Button Button--primary add_rubric_link\">\n\
+                         <i class=\"icon-add\" style=\"margin-right: 7px;\"></i>\n\
+                         Add Rubric\n\
+                       </a>\n"
+                );
+            }
+            content.push_str("</div>\n");
+        } else if can_manage_rubrics {
+            right_side = Some(format!(
+                "<a href=\"{ctx_prefix}/rubrics\" role=\"button\" class=\"btn button-sidebar-wide add_rubric_link\">\n\
+                   <i class=\"icon-add\"></i>\n\
+                   Add Rubric\n\
+                 </a>\n"
+            ));
+        }
+
+        let sr_h1 = if ctx_type == "Course" {
+            "Course Rubrics"
+        } else {
+            "Account Rubrics"
+        };
+        let _ = write!(
+            content,
+            "<h1 class=\"screenreader-only\">{sr_h1}</h1>\n\
+             <a href=\"{ctx_prefix}/rubrics\" id=\"add_rubric_url\" style=\"display: none;\">&nbsp;</a>\n"
+        );
+        if ctx_type == "Account" {
+            content.push_str("<div id=\"rubric_management\"></div>\n");
+        }
+        content.push_str("<div id=\"rubrics\" class=\"raw_listing\">\n  <ul>\n");
+        for r in &rubrics {
+            let r_title = r.title.as_deref().unwrap_or("");
+            let r_title_esc = escape_html(r_title);
+            let grading_cnt = grading_counts.get(&r.id).copied().unwrap_or(0);
+            let can_update =
+                !r.read_only.unwrap_or(false) && grading_cnt < 2 && can_rubric_ctx_edit;
+            let crit_len = match super::rubrics_api::decode_rubric_data(r.data.as_deref())? {
+                Value::Array(arr) => arr.len(),
+                _ => 0,
+            };
+            let crit_label = if crit_len == 1 {
+                "1 criterion".to_string()
+            } else {
+                format!("{crit_len} criteria")
+            };
+            let pts_label = r.points_possible.map(|p| {
+                let s = round_if_whole(p);
+                if (p - 1.0).abs() < 1e-9 {
+                    "1 point possible".to_string()
+                } else {
+                    format!("{s} points possible")
+                }
+            });
+            let _ = write!(
+                content,
+                "    <li class=\"hover-container\">\n\
+                       <a href=\"{ctx_prefix}/rubrics/{}\" class=\"title\">{r_title_esc}</a>\n\
+                       <span class=\"links\">\n",
+                r.id,
+            );
+            if can_update {
+                let _ = write!(
+                    content,
+                    "        <a href=\"{ctx_prefix}/rubrics/{}#edit\" class=\"hide-till-hover\" title=\"Edit Rubric: {r_title_esc}\" aria-label=\"Edit Rubric: {r_title_esc}\"><i class=\"icon-edit standalone-icon\"></i></a>\n",
+                    r.id,
+                );
+            }
+            if can_manage_rubrics {
+                let _ = write!(
+                    content,
+                    "        <a href=\"{ctx_prefix}/rubrics/{}\" class=\"delete_rubric_link hide-till-hover\" title=\"Delete Rubric: {r_title_esc}\" aria-label=\"Delete Rubric: {r_title_esc}\"><i class=\"icon-end standalone-icon\"></i></a>\n",
+                    r.id,
+                );
+            }
+            let _ = write!(
+                content,
+                "      </span>\n\
+                       <span class=\"details\">\n\
+                         {crit_label}<br/>\n\
+                         {}\n\
+                       </span>\n\
+                     </li>\n",
+                pts_label.as_deref().unwrap_or(""),
+            );
+        }
+        let _ = write!(
+            content,
+            "  </ul>\n\
+               <div style=\"display: none;\" id=\"rubric_parameters\">\n\
+                 <input type=\"hidden\" name=\"rubric_association[association_type]\" value=\"{ctx_type}\"/>\n\
+                 <input type=\"hidden\" name=\"rubric_association[association_id]\" value=\"{ctx_id}\"/>\n\
+                 <input type=\"hidden\" name=\"rubric_association[purpose]\" value=\"bookmark\"/>\n\
+               </div>\n\
+               <span class=\"current_user_id\" style=\"display: none;\">{me}</span>\n\
+               <a href=\"{ctx_prefix}/rubrics\" class=\"add_rubric_association_url\" style=\"display: none;\">&nbsp;</a>\n\
+             </div>\n\
+             <div id=\"rubric_attic\" style=\"display: none;\"></div>\n"
+        );
+        render_find_outcome_partial(&mut content, &ctx_prefix);
+        render_legacy_rubric_partial(
+            &mut content,
+            &ctx_prefix,
+            &shell.base_url,
+            None,
+            &[],
+            false,
+            false,
+            true,
+            false,
+            non_scoring_rubrics,
+            range_rating_enabled,
+            &[],
+            &find_img,
+            &comment_img,
+        )?;
+        content.push_str(RUBRIC_CRITERION_DIALOG_HTML);
+
+        Ok(Page {
+            title: Some("Rubrics".into()),
+            js_bundles: vec!["edit_rubric", "rubrics_index"],
+            css_bundles: vec!["learning_outcomes", "proficiency_table", "side_tabs_table"],
+            env,
+            crumbs: vec![Crumb::text("Rubrics")],
+            active_tab: Some("rubrics"),
+            context_in_env: true,
+            content,
+            right_side,
+            ..Page::default()
+        })
+    }
 }
 
 fn escape_html(s: &str) -> String {

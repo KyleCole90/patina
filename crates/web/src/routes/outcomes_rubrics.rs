@@ -181,13 +181,22 @@ pub fn routes() -> Router<AppState> {
             ported(get(html::course_rubrics_index).post(rw::course_create)),
         )
         .route(
+            "/courses/{course_id}/rubrics/",
+            ported(get(html::course_rubrics_index).post(rw::course_create)),
+        )
+        .route(
             "/accounts/{account_id}/rubrics",
+            ported(get(html::account_rubrics_index).post(rw::account_create)),
+        )
+        .route(
+            "/accounts/{account_id}/rubrics/",
             ported(get(html::account_rubrics_index).post(rw::account_create)),
         )
         .route(
             "/courses/{course_id}/rubrics/{id}",
             ported(
                 get(html::course_rubrics_show)
+                    .post(rw::course_method_override)
                     .put(rw::course_update)
                     .patch(rw::course_update)
                     .delete(rw::course_destroy),
@@ -196,7 +205,9 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/accounts/{account_id}/rubrics/{id}",
             ported(
-                put(rw::account_update)
+                get(html::account_rubrics_show)
+                    .post(rw::account_method_override)
+                    .put(rw::account_update)
                     .patch(rw::account_update)
                     .delete(rw::account_destroy),
             ),

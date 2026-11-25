@@ -101,6 +101,67 @@ pub async fn course_api_destroy(
     api::serve_json(app, req, move |call| destroy(call, ScopeKind::Course, cid, id, true)).await
 }
 
+fn web_or_api_json(call: &Call, body: Value, is_api: bool) -> Response {
+    let mut res = call.json(body);
+    if !is_api {
+        res.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+        res.headers_mut().insert(
+            axum::http::header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+    }
+    res
+}
+
+pub async fn course_method_override(
+    State(app): State<AppState>,
+    Path((cid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let is_json_ct = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    api::serve_json(app, req, move |call| async move {
+        if is_json_ct {
+            return Err(Fallback("POST rubrics/:id with JSON body (Rack::MethodOverride ignores JSON)"));
+        }
+        match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
+            Some("put") | Some("patch") => create_or_update(call, ScopeKind::Course, cid, Some(id), false).await,
+            Some("delete") => destroy(call, ScopeKind::Course, cid, id, false).await,
+            _ => Err(Fallback("POST rubrics/:id without _method override")),
+        }
+    })
+    .await
+}
+
+pub async fn account_method_override(
+    State(app): State<AppState>,
+    Path((aid, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let is_json_ct = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| ct.to_ascii_lowercase().starts_with("application/json"));
+    api::serve_json(app, req, move |call| async move {
+        if is_json_ct {
+            return Err(Fallback("POST rubrics/:id with JSON body (Rack::MethodOverride ignores JSON)"));
+        }
+        match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
+            Some("put") | Some("patch") => create_or_update(call, ScopeKind::Account, aid, Some(id), false).await,
+            Some("delete") => destroy(call, ScopeKind::Account, aid, id, false).await,
+            _ => Err(Fallback("POST rubrics/:id without _method override")),
+        }
+    })
+    .await
+}
+
 pub async fn course_assoc_create(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     api::serve_json(app, req, move |call| assoc_create(call, cid, false)).await
 }
@@ -1388,7 +1449,7 @@ async fn create_or_update(
             rubric_association_full_json(a, Some(a_perms), Some(skip_points_update), None, false),
         );
     }
-    Ok(call.json(Value::Object(res)))
+    Ok(web_or_api_json(&call, Value::Object(res), is_api))
 }
 
 // ---- RubricsController#destroy ----
@@ -1453,7 +1514,7 @@ async fn destroy(
     let now = call.ctx.clock.now_naive();
     let updated = writes::destroy_rubric_for_context(pool, rubric.id, ct, cid, now).await?;
     let body = json!({ "rubric": rubric_full_json(&updated, false, None)? });
-    Ok(call.json(body))
+    Ok(web_or_api_json(&call, body, is_api))
 }
 
 // ---- RubricAssociationsController#create ----
