@@ -53,7 +53,12 @@ pub fn routes() -> Router<AppState> {
         .route("/api/v1/groups.json", ported(post(groups::create_community)))
         .route(
             "/api/v1/groups/{group_id}",
-            ported(get(groups::show).put(groups::update).delete(groups::destroy)),
+            ported(
+                get(groups::show)
+                    .put(groups::update)
+                    .delete(groups::destroy)
+                    .post(groups::method_override),
+            ),
         )
         .route("/api/v1/groups/{group_id}/users", ported(get(groups::users).delete(memberships::destroy_bulk)))
         .route("/api/v1/groups/{group_id}/users.json", ported(get(groups::users).delete(memberships::destroy_bulk)))
@@ -141,7 +146,8 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(memberships::show_by_membership)
                     .put(memberships::update_by_membership)
-                    .delete(memberships::destroy_by_membership),
+                    .delete(memberships::destroy_by_membership)
+                    .post(memberships::method_override_by_membership),
             ),
         )
         .route(
@@ -149,7 +155,8 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(memberships::show_by_user)
                     .put(memberships::update_by_user)
-                    .delete(memberships::destroy_by_user),
+                    .delete(memberships::destroy_by_user)
+                    .post(memberships::method_override_by_user),
             ),
         )
         // --- Collaborations API ---

@@ -614,6 +614,66 @@ pub async fn destroy_by_user(
     .await
 }
 
+pub async fn method_override_by_membership(
+    State(app): State<AppState>,
+    Path((group_id, membership_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let hdr_method = req
+        .headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    api::serve_json(app, req, move |call| async move {
+        let method = call
+            .params
+            .get("_method")
+            .map(str::to_ascii_lowercase)
+            .or(hdr_method);
+        match method.as_deref() {
+            Some("put") | Some("patch") => {
+                update_action(call, group_id, MembershipLookup::ById, membership_id, lang).await
+            }
+            Some("delete") => {
+                destroy_action(call, group_id, MembershipLookup::ById, membership_id, lang).await
+            }
+            _ => Err(Fallback("membership POST without _method override")),
+        }
+    })
+    .await
+}
+
+pub async fn method_override_by_user(
+    State(app): State<AppState>,
+    Path((group_id, user_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let hdr_method = req
+        .headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    api::serve_json(app, req, move |call| async move {
+        let method = call
+            .params
+            .get("_method")
+            .map(str::to_ascii_lowercase)
+            .or(hdr_method);
+        match method.as_deref() {
+            Some("put") | Some("patch") => {
+                update_action(call, group_id, MembershipLookup::ByUser, user_id, lang).await
+            }
+            Some("delete") => {
+                destroy_action(call, group_id, MembershipLookup::ByUser, user_id, lang).await
+            }
+            _ => Err(Fallback("membership user POST without _method override")),
+        }
+    })
+    .await
+}
+
 async fn destroy_action(
     call: Call,
     raw_group: String,

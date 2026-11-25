@@ -1088,6 +1088,32 @@ pub async fn destroy(
     api::serve(app, req, move |call| destroy_action(call, group_id, lang)).await
 }
 
+pub async fn method_override(
+    State(app): State<AppState>,
+    Path(group_id): Path<String>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let hdr_method = req
+        .headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    api::serve_json(app, req, move |call| async move {
+        let method = call
+            .params
+            .get("_method")
+            .map(str::to_ascii_lowercase)
+            .or(hdr_method);
+        match method.as_deref() {
+            Some("put") | Some("patch") => update_action(call, group_id, lang).await,
+            Some("delete") => destroy_action(call, group_id, lang).await,
+            _ => Err(Fallback("groups POST without _method override")),
+        }
+    })
+    .await
+}
+
 async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Outcome {
     if let Some(res) = api_prologue(&call, lang.as_deref()).await? {
         return Ok(res);

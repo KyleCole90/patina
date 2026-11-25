@@ -380,6 +380,15 @@ def writes(base, s):
     w("DELETE", f"/api/v1/groups/{grp2}/memberships/{gm3}", who="teacher")
     w("DELETE", f"/api/v1/groups/{grp1}/users/{s3}", who="teacher")
 
+    # POST with a Rack _method override (form param or header), as the UI sends
+    w("POST", f"/api/v1/groups/{grp2}", who="teacher", form={"_method": "PUT", "name": "Beta Via Post"})
+    w("POST", f"/api/v1/groups/{grp1}", who="student3", form={"_method": "PUT", "name": "Not Allowed"})
+    w("POST", f"/api/v1/groups/{grp2}/memberships/self", who="student1", form={"_method": "PUT", "moderator": "false"})
+    w("POST", f"/api/v1/groups/{grp2}/users/{s1}", who="teacher", form={"_method": "DELETE"})
+    w("POST", f"/api/v1/groups/{grp2}/memberships/self", who="student2", form={"_method": "DELETE"})
+    w("POST", f"/api/v1/groups/{grp2}", who="teacher", body={"name": "Header Override"},
+      extra={"X-HTTP-Method-Override": "PUT"})
+
     # Bulk diff tag manage, clone_with_name, bulk destroy
     w("POST", f"/api/v1/courses/{course}/group_categories/bulk_manage_differentiation_tag", who="teacher",
       body={"group_category": {"name": "Bulk Cat"}, "operations": {"create": [{"name": "Bulk Tag 1"}, {"name": "Bulk Tag 2"}]}})

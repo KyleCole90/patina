@@ -87,7 +87,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/blueprint_templates/{template_id}/restrict_item",
-            ported(put(restrict_item)),
+            ported(put(restrict_item).post(restrict_item_method_override)),
         )
         .route(
             "/api/v1/courses/{course_id}/blueprint_subscriptions",
@@ -133,6 +133,25 @@ async fn migration_details(State(app): State<AppState>, Path((cid, tid, id)): Pa
 }
 async fn restrict_item(State(app): State<AppState>, Path((cid, tid)): Path<(String, String)>, req: Request) -> Response {
     api::serve_json(app, req, move |call| restrict_item_action(call, cid, tid)).await
+}
+async fn restrict_item_method_override(State(app): State<AppState>, Path((cid, tid)): Path<(String, String)>, req: Request) -> Response {
+    let hdr_method = req
+        .headers()
+        .get("x-http-method-override")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_ascii_lowercase);
+    api::serve_json(app, req, move |call| async move {
+        let method = call
+            .params
+            .get("_method")
+            .map(str::to_ascii_lowercase)
+            .or(hdr_method);
+        match method.as_deref() {
+            Some("put") | Some("patch") => restrict_item_action(call, cid, tid).await,
+            _ => Err(Fallback("restrict_item POST without _method=put")),
+        }
+    })
+    .await
 }
 async fn subscriptions_index(State(app): State<AppState>, Path(cid): Path<String>, req: Request) -> Response {
     api::serve(app, req, move |call| subscriptions_index_action(call, cid)).await
