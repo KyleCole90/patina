@@ -525,6 +525,15 @@ async fn course_show_inner(
     guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
     let is_student = ctx.can("participate_as_student");
     guard_show_flags(&fenv, &shell, &course, is_student).await?;
+    // locked_for? checks module progressions (prerequisites, sequential
+    // progress), which the policy doesn't model; Rails then hides mark as
+    // done and the page JS renders the lock explanation.
+    if pg.could_be_locked.unwrap_or(false)
+        && !ctx.can("read_as_admin")
+        && db::page_in_progression_locked_module(pool, pg.id).await?
+    {
+        return Err(Fallback("wiki_pages#show page in progression-locked module"));
+    }
 
     let wiki = db::find_wiki(pool, wid).await?.ok_or(Fallback("wiki row"))?;
     let me = UserId(shell.user.id);

@@ -516,6 +516,29 @@ pub async fn pages_with_module_tags(
     .await
 }
 
+/// Whether the page sits in a non-deleted module whose lock depends on the
+/// viewer's progression (prerequisites or sequential progress).
+pub async fn page_in_progression_locked_module(
+    pool: &PgPool,
+    page_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.content_tags ct
+           JOIN public.context_modules cm ON cm.id = ct.context_module_id
+           WHERE ct.content_type = 'WikiPage' AND ct.content_id = $1
+             AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
+             AND cm.workflow_state <> 'deleted'
+             AND (cm.require_sequential_progress
+                  OR cm.prerequisites IS NOT NULL AND cm.prerequisites <> ''
+                     AND cm.prerequisites <> '--- []\n')
+         )",
+    )
+    .bind(page_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// Checks if any page in the course has active assignment_overrides or only_visible_to_overrides
 /// or assignment_id (used to detect selective release / differentiated assignments).
 pub async fn course_has_differentiated_pages(
