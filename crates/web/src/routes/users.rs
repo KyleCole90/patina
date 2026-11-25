@@ -280,7 +280,8 @@ pub(crate) type Outcome = Result<Response, Fallback>;
 
 /// `require_user`: returns `Ok(Ok(user_id))` when authenticated with a pseudonym,
 /// `Ok(Err(401))` when anonymous, or `Err(Fallback)` when pseudonym is absent or
-/// page views are enabled.
+/// Rails would write a page view (enabled, and a non-XHR GET; no users action
+/// logs asset access).
 pub(crate) async fn require_user(call: &Call) -> Result<Result<i64, Response>, Fallback> {
     let Some(login) = &call.ctx.login else {
         return Ok(Err(call.error(ApiError::Unauthenticated)));
@@ -289,9 +290,10 @@ pub(crate) async fn require_user(call: &Call) -> Result<Result<i64, Response>, F
         return Err(Fallback("require_user without a pseudonym"));
     }
     let pool = call.ctx.app.db.default_pool();
-    if canvas_db::settings::get(pool, "enable_page_views")
-        .await?
-        .is_some_and(|v| v != "false")
+    if call.ctx.page_view_request
+        && canvas_db::settings::get(pool, "enable_page_views")
+            .await?
+            .is_some_and(|v| v != "false")
     {
         return Err(Fallback("page views"));
     }
@@ -311,9 +313,10 @@ pub(crate) async fn require_session_user(call: &Call) -> Result<i64, Fallback> {
         return Err(Fallback("require_user without a pseudonym"));
     }
     let pool = call.ctx.app.db.default_pool();
-    if canvas_db::settings::get(pool, "enable_page_views")
-        .await?
-        .is_some_and(|v| v != "false")
+    if call.ctx.page_view_request
+        && canvas_db::settings::get(pool, "enable_page_views")
+            .await?
+            .is_some_and(|v| v != "false")
     {
         return Err(Fallback("page views"));
     }
