@@ -583,14 +583,21 @@ impl View<'_> {
     /// `CourseJson#total_scores`, with no grading periods.
     fn total_scores(&self, e: &Enrollment, period_scores: bool, m: &mut Map<String, Value>) -> Result<(), Unported> {
         let course = self.course(e.course_id);
-        if course
+        // `course.allow_final_grade_override?`
+        let allow_override = if course
             .settings
             .get("allow_final_grade_override")
             .and_then(|v| v.as_str())
             == Some("true")
         {
-            return Err(Unported("final grade override"));
-        }
+            *self
+                .rows
+                .final_grades_override
+                .get(&e.course_id)
+                .ok_or(Unported("final grade override"))?
+        } else {
+            false
+        };
         if bool_setting(&course.settings, "restrict_quantitative_data", false)? {
             return Err(Unported("restrict_quantitative_data on"));
         }
@@ -598,6 +605,7 @@ impl View<'_> {
         let grade = |s: Option<f64>| self.course_score_to_grade(e.course_id, s);
         let field = |f: fn(&canvas_db::serializer_rows::Score) -> Option<f64>| score.and_then(f);
         let (cur, fin) = (field(|s| s.current_score), field(|s| s.final_score));
+        let ov = if allow_override { field(|s| s.override_score) } else { None };
         let admin = self.course_can(e.course_id, "manage_grades") || self.course_can(e.course_id, "view_all_grades");
         if admin {
             let (ucur, ufin) = (field(|s| s.unposted_current_score), field(|s| s.unposted_final_score));
@@ -609,7 +617,17 @@ impl View<'_> {
             m.insert("unposted_current_score".into(), opt(ucur));
             m.insert("unposted_final_grade".into(), grade(ufin)?);
             m.insert("unposted_final_score".into(), opt(ufin));
+            if let Some(os) = ov {
+                if let Value::String(g) = grade(Some(os))? {
+                    if !g.is_empty() {
+                        m.insert("override_grade".into(), g.into());
+                    }
+                }
+                m.insert("override_score".into(), os.into());
+            }
         } else {
+            // `effective_*`: the override replaces both computed scores
+            let (cur, fin) = (ov.or(cur), ov.or(fin));
             m.insert("computed_current_grade".into(), grade(cur)?);
             m.insert("computed_current_score".into(), opt(cur));
             m.insert("computed_current_letter_grade".into(), grade(cur)?);

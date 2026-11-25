@@ -107,6 +107,9 @@ pub struct Rows {
     pub viewer_nicknames: bool,
     /// Grading standards referenced by loaded courses or accounts.
     pub grading_standards: HashMap<i64, canvas_db::grading_config_rows::Standard>,
+    /// Course -> `final_grades_override` flag state, filled by callers that
+    /// resolved it. A course with `allow_final_grade_override` missing here is unported.
+    pub final_grades_override: HashMap<i64, bool>,
 }
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {

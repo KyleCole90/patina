@@ -189,12 +189,11 @@ impl View<'_> {
             == Some("true");
         let allow_override = match final_grade_override_enabled {
             Some(flag_on) => flag_on && fgo_setting,
-            None => {
-                if fgo_setting {
-                    return Err(Unported("final grade override"));
-                }
-                false
-            }
+            None => match (fgo_setting, self.rows.final_grades_override.get(&e.course_id)) {
+                (false, _) => false,
+                (true, Some(&on)) => on,
+                (true, None) => return Err(Unported("final grade override")),
+            },
         };
         let score = self.rows.scores.get(&e.id);
         let ov_score = if allow_override { score.and_then(|s| s.override_score) } else { None };
