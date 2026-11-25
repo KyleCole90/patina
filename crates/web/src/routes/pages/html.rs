@@ -313,10 +313,26 @@ pub(crate) async fn course_index(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_index_inner(req, course)).await
+    let rcs = rcs_test_host(&app, &req);
+    page::serve(app, req, move |req| course_index_inner(req, course, rcs)).await
 }
 
-async fn course_index_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
+/// `X-Canvas-Test-Rcs-Host` (stub_rcs_config): Rails then emits
+/// `RICH_CONTENT_APP_HOST` and a JWE services JWT (`ServicesJwt.for_user`),
+/// which `page::rce` doesn't build. Without the host the RCE hides its
+/// Documents/Images/Media buttons.
+fn rcs_test_host(app: &AppState, req: &Request) -> bool {
+    app.test_mode && req.headers().contains_key("x-canvas-test-rcs-host")
+}
+
+async fn course_index_inner(
+    req: Req,
+    raw_course: String,
+    rcs: bool,
+) -> Result<Response, Fallback> {
+    if rcs {
+        return Err(Fallback("rcs test host: services jwt not ported"));
+    }
     let cid = parse_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
@@ -637,14 +653,19 @@ pub(crate) async fn course_edit(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_edit_inner(req, course, id)).await
+    let rcs = rcs_test_host(&app, &req);
+    page::serve(app, req, move |req| course_edit_inner(req, course, id, rcs)).await
 }
 
 async fn course_edit_inner(
     req: Req,
     raw_course: String,
     raw_id: String,
+    rcs: bool,
 ) -> Result<Response, Fallback> {
+    if rcs {
+        return Err(Fallback("rcs test host: services jwt not ported"));
+    }
     let cid = parse_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
