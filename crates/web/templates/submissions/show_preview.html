@@ -1,0 +1,228 @@
+<script>
+  window.addEventListener('message', function(event) {
+    const data = event.data;
+    if (!data || !data.type || !data.entryId) return;
+
+    if (data.type === 'IFRAME_STATUS') {
+      const entryDiv = document.getElementById('entry_' + data.entryId);
+      if(entryDiv) {
+        window.parent.postMessage({ type: 'CANVAS_IFRAME_READY' }, window.location.origin);
+      }
+    }
+    else if (data.type === 'HIGHLIGHT' && data.entryId != null) {
+      const entries = document.querySelectorAll('[id^="entry_"]');
+      entries.forEach(div => {
+        div.style.backgroundColor = '';
+      });
+
+      const entryDiv = document.getElementById('entry_' + data.entryId);
+      if (entryDiv) {
+        entryDiv.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        entryDiv.style.backgroundColor = '#DFEBFB';
+      }
+    }
+  });
+</script>
+
+{% if mode == "discussion_iframe" -%}
+    <div class="ef-file-preview-stretch">
+      <iframe
+        id="discussion_preview_iframe"
+        title="Graded discussion submission"
+        src="{{ discussion_iframe_src }}"
+        class="ef-file-preview-frame">
+      </iframe>
+    </div>
+{% elif mode == "discussion_entries" -%}
+    <div class="submission_description" style="width: 600px; margin: 10px auto;">
+      <p>
+        {{ discussion_intro_html }}
+      </p>
+      {%- for entry in entries %}
+<div class="discussion_entry communication_message can_be_marked_as_read {{ entry.read_state }}"  id="entry_{{ entry.id }}" data-mark-read-url="{{ entry.mark_read_url }}">
+  <div class="header clearfix">
+      <div class="header_title">
+          <span style="font-size: 0.8em; padding-left: 20px;">from
+            {% if assignment_visible_to_user -%}
+              {% if discussion_checkpoints_enabled and use_discussion_toggle_link -%}
+                <button id="discussion_link_entryId={{ entry.id }}">{{ entry.topic_title }}</button>
+              {% else -%}
+                <a role="button" href="{{ entry.topic_url }}" style="font-size: 1.2em; font-weight: bold;">{{ entry.topic_title }}</a>
+              {% endif -%}
+            {% else -%}
+              <b> {{ entry.topic_title }} </b>
+            {% endif -%}
+          </span>
+      </div>
+      <div class="teaser_message"></div>
+      <div class="post_date time_ago_date" data-timestamp="{{ entry.created_at_iso }}">{{ entry.created_at_display }}</div>
+      <div class="clear"></div>
+  </div>
+  <div class="content">
+    {% if not hide_student_names -%}
+      <div style="float: left; margin: 0 5px 0 -10px;"></div>
+    {% endif -%}
+    <div class="course_id" style="display: none;">{{ entry.course_id_text }}</div>
+    <div class="message user_content">{{ entry.message_html }}</div>
+    <textarea class="message_html" style="display: none;">{{ entry.message_raw }}</textarea>
+    <div class="link_box">
+      {% if entry.has_attachment -%}
+        <div class="attachment_data pull-left">
+          Attached File: <a href="{{ entry.attachment_url }}" class="attachment_name">{{ entry.attachment_name }}</a>
+        </div>
+      {% endif -%}
+      <div class="clear"></div>
+    </div>
+    <div class="subcontent" style="">
+      {% if entry.edited_by_html -%}
+        <div style="font-size: 0.8em;">
+          {{ entry.edited_by_html }}
+        </div>
+      {% endif -%}
+      <div class="communication_sub_message reply_message lonely_behavior_message" style="display: none;">
+        <div class="content behavior_content">
+          <a href="#" class="add_entry_link textarea">Make a Side Comment...</a>
+        </div>
+      </div>
+      <div id="" style="display: none;" class="communication_sub_message  blank can_be_marked_as_read read" data-mark-read-url="">
+  <div class="header">
+    <div class="header_title">
+      <a title="Author&#39;s name" href="{{ entry.blank_user_url }}" class="user_name">
+        
+      </a>
+    </div>
+    <div class="link_box">
+      <a href="{{ entry.blank_delete_url }}" class="delete_entry_link disabled_link"><img alt="Delete" src="{{ delete_png_url }}" /></a>
+    </div>
+    <div class="post_date time_ago_date" data-timestamp="">&nbsp;</div>
+    <div class="clear"></div>
+  </div>
+  <div class="content">
+    <div style="float: left; margin: 0 5px 0 -10px;"></div>
+    <div class="course_id" style="display: none;">{{ entry.course_id_text }}</div>
+    <div class="message user_content" style="display: none;">&nbsp;</div>
+    <textarea class="message_html" style="display: none;"></textarea>
+     <form class="add_sub_message_form" action="{{ entry.entries_form_url }}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{% if include_authenticity_token %}<input type="hidden" name="authenticity_token" value="{{ authenticity_token }}" autocomplete="off" />{% endif %}
+        <input value="{{ entry.discussion_topic_id }}" autocomplete="off" type="hidden" name="discussion_entry[discussion_topic_id]" id="discussion_entry_discussion_topic_id" />
+        <input value="{{ entry.id }}" class="parent_id" autocomplete="off" type="hidden" name="discussion_entry[parent_id]" id="discussion_entry_parent_id" />
+        <textarea style="height: 200px;" class="rich_text" name="discussion_entry[message]" id="discussion_entry_message">
+</textarea>
+        <div class="button-container" style="padding-bottom: 5px;">
+          <button type="submit" class="btn btn-small submit_button">Post Message</button>
+          <button type="button" class="btn button-secondary cancel_button">Cancel</button>
+        </div>
+</form>    <div class="clear"></div>
+  </div>
+  <div class="clear"></div>
+</div>
+    </div>
+  </div>
+  <div style="display: none;">
+    <a href="{{ entry.edit_entry_url }}" class="edit_entry_url">&nbsp;</a>
+    <span class="parent_id">{{ entry.parent_id_html }}</span>
+    <span class="id">{{ entry.id }}</span>
+  </div>
+</div>
+<div class="discussion_subtopic entry_list" id="replies_entry_{{ entry.id }}" style="display: none;">
+</div>
+      {%- endfor %}
+        <div style="text-align: center; font-size: 1.2em; margin-top: 10px; display: none;">
+          <a href="{{ show_entire_discussion_url }}" class="forward">Show the Entire Discussion</a>
+        </div>
+    </div>
+{% elif mode == "online_url" -%}
+  <div style="text-align: center; width: 500px; margin: 10px auto; font-size: 0.8em;">
+    This submission was a URL to an external page.
+    {% if url_has_image -%}
+      We&#39;ve included a snapshot of what the page looked like when it was submitted.
+    {% else -%}
+      Keep in mind that this page may have changed since the submission originally occurred.
+    {% endif -%}
+    <div style="font-size: 1.4em; margin: 10px;">
+      <a class="not_external" href="{{ submission_url }}">{{ submission_url }}</a>
+    </div>
+    <div style="font-size: 1.4em; margin: 10px;">
+      <a class="open_in_a_new_tab" target="_blank" href="{{ submission_url }}">(View in a new tab)</a>
+
+      <span style="display: inline-block;" class="ui-icon ui-icon-extlink ui-icon-inline"
+        title="Links to an external site."/>
+    </div>
+  </div>
+  <div style="text-align: center;">
+  {% if url_has_image -%}
+    <img src="{{ url_image_preview_url }}" alt="URL Preview"/>
+  {% endif -%}
+  </div>
+{% elif mode == "online_text_entry" -%}
+  <div style="text-align: right; margin-top: 15px;">
+    <select class="data_view" aria-label="Select submission view format">
+      <option value="paper">Paper View</option>
+      <option value="plain_text">Plain Text View</option>
+    </select>
+    
+  </div>
+  <div id="submission_preview" class="paper user_content" data-resource-type="assignment.submission" data-resource-id="{{ submission_id }}" tabindex="0" role="document">
+    {{ body_html }}
+  </div>
+{% elif mode == "online_upload" -%}
+  {% if attachments | length == 0 -%}
+    <div class="file-upload-submission">
+      <span>
+        No files were uploaded for this submission
+      </span>
+    </div>
+  {% else -%}
+    <table class="file-upload-submission-table">
+      <thead>
+        <tr>
+          <th class="file-info-header">Files</th>
+          <th class="originality-header"></th>
+          <th class="asset-report-status-header" data-submission-id="{{ submission_id }}" data-submission-type="{{ submission_type }}"></th>
+          <th class="preview-header"></th>
+        </tr>
+      </thead>
+      <tbody>
+        {%- for att in attachments %}
+          <tr class="file-upload-submission">
+            <td class="file-upload-submission-info">
+              <a href="{{ att.preview_url }}" class="{{ att.mime_class }} file-upload-submission-info__link">
+                {{ att.display_name }}
+              </a>
+              <span class="file-upload-submission-info__filesize">{{ att.human_size }}</span>
+            </td>
+            <td class="file-upload-submission-turnitin">
+              
+            </td>
+            <td class="asset-report-status-container"
+              data-attachment-id="{{ att.id }}"
+              data-submission-id="{{ submission_id }}"
+              data-submission-type="{{ submission_type }}"
+            ></td>
+            <td class="file-upload-submission-attachment">
+            </td>
+          </tr>
+        {%- endfor %}
+      </tbody>
+    </table>
+  {% endif -%}
+{% elif mode == "online_quiz_meta" -%}
+  <meta HTTP-EQUIV="REFRESH" content="0; url={{ quiz_history_url }}"/>
+  <div style="text-align: center;">
+    This submission was a quiz submission.  Redirecting to quiz page.
+  </div>
+{% elif mode == "media_recording" -%}
+  <div><a href="#" class="play_media_recording_link" data-media_comment_id="{{ media_comment_id }}" data-media_comment_type="{{ media_comment_type }}">This submission is a media recording. click here to view.</a></div>
+  <div style="width: 400px; margin: 10px auto;" id="media_recording_box">
+    <div id="box_content" class="box_content">
+    </div>
+  </div>
+  <div class="media_comment_id" style="display: none;">{{ media_comment_id }}</div>
+{% elif mode == "no_preview_available" -%}
+  <div style="margin: 20px auto; width: 400px; height: 50px; font-size: 1.5em;  font-weight: bold;">
+    No Preview Available
+  </div>
+{% else -%}
+  <div style="margin: 20px auto; width: 200px; height: 50px; font-size: 1.5em;  font-weight: bold;">
+    No Submission
+  </div>
+{% endif -%}

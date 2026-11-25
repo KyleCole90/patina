@@ -15,6 +15,7 @@
 
 mod files_and_comments;
 mod peer_reviews;
+mod previews;
 mod read_state;
 mod reads;
 mod updates;
@@ -370,11 +371,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}",
-            ported(get(updates::preview_show).put(updates::web_update)),
+            ported(get(previews::preview_show).put(updates::web_update)),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/anonymous_submissions/{anonymous_id}",
-            ported(get(updates::anonymous_preview_show)),
+            ported(get(previews::anonymous_preview_show)),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/reassign",

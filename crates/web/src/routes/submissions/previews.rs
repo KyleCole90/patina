@@ -1,0 +1,1138 @@
+//! `GET /courses/:course_id/assignments/:assignment_id/submissions/:id?preview=...`
+//! (`Submissions::PreviewsController#show`)
+//! and `GET /courses/:course_id/assignments/:assignment_id/anonymous_submissions/:anonymous_id?preview=...`
+//! (`Submissions::AnonymousPreviewsController#show`).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use canvas_core::csrf;
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::submissions_rows as sdb;
+use canvas_flags::{Env, Target};
+use canvas_policy::coursework_facts::{self, Submission as PolicySubmission};
+use canvas_policy::enrollment_facts::load_groups;
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::Policy;
+use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
+use canvas_serializers::attachment::mime_class;
+use canvas_serializers::submissions_ext::assignment_anonymize_students;
+use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
+use minijinja::{Environment, Value as Tpl, context};
+use serde_json::{Map, Value, json};
+
+use super::super::auth::crypto::random_bytes;
+use super::super::speedgrader::common::yaml_to_json;
+use super::{parse_local_id, strip_json_suffix, sub_jwt_key};
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::{self, CourseShell, Owner, Page, Req, Shell, assets};
+use crate::policy_flags::PolicyFlags;
+
+fn templates() -> &'static Environment<'static> {
+    static ENV: OnceLock<Environment<'static>> = OnceLock::new();
+    ENV.get_or_init(|| {
+        let mut e = Environment::new();
+        // Match Rails ERB::Util.html_escape: escape & < > " ' (as &#39;), never `/`
+        e.set_formatter(|out, state, value| {
+            if matches!(state.auto_escape(), minijinja::AutoEscape::Html) && !value.is_safe() {
+                out.write_str(&escape_html(&value.to_string()))?;
+            } else {
+                minijinja::escape_formatter(out, state, value)?;
+            }
+            Ok(())
+        });
+        e.add_template(
+            "show_preview.html",
+            include_str!("../../../templates/submissions/show_preview.html"),
+        )
+        .expect("show_preview template");
+        e
+    })
+}
+
+fn escape_html(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// Rails routes these GETs to the preview controllers only when the query has
+/// a `preview` key AND format is HTML; otherwise they go to `submissions#show`
+/// (or `submissions/downloads#show` when `?download` is present).
+fn has_preview_param(req: &Request) -> bool {
+    form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).any(|(k, _)| k == "preview")
+}
+
+pub(super) async fn preview_show(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, user_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    if !has_preview_param(&req) {
+        let (parts, body) = req.into_parts();
+        return crate::proxy::forward_parts(&app, parts, body, "submissions#show without ?preview")
+            .await;
+    }
+    page::serve(app, req, move |r| {
+        preview_show_action(r, course_id, assignment_id, Some(user_id), None)
+    })
+    .await
+}
+
+pub(super) async fn anonymous_preview_show(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, anonymous_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    if !has_preview_param(&req) {
+        let (parts, body) = req.into_parts();
+        return crate::proxy::forward_parts(
+            &app,
+            parts,
+            body,
+            "anonymous_submissions#show without ?preview",
+        )
+        .await;
+    }
+    page::serve(app, req, move |r| {
+        preview_show_action(r, course_id, assignment_id, None, Some(anonymous_id))
+    })
+    .await
+}
+
+async fn preview_show_action(
+    req: Req,
+    raw_course: String,
+    raw_asg: String,
+    raw_user: Option<String>,
+    raw_anon: Option<String>,
+) -> Result<Response, Fallback> {
+    let is_anon = raw_anon.is_some();
+    let Some(cid) = parse_local_id(&raw_course)? else {
+        return Err(Fallback("submissions/previews#show invalid course id"));
+    };
+    let Some(asg_id) = parse_local_id(&raw_asg)? else {
+        return Err(Fallback("submissions/previews#show invalid assignment id"));
+    };
+
+    let shell = Shell::load(&req).await?;
+    let course_shell = CourseShell::load(
+        &req,
+        &shell,
+        cid,
+        &["manage_grades", "view_all_grades", "read_as_admin"],
+    )
+    .await?;
+
+    let pool = req.ctx.app.db.default_pool();
+    let viewer = shell.user.id;
+    let domain_root = shell.root.id;
+    let now = req.ctx.clock.now_naive();
+
+    let Some(asg) = sdb::find_preview_assignment(pool, cid, asg_id).await? else {
+        return Err(Fallback("submissions/previews#show missing assignment"));
+    };
+
+    // Resolve target user & root submission matching SubmissionForShow / AnonymousSubmissionForShow
+    let (target_user, root_sub) = if let Some(ref anon_raw) = raw_anon {
+        let clean = strip_json_suffix(anon_raw);
+        let Some(sub) = sdb::find_preview_submission_by_anon_id(pool, asg.id, clean).await? else {
+            return Err(Fallback("submissions/anonymous_previews#show missing submission"));
+        };
+        let users = sdb::find_preview_users_by_ids(pool, &[sub.user_id]).await?;
+        let Some(u) = users.into_iter().next() else {
+            return Err(Fallback("submissions/anonymous_previews#show missing user"));
+        };
+        (u, Some(sub))
+    } else if let Some(ref user_raw) = raw_user {
+        let Some(uid) = parse_local_id(user_raw)? else {
+            return Err(Fallback("submissions/previews#show invalid user id"));
+        };
+        let Some(u) = sdb::find_course_student_user(pool, cid, uid).await? else {
+            return Err(Fallback("submissions/previews#show user not student"));
+        };
+        let sub = sdb::find_preview_submission_by_user(pool, asg.id, uid).await?;
+        (u, sub)
+    } else {
+        return Err(Fallback("submissions/previews#show missing id"));
+    };
+
+    let target_uid = target_user.id;
+
+    // If `version` param is supplied for a non-quiz assignment, verify whether Rails'
+    // `submission_history[version.to_i]` selects a different historical version.
+    if let Some(ver_raw) = req.params.get("version") {
+        if asg.quiz_id.is_none() {
+            if let Some(ref sub) = root_sub {
+                let versions = sdb::submission_versions_for_submissions(pool, &[sub.id]).await?;
+                if !versions.is_empty() {
+                    let ver_idx: i64 = ver_raw.parse().unwrap_or(0);
+                    // Only safe when `submission_history[ver_idx]` is nil (out of bounds -> root_submission)
+                    // or there is at most 1 submitted version matching root_submission.
+                    let mut distinct_submitted: Vec<i64> = Vec::new();
+                    for v in versions.iter().rev() {
+                        if let Some(ref y) = v.yaml {
+                            if let Some(ts) = extract_yaml_submitted_at(y) {
+                                if !distinct_submitted.contains(&ts) {
+                                    distinct_submitted.push(ts);
+                                }
+                            }
+                        }
+                    }
+                    let hist_len = if distinct_submitted.is_empty() {
+                        1
+                    } else {
+                        distinct_submitted.len()
+                    };
+                    if ver_idx >= 0 && (ver_idx as usize) < hist_len && hist_len > 1 {
+                        return Err(Fallback("submissions/previews#show historical version"));
+                    }
+                    // Even with 1 version, if versioned yaml differs in submission_type/body/url/attachments
+                    // from root (e.g. root was modified without versioning), fall back if ver_idx == 0 and
+                    // distinct_submitted is non-empty and differs from root.
+                    if ver_idx == 0 && hist_len == 1 {
+                        if let Some(sub_at) = sub.submitted_at {
+                            if !distinct_submitted.is_empty() && distinct_submitted[0] != sub_at.and_utc().timestamp() {
+                                return Err(Fallback("submissions/previews#show historical version"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Load assessment request for viewer (for peer review checks & author name)
+    let assessment_req = if let Some(ref sub) = root_sub {
+        sdb::find_assessment_request_for_assessor(pool, sub.id, viewer).await?
+    } else {
+        None
+    };
+
+    // Load policy & AssignmentView for authorization, anonymize_students?, visible_to_user?
+    let need = AssignmentNeed {
+        course: Some(cid),
+        assignments: vec![asg.id],
+        submissions: root_sub.as_ref().map(|s| vec![s.id]).unwrap_or_default(),
+        users: vec![viewer, target_uid],
+        viewer: Some(viewer),
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+    let asg_row = &rows.assignments[&asg.id];
+    let (mut gscope, cw_scope) = rows.policy_scopes(Some(viewer), domain_root);
+    gscope.accounts.extend([AccountId(shell.site_admin), AccountId(domain_root)]);
+    let mut facts = load_groups(pool, &gscope).await?;
+    coursework_facts::load(pool, &mut facts, &cw_scope).await?;
+
+    let env = Env {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(domain_root),
+        local: req.ctx.app.test_mode,
+    };
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+
+    let ek = req
+        .ctx
+        .app
+        .encryption_keys
+        .first()
+        .ok_or(Fallback("no encryption key"))?
+        .to_string();
+    let jk = sub_jwt_key()?;
+
+    // Course enrollment checks matching `Course#user_is_student?`, `Course#user_is_instructor?`,
+    // and `current_user_is_observing_submission_owner?`
+    let all_enrolls = sdb::course_enrollments(pool, cid).await?;
+    let user_is_student = all_enrolls.iter().any(|e| {
+        e.user_id == viewer
+            && e.kind == "StudentEnrollment"
+            && e.workflow_state == "active"
+    });
+    let user_is_instructor = all_enrolls.iter().any(|e| {
+        e.user_id == viewer
+            && matches!(
+                e.kind.as_str(),
+                "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment"
+            )
+            && e.workflow_state == "active"
+    });
+    let current_user_is_student = user_is_student && !user_is_instructor;
+    let current_user_is_observer_of_owner = all_enrolls.iter().any(|e| {
+        e.user_id == viewer
+            && e.kind == "ObserverEnrollment"
+            && e.workflow_state == "active"
+            && e.associated_user_id == Some(target_uid)
+    });
+    let is_peer_reviewer = assessment_req.is_some();
+
+    let synth_sub = PolicySubmission {
+        id: 0,
+        assignment_id: asg.id,
+        course_id: CourseId(cid),
+        user_id: UserId(target_uid),
+        workflow_state: "unsubmitted".into(),
+        submission_type: None,
+        score: None,
+        submitted_at: None,
+        graded_at: None,
+        posted_at: None,
+        excused: false,
+        grade_matches_current_submission: None,
+        grader_id: None,
+        grading_period_id: None,
+        turnitin_data: Settings::default(),
+    };
+    let root_sub_id = root_sub.as_ref().map(|s| s.id);
+    let base_url = req.base_url();
+
+    let (asg_anonymize, can_read_sub, visible_to_viewer, can_read_assessment_user) = flags
+        .settle(&env, |features| {
+            let p = Policy::new(&facts, features, now);
+            let v = canvas_serializers::View {
+                p: &p,
+                rows: &rows.base,
+                viewer: Some(viewer),
+                origin: &base_url,
+                domain_root,
+            };
+            let av = AssignmentView {
+                view: &v,
+                rows: &rows,
+                encryption_key: &ek,
+                jwt_key: jk,
+            };
+            let anon = assignment_anonymize_students(&av, asg_row);
+            let sub_fact = root_sub_id
+                .and_then(|id| p.facts.coursework.submissions.get(&id))
+                .unwrap_or(&synth_sub);
+            let can_read = p.grants(sub_fact, Some(UserId(viewer)), "read");
+            let vis = av.assignment_visible_to_user(asg_row, Some(viewer));
+            let can_read_ar_user = match assessment_req.as_ref() {
+                None => true,
+                Some(_) => {
+                    // `AssessmentRequest#grants_right?(user, :read_assessment_user)`:
+                    // `!assignment.anonymous_peer_reviews? || course.grants_right?(user, :view_all_grades)`
+                    !asg.anonymous_peer_reviews
+                        || course_shell.can("view_all_grades")
+                        || course_shell.can("manage_grades")
+                }
+            };
+            (anon, can_read, vis, can_read_ar_user)
+        })
+        .await?;
+
+    // `PreviewsBaseController#anonymize_students?`
+    let anonymize_students = if current_user_is_student {
+        asg.anonymous_peer_reviews && is_peer_reviewer
+    } else if current_user_is_observer_of_owner {
+        false
+    } else {
+        asg_anonymize
+    };
+
+    // `PreviewsController#show`: `return render_unauthorized_action if anonymize_students?`
+    if !is_anon && anonymize_students {
+        return Err(Fallback("submissions/previews#show unauthorized"));
+    }
+
+    // `PreviewsBaseController#show`: `if authorized_action(@submission, @current_user, :read)`
+    if !can_read_sub {
+        return Err(Fallback("submissions/previews#show unauthorized"));
+    }
+
+    // If `!@assignment.visible_to_user?(@current_user)`, Rails sets `flash.now[:notice]` / `flash[:notice]`
+    if !visible_to_viewer {
+        return Err(Fallback("submissions/previews#show flash notice"));
+    }
+
+    // Check Kaltura SIS (rare; only if configured)
+    if sdb::plugin_setting_enabled(pool, "kaltura").await? {
+        return Err(Fallback("submissions/previews#show kaltura"));
+    }
+
+    let sub_type = root_sub
+        .as_ref()
+        .and_then(|s| s.submission_type.as_deref())
+        .unwrap_or("");
+
+    // Quiz redirects (`PreviewsBaseController#redirect?`)
+    let quiz_sub_version = if let Some(qsid) = root_sub.as_ref().and_then(|s| s.quiz_submission_id) {
+        find_quiz_submission_finished_version(pool, qsid).await?
+    } else {
+        None
+    };
+
+    let redirect_to_quiz = asg.quiz_id.is_some() && current_user_is_student;
+    let redirect_to_quiz_history =
+        !redirect_to_quiz && sub_type == "online_quiz" && quiz_sub_version.is_some();
+
+    if (redirect_to_quiz || redirect_to_quiz_history) && asg.quiz_id.is_some() {
+        let quiz_id = asg.quiz_id.unwrap();
+        let loc = if redirect_to_quiz {
+            format!("{}/courses/{cid}/quizzes/{quiz_id}?headless=1", shell.base_url)
+        } else {
+            let mut qp: BTreeMap<&str, String> = BTreeMap::new();
+            qp.insert("headless", "1".into());
+            if let Some(hsn) = req.params.get("hide_student_name") {
+                qp.insert("hide_student_name", hsn.to_string());
+            }
+            qp.insert("user_id", target_uid.to_string());
+            let ver = req
+                .params
+                .get("version")
+                .map(str::to_string)
+                .or_else(|| quiz_sub_version.map(|v| v.to_string()));
+            if let Some(v) = ver {
+                qp.insert("version", v);
+            }
+            format!(
+                "{}/courses/{cid}/quizzes/{quiz_id}/history?{}",
+                shell.base_url,
+                encode_query(&qp)
+            )
+        };
+        return Ok(crate::redirect::found(&loc));
+    }
+
+    // Unported complex submission types
+    if sub_type == "student_annotation" {
+        return Err(Fallback("submissions/previews#show student_annotation"));
+    }
+    if sub_type == "basic_lti_launch" {
+        return Err(Fallback("submissions/previews#show basic_lti_launch"));
+    }
+
+    // Originality / plagiarism checks for text/upload views
+    if matches!(sub_type, "online_text_entry" | "online_upload") {
+        if let Some(ref sub) = root_sub {
+            if sub
+                .turnitin_data
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty() && t.trim() != "{}" && t.trim() != "--- {}")
+                || sdb::submission_has_originality_reports(pool, sub.id).await?
+                || sdb::plugin_setting_enabled(pool, "vericite").await?
+            {
+                return Err(Fallback("submissions/previews#show originality_score"));
+            }
+        }
+    }
+
+    // Course feature flags for ENV and view
+    let course_target = Target::load(&env, canvas_db::feature_flags::ContextRef::Course(cid))
+        .await?
+        .ok_or(Fallback("course flag target"))?;
+    let emojis_enabled = env
+        .feature_enabled(&course_target, "submission_comment_emojis")
+        .await?;
+    let discussion_checkpoints_enabled = shell.flag(Owner::SiteAdmin, "discussion_checkpoints")
+        || env
+            .feature_enabled(&course_target, "discussion_checkpoints")
+            .await?;
+
+    let emoji_deny_list = shell
+        .root
+        .settings
+        .as_deref()
+        .and_then(|s| yaml::decode(s).ok())
+        .and_then(|y| match y {
+            Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
+                entries.into_iter().find_map(|(k, v)| match k {
+                    Yaml::Symbol(s) | Yaml::Str(s) if s == "emoji_deny_list" => {
+                        Some(yaml_to_json(&v))
+                    }
+                    _ => None,
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or(Value::Null);
+
+    let mut page_env = Map::new();
+    page_env.insert("CONTEXT_ACTION_SOURCE".into(), json!("submissions"));
+    page_env.insert("EMOJIS_ENABLED".into(), json!(emojis_enabled));
+    page_env.insert("EMOJI_DENY_LIST".into(), emoji_deny_list);
+
+    let mut js_bundles: Vec<&'static str> = vec!["submissions_show_preview_asset_report_status"];
+
+    let hide_student_name_raw = req.params.get("hide_student_name").map(str::to_string);
+    let hide_student_name = hide_student_name_raw.is_some();
+    let show_full_discussion_immediately = req
+        .params
+        .get("show_full_discussion_immediately")
+        .is_some();
+    let use_discussion_toggle_link = req.params.get("use_discussion_toggle_link").is_some();
+
+    let user_name = if hide_student_name {
+        "This Student".to_string()
+    } else if can_read_assessment_user {
+        context_user_name_display(&target_user)
+    } else {
+        "Anonymous User".to_string()
+    };
+
+    let sub_id_str = root_sub
+        .as_ref()
+        .map(|s| s.id.to_string())
+        .unwrap_or_default();
+
+    // Branch selection matching `app/views/submissions/show_preview.html.erb`
+    let mode;
+    let mut discussion_iframe_src = String::new();
+    let mut discussion_intro_html = String::new();
+    let mut show_entire_discussion_url = String::new();
+    let mut entries_ctx: Vec<Tpl> = Vec::new();
+    let mut delete_png_url = String::new();
+    let mut authenticity_token = String::new();
+
+    let mut submission_url = String::new();
+    let mut url_has_image = false;
+    let mut url_image_preview_url = String::new();
+
+    let mut body_html = String::new();
+    let mut attachments_ctx: Vec<Tpl> = Vec::new();
+    let mut quiz_history_url = String::new();
+    let mut media_comment_id = String::new();
+    let mut media_comment_type = String::new();
+
+    let is_discussion_asg = asg.submission_types.as_deref() == Some("discussion_topic");
+    let discussion_topic = if is_discussion_asg {
+        sdb::find_discussion_topic_for_assignment(pool, asg.id).await?
+    } else {
+        None
+    };
+
+    if let Some(ref topic) = discussion_topic {
+        js_bundles.push("submissions_show_preview_media");
+        let for_group = topic.group_category_id.is_some();
+        let entries = if for_group {
+            sdb::find_child_discussion_entries_for_user(pool, topic.id, target_uid).await?
+        } else {
+            sdb::find_discussion_entries_for_topic_and_user(pool, topic.id, target_uid).await?
+        };
+
+        let group_id = if let Some(gcid) = topic.group_category_id {
+            sdb::find_user_group_in_category(pool, gcid, target_uid).await?
+        } else {
+            None
+        };
+
+        let topic_to_show = if for_group {
+            if let Some(gid) = group_id {
+                sdb::find_child_discussion_topic(pool, topic.id, gid)
+                    .await?
+                    .unwrap_or_else(|| topic.clone())
+            } else {
+                topic.clone()
+            }
+        } else {
+            topic.clone()
+        };
+
+        if show_full_discussion_immediately {
+            mode = "discussion_iframe";
+            let mut qp: BTreeMap<&str, String> = BTreeMap::new();
+            qp.insert("embed", "true".into());
+            if hide_student_name {
+                qp.insert("hidden_user_id", target_uid.to_string());
+            }
+            qp.insert("persist", "1".into());
+            qp.insert("student_id", target_uid.to_string());
+            if let Some(eid) = req.params.get("entry_id") {
+                qp.insert("entry_id", eid.to_string());
+            } else if let Some(first) = entries.first() {
+                qp.insert("entry_id", first.id.to_string());
+            }
+            let ctx_prefix = if topic_to_show.context_type == "Group" {
+                format!("groups/{}", topic_to_show.context_id)
+            } else {
+                format!("courses/{}", topic_to_show.context_id)
+            };
+            discussion_iframe_src = format!(
+                "/{ctx_prefix}/discussion_topics/{}?{}",
+                topic_to_show.id,
+                encode_query(&qp)
+            );
+        } else {
+            // Check avatars service: if enabled, fall back to avoid subtle avatar URL diffs in _entry
+            if !entries.is_empty()
+                && super::super::speedgrader::common::account_service_enabled(
+                    pool,
+                    rows.base.courses[&cid].row.account_id,
+                    "avatars",
+                )
+                .await?
+            {
+                return Err(Fallback("submissions/previews#show discussion avatars"));
+            }
+
+            mode = "discussion_entries";
+            let esc_user = escape_html(&user_name);
+            discussion_intro_html = if for_group && group_id.is_some() {
+                let gid = group_id.unwrap();
+                if discussion_checkpoints_enabled && use_discussion_toggle_link {
+                    format!(
+                        "The submissions for the assignment are posts in the assignment&#39;s discussion for this group. You can view the discussion posts for {esc_user} below, or you can <button id='discussion_temporary_toggle' <b>switch to viewing the full group discussion context.</b></button>"
+                    )
+                } else {
+                    let mut qp: BTreeMap<&str, String> = BTreeMap::new();
+                    qp.insert("embed", "true".into());
+                    if hide_student_name {
+                        qp.insert("hidden_user_id", target_uid.to_string());
+                    }
+                    if let Some(ref hsn) = hide_student_name_raw {
+                        qp.insert("hide_student_names", hsn.clone());
+                    }
+                    qp.insert("headless", "1".into());
+                    qp.insert("root_discussion_topic_id", topic.id.to_string());
+                    let href = format!(
+                        "/groups/{gid}/discussion_topics?{}",
+                        encode_query(&qp)
+                    );
+                    format!(
+                        "The submissions for this assignment are posts in the assignment&#39;s discussion for this group. Below are the discussion posts for {esc_user}, or you can <a role='button' id='discussion_view_link'  href=\"{href}\"><b>view the full group discussion</b></a>."
+                    )
+                }
+            } else if discussion_checkpoints_enabled && use_discussion_toggle_link {
+                format!(
+                    "The submissions for the assignment are posts in the assignment&#39;s discussion. You can view the discussion posts for {esc_user} below, or you can <button id='discussion_temporary_toggle'><b>switch to viewing the full discussion context.</b></button>"
+                )
+            } else {
+                let mut qp: BTreeMap<&str, String> = BTreeMap::new();
+                qp.insert("embed", "true".into());
+                if hide_student_name {
+                    qp.insert("hidden_user_id", target_uid.to_string());
+                }
+                if let Some(ref hsn) = hide_student_name_raw {
+                    qp.insert("hide_student_names", hsn.clone());
+                }
+                qp.insert("headless", "1".into());
+                let href = format!(
+                    "/courses/{cid}/discussion_topics/{}?{}",
+                    topic.id,
+                    encode_query(&qp)
+                );
+                format!(
+                    "The submissions for this assignment are posts in the assignment&#39;s discussion. Below are the discussion posts for {esc_user}, or you can <a role='button' id='discussion_view_link'  href=\"{href}\"><b>view the full discussion</b></a>."
+                )
+            };
+
+            show_entire_discussion_url = format!(
+                "/courses/{cid}/discussion_topics/{}?combined=1&embed=true&headless=1",
+                topic.id
+            );
+
+            if !entries.is_empty() {
+                let assets_ref = assets::get().map_err(Fallback)?;
+                delete_png_url = assets_ref
+                    .url_for("images/delete.png")
+                    .ok_or(Fallback("delete.png asset"))?;
+
+                let pad = random_bytes::<32>();
+                authenticity_token = csrf::mask(&req.ctx.csrf.token, pad);
+
+                let eids: Vec<i64> = entries.iter().map(|e| e.id).collect();
+                let read_states = sdb::discussion_entry_read_states(pool, &eids, viewer).await?;
+
+                let att_ids: Vec<i64> = entries.iter().filter_map(|e| e.attachment_id).collect();
+                let atts: HashMap<i64, sdb::PreviewAttachmentRow> =
+                    sdb::find_preview_attachments(pool, &att_ids)
+                        .await?
+                        .into_iter()
+                        .map(|a| (a.id, a))
+                        .collect();
+
+                let editor_ids: Vec<i64> = entries
+                    .iter()
+                    .filter_map(|e| {
+                        let ed = e.editor_id?;
+                        (Some(ed) != e.user_id).then_some(ed)
+                    })
+                    .collect();
+                let editors: HashMap<i64, sdb::PreviewUserRow> =
+                    sdb::find_preview_users_by_ids(pool, &editor_ids)
+                        .await?
+                        .into_iter()
+                        .map(|u| (u.id, u))
+                        .collect();
+
+                for e in &entries {
+                    let e_ctx_prefix = if e.context_type == "Group" {
+                        format!("groups/{}", e.context_id)
+                    } else {
+                        format!("courses/{}", e.context_id)
+                    };
+                    let read_state = read_states
+                        .get(&e.id)
+                        .map(String::as_str)
+                        .unwrap_or("unread");
+                    let mark_read_url = format!(
+                        "/api/v1/{e_ctx_prefix}/discussion_topics/{}/entries/{}/read",
+                        e.discussion_topic_id, e.id
+                    );
+                    let mut hqp: BTreeMap<&str, String> = BTreeMap::new();
+                    hqp.insert("embed", "true".into());
+                    hqp.insert("headless", "1".into());
+                    if let Some(ref hsn) = hide_student_name_raw {
+                        hqp.insert("hide_student_names", hsn.clone());
+                    }
+                    if let Some(uid) = e.user_id {
+                        hqp.insert("student_id", uid.to_string());
+                    } else {
+                        hqp.insert("student_id", "{{ user_id }}".into());
+                    }
+                    let topic_url = format!(
+                        "/{e_ctx_prefix}/discussion_topics/{}?{}",
+                        e.discussion_topic_id,
+                        encode_query(&hqp)
+                    );
+                    let created_at_iso = e
+                        .created_at
+                        .map(|dt| dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+                        .unwrap_or_default();
+                    let created_at_display = match e.created_at {
+                        Some(dt) => Tpl::from(format_datetime_event(dt, now)),
+                        None => Tpl::from_safe_string("&nbsp;".to_string()),
+                    };
+                    let msg_raw = e.message.as_deref().unwrap_or("");
+                    let message_html = if msg_raw.is_empty() {
+                        Tpl::from_safe_string("&nbsp;".to_string())
+                    } else {
+                        let rewritten =
+                            safe_user_content(msg_raw, rows.has_brand_overrides)?;
+                        Tpl::from_safe_string(rewritten)
+                    };
+                    let (has_attachment, attachment_url, attachment_name) =
+                        if let Some(att) = e.attachment_id.and_then(|aid| atts.get(&aid)) {
+                            let verifier = att.uuid.as_deref().unwrap_or("");
+                            let url = format!(
+                                "{}/files/{}/download?verifier={}",
+                                shell.base_url,
+                                att.id,
+                                cgi_escape(verifier)
+                            );
+                            (
+                                true,
+                                url,
+                                att.display_name.clone().unwrap_or_default(),
+                            )
+                        } else {
+                            (false, String::new(), String::new())
+                        };
+                    let edited_by_html = if let Some(ed_id) = e.editor_id.filter(|id| Some(*id) != e.user_id) {
+                        let ed_name = editors
+                            .get(&ed_id)
+                            .map(context_user_name_display)
+                            .unwrap_or_default();
+                        let ed_url = format!("/{e_ctx_prefix}/users/{ed_id}");
+                        Some(Tpl::from_safe_string(format!(
+                            "This comment was edited by <a href=\"{}\">{}</a>.",
+                            escape_html(&ed_url),
+                            escape_html(&ed_name)
+                        )))
+                    } else {
+                        None
+                    };
+                    let course_id_text = if e.context_type == "Course" {
+                        e.context_id.to_string()
+                    } else {
+                        String::new()
+                    };
+                    let parent_id_html = match e.parent_id {
+                        Some(pid) => Tpl::from(pid.to_string()),
+                        None => Tpl::from_safe_string(String::new()),
+                    };
+                    entries_ctx.push(context! {
+                        id => e.id,
+                        discussion_topic_id => e.discussion_topic_id,
+                        topic_title => e.topic_title.as_deref().unwrap_or(""),
+                        read_state,
+                        mark_read_url,
+                        topic_url,
+                        created_at_iso,
+                        created_at_display,
+                        course_id_text,
+                        message_html,
+                        message_raw => msg_raw,
+                        has_attachment,
+                        attachment_url,
+                        attachment_name,
+                        edited_by_html,
+                        blank_user_url => format!("/{e_ctx_prefix}/users/"),
+                        blank_delete_url => format!("/{e_ctx_prefix}/discussion_entries/%7B%7B%20id%20%7D%7D"),
+                        entries_form_url => format!("/{e_ctx_prefix}/discussion_entries"),
+                        edit_entry_url => format!("/{e_ctx_prefix}/discussion_entries/{}", e.id),
+                        parent_id_html,
+                    });
+                }
+            }
+        }
+    } else if sub_type == "online_url" {
+        mode = "online_url";
+        let sub = root_sub.as_ref().unwrap();
+        submission_url = sub.url.clone().unwrap_or_default();
+        if sub.processed.unwrap_or(false) {
+            if let Some(att_id) = sub.attachment_id {
+                let atts = sdb::find_preview_attachments(pool, &[att_id]).await?;
+                if let Some(att) = atts.first() {
+                    url_has_image = true;
+                    url_image_preview_url = if anonymize_students {
+                        let anon = sub.anonymous_id.as_deref().unwrap_or("");
+                        format!(
+                            "/courses/{cid}/assignments/{}/anonymous_submissions/{}?download={}",
+                            asg.id,
+                            cgi_escape(anon),
+                            att.id
+                        )
+                    } else {
+                        format!(
+                            "/courses/{cid}/assignments/{}/submissions/{}?download={}",
+                            asg.id, target_uid, att.id
+                        )
+                    };
+                }
+            }
+        }
+    } else if sub_type == "online_text_entry" {
+        mode = "online_text_entry";
+        js_bundles.push("submissions_show_preview_text");
+        let sub = root_sub.as_ref().unwrap();
+        let raw_body = sub.body.as_deref().unwrap_or("");
+        body_html = if raw_body.trim().is_empty() {
+            raw_body.to_string()
+        } else {
+            safe_user_content(raw_body, rows.has_brand_overrides)?
+        };
+    } else if sub_type == "online_upload" {
+        mode = "online_upload";
+        js_bundles.push("submissions_show_preview_upload");
+        let sub = root_sub.as_ref().unwrap();
+        let mut att_ids: Vec<i64> = Vec::new();
+        if let Some(raw) = sub.attachment_ids.as_deref() {
+            for part in raw.split(',') {
+                if let Ok(id) = part.trim().parse::<i64>() {
+                    if !att_ids.contains(&id) {
+                        att_ids.push(id);
+                    }
+                }
+            }
+        }
+        if let Some(aid) = sub.attachment_id {
+            if !att_ids.contains(&aid) {
+                att_ids.push(aid);
+            }
+        }
+        if !att_ids.is_empty() {
+            if sdb::plugin_setting_enabled(pool, "canvadocs").await? {
+                return Err(Fallback("submissions/previews#show canvadocs"));
+            }
+            let att_map: HashMap<i64, sdb::PreviewAttachmentRow> =
+                sdb::find_preview_attachments(pool, &att_ids)
+                    .await?
+                    .into_iter()
+                    .map(|a| (a.id, a))
+                    .collect();
+            for aid in &att_ids {
+                if let Some(att) = att_map.get(aid) {
+                    let preview_url = if anonymize_students {
+                        let anon = sub.anonymous_id.as_deref().unwrap_or("");
+                        format!(
+                            "/courses/{cid}/assignments/{}/anonymous_submissions/{}?download={}",
+                            asg.id,
+                            cgi_escape(anon),
+                            att.id
+                        )
+                    } else {
+                        format!(
+                            "/courses/{cid}/assignments/{}/submissions/{}?download={}",
+                            asg.id, target_uid, att.id
+                        )
+                    };
+                    attachments_ctx.push(context! {
+                        id => att.id,
+                        preview_url,
+                        mime_class => mime_class(att.content_type.as_deref()),
+                        display_name => att.display_name.as_deref().unwrap_or(""),
+                        human_size => att.size.map(number_to_human_size).unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    } else if sub_type == "online_quiz" && asg.quiz_id.is_some() {
+        mode = "online_quiz_meta";
+        let quiz_id = asg.quiz_id.unwrap();
+        let mut qp: BTreeMap<&str, String> = BTreeMap::new();
+        qp.insert("headless", "1".into());
+        if let Some(ref hsn) = hide_student_name_raw {
+            qp.insert("hide_student_name", hsn.clone());
+        }
+        qp.insert("user_id", target_uid.to_string());
+        if let Some(v) = quiz_sub_version {
+            qp.insert("version", v.to_string());
+        }
+        quiz_history_url = format!(
+            "/courses/{cid}/quizzes/{quiz_id}/history?{}",
+            encode_query(&qp)
+        );
+    } else if sub_type == "media_recording"
+        && root_sub
+            .as_ref()
+            .and_then(|s| s.media_comment_id.as_deref())
+            .is_some_and(|m| !m.is_empty())
+    {
+        mode = "media_recording";
+        js_bundles.push("submissions_show_preview_media");
+        let sub = root_sub.as_ref().unwrap();
+        media_comment_id = sub.media_comment_id.clone().unwrap_or_default();
+        media_comment_type = sub.media_comment_type.clone().unwrap_or_default();
+    } else if !sub_type.is_empty()
+        || matches!(
+            asg.submission_types.as_deref(),
+            Some("on_paper") | Some("external_tool")
+        )
+    {
+        mode = "no_preview_available";
+    } else {
+        mode = "no_submission";
+    }
+
+    let content = templates()
+        .get_template("show_preview.html")
+        .and_then(|t| {
+            t.render(context! {
+                mode,
+                discussion_iframe_src,
+                discussion_intro_html => Tpl::from_safe_string(discussion_intro_html),
+                entries => entries_ctx,
+                assignment_visible_to_user => visible_to_viewer,
+                discussion_checkpoints_enabled,
+                use_discussion_toggle_link,
+                hide_student_names => hide_student_name,
+                delete_png_url,
+                include_authenticity_token => !req.ctx.app.test_mode,
+                authenticity_token,
+                show_entire_discussion_url,
+                submission_url,
+                url_has_image,
+                url_image_preview_url,
+                submission_id => sub_id_str,
+                submission_type => sub_type,
+                body_html => Tpl::from_safe_string(body_html),
+                attachments => attachments_ctx,
+                quiz_history_url,
+                media_comment_id,
+                media_comment_type,
+            })
+        })
+        .map_err(|e| {
+            tracing::error!("show_preview template: {e:#}");
+            Fallback("submissions/previews#show template error")
+        })?;
+
+    let asg_title = asg.title.as_deref().unwrap_or("");
+    let mut page = course_shell.page(Page {
+        title: Some(format!("{asg_title}: Submission Preview")),
+        js_bundles,
+        css_bundles: vec!["submission"],
+        env: page_env,
+        body_classes: vec!["is-inside-submission-frame"],
+        context_in_env: true,
+        content,
+        no_headers: true,
+        ..Default::default()
+    });
+    page.tabs = None;
+    page.crumbs.clear();
+
+    page::render(&req, &shell, page).await
+}
+
+fn context_user_name_display(u: &sdb::PreviewUserRow) -> String {
+    let base = u
+        .short_name
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or(u.name.as_deref())
+        .unwrap_or("");
+    match u.pronouns.as_deref().filter(|s| !s.is_empty()) {
+        Some(p) => format!("{base} ({p})"),
+        None => base.to_string(),
+    }
+}
+
+fn encode_query(qp: &BTreeMap<&str, String>) -> String {
+    let mut parts = Vec::with_capacity(qp.len());
+    for (k, v) in qp {
+        parts.push(format!("{}={}", cgi_escape(k), cgi_escape(v)));
+    }
+    parts.join("&")
+}
+
+fn format_datetime_event(dt: NaiveDateTime, now: NaiveDateTime) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mon = MONTHS[(dt.month().saturating_sub(1)) as usize];
+    let day = dt.day();
+    let date_str = if dt.year() == now.year() {
+        format!("{mon} {day}")
+    } else {
+        format!("{mon} {day}, {}", dt.year())
+    };
+    let (is_pm, hour12) = dt.hour12();
+    let ampm = if is_pm { "pm" } else { "am" };
+    let min = dt.minute();
+    let time_str = if min == 0 {
+        format!("{hour12}{ampm}")
+    } else {
+        format!("{hour12}:{min:02}{ampm}")
+    };
+    format!("{date_str} at {time_str}")
+}
+
+fn number_to_human_size(size: i64) -> String {
+    if size < 0 {
+        return format!("{size} Bytes");
+    }
+    let sz = size as f64;
+    if size == 1 {
+        return "1 Byte".to_string();
+    }
+    if size < 1024 {
+        return format!("{size} Bytes");
+    }
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut val = sz / 1024.0;
+    let mut idx = 0;
+    while val >= 1024.0 && idx + 1 < UNITS.len() {
+        val /= 1024.0;
+        idx += 1;
+    }
+    // Rails `number_to_human_size` default precision: 3 significant digits, strip_insignificant_zeros: true
+    let formatted = if val >= 100.0 {
+        format!("{:.0}", val)
+    } else if val >= 10.0 {
+        format_trimmed(val, 1)
+    } else {
+        format_trimmed(val, 2)
+    };
+    format!("{formatted} {}", UNITS[idx])
+}
+
+fn format_trimmed(val: f64, decimals: usize) -> String {
+    let s = format!("{:.prec$}", val, prec = decimals);
+    if s.contains('.') {
+        let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+        trimmed.to_string()
+    } else {
+        s
+    }
+}
+
+fn cgi_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' => out.push(b as char),
+            b' ' => out.push('+'),
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
+}
+
+/// Safe subset of Rails `user_content(html)`: passes through plain text / simple
+/// safe markup without links, images, media, or embeds; falls back to Rails if
+/// HTML needs URL/media/brand rewriting.
+fn safe_user_content(html: &str, has_brand_overrides: bool) -> Result<String, Fallback> {
+    if has_brand_overrides {
+        return Err(Fallback("submissions/previews#show user_content brand overrides"));
+    }
+    let lower = html.to_ascii_lowercase();
+    if lower.contains("href=")
+        || lower.contains("src=")
+        || lower.contains("data-api-endpoint")
+        || lower.contains("<iframe")
+        || lower.contains("<object")
+        || lower.contains("<embed")
+        || lower.contains("<video")
+        || lower.contains("<audio")
+        || lower.contains("media_comment")
+        || lower.contains("instructure_file_link")
+        || lower.contains("instructure_scribd_file")
+        || lower.contains("math_equation")
+        || lower.contains("equation_image")
+    {
+        return Err(Fallback("submissions/previews#show user_content rewrite"));
+    }
+    Ok(html.to_string())
+}
+
+fn extract_yaml_submitted_at(raw: &str) -> Option<i64> {
+    let y = yaml::decode(raw).ok()?;
+    let entries = match y {
+        Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => e,
+        _ => return None,
+    };
+    for (k, v) in entries {
+        let ks = match k {
+            Yaml::Str(s) | Yaml::Symbol(s) => s,
+            _ => continue,
+        };
+        if ks == "submitted_at" {
+            return match v {
+                Yaml::Time(t) | Yaml::DateTime(t) => {
+                    let d = NaiveDate::from_ymd_opt(t.year as i32, t.month as u32, t.day as u32)?;
+                    let dt = d.and_hms_opt(t.hour as u32, t.min as u32, t.sec as u32)?;
+                    Some(dt.and_utc().timestamp())
+                }
+                Yaml::Str(t) => chrono::DateTime::parse_from_rfc3339(&t)
+                    .ok()
+                    .map(|dt| dt.timestamp()),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+async fn find_quiz_submission_finished_version(
+    pool: &canvas_db::PgPool,
+    quiz_submission_id: i64,
+) -> Result<Option<i32>, canvas_db::Error> {
+    let versions = sdb::quiz_submission_versions(pool, quiz_submission_id).await?;
+    for v in versions {
+        let Some(ref raw) = v.yaml else { continue };
+        let Ok(y) = yaml::decode(raw) else { continue };
+        let entries = match y {
+            Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => e,
+            _ => continue,
+        };
+        let has_finished = entries.iter().any(|(k, val)| {
+            matches!(k, Yaml::Str(s) | Yaml::Symbol(s) if s == "finished_at")
+                && !matches!(val, Yaml::Nil)
+        });
+        if has_finished {
+            return Ok(v.number);
+        }
+    }
+    Ok(None)
+}

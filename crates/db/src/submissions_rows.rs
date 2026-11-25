@@ -2434,3 +2434,433 @@ pub async fn review_counts_for_submissions(
     .await?;
     Ok(rows.into_iter().collect())
 }
+
+// ---------------------------------------------------------------------------
+// Preview page (`submissions/previews#show` & `anonymous_previews#show`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PreviewAssignmentRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub context_id: i64,
+    pub workflow_state: String,
+    pub submission_types: Option<String>,
+    pub anonymous_grading: Option<bool>,
+    pub moderated_grading: bool,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub anonymous_peer_reviews: bool,
+    pub anonymous_instructor_annotations: bool,
+    pub group_category_id: Option<i64>,
+    pub root_account_id: i64,
+    pub peer_reviews: bool,
+    pub muted: Option<bool>,
+    pub quiz_id: Option<i64>,
+}
+
+pub async fn find_preview_assignment(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+) -> Result<Option<PreviewAssignmentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, context_id, workflow_state, submission_types,
+                anonymous_grading, moderated_grading, grades_published_at,
+                anonymous_peer_reviews, anonymous_instructor_annotations,
+                group_category_id, root_account_id, peer_reviews, muted,
+                (SELECT q.id FROM public.quizzes q
+                 WHERE q.assignment_id = assignments.id AND q.workflow_state <> 'deleted'
+                 ORDER BY q.id ASC LIMIT 1) AS quiz_id
+         FROM public.assignments
+         WHERE id = $1 AND context_id = $2 AND context_type = 'Course'
+           AND type = 'Assignment'
+           AND workflow_state NOT IN ('deleted', 'deleting', 'failed_to_duplicate', 'duplicating')",
+    )
+    .bind(assignment_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PreviewUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub pronouns: Option<String>,
+}
+
+/// `Course#all_students.find(id)` — non-deleted StudentEnrollment or StudentViewEnrollment.
+pub async fn find_course_student_user(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<Option<PreviewUserRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.name, u.short_name, u.pronouns
+         FROM public.users u
+         WHERE u.id = $1
+           AND EXISTS (
+               SELECT 1 FROM public.enrollments e
+               WHERE e.course_id = $2
+                 AND e.user_id = u.id
+                 AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+                 AND e.workflow_state <> 'deleted'
+           )
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_preview_users_by_ids(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<Vec<PreviewUserRow>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, short_name, pronouns
+         FROM public.users
+         WHERE id = ANY($1)",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PreviewSubmissionRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub assignment_id: i64,
+    pub course_id: Option<i64>,
+    pub workflow_state: String,
+    pub submission_type: Option<String>,
+    pub body: Option<String>,
+    pub url: Option<String>,
+    pub attachment_id: Option<i64>,
+    pub attachment_ids: Option<String>,
+    pub media_comment_id: Option<String>,
+    pub media_comment_type: Option<String>,
+    pub quiz_submission_id: Option<i64>,
+    pub attempt: Option<i32>,
+    pub anonymous_id: Option<String>,
+    pub processed: Option<bool>,
+    pub turnitin_data: Option<String>,
+    pub score: Option<f64>,
+    pub grade: Option<String>,
+    pub graded_at: Option<NaiveDateTime>,
+    pub posted_at: Option<NaiveDateTime>,
+    pub excused: Option<bool>,
+    pub grade_matches_current_submission: Option<bool>,
+    pub grader_id: Option<i64>,
+    pub grading_period_id: Option<i64>,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub cached_due_date: Option<NaiveDateTime>,
+    pub group_id: Option<i64>,
+}
+
+pub async fn find_preview_submission_by_user(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<PreviewSubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, assignment_id, course_id, workflow_state, submission_type,
+                body, url, attachment_id, attachment_ids, media_comment_id, media_comment_type,
+                quiz_submission_id, attempt, anonymous_id, processed, turnitin_data,
+                score, grade, graded_at, posted_at, excused, grade_matches_current_submission,
+                grader_id, grading_period_id, submitted_at, cached_due_date, group_id
+         FROM public.submissions
+         WHERE assignment_id = $1 AND user_id = $2
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_preview_submission_by_anon_id(
+    pool: &PgPool,
+    assignment_id: i64,
+    anonymous_id: &str,
+) -> Result<Option<PreviewSubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, assignment_id, course_id, workflow_state, submission_type,
+                body, url, attachment_id, attachment_ids, media_comment_id, media_comment_type,
+                quiz_submission_id, attempt, anonymous_id, processed, turnitin_data,
+                score, grade, graded_at, posted_at, excused, grade_matches_current_submission,
+                grader_id, grading_period_id, submitted_at, cached_due_date, group_id
+         FROM public.submissions
+         WHERE assignment_id = $1 AND anonymous_id = $2
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(anonymous_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PreviewAssessmentRequestRow {
+    pub id: i64,
+    pub asset_id: i64,
+    pub assessor_id: i64,
+    pub user_id: i64,
+    pub workflow_state: String,
+}
+
+pub async fn find_assessment_request_for_assessor(
+    pool: &PgPool,
+    submission_id: i64,
+    assessor_id: i64,
+) -> Result<Option<PreviewAssessmentRequestRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, asset_id, assessor_id, user_id, workflow_state
+         FROM public.assessment_requests
+         WHERE asset_type = 'Submission'
+           AND asset_id = $1
+           AND assessor_id = $2
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(submission_id)
+    .bind(assessor_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn submission_has_originality_reports(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.originality_reports
+             WHERE submission_id = $1 AND workflow_state <> 'deleted'
+         )",
+    )
+    .bind(submission_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn plugin_setting_enabled(pool: &PgPool, name: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.plugin_settings
+             WHERE name = $1 AND (disabled IS NULL OR disabled = false)
+         )",
+    )
+    .bind(name)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PreviewDiscussionTopicRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub context_id: i64,
+    pub context_type: String,
+    pub group_category_id: Option<i64>,
+    pub root_topic_id: Option<i64>,
+}
+
+pub async fn find_discussion_topic_for_assignment(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<PreviewDiscussionTopicRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, context_id, context_type, group_category_id, root_topic_id
+         FROM public.discussion_topics
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_user_group_in_category(
+    pool: &PgPool,
+    group_category_id: i64,
+    user_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT g.id
+         FROM public.groups g
+         INNER JOIN public.group_memberships gm ON gm.group_id = g.id
+         WHERE g.group_category_id = $1
+           AND g.workflow_state <> 'deleted'
+           AND gm.user_id = $2
+           AND gm.workflow_state = 'accepted'
+         ORDER BY g.id ASC
+         LIMIT 1",
+    )
+    .bind(group_category_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_child_discussion_topic(
+    pool: &PgPool,
+    root_topic_id: i64,
+    group_id: i64,
+) -> Result<Option<PreviewDiscussionTopicRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, title, context_id, context_type, group_category_id, root_topic_id
+         FROM public.discussion_topics
+         WHERE root_topic_id = $1
+           AND context_type = 'Group'
+           AND context_id = $2
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(root_topic_id)
+    .bind(group_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PreviewDiscussionEntryRow {
+    pub id: i64,
+    pub discussion_topic_id: i64,
+    pub topic_title: Option<String>,
+    pub user_id: Option<i64>,
+    pub parent_id: Option<i64>,
+    pub message: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub editor_id: Option<i64>,
+    pub attachment_id: Option<i64>,
+    pub context_id: i64,
+    pub context_type: String,
+}
+
+pub async fn find_discussion_entries_for_topic_and_user(
+    pool: &PgPool,
+    topic_id: i64,
+    user_id: i64,
+) -> Result<Vec<PreviewDiscussionEntryRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT de.id, de.discussion_topic_id, dt.title AS topic_title,
+                de.user_id, de.parent_id, de.message, de.created_at,
+                de.editor_id, de.attachment_id, dt.context_id, dt.context_type
+         FROM public.discussion_entries de
+         INNER JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+         WHERE de.discussion_topic_id = $1
+           AND de.user_id = $2
+           AND de.workflow_state <> 'deleted'
+         ORDER BY de.created_at ASC, de.id ASC",
+    )
+    .bind(topic_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn find_child_discussion_entries_for_user(
+    pool: &PgPool,
+    root_topic_id: i64,
+    user_id: i64,
+) -> Result<Vec<PreviewDiscussionEntryRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT de.id, de.discussion_topic_id, dt.title AS topic_title,
+                de.user_id, de.parent_id, de.message, de.created_at,
+                de.editor_id, de.attachment_id, dt.context_id, dt.context_type
+         FROM public.discussion_entries de
+         INNER JOIN public.discussion_topics dt ON dt.id = de.discussion_topic_id
+         WHERE dt.root_topic_id = $1
+           AND dt.workflow_state <> 'deleted'
+           AND de.user_id = $2
+           AND de.workflow_state <> 'deleted'
+         ORDER BY de.created_at ASC, de.id ASC",
+    )
+    .bind(root_topic_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn discussion_entry_read_states(
+    pool: &PgPool,
+    entry_ids: &[i64],
+    user_id: i64,
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if entry_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT discussion_entry_id, workflow_state
+         FROM public.discussion_entry_participants
+         WHERE discussion_entry_id = ANY($1) AND user_id = $2",
+    )
+    .bind(entry_ids)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct PreviewAttachmentRow {
+    pub id: i64,
+    pub display_name: Option<String>,
+    pub content_type: Option<String>,
+    pub size: Option<i64>,
+    pub uuid: Option<String>,
+    pub file_state: Option<String>,
+}
+
+pub async fn find_preview_attachments(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<PreviewAttachmentRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, display_name, content_type, size, uuid, file_state
+         FROM public.attachments
+         WHERE id = ANY($1) AND file_state <> 'deleted'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct QuizSubVersionRow {
+    pub number: Option<i32>,
+    pub yaml: Option<String>,
+}
+
+pub async fn quiz_submission_versions(
+    pool: &PgPool,
+    quiz_submission_id: i64,
+) -> Result<Vec<QuizSubVersionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT number, yaml
+         FROM public.versions
+         WHERE versionable_type = 'Quizzes::QuizSubmission'
+           AND versionable_id = $1
+         ORDER BY number ASC, id ASC",
+    )
+    .bind(quiz_submission_id)
+    .fetch_all(pool)
+    .await
+}
+
