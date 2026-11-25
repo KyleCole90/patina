@@ -872,15 +872,21 @@ impl AssignmentView<'_> {
                 } else {
                     vec![]
                 };
+                // `sub_assignment.overridden_for(user)` under override_dates
+                let (unlock_at, lock_at, due_at) = if args.override_dates {
+                    self.overridden_dates_for(sub, self.view.viewer)
+                } else {
+                    (sub.unlock_at, sub.lock_at, sub.due_at)
+                };
                 let mut cp = Map::new();
                 cp.insert("name".into(), opt(sub.title.clone()));
                 cp.insert("tag".into(), opt(sub.sub_assignment_tag.clone()));
                 cp.insert("points_possible".into(), opt(sub.points_possible));
-                cp.insert("due_at".into(), time(sub.due_at));
+                cp.insert("due_at".into(), time(due_at));
                 cp.insert("only_visible_to_overrides".into(), sub.only_visible_to_overrides.into());
                 cp.insert("overrides".into(), Value::Array(ovs));
-                cp.insert("unlock_at".into(), time(sub.unlock_at));
-                cp.insert("lock_at".into(), time(sub.lock_at));
+                cp.insert("unlock_at".into(), time(unlock_at));
+                cp.insert("lock_at".into(), time(lock_at));
                 checkpoints.push(Value::Object(cp));
             }
             hash.insert("checkpoints".into(), Value::Array(checkpoints));
