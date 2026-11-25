@@ -162,8 +162,9 @@ async fn assignment_info_action(call: Call, raw_course: String, lang: Option<Str
     let pr_enabled = perm
         .course_feature_enabled(course.id, "peer_review_allocation_and_grading")
         .await?;
+    // `Course#discussion_checkpoints_enabled?` asks the course's account (Account flag).
     let checkpoints_enabled = perm
-        .course_feature_enabled(course.id, "discussion_checkpoints")
+        .account_feature_enabled(course.account_id, "discussion_checkpoints")
         .await?;
     let deprioritize_nonactive = perm
         .ask(|p| {
