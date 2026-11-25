@@ -135,25 +135,17 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
         return Err(Fallback("calendars#show groups"));
     }
 
-    // Enabled account calendars
+    // Enabled account calendars (`User#enabled_account_calendars`: enabled pref OR auto-subscribe)
     let enabled_accts = if show_account_calendars {
         let enabled_ids: HashSet<i64> = get_enabled_account_calendar_ids(pool, &user_row)
             .await?
             .into_iter()
             .collect();
-        let has_enabled_pref = get_user_pref(pool, &user_row, "enabled_account_calendars")
-            .await?
-            .is_some();
-        if !has_enabled_pref
-            && all_acct_cals
-                .iter()
-                .any(|a| a.account_calendar_subscription_type == "auto")
-        {
-            return Err(Fallback("calendars#show auto-sub account calendars"));
-        }
         all_acct_cals
             .iter()
-            .filter(|a| enabled_ids.contains(&a.id))
+            .filter(|a| {
+                enabled_ids.contains(&a.id) || a.account_calendar_subscription_type == "auto"
+            })
             .cloned()
             .collect::<Vec<_>>()
     } else {

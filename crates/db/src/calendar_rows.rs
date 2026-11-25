@@ -207,6 +207,22 @@ pub async fn multiple_shards(pool: &PgPool) -> Result<bool, sqlx::Error> {
         .await
 }
 
+/// True when any of the named broadcast notifications exists in `public.notifications`.
+pub async fn has_any_notification(pool: &PgPool, names: &[&str]) -> Result<bool, sqlx::Error> {
+    if names.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.notifications
+            WHERE name = ANY($1)
+        )",
+    )
+    .bind(names)
+    .fetch_one(pool)
+    .await
+}
+
 /// True when any calendar or appointment-group broadcast notification exists.
 pub async fn has_calendar_notifications(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(

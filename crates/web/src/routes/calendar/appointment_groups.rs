@@ -344,7 +344,9 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_calendar_notifications(pool).await? {
+    if call.params.boolean("appointment_group[publish]")
+        && cdb::has_any_notification(pool, &["Appointment Group Published"]).await?
+    {
         return Err(Fallback("calendar broadcast notifications"));
     }
 
@@ -828,7 +830,11 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_calendar_notifications(pool).await? {
+    if cdb::has_any_notification(
+        pool,
+        &["Appointment Group Deleted", "Appointment Deleted For User"],
+    )
+    .await? {
         return Err(Fallback("calendar broadcast notifications"));
     }
 

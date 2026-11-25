@@ -189,9 +189,8 @@ pub(crate) async fn render_assignment_events_for_user(
         domain_root_account_id: Some(domain_root),
         local: call.ctx.app.test_mode,
     };
-    if account_flag(&flag_env, domain_root, "calendar_events_api_pagination_enhancements").await? {
-        return Err(Fallback("calendar_events_api_pagination_enhancements"));
-    }
+    let pagination_enhancements =
+        account_flag(&flag_env, domain_root, "calendar_events_api_pagination_enhancements").await?;
 
     let course_ids: Vec<i64> = selected_contexts
         .iter()
@@ -365,23 +364,39 @@ pub(crate) async fn render_assignment_events_for_user(
         }
     }
 
-    // Standard `Api.paginate(scope, self, route_url)` before `apply_assignment_overrides`.
-    let Some(page) = Page::from_params(&call.params, stubs.len()) else {
-        return Ok(invalid_page(call));
+    // Standard mode: `Api.paginate(scope, self, route_url)` before `apply_assignment_overrides`.
+    // Enhanced pagination mode: cap at 1000 before overrides, then `Api.jsonapi_paginate` after.
+    let mut pre_link = String::new();
+    let page_stubs = if pagination_enhancements {
+        if stubs.len() > 1000 {
+            stubs.truncate(1000);
+        }
+        if !errors.is_empty() {
+            let res = call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": errors }),
+            ));
+            return Ok(res);
+        }
+        &stubs[..]
+    } else {
+        let Some(page) = Page::from_params(&call.params, stubs.len()) else {
+            return Ok(invalid_page(call));
+        };
+        pre_link = page.link_header(base_url, &call.params);
+        if !errors.is_empty() {
+            let res = call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": errors }),
+            ));
+            return Ok(api::with_link(res, &pre_link));
+        }
+        let slice = page.slice(&stubs);
+        if slice.is_empty() {
+            return Ok(api::with_link(call.json(Value::Array(vec![])), &pre_link));
+        }
+        slice
     };
-    let link = page.link_header(base_url, &call.params);
-    if !errors.is_empty() {
-        let res = call.error(ApiError::Json(
-            StatusCode::BAD_REQUEST,
-            json!({ "errors": errors }),
-        ));
-        return Ok(api::with_link(res, &link));
-    }
-
-    let page_stubs = page.slice(&stubs);
-    if page_stubs.is_empty() {
-        return Ok(api::with_link(call.json(Value::Array(vec![])), &link));
-    }
 
     let includes = param_strings(&call.params, "include");
     let excludes = param_strings(&call.params, "excludes");
@@ -435,17 +450,8 @@ pub(crate) async fn render_assignment_events_for_user(
         }
     }
 
-    let need = AssignmentNeed {
-        assignments: load_asg_ids.into_iter().collect(),
-        submissions: sub_ids_to_load,
-        viewer: target_user_id,
-        include_needs_grading: true,
-        include_peer_review: !pr_courses.is_empty(),
-        ..AssignmentNeed::default()
-    };
-    let mut rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
-
-    // Preload enrollment buckets for `apply_assignment_overrides`.
+    // Preload enrollment buckets for `apply_assignment_overrides` before loading AssignmentRows
+    // so observed students are included in `need.users` and `gscope.users`.
     let page_course_ids: Vec<i64> = page_stubs
         .iter()
         .map(|s| s.context_id)
@@ -455,12 +461,18 @@ pub(crate) async fn render_assignment_events_for_user(
     let mut student_courses: HashSet<i64> = HashSet::new();
     let mut admin_courses: HashSet<i64> = HashSet::new();
     let mut observer_courses: HashMap<i64, Vec<Option<i64>>> = HashMap::new();
+    let mut obs_student_ids: Vec<i64> = Vec::new();
     if let Some(uid) = target_user_id {
         for (cid, kind, assoc) in
             cdb::precache_user_course_enrollments(pool, uid, &page_course_ids).await?
         {
             match kind.as_str() {
                 "ObserverEnrollment" => {
+                    if let Some(sid) = assoc {
+                        if !obs_student_ids.contains(&sid) {
+                            obs_student_ids.push(sid);
+                        }
+                    }
                     observer_courses.entry(cid).or_default().push(assoc);
                 }
                 "StudentEnrollment" | "StudentViewEnrollment" => {
@@ -473,6 +485,17 @@ pub(crate) async fn render_assignment_events_for_user(
         }
     }
 
+    let need = AssignmentNeed {
+        assignments: load_asg_ids.into_iter().collect(),
+        users: obs_student_ids.clone(),
+        submissions: sub_ids_to_load,
+        viewer: target_user_id,
+        include_needs_grading: true,
+        include_peer_review: !pr_courses.is_empty(),
+        ..AssignmentNeed::default()
+    };
+    let mut rows = AssignmentRows::load(pool, &need, domain_root, now).await?;
+
     // Course nicknames for target_user
     let nicknames: HashMap<i64, String> = match target_user_id {
         Some(uid) => match cdb::users_by_ids(pool, &[uid]).await?.pop() {
@@ -482,13 +505,18 @@ pub(crate) async fn render_assignment_events_for_user(
         None => HashMap::new(),
     };
 
-    let (gscope, cw_scope) = rows.policy_scopes(target_user_id, domain_root);
+    let (mut gscope, cw_scope) = rows.policy_scopes(target_user_id, domain_root);
+    for &sid in &obs_student_ids {
+        if !gscope.users.contains(&UserId(sid)) {
+            gscope.users.push(UserId(sid));
+        }
+    }
     let mut cw_perm = CwCalPerm::load(call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(call)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
     // Step 1: Expand overrides for each assignment on the page.
-    let expanded: Vec<ExpandedAssignment> = cw_perm
+    let mut expanded: Vec<ExpandedAssignment> = cw_perm
         .ask(|p| {
             expand_page_assignments(
                 page_stubs,
@@ -507,6 +535,21 @@ pub(crate) async fn render_assignment_events_for_user(
             )
         })
         .await??;
+
+    let link = if pagination_enhancements {
+        let Some(page) = Page::from_params(&call.params, expanded.len()) else {
+            return Ok(invalid_page(call));
+        };
+        let hdr = page.link_header(base_url, &call.params);
+        let start = (page.current.saturating_sub(1) as usize)
+            .saturating_mul(page.per_page as usize)
+            .min(expanded.len());
+        let end = start.saturating_add(page.per_page as usize).min(expanded.len());
+        expanded = expanded.into_iter().skip(start).take(end - start).collect();
+        hdr
+    } else {
+        pre_link
+    };
 
     // Step 2: Render each expanded item by temporarily applying its overridden row into `rows.assignments`.
     let mut rendered: Vec<Value> = Vec::with_capacity(expanded.len());
@@ -737,9 +780,71 @@ fn expand_page_assignments(
         }
 
         // Non-student path (teacher / admin / observer / anonymous): `all_dates_visible_to(user)`
-        let is_observer_in_course = observer_courses.contains_key(&base.context_id);
-        if is_observer_in_course && !active_ovs.is_empty() {
-            return Err(Fallback("observer assignment overrides in calendar"));
+        if let Some(obs_assocs) = observer_courses.get(&base.context_id) {
+            let obs_sids: Vec<i64> = obs_assocs.iter().flatten().copied().collect();
+            if !obs_sids.is_empty() && !admin_courses.contains(&base.context_id) {
+                // `DatesOverridable#observed_student_due_dates`: union of each observed student's
+                // `all_dates_visible_to(student)` (overrides + base if !only_visible_to_overrides && empty).
+                let mut seen_ov_ids: HashSet<i64> = HashSet::new();
+                let mut obs_ovs: Vec<&adb::AssignmentOverride> = Vec::new();
+                let mut show_base_for_obs = false;
+                for &sid in &obs_sids {
+                    let s_ovs = student_overrides_for_assignment(base, &active_ovs, rows, p, sid);
+                    if s_ovs.is_empty() && !base.only_visible_to_overrides {
+                        show_base_for_obs = true;
+                    }
+                    for ov in s_ovs {
+                        if seen_ov_ids.insert(ov.id) {
+                            obs_ovs.push(ov);
+                        }
+                    }
+                }
+                if obs_ovs.is_empty() && !show_base_for_obs {
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: base.clone(),
+                        applied_overrides: vec![],
+                        is_student_override: false,
+                    });
+                    continue;
+                }
+                let mut produced = 0usize;
+                for ov in &obs_ovs {
+                    let eff = apply_overrides_to_assignment(base, &[*ov]);
+                    out.push(ExpandedAssignment {
+                        base_id: base.id,
+                        effective: eff,
+                        applied_overrides: vec![(*ov).clone()],
+                        is_student_override: false,
+                    });
+                    produced += 1;
+                }
+                if show_base_for_obs {
+                    let section_ov_count = obs_ovs
+                        .iter()
+                        .filter(|o| o.set_type.as_deref() == Some("CourseSection"))
+                        .count() as i64;
+                    let active_sec_count = rows
+                        .active_section_counts
+                        .get(&base.context_id)
+                        .copied()
+                        .unwrap_or(0);
+                    let all_sections_overridden =
+                        section_ov_count > 0 && section_ov_count == active_sec_count;
+                    if !all_sections_overridden || produced == 0 {
+                        out.push(ExpandedAssignment {
+                            base_id: base.id,
+                            effective: base.clone(),
+                            applied_overrides: vec![],
+                            is_student_override: false,
+                        });
+                    }
+                }
+                continue;
+            }
+            if !active_ovs.is_empty() && !admin_courses.contains(&base.context_id) {
+                return Err(Fallback("observer assignment overrides in calendar"));
+            }
         }
 
         let visible_ovs: Vec<&adb::AssignmentOverride> = match target_user_id {

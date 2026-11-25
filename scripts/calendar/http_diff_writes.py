@@ -116,6 +116,21 @@ a = req(rails, "POST", "/api/v1/calendar_events.json", "teacher", json_body)
 b = req(rust, "POST", "/api/v1/calendar_events.json", "teacher", json_body)
 check("create all_day .json", a, b)
 
+# 2b. Trailing-slash create path, with the empty web_conference the Calendar UI sends
+slash_body = urllib.parse.urlencode({
+    "calendar_event[context_code]": f"course_{c1}",
+    "calendar_event[title]": "Parity Slash Event",
+    "calendar_event[start_at]": "2026-11-30T14:00:00Z",
+    "calendar_event[end_at]": "2026-11-30T15:00:00Z",
+    "calendar_event[web_conference]": "",
+})
+check("create via trailing slash",
+      req(rails, "POST", "/api/v1/calendar_events/", "teacher", slash_body, "application/x-www-form-urlencoded"),
+      req(rust, "POST", "/api/v1/calendar_events/", "teacher", slash_body, "application/x-www-form-urlencoded"))
+check("create via trailing slash, refused student",
+      req(rails, "POST", "/api/v1/calendar_events/", "student1", slash_body, "application/x-www-form-urlencoded"),
+      req(rust, "POST", "/api/v1/calendar_events/", "student1", slash_body, "application/x-www-form-urlencoded"))
+
 # 3. Create duplicated event (daily x 2 with iterator)
 dup_body = json.dumps({
     "calendar_event": {

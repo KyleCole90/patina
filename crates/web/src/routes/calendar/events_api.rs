@@ -1222,6 +1222,34 @@ async fn show_action(call: Call, raw_id: String, lang: Option<String>) -> Outcom
 // create
 // ============================================================================
 
+/// True when `calendar_event[web_conference]` carries non-empty conference params.
+/// Rails `calendar_event_params` permits `web_conference: strong_anything` (a Hash) and
+/// `find_or_initialize_conference` returns `nil` when blank or non-Hash (e.g. `""` sent
+/// by the Calendar UI when no web conference is attached).
+fn has_nonempty_web_conference(params: &crate::api::Params) -> bool {
+    match params.value("calendar_event[web_conference]") {
+        None | Some(crate::api::Param::Null) => false,
+        Some(crate::api::Param::Str(s)) if s.trim().is_empty() => false,
+        Some(crate::api::Param::Hash(h)) => h.iter().any(|(_, v)| match v {
+            crate::api::Param::Null => false,
+            crate::api::Param::Str(s) => !s.trim().is_empty(),
+            _ => true,
+        }),
+        Some(_) => true,
+    }
+}
+
+/// True when `calendar_event[child_event_data]` carries non-empty section entries
+/// (or a non-Hash/List value such as a String, which Rails treats differently).
+fn has_nonempty_child_event_data(params: &crate::api::Params) -> bool {
+    match params.value("calendar_event[child_event_data]") {
+        None | Some(crate::api::Param::Null) => false,
+        Some(crate::api::Param::Hash(h)) => !h.is_empty(),
+        Some(crate::api::Param::List(l)) => !l.is_empty(),
+        Some(_) => true,
+    }
+}
+
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     english(&call, lang.as_deref()).await?;
     let viewer_id = match require_user(&call)? {
@@ -1230,9 +1258,6 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_calendar_notifications(pool).await? {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
 
     let Some(code) = call.params.get("calendar_event[context_code]") else {
         return Ok(call.error(ApiError::NotFound));
@@ -1240,6 +1265,11 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     let Some(ctx) = ContextRef::parse(code)? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    if !matches!(ctx, ContextRef::Account(_))
+        && cdb::has_any_notification(pool, &["New Event Created"]).await?
+    {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
 
     // Load and validate context exists
     let (ctx_root_account_id, ctx_account_id) = match ctx {
@@ -1290,10 +1320,10 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     check_restricted_file_access(&call).await?;
 
     // Check unported features on create
-    if call.params.has("calendar_event[web_conference]") {
+    if has_nonempty_web_conference(&call.params) {
         return Err(Fallback("web_conference create"));
     }
-    if call.params.has("calendar_event[child_event_data]") {
+    if has_nonempty_child_event_data(&call.params) {
         return Err(Fallback("child_event_data create"));
     }
     let user_row = cdb::users_by_ids(pool, &[viewer_id]).await?.pop();
@@ -1677,7 +1707,12 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Err(Fallback("assignment due_at update via calendar"));
     }
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_calendar_notifications(pool).await? {
+    if (call.params.has("calendar_event[start_at]")
+        || call.params.has("calendar_event[end_at]")
+        || call.params.has("calendar_event[all_day]")
+        || call.params.has("calendar_event[rrule]"))
+        && cdb::has_any_notification(pool, &["Event Date Changed"]).await?
+    {
         return Err(Fallback("calendar broadcast notifications"));
     }
 
@@ -1686,9 +1721,9 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if call.params.has("calendar_event[web_conference]")
-        || call.params.has("calendar_event[child_event_data]")
-        || call.params.has("calendar_event[remove_child_events]")
+    if has_nonempty_web_conference(&call.params)
+        || has_nonempty_child_event_data(&call.params)
+        || call.params.boolean("calendar_event[remove_child_events]")
         || event.context_type == "AppointmentGroup"
         || event.web_conference_id.is_some()
     {
@@ -2440,14 +2475,21 @@ async fn destroy_action(call: Call, raw_id: String, lang: Option<String>) -> Out
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_calendar_notifications(pool).await? {
-        return Err(Fallback("calendar broadcast notifications"));
-    }
 
     let id = parse_id(&raw_id)?;
     let Some(event) = cdb::calendar_event_by_id(pool, id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
+    // Slot destroy cascades to child appointments, which fire the per-user notifications.
+    if (event.parent_calendar_event_id.is_some() || event.context_type == "AppointmentGroup")
+        && cdb::has_any_notification(
+            pool,
+            &["Appointment Canceled By User", "Appointment Deleted For User"],
+        )
+        .await?
+    {
+        return Err(Fallback("calendar broadcast notifications"));
+    }
 
     if let Some(series_uuid) = event.series_uuid.clone() {
         let which = call.params.get("which").unwrap_or("one");
@@ -2784,7 +2826,12 @@ async fn reserve_action(
     };
     ensure_single_shard(&call).await?;
     let pool = call.ctx.app.db.default_pool();
-    if cdb::has_calendar_notifications(pool).await? {
+    if cdb::has_any_notification(
+        pool,
+        &["Appointment Reserved By User", "Appointment Reserved For User"],
+    )
+    .await?
+    {
         return Err(Fallback("calendar broadcast notifications"));
     }
 
@@ -2931,6 +2978,15 @@ async fn reserve_action(
                     .await??;
                 return Ok(res);
             }
+        }
+        if !existing_res.is_empty()
+            && cdb::has_any_notification(
+                pool,
+                &["Appointment Canceled By User", "Appointment Deleted For User"],
+            )
+            .await?
+        {
+            return Err(Fallback("calendar broadcast notifications"));
         }
         for r in &existing_res {
             cdb::soft_delete_calendar_event(pool, r.id, now).await?;

@@ -48,6 +48,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(events_api::index).post(events_api::create)),
         )
         .route(
+            "/api/v1/calendar_events/",
+            ported(get(events_api::index).post(events_api::create)),
+        )
+        .route(
             "/api/v1/calendar_events.json",
             ported(get(events_api::index).post(events_api::create)),
         )
