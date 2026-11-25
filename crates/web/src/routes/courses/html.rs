@@ -234,17 +234,11 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     if !cdb::master_course_ids(pool, &[cid]).await?.is_empty() {
         return Err(Fallback("blueprint course roster"));
     }
-    if cdb::course_has_active_groups(pool, cid).await? {
-        return Err(Fallback("course roster with groups"));
-    }
     if cdb::course_has_section_restricted_enrollment(pool, cid, me).await? {
         return Err(Fallback("section restricted course roster"));
     }
 
     let roles = cdb::course_roles_for_account(pool, course.root_account_id).await?;
-    if roles.iter().any(|r| r.workflow_state != "built_in") {
-        return Err(Fallback("custom course roles on roster"));
-    }
     let builtin_role_ids: HashMap<&str, i64> = roles
         .iter()
         .filter(|r| r.workflow_state == "built_in")
@@ -264,27 +258,54 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         return Err(Fallback("non-admin course roster counts"));
     }
 
+    let chain_rows = pedb::account_chain_settings(pool, course.account_id).await?;
+    let chain_ids: Vec<i64> = chain_rows.iter().map(|a| a.id).collect();
+    let allow_assign_to_diff_tags =
+        account_inherited_bool(&chain_rows, "allow_assign_to_differentiation_tags", false);
+
     let role_counts: HashMap<String, i64> =
         cdb::course_builtin_role_counts(pool, cid, course.root_account_id)
             .await?
             .into_iter()
             .collect();
+    let custom_roles = cdb::account_chain_custom_course_roles(pool, &chain_ids).await?;
+    let custom_role_counts: HashMap<i64, i64> = if custom_roles.is_empty() {
+        HashMap::new()
+    } else {
+        cdb::course_custom_role_counts(pool, cid, course.root_account_id)
+            .await?
+            .into_iter()
+            .collect()
+    };
 
-    let all_roles: Vec<Value> = BUILTIN_ROLES
-        .iter()
-        .map(|&(base, label, plural, add_right, del_right)| {
-            json!({
-                "base_role_name": base,
-                "name": base,
-                "label": label,
-                "plural_label": plural,
-                "id": builtin_role_ids[base],
-                "count": role_counts.get(base).copied().unwrap_or(0),
-                "addable_by_user": ctx.can(add_right),
-                "deleteable_by_user": ctx.can(del_right),
-            })
-        })
-        .collect();
+    let mut all_roles: Vec<Value> = Vec::with_capacity(BUILTIN_ROLES.len() + custom_roles.len());
+    for &(base, label, plural, add_right, del_right) in BUILTIN_ROLES {
+        let addable = ctx.can(add_right);
+        let deleteable = ctx.can(del_right);
+        all_roles.push(json!({
+            "base_role_name": base,
+            "name": base,
+            "label": label,
+            "plural_label": plural,
+            "id": builtin_role_ids[base],
+            "count": role_counts.get(base).copied().unwrap_or(0),
+            "addable_by_user": addable,
+            "deleteable_by_user": deleteable,
+        }));
+        for cr in custom_roles.iter().filter(|cr| cr.base_role_type == base) {
+            all_roles.push(json!({
+                "id": cr.id,
+                "base_role_name": cr.base_role_type,
+                "name": cr.name,
+                "label": cr.name,
+                "asset_string": format!("role_{}", cr.id),
+                "workflow_state": cr.workflow_state,
+                "count": custom_role_counts.get(&cr.id).copied().unwrap_or(0),
+                "addable_by_user": addable,
+                "deleteable_by_user": deleteable,
+            }));
+        }
+    }
 
     let sections = cdb::course_active_sections(pool, cid).await?;
     let default_section_id = cdb::course_default_section_id(pool, cid).await?;
@@ -293,9 +314,10 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         .map(|s| json!({ "id": s.id.to_string(), "name": s.name }))
         .collect();
 
-    let chain_rows = pedb::account_chain_settings(pool, course.account_id).await?;
-    let allow_assign_to_diff_tags =
-        account_inherited_bool(&chain_rows, "allow_assign_to_differentiation_tags", false);
+    let can_manage_tags = ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"]
+        .iter()
+        .any(|r| ctx.can(r));
+    let roster_groups = cdb::course_active_groups_for_roster(pool, cid).await?;
 
     let course_name = course.name.clone().unwrap_or_default();
     let base_url = req.base_url();
@@ -316,6 +338,42 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
             "permissions": {},
         }),
     );
+    let mut contexts_groups = Map::new();
+    let mut contexts_tags = Map::new();
+    for g in &roster_groups {
+        let state = if g.workflow_state == "available" { "active" } else { "inactive" };
+        if g.non_collaborative {
+            if allow_assign_to_diff_tags && can_manage_tags {
+                contexts_tags.insert(
+                    g.id.to_string(),
+                    json!({
+                        "id": g.id,
+                        "name": g.name,
+                        "type": "differentiation_tag",
+                        "state": state,
+                        "parent": { "course": cid },
+                        "context_name": course_name,
+                        "category": g.category_name,
+                        "permissions": {},
+                    }),
+                );
+            }
+        } else {
+            contexts_groups.insert(
+                g.id.to_string(),
+                json!({
+                    "id": g.id,
+                    "name": g.name,
+                    "type": "group",
+                    "state": state,
+                    "parent": { "course": cid },
+                    "context_name": course_name,
+                    "category": g.category_name,
+                    "permissions": {},
+                }),
+            );
+        }
+    }
     let mut contexts_sections = Map::new();
     for s in &sections {
         contexts_sections.insert(
@@ -333,9 +391,9 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     }
     let contexts_val = json!({
         "courses": contexts_courses,
-        "groups": {},
+        "groups": contexts_groups,
         "sections": contexts_sections,
-        "differentiation_tags": {},
+        "differentiation_tags": contexts_tags,
     });
 
     let active_granular: Vec<&str> = [
@@ -350,9 +408,6 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     .map(|(_, role)| *role)
     .collect();
     let can_add_enrollments = !active_granular.is_empty();
-    let can_manage_tags = ["manage_tags_add", "manage_tags_manage", "manage_tags_delete"]
-        .iter()
-        .any(|r| ctx.can(r));
     let can_add_groups = ctx.can("manage_groups_add")
         || (ctx.can("participate_as_student")
             && course.allow_student_organized_groups.unwrap_or(true));
@@ -476,7 +531,6 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     }
 
     if read_as_admin {
-        let chain_ids: Vec<i64> = chain_rows.iter().map(|a| a.id).collect();
         insert_student_context_cards_js_env(
             &mut env,
             pool,

@@ -2837,3 +2837,224 @@ pub async fn user_has_active_email(
     .fetch_one(pool)
     .await
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CourseRosterGroupRow {
+    pub id: i64,
+    pub name: String,
+    pub workflow_state: String,
+    pub non_collaborative: bool,
+    pub category_name: Option<String>,
+}
+
+pub async fn course_active_groups_for_roster(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<CourseRosterGroupRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT g.id, COALESCE(g.name, '') AS name, g.workflow_state,
+                COALESCE(g.non_collaborative, FALSE) AS non_collaborative,
+                gc.name AS category_name
+         FROM public.groups g
+         LEFT JOIN public.group_categories gc ON gc.id = g.group_category_id
+         WHERE g.context_type = 'Course'
+           AND g.context_id = $1
+           AND g.workflow_state <> 'deleted'
+         ORDER BY g.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CustomCourseRoleRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub name: String,
+    pub base_role_type: String,
+    pub workflow_state: String,
+}
+
+pub async fn account_chain_custom_course_roles(
+    pool: &PgPool,
+    account_ids: &[i64],
+) -> Result<Vec<CustomCourseRoleRow>, sqlx::Error> {
+    if account_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, account_id, COALESCE(name, '') AS name, base_role_type, workflow_state
+         FROM public.roles
+         WHERE account_id = ANY($1)
+           AND workflow_state = 'active'
+           AND base_role_type IN (
+             'StudentEnrollment', 'TeacherEnrollment', 'TaEnrollment',
+             'DesignerEnrollment', 'ObserverEnrollment'
+           )
+         ORDER BY array_position($1, account_id), id",
+    )
+    .bind(account_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_custom_role_counts(
+    pool: &PgPool,
+    course_id: i64,
+    root_account_id: i64,
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT e.role_id, COUNT(DISTINCT e.user_id)
+         FROM public.enrollments e
+         JOIN public.roles r ON r.id = e.role_id
+         JOIN public.users u ON u.id = e.user_id
+         WHERE e.course_id = $1
+           AND e.workflow_state IN ('active', 'invited', 'creation_pending', 'completed', 'inactive')
+           AND NOT (r.workflow_state = 'built_in' AND r.root_account_id = $2)
+           AND u.workflow_state <> 'deleted'
+           AND e.type <> 'StudentViewEnrollment'
+         GROUP BY e.role_id",
+    )
+    .bind(course_id)
+    .bind(root_account_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_active_module_batch_progress_id(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.progresses
+         WHERE context_type = 'Course'
+           AND context_id = $1
+           AND tag = 'context_module_batch_update'
+           AND workflow_state IN ('queued', 'running')
+         ORDER BY id
+         LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn user_pref_bool(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+) -> Result<bool, sqlx::Error> {
+    let raw: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT preferences FROM public.users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    let Some(Some(prefs)) = raw else {
+        return Ok(false);
+    };
+    let Ok(val) = canvas_core::yaml::decode(&prefs) else {
+        return Ok(false);
+    };
+    let Some(entry) = val.get(key) else {
+        return Ok(false);
+    };
+    Ok(matches!(entry, canvas_core::yaml::Value::Bool(true))
+        || entry.as_str().is_some_and(|s| s == "true" || s == "1"))
+}
+
+pub async fn course_dialog_wiki_pages(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT wp.id, COALESCE(wp.title, '')
+         FROM public.wiki_pages wp
+         JOIN public.courses c ON c.wiki_id = wp.wiki_id
+         WHERE c.id = $1 AND wp.workflow_state <> 'deleted'
+         ORDER BY LOWER(COALESCE(wp.title, '')), wp.id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_dialog_folders(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, String, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, ''), parent_folder_id
+         FROM public.folders
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY LOWER(COALESCE(name, '')), id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_dialog_quizzes(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, String, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(title, ''), 'quiz'::text
+         FROM public.quizzes
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY LOWER(COALESCE(title, '')), id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_dialog_assignment_groups(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(name, '')
+         FROM public.assignment_groups
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY position NULLS LAST, LOWER(COALESCE(name, '')), id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_dialog_assignments(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, String, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(title, ''), assignment_group_id
+         FROM public.assignments
+         WHERE context_type = 'Course' AND context_id = $1
+           AND workflow_state <> 'deleted'
+           AND assignment_group_id IS NOT NULL
+         ORDER BY position NULLS LAST, LOWER(COALESCE(title, '')), id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn course_dialog_discussions(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, String)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, COALESCE(title, '')
+         FROM public.discussion_topics
+         WHERE context_type = 'Course' AND context_id = $1
+           AND workflow_state <> 'deleted'
+           AND type IS NULL
+         ORDER BY LOWER(COALESCE(title, '')), id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}

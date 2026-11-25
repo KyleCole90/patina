@@ -220,6 +220,7 @@ pub fn routes() -> Router<AppState> {
             "/courses/{id}",
             ported(
                 get(home_html::course_show)
+                    .post(writes::web_update)
                     .put(writes::web_update)
                     .patch(writes::web_update),
             ),

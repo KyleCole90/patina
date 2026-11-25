@@ -5,27 +5,38 @@
 //! - `GET /courses/{course_id}/users/prior` (`context#prior_users` — 1 req)
 //! - `GET /courses/{course_id}/user_services` (`context#roster_user_services` — 1 req)
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as YamlVal};
+use canvas_db::accounts_ext_rows as aedb;
+use canvas_db::assignments_store as astore;
 use canvas_db::courses_rows as cdb;
 use canvas_db::feature_flags::ContextRef;
+use canvas_db::modules_rows as mdb;
+use canvas_db::page_env_store as pedb;
+use canvas_db::pages_store as pgdb;
 use canvas_db::unported;
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::Settings;
-use canvas_policy::ids::{AccountId, UserId};
+use canvas_policy::ids::{AccountId, CourseId, UserId};
+use canvas_policy::wiki_page::{WikiScope, load_wiki};
 use canvas_policy::Policy;
+use canvas_serializers::{Need, Rows, Unported, View};
 use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
 use crate::api::Fallback;
-use crate::page::env_helpers::insert_tutorial_js_env;
+use crate::page::env_helpers::{
+    ConditionalReleaseOpts, account_inherited_bool, course_date_range_json, course_inherited_bool,
+    insert_conditional_release_js_env, insert_js_rights, insert_tutorial_js_env, section_list_json,
+};
 use crate::page::nav::{Crumb, TAB_ACCESSIBILITY, TAB_PEOPLE};
+use crate::page::wiki_env::{WikiDataInputs, WikiPageData, insert_js_wiki_data};
 use crate::page::{self, CourseShell, Owner, Page, Req, Shell};
 use crate::policy_flags::PolicyFlags;
 
@@ -39,18 +50,76 @@ const SHOW_RIGHTS: &[&str] = &[
     "manage_course_content_add",
     "manage_course_content_edit",
     "manage_course_content_delete",
+    "manage_assignments_add",
+    "manage_assignments_edit",
+    "manage_assignments_delete",
+    "manage_files_edit",
+    "manage_grades",
+    "view_all_grades",
+    "direct_share",
+    "view_unpublished_items",
     "manage_announcements",
     "read_announcements",
     "manage_groups_add",
     "manage_groups_manage",
     "manage_groups_delete",
     "manage_tags_add",
-    "manage_tags_edit",
     "manage_tags_delete",
     "manage_tags_manage",
     "use_student_view",
     "participate_as_student",
 ];
+
+const MODULE_MENU_PLACEMENTS: &[&str] = &[
+    "assignment_menu",
+    "discussion_topic_menu",
+    "file_menu",
+    "module_menu",
+    "quiz_menu",
+    "wiki_page_menu",
+    "module_index_menu",
+    "module_group_menu",
+    "module_index_menu_modal",
+    "module_menu_modal",
+];
+
+const WIKI_POLICY_RIGHTS: &[&str] = &[
+    "read",
+    "view_unpublished_items",
+    "create_page",
+    "update_page",
+    "delete_page",
+    "update",
+    "publish_page",
+    "manage_assign_to",
+];
+
+const PAGE_POLICY_RIGHTS: &[&str] = &[
+    "read",
+    "update_content",
+    "read_revisions",
+    "create",
+    "update",
+    "delete",
+    "manage_assign_to",
+];
+
+fn wiki_body_needs_rewrite(body: Option<&str>) -> bool {
+    let Some(s) = body else { return false };
+    let lower = s.to_ascii_lowercase();
+    lower.contains("instructure_file_link")
+        || lower.contains("data-api-endpoint")
+        || lower.contains("media_objects")
+        || lower.contains("/files/")
+        || lower.contains("/courses/")
+        || lower.contains("/groups/")
+        || lower.contains("/users/")
+        || lower.contains("<iframe")
+        || lower.contains("<object")
+        || lower.contains("<embed")
+        || lower.contains("equation_image")
+        || lower.contains("external_tools")
+}
 
 const PRIOR_USERS_RIGHTS: &[&str] = &[
     "manage_students",
@@ -194,6 +263,16 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
     if course.horizon_course || course.homeroom_course {
         return Err(Fallback("horizon or homeroom course"));
     }
+    if flag_enabled_on(
+        &req,
+        &shell,
+        ContextRef::Account(course.account_id),
+        "canvas_for_elementary",
+    )
+    .await?
+    {
+        return Err(Fallback("courses#show k5 subject course"));
+    }
     if course.license.as_deref().is_some_and(|l| !l.is_empty() && l != "private") {
         return Err(Fallback("courses#show public license banner"));
     }
@@ -220,17 +299,48 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
         .as_deref()
         .filter(|s| !s.is_empty())
         .unwrap_or("modules");
-    let home_view = if req.params.get("view") == Some("feed") {
+    let front_page_title = cdb::course_wiki_front_page_title(pool, cid).await?;
+    let mut home_view = if req.params.get("view") == Some("feed") {
         "feed"
     } else {
         default_view
     };
-
-    // For now serve `feed` view directly in Rust; hand off inline wiki/modules/assignments/syllabus
-    // views to Rails so every complex view renders identically.
-    if home_view != "feed" {
-        return Err(Fallback("courses#show non-feed home view"));
+    if home_view == "wiki" && front_page_title.is_none() {
+        home_view = "modules";
     }
+
+    let (is_modules_v2, is_modules_classic, is_wiki_home) = if home_view == "modules" {
+        let use_rewrite = if can_read_as_admin {
+            flag_enabled_on(
+                &req,
+                &shell,
+                ContextRef::Account(course.root_account_id),
+                "modules_page_rewrite",
+            )
+            .await?
+        } else {
+            flag_enabled_on(
+                &req,
+                &shell,
+                ContextRef::Course(cid),
+                "modules_page_rewrite_student_view",
+            )
+            .await?
+        };
+        if use_rewrite {
+            (true, false, false)
+        } else {
+            (false, true, false)
+        }
+    } else if home_view == "wiki" {
+        (false, false, true)
+    } else if home_view == "feed" {
+        (false, false, false)
+    } else {
+        return Err(Fallback("courses#show non-feed home view"));
+    };
+    let is_modules_home = is_modules_v2 || is_modules_classic;
+    let is_non_feed = is_modules_home || is_wiki_home;
 
     if flag_enabled_on(
         &req,
@@ -242,7 +352,7 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
     {
         return Err(Fallback("courses#show intelligent_insights_modernisation"));
     }
-    if cdb::course_has_web_conferences(pool, cid).await? {
+    if !is_non_feed && cdb::course_has_web_conferences(pool, cid).await? {
         return Err(Fallback("courses#show web conferences"));
     }
     if cdb::course_has_tag_overrides(pool, cid).await? {
@@ -251,7 +361,7 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
 
     let facts = cdb::course_home_facts(pool, cid, course.account_id, me, now).await?;
     if facts.has_pending_enrollment
-        || facts.has_stream_items
+        || (!is_non_feed && facts.has_stream_items)
         || facts.has_sub_nav_tools
         || facts.has_recent_feedback
         || facts.has_upcoming_events
@@ -279,7 +389,6 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
     let nickname = cdb::course_nickname_for_user(pool, me, cid).await?;
     let display_name = nickname.as_deref().unwrap_or(&course_name);
     let display_short = nickname.as_deref().unwrap_or(&course_code);
-    let front_page_title = cdb::course_wiki_front_page_title(pool, cid).await?;
 
     let email = cdb::user_primary_email(pool, me).await?;
     let user_groups = cdb::course_user_groups(pool, cid, me).await?;
@@ -348,6 +457,639 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
         );
     }
 
+    // Populate `set_js_rights [:wiki, :page]` + `set_js_wiki_data(course_home: true)` when `home_view == "wiki"`
+    if is_wiki_home {
+        let Some(wid) = course.wiki_id else {
+            return Err(Fallback("courses#show wiki missing wiki_id"));
+        };
+        let Some(wiki) = pgdb::find_wiki(pool, wid).await? else {
+            return Err(Fallback("courses#show wiki row missing"));
+        };
+        let Some(fp_url) = wiki.get_front_page_url() else {
+            return Err(Fallback("courses#show wiki front_page_url missing"));
+        };
+        let Some(pg) = pgdb::find_page_by_urls(pool, wid, &[fp_url.to_string()], false).await? else {
+            return Err(Fallback("courses#show wiki front_page row missing"));
+        };
+        if pg.workflow_state == "deleted" {
+            return Err(Fallback("courses#show wiki front_page deleted"));
+        }
+        if pgdb::course_has_master_course(pool, cid).await? {
+            return Err(Fallback("courses#show wiki master course"));
+        }
+        let perm_links = flag_enabled_on(
+            &req,
+            &shell,
+            ContextRef::Account(shell.site_admin),
+            "permanent_page_links",
+        )
+        .await?;
+        let block_ed = flag_enabled_on(&req, &shell, ContextRef::Course(cid), "block_editor").await?;
+        let block_content_ed =
+            flag_enabled_on(&req, &shell, ContextRef::Course(cid), "block_content_editor").await?;
+        if perm_links || block_ed || block_content_ed || wiki_body_needs_rewrite(pg.body.as_deref()) {
+            return Err(Fallback("courses#show wiki complex body/flags"));
+        }
+
+        let wscope = WikiScope {
+            users: vec![UserId(me)],
+            accounts: vec![
+                AccountId(shell.site_admin),
+                AccountId(shell.root.id),
+                AccountId(course.account_id),
+                AccountId(course.root_account_id),
+            ],
+            courses: vec![CourseId(cid)],
+            wikis: vec![wid],
+            wiki_pages: vec![pg.id],
+            ..Default::default()
+        };
+        let wfacts = load_wiki(pool, &wscope).await?;
+        let need = Need {
+            course: Some(cid),
+            users: pg.user_id.into_iter().collect(),
+            ..Need::default()
+        };
+        let srows = Rows::load(pool, &need, shell.root.id).await?;
+        let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
+
+        let (wiki_rights, page_rights, page_json_res): (
+            Vec<(&'static str, bool)>,
+            Vec<(&'static str, bool)>,
+            Result<Value, Fallback>,
+        ) = PolicyFlags::new(&req.ctx.app.flags)
+            .settle(&fenv, |fl| {
+                let p = Policy::new(&wfacts, fl, now);
+                let w = p.wiki(wid);
+                let wr: Vec<(&'static str, bool)> = WIKI_POLICY_RIGHTS
+                    .iter()
+                    .map(|&r| (r, p.grants(w, Some(UserId(me)), r)))
+                    .collect();
+                let wp = p.wiki_page(pg.id);
+                let pr: Vec<(&'static str, bool)> = PAGE_POLICY_RIGHTS
+                    .iter()
+                    .map(|&r| (r, p.grants(wp, Some(UserId(me)), r)))
+                    .collect();
+                let is_locked = p.wiki_page_locked_for(wp, Some(UserId(me)), true);
+                if is_locked {
+                    return (wr, pr, Err(Fallback("courses#show wiki locked front page")));
+                }
+                let eff_url = pg.url.as_deref().unwrap_or("");
+                let mut h = Map::new();
+                h.insert("url".into(), Value::String(eff_url.to_string()));
+                h.insert("title".into(), json!(pg.title));
+                h.insert("created_at".into(), Value::String(iso8601(pg.created_at)));
+                h.insert(
+                    "editing_roles".into(),
+                    Value::String(
+                        pg.editing_roles
+                            .as_deref()
+                            .unwrap_or("teachers")
+                            .to_string(),
+                    ),
+                );
+                h.insert("page_id".into(), json!(pg.id));
+                if let Some(uid) = pg.user_id {
+                    if srows.users.contains_key(&uid) {
+                        let view = View {
+                            p: &p,
+                            rows: &srows,
+                            viewer: Some(me),
+                            domain_root: shell.root.id,
+                            origin: &base_url,
+                        };
+                        match view.user_display_json(uid, Some(cid), &[]) {
+                            Ok(mut ud) => {
+                                if let Some(ref cdn) = cdn_origin {
+                                    let default_local =
+                                        format!("{base_url}/images/messages/avatar-50.png");
+                                    if ud.get("avatar_image_url").and_then(Value::as_str)
+                                        == Some(default_local.as_str())
+                                    {
+                                        ud.insert(
+                                            "avatar_image_url".into(),
+                                            Value::String(format!(
+                                                "{cdn}/images/messages/avatar-50.png"
+                                            )),
+                                        );
+                                    }
+                                }
+                                h.insert("last_edited_by".into(), Value::Object(ud));
+                            }
+                            Err(Unported(why)) => return (wr, pr, Err(Fallback(why))),
+                        }
+                    }
+                }
+                let published = pg.workflow_state == "active";
+                h.insert("published".into(), json!(published));
+                h.insert("hide_from_students".into(), json!(!published));
+                h.insert("front_page".into(), json!(true));
+                h.insert(
+                    "html_url".into(),
+                    Value::String(format!("{base_url}/courses/{cid}/pages/{eff_url}")),
+                );
+                h.insert("todo_date".into(), pg.todo_date.map(iso8601).map_or(Value::Null, Value::String));
+                h.insert("publish_at".into(), pg.publish_at.map(iso8601).map_or(Value::Null, Value::String));
+                h.insert("updated_at".into(), pg.revised_at.map(iso8601).map_or(Value::Null, Value::String));
+                h.insert("locked_for_user".into(), json!(false));
+                h.insert("body".into(), json!(pg.body));
+                (wr, pr, Ok(Value::Object(h)))
+            })
+            .await?;
+        let page_json = page_json_res?;
+        let latest_revision = pedb::wiki_page_max_version(pool, pg.id).await?;
+
+        insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+        insert_js_rights(&mut env, "PAGE_RIGHTS", &page_rights);
+        insert_js_wiki_data(
+            &mut env,
+            &WikiDataInputs {
+                course_id: cid,
+                course_name: &course_name,
+                default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
+                can_read_course: true,
+                course_home: true,
+                page: Some(WikiPageData {
+                    page_json,
+                    effective_url: pg.url.as_deref().unwrap_or(""),
+                    latest_revision,
+                }),
+            },
+        );
+    }
+
+    // Populate `load_modules` + Modules V2 or Classic Empty Modules ENV when `home_view == "modules"`
+    let mut classic_modules_html: Option<String> = None;
+    let mut classic_instui_header = false;
+    let mut classic_can_add_or_edit = false;
+    let mut classic_kb_nav: Option<String> = None;
+    if is_modules_home {
+        let course_env = pedb::course_env(pool, cid)
+            .await?
+            .ok_or(Fallback("courses#show modules course_env"))?;
+        let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
+        let account_ids: Vec<i64> = account_chain.iter().map(|a| a.id).collect();
+        if astore::course_has_grading_periods(pool, cid, Some(course.enrollment_term_id)).await? {
+            return Err(Fallback("courses#show modules grading_periods"));
+        }
+        let allow_web_export = account_inherited_bool(&account_chain, "enable_offline_web_export", false)
+            && course_inherited_bool(
+                course.settings.as_deref(),
+                &account_chain,
+                "enable_offline_web_export",
+                false,
+            )
+            && (is_student || can_read_as_admin);
+        if allow_web_export {
+            return Err(Fallback("courses#show modules web_zip_export"));
+        }
+        for &placement in MODULE_MENU_PLACEMENTS {
+            if !pedb::active_tools_with_placement(pool, "Course", cid, &account_ids, placement)
+                .await?
+                .is_empty()
+            {
+                return Err(Fallback("courses#show modules menu_tools"));
+            }
+        }
+        let rqd = account_inherited_bool(&account_chain, "restrict_quantitative_data", false)
+            || course_inherited_bool(
+                course.settings.as_deref(),
+                &account_chain,
+                "restrict_quantitative_data",
+                false,
+            );
+        if rqd {
+            return Err(Fallback("courses#show modules restrict_quantitative_data"));
+        }
+        if !can_read_as_admin && mdb::course_has_selective_release_overrides(pool, cid).await? {
+            return Err(Fallback("courses#show modules selective release"));
+        }
+        let modules = mdb::course_modules(pool, cid, can_read_as_admin).await?;
+        if is_modules_classic && !modules.is_empty() {
+            return Err(Fallback("courses#show non-empty classic modules"));
+        }
+        let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
+        if is_student && !modules.is_empty() {
+            let progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
+            let prog_mids: HashSet<i64> = progs.iter().filter_map(|p| p.context_module_id).collect();
+            if mod_ids.iter().any(|mid| !prog_mids.contains(mid)) {
+                return Err(Fallback("courses#show modules student progression"));
+            }
+        }
+        let mod_id_set: HashSet<i64> = mod_ids.iter().copied().collect();
+        let all_tags = mdb::course_context_module_tags(pool, cid, true).await?;
+        let visible_tags: Vec<_> = all_tags
+            .iter()
+            .filter(|t| {
+                t.context_module_id.is_some_and(|mid| mod_id_set.contains(&mid))
+                    && (can_read_as_admin || t.workflow_state == "active")
+            })
+            .collect();
+        let can_add = ctx.can("manage_course_content_add");
+        let can_edit = ctx.can("manage_course_content_edit");
+        let can_delete = ctx.can("manage_course_content_delete");
+        let can_view = can_add || can_edit || can_delete;
+        let can_view_grades = ctx.can("view_all_grades");
+        if can_view
+            && all_tags
+                .iter()
+                .any(|t| t.content_type.as_deref() == Some("Attachment"))
+        {
+            return Err(Fallback("courses#show modules attachment details"));
+        }
+        let module_file_details = if can_view { json!({}) } else { Value::Null };
+
+        let assign_to_tags =
+            account_inherited_bool(&account_chain, "allow_assign_to_differentiation_tags", false);
+        let can_manage_tags = (ctx.can("manage_tags_add")
+            || ctx.can("manage_tags_manage")
+            || ctx.can("manage_tags_delete"))
+            && assign_to_tags;
+        let peer_review_alloc = flag_enabled_on(
+            &req,
+            &shell,
+            ContextRef::Course(cid),
+            "peer_review_allocation_and_grading",
+        )
+        .await?;
+        let quizzes_next = flag_enabled_on(&req, &shell, ContextRef::Course(cid), "quizzes_next").await?;
+        if quizzes_next {
+            return Err(Fallback("courses#show modules quizzes_next"));
+        }
+        let new_sis_integrations = flag_enabled_on(
+            &req,
+            &shell,
+            ContextRef::Account(course.root_account_id),
+            "new_sis_integrations",
+        )
+        .await?;
+        let sis_syncing = account_inherited_bool(&account_chain, "sis_syncing", false);
+        let sis_due_date_flag =
+            account_inherited_bool(&account_chain, "sis_require_assignment_due_date", false);
+        let due_date_required = sis_syncing && sis_due_date_flag && new_sis_integrations;
+        let sis_default_grade_export =
+            account_inherited_bool(&account_chain, "sis_default_grade_export", false);
+        let default_post_to_sis = sis_default_grade_export && !due_date_required;
+        let post_to_sis = sis_syncing && new_sis_integrations;
+        let publish_final_grade = aedb::find_plugin_setting(pool, "grade_export")
+            .await
+            .map_err(|_| Fallback("grade_export plugin lookup"))?
+            .is_some_and(|r| !r.disabled.unwrap_or(false));
+        let discussion_checkpoints = flag_enabled_on(
+            &req,
+            &shell,
+            ContextRef::Course(cid),
+            "discussion_checkpoints",
+        )
+        .await?;
+        let usage_rights_required = course_inherited_bool(
+            course.settings.as_deref(),
+            &account_chain,
+            "usage_rights_required",
+            false,
+        );
+        let bp = pedb::course_blueprint_status(pool, cid).await?;
+        let is_master_course = matches!(bp, pedb::BlueprintStatus::Master);
+        let is_child_course = matches!(bp, pedb::BlueprintStatus::Child);
+        let hide_blueprint_lock_for_children = !is_student
+            && is_child_course
+            && flag_enabled_on(
+                &req,
+                &shell,
+                ContextRef::Account(course.account_id),
+                "modules_page_hide_blueprint_lock_icon_for_children",
+            )
+            .await?;
+        let feature_student_mod_sel = flag_enabled_on(
+            &req,
+            &shell,
+            ContextRef::Account(course.account_id),
+            "modules_student_module_selection",
+        )
+        .await?;
+        let feature_teacher_mod_sel = flag_enabled_on(
+            &req,
+            &shell,
+            ContextRef::Account(course.account_id),
+            "modules_teacher_module_selection",
+        )
+        .await?;
+        let seamless_ext_url = flag_enabled_on(
+            &req,
+            &shell,
+            ContextRef::Account(shell.site_admin),
+            "module_external_url_seamless_redirect",
+        )
+        .await?;
+        let module_perf_threshold: i64 = canvas_db::settings::get(pool, "module_perf_threshold")
+            .await?
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(100);
+        let module_perf_page_size: i64 = canvas_db::settings::get(pool, "module_perf_page_size")
+            .await?
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(10);
+        let tags_count = visible_tags.len() as i64;
+        let modules_are_paginated = tags_count > module_perf_threshold;
+        let page_size = if modules_are_paginated {
+            module_perf_page_size
+        } else {
+            module_perf_threshold
+        };
+
+        env.insert("course_id".into(), json!(cid));
+        env.insert("CONTEXT_IS_AVAILABLE".into(), json!(is_published));
+        env.insert("CONTEXT_URL_ROOT".into(), json!(format!("/courses/{cid}")));
+        env.insert(
+            "FILES_CONTEXTS".into(),
+            json!([{ "asset_string": format!("course_{cid}") }]),
+        );
+        env.insert("MODULE_FILE_DETAILS".into(), module_file_details);
+        env.insert(
+            "MODULE_FILE_PERMISSIONS".into(),
+            json!({
+                "usage_rights_required": usage_rights_required,
+                "manage_files_edit": ctx.can("manage_files_edit"),
+            }),
+        );
+        env.insert(
+            "ALLOW_ASSIGN_TO_DIFFERENTIATION_TAGS".into(),
+            json!(assign_to_tags),
+        );
+        env.insert(
+            "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
+            json!(can_manage_tags),
+        );
+        env.insert(
+            "PEER_REVIEW_ALLOCATION_AND_GRADING_ENABLED".into(),
+            json!(peer_review_alloc),
+        );
+        env.insert(
+            "MODULE_TOOLS".into(),
+            json!({
+                "module_index_menu": [],
+                "module_group_menu": [],
+                "module_menu": [],
+                "module_index_menu_modal": [],
+                "module_menu_modal": [],
+            }),
+        );
+        env.insert("DEFAULT_POST_TO_SIS".into(), json!(default_post_to_sis));
+        env.insert("PUBLISH_FINAL_GRADE".into(), json!(publish_final_grade));
+        env.insert("restrict_quantitative_data".into(), json!(false));
+        env.insert("NEW_QUIZZES_ENABLED".into(), json!(false));
+        env.insert("NEW_QUIZZES_BY_DEFAULT".into(), json!(false));
+        if is_master_course || is_child_course {
+            env.insert(
+                "MASTER_COURSE_SETTINGS".into(),
+                json!({
+                    "IS_MASTER_COURSE": is_master_course,
+                    "IS_CHILD_COURSE": is_child_course,
+                    "MASTER_COURSE_DATA_URL": format!(
+                        "{base_url}/courses/{cid}/modules/items/master_course_info"
+                    ),
+                }),
+            );
+        }
+        if hide_blueprint_lock_for_children {
+            env.insert("HIDE_BLUEPRINT_LOCK_ICON_FOR_CHILDREN".into(), json!(true));
+        }
+        let mut mod_features = Map::new();
+        if can_edit && (feature_student_mod_sel || feature_teacher_mod_sel) {
+            if feature_student_mod_sel {
+                mod_features.insert("STUDENT_MODULE_SELECTION".into(), json!(true));
+            }
+            if feature_teacher_mod_sel {
+                mod_features.insert("TEACHER_MODULE_SELECTION".into(), json!(true));
+            }
+        }
+        if seamless_ext_url {
+            mod_features.insert("SEAMLESS_EXTERNAL_URL_REDIRECT".into(), json!(true));
+        }
+        if is_modules_v2 {
+            mod_features.insert("PAGE_SIZE".into(), json!(page_size));
+            mod_features.insert("MODULES_ARE_PAGINATED".into(), json!(modules_are_paginated));
+        }
+        env.insert("MODULE_FEATURES".into(), Value::Object(mod_features));
+
+        let cs = Settings::parse(course.settings.as_deref());
+        let default_due_time = cs
+            .word("default_due_time")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| {
+                account_chain.iter().find_map(|a| {
+                    Settings::parse(a.settings.as_deref())
+                        .word("default_due_time")
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            });
+        if let Some(ddt) = default_due_time {
+            env.insert("DEFAULT_DUE_TIME".into(), json!(ddt));
+        }
+
+        let sections = pedb::active_course_sections(pool, cid).await?;
+        env.insert("HAS_GRADING_PERIODS".into(), json!(false));
+        env.insert("VALID_DATE_RANGE".into(), course_date_range_json(&course_env));
+        env.insert("POST_TO_SIS".into(), json!(post_to_sis));
+        env.insert("SECTION_LIST".into(), section_list_json(&sections, false));
+        env.insert(
+            "DUE_DATE_REQUIRED_FOR_ACCOUNT".into(),
+            json!(due_date_required),
+        );
+        env.insert(
+            "DISCUSSION_CHECKPOINTS_ENABLED".into(),
+            json!(discussion_checkpoints),
+        );
+
+        let can_read_or_manage_assignments = ctx.can("read")
+            || ctx.can("manage_assignments_add")
+            || ctx.can("manage_assignments_edit")
+            || ctx.can("manage_assignments_delete");
+        insert_conditional_release_js_env(
+            &mut env,
+            pool,
+            &course_env,
+            &account_chain,
+            true,
+            &ConditionalReleaseOpts {
+                include_active_rules: true,
+                can_read_or_manage_assignments,
+            },
+        )
+        .await?;
+
+        let large_roster_default =
+            account_inherited_bool(&account_chain, "large_course_rosters", false);
+        let large_roster = course_inherited_bool(
+            course.settings.as_deref(),
+            &account_chain,
+            "large_roster",
+            large_roster_default,
+        );
+        let allows_speed_grader = !large_roster;
+        let can_manage_speed_grader =
+            allows_speed_grader && (ctx.can("manage_grades") || can_view_grades);
+        if is_modules_v2 {
+            env.insert(
+                "CONTEXT_MODULES_HEADER_PROPS".into(),
+                json!({
+                    "title": "Modules",
+                    "viewProgress": {
+                        "label": "View Progress",
+                        "url": format!("/courses/{cid}/modules/progressions"),
+                        "visible": can_view_grades,
+                    },
+                    "publishMenu": {
+                        "courseId": cid,
+                        "runningProgressId": Value::Null,
+                        "disabled": modules.is_empty(),
+                        "visible": can_edit,
+                    },
+                    "addModule": {
+                        "label": "Add Module",
+                        "visible": can_add,
+                    },
+                    "moreMenu": {
+                        "label": "Modules Settings",
+                        "menuTools": {
+                            "items": [],
+                            "visible": false,
+                        },
+                        "exportCourseContent": {
+                            "label": "Export Course Content",
+                            "url": format!("{base_url}/courses/{cid}/start_offline_web_export"),
+                            "visible": false,
+                        },
+                    },
+                    "lastExport": {
+                        "label": "Last Export: ",
+                        "url": format!("{base_url}/courses/{cid}/offline_web_exports"),
+                        "date": Value::Null,
+                        "visible": false,
+                    },
+                }),
+            );
+            env.insert(
+                "MODULES_PERMISSIONS".into(),
+                json!({
+                    "canAdd": can_add,
+                    "canEdit": can_edit,
+                    "canDelete": can_delete,
+                    "canView": can_view,
+                    "canViewUnpublished": can_read_as_admin,
+                    "canDirectShare": ctx.can("direct_share"),
+                    "readAsAdmin": can_read_as_admin,
+                    "canManageSpeedGrader": can_manage_speed_grader,
+                }),
+            );
+            env.insert(
+                "MODULES_OBSERVER_INFO".into(),
+                json!({
+                    "isObserver": false,
+                    "observedStudent": Value::Null,
+                    "courseName": course_name,
+                }),
+            );
+        } else {
+            if cdb::course_active_module_batch_progress_id(pool, cid)
+                .await?
+                .is_some()
+            {
+                return Err(Fallback("courses#show modules batch progress"));
+            }
+            let modules_perf_flag = flag_enabled_on(
+                &req,
+                &shell,
+                ContextRef::Account(course.account_id),
+                "modules_perf",
+            )
+            .await?;
+            let modules_perf_active = modules_perf_flag && (0 > module_perf_threshold);
+            env.insert(
+                "CONTEXT_MODULE_ASSIGNMENT_INFO_URL".into(),
+                json!(format!("{base_url}/courses/{cid}/modules/items/assignment_info")),
+            );
+            env.insert(
+                "CONTEXT_MODULE_ESTIMATED_DURATION_INFO_URL".into(),
+                json!(format!("{base_url}/courses/{cid}/modules/items/estimated_duration_info")),
+            );
+            env.insert("COLLAPSED_MODULES".into(), json!([]));
+            env.insert("IS_STUDENT".into(), json!(is_student));
+            env.insert("COURSE_ID".into(), json!(cid));
+            env.insert("PUBLISH_MENU_PROGRESS_ID".into(), Value::Null);
+            env.insert("NO_MODULE_PROGRESSIONS".into(), json!(large_roster));
+            env.insert("FEATURE_MODULES_PERF".into(), json!(modules_perf_active));
+            env.insert("EXPANDED_MODULES".into(), json!([]));
+
+            let instui_header = shell.flag(Owner::SiteAdmin, "instui_header");
+            let additional_speedgrader_links = flag_enabled_on(
+                &req,
+                &shell,
+                ContextRef::Account(shell.site_admin),
+                "additional_speedgrader_links",
+            )
+            .await?;
+            let prefers_no_kb = flag_enabled_on(
+                &req,
+                &shell,
+                ContextRef::User(me),
+                "disable_keyboard_shortcuts",
+            )
+            .await?;
+            classic_instui_header = instui_header;
+            classic_can_add_or_edit = can_add || can_edit;
+            if !prefers_no_kb {
+                classic_kb_nav = Some(MODULES_KEYBOARD_NAV_HTML.to_string());
+            }
+
+            let (wiki_pages, folders, quizzes, asg_groups, asgs, discussions, default_new_tab) =
+                if classic_can_add_or_edit {
+                    let wp = cdb::course_dialog_wiki_pages(pool, cid).await?;
+                    let fl = cdb::course_dialog_folders(pool, cid).await?;
+                    let qz = cdb::course_dialog_quizzes(pool, cid).await?;
+                    let ag = cdb::course_dialog_assignment_groups(pool, cid).await?;
+                    let asg = cdb::course_dialog_assignments(pool, cid).await?;
+                    let dt = cdb::course_dialog_discussions(pool, cid).await?;
+                    let dnt = cdb::user_pref_bool(pool, me, "module_links_default_new_tab").await?;
+                    (wp, fl, qz, ag, asg, dt, dnt)
+                } else {
+                    (vec![], vec![], vec![], vec![], vec![], vec![], false)
+                };
+            let abs_ctx_url = format!("{base_url}/courses/{cid}");
+            let csrf_masked = canvas_core::csrf::mask(&req.ctx.csrf.token, [0u8; 32]);
+            classic_modules_html = Some(render_classic_empty_modules_html(&ClassicEmptyModulesArgs {
+                cid,
+                course_name: &course_name,
+                abs_ctx_url: &abs_ctx_url,
+                me,
+                is_student,
+                can_add,
+                can_edit,
+                can_delete,
+                can_view,
+                can_view_grades,
+                can_direct_share: ctx.can("direct_share"),
+                can_manage_speed_grader,
+                can_add_assignments: ctx.can("manage_assignments_add"),
+                instui_header,
+                additional_speedgrader_links,
+                peer_review_alloc,
+                feature_teacher_mod_sel,
+                modules_perf_active,
+                csrf_token: &csrf_masked,
+                default_new_tab,
+                wiki_pages: &wiki_pages,
+                folders: &folders,
+                quizzes: &quizzes,
+                asg_groups: &asg_groups,
+                asgs: &asgs,
+                discussions: &discussions,
+            }));
+        }
+    }
+
     // Log AssetUserAccess (`home:course_{cid}`)
     let _ = cdb::log_course_asset_access(
         pool,
@@ -380,47 +1122,61 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
     let show_welcome = !facts.has_user_active_enrollment;
 
     // Build `#content`
-    let mut content = format!(
-        "<h1 class='screenreader-only'>{}</h1>\n",
-        html_escape(display_name)
-    );
+    let mut content = if is_wiki_home {
+        String::new()
+    } else {
+        format!(
+            "<h1 class='screenreader-only'>{}</h1>\n",
+            html_escape(display_name)
+        )
+    };
     if course.show_announcements_on_home_page.unwrap_or(false) {
         content.push_str("<div id=\"announcements_on_home_page\"></div>\n");
     }
-    content.push_str("<div id=\"course_home_content\">\n<div id='announcementWrapper'>\n</div>\n");
-    if show_welcome {
-        let msg = if facts.has_user_future_enrollment {
-            "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile."
-        } else {
-            "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes."
-        };
-        content.push_str(&format!(
-            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        {msg}\n      <span>\n    </div>\n  </div>\n</div>\n"
-        ));
-    }
-    if show_cc_prefs {
-        content.push_str(
-            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Notifications.\n      </h4>\n      <span class=\"notification_message\">\n        Tell us how and when you would like to be notified of events in Canvas.\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">Notification Preferences</a>\n    </div>\n  </div>\n</div>\n",
-        );
-    }
-    let instui_nav = shell.flag(Owner::Root, "instui_nav");
-    let esc_short = html_escape(display_short);
-    if instui_nav {
-        content.push_str(&format!(
-            "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    Recent Activity in {esc_short}\n  </h1>\n</div>\n"
-        ));
+    if is_wiki_home {
+        content.push_str("<div id=\"course_home_content\">\n<div id=\"wiki_page_show\"></div>\n</div>\n<div id=\"wizard_box\"></div>");
+    } else if is_modules_v2 {
+        content.push_str("<div id=\"course_home_content\">\n</div>\n<div id=\"wizard_box\"></div>");
+    } else if let Some(cm_html) = classic_modules_html {
+        content.push_str("<div id=\"course_home_content\">\n");
+        content.push_str(&cm_html);
+        content.push_str("\n</div>\n<div id=\"wizard_box\"></div>");
     } else {
-        content.push_str(&format!(
-            "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity in {esc_short}\n    </h2>\n</div>\n"
-        ));
+        content.push_str("<div id=\"course_home_content\">\n<div id='announcementWrapper'>\n</div>\n");
+        if show_welcome {
+            let msg = if facts.has_user_future_enrollment {
+                "You've enrolled in one or more courses that have not started yet. Once\nthose courses are available, you will see information about them here\nand in the navigation on the left side. In the meantime, feel free to sign up for\nmore courses or set up your profile."
+            } else {
+                "You don't have any courses, so this page won't be very exciting for now.\nOnce you've created or signed up for courses, you'll start to see\nconversations from all of your classes."
+            };
+            content.push_str(&format!(
+                "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Welcome to Canvas!\n      </h4>\n      <span class=\"notification_message\">\n        {msg}\n      <span>\n    </div>\n  </div>\n</div>\n"
+            ));
+        }
+        if show_cc_prefs {
+            content.push_str(
+                "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Notifications.\n      </h4>\n      <span class=\"notification_message\">\n        Tell us how and when you would like to be notified of events in Canvas.\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">Notification Preferences</a>\n    </div>\n  </div>\n</div>\n",
+            );
+        }
+        let instui_nav = shell.flag(Owner::Root, "instui_nav");
+        let esc_short = html_escape(display_short);
+        if instui_nav {
+            content.push_str(&format!(
+                "<div class=\"page_header_container\">\n  <h1 class=\"page_header\">\n    Recent Activity in {esc_short}\n  </h1>\n</div>\n"
+            ));
+        } else {
+            content.push_str(&format!(
+                "<div class=\"page_header_container\">\n    <h2 class=\"recent-activity-header\">\n        Recent Activity in {esc_short}\n    </h2>\n</div>\n"
+            ));
+        }
+        content.push_str("<ul class=\"recent_activity unstyled_list\">\n</ul>\n");
+        if !show_welcome {
+            content.push_str(
+                "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n      </span>\n    </div>\n  </div>\n</div>\n",
+            );
+        }
+        content.push_str("</div>\n<div id=\"wizard_box\"></div>");
     }
-    content.push_str("<ul class=\"recent_activity unstyled_list\">\n</ul>\n");
-    if !show_welcome {
-        content.push_str(
-            "<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <div class=\"ic-notification__title no_recent_messages\">\n        No Recent Messages\n      </div>\n      <span class=\"notification_message\">\n      You don&#39;t have any messages to show in your stream yet.  Once you\nbegin participating in your courses you&#39;ll see this stream fill up\nwith messages from discussions, grading updates, private messages between\nyou and other users, etc.\n      </span>\n    </div>\n  </div>\n</div>\n",
-        );
-    }
-    content.push_str("</div>\n<div id=\"wizard_box\"></div>");
 
     // Build `#right-side` (`courses/_course_show_secondary` + `shared/_event_list`)
     let can_manage = ctx.can("manage");
@@ -559,20 +1315,61 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
     if enrollment_is_student {
         css_bundles.push("react_todo_sidebar");
     }
+    if is_wiki_home {
+        css_bundles.push("wiki_page");
+        css_bundles.push("tinymce");
+    } else if is_modules_v2 {
+        css_bundles.push("content_next");
+        css_bundles.push("context_modules2");
+        css_bundles.push("context_modules_v2");
+    } else if is_modules_classic {
+        css_bundles.push("content_next");
+        css_bundles.push("context_modules2");
+        css_bundles.push("react_files");
+        css_bundles.push("context_modules");
+        if classic_can_add_or_edit {
+            css_bundles.push("select_content_dialog");
+        }
+    }
     css_bundles.push("course_show");
     css_bundles.push("course_show_secondary");
     if show_course_wizard {
         css_bundles.push("course_wizard");
     }
 
-    let mut js_bundles = vec!["dashboard", "course", "course_show", "course_show_secondary"];
+    let mut js_bundles = if is_wiki_home {
+        vec!["wiki_page_show", "course", "course_show", "course_show_secondary"]
+    } else if is_modules_v2 {
+        vec!["context_modules_v2", "course", "course_show", "course_show_secondary"]
+    } else if is_modules_classic {
+        let mut jb = vec![
+            "context_modules",
+            "course",
+            "course_show",
+            "course_show_secondary",
+            "module_student_view_peer_reviews",
+            "module_dnd",
+        ];
+        if !classic_instui_header {
+            jb.push("context_modules_publish_menu");
+        }
+        jb.push("context_modules_publish_icon");
+        if classic_can_add_or_edit {
+            jb.push("select_content_dialog");
+        }
+        jb
+    } else {
+        vec!["dashboard", "course", "course_show", "course_show_secondary"]
+    };
     if show_course_wizard {
         js_bundles.push("course_wizard");
     }
     if course.show_announcements_on_home_page.unwrap_or(false) {
         js_bundles.push("announcements_on_home_page");
     }
-    js_bundles.push("past_global_alert");
+    if !is_non_feed {
+        js_bundles.push("past_global_alert");
+    }
 
     let student_view_button = ctx
         .can("use_student_view")
@@ -583,10 +1380,17 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
         js_bundles,
         css_bundles,
         env,
+        crumbs: if is_modules_home {
+            vec![Crumb::text("Modules")]
+        } else {
+            vec![]
+        },
         active_tab: Some("home"),
         content,
         right_side: Some(right),
         head_extra,
+        keyboard_navigation: classic_kb_nav,
+        padless: is_wiki_home,
         student_view_button,
         ..Page::default()
     });
@@ -602,9 +1406,15 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
         .map_err(|_| Fallback("courses#show body read"))?;
     let html = String::from_utf8(bytes.to_vec())
         .map_err(|_| Fallback("courses#show body utf8"))?;
-    let needle = "<li aria-current=\"page\"><a href=\"";
-    let repl = format!("<li aria-current=\"page\" id=\"crumb_course_{cid}\"><a href=\"");
-    let html = html.replacen(needle, &repl, 1);
+    let html = if is_modules_home {
+        let needle = format!("<li><a href=\"{crumb_href}\"");
+        let repl = format!("<li id=\"crumb_course_{cid}\"><a href=\"{crumb_href}\"");
+        html.replacen(&needle, &repl, 1)
+    } else {
+        let needle = "<li aria-current=\"page\"><a href=\"";
+        let repl = format!("<li aria-current=\"page\" id=\"crumb_course_{cid}\"><a href=\"");
+        html.replacen(needle, &repl, 1)
+    };
     let mut parts = parts;
     parts.headers.remove(axum::http::header::CONTENT_LENGTH);
     Ok(Response::from_parts(parts, axum::body::Body::from(html)))
@@ -653,21 +1463,92 @@ fn readable_role_name(e: &cdb::CourseIndexEnrollmentRow) -> String {
     }
 }
 
-fn sortable_th(table: &str, col: &str, label: &str, css: &str) -> String {
-    let aria = format!("{label} column, sorted none, click to sort");
-    let icon = if col == "published" {
-        "icon-mini-arrow-up"
+fn sortable_th(
+    table: &str,
+    col: &str,
+    label: &str,
+    css: &str,
+    params: &crate::api::Params,
+) -> String {
+    let sort_param = format!("{table}_sort");
+    let order_param = format!("{table}_order");
+    let current_sort = params.get(&sort_param);
+    let current_order = params.get(&order_param);
+    let sort_ord = if current_sort == Some(col) {
+        current_order
+    } else {
+        None
+    };
+    let aria_sort = match sort_ord {
+        Some("asc") => Some("ascending"),
+        Some("desc") => Some("descending"),
+        _ => None,
+    };
+    let aria = format!(
+        "{label} column, sorted {}, click to sort",
+        aria_sort.unwrap_or("none")
+    );
+    let next_order = if current_sort == Some(col) {
+        if current_order == Some("desc") {
+            "asc"
+        } else {
+            "desc"
+        }
+    } else {
+        "asc"
+    };
+    let icon = if current_sort == Some(col) || (col == "published" && current_sort.is_none()) {
+        if current_order == Some("desc") {
+            "icon-mini-arrow-down"
+        } else {
+            "icon-mini-arrow-up"
+        }
     } else {
         "icon-mini-arrow-double"
     };
+    let icon_cls = if current_sort == Some(col) {
+        format!("course-list-sort-icon sorted {icon}")
+    } else {
+        format!("course-list-sort-icon {icon}")
+    };
+    let mut qp: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    for k in ["cc_sort", "cc_order", "pc_sort", "pc_order", "fc_sort", "fc_order"] {
+        if let Some(v) = params.get(k) {
+            qp.insert(k.to_string(), v.to_string());
+        }
+    }
+    qp.insert(sort_param, col.to_string());
+    qp.insert(order_param, next_order.to_string());
+    qp.insert("focus".to_string(), table.to_string());
+    let qs = qp
+        .into_iter()
+        .map(|(k, v)| format!("{k}={}", html_escape(&v)))
+        .collect::<Vec<_>>()
+        .join("&amp;");
+    let aria_attr = aria_sort
+        .map(|a| format!(" aria-sort=\"{a}\""))
+        .unwrap_or_default();
     format!(
-        "<th scope=\"col\" class=\"{css}\"><a id=\"{table}_{col}\" aria-label=\"{aria}\" href=\"/courses?{table}_order=asc&amp;{table}_sort={col}&amp;focus={table}\">{label} <i class=\"course-list-sort-icon {icon}\"></i></a></th>"
+        "<th scope=\"col\" class=\"{css}\"{aria_attr}><a id=\"{table}_{col}\" aria-label=\"{aria}\" href=\"/courses?{qs}\">{label} <i class=\"{icon_cls}\"></i></a></th>"
     )
 }
 
 async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
-    if req.fullpath.contains('?') {
-        return Err(Fallback("courses#index sort query params"));
+    if let Some((_, qs)) = req.fullpath.split_once('?') {
+        for pair in qs.split('&').filter(|s| !s.is_empty()) {
+            let key = pair.split('=').next().unwrap_or("");
+            if !matches!(
+                key,
+                "cc_sort" | "cc_order" | "pc_sort" | "pc_order" | "fc_sort" | "fc_order" | "focus"
+            ) {
+                return Err(Fallback("courses#index sort query params"));
+            }
+        }
+    }
+    for k in ["cc_sort", "pc_sort", "fc_sort"] {
+        if req.params.get(k) == Some("accessibility") {
+            return Err(Fallback("courses#index sort accessibility"));
+        }
     }
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
@@ -753,20 +1634,62 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
             _ => current.push(e),
         }
     }
-    let sort_bucket = |rows: &mut Vec<&cdb::CourseIndexEnrollmentRow>, is_past: bool| {
-        rows.sort_by(|a, b| {
-            let a_pub = if a.course_workflow_state == "available" { 0 } else { 1 };
-            let b_pub = if b.course_workflow_state == "available" { 0 } else { 1 };
-            let a_act = if is_past { 0 } else if a.workflow_state == "active" { 1 } else { 0 };
-            let b_act = if is_past { 0 } else if b.workflow_state == "active" { 1 } else { 0 };
-            let a_name = a.course_name.as_deref().unwrap_or("").to_lowercase();
-            let b_name = b.course_name.as_deref().unwrap_or("").to_lowercase();
-            (a_pub, a_act, a_name, a.course_id).cmp(&(b_pub, b_act, b_name, b.course_id))
-        });
+    let sort_bucket = |rows: &mut Vec<&cdb::CourseIndexEnrollmentRow>, prefix: &str, is_past: bool| {
+        let sort_col = req.params.get(&format!("{prefix}_sort"));
+        let sort_ord = req.params.get(&format!("{prefix}_order"));
+        match sort_col {
+            Some("favorite") => {
+                rows.sort_by_key(|e| if fav_ids.contains(&e.course_id) { 0 } else { 1 });
+            }
+            Some("course") => {
+                rows.sort_by(|a, b| {
+                    a.course_name
+                        .as_deref()
+                        .unwrap_or("")
+                        .cmp(b.course_name.as_deref().unwrap_or(""))
+                });
+            }
+            Some("nickname") => {
+                rows.sort_by(|a, b| {
+                    let an = nicknames.get(&a.course_id.to_string()).map(String::as_str);
+                    let bn = nicknames.get(&b.course_id.to_string()).map(String::as_str);
+                    (an.is_none(), an.unwrap_or("")).cmp(&(bn.is_none(), bn.unwrap_or("")))
+                });
+            }
+            Some("term") => {
+                rows.sort_by(|a, b| {
+                    (
+                        a.is_default_term,
+                        a.term_name.as_deref().unwrap_or(""),
+                    )
+                        .cmp(&(
+                            b.is_default_term,
+                            b.term_name.as_deref().unwrap_or(""),
+                        ))
+                });
+            }
+            Some("enrolled_as") => {
+                rows.sort_by(|a, b| readable_role_name(a).cmp(&readable_role_name(b)));
+            }
+            _ => {
+                rows.sort_by(|a, b| {
+                    let a_pub = if a.course_workflow_state == "available" { 0 } else { 1 };
+                    let b_pub = if b.course_workflow_state == "available" { 0 } else { 1 };
+                    let a_act = if is_past { 0 } else if a.workflow_state == "active" { 1 } else { 0 };
+                    let b_act = if is_past { 0 } else if b.workflow_state == "active" { 1 } else { 0 };
+                    let a_name = a.course_name.as_deref().unwrap_or("").to_lowercase();
+                    let b_name = b.course_name.as_deref().unwrap_or("").to_lowercase();
+                    (a_pub, a_act, a_name, a.course_id).cmp(&(b_pub, b_act, b_name, b.course_id))
+                });
+            }
+        }
+        if sort_ord == Some("desc") {
+            rows.reverse();
+        }
     };
-    sort_bucket(&mut current, false);
-    sort_bucket(&mut past, true);
-    sort_bucket(&mut future, false);
+    sort_bucket(&mut current, "cc", false);
+    sort_bucket(&mut past, "pc", true);
+    sort_bucket(&mut future, "fc", false);
 
     let base_url = req.base_url();
     let render_rows = |rows: &[&cdb::CourseIndexEnrollmentRow], is_current: bool, is_past: bool, show_star: bool| -> String {
@@ -878,13 +1801,13 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
             "<div class=\"table-overflow-container\">\n<table id=\"{id}\" class=\"ic-Table ic-Table--bordered course-list-table\">\n<thead><tr>"
         );
         if show_star {
-            t.push_str(&sortable_th(prefix, "favorite", "Favorite", "course-list-star-column course-list-column-header course-list-no-left-border"));
+            t.push_str(&sortable_th(prefix, "favorite", "Favorite", "course-list-star-column course-list-column-header course-list-no-left-border", &req.params));
         }
-        t.push_str(&sortable_th(prefix, "course", "Course", "course-list-course-title-column course-list-column-header course-list-no-left-border"));
-        t.push_str(&sortable_th(prefix, "nickname", "Nickname", "course-list-nickname-column course-list-column-header course-list-no-left-border"));
-        t.push_str(&sortable_th(prefix, "term", "Term", "course-list-term-column course-list-column-header course-list-no-left-border"));
-        t.push_str(&sortable_th(prefix, "enrolled_as", "Enrolled as", "course-list-enrolled-as-column course-list-column-header course-list-no-left-border"));
-        t.push_str(&sortable_th(prefix, "published", "Published", "course-list-published-column course-list-column-header course-list-no-left-border"));
+        t.push_str(&sortable_th(prefix, "course", "Course", "course-list-course-title-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "nickname", "Nickname", "course-list-nickname-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "term", "Term", "course-list-term-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "enrolled_as", "Enrolled as", "course-list-enrolled-as-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "published", "Published", "course-list-published-column course-list-column-header course-list-no-left-border", &req.params));
         t.push_str("</tr></thead>\n<tbody>\n");
         t.push_str(&render_rows(rows, is_current, is_past, show_star));
         t.push_str("</tbody></table></div>\n");
@@ -1101,4 +2024,363 @@ async fn course_user_services_page(req: Req, raw_course: String) -> Result<Respo
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+
+// ============================================================================
+// Classic empty-modules home view HTML renderer (`_content_next.html.erb`, @modules = [])
+// ============================================================================
+
+#[allow(dead_code)]
+struct ClassicEmptyModulesArgs<'a> {
+    cid: i64,
+    course_name: &'a str,
+    abs_ctx_url: &'a str,
+    me: i64,
+    is_student: bool,
+    can_add: bool,
+    can_edit: bool,
+    can_delete: bool,
+    can_view: bool,
+    can_view_grades: bool,
+    can_direct_share: bool,
+    can_manage_speed_grader: bool,
+    can_add_assignments: bool,
+    instui_header: bool,
+    additional_speedgrader_links: bool,
+    peer_review_alloc: bool,
+    feature_teacher_mod_sel: bool,
+    modules_perf_active: bool,
+    csrf_token: &'a str,
+    default_new_tab: bool,
+    wiki_pages: &'a [(i64, String)],
+    folders: &'a [(i64, String, Option<i64>)],
+    quizzes: &'a [(i64, String, String)],
+    asg_groups: &'a [(i64, String)],
+    asgs: &'a [(i64, String, i64)],
+    discussions: &'a [(i64, String)],
+}
+
+#[allow(dead_code)]
+const MODULES_KEYBOARD_NAV_HTML: &str = r#"<ul class="navigation_list" tabindex="-1">
+<li><span class="keycode">Up</span><span class="colon">:</span><span class="description">Previous Module/Item</span></li>
+<li><span class="keycode">Down</span><span class="colon">:</span><span class="description">Next Module/Item</span></li>
+<li><span class="keycode">Space</span><span class="colon">:</span><span class="description">Move Module/Item</span></li>
+<li><span class="keycode">j</span><span class="colon">:</span><span class="description">Previous Module/Item</span></li>
+<li><span class="keycode">k</span><span class="colon">:</span><span class="description">Next Module/Item</span></li>
+<li><span class="keycode">e</span><span class="colon">:</span><span class="description">Edit Module/Item</span></li>
+<li><span class="keycode">d</span><span class="colon">:</span><span class="description">Delete Current Module/Item</span></li>
+<li><span class="keycode">i</span><span class="colon">:</span><span class="description">Increase Indent</span></li>
+<li><span class="keycode">o</span><span class="colon">:</span><span class="description">Decrease Indent</span></li>
+<li><span class="keycode">n</span><span class="colon">:</span><span class="description">New Module</span></li>
+</ul>"#;
+
+#[allow(dead_code)]
+fn render_classic_empty_modules_html(a: &ClassicEmptyModulesArgs<'_>) -> String {
+    let mut html = String::with_capacity(12_288);
+    let cid = a.cid;
+    let abs_ctx_url = a.abs_ctx_url;
+
+    if a.can_edit {
+        html.push_str(
+            r##"<div tabindex="0" class="drag_and_drop_warning screenreader-only">Warning: For improved accessibility in reordering Modules (or Module items), please use the Move To Dialog option found in the menu.</div>"##,
+        );
+    }
+
+    if a.instui_header {
+        let header_props = json!({
+            "title": "Modules",
+            "viewProgress": {
+                "label": "View Progress",
+                "url": format!("/courses/{cid}/modules/progressions"),
+                "visible": a.can_view_grades,
+            },
+            "publishMenu": {
+                "courseId": cid,
+                "runningProgressId": Value::Null,
+                "disabled": true,
+                "visible": a.can_edit,
+            },
+            "addModule": {
+                "label": "Add Module",
+                "visible": a.can_add,
+            },
+            "moreMenu": {
+                "label": "Modules Settings",
+                "menuTools": { "items": [], "visible": false },
+                "exportCourseContent": {
+                    "label": "Export Course Content",
+                    "url": format!("{abs_ctx_url}/start_offline_web_export"),
+                    "visible": false,
+                },
+            },
+            "lastExport": {
+                "label": "Last Export: ",
+                "url": format!("{abs_ctx_url}/offline_web_exports"),
+                "date": Value::Null,
+                "visible": false,
+            },
+        });
+        let props_json = serde_json::to_string(&header_props).unwrap_or_else(|_| "{}".into());
+        html.push_str(&format!(
+            "<div id=\"context-modules-header-root\" data-props='{}'></div>\n",
+            props_json.replace('\'', "&#39;")
+        ));
+    } else {
+        html.push_str(&format!(
+            r##"<div class="screenreader-only">{}</div><h2 class="context-modules-title screenreader-only">Course Modules</h2>"##,
+            html_escape(a.course_name)
+        ));
+        html.push_str(r##"<div class="header-bar"><div class="header-bar-right header-bar__module-layout"><div class="header-bar-right__buttons">"##);
+        html.push_str(&format!(
+            r##"<button class="btn" id="expand_collapse_all" aria-expanded="false" data-expand="false" data-url="{abs_ctx_url}/collapse_all_modules" aria-label="Collapse All Modules">Collapse All</button>"##
+        ));
+        if a.can_view_grades {
+            html.push_str(&format!(
+                r##"<a class="btn module_progressions_link" href="/courses/{cid}/modules/progressions">View Progress</a>"##
+            ));
+        }
+        if a.can_edit {
+            html.push_str(&format!(
+                r##"<div id="context-modules-publish-menu" data-course-id="{cid}" data-progress-id="" style="display: inline-block;" data-disabled="true"></div>"##
+            ));
+        }
+        if a.can_add {
+            html.push_str(
+                r##"<button class="btn btn-primary add_module_link"><i class="icon-plus" role="presentation"></i><span class="screenreader-only">Add</span> Module</button>"##,
+            );
+        }
+        html.push_str("</div></div></div>\n");
+    }
+
+    html.push_str(
+        r##"<div id="external-tool-mount-point"></div><div id="direct-share-mount-point"></div><div id="differentiated-modules-mount-point"></div><div id="vdd_tooltip_mount"></div>"##,
+    );
+    html.push_str(r##"<div class="item-group-container" id="context_modules_sortable_container"><div class="module-selector-container">"##);
+    if a.can_edit && a.feature_teacher_mod_sel {
+        html.push_str(
+            r##"<div class="module-selector" id="teacher_module_view_selection"><label for="show_teacher_only_module_id">Teachers View</label><select id="show_teacher_only_module_id" class="module-select" aria-describedby="show_teacher_only_module_id_description"><option value="0" selected=selected>All Modules</option></select><span class="description" id="show_teacher_only_module_id_description">Selected module will be visible to teachers</span></div>"##,
+        );
+    }
+    html.push_str("</div>");
+
+    html.push_str(r##"<div id="no_context_modules_message" style="display:none;">"##);
+    if a.can_add {
+        html.push_str(r##"<div id="modules_homepage_user_create"></div>"##);
+    } else {
+        html.push_str("<p>No modules have been defined for this course.</p>");
+    }
+    html.push_str("</div>");
+    html.push_str(&format!(
+        r##"<div id="context_modules" aria-label="Course Modules" class="ig-list {}"></div></div>"##,
+        if a.can_add || a.can_edit { "editable" } else { "" }
+    ));
+
+    // Blank context_module_next template
+    html.push_str(&format!(
+        r##"<div class="item-group-condensed context_module {} " aria-label="" data-workflow-state="{{{{ workflow_state }}}}" data-module-url="{abs_ctx_url}/modules/{{{{ id }}}}" data-module-id="{{{{ id }}}}" id="context_module_blank" style="display: none;"><a id="module_"></a><div class="ig-header header" id=""><span class="sortable-handle reorder_module_link" title="Drag to reorder modules" style="display: none;"><i aria-hidden="true" class="icon-drag-handle"></i></span><h2 class='screenreader-only'>&nbsp;</h2><span role="button" tabindex="0" href="{abs_ctx_url}/modules/{{{{ id }}}}/collapse" class="ig-header-title collapse_module_link ellipsis" aria-controls="context_module_content_" aria-expanded="true" aria-label="&nbsp; toggle module visibility" title="&nbsp;"><i class="icon-mini-arrow-down"></i><span class="name">&nbsp;</span></span><span role="button" tabindex="0" href="{abs_ctx_url}/modules/{{{{ id }}}}/collapse" class="ig-header-title expand_module_link ellipsis" aria-controls="context_module_content_" aria-expanded="false" aria-label="&nbsp; toggle module visibility" title="&nbsp;"><i class="icon-mini-arrow-right"></i><span class="name ellipsis">&nbsp;</span></span><div class="prerequisites"><div class="prerequisites_message" title='Prerequisites: ' style="display: none;">Prerequisites: </div></div><div class="module_header_items"><div class="ig-header-admin"><div class="requirements_message" data-requirement-type=""></div>"##,
+        if a.can_add { "editable_context_module" } else { "" }
+    ));
+    if a.can_edit {
+        html.push_str(r##"<div data-course-id="" data-module-id="" data-published="false" class="module-publish-icon"></div>"##);
+    }
+    if a.can_add {
+        html.push_str(&format!(
+            r##"<button aria-label="Add Content to module" rel="{abs_ctx_url}/modules/{{{{ id }}}}/items" class="add_module_item_link Button--icon-action"><i class="icon-plus"></i><span class="screenreader-only">Add Content to module</span></button>"##
+        ));
+    }
+    if a.can_view || a.can_direct_share {
+        html.push_str(r##"<button class="Button--icon-action al-trigger" aria-label="Manage module" aria-haspopup="false"><i class="icon-more" aria-hidden="true"></i></button><ul class="al-options">"##);
+        if a.can_edit {
+            html.push_str(&format!(
+                r##"<li role="presentation"><a href="{abs_ctx_url}/modules/{{{{ id }}}}" class="icon-edit edit_module_link" title="Edit">Edit</a></li><li role="presentation" class="move-contents-container" style="display:none;"><a href="#{{{{ id }}}}" class="move_module_contents_link icon-move-down" title="Move module contents">Move Contents...</a></li><li role="presentation"><a href="#{{{{ id }}}}" class="move_module_link icon-updown" title="Move this module">Move Module...</a></li><li role="presentation"><a href="#{{{{ id }}}}" class="assign_module_link icon-permissions" title="Assign this module">Assign To...</a></li>"##
+            ));
+        }
+        if a.can_delete {
+            html.push_str(&format!(
+                r##"<li role="presentation"><a href="{abs_ctx_url}/modules/{{{{ id }}}}" class="delete_module_link icon-trash" title="Delete this module">Delete</a></li>"##
+            ));
+        }
+        if a.can_add {
+            html.push_str(&format!(
+                r##"<li role="presentation" class="duplicate_module_menu_item"><a href="/api/v1{abs_ctx_url}/modules/{{{{ id }}}}/duplicate" class="duplicate_module_link icon-copy-course" aria-label="Duplicate module" title="Duplicate this module">Duplicate</a></li>"##
+            ));
+        }
+        if a.can_direct_share {
+            html.push_str(r##"<li role="presentation"><a href="#" class="module_send_to icon-user" aria-label="Send this module to another user..." title="Send this module to another user...">Send To...</a></li><li role="presentation"><a href="#" class="module_copy_to icon-duplicate" aria-label="Copy this module to a course..." title="Copy this module to a course...">Copy To...</a></li>"##);
+        }
+        html.push_str("</ul>");
+    }
+    html.push_str(r##"<span style="display: none;"><span class="name"></span><span class="id"></span><span class="publish_final_grade">&nbsp;</span><span class="require_sequential_progress"></span></span></div>"##);
+    if a.can_edit {
+        html.push_str(r##"<div class="view_assign"></div>"##);
+    }
+    html.push_str(r##"</div></div><div class="content" id="context_module_content_">"##);
+    if !a.modules_perf_active {
+        html.push_str(&format!(
+            r##"<ul class="ig-list items context_module_items {}"></ul>"##,
+            if a.can_view { "manageable" } else { "" }
+        ));
+    }
+    html.push_str(r##"<div class='module_dnd' data-context-module-id=""></div><div class="footer"><div class="progression_container"><a href="#" class="progression_details_link" title="See Student Progress for this Module" style="display: none;"><span class="progression_started"><span class="progression_started_count">0</span> In Progress</span> <span class="progression_complete"><span class="progression_complete_count">0</span> Complete</span></a><div class="unlock_details" style="display: none;"><div class="unlock_at" style="display: none;">&nbsp;</div>Will unlock <span class="displayed_unlock_at">&nbsp;</span></div></div></div></div></div>"##);
+
+    // Blank module_item_next template
+    html.push_str(&format!(
+        r##"<li id="context_module_item_blank" style="display: none;" class="context_module_item{} indent_0 _requirement"><div class="ig-row  {} no-estimated-duration"><div aria-hidden="true" class="ig-handle"><span class="draggable-handle move_item_link" title="Drag to reorder or move item to another module"><i class="icon-drag-handle" aria-hidden="true"></i></span></div><span class="type_icon" title="" role="none"><span class="screenreader-only"></span><span class="ig-type-icon" aria-hidden="true"><i class="icon-document"></i><i class="icon-paperclip"></i><i class="icon-discussion"></i><i class="icon-assignment"></i><i class="icon-quiz"></i><i class="icon-quiz icon-Solid"></i><i class="icon-link"></i><img id="mc_icon" src="/images/icons/mc-assignment-unpub-v2.svg" alt="Mastery Connect" style="display: none; width: 1rem; height: 1rem;"/></span></span><div class="ig-info"><div class="module-item-title"><span class="item_name"><a title="" class="ig-title title item_link" href="{abs_ctx_url}/modules/items/{{{{ id }}}}" aria-describedby="module-item-{{{{ id }}}}-details"></a><span title="" class="title locked_title"></span><span class="points_possible" style="display: none;">&nbsp;</span><span class="requirement" style="display: none;">&nbsp;</span><span class="completion_requirement" style="display: none;">&nbsp;</span><span class="position" style="display: none;"></span><span class="url" style="display: none;"></span><span class="new_tab" style="display: none;">{}</span><span class="estimated_duration_minutes" style="display: none;"></span><span class="can_set_estimated_duration" style="display: none;"></span></span></div><div class="module_item_icons nobr"><span class="criterion "><span class="min_score" style="display: none;">&nbsp;</span><span class="min_percentage" style="display: none;">&nbsp;</span><span class="criterion_type" style="display: none;">&nbsp;</span></span><span class="type" style="display: none;">&nbsp;</span><span class="id" style="display: none;">&nbsp;</span><span class="graded" style="display: none;">0</span></div><div id="module-item-{{{{ id }}}}-details" class="ig-details"><div id="module-item-{{{{ id }}}}-due-date" class="due_date_display ig-details__item"></div>"##,
+        if a.is_student { " student-view" } else { "" },
+        if a.is_student { "student-view" } else { "" },
+        if a.can_view { "0" } else { "" },
+    ));
+    if !a.is_student {
+        html.push_str(r##"<div id="module-item-{{ id }}-points" class="points_possible_display ig-details__item"></div>"##);
+        if a.peer_review_alloc {
+            html.push_str(r##"<div class="peer-review-info-container" id="module_teacher_peer_review_info_{{ content_id }}_{{ context_module_id }}" style="display: none;"></div>"##);
+        }
+    }
+    html.push_str(r##"<div id="module-item-{{ id }}-requirement" class="requirement-description ig-details__item"><span class="completion_requirement"><span class="requirement_type min_score_requirement"><span class="unfulfilled">Score at least <span class="min_score">&nbsp;</span><span class="screenreader-only">Must score at least <span class="min_score">&nbsp;</span> to complete this module item</span></span><span class="fulfilled">Scored at least <span class="min_score">&nbsp;</span><span class="screenreader-only">Module item has been completed by scoring at least <span class="min_score">&nbsp;</span></span></span></span><span class="requirement_type min_percentage_requirement"><span class="unfulfilled">Score at least <span class="min_percentage">&nbsp;</span>%<span class="screenreader-only">Must score at least <span class="min_percentage">&nbsp;</span>% to complete this module item</span></span><span class="fulfilled">Scored at least <span class="min_percentage">&nbsp;</span>%<span class="screenreader-only">Module item has been completed by scoring at least <span class="min_percentage">&nbsp;</span>%</span></span></span><span class="requirement_type must_view_requirement"><span class="unfulfilled">View<span class="screenreader-only">Must view in order to complete this module item</span></span><span class="fulfilled">Viewed<span class="screenreader-only">Module item has been viewed and is complete</span></span></span><span class="requirement_type must_mark_done_requirement"><span class="unfulfilled">Mark done<span class="screenreader-only">Must mark this module item done in order to complete</span></span><span class="fulfilled">Marked done<span class="screenreader-only">Module item marked as done and is complete</span></span></span><span class="requirement_type must_contribute_requirement"><span class="unfulfilled">Contribute<span class="screenreader-only">Must contribute to this module item to complete it</span></span><span class="fulfilled">Contributed<span class="screenreader-only">Contributed to this module item and is complete</span></span></span><span class="requirement_type must_submit_requirement"><span class="unfulfilled">Submit<span class="screenreader-only">Must submit this module item to complete it</span></span><span class="fulfilled">Submitted<span class="screenreader-only">Module item submitted and is complete</span></span></span></span></div><div class="estimated_duration_display ig-details__item"></div><div class="mc_objectives ig-details__item"></div></div></div>"##);
+    if !a.can_view {
+        html.push_str(r##"<div class="module-item-status-icon"></div>"##);
+    }
+    html.push_str(r##"<div class="ig-admin"><span data-module-item-id="" data-module-type="" data-content-id="" class="lock-icon"></span><span data-module-item-name="" data-module-type="" data-content-id="" data-id="" data-course-id="" data-module-id="" data-module-item-id="" data-assignment-id="" data-is-cyoeable="" data-published="" data-publishable="true" data-unpublishable="true" data-publish-at="" data-publish-title="" title="" data-tooltip class="publish-icon unpublished"><i class="icon-unpublished"></i></span><div class="inline-block cog-menu-container"><a class="al-trigger al-trigger-gray" role="button" tabindex="0"><i class="icon-more" aria-hidden="true"></i><span class="screenreader-only">Manage item</span></a><ul class="al-options">"##);
+    if a.additional_speedgrader_links {
+        html.push_str(&format!(
+            r##"<li role="presentation"><a href="{abs_ctx_url}/modules/items/{{{{ id }}}}" class="edit_item_link edit_link" title="Edit item details"><i class='icon-edit'></i> Edit</a></li>"##
+        ));
+        if a.can_manage_speed_grader {
+            html.push_str(&format!(
+                r##"<li id="speed-grader-container-blank" role='presentation' class="speed-grader-link-container hidden"><a href="{abs_ctx_url}/gradebook/speed_grader?assignment_id={{{{ assignment_id }}}}" target="_blank" rel="noopener" title="SpeedGrader"><i class='icon-speed-grader'></i> SpeedGrader</a></li>"##
+            ));
+        }
+        html.push_str(&format!(
+            r##"<li class="assign-to-option hidden" role="presentation"><a class="module-item-assign-to-link" href="#{{{{ id }}}}" title="Assign this module"><span class="assign-to-link-resources" translate="no" data-item-id="" data-item-name="" data-item-type="" data-item-context-id="" data-item-content-id="" data-item-has-assignment="" data-item-has-assignment-checkpoint=""></span><i class='icon-permissions'></i> Assign To...</a></li><li class="dupe-option" role="presentation"><a href="/api/v1{abs_ctx_url}/modules/items/{{{{ id }}}}/duplicate" class="duplicate_item_link" title="Duplicate Item"><i class='icon-copy-course'></i> Duplicate</a></li><li role="presentation"><a href="#{{{{ id }}}}" aria-label="Move this item" class="move_module_item_link" title="Move this item"><i class='icon-updown'></i> Move to...</a></li><li role="presentation"><a href="{abs_ctx_url}/modules/items/{{{{ id }}}}" class="outdent_item_link" title="Decrease indent"><i class='icon-arrow-left'></i> Decrease indent</a></li><li role="presentation"><a href="{abs_ctx_url}/modules/items/{{{{ id }}}}" class="indent_item_link" title="Increase indent"><i class='icon-arrow-right'></i> Increase indent</a></li>"##
+        ));
+        if a.can_direct_share {
+            html.push_str(r##"<li role="presentation"><a href="#" class="module_item_send_to" data-content-id="" data-content-type="" title="Send this module item to another user..." aria-label="Send this module item to another user..."><i class='icon-user'></i> Send To...</a></li><li role="presentation"><a href="#" class="module_item_copy_to" data-select-id="" data-select-class="" title="Copy this module item to a course..." aria-label="Copy this module item to a course..."><i class='icon-duplicate'></i> Copy To...</a></li>"##);
+        }
+        html.push_str(&format!(
+            r##"<li role="presentation"><a href="{abs_ctx_url}/modules/items/{{{{ id }}}}" class="delete_item_link delete_link" title="Remove this item from the module"><i class="icon-trash"></i> Remove</a></li>"##
+        ));
+    } else {
+        html.push_str(&format!(
+            r##"<li role="presentation"><a href="{abs_ctx_url}/modules/items/{{{{ id }}}}" class="edit_item_link edit_link" title="Edit item details"><i class='icon-edit'></i> Edit</a></li><li role="presentation"><a href="#{{{{ id }}}}" aria-label="Move this item" class="move_module_item_link icon-updown" title="Move this item">Move to...</a></li><li role="presentation"><a href="{abs_ctx_url}/modules/items/{{{{ id }}}}" class="outdent_item_link" title="Decrease indent"><i class='icon-arrow-left'></i> Decrease indent</a></li><li role="presentation"><a href="{abs_ctx_url}/modules/items/{{{{ id }}}}" class="indent_item_link" title="Increase indent"><i class='icon-arrow-right'></i> Increase indent</a></li><li class="dupe-option" role="presentation"><a href="/api/v1{abs_ctx_url}/modules/items/{{{{ id }}}}/duplicate" class="duplicate_item_link" title="Duplicate Item"><i class='icon-copy-course'></i> Duplicate</a></li><li role="presentation"><a href="{abs_ctx_url}/modules/items/{{{{ id }}}}" class="delete_item_link delete_link" title="Remove this item from the module"><i class="icon-trash"></i> Remove</a></li>"##
+        ));
+        if a.can_direct_share {
+            html.push_str(r##"<li role="presentation"><a href="#" class="module_item_send_to" data-content-id="" data-content-type="" title="Send this module item to another user..." aria-label="Send this module item to another user..."><i class='icon-user'></i> Send To...</a></li><li role="presentation"><a href="#" class="module_item_copy_to" data-select-id="" data-select-class="" title="Copy this module item to a course..." aria-label="Copy this module item to a course..."><i class='icon-duplicate'></i> Copy To...</a></li>"##);
+        }
+    }
+    html.push_str("</ul></div></div></div></li>");
+
+    // Select content dialog + edit item dialog + add prerequisite dialog
+    if a.can_add || a.can_edit {
+        let checked_nt = if a.default_new_tab { "checked" } else { "" };
+        html.push_str(&format!(
+            r##"<div id="select_context_content_dialog" style="display: none;"><div style="margin-bottom: 5px; "><a href="{abs_ctx_url}/external_tools/{{{{ id }}}}/resource_selection" id="select_content_resource_selection_url" style="display: none;">&nbsp;</a>Add <select style="margin-bottom: 0px" id="add_module_item_select" aria-label="Select the type of content to add."><option value="assignment">Assignment</option><option value="quiz">Quiz</option><option value="attachment">File</option><option value="wiki_page">Page</option><option value="discussion_topic">Discussion</option><option value="context_module_sub_header" class="context_module_content">Text Header</option><option value="external_url" class="context_module_content">External URL</option><option value="context_external_tool" class="context_module_content">External Tool</option></select> to <span class="holder_name">module</span></div>"##
+        ));
+        html.push_str(r##"<div id="context_module_sub_headers_select" class="module_item_option"><div style="font-size: 0.8em;">Type the text you'd like to add as a <span class="holder_type">module</span> sub-header</div><table><tr><td><label for="sub_header_title">Header:</label></td><td><input type="text" name="title" id="sub_header_title" style="width: 200px;"/></td></tr></table></div>"##);
+        html.push_str(&format!(
+            r##"<div id="external_urls_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-link"></i>Enter a URL and page name to add a link to any website URL to this <span class="holder_type">module</span>.</div><table><tr><td><label for="content_tag_create_url">URL:</label></td><td><input type="text" name="url" id="content_tag_create_url" style="width: 200px;"/><div id="content_tag_services"></div></td></tr><tr class='select_item_name'><td><label for="content_tag_create_title">Page Name:</label></td><td><input type="text" name="title" id="content_tag_create_title" style="width: 120px;"/></td></tr><tr><td colspan="2"><input type="checkbox" name="new_tab" id="external_url_create_new_tab" {checked_nt} /><label for="external_url_create_new_tab">Load in a new tab</label></td></tr></table></div>"##
+        ));
+        html.push_str(&format!(
+            r##"<div id="context_external_tools_select" class="module_item_option"><div style="font-size: 0.8em;" role="alert"><i class="icon-link"></i>Select a tool from the list below, or enter a URL for an external tool you already know is configured with Basic LTI to add a link to it to this <span class="holder_type">module</span>.</div><a href="{abs_ctx_url}/lti_apps/launch_definitions?per_page=100&amp;placements%5B%5D=link_selection&amp;placements%5B%5D=resource_selection" class="external_tools_url" style="display: none;">&nbsp;</a><input type="hidden" name="custom_params" id="external_tool_create_custom_params" /><input type="hidden" name="assignment_id" id="external_tool_create_assignment_id" /><input type="hidden" name="iframe_width" id="external_tool_create_iframe_width"/><input type="hidden" name="iframe_height" id="external_tool_create_iframe_height"/><input type="hidden" name="line_item" id="external_tool_create_line_item"/><input type="hidden" name="description" id="external_tool_create_description"/><input type="hidden" name="available" id="external_tool_create_available"/><input type="hidden" name="submission" id="external_tool_create_submission"/><input type="hidden" id="external_tool_create_preserve_existing_assignment_name" /><table><tr><td colspan="2"><ul class="tools" style="max-height: 250px; overflow: auto;"><li class="message" style="margin: 10px 0;">Loading...</li><li class="tool" style="display: none;"><a href="#" class="name"></a><div class="description"></div></li></ul></td></tr><tr><td><label for="external_tool_create_url">URL:</label></td><td><input type="text" name="url" id="external_tool_create_url" style="width: 200px;"/><div class="domain_message" style="font-size: 0.8em; display: none;">to use this tool the domain must match <span class="domain">&nbsp;</span></div></td></tr><tr class='select_item_name'><td><label for="external_tool_create_title">Page Name:</label></td><td><input type="text" name="title" id="external_tool_create_title" style="width: 120px;"/></td></tr><tr><td colspan="2"><input type="checkbox" name="new_tab" id="external_tool_create_new_tab" {checked_nt} /><label for="external_tool_create_new_tab">Load in a new tab</label></td></tr></table></div>"##
+        ));
+        html.push_str(r##"<div id="wiki_pages_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-document"></i>Select the page you want to associate with this <span class="holder_type">module</span>, or add a new page by selecting "Create Page".</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="Select the page you want to associate, or add a new page by selecting &quot;Create Page&quot;." multiple><option value="new">[ Create Page ]</option>"##);
+        for (id, title) in a.wiki_pages {
+            html.push_str(&format!(r##"<option value="{id}">{}</option>"##, html_escape(title)));
+        }
+        html.push_str(&format!(
+            r##"</select></div><div class="new" style="margin-top: 5px;">Page Name:<input type="text" name="wiki_page[title]" class="item_title" aria-label="Page Name:"/><a href="/api/v1{abs_ctx_url}/pages" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
+        ));
+        html.push_str(&format!(
+            r##"<div id="attachments_select" class="module_item_option"><div style="font-size: 0.8em;" id="file_select_label"><i class="icon-paperclip" aria-hidden="true"></i>Select the files you want to associate with this <span class="holder_type">module</span>, or add files by selecting "Create File(s)".</div><div style="margin-top: 5px;"><div id="module_item_select_file"></div></div><div class="new" style="margin-top: 5px;"><table><tr><td>Files:</td><td style="width:100%;"><div id="module_attachment_upload_form"></div><div id="module_attachment_upload_progress" style="display: none"></div></td></tr><tr><td><a href="{abs_ctx_url}/files.text" style="display: none;" class="add_item_url">&nbsp;</a>Folder:</td><td><select name="attachment[folder_id]" id="attachment_folder_id">"##
+        ));
+        let mut sub_by_parent: HashMap<i64, Vec<&(i64, String, Option<i64>)>> = HashMap::new();
+        for f in a.folders {
+            if let Some(pid) = f.2 {
+                sub_by_parent.entry(pid).or_default().push(f);
+            }
+        }
+        for f in a.folders.iter().filter(|f| f.2.is_none()) {
+            html.push_str(&format!(r##"<option value="{}">{}</option>"##, f.0, html_escape(&f.1)));
+            if let Some(children) = sub_by_parent.get(&f.0) {
+                for ch in children {
+                    html.push_str(&format!(
+                        r##"<option value="{}">&nbsp;&nbsp;&nbsp;- {}</option>"##,
+                        ch.0,
+                        html_escape(&ch.1)
+                    ));
+                }
+            }
+        }
+        html.push_str("</select></td></tr></table></div></div>");
+        let has_classic = a.quizzes.iter().any(|(_, _, t)| t == "quiz");
+        let has_lti = a.quizzes.iter().any(|(_, _, t)| t == "assignment");
+        let both_q = has_classic && has_lti;
+        html.push_str(r##"<div id="quizs_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-quiz"></i>Select the quiz you want to associate with this <span class="holder_type">module</span>, or add a new one by selecting "Create Quiz".</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="Select the quiz you want to associate, or add a new one by selecting &quot;Create Quiz&quot;." multiple>"##);
+        if a.can_add_assignments {
+            html.push_str(r##"<option value="new">[ Create Quiz ]</option>"##);
+        }
+        for (id, title, qtype) in a.quizzes {
+            let lbl = if both_q && qtype == "quiz" {
+                format!("{title} (classic)")
+            } else {
+                title.clone()
+            };
+            html.push_str(&format!(
+                r##"<option value="{qtype}_{id}">{}</option>"##,
+                html_escape(&lbl)
+            ));
+        }
+        html.push_str(r##"</select></div><div class="new" style="margin-top: 5px;"><input type="hidden" name="quiz[quiz_type]" value="assignment" /><table><tr><td>Quiz Name:</td><td><input type="text" name="quiz[title]" class="item_title" aria-label="Quiz Name:"/></td></tr><tr><td>Group:</td><td><select name="quiz[assignment_group_id]" aria-label="Group:">"##);
+        if a.asg_groups.is_empty() {
+            html.push_str(r##"<option value="">Assignments</option>"##);
+        } else {
+            for (gid, gname) in a.asg_groups {
+                html.push_str(&format!(r##"<option value="{gid}">{}</option>"##, html_escape(gname)));
+            }
+        }
+        html.push_str(&format!(
+            r##"</select></td></tr></table><a href="{abs_ctx_url}/quizzes" style="display: none;" class="add_item_url">&nbsp;</a><a href="{abs_ctx_url}/assignments" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
+        ));
+        let mut asgs_by_group: HashMap<i64, Vec<&(i64, String, i64)>> = HashMap::new();
+        for asg in a.asgs {
+            asgs_by_group.entry(asg.2).or_default().push(asg);
+        }
+        html.push_str(r##"<div id="assignments_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-assignment"></i>Select the assignment you want to associate with this <span class="holder_type">module</span>, or add an assignment by selecting "Create Assignment".</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="Select the assignment you want to associate, or add an assignment by selecting &quot;Create Assignment&quot;." multiple>"##);
+        if a.can_add_assignments {
+            html.push_str(r##"<option value="new">[ Create Assignment ]</option>"##);
+        }
+        for (gid, gname) in a.asg_groups {
+            html.push_str(&format!(r##"<optgroup label="{}">"##, html_escape(gname)));
+            if let Some(list) = asgs_by_group.get(gid) {
+                for (aid, atitle, _) in list.iter().take(500) {
+                    html.push_str(&format!(r##"<option value="{aid}">{}</option>"##, html_escape(atitle)));
+                }
+            }
+            html.push_str("</optgroup>");
+        }
+        html.push_str(&format!(
+            r##"</select></div><div class="new" style="margin-top: 5px;">Assignment Name:<input type="text" name="assignment[title]" class="item_title" style="margin-bottom: 5px;" aria-label="Assignment Name:"/><a href="{abs_ctx_url}/assignments" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
+        ));
+        html.push_str(r##"<div id="discussion_topics_select" class="module_item_option"><div style="font-size: 0.8em;"><i class="icon-discussion"></i>Select the topic you want to associate with this <span class="holder_type">module</span>, or add a topic by selecting "Create Topic".</div><div style="margin-top: 5px;"><select class="module_item_select mathjax_ignore" aria-label="Select the topic you want to associate, or add a topic by selecting &quot;Create Topic&quot;." multiple><option value="new">[ Create Topic ]</option>"##);
+        for (did, dtitle) in a.discussions {
+            html.push_str(&format!(r##"<option value="{did}">{}</option>"##, html_escape(dtitle)));
+        }
+        html.push_str(&format!(
+            r##"</select></div><div class="new" style="margin-top: 5px;">Topic Name:<input type="text" name="title" class="item_title" aria-label="Topic Name:" /><input type="hidden" name="published" value="false"/><a href="/api/v1{abs_ctx_url}/discussion_topics" style="display: none;" class="add_item_url">&nbsp;</a></div></div>"##
+        ));
+        html.push_str(r##"<div class="context_module_content">Indentation:<select name="content_tag[indent]" id="content_tag_indent" aria-label="Indentation:"><option value="0">Don't Indent</option><option value="1">Indent 1 Level</option><option value="2">Indent 2 levels</option><option value="3">Indent 3 levels</option></select></div><div class="button-container"><button type="button" class="cancel_button btn">Cancel</button><button type="button" class="add_item_button btn btn-primary">Add Item</button></div></div>"##);
+
+        html.push_str(&format!(
+            r##"<div id="edit_item_dialog" style="display: none;"><form id="edit_item_form" style="margin: 20px 10px;" action="" accept-charset="UTF-8" method="post"><input type="hidden" name="_method" value="put" autocomplete="off" /><input type="hidden" name="authenticity_token" value="{}" autocomplete="off" /><p tabindex="0"> </p><table class="formtable"><tr><td><label for="content_tag_title">Title:</label></td><td><input style="width: 200px;" type="text" name="content_tag[title]" id="content_tag_title" /></td></tr><tr class="external external_url"><td><label for="content_tag_url">URL:</label></td><td><input style="width: 200px;" type="text" name="content_tag[url]" id="content_tag_url" /></td></tr><tr><td><label for="content_tag_indent_select">Indent:</label></td><td><select name="content_tag[indent]" id="content_tag_indent_select"><option value="0">Don't Indent</option><option value="1">Indent 1 Level</option><option value="2">Indent 2 Levels</option><option value="3">Indent 3 Levels</option></select></td></tr><tr class="external"><td colspan="2"><input name="content_tag[new_tab]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" name="content_tag[new_tab]" id="content_tag_new_tab" /><label for="content_tag_new_tab">Load in a new tab</label></td></tr><tr><td colspan="2"><div class="button-container"><button type="button" class="btn cancel_button">Cancel</button><button type="submit" class="btn btn-primary">Update</button></div></td></tr></table></form><form><table></table></form></div>"##,
+            html_escape(a.csrf_token)
+        ));
+        html.push_str(r##"<div id="add_prerequisite_dialog" style="display: none;"><h3>Add Prerequisite to <span class="name">&nbsp;</span></h3><p style="display: none;">Select the type of prerequisite.  Students cannot see a module until all prerequisites are satisfied.<div><label class="screenreader-only" for="prerequisite_type_select">Select type of prerequisite</label><select id="prerequisite_type_select" class="type" style="display: none;"><option value="module">Another Module</option></select></div></p><p class="module_details">Modules are shown in sequential order, so only modules that are above <span class="name">&nbsp;</span> can be set as prerequisites.<div><label class="screenreader-only" for="prerequisite_module_select">Select prerequite module</label><select id="prerequisite_module_select" class="module_id"></select></div></p></div>"##);
+    }
+
+    // Hidden module list + criterion templates + current_user_progression_list
+    html.push_str(&format!(
+        r##"<div style="display: none;"><a href="{abs_ctx_url}/modules/progressions" class="progression_list_url">&nbsp;</a><select id="module_list" aria-label="Select prerequisite module"><option value="">[ Select Module ]</option></select><div id="display_criterion_blank" class="criterion pull-left" style="display: none;"><span class="id" style="display: none;">&nbsp;</span><span class="type" style="display: none;">&nbsp;</span><span class="name">module</span><span><a href="#" class="delete_prerequisite_link" title="Remove this prerequisite">&#215;</a></span></div><div id="completion_criterion_option" class="completion_criterion_option"><span style="padding: 0 4px;"><select class="id assignment_picker" tabindex="0" aria-label="Requirement subject"></select></span> <span style="padding: 0 4px;"><select class="type assignment_requirement_picker" tabindex="0" aria-label="Requirement"><option class="any" value="must_view">view the item</option><option class="assignment wiki_page" value="must_mark_done">mark as done</option><option class="wiki_page discussion_topic" value="must_contribute">contribute to the page</option><option class="assignment quiz graded" value="must_submit">submit the assignment</option><option class="assignment quiz graded" value="min_score">score at least</option></select></span><span class="min_score_box" style="display: none;" tabindex="0"><label class="screenreader-only" for="criterion_min_score">Minimum Score</label><input id="criterion_min_score" type="text" class="min_score" style="width: 30px; margin-right: 5px;"/><span class="points_possible_parent">/ <span class="points_possible">&nbsp;</span></span></span></div><img id="criterion_image_min_score" class="image not_blank" alt="minimum score" title="Students must get at least a {{{{ min_score }}}} on this item before the module is considered complete" src="/images/flagged_question_dim.png" /><img id="criterion_image_must_view" class="image not_blank" alt="must view" title="Students must view this item before the module is considered complete" src="/images/preview_dim.png" /><img id="criterion_image_must_submit" class="image not_blank" alt="must submit" title="Students must submit this assignment before the module is considered complete" src="/images/text_entry_dim.png" /><img id="criterion_image_must_contribute" class="image not_blank" alt="must contribute" title="Students must contribute to this item before the module is considered complete" src="/images/text_entry_dim.png" /><img id="criterion_image_blank" class="image" alt="" src="/images/blank.png" /></div><div id="current_user_progression_list" class="user_{}" style="display: none;"><div class="progression progression_blank"><div class="context_module_id">&nbsp;</div><div class="workflow_state">&nbsp;</div><div class="requirements_met">&nbsp;</div><div class="current_position">&nbsp;</div><div class="collapsed">&nbsp;</div></div></div>"##,
+        a.me
+    ));
+
+    html
 }

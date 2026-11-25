@@ -979,20 +979,14 @@ async fn activity_stream_action(call: Call, raw_course: String, lang: Option<Str
         return Ok(unauthorized(&call));
     }
 
-    let pool = call.ctx.app.db.default_pool();
-    if cdb::course_has_stream_items(pool, course.id, me).await? {
-        return Err(Fallback("non-empty course activity_stream"));
-    }
-    // `CoursesController#activity_stream` passes `default_per_page: 21` (actually `max_per_page: 21` / `per_page: 21`)
-    let mut page = Page::from_params(&call.params, 0).ok_or(Fallback("invalid page"))?;
-    if call.params.get("per_page").is_none() {
-        page.per_page = 21;
-    }
-    let link = page.link_header(
-        &format!("{}/api/v1/courses/{}/activity_stream", call.origin, course.id),
-        &call.params,
-    );
-    Ok(api::with_link(call.json(Value::Array(vec![])), &link))
+    let base = format!("{}/api/v1/courses/{}/activity_stream", call.origin, course.id);
+    crate::routes::dashboard::activity::render_activity_stream(
+        &call,
+        me,
+        Some(("Course", course.id)),
+        &base,
+    )
+    .await
 }
 
 async fn todo_items_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
@@ -1021,28 +1015,15 @@ async fn todo_items_action(call: Call, raw_course: String, lang: Option<String>)
         return Ok(unauthorized(&call));
     }
 
-    let includes = ruby_array(&call.params, "include").unwrap_or_default();
-    if includes.iter().any(|i| i == "ungraded_quizzes") {
-        return Err(Fallback("todo_items ungraded_quizzes"));
-    }
-    let pool = call.ctx.app.db.default_pool();
-    if cdb::course_has_active_assignments(pool, course.id).await? {
-        return Err(Fallback("course todo_items with published assignments"));
-    }
-    let per_page = call
-        .params
-        .get("per_page")
-        .map_or(api::paginate::PER_PAGE, api::paginate::ruby_to_i)
-        .clamp(1, api::paginate::MAX_PER_PAGE);
-    let mut base = format!("{}/api/v1/courses/{}/todo?", call.origin, course.id);
-    let query = call.params.to_query(&["page", "per_page", "access_token", "api_key"]);
-    if !query.is_empty() {
-        base.push_str(&query);
-        base.push('&');
-    }
-    let url = format!("{base}page=first&per_page={per_page}");
-    let link = format!("<{url}>; rel=\"current\",<{url}>; rel=\"first\",<{url}>; rel=\"last\"");
-    Ok(api::with_link(call.json(Value::Array(vec![])), &link))
+    let base = format!("{}/api/v1/courses/{}/todo", call.origin, course.id);
+    crate::routes::dashboard::activity::render_todo_items(
+        &call,
+        me,
+        Some(course.id),
+        &base,
+        false,
+    )
+    .await
 }
 
 async fn effective_due_dates_action(
