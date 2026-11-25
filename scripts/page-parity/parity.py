@@ -28,6 +28,10 @@ CASES += [("teacher", COURSE, True), ("admin", ACCOUNT, True)]
 # user who can manage the course, and nothing for a student
 for c in ("master", "child"):
     CASES += [(role, f"/courses/{setup[c]}/accessibility", False) for role in ["teacher", "admin", "student"]]
+# course home page (/courses/:id) across roles + blueprint master/child
+CASES += [(role, f"/courses/{setup['course']}", False) for role in ["teacher", "admin", "student"]]
+CASES += [("teacher", f"/courses/{setup['course']}", True)]
+CASES += [("teacher", f"/courses/{setup['master']}", False), ("teacher", f"/courses/{setup['child']}", False)]
 
 # response headers a page must send exactly as Rails does
 HEADERS = ["content-type", "cache-control", "pragma", "content-security-policy", "x-frame-options",
