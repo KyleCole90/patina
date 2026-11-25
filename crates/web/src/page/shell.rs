@@ -50,6 +50,12 @@ pub struct Shell {
     pub open_registration: bool,
     /// Every active LTI tool; [`super::context`] reads their tabs.
     pub tools: Vec<canvas_db::nav_tabs::NavTool>,
+    /// `k5_user?` and `use_classic_font?` (`K5::UserService`). Only
+    /// [`Shell::load_k5`] returns a shell where `k5_user` is true.
+    pub k5_user: bool,
+    pub k5_classic_font: bool,
+    /// `k5_disabled? && k5_user?(check_disabled: false)`.
+    pub k5_disabled_user: bool,
 }
 
 /// Whose flag: `Account.site_admin`, `@domain_root_account`, or `@current_user`.
@@ -145,7 +151,18 @@ const UNPORTED_PARAMS: &[&str] = &[
 ];
 
 impl Shell {
+    /// Refuses K-5 users: their layout differs from the classic one.
     pub async fn load(req: &Req) -> Result<Shell, Fallback> {
+        let shell = Self::load_k5(req).await?;
+        if shell.k5_user {
+            return Err(Fallback("k5 user"));
+        }
+        Ok(shell)
+    }
+
+    /// Like [`Shell::load`] but also for K-5 users; the page must render
+    /// what `k5_user?` changes.
+    pub async fn load_k5(req: &Req) -> Result<Shell, Fallback> {
         let ctx = &req.ctx;
         let login = ctx.login.as_ref().ok_or(Fallback("page without a login"))?;
         if login.real.is_some() {
@@ -211,9 +228,7 @@ impl Shell {
         if accounts::any_brand_config(pool).await? {
             return Err(Fallback("brand_config"));
         }
-        if unported::k5_user_association(pool, me).await? {
-            return Err(Fallback("k5 user"));
-        }
+        let k5_association = unported::k5_user_association(pool, me).await?;
         // `User#create_courses_right` reads `active_k5_enrollments?` and pages
         // like courses#index render the create-course button from it
         let creation = ["teachers_can_create_courses", "students_can_create_courses", "no_enrollments_can_create_courses"];
@@ -313,7 +328,7 @@ impl Shell {
         let can_see_dyslexic = dyslexic.is_some_and(|f| !(f.enabled() && f.locked(ContextRef::User(me))));
 
         let email = users::email(pool, me).await?;
-        Ok(Shell {
+        let mut shell = Shell {
             user,
             email,
             prefs,
@@ -335,7 +350,47 @@ impl Shell {
             has_groups,
             open_registration,
             tools,
-        })
+            k5_user: false,
+            k5_classic_font: false,
+            k5_disabled_user: false,
+        };
+        if k5_association {
+            let (k5, classic) = shell.k5_state(pool).await?;
+            let roles = shell.roles();
+            let can_disable = roles.iter().any(|r| ["admin", "teacher"].contains(r));
+            if can_disable && shell.prefs.truthy("elementary_dashboard_disabled") {
+                shell.k5_disabled_user = k5;
+            } else {
+                (shell.k5_user, shell.k5_classic_font) = (k5, classic);
+            }
+        }
+        Ok(shell)
+    }
+
+    /// `K5::UserService#k5_user?(check_disabled: false)` and
+    /// `#use_classic_font?` for a user who observes no one (`observer links`
+    /// fell back above).
+    async fn k5_state(&self, pool: &canvas_db::PgPool) -> Result<(bool, bool), Fallback> {
+        let mut k5 = Vec::new();
+        let mut classic = Vec::new();
+        for raw in canvas_db::dashboard_rows::k5_root_account_settings(pool).await? {
+            let settings = Settings::parse(Some(&raw));
+            for (key, out) in [("k5_accounts", &mut k5), ("k5_classic_font_accounts", &mut classic)] {
+                if let Some(list) = settings.get(key) {
+                    let list = list.as_vec().ok_or(Fallback("k5 account list"))?;
+                    for v in list {
+                        out.push(v.as_i64().ok_or(Fallback("k5 account list"))?);
+                    }
+                }
+            }
+        }
+        if k5.is_empty() {
+            return Ok((false, false));
+        }
+        let assoc = canvas_db::dashboard_rows::user_k5_associated_account_ids(pool, self.user.id).await?;
+        let k5_user = assoc.iter().any(|a| k5.contains(a));
+        let classic = k5_user && assoc.iter().any(|a| classic.contains(a) && k5.contains(a));
+        Ok((k5_user, classic))
     }
 
     pub fn flag(&self, owner: Owner, name: &str) -> bool {
@@ -479,11 +534,12 @@ impl Shell {
         self.flag(Owner::Root, "k12")
     }
 
-    /// `potentially_underage_user?` (K-5 users fall back before here).
+    /// `potentially_underage_user?`
     pub fn potentially_underage(&self) -> bool {
         self.prefs.truthy("underage")
             || self.k12()
             || self.root_settings.truthy("has_underage_users")
+            || self.k5_user
     }
 
     /// `User#collapse_global_nav?`

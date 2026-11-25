@@ -48,7 +48,7 @@
 {%- if not high_contrast %}
       <div class="ic-app-header__logomark-container">
         <a href="{{ dashboard_url }}" class="ic-app-header__logomark">
-          <span class="screenreader-only">Dashboard</span>
+          <span class="screenreader-only">{% if k5_user %}Home{% else %}Dashboard{% endif %}</span>
         </a>
       </div>
 {%- endif %}
@@ -81,10 +81,10 @@
       <li class="ic-app-header__menu-list-item {% if active.dashboard %} ic-app-header__menu-list-item--active{% endif %}">
         <a id="global_nav_dashboard_link" href="{{ dashboard_url }}" class="ic-app-header__menu-list-link">
           <div class="menu-item-icon-container" aria-hidden="true">
-            {{ svg.dashboard }}
+            {% if k5_user %}{{ svg.home }}{% else %}{{ svg.dashboard }}{% endif %}
           </div>
           <div class="menu-item__text">
-            Dashboard
+            {% if k5_user %}Home{% else %}Dashboard{% endif %}
           </div>
         </a>
       </li>
@@ -94,7 +94,7 @@
               {{ svg.courses }}
             </div>
             <div class="menu-item__text">
-              Courses
+              {% if k5_user %}Subjects{% else %}Courses{% endif %}
             </div>
           </a>
         </li>

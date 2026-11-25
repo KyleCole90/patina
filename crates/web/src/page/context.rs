@@ -503,7 +503,7 @@ fn manageable(facts: &Facts, flags: &Flags, id: i64, root: bool, name: &str) -> 
 }
 
 /// `tab_configuration`: each entry's id and `hidden`.
-fn tab_configuration(text: Option<&str>) -> Result<Vec<(TabId, bool)>, Fallback> {
+pub(crate) fn tab_configuration(text: Option<&str>) -> Result<Vec<(TabId, bool)>, Fallback> {
     let Some(text) = text.filter(|t| !t.trim().is_empty()) else { return Ok(vec![]) };
     let doc = yaml_rust2::YamlLoader::load_from_str(text).map_err(|_| Fallback("tab_configuration yaml"))?;
     let Some(Yaml::Array(items)) = doc.into_iter().next() else {

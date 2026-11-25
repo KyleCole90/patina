@@ -43,6 +43,7 @@ fn svgs() -> Tpl {
     context! {
         accounts => svg!("_svg_icon_accounts_new_styles.svg"),
         dashboard => svg!("_svg_icon_dashboard.svg"),
+        home => svg!("_svg_icon_home.svg"),
         courses => svg!("_svg_icon_courses_new_styles.svg"),
         groups => svg!("_svg_icon_groups_new_styles.svg"),
         calendar => svg!("_svg_icon_calendar_new_styles.svg"),
@@ -308,6 +309,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 user_short_name => shell.user.short_name(),
                 adminable => shell.adminable(),
                 has_groups => shell.has_groups,
+                k5_user => shell.k5_user,
                 collapse_global_nav,
                 active => context! {
                     profile => path.starts_with("/profile"),

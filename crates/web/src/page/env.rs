@@ -206,8 +206,9 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("FULLCALENDAR_LOCALE", json!("en"));
     put("MOMENT_LOCALE", json!("en"));
     put("rce_auto_save_max_age_ms", json!(i.rce_auto_save_max_age_ms));
-    put("K5_USER", json!(false));
-    put("USE_CLASSIC_FONT", json!(false));
+    // `load_k5` pages have no course context: `USE_CLASSIC_FONT` is `use_classic_font?`
+    put("K5_USER", json!(s.k5_user));
+    put("USE_CLASSIC_FONT", json!(s.k5_classic_font));
     put("K5_HOMEROOM_COURSE", json!(false));
     put("K5_SUBJECT_COURSE", json!(false));
     put(
