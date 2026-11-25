@@ -1140,6 +1140,11 @@ async fn groups_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         .filter_map(|s| s.sub_context_id)
         .collect();
     let groups = cdb::groups_in_categories(pool, &cat_ids).await?;
+    // Rails lists GroupCategory#groups with no ORDER BY, so its row order is
+    // whatever plan Postgres picks; Rust can't reproduce that reliably.
+    if groups.len() > 1 {
+        return Err(Fallback("appointment group groups without ORDER BY"));
+    }
     let registered_ids: HashSet<i64> = data
         .ag_all_reservations
         .get(&ag.id)
