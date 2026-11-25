@@ -9,6 +9,8 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
+use canvas_core::yaml::{self, Value as YVal};
+use canvas_db::graphql_modules_rows as gmdb;
 use canvas_db::graphql_rows as gdb;
 use canvas_db::modules_rows as mdb;
 use canvas_flags::Target;
@@ -18,13 +20,14 @@ use canvas_policy::files_facts::{FilesScope, load_files};
 use canvas_policy::ids::{CourseId, UserId};
 use canvas_policy::modules_facts;
 use canvas_policy::Policy;
+use chrono::NaiveDateTime;
 use serde_json::{Map, Value, json};
 
 use super::doc::doc_hash;
 use super::helpers::{
     DEFAULT_MAX_PAGE_SIZE, DEFAULT_PAGE_SIZE, data_response, encode_cursor, encode_relay_id,
-    execution_error_response, opt_iso8601_utc, paginate_connection, parse_relay_or_legacy_id,
-    var_i64, var_id, var_str,
+    execution_error_response, iso8601_utc, opt_iso8601_utc, paginate_connection,
+    parse_relay_or_legacy_id, var_i64, var_id, var_str,
 };
 use super::{GqlRequest, Outcome, flag_env};
 use crate::api::Fallback;
@@ -330,6 +333,377 @@ const DOC_REORDER_MODULE_ITEMS: &str = r#"
   }
 "#;
 
+const DOC_GET_MODULE_ITEMS: &str = r#"
+  query GetModuleItemsQuery($moduleId: ID!, $cursor: String, $first: Int) {
+    legacyNode(_id: $moduleId, type: Module) {
+      ... on Module {
+        moduleItemsConnection(first: $first, after: $cursor) {
+          edges {
+            cursor
+            node {
+              _id
+              id
+              url
+              moduleItemUrl
+              title
+              published
+              indent
+              newTab
+              position
+              masterCourseRestrictions {
+                content
+                points
+                availabilityDates
+                settings
+                dueDates
+                all
+              }
+              content {
+                ... on Assignment {
+                  _id
+                  id
+                  title
+                  type: __typename
+                  pointsPossible
+                  graded
+                  dueAt(applyOverrides: false)
+                  lockAt(applyOverrides: false)
+                  unlockAt(applyOverrides: false)
+                  isNewQuiz
+                  canUnpublish
+                  isLockedByMasterCourse
+                  canDuplicate
+                  canManageAssignTo
+                  assignmentOverrides(first: 100) {
+                    edges {
+                      cursor
+                      node {
+                        _id
+                        dueAt
+                        lockAt
+                        unlockAt
+                        set {
+                          ... on AdhocStudents {
+                            students {
+                              id
+                            }
+                          }
+                          ... on Course {
+                            courseId: id
+                          }
+                          ... on Group {
+                            groupId: id
+                          }
+                          ... on Section {
+                            sectionId: id
+                          }
+                        }
+                      }
+                    }
+                  }
+                  assignedToDates {
+                    id
+                    dueAt
+                    unlockAt
+                    lockAt
+                    title
+                    base
+                    set {
+                      id
+                      type
+                    }
+                  }
+                  submissionsConnection(filter: { includeUnsubmitted: true }) {
+                    nodes {
+                      _id
+                      cachedDueDate
+                      missing
+                    }
+                  }
+                }
+                ... on Discussion {
+                  _id
+                  id
+                  title
+                  type: __typename
+                  lockAt
+                  todoDate
+                  discussionType
+                  canUnpublish
+                  isLockedByMasterCourse
+                  canDuplicate
+                  canManageAssignTo
+                  graded
+                  replyToEntryRequiredCount
+                  submissionsConnection(filter: { includeUnsubmitted: true }) {
+                    nodes {
+                      _id
+                      cachedDueDate
+                      missing
+                    }
+                  }
+                  checkpoints {
+                    dueAt(applyOverrides: true)
+                    name
+                    tag
+                    assignedToDates {
+                      id
+                      dueAt
+                      unlockAt
+                      lockAt
+                      title
+                      base
+                      set {
+                        id
+                        type
+                      }
+                    }
+                  }
+                  assignment {
+                    _id
+                    dueAt(applyOverrides: false)
+                    assignmentOverrides(first: 100) {
+                      edges {
+                        cursor
+                        node {
+                          _id
+                          dueAt
+                          lockAt
+                          unlockAt
+                          set {
+                            ... on AdhocStudents {
+                              students {
+                                id
+                              }
+                            }
+                            ... on Course {
+                              courseId: id
+                            }
+                            ... on Group {
+                              groupId: id
+                            }
+                            ... on Section {
+                              sectionId: id
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  assignedToDates {
+                    id
+                    dueAt
+                    unlockAt
+                    lockAt
+                    title
+                    base
+                    set {
+                      id
+                      type
+                    }
+                  }
+                }
+                ... on File {
+                  _id
+                  id
+                  title: displayName
+                  type: __typename
+                  contentType
+                  size
+                  thumbnailUrl
+                  url
+                  canUnpublish
+                  isLockedByMasterCourse
+                  canDuplicate
+                  fileState
+                  locked
+                  lockAt
+                  unlockAt
+                  graded
+                }
+                ... on Page {
+                  _id
+                  id
+                  title
+                  canUnpublish
+                  type: __typename
+                  isLockedByMasterCourse
+                  canDuplicate
+                  canManageAssignTo
+                  graded
+                }
+                ... on Quiz {
+                  _id
+                  id
+                  title
+                  type: __typename
+                  pointsPossible
+                  canUnpublish
+                  isLockedByMasterCourse
+                  canDuplicate
+                  canManageAssignTo
+                  graded
+                  assignedToDates {
+                    id
+                    dueAt
+                    unlockAt
+                    lockAt
+                    title
+                    base
+                    set {
+                      id
+                      type
+                    }
+                  }
+                  submissionsConnection(filter: { includeUnsubmitted: true }) {
+                    nodes {
+                      _id
+                      cachedDueDate
+                      missing
+                    }
+                  }
+                }
+                ... on ExternalUrl {
+                  title
+                  type: __typename
+                  canUnpublish
+                  newTab
+                  graded
+                }
+                ... on ModuleExternalTool {
+                  title
+                  type: __typename
+                  canUnpublish
+                  graded
+                }
+                ... on ExternalTool {
+                  type: __typename
+                  canUnpublish
+                  graded
+                }
+                ... on SubHeader {
+                  title
+                  type: __typename
+                }
+              }
+            }
+          }
+          pageInfo {
+            hasNextPage
+            endCursor
+          }
+        }
+      }
+    }
+  }
+"#;
+
+const DOC_GET_COURSE_MODULES_FOR_PEER_REVIEWS_PLAIN: &str = r#"
+  query GetCourseModulesForPeerReviews($courseId: ID!, $cursor: String) {
+    course(id: $courseId) {
+      modulesConnection(first: 100, after: $cursor) {
+        nodes {
+          id: _id
+          moduleItems {
+            content {
+              ... on Assignment {
+                name
+                _id
+                peerReviews {
+                  anonymousReviews
+                  count
+                  pointsPossible
+                }
+                peerReviewSubAssignment {
+                  dueAt
+                }
+                assessmentRequestsForCurrentUser {
+                  id: _id
+                  anonymousId
+                  available
+                  createdAt
+                  workflowState
+                  user {
+                    id: _id
+                    name
+                  }
+                  anonymizedUser {
+                    id: _id
+                    name
+                  }
+                }
+              }
+            }
+          }
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+        }
+      }
+    }
+  }
+"#;
+
+const DOC_GET_COURSE_MODULES_FOR_PEER_REVIEWS_APOLLO: &str = r#"
+  query GetCourseModulesForPeerReviews($courseId: ID!, $cursor: String) {
+    course(id: $courseId) {
+      modulesConnection(first: 100, after: $cursor) {
+        nodes {
+          id: _id
+          moduleItems {
+            content {
+              ... on Assignment {
+                name
+                _id
+                peerReviews {
+                  anonymousReviews
+                  count
+                  pointsPossible
+                  __typename
+                }
+                peerReviewSubAssignment {
+                  dueAt
+                  __typename
+                }
+                assessmentRequestsForCurrentUser {
+                  id: _id
+                  anonymousId
+                  available
+                  createdAt
+                  workflowState
+                  user {
+                    id: _id
+                    name
+                    __typename
+                  }
+                  anonymizedUser {
+                    id: _id
+                    name
+                    __typename
+                  }
+                  __typename
+                }
+                __typename
+              }
+              __typename
+            }
+            __typename
+          }
+          __typename
+        }
+        pageInfo {
+          hasNextPage
+          endCursor
+          __typename
+        }
+        __typename
+      }
+      __typename
+    }
+  }
+"#;
+
 struct KnownHashes {
     get_course_teacher: String,
     get_course_name: String,
@@ -343,6 +717,9 @@ struct KnownHashes {
     get_modules: String,
     get_module_item_titles: String,
     reorder_module_items: String,
+    get_module_items: String,
+    get_course_modules_for_peer_reviews_plain: String,
+    get_course_modules_for_peer_reviews_apollo: String,
 }
 
 fn hashes() -> &'static KnownHashes {
@@ -360,6 +737,13 @@ fn hashes() -> &'static KnownHashes {
         get_modules: doc_hash(DOC_GET_MODULES),
         get_module_item_titles: doc_hash(DOC_GET_MODULE_ITEM_TITLES),
         reorder_module_items: doc_hash(DOC_REORDER_MODULE_ITEMS),
+        get_module_items: doc_hash(DOC_GET_MODULE_ITEMS),
+        get_course_modules_for_peer_reviews_plain: doc_hash(
+            DOC_GET_COURSE_MODULES_FOR_PEER_REVIEWS_PLAIN,
+        ),
+        get_course_modules_for_peer_reviews_apollo: doc_hash(
+            DOC_GET_COURSE_MODULES_FOR_PEER_REVIEWS_APOLLO,
+        ),
     })
 }
 
@@ -426,6 +810,20 @@ pub(crate) async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
         } else {
             Err(Fallback("graphql: unrecognized query document"))
         }),
+        "GetModuleItemsQuery" => Some(if req.doc_hash == h.get_module_items {
+            get_module_items(req).await
+        } else {
+            Err(Fallback("graphql: unrecognized query document"))
+        }),
+        "GetCourseModulesForPeerReviews" => {
+            Some(if req.doc_hash == h.get_course_modules_for_peer_reviews_plain {
+                get_course_modules_for_peer_reviews(req, false).await
+            } else if req.doc_hash == h.get_course_modules_for_peer_reviews_apollo {
+                get_course_modules_for_peer_reviews(req, true).await
+            } else {
+                Err(Fallback("graphql: unrecognized query document"))
+            })
+        }
         _ => None,
     }
 }
@@ -1112,13 +1510,6 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
     };
 
     let pool = req.call.ctx.app.db.default_pool();
-    if gdb::course_has_lti_quizzes(pool, course.id)
-        .await
-        .map_err(|_| Fallback("graphql: db error"))?
-    {
-        return Err(Fallback("graphql: course has New Quizzes LTI assignments"));
-    }
-
     let can_admin = course_has_any_right(req, &facts, course.id, &["read_as_admin"]).await?;
     let search_like = var_str(&req.variables, "searchTerm")
         .filter(|s| !s.is_empty())
@@ -1135,17 +1526,79 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
     {
         return Err(Fallback("graphql: quiz student DA scoping"));
     }
-    let quizzes: Vec<gdb::QuizRow> = if can_admin {
-        all_quizzes
-    } else {
-        all_quizzes
-            .into_iter()
-            .filter(|q| q.workflow_state == "available")
-            .collect()
+
+    let env = flag_env(&req.call).await?;
+    let nq_enabled = {
+        let Some(course_target) =
+            Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
+                .await
+                .map_err(|_| Fallback("graphql: flag eval error"))?
+        else {
+            return Err(Fallback("graphql: flag target missing"));
+        };
+        if env
+            .feature_enabled(&course_target, "quizzes_next")
+            .await
+            .unwrap_or(false)
+        {
+            let acct_ids: Vec<i64> = canvas_db::lti_rows::account_chain(pool, course.account_id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+                .into_iter()
+                .map(|a| a.id)
+                .collect();
+            canvas_db::lti_rows::has_quiz_lti_tool(pool, course.id, &acct_ids)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+        } else {
+            false
+        }
     };
 
+    struct MergedQuizItem {
+        id: i64,
+        title: Option<String>,
+        points_possible: Option<f64>,
+        published: bool,
+        quiz_type: &'static str,
+    }
+
+    let mut merged: Vec<MergedQuizItem> = all_quizzes
+        .into_iter()
+        .filter(|q| can_admin || q.workflow_state == "available")
+        .map(|q| MergedQuizItem {
+            id: q.id,
+            title: q.title,
+            points_possible: q.points_possible,
+            published: q.workflow_state == "available",
+            quiz_type: "quiz",
+        })
+        .collect();
+
+    if nq_enabled {
+        let lti_quizzes = gmdb::course_lti_quizzes(pool, course.id, search_like.as_deref())
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        if !can_admin && lti_quizzes.iter().any(|a| a.only_visible_to_overrides) {
+            return Err(Fallback("graphql: quiz student DA scoping"));
+        }
+        for a in lti_quizzes {
+            if !can_admin && a.workflow_state != "published" {
+                continue;
+            }
+            merged.push(MergedQuizItem {
+                id: a.id,
+                title: a.title,
+                points_possible: a.points_possible,
+                published: a.workflow_state == "published",
+                quiz_type: "assignment",
+            });
+        }
+        merged.sort_by_key(|q| q.id);
+    }
+
     let page = paginate_connection(
-        &quizzes,
+        &merged,
         Some(25),
         after,
         None,
@@ -1168,11 +1621,8 @@ async fn get_quizzes(req: &GqlRequest) -> Outcome {
                 .map(Value::Number)
                 .unwrap_or(Value::Null),
         );
-        n.insert(
-            "published".into(),
-            Value::Bool(q.workflow_state == "available"),
-        );
-        n.insert("quizType".into(), Value::String("quiz".into()));
+        n.insert("published".into(), Value::Bool(q.published));
+        n.insert("quizType".into(), Value::String(q.quiz_type.into()));
         nodes.push(Value::Object(n));
     }
 
@@ -2006,6 +2456,1831 @@ fn reorder_validation_error(req: &GqlRequest, msg: &str) -> axum::response::Resp
     let mut data = Map::new();
     data.insert("reorderModuleItems".into(), Value::Object(payload));
     req.call.json(data_response(data))
+}
+
+// ============================================================================
+// 13. GetModuleItemsQuery (teacher module items — full Wave 5 port)
+// ============================================================================
+
+fn parse_restrictions_map(raw: Option<&str>) -> HashMap<String, bool> {
+    let mut out = HashMap::new();
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return out;
+    };
+    let Ok(doc) = yaml::decode(s) else {
+        return out;
+    };
+    let entries = match &doc {
+        YVal::Hash(e) | YVal::HashWithIndifferentAccess(e) => e.as_slice(),
+        _ => return out,
+    };
+    for (k, v) in entries {
+        let key = match k {
+            YVal::Symbol(s) | YVal::Str(s) => s.clone(),
+            _ => continue,
+        };
+        if let YVal::Bool(b) = v {
+            out.insert(key, *b);
+        }
+    }
+    out
+}
+
+fn restrictions_has_any_lock(raw: Option<&str>) -> bool {
+    parse_restrictions_map(raw).values().any(|&v| v)
+}
+
+fn serialize_restrictions_json(raw: Option<&str>) -> Value {
+    let map = parse_restrictions_map(raw);
+    let mut obj = Map::new();
+    let get = |k: &str| map.get(k).copied().map(Value::Bool).unwrap_or(Value::Null);
+    obj.insert("content".into(), get("content"));
+    obj.insert("points".into(), get("points"));
+    obj.insert("availabilityDates".into(), get("availability_dates"));
+    obj.insert("settings".into(), get("settings"));
+    obj.insert("dueDates".into(), get("due_dates"));
+    obj.insert("all".into(), get("all"));
+    Value::Object(obj)
+}
+
+fn teacher_sub_is_missing(s: &gmdb::TeacherModuleSubmissionRow, now: NaiveDateTime) -> bool {
+    if s.excused.unwrap_or(false) {
+        return false;
+    }
+    if s.custom_grade_status_id.is_some() {
+        return false;
+    }
+    if s.grader_id.is_some() && s.late_policy_status.is_none() {
+        return false;
+    }
+    if let Some(ref lps) = s.late_policy_status {
+        if !lps.is_empty() {
+            return lps == "missing";
+        }
+    }
+    if s.submitted_at.is_some() {
+        return false;
+    }
+    let Some(due) = s.cached_due_date else {
+        return false;
+    };
+    if due >= now {
+        return false;
+    }
+    if s.assignment_quiz_lti {
+        return true;
+    }
+    let st = s.assignment_submission_types.as_deref().unwrap_or("");
+    let types: Vec<&str> = st
+        .split(',')
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .collect();
+    !types.is_empty()
+        && !types
+            .iter()
+            .all(|x| matches!(*x, "none" | "not_graded" | "on_paper"))
+}
+
+fn build_teacher_subs_conn(
+    subs: Option<&Vec<gmdb::TeacherModuleSubmissionRow>>,
+    now: NaiveDateTime,
+) -> Value {
+    let slice: &[gmdb::TeacherModuleSubmissionRow] = subs.map(Vec::as_slice).unwrap_or(&[]);
+    let page = paginate_connection(slice, None, None, None, None, DEFAULT_MAX_PAGE_SIZE);
+    let nodes: Vec<Value> = page
+        .edges
+        .into_iter()
+        .map(|(_, s)| {
+            let mut m = Map::new();
+            m.insert("_id".into(), Value::String(s.id.to_string()));
+            m.insert("cachedDueDate".into(), opt_iso8601_utc(s.cached_due_date));
+            m.insert("missing".into(), Value::Bool(teacher_sub_is_missing(s, now)));
+            Value::Object(m)
+        })
+        .collect();
+    let mut sc = Map::new();
+    sc.insert("nodes".into(), Value::Array(nodes));
+    Value::Object(sc)
+}
+
+/// Filter active overrides for a learning object matching
+/// `AssignmentOverrideApplicator.overrides_for_assignment_and_user` for a full-visibility admin.
+fn admin_overrides_for_object<'a>(
+    direct: &[&'a gmdb::ActiveOverrideRow],
+    module_ids: &[i64],
+    module_overrides: &HashMap<i64, Vec<&'a gmdb::ActiveOverrideRow>>,
+    visible_adhoc_students: &HashMap<i64, Vec<i64>>,
+    has_conditional_release: bool,
+) -> Vec<&'a gmdb::ActiveOverrideRow> {
+    let mut non_adhoc = Vec::new();
+    let mut adhoc = Vec::new();
+    let mut seen_ids = HashSet::new();
+
+    let mut push_ov = |ov: &'a gmdb::ActiveOverrideRow| {
+        if !seen_ids.insert(ov.id) {
+            return;
+        }
+        if !has_conditional_release && ov.set_type.as_deref() == Some("Noop") {
+            return;
+        }
+        if ov.set_type.as_deref() == Some("ADHOC") {
+            if visible_adhoc_students
+                .get(&ov.id)
+                .is_some_and(|v| !v.is_empty())
+            {
+                adhoc.push(ov);
+            }
+        } else {
+            non_adhoc.push(ov);
+        }
+    };
+
+    for &ov in direct {
+        push_ov(ov);
+    }
+    for mid in module_ids {
+        if let Some(ovs) = module_overrides.get(mid) {
+            for &ov in ovs {
+                push_ov(ov);
+            }
+        }
+    }
+
+    non_adhoc.extend(adhoc);
+    non_adhoc
+}
+
+fn build_assignment_overrides_conn(
+    overrides: &[&gmdb::ActiveOverrideRow],
+    all_adhoc_students: &HashMap<i64, Vec<i64>>,
+) -> Value {
+    let page = paginate_connection(
+        overrides,
+        Some(100),
+        None,
+        None,
+        None,
+        DEFAULT_MAX_PAGE_SIZE,
+    );
+    let edges: Vec<Value> = page
+        .edges
+        .into_iter()
+        .map(|(idx, ov)| {
+            let set_val = match ov.set_type.as_deref() {
+                Some("ADHOC") => {
+                    let students: Vec<Value> = all_adhoc_students
+                        .get(&ov.id)
+                        .map(|ids| {
+                            ids.iter()
+                                .map(|&uid| {
+                                    let mut um = Map::new();
+                                    um.insert(
+                                        "id".into(),
+                                        Value::String(encode_relay_id("User", uid)),
+                                    );
+                                    Value::Object(um)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut sm = Map::new();
+                    sm.insert("students".into(), Value::Array(students));
+                    Value::Object(sm)
+                }
+                Some("Course") => match ov.set_id {
+                    Some(cid) => {
+                        let mut sm = Map::new();
+                        sm.insert(
+                            "courseId".into(),
+                            Value::String(encode_relay_id("Course", cid)),
+                        );
+                        Value::Object(sm)
+                    }
+                    None => Value::Null,
+                },
+                Some("Group") => match ov.set_id {
+                    Some(gid) => {
+                        let mut sm = Map::new();
+                        sm.insert(
+                            "groupId".into(),
+                            Value::String(encode_relay_id("Group", gid)),
+                        );
+                        Value::Object(sm)
+                    }
+                    None => Value::Null,
+                },
+                Some("CourseSection") => match ov.set_id {
+                    Some(sid) => {
+                        let mut sm = Map::new();
+                        sm.insert(
+                            "sectionId".into(),
+                            Value::String(encode_relay_id("Section", sid)),
+                        );
+                        Value::Object(sm)
+                    }
+                    None => Value::Null,
+                },
+                Some("Noop") => Value::Object(Map::new()),
+                _ => Value::Null,
+            };
+
+            let mut node = Map::new();
+            node.insert("_id".into(), Value::String(ov.id.to_string()));
+            node.insert("dueAt".into(), opt_iso8601_utc(ov.due_at));
+            node.insert("lockAt".into(), opt_iso8601_utc(ov.lock_at));
+            node.insert("unlockAt".into(), opt_iso8601_utc(ov.unlock_at));
+            node.insert("set".into(), set_val);
+
+            let mut edge = Map::new();
+            edge.insert("cursor".into(), Value::String(encode_cursor(idx)));
+            edge.insert("node".into(), Value::Object(node));
+            Value::Object(edge)
+        })
+        .collect();
+    let mut conn = Map::new();
+    conn.insert("edges".into(), Value::Array(edges));
+    Value::Object(conn)
+}
+
+#[derive(Clone)]
+struct DateEntry {
+    id: Option<i64>,
+    due_at: Option<NaiveDateTime>,
+    unlock_at: Option<NaiveDateTime>,
+    lock_at: Option<NaiveDateTime>,
+    title: Option<String>,
+    base: Option<bool>,
+    set_type: Option<String>,
+    set_id: Option<i64>,
+    context_module_id: Option<i64>,
+    unassign_item: bool,
+}
+
+/// Exact port of `DatesOverridable#dates_hash_visible_to` for a full-visibility admin.
+#[allow(clippy::too_many_arguments)]
+fn build_assigned_to_dates(
+    direct_overrides: &[&gmdb::ActiveOverrideRow],
+    filtered_overrides: &[&gmdb::ActiveOverrideRow],
+    module_ids: &[i64],
+    modules_with_overrides: &HashSet<i64>,
+    only_visible_to_overrides: bool,
+    base_due_at: Option<NaiveDateTime>,
+    base_unlock_at: Option<NaiveDateTime>,
+    base_lock_at: Option<NaiveDateTime>,
+    visible_adhoc_students: &HashMap<i64, Vec<i64>>,
+    active_sections_count: i64,
+) -> Value {
+    let has_course_override = direct_overrides
+        .iter()
+        .any(|ov| ov.set_type.as_deref() == Some("Course"));
+    let modules_without_overrides = module_ids
+        .iter()
+        .any(|mid| !modules_with_overrides.contains(mid));
+    let visible_to_everyone = has_course_override
+        || (!only_visible_to_overrides && (module_ids.is_empty() || modules_without_overrides));
+
+    let mut all_dates: Vec<DateEntry> = filtered_overrides
+        .iter()
+        .map(|ov| DateEntry {
+            id: Some(ov.id),
+            due_at: ov.due_at,
+            unlock_at: ov.unlock_at,
+            lock_at: ov.lock_at,
+            title: Some(ov.title.clone()),
+            base: None,
+            set_type: ov.set_type.clone(),
+            set_id: ov.set_id,
+            context_module_id: ov.context_module_id,
+            unassign_item: ov.unassign_item,
+        })
+        .collect();
+
+    if visible_to_everyone {
+        all_dates.push(DateEntry {
+            id: None,
+            due_at: base_due_at,
+            unlock_at: base_unlock_at,
+            lock_at: base_lock_at,
+            title: None,
+            base: Some(true),
+            set_type: None,
+            set_id: None,
+            context_module_id: None,
+            unassign_item: false,
+        });
+    }
+
+    // `get_overridden_assignees` when any override is a module override
+    let has_mod_override = filtered_overrides
+        .iter()
+        .any(|ov| ov.context_module_id.is_some());
+    let mut dup_sections = HashSet::new();
+    let mut dup_groups = HashSet::new();
+    let mut dup_students = HashSet::new();
+    if has_mod_override {
+        let mut sec_counts: HashMap<i64, usize> = HashMap::new();
+        let mut grp_counts: HashMap<i64, usize> = HashMap::new();
+        let mut stu_counts: HashMap<i64, usize> = HashMap::new();
+        for ov in filtered_overrides {
+            match ov.set_type.as_deref() {
+                Some("CourseSection") => {
+                    if let Some(sid) = ov.set_id {
+                        *sec_counts.entry(sid).or_insert(0) += 1;
+                    }
+                }
+                Some("Group") => {
+                    if let Some(gid) = ov.set_id {
+                        *grp_counts.entry(gid).or_insert(0) += 1;
+                    }
+                }
+                Some("ADHOC") => {
+                    if let Some(sids) = visible_adhoc_students.get(&ov.id) {
+                        for &uid in sids {
+                            *stu_counts.entry(uid).or_insert(0) += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        dup_sections = sec_counts
+            .into_iter()
+            .filter(|(_, c)| *c > 1)
+            .map(|(id, _)| id)
+            .collect();
+        dup_groups = grp_counts
+            .into_iter()
+            .filter(|(_, c)| *c > 1)
+            .map(|(id, _)| id)
+            .collect();
+        dup_students = stu_counts
+            .into_iter()
+            .filter(|(_, c)| *c > 1)
+            .map(|(id, _)| id)
+            .collect();
+    }
+
+    let mut everyone_overrides: Vec<DateEntry> = Vec::new();
+    let mut section_override_ids: Vec<Option<i64>> = Vec::new();
+    let mut result: Vec<DateEntry> = Vec::new();
+
+    for mut o in all_dates {
+        if o.unassign_item {
+            continue;
+        }
+        if o.context_module_id.is_some() {
+            match o.set_type.as_deref() {
+                Some("CourseSection") => {
+                    if o.set_id.is_some_and(|sid| dup_sections.contains(&sid)) {
+                        continue;
+                    }
+                }
+                Some("Group") => {
+                    if o.set_id.is_some_and(|gid| dup_groups.contains(&gid)) {
+                        continue;
+                    }
+                }
+                Some("ADHOC") => {
+                    if let Some(ov_id) = o.id {
+                        let mut sids: Vec<i64> = visible_adhoc_students
+                            .get(&ov_id)
+                            .cloned()
+                            .unwrap_or_default();
+                        if !dup_students.is_empty() {
+                            sids.retain(|uid| !dup_students.contains(uid));
+                            if sids.is_empty() {
+                                continue;
+                            }
+                        }
+                        if !sids.is_empty() {
+                            o.title = Some(format!("{} students", sids.len()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if o.set_type.as_deref() == Some("CourseSection") {
+            section_override_ids.push(o.set_id);
+        }
+
+        if o.set_type.as_deref() == Some("Course") || o.base == Some(true) {
+            everyone_overrides.push(o);
+            continue;
+        }
+
+        result.push(o);
+    }
+
+    let include_everyone = if active_sections_count > 0 {
+        !everyone_overrides.is_empty()
+            && (section_override_ids.len() as i64) != active_sections_count
+    } else {
+        !everyone_overrides.is_empty()
+    };
+
+    if include_everyone {
+        if everyone_overrides.len() > 1 {
+            everyone_overrides.retain(|o| o.base != Some(true));
+        }
+        if let Some(mut ev) = everyone_overrides.into_iter().next() {
+            ev.title = Some(if result.is_empty() {
+                "Everyone".to_string()
+            } else {
+                "Everyone else".to_string()
+            });
+            result.push(ev);
+        }
+    }
+
+    result.sort_by(|a, b| match (a.due_at, b.due_at) {
+        (Some(da), Some(db)) => da.cmp(&db),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    });
+
+    Value::Array(
+        result
+            .into_iter()
+            .map(|d| {
+                let mut m = Map::new();
+                m.insert(
+                    "id".into(),
+                    d.id.map(|id| Value::String(id.to_string()))
+                        .unwrap_or(Value::Null),
+                );
+                m.insert("dueAt".into(), opt_iso8601_utc(d.due_at));
+                m.insert("unlockAt".into(), opt_iso8601_utc(d.unlock_at));
+                m.insert("lockAt".into(), opt_iso8601_utc(d.lock_at));
+                m.insert(
+                    "title".into(),
+                    d.title.map(Value::String).unwrap_or(Value::Null),
+                );
+                m.insert("base".into(), d.base.map(Value::Bool).unwrap_or(Value::Null));
+                let set_val = if d.set_id.is_some() || d.set_type.is_some() {
+                    let mut sm = Map::new();
+                    sm.insert(
+                        "id".into(),
+                        d.set_id
+                            .map(|id| Value::String(id.to_string()))
+                            .unwrap_or(Value::Null),
+                    );
+                    sm.insert(
+                        "type".into(),
+                        d.set_type.map(Value::String).unwrap_or(Value::Null),
+                    );
+                    Value::Object(sm)
+                } else {
+                    Value::Null
+                };
+                m.insert("set".into(), set_val);
+                Value::Object(m)
+            })
+            .collect(),
+    )
+}
+
+async fn get_module_items(req: &GqlRequest) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "moduleId") else {
+        return Err(Fallback("graphql: missing moduleId variable"));
+    };
+    let Some(mod_id) = parse_legacy_id(&raw_id) else {
+        return null_legacy_node(req, "legacyNode");
+    };
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(cm) = gdb::find_module(pool, mod_id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?
+    else {
+        return Err(Fallback("graphql: missing module"));
+    };
+    if cm.context_type != "Course" || cm.workflow_state == "deleted" {
+        return null_legacy_node(req, "legacyNode");
+    }
+    let Some(course) = gdb::find_course(pool, cm.context_id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?
+    else {
+        return null_legacy_node(req, "legacyNode");
+    };
+    check_utc_timezone(req, &course).await?;
+
+    let scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    modules_facts::load_into(pool, &mut facts, &[cm.id], &[])
+        .await
+        .map_err(|_| Fallback("graphql: module policy load error"))?;
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+    let (
+        can_read,
+        is_admin,
+        can_manage_assignments_edit,
+        can_manage_wiki_update,
+        can_moderate_forum,
+        can_manage_or_view_grades,
+    ) = flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let r = facts
+                .modules
+                .context_modules
+                .get(&cm.id)
+                .is_some_and(|m| p.grants(m, Some(UserId(req.user_id)), "read"));
+            let c = facts.courses.get(&CourseId(course.id));
+            let a = c.is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "read_as_admin"));
+            let mae = c.is_some_and(|c| {
+                p.grants(c, Some(UserId(req.user_id)), "manage_assignments_edit")
+            });
+            let mwu =
+                c.is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "manage_wiki_update"));
+            let mf = c.is_some_and(|c| p.grants(c, Some(UserId(req.user_id)), "moderate_forum"));
+            let mg = c.is_some_and(|c| {
+                p.grants(c, Some(UserId(req.user_id)), "manage_grades")
+                    || p.grants(c, Some(UserId(req.user_id)), "view_all_grades")
+            });
+            (r, a, mae, mwu, mf, mg)
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))?;
+    if !can_read {
+        return null_legacy_node(req, "legacyNode");
+    }
+    if !is_admin {
+        return Err(Fallback("graphql: GetModuleItemsQuery non-admin visibility"));
+    }
+
+    let tags = gdb::module_content_tags(pool, &[cm.id])
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+    let first = var_i64(&req.variables, "first");
+    let cursor = var_str(&req.variables, "cursor");
+    let page = paginate_connection(&tags, first, cursor, None, None, DEFAULT_MAX_PAGE_SIZE);
+
+    let mut asgn_ids = vec![];
+    let mut page_ids = vec![];
+    let mut disc_ids = vec![];
+    let mut quiz_ids = vec![];
+    let mut file_ids = vec![];
+    let mut ext_tool_ids = vec![];
+    let mut bp_valid_tag_ids = vec![];
+    for (_, t) in &page.edges {
+        match t.content_type.as_deref() {
+            Some("Assignment") => {
+                bp_valid_tag_ids.push(t.id);
+                if let Some(cid) = t.content_id {
+                    asgn_ids.push(cid);
+                }
+            }
+            Some("WikiPage") => {
+                bp_valid_tag_ids.push(t.id);
+                if let Some(cid) = t.content_id {
+                    page_ids.push(cid);
+                }
+            }
+            Some("DiscussionTopic") => {
+                bp_valid_tag_ids.push(t.id);
+                if let Some(cid) = t.content_id {
+                    disc_ids.push(cid);
+                }
+            }
+            Some("Quizzes::Quiz") => {
+                bp_valid_tag_ids.push(t.id);
+                if let Some(cid) = t.content_id {
+                    quiz_ids.push(cid);
+                }
+            }
+            Some("Attachment") => {
+                bp_valid_tag_ids.push(t.id);
+                if let Some(cid) = t.content_id {
+                    file_ids.push(cid);
+                }
+            }
+            Some("ContextExternalTool") => {
+                if let Some(cid) = t.content_id {
+                    if cid != 0 {
+                        ext_tool_ids.push(cid);
+                    }
+                }
+            }
+            Some("ContextModuleSubHeader") | Some("ExternalUrl") => {}
+            _ => return Err(Fallback("graphql: GetModuleItemsQuery unknown item type")),
+        }
+    }
+
+    // Load items in batches
+    let wpages: HashMap<i64, gmdb::RichModuleItemPageRow> =
+        gmdb::rich_module_item_pages(pool, &page_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+    let discs: HashMap<i64, gmdb::RichModuleItemDiscussionRow> =
+        gmdb::rich_module_item_discussions(pool, &disc_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+    let quizzes: HashMap<i64, gmdb::RichModuleItemQuizRow> =
+        gmdb::rich_module_item_quizzes(pool, &quiz_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+    let files: HashMap<i64, gmdb::ModuleItemFileRow> = gmdb::module_item_files(pool, &file_ids)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?
+        .into_iter()
+        .map(|r| (r.id, r))
+        .collect();
+    let existing_ext_tools: HashSet<i64> = gmdb::existing_external_tool_ids(pool, &ext_tool_ids)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?
+        .into_iter()
+        .collect();
+
+    // Also load linked assignments for graded discussions so we can render
+    // `discussion.assignment`, `discussion.assignedToDates`, `discussion.submissionsConnection`.
+    let mut all_asgn_ids = asgn_ids.clone();
+    for d in discs.values() {
+        if let Some(aid) = d.assignment_id {
+            if !all_asgn_ids.contains(&aid) {
+                all_asgn_ids.push(aid);
+            }
+        }
+    }
+    let asgns: HashMap<i64, gmdb::RichModuleItemAssignmentRow> =
+        gmdb::rich_module_item_assignments(pool, &all_asgn_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+
+    // Check narrow fallbacks for truly complex cases
+    for f in files.values() {
+        if f.has_thumbnail || f.instfs_uuid.is_some() || f.media_entry_id.is_some() {
+            return Err(Fallback("graphql: GetModuleItemsQuery File with thumbnail/media"));
+        }
+    }
+    for a in asgns.values() {
+        if a.has_sub_assignments || a.has_peer_review_sub_assignment {
+            return Err(Fallback("graphql: GetModuleItemsQuery assignment sub_assignments"));
+        }
+    }
+    for d in discs.values() {
+        if d.group_category_id.is_some() && d.assignment_id.is_none() {
+            return Err(Fallback("graphql: GetModuleItemsQuery group discussion canUnpublish"));
+        }
+        if let Some(aid) = d.assignment_id {
+            if asgns.get(&aid).is_some_and(|a| a.has_sub_assignments) {
+                return Err(Fallback("graphql: GetModuleItemsQuery checkpoint discussion"));
+            }
+        }
+    }
+
+    // Collect all assignment IDs whose submissionsConnection is queried
+    let mut sub_asgn_ids: Vec<i64> = all_asgn_ids.clone();
+    for q in quizzes.values() {
+        if let Some(aid) = q.assignment_id {
+            if !sub_asgn_ids.contains(&aid) {
+                sub_asgn_ids.push(aid);
+            }
+        }
+    }
+
+    let need_overrides_or_subs = !sub_asgn_ids.is_empty() || !quiz_ids.is_empty();
+    let mut subs_by_asgn: HashMap<i64, Vec<gmdb::TeacherModuleSubmissionRow>> = HashMap::new();
+    let mut all_overrides: Vec<gmdb::ActiveOverrideRow> = Vec::new();
+    let mut obj_module_ids: HashMap<(String, i64), Vec<i64>> = HashMap::new();
+    let mut visible_adhoc_students: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut all_adhoc_students: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut active_sections_count: i64 = 0;
+    let mut has_conditional_release = false;
+
+    if need_overrides_or_subs {
+        if gdb::user_has_section_limit_in_course(pool, course.id, req.user_id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+        {
+            return Err(Fallback("graphql: GetModuleItemsQuery section-limited admin"));
+        }
+        if !sub_asgn_ids.is_empty() {
+            if !can_manage_or_view_grades {
+                return Err(Fallback(
+                    "graphql: GetModuleItemsQuery admin without grade view right",
+                ));
+            }
+            let sub_rows = gmdb::teacher_submissions_for_assignments(pool, course.id, &sub_asgn_ids)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+            for s in sub_rows {
+                subs_by_asgn.entry(s.assignment_id).or_default().push(s);
+            }
+        }
+
+        // Map each learning object to all context_module_ids containing it in this course
+        let links = gmdb::course_content_module_links(pool, course.id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        let mut all_mod_ids_set: HashSet<i64> = HashSet::new();
+        all_mod_ids_set.insert(cm.id);
+        for (ctype, cid, mid) in links {
+            all_mod_ids_set.insert(mid);
+            obj_module_ids.entry((ctype, cid)).or_default().push(mid);
+        }
+        let all_mod_ids: Vec<i64> = all_mod_ids_set.into_iter().collect();
+
+        all_overrides = gmdb::active_overrides_for_targets(
+            pool,
+            &sub_asgn_ids,
+            &quiz_ids,
+            &disc_ids,
+            &all_mod_ids,
+        )
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+
+        let adhoc_ids: Vec<i64> = all_overrides
+            .iter()
+            .filter(|ov| ov.set_type.as_deref() == Some("ADHOC"))
+            .map(|ov| ov.id)
+            .collect();
+        if !adhoc_ids.is_empty() {
+            for (ov_id, uid) in gmdb::visible_adhoc_override_students(pool, course.id, &adhoc_ids)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+            {
+                visible_adhoc_students.entry(ov_id).or_default().push(uid);
+            }
+            for (ov_id, uid) in gmdb::all_adhoc_override_students(pool, &adhoc_ids)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+            {
+                all_adhoc_students.entry(ov_id).or_default().push(uid);
+            }
+        }
+
+        active_sections_count = gmdb::active_course_sections_count(pool, course.id)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        if all_overrides
+            .iter()
+            .any(|ov| ov.set_type.as_deref() == Some("Noop"))
+        {
+            has_conditional_release = gdb::course_has_conditional_release_rules(pool, course.id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?;
+        }
+    }
+
+    // Index overrides by FK
+    let mut ovs_by_asgn: HashMap<i64, Vec<&gmdb::ActiveOverrideRow>> = HashMap::new();
+    let mut ovs_by_quiz: HashMap<i64, Vec<&gmdb::ActiveOverrideRow>> = HashMap::new();
+    let mut ovs_by_mod: HashMap<i64, Vec<&gmdb::ActiveOverrideRow>> = HashMap::new();
+    let mut modules_with_overrides: HashSet<i64> = HashSet::new();
+    for ov in &all_overrides {
+        if let Some(aid) = ov.assignment_id {
+            ovs_by_asgn.entry(aid).or_default().push(ov);
+        }
+        if let Some(qid) = ov.quiz_id {
+            ovs_by_quiz.entry(qid).or_default().push(ov);
+        }
+        if let Some(mid) = ov.context_module_id {
+            modules_with_overrides.insert(mid);
+            ovs_by_mod.entry(mid).or_default().push(ov);
+        }
+    }
+
+    // Blueprint / Master Course state & restrictions
+    let bp = gmdb::course_blueprint_state(pool, course.id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+    let mut tag_restrictions: HashMap<i64, Option<String>> = HashMap::new();
+    let mut master_locked_by_content: HashSet<(String, i64)> = HashSet::new();
+    let mut child_locked_by_migration: HashSet<String> = HashSet::new();
+    if bp.is_child_course {
+        for (tid, r) in gmdb::child_module_item_restrictions(pool, &bp_valid_tag_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+        {
+            tag_restrictions.insert(tid, r);
+        }
+        if let Some(mt_id) = bp.child_master_template_id {
+            let mut mids: Vec<String> = Vec::new();
+            for a in asgns.values() {
+                if let Some(ref m) = a.migration_id {
+                    if !m.is_empty() {
+                        mids.push(m.clone());
+                    }
+                }
+            }
+            for wp in wpages.values() {
+                if let Some(ref m) = wp.migration_id {
+                    if !m.is_empty() {
+                        mids.push(m.clone());
+                    }
+                }
+            }
+            for d in discs.values() {
+                if let Some(ref m) = d.migration_id {
+                    if !m.is_empty() {
+                        mids.push(m.clone());
+                    }
+                }
+            }
+            for q in quizzes.values() {
+                if let Some(ref m) = q.migration_id {
+                    if !m.is_empty() {
+                        mids.push(m.clone());
+                    }
+                }
+            }
+            for f in files.values() {
+                if let Some(ref m) = f.migration_id {
+                    if !m.is_empty() {
+                        mids.push(m.clone());
+                    }
+                }
+            }
+            for (mid, r) in gmdb::master_content_tag_restrictions_by_migration(pool, mt_id, &mids)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+            {
+                if restrictions_has_any_lock(r.as_deref()) {
+                    child_locked_by_migration.insert(mid);
+                }
+            }
+        }
+    } else if bp.is_master_course {
+        for (tid, r) in gmdb::master_module_item_restrictions(pool, &bp_valid_tag_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+        {
+            tag_restrictions.insert(tid, r);
+        }
+        if let Some(mt_id) = bp.full_master_template_id {
+            for (ct, cid, r) in gmdb::master_content_tag_restrictions_by_template(pool, mt_id)
+                .await
+                .map_err(|_| Fallback("graphql: db error"))?
+            {
+                if restrictions_has_any_lock(r.as_deref()) {
+                    master_locked_by_content.insert((ct, cid));
+                }
+            }
+        }
+    }
+
+    let is_locked_by_mc = |ctype: &str, cid: i64, mig_id: Option<&str>| -> bool {
+        if bp.is_master_course {
+            master_locked_by_content.contains(&(ctype.to_string(), cid))
+        } else if bp.is_child_course {
+            mig_id
+                .filter(|s| !s.is_empty())
+                .is_some_and(|m| child_locked_by_migration.contains(m))
+        } else {
+            false
+        }
+    };
+
+    // Flags needed for File download URL verifier and Discussion checkpoints
+    let in_app = req
+        .call
+        .ctx
+        .login
+        .as_ref()
+        .is_some_and(|l| matches!(l.source, crate::Source::Session));
+    let disable_uuid_verifier = if !file_ids.is_empty() && in_app {
+        let root_target = Target::account(&env, req.call.ctx.domain_root_account.id)
+            .await
+            .map_err(|_| Fallback("graphql: flag eval error"))?;
+        env.feature_enabled(&root_target, "disable_adding_uuid_verifier_in_api")
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let discussion_checkpoints_enabled = if !disc_ids.is_empty() {
+        let acct_target = Target::account(&env, course.account_id)
+            .await
+            .map_err(|_| Fallback("graphql: flag eval error"))?;
+        env.feature_enabled(&acct_target, "discussion_checkpoints")
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let origin = &req.call.origin;
+    let empty_ovs: Vec<&gmdb::ActiveOverrideRow> = Vec::new();
+    let empty_mids: Vec<i64> = Vec::new();
+    let mut edges = Vec::with_capacity(page.edges.len());
+
+    for (idx, t) in page.edges {
+        let content_val = match t.content_type.as_deref() {
+            Some("ContextModuleSubHeader") => {
+                let mut m = Map::new();
+                m.insert(
+                    "title".into(),
+                    t.title.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+                m.insert("type".into(), Value::String("SubHeader".into()));
+                Value::Object(m)
+            }
+            Some("ExternalUrl") => {
+                let mut m = Map::new();
+                m.insert(
+                    "title".into(),
+                    t.title.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+                m.insert("type".into(), Value::String("ExternalUrl".into()));
+                m.insert("canUnpublish".into(), Value::Bool(true));
+                m.insert(
+                    "newTab".into(),
+                    t.new_tab.map(Value::Bool).unwrap_or(Value::Null),
+                );
+                m.insert("graded".into(), Value::Bool(false));
+                Value::Object(m)
+            }
+            Some("ContextExternalTool") => {
+                if t.content_id.unwrap_or(0) == 0 {
+                    let mut m = Map::new();
+                    m.insert(
+                        "title".into(),
+                        t.title.clone().map(Value::String).unwrap_or(Value::Null),
+                    );
+                    m.insert("type".into(), Value::String("ModuleExternalTool".into()));
+                    m.insert("canUnpublish".into(), Value::Bool(true));
+                    m.insert("graded".into(), Value::Bool(false));
+                    Value::Object(m)
+                } else if t
+                    .content_id
+                    .is_some_and(|cid| existing_ext_tools.contains(&cid))
+                {
+                    let mut m = Map::new();
+                    m.insert("type".into(), Value::String("ExternalTool".into()));
+                    m.insert("canUnpublish".into(), Value::Bool(true));
+                    m.insert("graded".into(), Value::Bool(false));
+                    Value::Object(m)
+                } else {
+                    Value::Null
+                }
+            }
+            Some("Attachment") => {
+                let Some(f) = t.content_id.and_then(|cid| files.get(&cid)) else {
+                    return Err(Fallback("graphql: GetModuleItemsQuery missing file"));
+                };
+                let can_unpub = !f.locked
+                    && f.file_state.as_deref() == Some("available")
+                    && f.lock_at.is_none()
+                    && f.unlock_at.is_none()
+                    && (f.visibility_level.is_empty() || f.visibility_level == "inherit");
+                let mut dl_url = format!("{origin}/files/{}/download?download_frd=1", f.id);
+                if in_app && !disable_uuid_verifier {
+                    if let Some(ref uuid) = f.uuid {
+                        if !uuid.is_empty() {
+                            dl_url.push_str("&verifier=");
+                            dl_url.push_str(uuid);
+                        }
+                    }
+                }
+                let mut m = Map::new();
+                m.insert("_id".into(), Value::String(f.id.to_string()));
+                m.insert("id".into(), Value::String(encode_relay_id("File", f.id)));
+                m.insert(
+                    "title".into(),
+                    f.display_name
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+                m.insert("type".into(), Value::String("File".into()));
+                m.insert(
+                    "contentType".into(),
+                    f.content_type
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+                m.insert(
+                    "size".into(),
+                    f.size
+                        .map(|sz| Value::String(number_to_human_size(sz)))
+                        .unwrap_or(Value::Null),
+                );
+                m.insert("thumbnailUrl".into(), Value::Null);
+                m.insert("url".into(), Value::String(dl_url));
+                m.insert("canUnpublish".into(), Value::Bool(can_unpub));
+                m.insert(
+                    "isLockedByMasterCourse".into(),
+                    Value::Bool(is_locked_by_mc("Attachment", f.id, f.migration_id.as_deref())),
+                );
+                m.insert("canDuplicate".into(), Value::Bool(false));
+                m.insert(
+                    "fileState".into(),
+                    f.file_state
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+                m.insert("locked".into(), Value::Bool(f.locked));
+                m.insert("lockAt".into(), opt_iso8601_utc(f.lock_at));
+                m.insert("unlockAt".into(), opt_iso8601_utc(f.unlock_at));
+                m.insert("graded".into(), Value::Bool(false));
+                Value::Object(m)
+            }
+            Some("WikiPage") => {
+                let Some(wp) = t.content_id.and_then(|cid| wpages.get(&cid)) else {
+                    return Err(Fallback("graphql: GetModuleItemsQuery missing page"));
+                };
+                let mut m = Map::new();
+                m.insert("_id".into(), Value::String(wp.id.to_string()));
+                m.insert("id".into(), Value::String(encode_relay_id("Page", wp.id)));
+                m.insert(
+                    "title".into(),
+                    wp.title.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+                m.insert("canUnpublish".into(), Value::Bool(!wp.front_page));
+                m.insert("type".into(), Value::String("Page".into()));
+                m.insert(
+                    "isLockedByMasterCourse".into(),
+                    Value::Bool(is_locked_by_mc(
+                        "WikiPage",
+                        wp.id,
+                        wp.migration_id.as_deref(),
+                    )),
+                );
+                m.insert("canDuplicate".into(), Value::Bool(true));
+                m.insert(
+                    "canManageAssignTo".into(),
+                    Value::Bool(can_manage_wiki_update),
+                );
+                m.insert("graded".into(), Value::Bool(false));
+                Value::Object(m)
+            }
+            Some("Assignment") => {
+                let Some(a) = t.content_id.and_then(|cid| asgns.get(&cid)) else {
+                    return Err(Fallback("graphql: GetModuleItemsQuery missing assignment"));
+                };
+                let is_new_quiz =
+                    a.quiz_lti && a.submission_types.as_deref() == Some("external_tool");
+                let graded = a.grading_type.as_deref() != Some("not_graded");
+                let can_unpub =
+                    !a.has_submitted_submissions && !a.has_sub_assignment_submitted_submissions;
+                let can_dup = a.submission_types.as_deref() != Some("online_quiz")
+                    && !(a.has_external_tool_tag
+                        && a.submission_types
+                            .as_deref()
+                            .unwrap_or("")
+                            .contains("external_tool")
+                        && !a.quiz_lti);
+                let can_manage_at_asgn = can_manage_assignments_edit
+                    && (a.submission_types.as_deref() != Some("discussion_topic")
+                        || can_moderate_forum);
+
+                let direct = ovs_by_asgn.get(&a.id).unwrap_or(&empty_ovs);
+                let lo_mids = obj_module_ids
+                    .get(&("Assignment".to_string(), a.id))
+                    .unwrap_or(&empty_mids);
+                let filtered = admin_overrides_for_object(
+                    direct,
+                    lo_mids,
+                    &ovs_by_mod,
+                    &visible_adhoc_students,
+                    has_conditional_release,
+                );
+                let overrides_conn =
+                    build_assignment_overrides_conn(&filtered, &all_adhoc_students);
+                let assigned_dates = build_assigned_to_dates(
+                    direct,
+                    &filtered,
+                    lo_mids,
+                    &modules_with_overrides,
+                    a.only_visible_to_overrides,
+                    a.due_at,
+                    a.unlock_at,
+                    a.lock_at,
+                    &visible_adhoc_students,
+                    active_sections_count,
+                );
+                let subs_conn = build_teacher_subs_conn(subs_by_asgn.get(&a.id), now);
+
+                let mut m = Map::new();
+                m.insert("_id".into(), Value::String(a.id.to_string()));
+                m.insert(
+                    "id".into(),
+                    Value::String(encode_relay_id("Assignment", a.id)),
+                );
+                m.insert(
+                    "title".into(),
+                    a.title.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+                m.insert("type".into(), Value::String("Assignment".into()));
+                m.insert(
+                    "pointsPossible".into(),
+                    a.points_possible
+                        .and_then(serde_json::Number::from_f64)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Null),
+                );
+                m.insert("graded".into(), Value::Bool(graded));
+                m.insert("dueAt".into(), opt_iso8601_utc(a.due_at));
+                m.insert("lockAt".into(), opt_iso8601_utc(a.lock_at));
+                m.insert("unlockAt".into(), opt_iso8601_utc(a.unlock_at));
+                m.insert("isNewQuiz".into(), Value::Bool(is_new_quiz));
+                m.insert("canUnpublish".into(), Value::Bool(can_unpub));
+                m.insert(
+                    "isLockedByMasterCourse".into(),
+                    Value::Bool(is_locked_by_mc(
+                        "Assignment",
+                        a.id,
+                        a.migration_id.as_deref(),
+                    )),
+                );
+                m.insert("canDuplicate".into(), Value::Bool(can_dup));
+                m.insert(
+                    "canManageAssignTo".into(),
+                    Value::Bool(can_manage_at_asgn),
+                );
+                m.insert("assignmentOverrides".into(), overrides_conn);
+                m.insert("assignedToDates".into(), assigned_dates);
+                m.insert("submissionsConnection".into(), subs_conn);
+                Value::Object(m)
+            }
+            Some("DiscussionTopic") => {
+                let Some(d) = t.content_id.and_then(|cid| discs.get(&cid)) else {
+                    return Err(Fallback("graphql: GetModuleItemsQuery missing discussion"));
+                };
+                let linked_a = d.assignment_id.and_then(|aid| asgns.get(&aid));
+                let graded = linked_a.is_some();
+                let can_unpub = match linked_a {
+                    Some(a) => {
+                        !a.has_submitted_submissions && !a.has_sub_assignment_submitted_submissions
+                    }
+                    None => !d.has_student_entries,
+                };
+                let can_manage_at = if graded {
+                    can_moderate_forum && can_manage_assignments_edit
+                } else {
+                    can_moderate_forum && d.group_category_id.is_none()
+                };
+
+                let (subs_val, asgn_val, dates_val) = match linked_a {
+                    Some(a) => {
+                        let direct = ovs_by_asgn.get(&a.id).unwrap_or(&empty_ovs);
+                        // For graded discussion's assignment, `assignment_context_modules` uses
+                        // `discussion_topic.context_module_tags`!
+                        let lo_mids = obj_module_ids
+                            .get(&("DiscussionTopic".to_string(), d.id))
+                            .unwrap_or(&empty_mids);
+                        let filtered = admin_overrides_for_object(
+                            direct,
+                            lo_mids,
+                            &ovs_by_mod,
+                            &visible_adhoc_students,
+                            has_conditional_release,
+                        );
+                        let overrides_conn =
+                            build_assignment_overrides_conn(&filtered, &all_adhoc_students);
+                        let dates = build_assigned_to_dates(
+                            direct,
+                            &filtered,
+                            lo_mids,
+                            &modules_with_overrides,
+                            a.only_visible_to_overrides,
+                            a.due_at,
+                            a.unlock_at,
+                            a.lock_at,
+                            &visible_adhoc_students,
+                            active_sections_count,
+                        );
+                        let subs = build_teacher_subs_conn(subs_by_asgn.get(&a.id), now);
+                        let mut am = Map::new();
+                        am.insert("_id".into(), Value::String(a.id.to_string()));
+                        am.insert("dueAt".into(), opt_iso8601_utc(a.due_at));
+                        am.insert("assignmentOverrides".into(), overrides_conn);
+                        (subs, Value::Object(am), dates)
+                    }
+                    None => (Value::Null, Value::Null, Value::Null),
+                };
+
+                let mut m = Map::new();
+                m.insert("_id".into(), Value::String(d.id.to_string()));
+                m.insert(
+                    "id".into(),
+                    Value::String(encode_relay_id("Discussion", d.id)),
+                );
+                m.insert(
+                    "title".into(),
+                    d.title.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+                m.insert("type".into(), Value::String("Discussion".into()));
+                m.insert("lockAt".into(), opt_iso8601_utc(d.lock_at));
+                m.insert("todoDate".into(), opt_iso8601_utc(d.todo_date));
+                m.insert(
+                    "discussionType".into(),
+                    d.discussion_type
+                        .clone()
+                        .map(Value::String)
+                        .unwrap_or(Value::Null),
+                );
+                m.insert("canUnpublish".into(), Value::Bool(can_unpub));
+                m.insert(
+                    "isLockedByMasterCourse".into(),
+                    Value::Bool(is_locked_by_mc(
+                        "DiscussionTopic",
+                        d.id,
+                        d.migration_id.as_deref(),
+                    )),
+                );
+                m.insert("canDuplicate".into(), Value::Bool(true));
+                m.insert("canManageAssignTo".into(), Value::Bool(can_manage_at));
+                m.insert("graded".into(), Value::Bool(graded));
+                m.insert(
+                    "replyToEntryRequiredCount".into(),
+                    d.reply_to_entry_required_count
+                        .map(|n| Value::Number(n.into()))
+                        .unwrap_or(Value::Null),
+                );
+                m.insert("submissionsConnection".into(), subs_val);
+                m.insert(
+                    "checkpoints".into(),
+                    if linked_a.is_some() && discussion_checkpoints_enabled {
+                        Value::Array(vec![])
+                    } else {
+                        Value::Null
+                    },
+                );
+                m.insert("assignment".into(), asgn_val);
+                m.insert("assignedToDates".into(), dates_val);
+                Value::Object(m)
+            }
+            Some("Quizzes::Quiz") => {
+                let Some(q) = t.content_id.and_then(|cid| quizzes.get(&cid)) else {
+                    return Err(Fallback("graphql: GetModuleItemsQuery missing quiz"));
+                };
+                let graded = matches!(
+                    q.quiz_type.as_deref(),
+                    Some("assignment" | "graded_survey")
+                );
+                let can_unpub =
+                    !q.has_quiz_submissions && !q.has_assignment_submitted_submissions;
+
+                // Quiz overrides can match `quiz_id = q.id` (linked overrides also set `quiz_id`).
+                let mut direct: Vec<&gmdb::ActiveOverrideRow> =
+                    ovs_by_quiz.get(&q.id).cloned().unwrap_or_default();
+                if let Some(aid) = q.assignment_id {
+                    if let Some(a_ovs) = ovs_by_asgn.get(&aid) {
+                        for &ov in a_ovs {
+                            if !direct.iter().any(|x| x.id == ov.id) {
+                                direct.push(ov);
+                            }
+                        }
+                    }
+                }
+                let lo_mids = obj_module_ids
+                    .get(&("Quizzes::Quiz".to_string(), q.id))
+                    .unwrap_or(&empty_mids);
+                let filtered = admin_overrides_for_object(
+                    &direct,
+                    lo_mids,
+                    &ovs_by_mod,
+                    &visible_adhoc_students,
+                    has_conditional_release,
+                );
+                let assigned_dates = build_assigned_to_dates(
+                    &direct,
+                    &filtered,
+                    lo_mids,
+                    &modules_with_overrides,
+                    q.only_visible_to_overrides,
+                    q.due_at,
+                    q.unlock_at,
+                    q.lock_at,
+                    &visible_adhoc_students,
+                    active_sections_count,
+                );
+                let subs_val = match q.assignment_id {
+                    Some(aid) => build_teacher_subs_conn(subs_by_asgn.get(&aid), now),
+                    None => Value::Null,
+                };
+
+                let mut m = Map::new();
+                m.insert("_id".into(), Value::String(q.id.to_string()));
+                m.insert("id".into(), Value::String(encode_relay_id("Quiz", q.id)));
+                m.insert(
+                    "title".into(),
+                    q.title.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+                m.insert("type".into(), Value::String("Quiz".into()));
+                m.insert(
+                    "pointsPossible".into(),
+                    q.points_possible
+                        .and_then(serde_json::Number::from_f64)
+                        .map(Value::Number)
+                        .unwrap_or(Value::Null),
+                );
+                m.insert("canUnpublish".into(), Value::Bool(can_unpub));
+                m.insert(
+                    "isLockedByMasterCourse".into(),
+                    Value::Bool(is_locked_by_mc(
+                        "Quizzes::Quiz",
+                        q.id,
+                        q.migration_id.as_deref(),
+                    )),
+                );
+                m.insert("canDuplicate".into(), Value::Bool(false));
+                m.insert(
+                    "canManageAssignTo".into(),
+                    Value::Bool(can_manage_assignments_edit),
+                );
+                m.insert("graded".into(), Value::Bool(graded));
+                m.insert("assignedToDates".into(), assigned_dates);
+                m.insert("submissionsConnection".into(), subs_val);
+                Value::Object(m)
+            }
+            _ => unreachable!(),
+        };
+
+        let mc_restrictions_val = if !bp.is_child_course && !bp.is_master_course {
+            Value::Null
+        } else {
+            let valid_type = matches!(
+                t.content_type.as_deref(),
+                Some("Assignment" | "Attachment" | "DiscussionTopic" | "Quizzes::Quiz" | "WikiPage")
+            );
+            if !valid_type {
+                Value::Null
+            } else if bp.is_child_course {
+                match tag_restrictions.get(&t.id) {
+                    Some(raw) => serialize_restrictions_json(raw.as_deref()),
+                    None => Value::Null,
+                }
+            } else {
+                // Master course populates `{}` for valid items without a MasterContentTag yet.
+                let raw = tag_restrictions.get(&t.id).and_then(|o| o.as_deref());
+                serialize_restrictions_json(raw)
+            }
+        };
+
+        let redirect_url = format!("{origin}/courses/{}/modules/items/{}", course.id, t.id);
+        let mut n = Map::new();
+        n.insert("_id".into(), Value::String(t.id.to_string()));
+        n.insert(
+            "id".into(),
+            Value::String(encode_relay_id("ModuleItem", t.id)),
+        );
+        n.insert("url".into(), Value::String(redirect_url));
+        n.insert(
+            "moduleItemUrl".into(),
+            t.url.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        n.insert(
+            "title".into(),
+            t.title.clone().map(Value::String).unwrap_or(Value::Null),
+        );
+        n.insert("published".into(), Value::Bool(t.workflow_state == "active"));
+        n.insert(
+            "indent".into(),
+            t.indent
+                .map(|i| Value::Number(i.into()))
+                .unwrap_or(Value::Null),
+        );
+        n.insert(
+            "newTab".into(),
+            t.new_tab.map(Value::Bool).unwrap_or(Value::Null),
+        );
+        n.insert(
+            "position".into(),
+            t.position
+                .map(|p| Value::Number(p.into()))
+                .unwrap_or(Value::Null),
+        );
+        n.insert("masterCourseRestrictions".into(), mc_restrictions_val);
+        n.insert("content".into(), content_val);
+
+        let mut e = Map::new();
+        e.insert("cursor".into(), Value::String(encode_cursor(idx)));
+        e.insert("node".into(), Value::Object(n));
+        edges.push(Value::Object(e));
+    }
+
+    let mut conn = Map::new();
+    conn.insert("edges".into(), Value::Array(edges));
+    conn.insert(
+        "pageInfo".into(),
+        build_page_info_next(page.has_next_page, page.end_cursor),
+    );
+    let mut mod_obj = Map::new();
+    mod_obj.insert("moduleItemsConnection".into(), Value::Object(conn));
+    let mut data = Map::new();
+    data.insert("legacyNode".into(), Value::Object(mod_obj));
+    Ok(req.call.json(data_response(data)))
+}
+
+// ============================================================================
+// 14. GetCourseModulesForPeerReviews
+// ============================================================================
+
+async fn get_course_modules_for_peer_reviews(req: &GqlRequest, include_typename: bool) -> Outcome {
+    let Some(raw_id) = var_id(&req.variables, "courseId") else {
+        return Err(Fallback("graphql: missing courseId variable"));
+    };
+    let course_id = match parse_relay_or_legacy_id(&raw_id, "Course") {
+        Ok(id) => id,
+        Err(_) => return Err(Fallback("graphql: invalid courseId")),
+    };
+    let Some((course, facts)) = load_readable_course(req, course_id).await? else {
+        return null_legacy_node(req, "course");
+    };
+    check_utc_timezone(req, &course).await?;
+
+    let can_view_unpub =
+        course_has_any_right(req, &facts, course.id, &["view_unpublished_items"]).await?;
+    let is_admin = course_has_any_right(req, &facts, course.id, &["read_as_admin"]).await?;
+
+    let pool = req.call.ctx.app.db.default_pool();
+    let mut modules = gdb::course_modules(pool, course.id, can_view_unpub)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+
+    let env = flag_env(&req.call).await?;
+    if !can_view_unpub {
+        let mod_ids_all: Vec<i64> = modules.iter().map(|m| m.id).collect();
+        let mods_with_ov = gdb::modules_with_active_overrides(pool, &mod_ids_all)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?;
+        if !mods_with_ov.is_empty() {
+            return Err(Fallback(
+                "graphql: GetCourseModulesForPeerReviews student module overrides",
+            ));
+        }
+        if !is_admin {
+            let acct_target = Target::account(&env, course.account_id)
+                .await
+                .map_err(|_| Fallback("graphql: flag eval error"))?;
+            if env
+                .feature_enabled(&acct_target, "modules_student_module_selection")
+                .await
+                .unwrap_or(false)
+            {
+                let only_id =
+                    yaml_setting_id_str(course.settings.as_deref(), "show_student_only_module_id");
+                if let Value::String(ref s) = only_id {
+                    if !s.is_empty() && s != "0" {
+                        if let Ok(target_mid) = s.parse::<i64>() {
+                            modules.retain(|m| m.id == target_mid);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let cursor = var_str(&req.variables, "cursor");
+    let page = paginate_connection(
+        &modules,
+        Some(100),
+        cursor,
+        None,
+        None,
+        DEFAULT_MAX_PAGE_SIZE,
+    );
+    let page_mod_ids: Vec<i64> = page.edges.iter().map(|(_, m)| m.id).collect();
+    let all_tags = gdb::module_content_tags(pool, &page_mod_ids)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+
+    let visible_tags: Vec<gdb::ModuleTagRow> = if can_view_unpub {
+        all_tags
+    } else {
+        all_tags
+            .into_iter()
+            .filter(|t| t.workflow_state == "active")
+            .collect()
+    };
+
+    let mut asgn_ids = Vec::new();
+    let mut page_ids = Vec::new();
+    let mut disc_ids = Vec::new();
+    let mut quiz_ids = Vec::new();
+    for t in &visible_tags {
+        match (t.content_type.as_deref(), t.content_id) {
+            (Some("Assignment"), Some(cid)) if cid > 0 => asgn_ids.push(cid),
+            (Some("WikiPage"), Some(cid)) if cid > 0 => page_ids.push(cid),
+            (Some("DiscussionTopic"), Some(cid)) if cid > 0 => disc_ids.push(cid),
+            (Some("Quizzes::Quiz"), Some(cid)) if cid > 0 => quiz_ids.push(cid),
+            _ => {}
+        }
+    }
+
+    if !can_view_unpub
+        && gmdb::module_tags_have_da_overrides(pool, &asgn_ids, &page_ids, &disc_ids, &quiz_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+    {
+        return Err(Fallback(
+            "graphql: GetCourseModulesForPeerReviews student DA item overrides",
+        ));
+    }
+
+    let assignments: HashMap<i64, gmdb::PeerReviewAssignmentRow> =
+        gmdb::peer_review_assignments(pool, &asgn_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+            .into_iter()
+            .map(|r| (r.id, r))
+            .collect();
+
+    let pr_alloc_enabled = if !asgn_ids.is_empty() {
+        let Some(course_target) =
+            Target::load(&env, canvas_db::feature_flags::ContextRef::Course(course.id))
+                .await
+                .map_err(|_| Fallback("graphql: flag eval error"))?
+        else {
+            return Err(Fallback("graphql: flag target missing"));
+        };
+        env.feature_enabled(&course_target, "peer_review_allocation_and_grading")
+            .await
+            .unwrap_or(false)
+    } else {
+        false
+    };
+
+    let mut pr_subs_by_parent: HashMap<i64, gmdb::PeerReviewSubAssignmentRow> = HashMap::new();
+    if pr_alloc_enabled {
+        let pr_asgn_ids: Vec<i64> = assignments
+            .values()
+            .filter(|a| a.peer_reviews.unwrap_or(false))
+            .map(|a| a.id)
+            .collect();
+        for sub in gmdb::peer_review_sub_assignments(pool, &pr_asgn_ids)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+        {
+            if sub.has_overrides {
+                return Err(Fallback(
+                    "graphql: GetCourseModulesForPeerReviews sub_assignment overrides",
+                ));
+            }
+            pr_subs_by_parent.entry(sub.parent_assignment_id).or_insert(sub);
+        }
+    }
+
+    let mut reqs_by_asgn: HashMap<i64, Vec<gmdb::AssessmentRequestRow>> = HashMap::new();
+    for ar in gmdb::assessment_requests_for_assessor(pool, course.id, req.user_id, &asgn_ids)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?
+    {
+        reqs_by_asgn.entry(ar.assignment_id).or_default().push(ar);
+    }
+
+    let mut tags_by_mod: HashMap<i64, Vec<&gdb::ModuleTagRow>> = HashMap::new();
+    for t in &visible_tags {
+        if let Some(mid) = t.context_module_id {
+            tags_by_mod.entry(mid).or_default().push(t);
+        }
+    }
+
+    let mut module_nodes = Vec::with_capacity(page.edges.len());
+    for (_, m) in page.edges {
+        let mod_tags = tags_by_mod.get(&m.id).map(Vec::as_slice).unwrap_or(&[]);
+        let mut items_arr = Vec::with_capacity(mod_tags.len());
+        for t in mod_tags {
+            let content_val = match t.content_type.as_deref() {
+                Some("Assignment") => match t.content_id.and_then(|cid| assignments.get(&cid)) {
+                    Some(a) => {
+                        let pr_enabled = a.peer_reviews.unwrap_or(false);
+                        let sub_row = if pr_alloc_enabled && pr_enabled {
+                            pr_subs_by_parent.get(&a.id)
+                        } else {
+                            None
+                        };
+
+                        let mut pr_obj = Map::new();
+                        pr_obj.insert(
+                            "anonymousReviews".into(),
+                            a.anonymous_peer_reviews
+                                .map(Value::Bool)
+                                .unwrap_or(Value::Null),
+                        );
+                        pr_obj.insert(
+                            "count".into(),
+                            a.peer_review_count
+                                .map(|c| Value::Number(c.into()))
+                                .unwrap_or(Value::Null),
+                        );
+                        pr_obj.insert(
+                            "pointsPossible".into(),
+                            sub_row
+                                .and_then(|s| s.points_possible)
+                                .and_then(serde_json::Number::from_f64)
+                                .map(Value::Number)
+                                .unwrap_or(Value::Null),
+                        );
+                        if include_typename {
+                            pr_obj.insert("__typename".into(), Value::String("PeerReviews".into()));
+                        }
+
+                        let pr_sub_val = match sub_row {
+                            Some(s) => {
+                                let mut sm = Map::new();
+                                sm.insert("dueAt".into(), opt_iso8601_utc(s.due_at));
+                                if include_typename {
+                                    sm.insert(
+                                        "__typename".into(),
+                                        Value::String("PeerReviewSubAssignment".into()),
+                                    );
+                                }
+                                Value::Object(sm)
+                            }
+                            None => Value::Null,
+                        };
+
+                        let non_digital = matches!(
+                            a.submission_types.as_deref().unwrap_or("").trim(),
+                            "on_paper" | "none" | "not_graded" | ""
+                        );
+                        let anon_pr = a.anonymous_peer_reviews.unwrap_or(false);
+                        let ar_list: Vec<Value> = reqs_by_asgn
+                            .get(&a.id)
+                            .map(|rows| {
+                                rows.iter()
+                                    .map(|ar| {
+                                        let asset_submitted =
+                                            non_digital || ar.asset_submission_type.is_some();
+                                        let available = if !asset_submitted {
+                                            false
+                                        } else if pr_alloc_enabled
+                                            && !a.peer_review_submission_required.unwrap_or(false)
+                                        {
+                                            true
+                                        } else {
+                                            ar.assessor_asset_exists
+                                                && (non_digital
+                                                    || ar.assessor_asset_submission_type.is_some())
+                                        };
+                                        let mut user_obj = Map::new();
+                                        user_obj.insert("id".into(), Value::String(ar.user_id.to_string()));
+                                        user_obj.insert(
+                                            "name".into(),
+                                            ar.user_name
+                                                .clone()
+                                                .map(Value::String)
+                                                .unwrap_or(Value::Null),
+                                        );
+                                        if include_typename {
+                                            user_obj.insert(
+                                                "__typename".into(),
+                                                Value::String("User".into()),
+                                            );
+                                        }
+                                        let anon_user_val = if anon_pr {
+                                            Value::Null
+                                        } else {
+                                            Value::Object(user_obj.clone())
+                                        };
+
+                                        let mut arm = Map::new();
+                                        arm.insert("id".into(), Value::String(ar.id.to_string()));
+                                        arm.insert(
+                                            "anonymousId".into(),
+                                            if anon_pr {
+                                                ar.asset_anonymous_id
+                                                    .clone()
+                                                    .map(Value::String)
+                                                    .unwrap_or(Value::Null)
+                                            } else {
+                                                Value::Null
+                                            },
+                                        );
+                                        arm.insert("available".into(), Value::Bool(available));
+                                        arm.insert(
+                                            "createdAt".into(),
+                                            Value::String(iso8601_utc(ar.created_at)),
+                                        );
+                                        arm.insert(
+                                            "workflowState".into(),
+                                            Value::String(ar.workflow_state.clone()),
+                                        );
+                                        arm.insert("user".into(), Value::Object(user_obj));
+                                        arm.insert("anonymizedUser".into(), anon_user_val);
+                                        if include_typename {
+                                            arm.insert(
+                                                "__typename".into(),
+                                                Value::String("AssessmentRequest".into()),
+                                            );
+                                        }
+                                        Value::Object(arm)
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+
+                        let mut cm = Map::new();
+                        cm.insert(
+                            "name".into(),
+                            a.title.clone().map(Value::String).unwrap_or(Value::Null),
+                        );
+                        cm.insert("_id".into(), Value::String(a.id.to_string()));
+                        cm.insert("peerReviews".into(), Value::Object(pr_obj));
+                        cm.insert("peerReviewSubAssignment".into(), pr_sub_val);
+                        cm.insert(
+                            "assessmentRequestsForCurrentUser".into(),
+                            Value::Array(ar_list),
+                        );
+                        if include_typename {
+                            cm.insert("__typename".into(), Value::String("Assignment".into()));
+                        }
+                        Value::Object(cm)
+                    }
+                    None => Value::Null,
+                },
+                other => {
+                    let type_name = match other {
+                        Some("DiscussionTopic") => "Discussion",
+                        Some("Attachment") => "File",
+                        Some("WikiPage") => "Page",
+                        Some("Quizzes::Quiz") => "Quiz",
+                        Some("ContextModuleSubHeader") => "SubHeader",
+                        Some("ExternalUrl") => "ExternalUrl",
+                        Some("ContextExternalTool") => {
+                            if t.content_id.unwrap_or(0) == 0 {
+                                "ModuleExternalTool"
+                            } else {
+                                "ExternalTool"
+                            }
+                        }
+                        _ => "",
+                    };
+                    if type_name.is_empty() {
+                        Value::Null
+                    } else {
+                        let mut cm = Map::new();
+                        if include_typename {
+                            cm.insert("__typename".into(), Value::String(type_name.into()));
+                        }
+                        Value::Object(cm)
+                    }
+                }
+            };
+
+            let mut mi = Map::new();
+            mi.insert("content".into(), content_val);
+            if include_typename {
+                mi.insert("__typename".into(), Value::String("ModuleItem".into()));
+            }
+            items_arr.push(Value::Object(mi));
+        }
+
+        let mut mn = Map::new();
+        mn.insert("id".into(), Value::String(m.id.to_string()));
+        mn.insert("moduleItems".into(), Value::Array(items_arr));
+        if include_typename {
+            mn.insert("__typename".into(), Value::String("Module".into()));
+        }
+        module_nodes.push(Value::Object(mn));
+    }
+
+    let mut pi = Map::new();
+    pi.insert("hasNextPage".into(), Value::Bool(page.has_next_page));
+    pi.insert(
+        "endCursor".into(),
+        page.end_cursor.map(Value::String).unwrap_or(Value::Null),
+    );
+    if include_typename {
+        pi.insert("__typename".into(), Value::String("PageInfo".into()));
+    }
+
+    let mut conn = Map::new();
+    conn.insert("nodes".into(), Value::Array(module_nodes));
+    conn.insert("pageInfo".into(), Value::Object(pi));
+    if include_typename {
+        conn.insert("__typename".into(), Value::String("ModuleConnection".into()));
+    }
+
+    let mut course_obj = Map::new();
+    course_obj.insert("modulesConnection".into(), Value::Object(conn));
+    if include_typename {
+        course_obj.insert("__typename".into(), Value::String("Course".into()));
+    }
+
+    let mut data = Map::new();
+    data.insert("course".into(), Value::Object(course_obj));
+    Ok(req.call.json(data_response(data)))
 }
 
 #[cfg(test)]
