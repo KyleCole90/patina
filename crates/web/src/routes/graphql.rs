@@ -15,6 +15,7 @@ mod ops_batch2;
 mod ops_batch3;
 mod ops_extra;
 mod ops_modules;
+mod ops_wave6;
 mod ops_dashboard;
 mod ops_discussions;
 mod ops_grading;
@@ -157,6 +158,10 @@ async fn execute_action(call: Call, accept_json: bool) -> Outcome {
         return res;
     }
     if let Some(res) = ops_inbox_outcomes::dispatch(&gql).await {
+        return res;
+    }
+
+    if let Some(res) = ops_wave6::dispatch(&gql).await {
         return res;
     }
 
