@@ -242,9 +242,27 @@ async fn speed_grader_page_action(
         Some(assoc) => db::find_rubric(pool, assoc.rubric_id).await?,
         None => None,
     };
-    if enhanced_rubrics_enabled && rubric.is_some() {
-        return Err(Fallback("speed_grader enhanced_rubrics outcome_data"));
-    }
+    let rubric_outcome_data: Value = if enhanced_rubrics_enabled {
+        match rubric.as_ref() {
+            Some(r) => {
+                let ids = extract_rubric_outcome_ids(r.data.as_deref());
+                if ids.is_empty() {
+                    json!([])
+                } else {
+                    let outcomes = db::learning_outcomes_by_ids(pool, &ids).await?;
+                    Value::Array(
+                        outcomes
+                            .into_iter()
+                            .map(|o| json!({ "id": o.id, "display_name": o.display_name }))
+                            .collect(),
+                    )
+                }
+            }
+            None => Value::Null,
+        }
+    } else {
+        json!([])
+    };
 
     let non_scoring_rubrics = shell.flag(Owner::Root, "non_scoring_rubrics");
     if non_scoring_rubrics {
@@ -561,7 +579,7 @@ async fn speed_grader_page_action(
     env.insert("late_policy".into(), late_policy_json);
     env.insert("assignment_missing_shortcut".into(), json!(assignment_missing_shortcut));
     env.insert("enhanced_rubrics_enabled".into(), json!(enhanced_rubrics_enabled));
-    env.insert("rubric_outcome_data".into(), json!([]));
+    env.insert("rubric_outcome_data".into(), rubric_outcome_data);
     env.insert("multiselect_filters_enabled".into(), json!(multiselect_filters_enabled));
 
     if role == GradingRole::Moderator {
@@ -1218,4 +1236,32 @@ fn render_rubric_summary(rubric: &db::SgRubric, checkpointed: bool) -> Result<St
             tracing::error!("rubric_summary template: {e:#}");
             Fallback("rubric_summary template error")
         })
+}
+
+fn extract_rubric_outcome_ids(raw_yaml: Option<&str>) -> Vec<i64> {
+    let Some(s) = raw_yaml.filter(|s| !s.trim().is_empty()) else {
+        return vec![];
+    };
+    let Ok(val) = yaml::decode(s) else {
+        return vec![];
+    };
+    let json_val = yaml_to_json(&val);
+    let Some(arr) = json_val.as_array() else {
+        return vec![];
+    };
+    let mut ids = Vec::new();
+    for crit in arr {
+        let Some(v) = crit.get("learning_outcome_id") else {
+            continue;
+        };
+        let id = v
+            .as_i64()
+            .or_else(|| v.as_str().and_then(|t| t.trim().parse::<i64>().ok()));
+        if let Some(id) = id {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+    }
+    ids
 }

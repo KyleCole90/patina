@@ -98,6 +98,7 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     }
     let quiz = db::quiz_for_assignment(pool, assignment.id).await?;
     if quiz.is_some() {
+        // quiz version history doesn't match Rails' submission attributes yet
         return Err(Fallback("speed_grader.json classic quiz"));
     }
     let overrides = db::active_overrides_for_assignment(pool, assignment.id).await?;
@@ -286,13 +287,9 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         HashSet::new()
     };
 
-    // Check for attachments / originality reports / turnitin data on submissions
+    // Check for originality reports / proxy_submitter on submissions
     for s in &submissions {
-        if s.attachment_id.is_some()
-            || s.attachment_ids.as_deref().is_some_and(|x| !x.trim().is_empty())
-        {
-            return Err(Fallback("speed_grader.json submission attachments"));
-        }
+        // Rails aliases the legacy turnitin hashes while adding view_report_url
         if s.turnitin_data
             .as_deref()
             .is_some_and(|t| !t.trim().is_empty() && t.trim() != "--- {}\n" && t.trim() != "{}")
@@ -312,6 +309,67 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     let mut versions_by_sub: HashMap<i64, Vec<&db::SgVersionRow>> = HashMap::new();
     for v in &versions {
         versions_by_sub.entry(v.versionable_id).or_default().push(v);
+    }
+
+    // Preload attachments across current submissions and their historical versions
+    let mut all_att_ids: Vec<i64> = Vec::new();
+    for s in &submissions {
+        all_att_ids.extend(parse_sub_attachment_ids(s.attachment_id, s.attachment_ids.as_deref()));
+    }
+    for v in &versions {
+        if let Some(raw) = v.yaml.as_deref() {
+            let parsed = super::common::parse_yaml_object(raw);
+            let vid = parsed.get("attachment_id").and_then(Value::as_i64);
+            let vids = parsed.get("attachment_ids").and_then(Value::as_str);
+            all_att_ids.extend(parse_sub_attachment_ids(vid, vids));
+        }
+    }
+    let all_att_ids = unique_i64s(all_att_ids);
+    let mut attachments_by_id: HashMap<i64, db::SgAttachmentRow> = HashMap::new();
+    let mut sub_att_assocs: HashSet<(i64, i64)> = HashSet::new();
+    let mut failed_uploads: HashSet<i64> = HashSet::new();
+    let mut user_groups: HashSet<(i64, i64)> = HashSet::new();
+    if !all_att_ids.is_empty() {
+        let canvadocs_on = db::canvadocs_plugin_enabled(pool).await?;
+        if canvadocs_on && db::canvadoc_exists_for_attachments(pool, &all_att_ids).await? {
+            return Err(Fallback("speed_grader.json submission attachments canvadocs"));
+        }
+        let att_rows = db::attachments_by_ids(pool, &all_att_ids).await?;
+        let group_ids = unique_i64s(
+            att_rows
+                .iter()
+                .filter(|a| a.context_type.as_deref() == Some("Group"))
+                .filter_map(|a| a.context_id),
+        );
+        attachments_by_id = map_by_id(att_rows, |a| a.id);
+        sub_att_assocs = db::submission_attachment_associations(pool, &sub_ids, &all_att_ids)
+            .await?
+            .into_iter()
+            .collect();
+        failed_uploads = db::failed_upload_attachment_ids(pool, &all_att_ids)
+            .await?
+            .into_iter()
+            .collect();
+        if !group_ids.is_empty() && !ordered_student_ids.is_empty() {
+            user_groups = db::user_group_memberships(pool, &ordered_student_ids, &group_ids)
+                .await?
+                .into_iter()
+                .collect();
+        }
+    }
+
+    // Classic quiz versions (`too_many_qs_versions?` & `quiz_submission_versions`)
+    let qs_ids = unique_i64s(submissions.iter().filter_map(|s| s.quiz_submission_id));
+    let too_many_quiz_submissions = if quiz.is_some() && !qs_ids.is_empty() {
+        db::count_quiz_submission_versions_capped(pool, &qs_ids, 65).await? >= 65
+    } else {
+        false
+    };
+    let mut qs_versions_by_id: HashMap<i64, Vec<db::SgQuizVersionRow>> = HashMap::new();
+    if quiz.is_some() && !too_many_quiz_submissions && !qs_ids.is_empty() {
+        for qv in db::quiz_submission_versions_for_ids(pool, &qs_ids).await? {
+            qs_versions_by_id.entry(qv.versionable_id).or_default().push(qv);
+        }
     }
 
     let all_comments = db::all_comments_for_submissions(pool, &sub_ids).await?;
@@ -562,7 +620,12 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         })
         .collect();
     ctx_obj.insert("enrollments".into(), Value::Array(enrolls_json));
-    ctx_obj.insert("quiz".into(), Value::Null);
+    ctx_obj.insert(
+        "quiz".into(),
+        quiz.as_ref().map_or(Value::Null, |q| {
+            json!({ "anonymous_submissions": q.anonymous_submissions.unwrap_or(false) })
+        }),
+    );
 
     res.insert("context".into(), Value::Object(ctx_obj));
 
@@ -574,10 +637,12 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
     res.insert("anonymous_participants".into(), json!(anonymous_participants(&assignment)));
     res.insert("anonymize_graders".into(), json!(anonymize_graders));
     res.insert("post_manually".into(), json!(post_manually));
-    res.insert("too_many_quiz_submissions".into(), json!(false));
+    res.insert("too_many_quiz_submissions".into(), json!(too_many_quiz_submissions));
     if let Some(entries_map) = student_entries {
         res.insert("student_entries".into(), Value::Object(entries_map));
     }
+
+    let include_att_viewed_at = !anon_students_asg || is_account_admin;
 
     // Build `submissions` array
     let submissions_json: Vec<Value> = perm
@@ -594,18 +659,53 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                         use_body_wc,
                     );
 
-                    // `submission_history`
-                    let sub_versions = versions_by_sub.get(&sub.id).map(Vec::as_slice).unwrap_or(&[]);
-                    let history = build_submission_history(
-                        sub,
-                        sub_versions,
-                        &assignment,
-                        anon_students,
-                        anon_students_asg,
-                        custom_statuses_enabled,
-                        now,
-                        use_body_wc,
-                    );
+                    // `submission_history` & collected versioned attachments for moderator crocodoc_urls
+                    let mut sub_history_att_ids: Vec<i64> = Vec::new();
+                    let history = if let (Some(q), Some(qsid)) = (quiz.as_ref(), sub.quiz_submission_id) {
+                        if !too_many_quiz_submissions {
+                            let qvs = qs_versions_by_id
+                                .get(&qsid)
+                                .map(Vec::as_slice)
+                                .unwrap_or(&[]);
+                            build_quiz_submission_history(sub, q, qvs)
+                        } else {
+                            let sub_versions =
+                                versions_by_sub.get(&sub.id).map(Vec::as_slice).unwrap_or(&[]);
+                            build_submission_history(
+                                sub,
+                                sub_versions,
+                                &assignment,
+                                anon_students,
+                                anon_students_asg,
+                                custom_statuses_enabled,
+                                now,
+                                use_body_wc,
+                                include_att_viewed_at,
+                                &attachments_by_id,
+                                &failed_uploads,
+                                &user_groups,
+                                &mut sub_history_att_ids,
+                            )
+                        }
+                    } else {
+                        let sub_versions =
+                            versions_by_sub.get(&sub.id).map(Vec::as_slice).unwrap_or(&[]);
+                        build_submission_history(
+                            sub,
+                            sub_versions,
+                            &assignment,
+                            anon_students,
+                            anon_students_asg,
+                            custom_statuses_enabled,
+                            now,
+                            use_body_wc,
+                            include_att_viewed_at,
+                            &attachments_by_id,
+                            &failed_uploads,
+                            &user_groups,
+                            &mut sub_history_att_ids,
+                        )
+                    };
                     obj.insert("submission_history".into(), Value::Array(history));
 
                     let (late, seconds_late, missing, lp_status) =
@@ -672,7 +772,14 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                     obj.insert("has_postable_comments".into(), json!(has_postable));
                     obj.insert("proxy_submitter".into(), Value::Null);
                     obj.insert("proxy_submitter_id".into(), Value::Null);
-                    obj.insert("attachments".into(), Value::Array(vec![]));
+                    let sub_atts: Vec<Value> =
+                        parse_sub_attachment_ids(sub.attachment_id, sub.attachment_ids.as_deref())
+                            .into_iter()
+                            .filter(|&aid| sub_att_assocs.contains(&(sub.id, aid)))
+                            .filter_map(|aid| attachments_by_id.get(&aid))
+                            .map(|att| sg_short_attachment_json(att, now))
+                            .collect();
+                    obj.insert("attachments".into(), Value::Array(sub_atts));
 
                     // Provisional grades list (when moderator or provisional grader with >1 or other's pg)
                     if prov_or_mod {
@@ -712,7 +819,20 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
                                     sel.selected_provisional_grade_id == Some(pg.id)
                                 });
                                 pg_obj.insert("selected".into(), json!(selected));
-                                pg_obj.insert("crocodoc_urls".into(), Value::Array(vec![]));
+                                let crocodoc_urls: Vec<Value> = if role == GradingRole::Moderator {
+                                    sub_history_att_ids
+                                        .iter()
+                                        .map(|&aid| {
+                                            json!({
+                                                "attachment_id": aid,
+                                                "canvadoc_url": false,
+                                            })
+                                        })
+                                        .collect()
+                                } else {
+                                    vec![]
+                                };
+                                pg_obj.insert("crocodoc_urls".into(), Value::Array(crocodoc_urls));
                                 pg_obj.insert(
                                     "readonly".into(),
                                     json!(!pg.r#final && pg.scorer_id != me),
@@ -1112,6 +1232,147 @@ fn submission_base_json(
     m
 }
 
+fn parse_sub_attachment_ids(att_id: Option<i64>, att_ids: Option<&str>) -> Vec<i64> {
+    let mut out = Vec::new();
+    if let Some(raw) = att_ids {
+        for part in raw.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(id) = trimmed.parse::<i64>() {
+                if id != 0 && !out.contains(&id) {
+                    out.push(id);
+                }
+            }
+        }
+    }
+    if let Some(id) = att_id {
+        if id != 0 && !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+fn att_currently_locked(att: &db::SgAttachmentRow, now: NaiveDateTime) -> bool {
+    att.locked.unwrap_or(false)
+        || att.lock_at.is_some_and(|t| now > t)
+        || att.unlock_at.is_some_and(|t| now < t)
+        || att.file_state.as_deref() == Some("hidden")
+}
+
+fn sg_short_attachment_json(att: &db::SgAttachmentRow, now: NaiveDateTime) -> Value {
+    let mc = canvas_serializers::attachment::mime_class(att.content_type.as_deref());
+    json!({
+        "attachment": {
+            "id": att.id,
+            "mime_class": mc,
+            "currently_locked": att_currently_locked(att, now),
+        }
+    })
+}
+
+fn sg_versioned_attachments_json(
+    vsub: &db::SgSubmission,
+    a: &db::SgAssignment,
+    now: NaiveDateTime,
+    include_viewed_at: bool,
+    attachments_by_id: &HashMap<i64, db::SgAttachmentRow>,
+    failed_uploads: &HashSet<i64>,
+    user_groups: &HashSet<(i64, i64)>,
+    collected_att_ids: &mut Vec<i64>,
+) -> Vec<Value> {
+    let ids = parse_sub_attachment_ids(vsub.attachment_id, vsub.attachment_ids.as_deref());
+    let mut out = Vec::new();
+    for aid in ids {
+        let Some(att) = attachments_by_id.get(&aid) else {
+            continue;
+        };
+        let allowed = match att.context_type.as_deref() {
+            Some("User") => att.context_id == Some(vsub.user_id) || att.user_id == Some(vsub.user_id),
+            Some("Group") => {
+                att.context_id.is_some_and(|gid| {
+                    vsub.group_id == Some(gid) || user_groups.contains(&(vsub.user_id, gid))
+                })
+            }
+            Some("Assignment") => {
+                att.context_id == Some(a.id)
+                    && att.file_state.as_deref().unwrap_or("available") == "available"
+            }
+            _ => false,
+        };
+        if !allowed {
+            continue;
+        }
+        collected_att_ids.push(att.id);
+        let mc = canvas_serializers::attachment::mime_class(att.content_type.as_deref());
+        let upload_status = if failed_uploads.contains(&att.id) {
+            "failed"
+        } else {
+            "success"
+        };
+        let mut m = Map::new();
+        m.insert("id".into(), json!(att.id));
+        m.insert("content_type".into(), json!(att.content_type));
+        m.insert("context_id".into(), json!(att.context_id));
+        m.insert("context_type".into(), json!(att.context_type));
+        m.insert("display_name".into(), json!(att.display_name));
+        m.insert("filename".into(), json!(att.filename));
+        m.insert("size".into(), json!(att.size));
+        m.insert("workflow_state".into(), json!(att.workflow_state));
+        if include_viewed_at {
+            m.insert("viewed_at".into(), opt_time(att.viewed_at));
+        }
+        m.insert("mime_class".into(), json!(mc));
+        m.insert("currently_locked".into(), json!(att_currently_locked(att, now)));
+        m.insert(
+            "view_inline_ping_url".into(),
+            json!(format!("/assignments/{}/files/{}/inline_view", a.id, att.id)),
+        );
+        m.insert("canvadoc_url".into(), Value::Null);
+        m.insert("upload_status".into(), json!(upload_status));
+        m.insert("word_count".into(), json!(att.word_count));
+        out.push(json!({ "attachment": Value::Object(m) }));
+    }
+    out
+}
+
+fn build_quiz_submission_history(
+    sub: &db::SgSubmission,
+    quiz: &db::SgQuizRow,
+    qs_versions: &[db::SgQuizVersionRow],
+) -> Vec<Value> {
+    let mut out = Vec::with_capacity(qs_versions.len());
+    for v in qs_versions {
+        let parsed = v
+            .yaml
+            .as_deref()
+            .map(super::common::parse_yaml_object)
+            .unwrap_or_default();
+        let grade = parsed.get("score").cloned().unwrap_or(Value::Null);
+        let finished_at = parsed.get("finished_at").and_then(parse_version_time);
+        let late = if let Some(lp) = sub.late_policy_status.as_deref().filter(|s| !s.is_empty()) {
+            lp == "late"
+        } else if let (Some(fin), Some(due)) = (finished_at, sub.cached_due_date.or(quiz.due_at)) {
+            (fin - chrono::TimeDelta::seconds(60)) > due
+        } else {
+            false
+        };
+        out.push(json!({
+            "submission": {
+                "grade": grade,
+                "id": sub.id,
+                "show_grade_in_dropdown": true,
+                "submitted_at": opt_time(finished_at),
+                "late": late,
+                "version": v.number,
+            }
+        }));
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_submission_history(
     sub: &db::SgSubmission,
@@ -1122,6 +1383,11 @@ fn build_submission_history(
     custom_statuses_enabled: bool,
     now: NaiveDateTime,
     use_body_wc: bool,
+    include_att_viewed_at: bool,
+    attachments_by_id: &HashMap<i64, db::SgAttachmentRow>,
+    failed_uploads: &HashSet<i64>,
+    user_groups: &HashSet<(i64, i64)>,
+    collected_att_ids: &mut Vec<i64>,
 ) -> Vec<Value> {
     if versions.is_empty() {
         let mut inner = submission_base_json(
@@ -1134,7 +1400,21 @@ fn build_submission_history(
         );
         let (late, _, missing, lp_status) = submission_tardiness(sub, a, now);
         let wc = submission_word_count(sub, use_body_wc);
-        inner.insert("versioned_attachments".into(), Value::Array(vec![]));
+        let vatts = sg_versioned_attachments_json(
+            sub,
+            a,
+            now,
+            include_att_viewed_at,
+            attachments_by_id,
+            failed_uploads,
+            user_groups,
+            collected_att_ids,
+        );
+        if let Some(Value::Object(td)) = inner.get_mut("turnitin_data") {
+            merge_legacy_originality_data(td, sub, a, anon_students_asg);
+        }
+        let wc = word_count_with_attachments(wc, &vatts);
+        inner.insert("versioned_attachments".into(), Value::Array(vatts));
         inner.insert("late".into(), json!(late));
         inner.insert("missing".into(), json!(missing));
         inner.insert("external_tool_url".into(), Value::Null);
@@ -1187,6 +1467,11 @@ fn build_submission_history(
             .get("body_word_count")
             .and_then(Value::as_i64)
             .map(|n| n as i32);
+        vsub.attachment_id = parsed.get("attachment_id").and_then(Value::as_i64);
+        vsub.attachment_ids = parsed
+            .get("attachment_ids")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         vsub.late_policy_status = parsed
             .get("late_policy_status")
             .and_then(Value::as_str)
@@ -1236,7 +1521,21 @@ fn build_submission_history(
             );
             let (late, _, missing, lp_status) = submission_tardiness(&vsub, a, now);
             let wc = submission_word_count(&vsub, use_body_wc);
-            inner.insert("versioned_attachments".into(), Value::Array(vec![]));
+            let vatts = sg_versioned_attachments_json(
+                &vsub,
+                a,
+                now,
+                include_att_viewed_at,
+                attachments_by_id,
+                failed_uploads,
+                user_groups,
+                collected_att_ids,
+            );
+            if let Some(Value::Object(td)) = inner.get_mut("turnitin_data") {
+                merge_legacy_originality_data(td, &vsub, a, anon_students_asg);
+            }
+            let wc = word_count_with_attachments(wc, &vatts);
+            inner.insert("versioned_attachments".into(), Value::Array(vatts));
             inner.insert("late".into(), json!(late));
             inner.insert("missing".into(), json!(missing));
             inner.insert("external_tool_url".into(), Value::Null);
@@ -1250,6 +1549,44 @@ fn build_submission_history(
             json!({ "submission": Value::Object(inner) })
         })
         .collect()
+}
+
+fn merge_legacy_originality_data(
+    td: &mut Map<String, Value>,
+    sub: &db::SgSubmission,
+    a: &db::SgAssignment,
+    anon_students_asg: bool,
+) {
+    if a.vericite_enabled.unwrap_or(false) {
+        return;
+    }
+    let sub_ident = if anon_students_asg {
+        sub.anonymous_id.clone().unwrap_or_default()
+    } else {
+        sub.user_id.to_string()
+    };
+    let prefix = if anon_students_asg {
+        "anonymous_submissions"
+    } else {
+        "submissions"
+    };
+    let attempt_str = sub.attempt.map(|n| n.to_string()).unwrap_or_default();
+    let keys: Vec<String> = td
+        .keys()
+        .filter(|k| !matches!(k.as_str(), "webhook_info" | "provider" | "last_processed_attempt"))
+        .cloned()
+        .collect();
+    for asset_key in keys {
+        if let Some(Value::Object(entry)) = td.get_mut(&asset_key) {
+            if !entry.contains_key("view_report_url") {
+                let url = format!(
+                    "/courses/{}/assignments/{}/{}/{}/turnitin/{}?attempt={}",
+                    a.context_id, a.id, prefix, sub_ident, asset_key, attempt_str
+                );
+                entry.insert("view_report_url".into(), Value::String(url));
+            }
+        }
+    }
 }
 
 pub(crate) fn parse_version_time(v: &Value) -> Option<NaiveDateTime> {
@@ -1308,11 +1645,25 @@ fn submission_tardiness(
     (late, seconds_late, missing, status)
 }
 
+/// Rails `Submission#word_count` fallback: the summed `word_count` of the
+/// versioned attachments when the body doesn't count.
+fn word_count_with_attachments(wc: Option<i32>, vatts: &[Value]) -> Option<i32> {
+    if wc.is_some() || vatts.is_empty() {
+        return wc;
+    }
+    Some(
+        vatts
+            .iter()
+            .filter_map(|v| v["attachment"]["word_count"].as_i64())
+            .sum::<i64>() as i32,
+    )
+}
+
 fn submission_word_count(sub: &db::SgSubmission, use_body_wc: bool) -> Option<i32> {
-    if !matches!(
-        sub.submission_type.as_deref(),
-        Some("online_text_entry") | Some("discussion_topic")
-    ) {
+    // Rails `get_word_count_from_body?`
+    if sub.body.is_none()
+        || matches!(sub.submission_type.as_deref(), Some("online_quiz") | Some("online_upload"))
+    {
         return None;
     }
     if use_body_wc {
