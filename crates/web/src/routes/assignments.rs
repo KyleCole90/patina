@@ -735,7 +735,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
         ..Default::default()
     };
     let mut perm = CwPerm::load(&call, &scope, &CourseworkScope::default()).await?;
-    let (allowed, can_manage_asgs, can_read_all_asgs, can_include_vis, is_student, can_manage_grades) = perm
+    let (allowed, can_manage_asgs, read_as_admin, can_read_all_asgs, can_include_vis, is_student, can_manage_grades) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(course.id)];
             let can = |r: &str| p.grants(c, me.map(UserId), r);
@@ -750,7 +750,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
             let read_all = can("manage_grades") || can("read_as_admin") || gran;
             let inc_vis = can("read_as_admin") || can("manage_grades") || gran;
             let student = me.is_some() && can("participate_as_student");
-            (allowed, gran, read_all, inc_vis, student, can("manage_grades"))
+            (allowed, gran, can("read_as_admin"), read_all, inc_vis, student, can("manage_grades"))
         })
         .await?;
     if !allowed {
@@ -869,13 +869,12 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     };
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
 
-    if !candidate_asgs.is_empty() && can_manage_asgs {
-        if let Some(ce) = rows.course_extras.get(&course.id) {
-            if ce.is_master_course || ce.is_child_course {
-                return Err(Fallback("assignment_groups master_course_status"));
-            }
-        }
-    }
+    // `setup_master_course_restrictions` (needs read_as_admin) only when a manager sees assignments.
+    let mc_status = if !candidate_asgs.is_empty() && can_manage_asgs && read_as_admin {
+        master_course_status(&rows, course.id)
+    } else {
+        None
+    };
 
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
@@ -937,7 +936,7 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
                     include_overrides: has_str(&eff_includes, "overrides"),
                     include_score_statistics: has_str(&eff_includes, "score_statistics"),
                     include_assessment_requests: can_assessment_reqs,
-                    master_course_status: None,
+                    master_course_status: mc_status,
                     submissions: include_submission.then_some(&subs_by_asg),
                     observed_users,
                     empty_visibility_when_everyone: can_include_vis,
@@ -1228,13 +1227,7 @@ async fn assignments_action(
     };
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
 
-    if read_as_admin {
-        if let Some(ce) = rows.course_extras.get(&course.id) {
-            if ce.is_master_course || ce.is_child_course {
-                return Err(Fallback("assignments_api master_course_status"));
-            }
-        }
-    }
+    let mc_status = if read_as_admin { master_course_status(&rows, course.id) } else { None };
 
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
@@ -1279,7 +1272,7 @@ async fn assignments_action(
                     include_ab_guid: has_str(&includes, "ab_guid"),
                     include_checkpoints: has_str(&includes, "checkpoints"),
                     include_peer_review,
-                    master_course_status: None,
+                    master_course_status: mc_status,
                     submission: sub,
                     submission_includes: &includes,
                     ..AssignmentArgs::default()
@@ -1291,4 +1284,20 @@ async fn assignments_action(
         .await??;
 
     Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+/// `setup_master_course_restrictions`' status once the caller has checked `read_as_admin`.
+fn master_course_status(
+    rows: &AssignmentRows,
+    course_id: i64,
+) -> Option<canvas_serializers::assignment::MasterCourseStatus> {
+    use canvas_serializers::assignment::MasterCourseStatus;
+    let ce = rows.course_extras.get(&course_id)?;
+    if ce.is_master_course {
+        Some(MasterCourseStatus::Master)
+    } else if ce.is_child_course {
+        Some(MasterCourseStatus::Child)
+    } else {
+        None
+    }
 }
