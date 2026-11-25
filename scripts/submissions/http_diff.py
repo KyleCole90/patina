@@ -19,8 +19,27 @@ HEADERS = ["content-type", "link", "cache-control", "pragma", "www-authenticate"
 
 _SEED_PROC = None
 
+# Seeded ids the write diffs replace with "<key>" labels. Ids from different
+# tables can be equal, which would give one value two labels, so seed() reseeds
+# until they are distinct.
+ID_KEYS = ("course_id", "course_alloc_id", "a_alloc_id", "a_ckpt_id", "a_draft_id", "a_pr_parent_id", "a_pr_sub_id", "s_pr_sub_id", "s_pr_sub_anon_id", "sec1_id", "sec2_id",
+           "teacher_id", "student1_id", "student2_id",
+           "student3_id", "observer_id", "admin_id", "a1_id", "a2_id", "a3_id",
+           "s1_id", "s1_2_id", "s2_1_id", "s2_2_id", "s3_1_id",
+           "att_sub_id", "att_sub_folder_id", "c1_id", "c2_id", "c_hidden_id",
+           "c_draft_id", "ar1_id", "ar2_id")
+
 
 def seed():
+    for _ in range(10):
+        s = seed_once()
+        ids = [s[k] for k in ID_KEYS if s.get(k) is not None]
+        if len(ids) == len(set(ids)):
+            return s
+    raise RuntimeError("seeded ids kept colliding across tables")
+
+
+def seed_once():
     global _SEED_PROC
     if _SEED_PROC is None or _SEED_PROC.poll() is not None:
         cmd = [
@@ -348,14 +367,8 @@ def main():
 
         # Normalize generated IDs across separate seeds
         def norm_ids(val, base_seed):
-            id_keys = ("course_id", "course_alloc_id", "a_alloc_id", "a_ckpt_id", "a_draft_id", "a_pr_parent_id", "a_pr_sub_id", "s_pr_sub_id", "s_pr_sub_anon_id", "sec1_id", "sec2_id",
-                       "teacher_id", "student1_id", "student2_id",
-                       "student3_id", "observer_id", "admin_id", "a1_id", "a2_id", "a3_id",
-                       "s1_id", "s1_2_id", "s2_1_id", "s2_2_id", "s3_1_id",
-                       "att_sub_id", "att_sub_folder_id", "c1_id", "c2_id", "c_hidden_id",
-                       "c_draft_id", "ar1_id", "ar2_id")
-            by_int = {base_seed[k]: f"<{k}>" for k in id_keys if base_seed.get(k) is not None}
-            by_str = [(str(base_seed[k]), f"<{k}>") for k in id_keys if base_seed.get(k) is not None]
+            by_int = {base_seed[k]: f"<{k}>" for k in ID_KEYS if base_seed.get(k) is not None}
+            by_str = [(str(base_seed[k]), f"<{k}>") for k in ID_KEYS if base_seed.get(k) is not None]
 
             def walk(x, key=None):
                 if isinstance(x, bool) or x is None:
