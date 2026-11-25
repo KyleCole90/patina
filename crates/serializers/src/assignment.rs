@@ -533,7 +533,7 @@ impl AssignmentRows {
                 for a in &asgs {
                     if a.context_id == cid {
                         if let Some(mid) = a.migration_id.as_deref() {
-                            if mid.starts_with("master_course_") {
+                            if mid.starts_with("mastercourse_") {
                                 child_mids.push(mid.to_string());
                             }
                         }
@@ -1990,7 +1990,7 @@ impl AssignmentView<'_> {
         ];
         match status {
             MasterCourseStatus::Child => {
-                let Some(mid) = a.migration_id.as_deref().filter(|m| m.starts_with("master_course_")) else {
+                let Some(mid) = a.migration_id.as_deref().filter(|m| m.starts_with("mastercourse_")) else {
                     return Ok(());
                 };
                 hash.insert("is_master_course_child_content".into(), Value::Bool(true));
