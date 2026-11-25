@@ -17,6 +17,7 @@ use canvas_db::modules_rows::{
     self as mdb, AssignmentBasicMeta, AttachmentMeta, CompletionRequirement, ContentTagRow,
     ContextModuleRow, CourseRow, DiscussionMeta, Prerequisite, QuizMeta, WikiPageMeta, uniq_i64,
 };
+use canvas_policy::coursework_facts::{self, CourseworkScope};
 use canvas_policy::ids::{CourseId, UserId};
 use chrono::NaiveDateTime;
 use serde_json::{Value, json};
@@ -86,8 +87,10 @@ pub(super) struct FragmentData {
     pub not_deleted_mod_names: HashMap<i64, String>,
     pub active_mod_names: HashMap<i64, String>,
     pub module_ids_with_overrides: HashSet<i64>,
-    pub can_manage_assign_to: bool,
+    pub can_manage_assignments_edit: bool,
+    pub can_moderate_forum: bool,
     pub can_manage_wiki_assign_to: bool,
+    pub disc_ids_manage_assign_to: HashSet<i64>,
 }
 
 /// Shared render context for module & item ERB fragments.
@@ -356,17 +359,34 @@ pub(super) async fn load_fragment_data(
     let module_ids_with_overrides =
         mdb::active_module_override_ids_for_course(pool, course.id).await?;
 
-    // Course-level manage_assign_to permission (matches Assignment/Quiz/Discussion/WikiPage)
+    // The course rights behind each content type's `manage_assign_to`
+    // (Assignment, Quizzes::Quiz, WikiPage); topics ask their own policy.
     let cid = CourseId(course.id);
     let uid = me.map(UserId);
-    let (can_manage_assign_to, can_manage_wiki_assign_to) = perm
-        .ask(|p| {
+    if !disc_ids.is_empty() {
+        let cw = CourseworkScope { discussion_topics: disc_ids.clone(), ..Default::default() };
+        coursework_facts::load(pool, &mut perm.facts, &cw).await?;
+    }
+    let (can_manage_assignments_edit, can_moderate_forum, can_manage_wiki_assign_to, disc_ids_manage_assign_to) =
+        perm.ask(|p| {
             let c = &p.facts.courses[&cid];
-            let manage_asg = p.grants(c, uid, "manage_assignments_edit")
-                || p.grants(c, uid, "manage_assignments_add");
-            let manage_wiki = p.grants(c, uid, "manage_wiki_update")
-                || p.grants(c, uid, "manage_course_content_edit");
-            (manage_asg, manage_wiki)
+            let manage_disc: HashSet<i64> = disc_ids
+                .iter()
+                .copied()
+                .filter(|id| {
+                    p.facts
+                        .coursework
+                        .discussion_topics
+                        .get(id)
+                        .is_some_and(|dt| p.grants(dt, uid, "manage_assign_to"))
+                })
+                .collect();
+            (
+                p.grants(c, uid, "manage_assignments_edit"),
+                p.grants(c, uid, "moderate_forum"),
+                uid.is_some() && p.grants(c, uid, "manage_wiki_update"),
+                manage_disc,
+            )
         })
         .await?;
 
@@ -387,8 +407,10 @@ pub(super) async fn load_fragment_data(
         not_deleted_mod_names,
         active_mod_names,
         module_ids_with_overrides,
-        can_manage_assign_to,
+        can_manage_assignments_edit,
+        can_moderate_forum,
         can_manage_wiki_assign_to,
+        disc_ids_manage_assign_to,
     })
 }
 
@@ -567,7 +589,16 @@ fn item_show_assign_to(tag: &ContentTagRow, data: &FragmentData) -> bool {
 fn item_can_manage_assign_to(tag: &ContentTagRow, data: &FragmentData) -> bool {
     match tag.content_type_str() {
         "WikiPage" => data.can_manage_wiki_assign_to,
-        "Assignment" | "Quizzes::Quiz" | "Quiz" | "DiscussionTopic" => data.can_manage_assign_to,
+        "Quizzes::Quiz" | "Quiz" => data.can_manage_assignments_edit,
+        "Assignment" => {
+            data.can_manage_assignments_edit
+                && (data.can_moderate_forum
+                    || item_assignment(tag, data)
+                        .is_none_or(|a| a.submission_types.as_deref() != Some("discussion_topic")))
+        }
+        "DiscussionTopic" => tag
+            .content_id
+            .is_some_and(|id| data.disc_ids_manage_assign_to.contains(&id)),
         _ => false,
     }
 }
