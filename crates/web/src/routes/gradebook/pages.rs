@@ -892,7 +892,7 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     page::render(&req, &shell, page).await
 }
 
-async fn build_grading_periods_json(
+pub(crate) async fn build_grading_periods_json(
     pool: &canvas_db::PgPool,
     fenv: &FlagEnv<'_>,
     shell: &Shell,

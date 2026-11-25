@@ -2410,26 +2410,154 @@ pub async fn grade_summary_observed_students(
     observer_user_id: i64,
 ) -> Result<Vec<GradeSummaryStudentRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT DISTINCT ON (se.user_id)
-                se.id AS enrollment_id, se.user_id, se.course_id, se.course_section_id,
+        "SELECT se.id AS enrollment_id, se.user_id, se.course_id, se.course_section_id,
                 se.type AS enrollment_type, se.workflow_state,
                 u.name AS user_name, u.sortable_name, u.short_name
-         FROM public.enrollments oe
-         JOIN public.enrollments se
-           ON se.course_id = oe.course_id
-          AND se.user_id = oe.associated_user_id
-          AND se.type IN ('StudentEnrollment', 'StudentViewEnrollment')
-          AND se.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         FROM public.enrollments se
+         JOIN public.enrollment_states es ON es.enrollment_id = se.id
          JOIN public.users u ON u.id = se.user_id
-         WHERE oe.course_id = $1 AND oe.user_id = $2
-           AND oe.type = 'ObserverEnrollment'
-           AND oe.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
-           AND oe.associated_user_id IS NOT NULL
-         ORDER BY se.user_id, se.id ASC",
+         WHERE se.course_id = $1
+           AND se.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND se.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+           AND COALESCE(es.restricted_access, FALSE) = FALSE
+           AND se.user_id IN (
+               SELECT oe.associated_user_id
+               FROM public.enrollments oe
+               WHERE oe.course_id = $1 AND oe.user_id = $2
+                 AND oe.type = 'ObserverEnrollment'
+                 AND oe.workflow_state NOT IN ('deleted', 'rejected')
+                 AND oe.associated_user_id IS NOT NULL
+           )
+         ORDER BY se.id ASC",
     )
     .bind(course_id)
     .bind(observer_user_id)
     .fetch_all(pool)
+    .await
+}
+
+pub async fn find_grade_summary_users_json_rows(
+    pool: &PgPool,
+    user_ids: &[i64],
+) -> Result<Vec<GradeSummaryUserJsonRow>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, sortable_name, workflow_state, time_zone, created_at, updated_at,
+                avatar_image_url, avatar_image_source, avatar_image_updated_at,
+                school_name, school_position, short_name, deleted_at, show_user_services,
+                reminder_time_for_due_dates, reminder_time_for_grading, storage_quota,
+                visible_inbox_types, subscribe_to_emails, preferences, avatar_state,
+                locale, browser_locale, unread_conversations_count, stuck_sis_fields,
+                public, initial_enrollment_type, crocodoc_id, last_logged_out,
+                lti_context_id, turnitin_id, lti_id, pronouns, root_account_ids,
+                merged_into_user_id, instructure_identity_id
+         FROM public.users
+         WHERE id = ANY($1)",
+    )
+    .bind(user_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn grade_summary_observed_courses(
+    pool: &PgPool,
+    observer_id: i64,
+    student_id: i64,
+) -> Result<Vec<GradeSummaryCourseRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT c.id, c.name, c.enrollment_term_id,
+                COALESCE(
+                    (SELECT gpg.id FROM public.grading_period_groups gpg
+                     WHERE gpg.course_id = c.id AND gpg.workflow_state = 'active' LIMIT 1),
+                    et.grading_period_group_id
+                ) AS grading_period_group_id
+         FROM public.enrollments se
+         JOIN public.enrollments oe
+           ON oe.course_id = se.course_id
+          AND oe.user_id = $1
+          AND oe.associated_user_id = $2
+          AND oe.type = 'ObserverEnrollment'
+          AND oe.workflow_state <> 'deleted'
+         JOIN public.courses c ON c.id = se.course_id
+         LEFT JOIN public.enrollment_terms et ON et.id = c.enrollment_term_id
+         WHERE se.user_id = $2
+           AND se.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND se.workflow_state IN ('active', 'completed')
+           AND c.workflow_state IN ('available', 'completed')
+         ORDER BY c.id ASC",
+    )
+    .bind(observer_id)
+    .bind(student_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn grade_summary_student_period_assignment_ids(
+    pool: &PgPool,
+    course_id: i64,
+    student_id: i64,
+    grading_period_id: i64,
+    include_inactive: bool,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT s.assignment_id
+         FROM public.submissions s
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         INNER JOIN public.enrollments e ON e.user_id = s.user_id
+         WHERE s.workflow_state <> 'deleted'
+           AND s.user_id = $2
+           AND s.grading_period_id = $3
+           AND a.context_id = $1 AND a.context_type = 'Course'
+           AND a.workflow_state <> 'deleted' AND a.type = 'Assignment'
+           AND e.course_id = $1
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+           AND e.workflow_state <> 'deleted'
+           AND ($4 OR e.workflow_state <> 'inactive')",
+    )
+    .bind(course_id)
+    .bind(student_id)
+    .bind(grading_period_id)
+    .bind(include_inactive)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn grade_summary_effective_due_dates(
+    pool: &PgPool,
+    course_id: i64,
+    student_id: i64,
+) -> Result<Vec<(i64, Option<NaiveDateTime>, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT s.assignment_id, s.cached_due_date, s.grading_period_id
+         FROM public.submissions s
+         INNER JOIN public.assignments a ON a.id = s.assignment_id
+         WHERE s.workflow_state <> 'deleted'
+           AND s.user_id = $2
+           AND a.context_id = $1 AND a.context_type = 'Course'
+           AND a.workflow_state <> 'deleted' AND a.type = 'Assignment'",
+    )
+    .bind(course_id)
+    .bind(student_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn grade_summary_enrollment_period_score(
+    pool: &PgPool,
+    enrollment_id: i64,
+    grading_period_id: i64,
+) -> Result<Option<(Option<f64>, Option<i64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT override_score::float8, custom_grade_status_id
+         FROM public.scores
+         WHERE enrollment_id = $1 AND grading_period_id = $2 AND workflow_state <> 'deleted'
+         LIMIT 1",
+    )
+    .bind(enrollment_id)
+    .bind(grading_period_id)
+    .fetch_optional(pool)
     .await
 }
 

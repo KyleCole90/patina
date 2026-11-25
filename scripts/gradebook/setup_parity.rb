@@ -27,8 +27,9 @@ def seed_course(label, with_gp: false, with_lp: false, published: true, with_gs:
     c.update!(grading_standard_id: gs.id, settings: c.settings.merge(allow_final_grade_override: true))
   end
   if with_acc_gp
-    gpg = Account.default.grading_period_groups.create!(title: "AccGP #{label}")
-    gpg.grading_periods.create!(title: "AP1", start_date: 10.days.ago, end_date: 10.days.from_now, close_date: 20.days.from_now)
+    gpg = Account.default.grading_period_groups.create!(title: "AccGP #{label}", weighted: true, display_totals_for_all_grading_periods: true)
+    gpg.grading_periods.create!(title: "AP1", start_date: 10.days.ago, end_date: 10.days.from_now, close_date: 20.days.from_now, weight: 60.0)
+    gpg.grading_periods.create!(title: "AP2", start_date: 11.days.from_now, end_date: 30.days.from_now, close_date: 40.days.from_now, weight: 40.0)
     term = Account.default.enrollment_terms.create!(name: "Term #{label}", grading_period_group: gpg)
     c.update!(enrollment_term: term)
   end
@@ -59,6 +60,9 @@ def seed_course(label, with_gp: false, with_lp: false, published: true, with_gs:
   e1 = c.enroll_user(st1, "StudentEnrollment", enrollment_state: "active", section: s1)
   e2 = c.enroll_user(st2, "StudentEnrollment", enrollment_state: "active", section: s2)
   c.enroll_user(st_inactive, "StudentEnrollment", enrollment_state: "inactive", section: s1)
+  obs, obs_p = make_user("Observer #{label}", "obs_#{label}@example.com")
+  c.enroll_user(obs, "ObserverEnrollment", enrollment_state: "active", section: s1, associated_user_id: st1.id)
+  c.enroll_user(obs, "ObserverEnrollment", enrollment_state: "active", section: s2, associated_user_id: st2.id)
 
   ag = c.assignment_groups.create!(name: "Assignments")
   asg1 = c.assignments.create!(title: "HW 1", assignment_group: ag, points_possible: 100, workflow_state: "published", due_at: 2.days.ago)
@@ -119,6 +123,7 @@ def seed_course(label, with_gp: false, with_lp: false, published: true, with_gs:
     "st1_p" => st1_p.id,
     "st2_id" => st2.id,
     "st2_p" => st2_p.id,
+    "obs_p" => obs_p.id,
     "st_inactive_id" => st_inactive.id,
     "asg1_id" => asg1.id,
     "ag_id" => ag.id,

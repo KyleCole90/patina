@@ -12,6 +12,7 @@ use canvas_db::feature_flags::ContextRef;
 use canvas_db::gradebook_rows::{
     self as db, CourseRow, GradeSummaryAssignmentRow, GradeSummaryCommentRow,
     GradeSummaryGroupRow, GradeSummaryStatRow, GradeSummaryStudentRow, GradeSummarySubmissionRow,
+    GradingPeriodRow,
 };
 use canvas_flags::Env as FlagEnv;
 use canvas_policy::Policy;
@@ -22,8 +23,9 @@ use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::pages::{
-    custom_grade_status_as_json, flag_on, resolve_course_grading_standard_row,
-    resolve_outcome_proficiency_json, restrict_quantitative_data,
+    build_grading_periods_json, custom_grade_status_as_json, flag_on,
+    resolve_course_grading_standard_row, resolve_outcome_proficiency_json,
+    restrict_quantitative_data,
 };
 use super::{PrefSubKey, get_user_preference, parse_id};
 use crate::AppState;
@@ -370,6 +372,64 @@ fn display_score_str(
     format!("{pub_score} {pub_grade}")
 }
 
+fn trunc_minute(dt: NaiveDateTime) -> NaiveDateTime {
+    dt.date()
+        .and_hms_opt(dt.hour(), dt.minute(), 0)
+        .unwrap_or(dt)
+}
+
+fn period_in_date_range(p: &GradingPeriodRow, now: NaiveDateTime) -> bool {
+    let cur = trunc_minute(now);
+    trunc_minute(p.start_date) < cur && cur <= trunc_minute(p.end_date)
+}
+
+/// Checks `student_enrollment.grants_right?(me, :read_grades)` for a batch of enrollments.
+async fn read_grades_permissions(
+    pool: &canvas_db::PgPool,
+    fenv: &FlagEnv<'_>,
+    shell: &Shell,
+    course: &CourseRow,
+    enrollment_ids: &[i64],
+    student_user_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<HashMap<i64, bool>, Fallback> {
+    let mut users = vec![UserId(shell.user.id)];
+    for &uid in student_user_ids {
+        if uid != shell.user.id {
+            users.push(UserId(uid));
+        }
+    }
+    let scope = GroupScope {
+        users,
+        accounts: vec![
+            AccountId(course.account_id),
+            AccountId(course.root_account_id),
+            AccountId(shell.site_admin),
+        ],
+        courses: vec![CourseId(course.id)],
+        enrollments: enrollment_ids.to_vec(),
+        ..GroupScope::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let mut pf = crate::policy_flags::PolicyFlags::new(fenv.registry);
+    let me = Some(UserId(shell.user.id));
+    pf.settle(fenv, |f| {
+        let pol = Policy::new(&facts, f, now);
+        let mut out = HashMap::with_capacity(enrollment_ids.len());
+        for &eid in enrollment_ids {
+            let ok = facts
+                .group_facts
+                .enrollments
+                .get(&eid)
+                .is_some_and(|enr| pol.grants(enr, me, "read_grades"));
+            out.insert(eid, ok);
+        }
+        out
+    })
+    .await
+    .map_err(|_| Fallback("gradebooks#grade_summary policy eval"))
+}
+
 /// Checks `student_enrollment.grants_right?(me, :read_grades)` via `canvas_policy`.
 async fn can_read_enrollment_grades(
     pool: &canvas_db::PgPool,
@@ -380,26 +440,17 @@ async fn can_read_enrollment_grades(
     student_user_id: i64,
     now: NaiveDateTime,
 ) -> Result<bool, Fallback> {
-    let scope = GroupScope {
-        users: vec![UserId(shell.user.id), UserId(student_user_id)],
-        accounts: vec![
-            AccountId(course.account_id),
-            AccountId(course.root_account_id),
-            AccountId(shell.site_admin),
-        ],
-        courses: vec![CourseId(course.id)],
-        enrollments: vec![enrollment_id],
-        ..GroupScope::default()
-    };
-    let facts = load_groups(pool, &scope).await?;
-    let Some(enr) = facts.group_facts.enrollments.get(&enrollment_id) else {
-        return Ok(false);
-    };
-    let mut pf = crate::policy_flags::PolicyFlags::new(fenv.registry);
-    let me = Some(UserId(shell.user.id));
-    pf.settle(fenv, |f| Policy::new(&facts, f, now).grants(enr, me, "read_grades"))
-        .await
-        .map_err(|_| Fallback("gradebooks#grade_summary policy eval"))
+    let map = read_grades_permissions(
+        pool,
+        fenv,
+        shell,
+        course,
+        &[enrollment_id],
+        &[student_user_id],
+        now,
+    )
+    .await?;
+    Ok(map.get(&enrollment_id).copied().unwrap_or(false))
 }
 
 struct EffectiveAssignment<'a> {
@@ -440,7 +491,19 @@ async fn handle_grade_summary(
     };
 
     // Resolve target student enrollment (matching `GradeSummaryPresenter#student_enrollment`)
-    let observed_list = db::grade_summary_observed_students(pool, course_id, me).await?;
+    let observed_raw = db::grade_summary_observed_students(pool, course_id, me).await?;
+    let mut observed_by_user: Vec<(GradeSummaryStudentRow, Vec<i64>)> = Vec::new();
+    let mut obs_idx: HashMap<i64, usize> = HashMap::new();
+    for row in observed_raw {
+        if let Some(&idx) = obs_idx.get(&row.user_id) {
+            observed_by_user[idx].1.push(row.enrollment_id);
+        } else {
+            let idx = observed_by_user.len();
+            obs_idx.insert(row.user_id, idx);
+            let eid = row.enrollment_id;
+            observed_by_user.push((row, vec![eid]));
+        }
+    }
     let student: GradeSummaryStudentRow = if let Some(ref uid_str) = raw_user_id {
         let Some(target_uid) = parse_id(uid_str) else {
             return Err(Fallback("gradebooks#grade_summary invalid user_id"));
@@ -451,15 +514,16 @@ async fn handle_grade_summary(
             return Err(Fallback("gradebooks#grade_summary unauthorized HTML"));
         };
         st
-    } else if !observed_list.is_empty() {
-        let mut sorted = observed_list.clone();
+    } else if !observed_by_user.is_empty() {
+        let mut sorted: Vec<&GradeSummaryStudentRow> =
+            observed_by_user.iter().map(|(r, _)| r).collect();
         sorted.sort_by(|a, b| {
             a.sortable_name
                 .as_deref()
                 .unwrap_or("")
                 .cmp(b.sortable_name.as_deref().unwrap_or(""))
         });
-        sorted.into_iter().next().unwrap()
+        sorted[0].clone()
     } else {
         let Some(st) = db::find_grade_summary_student(pool, course_id, me, false).await? else {
             return Err(Fallback("gradebooks#grade_summary unauthorized HTML"));
@@ -486,23 +550,43 @@ async fn handle_grade_summary(
         return Err(Fallback("gradebooks#grade_summary unauthorized HTML"));
     }
 
-    // Grading periods fallback (only ~2 requests in check suite)
-    let (_gp_group, gp_rows) =
+    // Grading periods (`set_current_grading_period`)
+    let (gp_group, gp_rows) =
         db::course_grading_periods(pool, course.id, course.enrollment_term_id).await?;
-    if !gp_rows.is_empty() {
-        return Err(Fallback("gradebooks#grade_summary grading periods"));
-    }
+    let has_gp = !gp_rows.is_empty();
+    let current_gp_id: Option<i64> = if has_gp {
+        if let Some(raw_gpid) = req.params.get("grading_period_id").filter(|s| !s.is_empty()) {
+            Some(crate::api::paginate::ruby_to_i(raw_gpid))
+        } else {
+            let cur = gp_rows
+                .iter()
+                .find(|p| period_in_date_range(p, now))
+                .map(|p| p.id)
+                .unwrap_or(0);
+            Some(cur)
+        }
+    } else {
+        None
+    };
+    let view_all_gp = current_gp_id == Some(0);
+    let active_gp_id = if has_gp && !view_all_gp {
+        current_gp_id
+    } else {
+        None
+    };
+    let weighted_gp = has_gp
+        && gp_group
+            .as_ref()
+            .is_some_and(|g| g.course_id.is_none() && g.weighted.unwrap_or(false));
+    let aggregate_by_gp = has_gp && view_all_gp && weighted_gp;
 
     let course_ref = ContextRef::Course(course.id);
     let root_ref = ContextRef::Account(course.root_account_id);
     let sa_ref = ContextRef::Account(shell.site_admin);
 
     let student_is_user = student.user_id == me;
-    let user_is_observer = observed_list.iter().any(|o| o.user_id == student.user_id);
-    let multiple_observed = observed_list.len() > 1;
-    if multiple_observed {
-        return Err(Fallback("gradebooks#grade_summary multiple observed students"));
-    }
+    let user_is_observer = obs_idx.contains_key(&student.user_id);
+    let multiple_observed = observed_by_user.len() > 1;
     if db::grade_summary_user_has_nicknames(pool, me).await? {
         return Err(Fallback("gradebooks#grade_summary course nicknames"));
     }
@@ -616,6 +700,25 @@ async fn handle_grade_summary(
             }
         };
         effective_asgs.push(EffectiveAssignment { row: a, due_at });
+    }
+
+    // Filter by grading period when `GradingPeriodGradeSummaryPresenter` is active
+    if let Some(gid) = active_gp_id {
+        if gp_rows.iter().any(|p| p.id == gid) {
+            let allowed_aids: HashSet<i64> = db::grade_summary_student_period_assignment_ids(
+                pool,
+                course.id,
+                student.user_id,
+                gid,
+                elevated,
+            )
+            .await?
+            .into_iter()
+            .collect();
+            effective_asgs.retain(|ea| allowed_aids.contains(&ea.row.id));
+        } else {
+            effective_asgs.clear();
+        }
     }
 
     // Sort assignments by `assignment_order`
@@ -808,6 +911,26 @@ async fn handle_grade_summary(
         submissions_json.push(Value::Object(sj));
     }
 
+    // `@presenter.groups`: when filtering to a single grading period,
+    // `GradingPeriodGradeSummaryPresenter#groups` returns only the unique groups
+    // of the filtered `assignments`, in their order of appearance.
+    let visible_groups: Vec<GradeSummaryGroupRow> = if active_gp_id.is_some() {
+        let mut seen_gids = HashSet::new();
+        let mut vg = Vec::new();
+        for ea in &effective_asgs {
+            if let Some(gid) = ea.row.assignment_group_id {
+                if seen_gids.insert(gid) {
+                    if let Some(&g) = group_map.get(&gid) {
+                        vg.push(g.clone());
+                    }
+                }
+            }
+        }
+        vg
+    } else {
+        groups.clone()
+    };
+
     // Build `assignment_groups` JSON for ENV (`light_weight_ags_json`)
     let mut asgs_by_group: HashMap<i64, Vec<Value>> = HashMap::new();
     for ea in &effective_asgs {
@@ -822,7 +945,7 @@ async fn handle_grade_summary(
             }));
         }
     }
-    let ags_json: Vec<Value> = groups
+    let ags_json: Vec<Value> = visible_groups
         .iter()
         .map(|g| {
             json!({
@@ -835,18 +958,29 @@ async fn handle_grade_summary(
         .collect();
 
     let hide_final_grades = course_settings.truthy("hide_final_grade");
-    let exclude_total = hide_final_grades;
+    let exclude_total = hide_final_grades
+        || (has_gp
+            && view_all_gp
+            && gp_group
+                .as_ref()
+                .is_some_and(|g| !g.display_totals_for_all_grading_periods));
 
     // `sort_options`: Rails computes `assignments.uniq(&:assignment_group_id).length > 1`
-    // AFTER `aggregate_assignments` appends group totals (`assignment_group_id = g.id`)
+    // AFTER `aggregate_assignments` appends group/period totals
     // and the course total (`assignment_group_id = nil` when `!exclude_total`).
     let mut sort_opts: Vec<(&str, &str)> = vec![("Due Date", "due_at"), ("Name", "title")];
     let mut distinct_groups: HashSet<Option<i64>> = effective_asgs
         .iter()
         .map(|ea| ea.row.assignment_group_id)
         .collect();
-    for g in &groups {
-        distinct_groups.insert(Some(g.id));
+    if aggregate_by_gp {
+        for p in &gp_rows {
+            distinct_groups.insert(Some(p.id));
+        }
+    } else {
+        for g in &visible_groups {
+            distinct_groups.insert(Some(g.id));
+        }
     }
     if !exclude_total {
         distinct_groups.insert(None);
@@ -863,6 +997,8 @@ async fn handle_grade_summary(
     // `courses_with_grades`
     let courses_list = if student_is_user {
         db::grade_summary_student_courses(pool, student.user_id).await?
+    } else if user_is_observer {
+        db::grade_summary_observed_courses(pool, me, student.user_id).await?
     } else {
         vec![]
     };
@@ -871,7 +1007,7 @@ async fn handle_grade_summary(
             "id": course.id,
             "nickname": course.name,
             "url": format!("/courses/{}/grades", course.id),
-            "grading_period_set_id": Value::Null,
+            "grading_period_set_id": gp_group.as_ref().map(|g| g.id.to_string()),
         })]
     } else {
         courses_list
@@ -914,7 +1050,8 @@ async fn handle_grade_summary(
     };
 
     let show_total_as_points = course_settings.truthy("show_total_grade_as_points")
-        && course.group_weighting_scheme.as_deref() != Some("percent");
+        && course.group_weighting_scheme.as_deref() != Some("percent")
+        && !gp_group.as_ref().is_some_and(|g| g.weighted.unwrap_or(false));
     let default_tab = if default_lmgb
         && student_og_enabled
         && course_settings.truthy("default_student_gradebook_view")
@@ -946,6 +1083,72 @@ async fn handle_grade_summary(
         }
     };
 
+    // Grading period ENV JSON (`grading_periods`, `grading_period_set`, `grading_period`, `effective_due_dates`)
+    let (grading_periods_env, gp_set_env, grading_period_env, effective_due_dates_env) = if has_gp {
+        let (gps, gp_set) = build_grading_periods_json(
+            pool,
+            &fenv,
+            &shell,
+            &ctx,
+            gp_group.as_ref(),
+            &gp_rows,
+            now,
+        )
+        .await?;
+        // In `grade_summary`, `GradingPeriod#as_json_with_user_permissions` produces integer `id`
+        // (and Rails finds `grading_period` by `period[:id] == gp_id`).
+        let gps_int_id: Vec<Value> = gps
+            .into_iter()
+            .map(|mut v| {
+                if let Some(obj) = v.as_object_mut() {
+                    if let Some(id_num) = obj.get("id").and_then(Value::as_str).and_then(|s| s.parse::<i64>().ok()) {
+                        obj.insert("id".into(), json!(id_num));
+                    }
+                }
+                v
+            })
+            .collect();
+        let gp_set_val = match gp_set {
+            Some(mut set_v) => {
+                if let Some(obj) = set_v.as_object_mut() {
+                    obj.insert("grading_periods".into(), Value::Array(gps_int_id.clone()));
+                }
+                set_v
+            }
+            None => Value::Null,
+        };
+        let selected_gp = active_gp_id
+            .and_then(|gid| {
+                gps_int_id
+                    .iter()
+                    .find(|p| p.get("id").and_then(Value::as_i64) == Some(gid))
+                    .cloned()
+            })
+            .unwrap_or(Value::Null);
+        let eff_rows = db::grade_summary_effective_due_dates(pool, course.id, student.user_id).await?;
+        let mut eff_map = Map::new();
+        let uid_key = student.user_id.to_string();
+        for (aid, cached_due, gp_id) in eff_rows {
+            let mut inner = Map::new();
+            inner.insert(
+                uid_key.clone(),
+                json!({
+                    "due_at": cached_due.map(|d| crate::api::json::time(d.and_utc())),
+                    "grading_period_id": gp_id,
+                }),
+            );
+            eff_map.insert(aid.to_string(), Value::Object(inner));
+        }
+        (
+            Value::Array(gps_int_id),
+            gp_set_val,
+            selected_gp,
+            Value::Object(eff_map),
+        )
+    } else {
+        (Value::Null, Value::Null, Value::Null, Value::Null)
+    };
+
     let mut env = Map::new();
     env.insert("course_id".into(), json!(course.id));
     env.insert("restrict_quantitative_data".into(), json!(rqd));
@@ -961,14 +1164,14 @@ async fn handle_grade_summary(
         "grade_calc_ignore_unposted_anonymous_enabled".into(),
         json!(ignore_unposted_anon),
     );
-    env.insert("current_grading_period_id".into(), Value::Null);
+    env.insert("current_grading_period_id".into(), json!(current_gp_id));
     env.insert("current_assignment_sort_order".into(), json!(assignment_order));
-    env.insert("grading_period_set".into(), Value::Null);
-    env.insert("grading_period".into(), Value::Null);
-    env.insert("grading_periods".into(), Value::Null);
+    env.insert("grading_period_set".into(), gp_set_env);
+    env.insert("grading_period".into(), grading_period_env);
+    env.insert("grading_periods".into(), grading_periods_env);
     env.insert("hide_final_grades".into(), json!(hide_final_grades));
     env.insert("courses_with_grades".into(), Value::Array(courses_with_grades_json));
-    env.insert("effective_due_dates".into(), Value::Null);
+    env.insert("effective_due_dates".into(), effective_due_dates_env);
     env.insert("exclude_total".into(), json!(exclude_total));
     env.insert("gradebook_non_scoring_rubrics_enabled".into(), json!(non_scoring_rubrics));
     env.insert("rubric_assessments".into(), json!([]));
@@ -980,23 +1183,57 @@ async fn handle_grade_summary(
     env.insert("student_outcome_gradebook_enabled".into(), json!(student_og_enabled));
     env.insert("default_student_grade_summary_tab".into(), default_tab);
     env.insert("student_id".into(), json!(student.user_id));
-    let student_user_json = match db::find_grade_summary_user_json_row(pool, student.user_id).await? {
-        Some(u) => user_as_json(&u),
-        None => json!({
-            "id": student.user_id,
-            "name": student.user_name,
-            "sortable_name": student.sortable_name,
-            "short_name": student.short_name.as_deref().or(student.user_name.as_deref()),
-        }),
+    let students_env: Vec<Value> = if multiple_observed {
+        let all_eids: Vec<i64> = observed_by_user
+            .iter()
+            .flat_map(|(_, eids)| eids.iter().copied())
+            .collect();
+        let all_uids: Vec<i64> = observed_by_user.iter().map(|(r, _)| r.user_id).collect();
+        let perms = read_grades_permissions(
+            pool,
+            &fenv,
+            &shell,
+            &course,
+            &all_eids,
+            &all_uids,
+            now,
+        )
+        .await?;
+        let linkable_uids: Vec<i64> = observed_by_user
+            .iter()
+            .filter(|(_, eids)| eids.iter().all(|eid| perms.get(eid).copied().unwrap_or(false)))
+            .map(|(r, _)| r.user_id)
+            .collect();
+        let user_rows = db::find_grade_summary_users_json_rows(pool, &linkable_uids).await?;
+        let user_map: HashMap<i64, db::GradeSummaryUserJsonRow> =
+            user_rows.into_iter().map(|u| (u.id, u)).collect();
+        linkable_uids
+            .iter()
+            .filter_map(|uid| user_map.get(uid).map(user_as_json))
+            .collect()
+    } else {
+        let student_user_json = match db::find_grade_summary_user_json_row(pool, student.user_id).await? {
+            Some(u) => user_as_json(&u),
+            None => json!({
+                "id": student.user_id,
+                "name": student.user_name,
+                "sortable_name": student.sortable_name,
+                "short_name": student.short_name.as_deref().or(student.user_name.as_deref()),
+            }),
+        };
+        vec![student_user_json]
     };
-    env.insert("students".into(), Value::Array(vec![student_user_json]));
+    env.insert("students".into(), Value::Array(students_env));
     env.insert("outcome_proficiency".into(), outcome_prof);
     env.insert("outcome_service_results_to_canvas".into(), json!(os_results));
     env.insert("course_active_grading_scheme".into(), course_active_grading_scheme);
     if allow_fgo {
-        if let Some((ov_score, custom_status)) =
+        let score_opt = if let Some(gid) = active_gp_id {
+            db::grade_summary_enrollment_period_score(pool, student.enrollment_id, gid).await?
+        } else {
             db::grade_summary_enrollment_score(pool, student.enrollment_id).await?
-        {
+        };
+        if let Some((ov_score, custom_status)) = score_opt {
             if let Some(sc) = ov_score {
                 env.insert("effective_final_score".into(), json!(sc));
             }
@@ -1010,7 +1247,11 @@ async fn handle_grade_summary(
     env.insert("assignments_2_student_enabled".into(), json!(a2_student));
 
     // Render HTML body + right_side
-    let no_calculations = groups.is_empty() && exclude_total;
+    let no_calculations = if aggregate_by_gp {
+        gp_rows.is_empty() && exclude_total
+    } else {
+        visible_groups.is_empty() && exclude_total
+    };
     let editable = student_is_user && !no_calculations;
     let instui_nav = shell.flag(Owner::Root, "instui_nav");
     let use_responsive = shell.flag(Owner::Root, "responsive_student_grades_page");
@@ -1018,7 +1259,7 @@ async fn handle_grade_summary(
     let course_name = course.name.as_deref().unwrap_or("");
     let is_weighted = course.group_weighting_scheme.as_deref() == Some("percent");
     let total_weight: f64 = if is_weighted {
-        groups.iter().map(|g| g.group_weight.unwrap_or(0.0)).sum()
+        visible_groups.iter().map(|g| g.group_weight.unwrap_or(0.0)).sum()
     } else {
         0.0
     };
@@ -1030,13 +1271,15 @@ async fn handle_grade_summary(
         editable,
         no_calculations,
         is_weighted,
-        &groups,
+        &visible_groups,
+        aggregate_by_gp,
+        &gp_rows,
     );
 
     let (content, needs_progress_pill) = render_grade_summary_body(
         &course,
         &student,
-        &groups,
+        &visible_groups,
         &group_map,
         &effective_asgs,
         &sub_by_asg,
@@ -1052,6 +1295,8 @@ async fn handle_grade_summary(
         exclude_total,
         is_weighted,
         total_weight,
+        aggregate_by_gp,
+        &gp_rows,
         student_og_enabled,
         custom_statuses_enabled,
         suppress_assignments,
@@ -1205,6 +1450,8 @@ fn render_right_side(
     no_calculations: bool,
     is_weighted: bool,
     groups: &[GradeSummaryGroupRow],
+    aggregate_by_gp: bool,
+    gp_rows: &[GradingPeriodRow],
 ) -> String {
     let mut out = String::from("<div id=\"student-grades-right-content\" style=\"display: none;\">\n");
     if exclude_total {
@@ -1240,43 +1487,68 @@ fn render_right_side(
         "  <div id=\"student-grades-show-all\" class=\"show_all_details\">\n\
          <button type=\"button\" class=\"Button\" id=\"show_all_details_button\">Show All Details</button>\n\
          </div>\n\
-         <div id=\"assignments-not-weighted\">\n\
-         <div aria-label=\"Assignment Weights\">\n",
+         <div id=\"assignments-not-weighted\">\n",
     );
-    if is_weighted {
+    if aggregate_by_gp {
         out.push_str(
-            "<h2>Assignments are weighted by group:</h2>\n\
+            "<div aria-label=\"Grading Period Weights\">\n\
+             <h2>Grading periods are weighted</h2>\n\
              <table class=\"summary\">\n\
-             <thead><tr><th scope='col'>Group</th><th scope='col'>Weight</th></tr></thead>\n\
+             <thead><tr><th scope='col'>Grading Period</th><th scope='col'>Weight</th></tr></thead>\n\
              <tbody>\n",
         );
-        if groups.is_empty() {
-            out.push_str("<tr><th scope='row' colspan=\"2\">No Groups Set Up</th></tr>\n");
+        if gp_rows.is_empty() {
+            out.push_str("<tr><th scope='row' colspan=\"2\">No Grading Periods Set Up</th></tr>\n");
         } else {
-            let mut tally = 0.0_f64;
-            for g in groups {
-                let gname = html_escape(g.name.as_deref().unwrap_or("Group"));
-                let w_str = match g.group_weight {
-                    Some(w) => {
-                        tally += w;
-                        ruby_pct(w)
-                    }
-                    None => "None".to_string(),
+            for p in gp_rows {
+                let pname = html_escape(p.title.as_deref().unwrap_or("Grading Period"));
+                let w_str = match p.weight {
+                    Some(w) => ruby_pct(w),
+                    None => "none".to_string(),
                 };
                 out.push_str(&format!(
-                    "<tr><th scope='row'>{gname}</th><td>{w_str}</td></tr>\n"
+                    "<tr><th scope='row'>{pname}</th><td>{w_str}</td></tr>\n"
                 ));
             }
-            out.push_str(&format!(
-                "<tr style=\"font-weight: bold;\"><th scope='row'>Total</th><td>{}</td></tr>\n",
-                ruby_pct(tally)
-            ));
         }
-        out.push_str("</tbody></table>\n");
+        out.push_str("</tbody></table>\n</div>\n");
     } else {
-        out.push_str("<h2>Course assignments are not weighted.</h2>\n");
+        out.push_str("<div aria-label=\"Assignment Weights\">\n");
+        if is_weighted {
+            out.push_str(
+                "<h2>Assignments are weighted by group:</h2>\n\
+                 <table class=\"summary\">\n\
+                 <thead><tr><th scope='col'>Group</th><th scope='col'>Weight</th></tr></thead>\n\
+                 <tbody>\n",
+            );
+            if groups.is_empty() {
+                out.push_str("<tr><th scope='row' colspan=\"2\">No Groups Set Up</th></tr>\n");
+            } else {
+                let mut tally = 0.0_f64;
+                for g in groups {
+                    let gname = html_escape(g.name.as_deref().unwrap_or("Group"));
+                    let w_str = match g.group_weight {
+                        Some(w) => {
+                            tally += w;
+                            ruby_pct(w)
+                        }
+                        None => "None".to_string(),
+                    };
+                    out.push_str(&format!(
+                        "<tr><th scope='row'>{gname}</th><td>{w_str}</td></tr>\n"
+                    ));
+                }
+                out.push_str(&format!(
+                    "<tr style=\"font-weight: bold;\"><th scope='row'>Total</th><td>{}</td></tr>\n",
+                    ruby_pct(tally)
+                ));
+            }
+            out.push_str("</tbody></table>\n");
+        } else {
+            out.push_str("<h2>Course assignments are not weighted.</h2>\n");
+        }
+        out.push_str("</div>\n");
     }
-    out.push_str("</div>\n");
     if !no_calculations {
         out.push_str(
             "<div id=\"only_consider_graded_assignments_wrapper\" class=\"ic-Form-control ic-Form-control--checkbox\">\n\
@@ -1317,6 +1589,8 @@ fn render_grade_summary_body(
     exclude_total: bool,
     is_weighted: bool,
     total_weight: f64,
+    aggregate_by_gp: bool,
+    gp_rows: &[GradingPeriodRow],
     student_og_enabled: bool,
     custom_statuses_enabled: bool,
     suppress_assignments: bool,
@@ -1751,43 +2025,79 @@ fn render_grade_summary_body(
             ));
         }
 
-        // Pseudo-assignment rows: assignment group totals + final-grade total
-        for g in groups {
-            let gname = html_escape(g.name.as_deref().unwrap_or(""));
-            let gw_str = g.group_weight.map(|w| format!("{w}")).unwrap_or_default();
-            let rules_esc = html_escape(g.rules.as_deref().unwrap_or(""));
-            let pp_label = if is_weighted {
-                format!("{} of Final", ruby_pct(g.group_weight.unwrap_or(0.0)))
-            } else {
-                String::new()
-            };
-            out.push_str(&format!(
-                "<tr class=\"student_assignment hard_coded group_total\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_group-{}\">\n\
-                 <th class=\"title\" scope=\"row\">{gname}</th>\n\
-                 <td class=\"due\"></td><td class=\"submitted\"></td><td class=\"status\" scope=\"row\"></td>\n\
-                 <td class=\"assignment_score\">\n\
-                 <div style=\"position: relative; height: 100%;\" class=\"score_holder\">\n\
-                 <span class=\"tooltip\"><span class=\"grade\">\n\
-                 <span class=\"tooltip_wrap right\"><span class=\"tooltip_text score_teaser\">Total</span></span>-\n\
-                 </span></span>\n\
-                 <div style=\"display: none;\">\n\
-                 <span class=\"original_points\"></span><span class=\"original_score\"></span>\n\
-                 <span class=\"what_if_score\"></span><span class=\"student_entered_score\"></span>\n\
-                 <span class=\"submission_status\">none</span>\n\
-                 <span class=\"assignment_group_id\">{}</span>\n\
-                 <span class=\"assignment_id\">group-{}</span>\n\
-                 <span class=\"group_weight\">{gw_str}</span>\n\
-                 <span class=\"rules\">{rules_esc}</span>\n\
-                 </div></div></td>\n\
-                 <td class=\"asset_processors_cell\" data-assignment-id=\"group-{}\" data-submission-id=\"\" data-assignment-name=\"{gname}\"></td>\n\
-                 <td class=\"details\"><span class=\"possible points_possible\">{pp_label}</span></td><td></td>\n\
-                 </tr>\n\
-                 <tr id=\"final_grade_info_group-{}\" class=\"comments\" style=\"display: none;\"></tr>\n\
-                 <tr id=\"grade_info_group-{}\" class=\"comments grade_details\" style=\"display: none;\"></tr>\n\
-                 <tr id=\"comments_thread_group-{}\" class=\"comments comments_thread\" style=\"display: none;\"><td colspan=\"6\"></td></tr>\n\
-                 <tr id=\"rubric_group-{}\" class=\"rubric_assessments\" style=\"display: none;\"></tr>\n",
-                g.id, g.id, g.id, g.id, g.id, g.id, g.id, g.id
-            ));
+        // Pseudo-assignment rows: grading period totals (when viewing all weighted GPs)
+        // OR assignment group totals + final-grade total
+        if aggregate_by_gp {
+            for p in gp_rows {
+                let pname = html_escape(p.title.as_deref().unwrap_or(""));
+                let pw_str = p.weight.map(|w| format!("{w}")).unwrap_or_default();
+                let pp_label = format!("{} of Final", ruby_pct(p.weight.unwrap_or(0.0)));
+                out.push_str(&format!(
+                    "<tr class=\"student_assignment hard_coded group_total\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_period-{}\">\n\
+                     <th class=\"title\" scope=\"row\">{pname}</th>\n\
+                     <td class=\"due\"></td><td class=\"submitted\"></td><td class=\"status\" scope=\"row\"></td>\n\
+                     <td class=\"assignment_score\">\n\
+                     <div style=\"position: relative; height: 100%;\" class=\"score_holder\">\n\
+                     <span class=\"tooltip\"><span class=\"grade\">\n\
+                     <span class=\"tooltip_wrap right\"><span class=\"tooltip_text score_teaser\">Total</span></span>-\n\
+                     </span></span>\n\
+                     <div style=\"display: none;\">\n\
+                     <span class=\"original_points\"></span><span class=\"original_score\"></span>\n\
+                     <span class=\"what_if_score\"></span><span class=\"student_entered_score\"></span>\n\
+                     <span class=\"submission_status\">none</span>\n\
+                     <span class=\"assignment_group_id\">{}</span>\n\
+                     <span class=\"assignment_id\">period-{}</span>\n\
+                     <span class=\"group_weight\">{pw_str}</span>\n\
+                     <span class=\"rules\">[]</span>\n\
+                     </div></div></td>\n\
+                     <td class=\"asset_processors_cell\" data-assignment-id=\"period-{}\" data-submission-id=\"\" data-assignment-name=\"{pname}\"></td>\n\
+                     <td class=\"details\"><span class=\"possible points_possible\">{pp_label}</span></td><td></td>\n\
+                     </tr>\n\
+                     <tr id=\"final_grade_info_period-{}\" class=\"comments\" style=\"display: none;\"></tr>\n\
+                     <tr id=\"grade_info_period-{}\" class=\"comments grade_details\" style=\"display: none;\"></tr>\n\
+                     <tr id=\"comments_thread_period-{}\" class=\"comments comments_thread\" style=\"display: none;\"><td colspan=\"6\"></td></tr>\n\
+                     <tr id=\"rubric_period-{}\" class=\"rubric_assessments\" style=\"display: none;\"></tr>\n",
+                    p.id, p.id, p.id, p.id, p.id, p.id, p.id, p.id
+                ));
+            }
+        } else {
+            for g in groups {
+                let gname = html_escape(g.name.as_deref().unwrap_or(""));
+                let gw_str = g.group_weight.map(|w| format!("{w}")).unwrap_or_default();
+                let rules_esc = html_escape(g.rules.as_deref().unwrap_or(""));
+                let pp_label = if is_weighted {
+                    format!("{} of Final", ruby_pct(g.group_weight.unwrap_or(0.0)))
+                } else {
+                    String::new()
+                };
+                out.push_str(&format!(
+                    "<tr class=\"student_assignment hard_coded group_total\" data-muted=\"true\" data-pending_quiz=\"false\" id=\"submission_group-{}\">\n\
+                     <th class=\"title\" scope=\"row\">{gname}</th>\n\
+                     <td class=\"due\"></td><td class=\"submitted\"></td><td class=\"status\" scope=\"row\"></td>\n\
+                     <td class=\"assignment_score\">\n\
+                     <div style=\"position: relative; height: 100%;\" class=\"score_holder\">\n\
+                     <span class=\"tooltip\"><span class=\"grade\">\n\
+                     <span class=\"tooltip_wrap right\"><span class=\"tooltip_text score_teaser\">Total</span></span>-\n\
+                     </span></span>\n\
+                     <div style=\"display: none;\">\n\
+                     <span class=\"original_points\"></span><span class=\"original_score\"></span>\n\
+                     <span class=\"what_if_score\"></span><span class=\"student_entered_score\"></span>\n\
+                     <span class=\"submission_status\">none</span>\n\
+                     <span class=\"assignment_group_id\">{}</span>\n\
+                     <span class=\"assignment_id\">group-{}</span>\n\
+                     <span class=\"group_weight\">{gw_str}</span>\n\
+                     <span class=\"rules\">{rules_esc}</span>\n\
+                     </div></div></td>\n\
+                     <td class=\"asset_processors_cell\" data-assignment-id=\"group-{}\" data-submission-id=\"\" data-assignment-name=\"{gname}\"></td>\n\
+                     <td class=\"details\"><span class=\"possible points_possible\">{pp_label}</span></td><td></td>\n\
+                     </tr>\n\
+                     <tr id=\"final_grade_info_group-{}\" class=\"comments\" style=\"display: none;\"></tr>\n\
+                     <tr id=\"grade_info_group-{}\" class=\"comments grade_details\" style=\"display: none;\"></tr>\n\
+                     <tr id=\"comments_thread_group-{}\" class=\"comments comments_thread\" style=\"display: none;\"><td colspan=\"6\"></td></tr>\n\
+                     <tr id=\"rubric_group-{}\" class=\"rubric_assessments\" style=\"display: none;\"></tr>\n",
+                    g.id, g.id, g.id, g.id, g.id, g.id, g.id, g.id
+                ));
+            }
         }
 
         if !exclude_total {

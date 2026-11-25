@@ -243,6 +243,13 @@ check_read("gradebooks#grade_summary teacher 302", "GET", f"/courses/{rb['course
 check_read("gradebooks#grade_summary trailing slash 302", "GET", f"/courses/{rb['course_id']}/grades/", rb["teacher_p"], accept="text/html")
 check_read("gradebooks#grade_summary student HTML ENV", "GET", f"/courses/{rb['course_id']}/grades", rb["st1_p"], accept="text/html", html_env=True)
 check_read("gradebooks#grade_summary teacher->student HTML ENV", "GET", f"/courses/{rb['course_id']}/grades/{rb['st1_id']}", rb["teacher_p"], accept="text/html", html_env=True)
+check_read("gradebooks#grade_summary multi-observer default HTML ENV", "GET", f"/courses/{rb['course_id']}/grades", rb["obs_p"], accept="text/html", html_env=True)
+check_read("gradebooks#grade_summary multi-observer st2 HTML ENV", "GET", f"/courses/{rb['course_id']}/grades/{rb['st2_id']}", rb["obs_p"], accept="text/html", html_env=True)
+check_read("gradebooks#grade_summary course GP default HTML ENV", "GET", f"/courses/{rg['course_id']}/grades", rg["st1_p"], accept="text/html", html_env=True)
+check_read("gradebooks#grade_summary course GP all HTML ENV", "GET", f"/courses/{rg['course_id']}/grades?grading_period_id=0", rg["st1_p"], accept="text/html", html_env=True)
+check_read("gradebooks#grade_summary course GP specific HTML ENV", "GET", f"/courses/{rg['course_id']}/grades?grading_period_id={rg['gp_id']}", rg["st1_p"], accept="text/html", html_env=True)
+check_read("gradebooks#grade_summary weighted acc GP default HTML ENV", "GET", f"/courses/{ragp['course_id']}/grades", ragp["st1_p"], accept="text/html", html_env=True)
+check_read("gradebooks#grade_summary weighted acc GP all HTML ENV", "GET", f"/courses/{ragp['course_id']}/grades?grading_period_id=0", ragp["st1_p"], accept="text/html", html_env=True)
 check_read("gradebooks#grade_summary other student unauth", "GET", f"/courses/{rb['course_id']}/grades/{rb['st1_id']}", rb["st2_p"], accept="text/html")
 check_read("gradebook_uploads#new HTML ENV", "GET", f"/courses/{rb['course_id']}/gradebook_uploads/new", rb["teacher_p"], accept="text/html", html_env=True)
 
