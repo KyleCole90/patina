@@ -184,6 +184,11 @@ fn sweep_flash(app: &AppState, parts: &Parts, mut res: Response, now: i64) -> Re
     if res.headers().get_all(SET_COOKIE).iter().any(|v| v.to_str().is_ok_and(|c| c.starts_with(&prefix))) {
         return Err(Fallback("flash with a session write"));
     }
+    // the cookie carries the attributes test mode uses; force_ssl adds
+    // `Secure; SameSite=None` (config/initializers/session_store.rb)
+    if !app.test_mode {
+        return Err(Fallback("flash outside test mode"));
+    }
     let key = app.cookie_key.as_ref().ok_or(Fallback("flash without a cookie key"))?;
     let raw = parts
         .headers
