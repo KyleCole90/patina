@@ -505,25 +505,7 @@ async fn index_action(
     let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], is_teacher).await?;
     if !is_teacher && target_user.is_some() {
         if let Some(ref dau) = da_users {
-            if mdb::course_has_selective_release_overrides(pool, course.id).await? {
-                for t in &tags {
-                    if matches!(
-                        t.content_type_str(),
-                        "Quizzes::Quiz" | "Quiz" | "DiscussionTopic"
-                    ) {
-                        return Err(Fallback("DA filter for quiz/discussion module item"));
-                    }
-                }
-                let vis_asgs =
-                    mdb::visible_assignment_ids_for_students(pool, course.id, dau).await?;
-                let vis_wps =
-                    mdb::visible_wiki_page_ids_for_students(pool, course.id, dau).await?;
-                tags.retain(|t| match t.content_type_str() {
-                    "Assignment" => t.content_id.is_some_and(|id| vis_asgs.contains(&id)),
-                    "WikiPage" => t.content_id.is_some_and(|id| vis_wps.contains(&id)),
-                    _ => true,
-                });
-            }
+            super::progression::filter_tags_for_da(pool, course.id, dau, &mut tags, false).await?;
         }
     }
     if let Some(st) = search_term {

@@ -531,10 +531,14 @@ async fn toggle_collapse_action(
     let is_teacher = perm
         .ask(|p| p.grants(p.context_module(cm.id), Some(UserId(uid)), "read_as_admin"))
         .await?;
-    if !is_teacher && mdb::course_has_selective_release_overrides(pool, course.id).await? {
-        return Err(Fallback("toggle_collapse expand DA filter"));
+    let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], is_teacher).await?;
+    if !is_teacher {
+        if let Some(da_users) =
+            super::da_filter_user_ids(pool, &mut perm, &course, Some(uid), false).await?
+        {
+            super::progression::filter_tags_for_da(pool, course.id, &da_users, &mut tags, false).await?;
+        }
     }
-    let tags = mdb::context_module_tags_for_modules(pool, &[cm.id], is_teacher).await?;
     let asg_ids = uniq_i64(
         tags.iter()
             .filter(|t| t.content_type_str() == "Assignment")
@@ -895,10 +899,14 @@ async fn module_redirect_action(
         return web_unauthorized(&call, false);
     }
 
-    if !is_teacher && mdb::course_has_selective_release_overrides(pool, course.id).await? {
-        return Err(Fallback("module_redirect DA filter"));
+    let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], is_teacher).await?;
+    if !is_teacher {
+        if let Some(da_users) =
+            super::da_filter_user_ids(pool, &mut perm, &course, me, false).await?
+        {
+            super::progression::filter_tags_for_da(pool, course.id, &da_users, &mut tags, false).await?;
+        }
     }
-    let tags = mdb::context_module_tags_for_modules(pool, &[cm.id], is_teacher).await?;
     let non_sub: Vec<&mdb::ContentTagRow> = tags
         .iter()
         .filter(|t| t.content_type_str() != "ContextModuleSubHeader")

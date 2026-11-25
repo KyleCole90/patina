@@ -1164,6 +1164,325 @@ pub async fn visible_wiki_page_ids_for_students(
     Ok(ids.into_iter().collect())
 }
 
+/// Visible quiz IDs for students in a course (`QuizVisibility::Repositories::QuizVisibleToStudentRepository`).
+pub async fn visible_quiz_ids_for_students(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "WITH user_enr AS (
+           SELECT e.user_id, e.course_id, e.course_section_id
+           FROM public.enrollments e
+           WHERE e.course_id = $2 AND e.user_id = ANY($1)
+             AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+             AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         ),
+         vis_pairs AS (
+           -- quizzes visible to everyone
+           SELECT DISTINCT o.id AS quiz_id, e.user_id
+           FROM public.quizzes o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'Quizzes::Quiz'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           LEFT JOIN public.assignment_overrides ao
+             ON m.id = ao.context_module_id AND ao.workflow_state = 'active'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND o.only_visible_to_overrides = FALSE
+             AND (m.id IS NULL OR ao.context_module_id IS NULL)
+           UNION
+           -- quizzes visible to sections (quiz or module override)
+           SELECT DISTINCT o.id AS quiz_id, e.user_id
+           FROM public.quizzes o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'Quizzes::Quiz'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           JOIN public.assignment_overrides ao
+             ON e.course_section_id = ao.set_id AND ao.set_type = 'CourseSection'
+             AND (ao.quiz_id = o.id OR ao.context_module_id = m.id)
+             AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE)
+           EXCEPT
+           -- remove quizzes with unassigned section overrides
+           SELECT DISTINCT o.id AS quiz_id, e.user_id
+           FROM public.quizzes o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON e.course_section_id = ao.set_id AND ao.set_type = 'CourseSection'
+             AND ao.quiz_id = o.id AND ao.workflow_state = 'active' AND ao.unassign_item = TRUE
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           UNION
+           -- quizzes visible to non-collaborative groups
+           SELECT DISTINCT o.id AS quiz_id, e.user_id
+           FROM public.quizzes o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'Quizzes::Quiz'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           JOIN public.assignment_overrides ao
+             ON (ao.quiz_id = o.id OR ao.context_module_id = m.id)
+             AND ao.set_type = 'Group' AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+           JOIN public.groups g ON g.id = ao.set_id AND g.non_collaborative = TRUE
+           JOIN public.group_memberships gm
+             ON gm.group_id = g.id AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE)
+           EXCEPT
+           -- remove quizzes with unassigned non-collaborative group overrides
+           SELECT DISTINCT o.id AS quiz_id, e.user_id
+           FROM public.quizzes o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON ao.quiz_id = o.id AND ao.set_type = 'Group'
+             AND ao.workflow_state = 'active' AND ao.unassign_item = TRUE
+           JOIN public.groups g ON g.id = ao.set_id AND g.non_collaborative = TRUE
+           JOIN public.group_memberships gm
+             ON gm.group_id = g.id AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           UNION
+           -- quizzes with adhoc overrides
+           SELECT DISTINCT o.id AS quiz_id, e.user_id
+           FROM public.quizzes o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'Quizzes::Quiz'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           JOIN public.assignment_overrides ao
+             ON (ao.quiz_id = o.id OR ao.context_module_id = m.id)
+             AND ao.set_type = 'ADHOC' AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+           JOIN public.assignment_override_students aos
+             ON ao.id = aos.assignment_override_id AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE)
+           EXCEPT
+           -- remove quizzes with unassigned adhoc overrides
+           SELECT DISTINCT o.id AS quiz_id, e.user_id
+           FROM public.quizzes o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON ao.quiz_id = o.id AND ao.set_type = 'ADHOC'
+             AND ao.workflow_state = 'active' AND ao.unassign_item = TRUE
+           JOIN public.assignment_override_students aos
+             ON ao.id = aos.assignment_override_id AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           UNION
+           -- quizzes with course overrides
+           SELECT DISTINCT o.id AS quiz_id, e.user_id
+           FROM public.quizzes o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON e.course_id = ao.set_id AND ao.set_type = 'Course'
+             AND ao.quiz_id = o.id AND ao.workflow_state = 'active'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+         )
+         SELECT DISTINCT quiz_id FROM vis_pairs",
+    )
+    .bind(user_ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+/// Visible discussion topic IDs for students in a course (`DiscussionTopic.visible_ids_by_user` +
+/// `UngradedDiscussionVisibleToStudentRepository`).
+pub async fn visible_discussion_ids_for_students(
+    pool: &PgPool,
+    course_id: i64,
+    user_ids: &[i64],
+    visible_assignment_ids: &HashSet<i64>,
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if user_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let mut out: HashSet<i64> = HashSet::new();
+
+    // 1. Graded discussions whose assignment is visible
+    if !visible_assignment_ids.is_empty() {
+        let asg_vec: Vec<i64> = visible_assignment_ids.iter().copied().collect();
+        let graded_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM public.discussion_topics
+             WHERE context_type = 'Course' AND context_id = $1
+               AND assignment_id = ANY($2)",
+        )
+        .bind(course_id)
+        .bind(&asg_vec)
+        .fetch_all(pool)
+        .await?;
+        out.extend(graded_ids);
+    }
+
+    // 2. Section-specific discussions (`DiscussionTopicSectionVisibility`)
+    let sec_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT DISTINCT dt.id
+         FROM public.discussion_topics dt
+         JOIN public.discussion_topic_section_visibilities dtsv
+           ON dtsv.discussion_topic_id = dt.id AND dtsv.workflow_state = 'active'
+         JOIN public.enrollments e
+           ON e.course_section_id = dtsv.course_section_id
+           AND e.course_id = $2 AND e.user_id = ANY($1)
+           AND e.workflow_state <> 'deleted'
+         WHERE dt.context_type = 'Course' AND dt.context_id = $2",
+    )
+    .bind(user_ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    out.extend(sec_ids);
+
+    // 3. Ungraded non-section-specific discussions (`UngradedDiscussionVisibleToStudentRepository`)
+    let ungraded_ids: Vec<i64> = sqlx::query_scalar(
+        "WITH user_enr AS (
+           SELECT e.user_id, e.course_id, e.course_section_id
+           FROM public.enrollments e
+           WHERE e.course_id = $2 AND e.user_id = ANY($1)
+             AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+             AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+         ),
+         vis_pairs AS (
+           -- discussions visible to everyone
+           SELECT DISTINCT o.id AS topic_id, e.user_id
+           FROM public.discussion_topics o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'DiscussionTopic'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           LEFT JOIN public.assignment_overrides ao
+             ON m.id = ao.context_module_id AND ao.workflow_state = 'active'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND o.only_visible_to_overrides = FALSE
+             AND (m.id IS NULL OR ao.context_module_id IS NULL)
+           UNION
+           -- discussions visible to sections
+           SELECT DISTINCT o.id AS topic_id, e.user_id
+           FROM public.discussion_topics o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'DiscussionTopic'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           JOIN public.assignment_overrides ao
+             ON e.course_section_id = ao.set_id AND ao.set_type = 'CourseSection'
+             AND (ao.discussion_topic_id = o.id OR ao.context_module_id = m.id)
+             AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE)
+           EXCEPT
+           -- remove unassigned section overrides
+           SELECT DISTINCT o.id AS topic_id, e.user_id
+           FROM public.discussion_topics o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON e.course_section_id = ao.set_id AND ao.set_type = 'CourseSection'
+             AND ao.discussion_topic_id = o.id AND ao.workflow_state = 'active' AND ao.unassign_item = TRUE
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           UNION
+           -- discussions visible to non-collaborative groups
+           SELECT DISTINCT o.id AS topic_id, e.user_id
+           FROM public.discussion_topics o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'DiscussionTopic'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           JOIN public.assignment_overrides ao
+             ON (ao.discussion_topic_id = o.id OR ao.context_module_id = m.id)
+             AND ao.set_type = 'Group' AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+           JOIN public.groups g ON g.id = ao.set_id AND g.non_collaborative = TRUE
+           JOIN public.group_memberships gm
+             ON gm.group_id = g.id AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE)
+           EXCEPT
+           -- remove unassigned non-collaborative group overrides
+           SELECT DISTINCT o.id AS topic_id, e.user_id
+           FROM public.discussion_topics o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON ao.discussion_topic_id = o.id AND ao.set_type = 'Group'
+             AND ao.workflow_state = 'active' AND ao.unassign_item = TRUE
+           JOIN public.groups g ON g.id = ao.set_id AND g.non_collaborative = TRUE
+           JOIN public.group_memberships gm
+             ON gm.group_id = g.id AND gm.user_id = e.user_id AND gm.workflow_state = 'accepted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           UNION
+           -- discussions with adhoc overrides
+           SELECT DISTINCT o.id AS topic_id, e.user_id
+           FROM public.discussion_topics o
+           JOIN user_enr e ON e.course_id = o.context_id
+           LEFT JOIN public.content_tags t
+             ON t.content_id = o.id AND t.content_type = 'DiscussionTopic'
+             AND t.tag_type = 'context_module' AND t.workflow_state <> 'deleted'
+           LEFT JOIN public.context_modules m ON m.id = t.context_module_id AND m.workflow_state <> 'deleted'
+           JOIN public.assignment_overrides ao
+             ON (ao.discussion_topic_id = o.id OR ao.context_module_id = m.id)
+             AND ao.set_type = 'ADHOC' AND ao.workflow_state = 'active' AND ao.unassign_item = FALSE
+           JOIN public.assignment_override_students aos
+             ON ao.id = aos.assignment_override_id AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+             AND (m.id IS NOT NULL OR o.only_visible_to_overrides = TRUE)
+           EXCEPT
+           -- remove unassigned adhoc overrides
+           SELECT DISTINCT o.id AS topic_id, e.user_id
+           FROM public.discussion_topics o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON ao.discussion_topic_id = o.id AND ao.set_type = 'ADHOC'
+             AND ao.workflow_state = 'active' AND ao.unassign_item = TRUE
+           JOIN public.assignment_override_students aos
+             ON ao.id = aos.assignment_override_id AND aos.user_id = e.user_id AND aos.workflow_state <> 'deleted'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+           UNION
+           -- discussions with course overrides
+           SELECT DISTINCT o.id AS topic_id, e.user_id
+           FROM public.discussion_topics o
+           JOIN user_enr e ON e.course_id = o.context_id
+           JOIN public.assignment_overrides ao
+             ON e.course_id = ao.set_id AND ao.set_type = 'Course'
+             AND ao.discussion_topic_id = o.id AND ao.workflow_state = 'active'
+           WHERE o.context_type = 'Course' AND o.context_id = $2
+             AND o.workflow_state NOT IN ('deleted', 'unpublished')
+         )
+         SELECT DISTINCT vp.topic_id
+         FROM vis_pairs vp
+         JOIN public.discussion_topics dt ON dt.id = vp.topic_id
+         WHERE dt.assignment_id IS NULL AND dt.is_section_specific = FALSE",
+    )
+    .bind(user_ids)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    out.extend(ungraded_ids);
+
+    Ok(out)
+}
+
 /// Check if user has any non-deleted enrollment in the course (`Course#includes_user?`).
 pub async fn course_includes_user(
     pool: &PgPool,

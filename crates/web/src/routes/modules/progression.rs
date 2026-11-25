@@ -331,6 +331,64 @@ async fn trigger_dependent_reevaluation(
     Ok(())
 }
 
+/// Filters a module's tags for Differentiated Assignments / Selective Release visibility.
+/// Mirrors `ContextModule#filter_tags_for_da` (or course-wide `ContentTag.visible_to_students_in_course_with_da`
+/// when `require_module_vis` is true).
+pub(crate) async fn filter_tags_for_da(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    da_users: &[i64],
+    tags: &mut Vec<ContentTagRow>,
+    require_module_vis: bool,
+) -> Result<(), Fallback> {
+    if tags.is_empty() || !mdb::course_has_selective_release_overrides(pool, course_id).await? {
+        return Ok(());
+    }
+    let has_asg = tags.iter().any(|t| t.content_type_str() == "Assignment");
+    let has_wp = tags.iter().any(|t| t.content_type_str() == "WikiPage");
+    let has_quiz = tags
+        .iter()
+        .any(|t| matches!(t.content_type_str(), "Quizzes::Quiz" | "Quiz"));
+    let has_disc = tags
+        .iter()
+        .any(|t| t.content_type_str() == "DiscussionTopic");
+
+    let vis_mods = if require_module_vis {
+        mdb::visible_module_ids_for_students(pool, course_id, da_users).await?
+    } else {
+        HashSet::new()
+    };
+    let vis_asgs = if has_asg || has_disc {
+        mdb::visible_assignment_ids_for_students(pool, course_id, da_users).await?
+    } else {
+        HashSet::new()
+    };
+    let vis_wps = if has_wp {
+        mdb::visible_wiki_page_ids_for_students(pool, course_id, da_users).await?
+    } else {
+        HashSet::new()
+    };
+    let vis_quizzes = if has_quiz {
+        mdb::visible_quiz_ids_for_students(pool, course_id, da_users).await?
+    } else {
+        HashSet::new()
+    };
+    let vis_discs = if has_disc {
+        mdb::visible_discussion_ids_for_students(pool, course_id, da_users, &vis_asgs).await?
+    } else {
+        HashSet::new()
+    };
+
+    tags.retain(|t| match t.content_type_str() {
+        "Assignment" => t.content_id.is_some_and(|id| vis_asgs.contains(&id)),
+        "WikiPage" => t.content_id.is_some_and(|id| vis_wps.contains(&id)),
+        "Quizzes::Quiz" | "Quiz" => t.content_id.is_some_and(|id| vis_quizzes.contains(&id)),
+        "DiscussionTopic" => t.content_id.is_some_and(|id| vis_discs.contains(&id)),
+        _ => !require_module_vis || t.context_module_id.is_some_and(|mid| vis_mods.contains(&mid)),
+    });
+    Ok(())
+}
+
 /// `ContextModule#content_tags_for(user, is_teacher: false, ignore_observer_logic: true)`.
 async fn load_student_tags_for_module(
     pool: &canvas_db::PgPool,
@@ -351,25 +409,7 @@ async fn load_student_tags_for_module(
     }
 
     let mut tags = mdb::context_module_tags_for_modules(pool, &[cm.id], false).await?;
-    if mdb::course_has_selective_release_overrides(pool, course.id).await? {
-        let da_users = vec![uid];
-        let vis_mods = mdb::visible_module_ids_for_students(pool, course.id, &da_users).await?;
-        let vis_asgs = mdb::visible_assignment_ids_for_students(pool, course.id, &da_users).await?;
-        let vis_wps = mdb::visible_wiki_page_ids_for_students(pool, course.id, &da_users).await?;
-        for t in &tags {
-            if matches!(
-                t.content_type_str(),
-                "Quizzes::Quiz" | "Quiz" | "DiscussionTopic"
-            ) {
-                return Err(Fallback("progression evaluation DA quiz/discussion"));
-            }
-        }
-        tags.retain(|t| match t.content_type_str() {
-            "Assignment" => t.content_id.is_some_and(|id| vis_asgs.contains(&id)),
-            "WikiPage" => t.content_id.is_some_and(|id| vis_wps.contains(&id)),
-            _ => t.context_module_id.is_some_and(|mid| vis_mods.contains(&mid)),
-        });
-    }
+    filter_tags_for_da(pool, course.id, &[uid], &mut tags, false).await?;
     Ok(tags)
 }
 

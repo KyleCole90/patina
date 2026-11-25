@@ -689,26 +689,7 @@ pub(crate) async fn module_items_visible_to(
         .await?;
     let mut tags = mdb::course_context_module_tags(pool, course.id, view_unpub).await?;
     if let Some(da_users) = da_filter_user_ids(pool, perm, course, user_id, view_unpub).await? {
-        if mdb::course_has_selective_release_overrides(pool, course.id).await? {
-            let vis_mods = mdb::visible_module_ids_for_students(pool, course.id, &da_users).await?;
-            let vis_asgs =
-                mdb::visible_assignment_ids_for_students(pool, course.id, &da_users).await?;
-            let vis_wps =
-                mdb::visible_wiki_page_ids_for_students(pool, course.id, &da_users).await?;
-            for t in &tags {
-                if matches!(
-                    t.content_type_str(),
-                    "Quizzes::Quiz" | "Quiz" | "DiscussionTopic"
-                ) {
-                    return Err(Fallback("DA filter for quiz/discussion module item"));
-                }
-            }
-            tags.retain(|t| match t.content_type_str() {
-                "Assignment" => t.content_id.is_some_and(|id| vis_asgs.contains(&id)),
-                "WikiPage" => t.content_id.is_some_and(|id| vis_wps.contains(&id)),
-                _ => t.context_module_id.is_some_and(|mid| vis_mods.contains(&mid)),
-            });
-        }
+        progression::filter_tags_for_da(pool, course.id, &da_users, &mut tags, true).await?;
     }
     Ok(tags)
 }
