@@ -331,10 +331,11 @@ impl AssignmentRows {
                     }
                     None => None,
                 };
+                // `r.assignments` is filled at the end of `load`, so read `asgs`.
                 let (sub_asgs, normal_asgs): (Vec<i64>, Vec<i64>) = c_asgs
                     .iter()
                     .copied()
-                    .partition(|id| r.assignments.get(id).is_some_and(|a| a.has_sub_assignments));
+                    .partition(|id| asgs.iter().any(|a| a.id == *id && a.has_sub_assignments));
                 if need.include_needs_grading {
                     for (aid, cnt) in adb::needs_grading_counts(pool, cid, &normal_asgs, vis_secs.as_deref()).await? {
                         r.needs_grading_counts.insert(aid, cnt);

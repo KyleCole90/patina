@@ -195,6 +195,7 @@ if fx.get("pr_cp_read"):
         reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['pr_asg_id']}?include[]=peer_review&include[]=all_dates&override_assignment_dates=false"))
         reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['pr_plain_id']}?include[]=peer_review"))
         reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['cp_asg_id']}?include[]=checkpoints"))
+        reads.append((who, f"/api/v1/courses/{c}/assignments/{pc['cp_asg_id']}?include[]=checkpoints&needs_grading_count_by_section=true"))
 
 read_same = read_diffs = 0
 for who, path in reads:
@@ -369,8 +370,41 @@ write_cases = [
      lambda t: {}),
     ("asg_create_with_students", "POST", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments.json", "teacher",
      lambda t: {"assignment": {"name": "SLM Job HW", "points_possible": 10, "published": True, "submission_types": ["online_text_entry"]}}),
+    ("asg_create_editview_complex", "POST", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments.json", "teacher",
+     lambda t: {"assignment": {
+         "name": "EditView HW", "points_possible": 15, "published": True,
+         "submission_types": ["online_text_entry"], "grading_type": "points",
+         "notify_of_update": False, "moderated_grading": False, "grader_count": 0,
+         "final_grader_id": None, "grader_comments_visible_to_graders": True,
+         "graders_anonymous_to_graders": False, "grader_names_visible_to_final_grader": True,
+         "anonymous_grading": False, "require_lockdown_browser": False,
+         "asset_processors": [], "ab_guid": [], "grading_standard_id": None,
+         "group_category_id": None, "integration_data": {},
+         "external_tool_tag_attributes": {
+             "url": "", "title": "", "new_tab": False, "custom_params": "", "line_item": "",
+             "external_data": "", "link_settings": {"selection_width": "", "selection_height": ""},
+         },
+         "assignment_overrides": [{"student_ids": [t["student1_id"]], "title": "Stu1", "due_at": "2027-06-10T12:00:00Z"}],
+     }}),
     ("asg_update_with_students", "PUT", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}.json", "teacher",
-     lambda t: {"assignment": {"name": "Adhoc Updated", "points_possible": 12}}),
+     lambda t: {"assignment": {
+         "name": "Adhoc Updated", "points_possible": 12, "notify_of_update": False,
+         "asset_processors": [], "require_lockdown_browser": False,
+         "external_tool_tag_attributes": {"url": "", "new_tab": False},
+         "assignment_overrides": [{"student_ids": [t["student2_id"]], "title": "Stu2", "due_at": "2027-06-12T12:00:00Z"}],
+     }}),
+    ("date_details_update_asg_overrides", "PUT", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/date_details", "teacher",
+     lambda t: {
+         "due_at": "2027-08-10T12:00:00Z", "reply_to_topic_due_at": None,
+         "required_replies_due_at": None, "only_visible_to_overrides": False,
+         "assignment_overrides": [{"student_ids": [t["student1_id"]], "title": "DD Stu1", "due_at": "2027-08-12T12:00:00Z"}],
+     }),
+    ("date_details_clear_asg_overrides", "PUT", lambda t: f"/api/v1/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/date_details", "teacher",
+     lambda t: {
+         "due_at": "2027-08-15T12:00:00Z", "reply_to_topic_due_at": None,
+         "required_replies_due_at": None, "only_visible_to_overrides": False,
+         "assignment_overrides": [],
+     }),
     ("selection_test_empty_400", "POST", lambda t: "/selection_test", "teacher",
      lambda t: {}),
 ]
@@ -417,7 +451,7 @@ def extract_html_facts(html):
         "prefetch": prefetch.group(0).strip() if prefetch else None,
         "has_hidden_div": '<div id="hidden"></div>' in html,
         "has_keyboard_nav": '<div id="keyboard_navigation">' in html,
-        "has_student_view": "student_view/1" in html,
+        "has_student_view": "student_view/1" in html.replace("&#x2f;", "/"),
         "env": env,
     }
 
@@ -431,10 +465,22 @@ for c in world["courses"][:6]:
         html_cases.append((who, f"/courses/{c_str}/assignments"))
     aids = asgs_by_course.get(c_str, [])
     if aids and viewers:
+        html_cases.append((viewers[0], f"/courses/{c_str}/assignments/{aids[0]}"))
+        if len(viewers) > 1:
+            html_cases.append((viewers[1], f"/courses/{c_str}/assignments/{aids[0]}"))
         html_cases.append((viewers[0], f"/courses/{c_str}/assignments/new"))
         html_cases.append((viewers[0], f"/courses/{c_str}/assignments/{aids[0]}/edit"))
         html_cases.append((viewers[0], f"/courses/{c_str}/assignments/{aids[0]}/peer_reviews"))
         html_cases.append((viewers[0], f"/courses/{c_str}/assignments/{aids[0]}/moderate"))
+if fx.get("rails"):
+    t = fx["rails"]
+    logins[str(t["teacher_id"])] = str(t["teacher_pseudonym"])
+    logins[str(t["student1_id"])] = str(t["student1_pseudonym"])
+    html_cases.append((str(t["teacher_id"]), f"/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}"))
+    html_cases.append((str(t["student1_id"]), f"/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}"))
+    html_cases.append((str(t["teacher_id"]), f"/courses/{t['course_s_id']}/assignments/new"))
+    html_cases.append((str(t["teacher_id"]), f"/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/edit"))
+    html_cases.append((str(t["student1_id"]), f"/courses/{t['course_s_id']}/assignments/{t['a_adhoc_id']}/edit"))
 
 html_same = html_diffs = 0
 for who, path in html_cases:

@@ -190,6 +190,11 @@ async fn show_action(call: Call, raw_course: String, raw_group: String, lang: Op
         ..AssignmentNeed::default()
     };
     let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    // Rust's count for checkpointed parents differs from Rails here (0 vs 1,
+    // http_diff.py); hand those to Rails until the cause is found.
+    if need.include_needs_grading && rows.assignments.values().any(|a| a.has_sub_assignments) {
+        return Err(Fallback("assignment_groups#show checkpoint needs_grading_count"));
+    }
     let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
     let mut perm = CwPerm::load(&call, &gscope, &cw_scope).await?;
     let enc_key = encryption_key(&call)?.to_string();

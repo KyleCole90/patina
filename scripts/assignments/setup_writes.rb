@@ -211,6 +211,11 @@ AssignmentOverride.create!(
   set: pr_sec1,
   due_at: Time.utc(2027, 6, 6, 12, 0, 0)
 )
+cp_sub1.submissions.where(user: pr_student).first_or_initialize.update!(
+  submission_type: "discussion_topic",
+  workflow_state: "submitted",
+  submitted_at: Time.utc(2027, 6, 4, 12, 0, 0)
+)
 
 out = {
   "rails" => build_twin(account, "Rails"),
