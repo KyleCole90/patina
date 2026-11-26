@@ -564,17 +564,37 @@ pub async fn manageable_courses(
     include_concluded: bool,
     now: NaiveDateTime,
 ) -> Result<Vec<ManageableCourseRow>, sqlx::Error> {
+    manageable_courses_matching(pool, user_id, include_concluded, now, None).await
+}
+
+/// `User#manageable_courses_by_query` without its `LIMIT 50`: `name_like`
+/// (`coalesced_wildcard` over name, sis_source_id, course_code, or
+/// `id = query.to_i`). Callers check the 50 cap themselves.
+pub async fn manageable_courses_matching(
+    pool: &PgPool,
+    user_id: i64,
+    include_concluded: bool,
+    now: NaiveDateTime,
+    query: Option<(&str, i64)>,
+) -> Result<Vec<ManageableCourseRow>, sqlx::Error> {
     let states = if include_concluded {
         &["active", "completed"][..]
     } else {
         &["active"][..]
     };
+    // `$3` is always bound, so the concluded branch still names it.
     let completed_clause = if include_concluded {
-        ""
+        " AND $3::timestamp IS NOT NULL"
     } else {
         " AND c.workflow_state <> 'completed'
           AND ((et.end_at IS NULL OR et.end_at >= $3)
                OR (c.restrict_enrollments_to_course_dates = true AND c.conclude_at >= $3))"
+    };
+    let query_clause = if query.is_some() {
+        " AND ((COALESCE(LOWER(c.name), '') || ' ' || COALESCE(LOWER(c.sis_source_id), '')
+                || ' ' || COALESCE(LOWER(c.course_code), '')) LIKE $4 OR c.id = $5)"
+    } else {
+        ""
     };
     let sql = format!(
         "SELECT DISTINCT c.id, c.name, c.course_code, c.sis_source_id,
@@ -599,13 +619,14 @@ pub async fn manageable_courses(
            WHERE e.user_id = $1 AND e.workflow_state = ANY($2)
              AND e.type IN ('TeacherEnrollment', 'TaEnrollment', 'DesignerEnrollment')
          ) cu ON cu.course_id = c.id
-         WHERE c.workflow_state <> 'deleted'{completed_clause}"
+         WHERE c.workflow_state <> 'deleted'{completed_clause}{query_clause}"
     );
     let mut q = sqlx::query_as::<_, ManageableCourseRow>(&sql)
         .bind(user_id)
-        .bind(states);
-    if !include_concluded {
-        q = q.bind(now);
+        .bind(states)
+        .bind(now);
+    if let Some((pattern, id)) = query {
+        q = q.bind(pattern).bind(id);
     }
     q.fetch_all(pool).await
 }

@@ -1779,11 +1779,13 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
     let Some(user) = db::find_user(pool, target_id).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
-    if call.params.get("term").is_some_and(|s| !s.is_empty())
-        || call.params.get("course[name]").is_some_and(|s| !s.is_empty())
-    {
-        return Err(Fallback("manageable_courses with query filter"));
-    }
+    // `params[:course].try(:[], :name) || params[:term]`, used when `present?`.
+    let query = call
+        .params
+        .get("course[name]")
+        .or(call.params.get("term"))
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_owned);
     let _ = user.time_zone.as_deref();
 
     let scope = GroupScope {
@@ -1807,7 +1809,26 @@ async fn manageable_courses_action(call: Call, user_id_raw: String) -> Outcome {
 
     let include_concluded = ruby_array(&call.params, "include").iter().any(|s| s == "concluded");
     let now = call.ctx.clock.now_naive();
-    let mut courses = db::manageable_courses(pool, target_id, include_concluded, now).await?;
+    let mut courses = match &query {
+        None => db::manageable_courses(pool, target_id, include_concluded, now).await?,
+        Some(q) => {
+            let pattern = wildcard_pattern(q);
+            let id = ruby_to_i(q);
+            let found = db::manageable_courses_matching(
+                pool,
+                target_id,
+                include_concluded,
+                now,
+                Some((&pattern, id)),
+            )
+            .await?;
+            // Rails applies `LIMIT 50` after an ICU-collated ORDER BY.
+            if found.len() > 50 {
+                return Err(Fallback("manageable_courses query over 50 matches"));
+            }
+            found
+        }
+    };
     if courses.len() > 1 && courses.iter().any(|c| !c.name.is_ascii()) {
         return Err(Fallback("manageable_courses non-ASCII ICU sort"));
     }
@@ -2503,4 +2524,34 @@ async fn pandata_events_token_action(call: Call) -> Outcome {
 #[allow(dead_code)]
 fn _touch_helpers() {
     let _ = (decode_prefs_hash, param_to_bool, pref_hash_set);
+}
+
+/// `ActiveRecord::Base.wildcard_pattern(value)`: downcased, `\\ % _`
+/// escaped, wrapped in `%`.
+fn wildcard_pattern(value: &str) -> String {
+    let v = value.to_lowercase().replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_");
+    format!("%{v}%")
+}
+
+/// Ruby `String#to_i` (what `where(id: query)` casts a string to).
+fn ruby_to_i(s: &str) -> i64 {
+    let t = s.trim_start();
+    let (neg, rest) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let mut n: i64 = 0;
+    let mut prev_digit = false;
+    for c in rest.chars() {
+        if let Some(d) = c.to_digit(10) {
+            n = n.saturating_mul(10).saturating_add(d as i64);
+            prev_digit = true;
+        } else if c == '_' && prev_digit {
+            prev_digit = false;
+        } else {
+            break;
+        }
+    }
+    if neg { -n } else { n }
 }

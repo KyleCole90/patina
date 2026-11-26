@@ -59,6 +59,9 @@ course.enroll_teacher(teacher, enrollment_state: "active")
 course.enroll_student(student, enrollment_state: "active")
 course.enroll_student(plain, enrollment_state: "active")
 
+chem = root.courses.where(name: "W8 Dateless_Chem").first_or_create!(root_account: root, workflow_state: "available", course_code: "W8CHEM")
+chem.update_columns(start_at: nil, conclude_at: nil)
+
 out = {
   "host" => "www.example.com",
   "root_id" => root.id,

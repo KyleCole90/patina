@@ -447,6 +447,18 @@ diff_json(
     cookies=admin_cookies, expect_status=200,
 )
 
+for q in ["term=dateless_c", "term=w8chem", "course%5Bname%5D=W8+DATELESS", "term=dateless%25chem",
+          "course%5Bname%5D=w6+BIO", f"term={course_id}", "term=nomatch_%25",
+          "course%5Bname%5D=&term=Bio", "term=Bio&include%5B%5D=concluded"]:
+    diff_json(f"GET /users/self/manageable_courses?{q} (admin)",
+              "GET", f"/users/self/manageable_courses?{q}",
+              cookies=admin_cookies, expect_status=200)
+diff_json(
+    "REFUSED GET /users/:admin/manageable_courses?term=Bio (student)",
+    "GET", f"/users/{admin['id']}/manageable_courses?term=Bio",
+    cookies=student_cookies,
+)
+
 # POST /images/users/:id (_method=put) — session-authenticated web route
 diff_json(
     "REFUSED POST /images/users/:admin (student)",
