@@ -52,6 +52,7 @@ pub struct SectionRow {
     pub workflow_state: String,
     pub start_at: Option<NaiveDateTime>,
     pub end_at: Option<NaiveDateTime>,
+    pub restrict_enrollments_to_section_dates: Option<bool>,
     pub created_at: NaiveDateTime,
 }
 
@@ -297,7 +298,8 @@ pub async fn account_chain(pool: &PgPool, account_id: i64) -> Result<Vec<Account
 
 pub async fn find_section(pool: &PgPool, id: i64) -> Result<Option<SectionRow>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT id, course_id, name, workflow_state, start_at, end_at, created_at
+        "SELECT id, course_id, name, workflow_state, start_at, end_at,
+                restrict_enrollments_to_section_dates, created_at
          FROM public.course_sections WHERE id = $1",
     )
     .bind(id)
@@ -310,7 +312,8 @@ pub async fn find_sections(pool: &PgPool, ids: &[i64]) -> Result<Vec<SectionRow>
         return Ok(vec![]);
     }
     sqlx::query_as(
-        "SELECT id, course_id, name, workflow_state, start_at, end_at, created_at
+        "SELECT id, course_id, name, workflow_state, start_at, end_at,
+                restrict_enrollments_to_section_dates, created_at
          FROM public.course_sections WHERE id = ANY($1)",
     )
     .bind(ids)
@@ -557,6 +560,27 @@ pub async fn has_term_enrollment_overrides(pool: &PgPool, term_id: i64) -> Resul
     .bind(term_id)
     .fetch_one(pool)
     .await
+}
+
+/// Term date override (`enrollment_dates_overrides`) for a given term and enrollment type.
+pub async fn term_enrollment_override_start_at(
+    pool: &PgPool,
+    term_id: i64,
+    enrollment_type: &str,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    let row: Option<(Option<NaiveDateTime>,)> = sqlx::query_as(
+        "SELECT start_at FROM public.enrollment_dates_overrides
+         WHERE context_type = 'EnrollmentTerm'
+           AND context_id = $1
+           AND enrollment_type = $2
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(term_id)
+    .bind(enrollment_type)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(s,)| s))
 }
 
 /// All non-deleted course paces in a course.

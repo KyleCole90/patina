@@ -380,12 +380,23 @@ pub async fn pace_start_and_end_dates(
         if let Some(s) = enr.start_at {
             Some(s)
         } else {
-            if db::has_term_enrollment_overrides(pool, term.id).await? {
-                return Err(Fallback("term enrollment date overrides"));
-            }
             let enr_sec = db::find_section(pool, enr.course_section_id).await?;
-            let eff_start = enr
-                .start_at
+            // Match `EnrollmentDateBuilder#build` (`lib/canvas/builders/enrollment_date_builder.rb:80-93`)
+            // and `Enrollment#effective_start_at` (`app/models/enrollment.rb:1560-1572`).
+            let builder_start = if enr_sec
+                .as_ref()
+                .is_some_and(|s| s.restrict_enrollments_to_section_dates.unwrap_or(false))
+            {
+                enr_sec.as_ref().and_then(|s| s.start_at)
+            } else if course.restrict_enrollments_to_course_dates.unwrap_or(false) {
+                course.start_at
+            } else {
+                db::term_enrollment_override_start_at(pool, term.id, "StudentEnrollment")
+                    .await?
+                    .or(term.start_at)
+            };
+            let eff_start = builder_start
+                .or(enr.start_at)
                 .or_else(|| enr_sec.as_ref().and_then(|s| s.start_at))
                 .or(course.start_at)
                 .or(term.start_at)
