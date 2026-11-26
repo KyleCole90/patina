@@ -212,7 +212,7 @@ async fn asset_id_mapping(State(app): State<AppState>, Path((cid, id)): Path<(St
 // Helpers: pre_processing timeout & ContentMigration JSON serializer
 // ---------------------------------------------------------------------------
 
-async fn check_pre_processing_timeout(
+pub(super) async fn check_pre_processing_timeout(
     pool: &canvas_db::PgPool,
     cm: &mut ContentMigrationRow,
     now: chrono::NaiveDateTime,
@@ -264,19 +264,48 @@ async fn serialize_content_migrations(
     preflight_json: Option<Value>,
     includes: &[&str],
 ) -> Result<Vec<Value>, Fallback> {
-    let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
     let me = call.ctx.login.as_ref().map(|l| l.user.id);
     let me_uid = me.map(UserId);
     let sa = perm.site_admin;
-
     let is_site_admin = perm
         .ask(|p| p.grants(p.account(AccountId(sa)), me_uid, "read"))
         .await?;
+    serialize_content_migrations_core(
+        &call.ctx.app,
+        &perm.env,
+        sa,
+        call.ctx.domain_root_account.id,
+        me,
+        is_site_admin,
+        &call.origin,
+        call.ctx.clock.now_naive(),
+        migrations,
+        preflight_json,
+        includes,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn serialize_content_migrations_core(
+    app: &AppState,
+    flag_env: &canvas_flags::Env<'_>,
+    site_admin: i64,
+    domain_root_id: i64,
+    me: Option<i64>,
+    is_site_admin: bool,
+    origin: &str,
+    now: chrono::NaiveDateTime,
+    migrations: &[ContentMigrationRow],
+    preflight_json: Option<Value>,
+    includes: &[&str],
+) -> Result<Vec<Value>, Fallback> {
+    let pool = app.db.default_pool();
     let include_audit = is_site_admin || includes.contains(&"audit_info");
-    let disable_verified = perm
-        .feature_enabled(ContextRef::Account(sa), "disable_verified_content_export_links")
-        .await?;
+    let disable_verified = match canvas_flags::Target::load(flag_env, ContextRef::Account(site_admin)).await? {
+        Some(t) => flag_env.feature_enabled(&t, "disable_verified_content_export_links").await?,
+        None => false,
+    };
     let expire_days: i64 = db::setting_value(pool, "content_migrations_expire_after_days")
         .await?
         .and_then(|s| s.parse().ok())
@@ -331,8 +360,8 @@ async fn serialize_content_migrations(
             now: Some(now),
             ..AttachmentNeed::default()
         };
-        let arows = AttachmentRows::load(pool, &need, call.ctx.domain_root_account.id).await?;
-        let fscope = arows.policy_scope(me, call.ctx.domain_root_account.id);
+        let arows = AttachmentRows::load(pool, &need, domain_root_id).await?;
+        let fscope = arows.policy_scope(me, domain_root_id);
         let facts = load_files(pool, &fscope).await?;
         Some((arows, facts))
     } else {
@@ -373,8 +402,8 @@ async fn serialize_content_migrations(
         obj.insert(
             "migration_issues_url".into(),
             json!(format!(
-                "{}/api/v1/courses/{}/content_migrations/{}/migration_issues",
-                call.origin, m.context_id, m.id
+                "{origin}/api/v1/courses/{}/content_migrations/{}/migration_issues",
+                m.context_id, m.id
             )),
         );
         obj.insert(
@@ -388,8 +417,10 @@ async fn serialize_content_migrations(
         );
         let import_qn = ms.is_some_and(|v| yval_truthy(v.get("import_quizzes_next")));
         let qn_mig = if import_qn && m.context_type.as_deref() == Some("Course") {
-            perm.feature_enabled(ContextRef::Course(m.context_id), "quizzes_next")
-                .await?
+            match canvas_flags::Target::load(flag_env, ContextRef::Course(m.context_id)).await? {
+                Some(t) => flag_env.feature_enabled(&t, "quizzes_next").await?,
+                None => false,
+            }
         } else {
             false
         };
@@ -400,7 +431,7 @@ async fn serialize_content_migrations(
             obj.insert("pre_attachment".into(), pf.clone());
         } else if let (Some(aid), Some((arows, facts))) = (m.attachment_id, att_ctx.as_ref()) {
             if !expired && include_att && arows.attachments.contains_key(&aid) {
-                let mut pf_flags = PolicyFlags::new(&call.ctx.app.flags);
+                let mut pf_flags = PolicyFlags::new(&app.flags);
                 let url_opts = AttachmentUrlOpts::default();
                 let opts = AttachmentOpts {
                     can_view_hidden_files: Some(true),
@@ -408,14 +439,14 @@ async fn serialize_content_migrations(
                     ..AttachmentOpts::default()
                 };
                 let att_val = pf_flags
-                    .settle(&perm.env, |features| {
+                    .settle(flag_env, |features| {
                         let p = Policy::new(facts, features, now);
                         attachment_json(
                             &p,
                             arows,
                             me,
-                            call.ctx.domain_root_account.id,
-                            &call.origin,
+                            domain_root_id,
+                            origin,
                             aid,
                             &url_opts,
                             &opts,
@@ -443,7 +474,7 @@ async fn serialize_content_migrations(
                     json!({
                         "source_course_id": source.id,
                         "source_course_name": source.name,
-                        "source_course_html_url": format!("{}/courses/{}", call.origin, source.id),
+                        "source_course_html_url": format!("{origin}/courses/{}", source.id),
                     }),
                 );
             }
@@ -452,7 +483,7 @@ async fn serialize_content_migrations(
         if let Some(p) = progresses.get(&m.id) {
             obj.insert(
                 "progress_url".into(),
-                json!(format!("{}/api/v1/progress/{}", call.origin, p.id)),
+                json!(format!("{origin}/api/v1/progress/{}", p.id)),
             );
         }
 
@@ -1569,9 +1600,16 @@ async fn selective_data_action(
         return Ok(bad_request_msg(&call, "unsupported migration type"));
     }
 
+    let base_url = format!(
+        "{}/api/v1/courses/{}/content_migrations/{}/selective_data",
+        call.origin,
+        ctx.id(),
+        cm.id
+    );
+
     if cm.migration_type.as_deref() != Some("course_copy_importer") {
-        // Overview attachment JSON (stored on disk or S3, cached in Rails.cache)
-        return Err(Fallback("selective_data from overview_attachment"));
+        let data = format_overview_selective_content(&call, &ctx, &cm, &base_url, item_type).await?;
+        return Ok(call.json(data));
     }
 
     let ms = parse_yaml_doc(cm.migration_settings.as_deref());
@@ -1614,12 +1652,6 @@ async fn selective_data_action(
         false
     };
 
-    let base_url = format!(
-        "{}/api/v1/courses/{}/content_migrations/{}/selective_data",
-        call.origin,
-        ctx.id(),
-        cm.id
-    );
     let data = format_course_selective_content(
         &call,
         source_course_id,
@@ -1631,6 +1663,338 @@ async fn selective_data_action(
     )
     .await?;
     Ok(call.json(data))
+}
+
+fn json_truthy(v: Option<&Value>) -> bool {
+    !matches!(v, None | Some(Value::Null) | Some(Value::Bool(false)))
+}
+
+/// `SelectiveContentFormatter#get_content_from_overview`: reads the overview
+/// attachment JSON from local storage and formats top-level or typed selective
+/// content lists identically to Rails.
+async fn format_overview_selective_content(
+    call: &Call,
+    ctx: &MigContext,
+    cm: &ContentMigrationRow,
+    base_url: &str,
+    item_type: Option<&str>,
+) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let Some(att_id) = cm.overview_attachment_id else {
+        return Err(Fallback("selective_data without overview_attachment"));
+    };
+    let Some(att) = canvas_db::files_store::attachment_by_id(pool, att_id).await? else {
+        return Err(Fallback("selective_data overview attachment missing"));
+    };
+    let Some((path_id, filename)) = crate::file_store::resolve_storage_location(pool, &att).await? else {
+        return Err(Fallback("selective_data overview storage location"));
+    };
+    let store = crate::file_store::LocalStore::from_env(call.ctx.app.test_mode)?;
+    let bytes = store
+        .read(path_id, &filename)
+        .map_err(|_| Fallback("selective_data overview read"))?;
+    let mut data: Map<String, Value> = match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(m)) => m,
+        _ => return Err(Fallback("selective_data overview json")),
+    };
+
+    // `separate_announcements`
+    if let Some(Value::Array(topics)) = data.remove("discussion_topics") {
+        let mut anns = Vec::new();
+        let mut rest = Vec::new();
+        for t in topics {
+            if t.get("type").and_then(Value::as_str) == Some("announcement") {
+                anns.push(t);
+            } else {
+                rest.push(t);
+            }
+        }
+        if !anns.is_empty() {
+            let entry = data
+                .entry("announcements".to_string())
+                .or_insert_with(|| Value::Array(Vec::new()));
+            if let Value::Array(existing) = entry {
+                existing.extend(anns);
+            }
+        }
+        data.insert("discussion_topics".into(), Value::Array(rest));
+    }
+
+    // Aliases (`||=`)
+    if !json_truthy(data.get("attachments")) {
+        if let Some(Value::Object(fm)) = data.get("file_map") {
+            let vals: Vec<Value> = fm.values().cloned().collect();
+            data.insert("attachments".into(), Value::Array(vals));
+        }
+    }
+    for (dst, src) in [
+        ("quizzes", "assessments"),
+        ("context_modules", "modules"),
+        ("wiki_pages", "wikis"),
+        ("context_external_tools", "external_tools"),
+        ("learning_outcomes", "outcomes"),
+    ] {
+        if !json_truthy(data.get(dst)) {
+            if let Some(v) = data.get(src).cloned() {
+                if json_truthy(Some(&v)) {
+                    data.insert(dst.into(), v);
+                }
+            }
+        }
+    }
+
+    // Reject auto-generated quiz question banks for canvas imports
+    if matches!(
+        cm.migration_type.as_deref(),
+        Some("course_copy_importer" | "canvas_cartridge_importer")
+    ) {
+        if let Some(Value::Array(banks)) = data.get_mut("assessment_question_banks") {
+            banks.retain(|item| !json_truthy(item.get("for_quiz")));
+        }
+    }
+
+    let mut out: Vec<Value> = Vec::new();
+    match item_type {
+        None => {
+            if let Some(course) = data.get("course").filter(|v| json_truthy(Some(v))) {
+                out.push(json!({
+                    "type": "course_settings",
+                    "property": "copy[all_course_settings]",
+                    "title": "Course Settings"
+                }));
+                if json_truthy(course.get("syllabus_body")) {
+                    out.push(json!({
+                        "type": "syllabus_body",
+                        "property": "copy[all_syllabus_body]",
+                        "title": "Syllabus Body"
+                    }));
+                }
+            }
+            if json_truthy(data.get("course_paces")) {
+                out.push(json!({
+                    "type": "course_paces",
+                    "property": "copy[all_course_paces]",
+                    "title": "Course Pace"
+                }));
+            }
+            for &(type2, title) in SELECTIVE_TYPES {
+                if let Some(Value::Array(arr)) = data.get(type2) {
+                    if !arr.is_empty() {
+                        out.push(json!({
+                            "type": type2,
+                            "property": format!("copy[all_{type2}]"),
+                            "title": title,
+                            "count": arr.len(),
+                            "sub_items_url": format!("{base_url}?type={type2}"),
+                        }));
+                    }
+                }
+            }
+        }
+        Some(t) if t.starts_with("submodules_") => {
+            let parent_mig_id = &t["submodules_".len()..];
+            if let Some(Value::Array(mods)) = data.get("context_modules") {
+                if let Some(subs) = find_submodules(mods, parent_mig_id) {
+                    for item in subs {
+                        out.push(Value::Object(overview_item_hash("context_modules", item, base_url)?));
+                    }
+                }
+            }
+        }
+        Some(t) => {
+            if let Some(Value::Array(items)) = data.get(t) {
+                match t {
+                    "assignments" => {
+                        let mut added: Vec<String> = Vec::new();
+                        if let Some(Value::Array(groups)) = data.get("assignment_groups") {
+                            for g in groups {
+                                let mut gobj = overview_item_hash("assignment_groups", g, base_url)?;
+                                let g_mig = g.get("migration_id").and_then(Value::as_str);
+                                let mut sub_items = Vec::new();
+                                for a in items {
+                                    if a.get("assignment_group_migration_id").and_then(Value::as_str) == g_mig {
+                                        sub_items.push(Value::Object(overview_item_hash("assignments", a, base_url)?));
+                                        if let Some(amid) = a.get("migration_id").and_then(Value::as_str) {
+                                            added.push(amid.to_string());
+                                        }
+                                    }
+                                }
+                                if !sub_items.is_empty() {
+                                    gobj.insert("sub_items".into(), Value::Array(sub_items));
+                                }
+                                out.push(Value::Object(gobj));
+                            }
+                        }
+                        for a in items {
+                            let amid = a.get("migration_id").and_then(Value::as_str);
+                            if amid.is_some_and(|m| added.iter().any(|x| x == m)) {
+                                continue;
+                            }
+                            out.push(Value::Object(overview_item_hash("assignments", a, base_url)?));
+                        }
+                    }
+                    "attachments" => {
+                        let mut folder_groups: std::collections::BTreeMap<String, Vec<Value>> =
+                            std::collections::BTreeMap::new();
+                        for a in items {
+                            let mut a_clone = a.clone();
+                            let Some(pn) = a.get("path_name").and_then(Value::as_str) else {
+                                return Err(Fallback("selective_data overview attachment nil path_name"));
+                            };
+                            let stripped = match pn.rfind('/') {
+                                Some(idx) => pn[..idx].to_string(),
+                                None => pn.to_string(),
+                            };
+                            if let Value::Object(ref mut m) = a_clone {
+                                m.insert("path_name".into(), Value::String(stripped.clone()));
+                            }
+                            folder_groups.entry(stripped).or_default().push(a_clone);
+                        }
+                        for (folder_name, atts) in folder_groups {
+                            if atts.len() == 1
+                                && atts[0].get("file_name").and_then(Value::as_str) == Some(folder_name.as_str())
+                            {
+                                out.push(Value::Object(overview_item_hash("attachments", &atts[0], base_url)?));
+                            } else {
+                                let mig_id = super::md5_hex(folder_name.as_bytes());
+                                let mut sub_items = Vec::with_capacity(atts.len());
+                                for att in &atts {
+                                    sub_items.push(Value::Object(overview_item_hash("attachments", att, base_url)?));
+                                }
+                                out.push(json!({
+                                    "type": "folders",
+                                    "property": format!("copy[folders][id_{mig_id}]"),
+                                    "title": folder_name,
+                                    "migration_id": mig_id,
+                                    "sub_items": sub_items,
+                                }));
+                            }
+                        }
+                    }
+                    "learning_outcomes"
+                        if matches!(ctx, MigContext::Course(_) | MigContext::Group(_))
+                            && data.get("learning_outcome_groups").and_then(Value::as_array).is_some() =>
+                    {
+                        let groups = data.get("learning_outcome_groups").and_then(Value::as_array).unwrap();
+                        for g in groups {
+                            out.push(Value::Object(overview_outcome_group(g, items, base_url)?));
+                        }
+                        for outcome in items {
+                            if outcome.get("parent_migration_id").is_none_or(Value::is_null) {
+                                out.push(Value::Object(overview_item_hash("learning_outcomes", outcome, base_url)?));
+                            }
+                        }
+                    }
+                    _ => {
+                        for item in items {
+                            out.push(Value::Object(overview_item_hash(t, item, base_url)?));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+fn find_submodules<'a>(modules: &'a [Value], parent_mig_id: &str) -> Option<&'a [Value]> {
+    for m in modules {
+        if m.get("migration_id").and_then(Value::as_str) == Some(parent_mig_id) {
+            return m.get("submodules").and_then(Value::as_array).map(Vec::as_slice);
+        }
+    }
+    for m in modules {
+        if let Some(subs) = m.get("submodules").and_then(Value::as_array) {
+            if let Some(found) = find_submodules(subs, parent_mig_id) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn overview_outcome_group(
+    group: &Value,
+    outcomes: &[Value],
+    base_url: &str,
+) -> Result<Map<String, Value>, Fallback> {
+    let mut item = overview_item_hash("learning_outcome_groups", group, base_url)?;
+    let mut sub_items = Vec::new();
+    if let Some(children) = group.get("child_groups").and_then(Value::as_array) {
+        for sub in children {
+            sub_items.push(Value::Object(overview_outcome_group(sub, outcomes, base_url)?));
+        }
+    }
+    let g_mig = group.get("migration_id");
+    for outcome in outcomes {
+        if outcome.get("parent_migration_id") == g_mig && g_mig.is_some_and(|v| !v.is_null()) {
+            sub_items.push(Value::Object(overview_item_hash("learning_outcomes", outcome, base_url)?));
+        }
+    }
+    item.insert("sub_items".into(), Value::Array(sub_items));
+    Ok(item)
+}
+
+fn overview_item_hash(
+    kind: &str,
+    item: &Value,
+    base_url: &str,
+) -> Result<Map<String, Value>, Fallback> {
+    let mig_val = item.get("migration_id").cloned().unwrap_or(Value::Null);
+    let mig_str = match &mig_val {
+        Value::String(s) => s.clone(),
+        Value::Null => String::new(),
+        other => other.to_string(),
+    };
+    let mut obj = Map::new();
+    obj.insert("type".into(), json!(kind));
+    obj.insert("property".into(), json!(format!("copy[{kind}][id_{mig_str}]")));
+    obj.insert("title".into(), item.get("title").cloned().unwrap_or(Value::Null));
+    obj.insert("migration_id".into(), mig_val);
+
+    match kind {
+        "attachments" => {
+            obj.insert("path".into(), item.get("path_name").cloned().unwrap_or(Value::Null));
+            obj.insert("title".into(), item.get("file_name").cloned().unwrap_or(Value::Null));
+        }
+        "assessment_question_banks" => {
+            let blank = obj
+                .get("title")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty());
+            if blank {
+                return Err(Fallback("selective_data overview blank question bank title"));
+            }
+        }
+        "context_modules" => {
+            obj.insert("item_count".into(), item.get("item_count").cloned().unwrap_or(Value::Null));
+            if let Some(Value::Array(subs)) = item.get("submodules") {
+                obj.insert("submodule_count".into(), json!(subs.len()));
+                let escaped: String = form_urlencoded::byte_serialize(mig_str.as_bytes()).collect();
+                obj.insert(
+                    "sub_items_url".into(),
+                    json!(format!("{base_url}?type=submodules_{escaped}")),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    if kind == "assignments" {
+        if let Some(m) = item.get("quiz_migration_id").filter(|v| json_truthy(Some(v))) {
+            obj.insert("linked_resource".into(), json!({ "type": "quizzes", "migration_id": m }));
+        } else if let Some(m) = item.get("topic_migration_id").filter(|v| json_truthy(Some(v))) {
+            obj.insert("linked_resource".into(), json!({ "type": "discussion_topics", "migration_id": m }));
+        } else if let Some(m) = item.get("page_migration_id").filter(|v| json_truthy(Some(v))) {
+            obj.insert("linked_resource".into(), json!({ "type": "wiki_pages", "migration_id": m }));
+        }
+    } else if matches!(kind, "discussion_topics" | "quizzes" | "wiki_pages") {
+        if let Some(m) = item.get("assignment_migration_id").filter(|v| json_truthy(Some(v))) {
+            obj.insert("linked_resource".into(), json!({ "type": "assignments", "migration_id": m }));
+        }
+    }
+
+    Ok(obj)
 }
 
 // ---------------------------------------------------------------------------

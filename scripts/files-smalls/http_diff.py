@@ -274,43 +274,88 @@ def check_redirect(label, path, who, expect_status):
     return probs
 
 
+def check_json_get(label, path, who, expect_status):
+    a = fetch(rails, path, who, accept="application/json")
+    b = fetch(rust, path, who, accept="application/json")
+    probs = []
+    if a[0] != b[0]:
+        probs.append(f"status rails={a[0]} rust={b[0]}")
+    if b[0] != expect_status:
+        probs.append(f"expected status {expect_status}, got {b[0]}")
+    for h in ("content-type", "cache-control", "pragma"):
+        if a[1].get(h) != b[1].get(h):
+            probs.append(f"header {h}: rails={a[1].get(h)!r} rust={b[1].get(h)!r}")
+    try:
+        ja, jb = json.loads(a[2]), json.loads(b[2])
+        if isinstance(ja, dict):
+            ja.pop("error_report_id", None)
+        if isinstance(jb, dict):
+            jb.pop("error_report_id", None)
+        probs += env_diff(ja, jb, "body")[:20]
+    except ValueError:
+        if a[2] != b[2]:
+            probs.append(f"body rails={a[2][:200]!r} rust={b[2][:200]!r}")
+    return probs
+
+
 c, e, bk = s["course"], s["empty"], s["banked"]
 fp = lambda f: f"/courses/{c}/files/{s[f]}/file_preview?annotate=0"
-cases = [
-    ("page", "import page teacher", f"/courses/{c}/content_migrations", "teacher", 200),
-    ("page", "import page teacher empty course", f"/courses/{e}/content_migrations", "teacher", 200),
-    ("page", "import page admin", f"/courses/{c}/content_migrations", "admin", 200),
-    ("page", "import page course dates", f"/courses/{s['dated']}/content_migrations", "teacher", 200),
-    ("page", "import page with bank (fallback)", f"/courses/{bk}/content_migrations", "teacher", 200),
-    ("page", "import page student refused", f"/courses/{c}/content_migrations", "student", 401),
-    ("post", "course preflight teacher", f"/api/v1/courses/{c}/files", "teacher", 200,
-     "name=a.txt&size=12&content_type=text%2Fplain"),
-    ("post", "course preflight folder path", f"/api/v1/courses/{c}/files", "teacher", 200,
-     "name=b.txt&size=3&parent_folder_path=new%20folder&on_duplicate=rename"),
-    ("post", "course preflight student refused", f"/api/v1/courses/{c}/files", "student", 403,
-     "name=a.txt&size=12"),
-    ("post", "course preflight anonymous", f"/api/v1/courses/{c}/files", None, 401, "name=a.txt"),
-    ("post", "course preflight missing course", "/api/v1/courses/999999999/files", "teacher", 404, "name=a.txt"),
-    ("post", "user self preflight", "/api/v1/users/self/files", "student", 200,
-     "name=me.png&size=40&content_type=image%2Fpng&parent_folder_path=my%20files%2Fconversation%20attachments"),
-    ("post", "user self preflight no name (fallback)", "/api/v1/users/self/files", "student", 500, "size=40"),
-    ("post", "user other preflight (fallback)", f"/api/v1/users/{s['teacher']}/files", "student", 403,
-     "name=x.txt"),
-    ("redir", "file_preview text teacher", fp("txt"), "teacher", 302),
-    ("redir", "file_preview pdf student", fp("pdf"), "student", 302),
-    ("redir", "file_preview html student", fp("htm"), "student", 302),
-    ("redir", "file_preview locked teacher", fp("locked"), "teacher", 302),
-    ("redir", "file_preview locked student (fallback)", fp("locked"), "student", 200),
-    ("redir", "file_preview image (fallback)", fp("img"), "teacher", 200),
-    ("redir", "file_preview no preview (fallback)", fp("bin"), "student", 200),
-    ("redir", "file_preview anonymous (fallback)", fp("txt"), None, 401),
-    ("redir", "file_preview outsider refused (fallback)", fp("txt"), "outsider", 401),
-    ("redir", "file_preview wrong course (fallback)", f"/courses/{e}/files/{s['txt']}/file_preview", "teacher", 404),
-]
+ov = f"/api/v1/courses/{c}/content_migrations/{s['cm_ov']}/selective_data"
+if mode == "legacy_import":
+    cases = [
+        ("page", "legacy import page teacher", f"/courses/{c}/content_migrations", "teacher", 200),
+        ("page", "legacy import page empty course", f"/courses/{e}/content_migrations", "teacher", 200),
+        ("page", "legacy import page admin", f"/courses/{c}/content_migrations", "admin", 200),
+        ("page", "legacy import page course dates", f"/courses/{s['dated']}/content_migrations", "teacher", 200),
+        ("page", "legacy import page student refused", f"/courses/{c}/content_migrations", "student", 401),
+    ]
+else:
+    cases = [
+        ("page", "import page teacher", f"/courses/{c}/content_migrations", "teacher", 200),
+        ("page", "import page teacher empty course", f"/courses/{e}/content_migrations", "teacher", 200),
+        ("page", "import page admin", f"/courses/{c}/content_migrations", "admin", 200),
+        ("page", "import page course dates", f"/courses/{s['dated']}/content_migrations", "teacher", 200),
+        ("page", "import page with bank (fallback)", f"/courses/{bk}/content_migrations", "teacher", 200),
+        ("page", "import page student refused", f"/courses/{c}/content_migrations", "student", 401),
+        ("json", "selective_data overview root", ov, "teacher", 200),
+        ("json", "selective_data overview modules", f"{ov}?type=context_modules", "teacher", 200),
+        ("json", "selective_data overview submodules", f"{ov}?type=submodules_I_00000", "teacher", 200),
+        ("json", "selective_data overview assignments", f"{ov}?type=assignments", "teacher", 200),
+        ("json", "selective_data overview discussions", f"{ov}?type=discussion_topics", "teacher", 200),
+        ("json", "selective_data overview announcements", f"{ov}?type=announcements", "teacher", 200),
+        ("json", "selective_data overview outcomes", f"{ov}?type=learning_outcomes", "teacher", 200),
+        ("json", "selective_data overview attachments", f"{ov}?type=attachments", "teacher", 200),
+        ("json", "selective_data overview student refused", ov, "student", 403),
+        ("post", "course preflight teacher", f"/api/v1/courses/{c}/files", "teacher", 200,
+         "name=a.txt&size=12&content_type=text%2Fplain"),
+        ("post", "course preflight folder path", f"/api/v1/courses/{c}/files", "teacher", 200,
+         "name=b.txt&size=3&parent_folder_path=new%20folder&on_duplicate=rename"),
+        ("post", "course preflight student refused", f"/api/v1/courses/{c}/files", "student", 403,
+         "name=a.txt&size=12"),
+        ("post", "course preflight anonymous", f"/api/v1/courses/{c}/files", None, 401, "name=a.txt"),
+        ("post", "course preflight missing course", "/api/v1/courses/999999999/files", "teacher", 404, "name=a.txt"),
+        ("post", "user self preflight", "/api/v1/users/self/files", "student", 200,
+         "name=me.png&size=40&content_type=image%2Fpng&parent_folder_path=my%20files%2Fconversation%20attachments"),
+        ("post", "user self preflight no name (fallback)", "/api/v1/users/self/files", "student", 500, "size=40"),
+        ("post", "user other preflight (fallback)", f"/api/v1/users/{s['teacher']}/files", "student", 403,
+         "name=x.txt"),
+        ("redir", "file_preview text teacher", fp("txt"), "teacher", 302),
+        ("redir", "file_preview pdf student", fp("pdf"), "student", 302),
+        ("redir", "file_preview html student", fp("htm"), "student", 302),
+        ("redir", "file_preview locked teacher", fp("locked"), "teacher", 302),
+        ("redir", "file_preview locked student (fallback)", fp("locked"), "student", 200),
+        ("redir", "file_preview image (fallback)", fp("img"), "teacher", 200),
+        ("redir", "file_preview no preview (fallback)", fp("bin"), "student", 200),
+        ("redir", "file_preview anonymous (fallback)", fp("txt"), None, 401),
+        ("redir", "file_preview outsider refused (fallback)", fp("txt"), "outsider", 401),
+        ("redir", "file_preview wrong course (fallback)", f"/courses/{e}/files/{s['txt']}/file_preview", "teacher", 404),
+    ]
 same = diffs = 0
 for kind, label, path, who, expect, *rest in cases:
     if kind == "post":
         probs = check_json_post(label, path, who, expect, rest[0])
+    elif kind == "json":
+        probs = check_json_get(label, path, who, expect)
     elif kind == "redir":
         probs = check_redirect(label, path, who, expect)
     elif kind == "page":

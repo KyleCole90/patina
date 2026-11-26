@@ -20,7 +20,7 @@ CANVAS_RUST_BIN=${CANVAS_RUST_BIN:-} rust/scripts/rust-test-server.sh >/dev/null
 
 mkdir -p tmp/files-smalls
 setup=tmp/files-smalls/setup.json
-docker exec -e RAILS_ENV=test -e DISABLE_SPRING=1 -e PARALLEL_INDEX=$((slot + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$slot "$web" \
+docker exec -e RAILS_ENV=test -e DISABLE_SPRING=1 -e PARALLEL_INDEX=$((slot + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$slot "canvas-test-server-$slot" \
   bash -c "cd /usr/src/app && bin/rails runner rust/scripts/files-smalls/setup.rb" 2>&1 | grep '^{' >"$setup"
 
 since=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
@@ -30,6 +30,17 @@ python3 rust/scripts/files-smalls/http_diff.py \
   "http://$(ip canvas-rust-test-server-$slot):3000" \
   "$setup" \
   "$mode" || rc=$?
+if [[ $mode == all || $mode == legacy_import ]]; then
+  docker exec -e RAILS_ENV=test -e DISABLE_SPRING=1 -e PARALLEL_INDEX=$((slot + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$slot "$web" \
+    bash -c "cd /usr/src/app && bin/rails runner 'Account.site_admin.disable_feature!(:instui_for_import_page)'" >/dev/null 2>&1
+  python3 rust/scripts/files-smalls/http_diff.py \
+    "http://$(ip canvas-test-server-$slot):3000" \
+    "http://$(ip canvas-rust-test-server-$slot):3000" \
+    "$setup" \
+    "legacy_import" || rc=$?
+  docker exec -e RAILS_ENV=test -e DISABLE_SPRING=1 -e PARALLEL_INDEX=$((slot + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$slot "$web" \
+    bash -c "cd /usr/src/app && bin/rails runner 'Account.site_admin.enable_feature!(:instui_for_import_page)'" >/dev/null 2>&1
+fi
 echo "=== Rust server log (since $since) ==="
-docker logs --since "$since" "canvas-rust-test-server-$slot" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'served=|fallback=' | tail -40
+docker logs --since "$since" "canvas-rust-test-server-$slot" 2>&1 | sed 's/\x1b\[[0-9;]*m//g' | grep -E 'served=|fallback=' | tail -50
 exit $rc

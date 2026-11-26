@@ -1,10 +1,12 @@
 //! `GET /courses/:course_id/content_migrations` (`content_migrations#index`,
-//! HTML) with `instui_for_import_page` on. The legacy page stays on Rails.
+//! HTML) for both the InstUI redesign (`instui_for_import_page` on) and the
+//! legacy page (`instui_for_import_page` off).
 
 use axum::Router;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use axum::routing::get;
+use canvas_db::PgPool;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::migrations_rows as db;
 use canvas_flags::{Env, Target};
@@ -12,8 +14,9 @@ use canvas_policy::Policy;
 use canvas_policy::ids::{AccountId, UserId};
 use canvas_policy::load::{Scope, load};
 use serde_json::{Map, Value, json};
-use canvas_db::PgPool;
 
+use super::content_migrations::{check_pre_processing_timeout, serialize_content_migrations_core};
+use super::{parse_yaml_doc, yval_truthy};
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::env_helpers::insert_tutorial_js_env;
@@ -28,6 +31,16 @@ pub fn routes() -> Router<AppState> {
 async fn index_html(State(app): State<AppState>, Path(raw_cid): Path<String>, req: Request) -> Response {
     crate::page::serve(app, req, move |req| index_page(req, raw_cid)).await
 }
+
+const LEGACY_CONTENT: &str = "\
+  <form id=\"migrationConverterContainer\" class=\"form-horizontal\"></form>\n\
+  <div id=\"migration_upload_progress_container\" style=\"width: 100%; display: none;\">\n\
+    <div style=\"display: flex;\">\n\
+      <span>Uploading...&ensp;</span>\n\
+      <span id=\"migration_upload_progress_bar\" style=\"flex-grow: 1;\"></span>\n\
+    </div>\n\
+  </div>\n\
+  <div id=\"progress\" class=\"span10\"></div>";
 
 async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, Fallback> {
     let cid: i64 = raw_cid.parse().map_err(|_| Fallback("non-numeric id"))?;
@@ -56,9 +69,7 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
         local: req.ctx.app.test_mode,
     };
     let site_admin = target(&fenv, ContextRef::Account(shell.site_admin)).await?;
-    if !fenv.feature_enabled(&site_admin, "instui_for_import_page").await? {
-        return Err(Fallback("content_migrations#index legacy page"));
-    }
+    let instui = fenv.feature_enabled(&site_admin, "instui_for_import_page").await?;
 
     let course = canvas_db::page_env_store::course_env(pool, cid)
         .await?
@@ -96,8 +107,8 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
         && fenv.feature_enabled(&site_admin, "new_quizzes_unattached_bank_migrations").await?;
 
     let blueprint_eligible = db::blueprint_eligible(pool, cid).await?;
-    let show_bp = if blueprint_eligible {
-        let me = UserId(shell.user.id);
+    let me = UserId(shell.user.id);
+    let (show_bp, is_site_admin) = if blueprint_eligible || !instui {
         let account = AccountId(course.account_id);
         let facts = load(
             pool,
@@ -111,40 +122,121 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
         let mut pf = PolicyFlags::new(&req.ctx.app.flags);
         pf.settle(&fenv, |f| {
             let p = Policy::new(&facts, f, now);
-            let a = p.account(account);
-            p.grants(a, Some(me), "manage_courses_admin") && p.grants(a, Some(me), "manage_master_courses")
+            let bp = if blueprint_eligible {
+                let a = p.account(account);
+                p.grants(a, Some(me), "manage_courses_admin") && p.grants(a, Some(me), "manage_master_courses")
+            } else {
+                false
+            };
+            let sa = p.grants(p.account(AccountId(shell.site_admin)), Some(me), "read");
+            (bp, sa)
         })
         .await?
     } else {
-        false
+        (false, false)
     };
 
     let expire_days: i64 = db::setting_value(pool, "content_migrations_expire_after_days")
         .await?
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(30);
+    let show_select = show_course_copy_dropdown(pool, shell.user.id).await?;
+    let missing_policy = db::course_missing_policy_enabled(pool, cid).await?;
 
     let mut env = Map::new();
-    env.insert("COURSE_ID".into(), json!(cid));
-    env.insert("UPLOAD_LIMIT".into(), json!(upload_limit));
-    env.insert("QUESTION_BANKS".into(), json!([]));
-    env.insert("SHOW_BP_SETTINGS_IMPORT_OPTION".into(), json!(show_bp));
-    env.insert("QUIZZES_NEXT_ENABLED".into(), json!(quizzes_next_enabled));
-    env.insert("NEW_QUIZZES_IMPORT".into(), json!(quizzes_next));
-    env.insert("NEW_QUIZZES_MIGRATION".into(), json!(nq_migration));
-    env.insert("NEW_QUIZZES_MIGRATION_DEFAULT".into(), json!(migration_default));
-    env.insert("NEW_QUIZZES_MIGRATION_REQUIRED".into(), json!(require_migration));
-    env.insert("NEW_QUIZZES_UNATTACHED_BANK_MIGRATIONS".into(), json!(unattached_bank));
-    env.insert("CONTENT_MIGRATIONS_EXPIRE_DAYS".into(), json!(expire_days));
-    // `datetime_string(date, :verbose)`; `Shell` and `CourseShell` keep
-    // `Time.zone` at UTC.
-    env.insert("OLD_START_DATE".into(), json!(course.start_at.map(verbose_datetime)));
-    env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(verbose_datetime)));
-    env.insert("SHOW_SELECT".into(), json!(show_course_copy_dropdown(pool, shell.user.id).await?));
-    env.insert(
-        "MISSING_POLICY_ENABLED".into(),
-        json!(db::course_missing_policy_enabled(pool, cid).await?),
-    );
+    let content = if instui {
+        env.insert("COURSE_ID".into(), json!(cid));
+        env.insert("UPLOAD_LIMIT".into(), json!(upload_limit));
+        env.insert("QUESTION_BANKS".into(), json!([]));
+        env.insert("SHOW_BP_SETTINGS_IMPORT_OPTION".into(), json!(show_bp));
+        env.insert("QUIZZES_NEXT_ENABLED".into(), json!(quizzes_next_enabled));
+        env.insert("NEW_QUIZZES_IMPORT".into(), json!(quizzes_next));
+        env.insert("NEW_QUIZZES_MIGRATION".into(), json!(nq_migration));
+        env.insert("NEW_QUIZZES_MIGRATION_DEFAULT".into(), json!(migration_default));
+        env.insert("NEW_QUIZZES_MIGRATION_REQUIRED".into(), json!(require_migration));
+        env.insert("NEW_QUIZZES_UNATTACHED_BANK_MIGRATIONS".into(), json!(unattached_bank));
+        env.insert("CONTENT_MIGRATIONS_EXPIRE_DAYS".into(), json!(expire_days));
+        // `datetime_string(date, :verbose)`; `Shell` and `CourseShell` keep
+        // `Time.zone` at UTC.
+        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(verbose_datetime)));
+        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(verbose_datetime)));
+        env.insert("SHOW_SELECT".into(), json!(show_select));
+        env.insert("MISSING_POLICY_ENABLED".into(), json!(missing_policy));
+        "<div id=\"instui_content_migrations\"></div>".to_string()
+    } else {
+        if !db::migration_selection_external_tools(pool, "Course", cid, &account_ids)
+            .await?
+            .is_empty()
+        {
+            return Err(Fallback("migration_selection external tools"));
+        }
+        let per_page: i64 = req
+            .params
+            .get("per_page")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(10)
+            .clamp(1, 100);
+        let page_num: i64 = req
+            .params
+            .get("page")
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(1)
+            .max(1);
+        let offset = (page_num - 1) * per_page;
+        let (mut rows, _total) =
+            db::list_content_migrations(pool, "Course", cid, per_page, offset).await?;
+        for r in &mut rows {
+            check_pre_processing_timeout(pool, r, now).await?;
+        }
+        rows.retain(|m| {
+            !parse_yaml_doc(m.migration_settings.as_deref())
+                .is_some_and(|v| yval_truthy(v.get("hide_from_index")))
+        });
+        let origin = req.base_url();
+        let migrations_json = serialize_content_migrations_core(
+            &req.ctx.app,
+            &fenv,
+            shell.site_admin,
+            shell.root.id,
+            Some(shell.user.id),
+            is_site_admin,
+            &origin,
+            now,
+            &rows,
+            None,
+            &[],
+        )
+        .await?;
+        let select_options = json!([
+            { "label": "Copy a Canvas Course", "id": "course_copy_importer" },
+            { "label": "Canvas Course Export Package", "id": "canvas_cartridge_importer" },
+            { "label": "Unzip .zip file into folder", "id": "zip_file_importer" },
+            { "label": "Common Cartridge 1.x Package", "id": "common_cartridge_importer" },
+            { "label": "Moodle 1.9/2.x", "id": "moodle_converter" },
+            { "label": "QTI .zip file", "id": "qti_converter" },
+        ]);
+        env.insert("EXTERNAL_TOOLS".into(), json!([]));
+        env.insert("UPLOAD_LIMIT".into(), json!(upload_limit));
+        env.insert("SELECT_OPTIONS".into(), select_options);
+        env.insert("QUESTION_BANKS".into(), json!([]));
+        env.insert("COURSE_ID".into(), json!(cid));
+        env.insert("CONTENT_MIGRATIONS".into(), Value::Array(migrations_json));
+        env.insert("OLD_START_DATE".into(), json!(course.start_at.map(verbose_datetime)));
+        env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(verbose_datetime)));
+        env.insert("SHOW_SELECT".into(), json!(show_select));
+        env.insert("CONTENT_MIGRATIONS_EXPIRE_DAYS".into(), json!(expire_days));
+        env.insert("QUIZZES_NEXT_ENABLED".into(), json!(quizzes_next_enabled));
+        env.insert("NEW_QUIZZES_IMPORT".into(), json!(quizzes_next));
+        env.insert("NEW_QUIZZES_MIGRATION".into(), json!(nq_migration));
+        env.insert("NEW_QUIZZES_MIGRATION_DEFAULT".into(), json!(migration_default));
+        env.insert("NEW_QUIZZES_MIGRATION_REQUIRED".into(), json!(require_migration));
+        env.insert("NEW_QUIZZES_UNATTACHED_BANK_MIGRATIONS".into(), json!(unattached_bank));
+        env.insert("BLUEPRINT_ELIGIBLE_IMPORT".into(), json!(blueprint_eligible));
+        env.insert("SHOW_BP_SETTINGS_IMPORT_OPTION".into(), json!(show_bp));
+        env.insert("MISSING_POLICY_ENABLED".into(), json!(missing_policy));
+        LEGACY_CONTENT.to_string()
+    };
+
     insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
     env.insert("FOLDER_OPTIONS".into(), json!(folder_options));
 
@@ -155,7 +247,7 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
         css_bundles: vec!["content_migrations"],
         env,
         context_in_env: true,
-        content: "<div id=\"instui_content_migrations\"></div>".into(),
+        content,
         ..Page::default()
     });
     crate::page::render(&req, &shell, page).await
