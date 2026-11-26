@@ -287,7 +287,7 @@ impl AssignmentRows {
         );
 
         // 2. Peer review & checkpoint sub-assignments.
-        if need.include_peer_review && !asg_ids.is_empty() {
+        if !asg_ids.is_empty() {
             for (parent, sub) in adb::peer_review_sub_assignments(pool, &asg_ids).await? {
                 r.peer_review_subs.insert(parent, sub);
                 asg_ids.push(sub);
@@ -962,8 +962,7 @@ impl AssignmentView<'_> {
     }
 
     pub(crate) fn course_enable_paces(&self, course_id: i64) -> bool {
-        let acct = AccountId(self.course_account_id(course_id));
-        self.view.p.feature_enabled(acct, "course_paces") && self.course_settings(course_id).truthy("enable_course_paces")
+        self.course_settings(course_id).truthy("enable_course_paces")
     }
 
     pub(crate) fn course_account_membership_allows(&self, course_id: i64) -> bool {
@@ -1489,7 +1488,10 @@ impl AssignmentView<'_> {
             }
         }
 
-        if args.include_discussion_topic && a.parent_assignment_id.is_some() {
+        if args.include_discussion_topic
+            && a.parent_assignment_id.is_some()
+            && a.submission_types.as_deref() == Some("discussion_topic")
+        {
             // calendar sub_assignment events still build titles without
             // `title_with_required_replies`; keep them on Rails.
             return Err(Unported("assignment_json discussion_topic sub_assignment"));
@@ -3028,6 +3030,47 @@ impl AssignmentView<'_> {
                 }
                 let sort_due = ordered.get("due_at").and_then(|v| v.as_str()).and_then(parse_iso_utc);
                 result.push((sort_due, ordered));
+            }
+        }
+
+        if a.kind == "Assignment"
+            && a.peer_reviews
+            && self.course_peer_review_allocation_enabled(a.context_id)
+        {
+            if let Some(pr_sub) = self
+                .rows
+                .peer_review_subs
+                .get(&a.id)
+                .and_then(|id| self.rows.assignments.get(id))
+            {
+                let mut pr_ovs_by_parent: HashMap<i64, &adb::AssignmentOverride> = HashMap::new();
+                for o in &self.rows.overrides {
+                    if o.assignment_id == Some(pr_sub.id) && o.workflow_state == "active" {
+                        if let Some(pid) = o.parent_override_id {
+                            pr_ovs_by_parent.insert(pid, o);
+                        }
+                    }
+                }
+                for (_, m) in &mut result {
+                    let is_base = m.get("base") == Some(&Value::Bool(true));
+                    let ov_id = if is_base {
+                        None
+                    } else {
+                        m.get("id").and_then(Value::as_i64)
+                    };
+                    let (due, unlock, lock) = match ov_id.and_then(|id| pr_ovs_by_parent.get(&id)) {
+                        Some(po) => (po.due_at, po.unlock_at, po.lock_at),
+                        None => (pr_sub.due_at, pr_sub.unlock_at, pr_sub.lock_at),
+                    };
+                    m.insert(
+                        "peer_review_dates".into(),
+                        json!({
+                            "due_at": time(due),
+                            "unlock_at": time(unlock),
+                            "lock_at": time(lock),
+                        }),
+                    );
+                }
             }
         }
 
