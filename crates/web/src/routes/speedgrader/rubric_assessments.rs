@@ -681,7 +681,7 @@ fn escape_html_basic(s: &str) -> String {
     out
 }
 
-fn format_points_grade(score: f64) -> String {
+pub(crate) fn format_points_grade(score: f64) -> String {
     let rounded = (score * 100.0).round() / 100.0;
     if (rounded - rounded.trunc()).abs() < f64::EPSILON {
         format!("{}", rounded as i64)
@@ -690,7 +690,7 @@ fn format_points_grade(score: f64) -> String {
     }
 }
 
-fn submission_attrs_map(sub: &db::SgSubmission) -> Map<String, Value> {
+pub(crate) fn submission_attrs_map(sub: &db::SgSubmission) -> Map<String, Value> {
     let turnitin = sub
         .turnitin_data
         .as_deref()

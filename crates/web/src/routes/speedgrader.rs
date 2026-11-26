@@ -13,6 +13,10 @@ mod page;
 mod rubric_assessments;
 mod settings;
 
+// Legacy `Submission#as_json` pieces, shared with `submissions#update` (web).
+pub(crate) use json::submission_word_count_pub as submission_word_count;
+pub(crate) use rubric_assessments::{format_points_grade, submission_attrs_map};
+
 use axum::Router;
 use axum::routing::{get, post, put};
 
