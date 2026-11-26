@@ -543,7 +543,6 @@ fn check_complex_assignment_params(
         "turnitin_settings",
         "vericite_settings",
         "report_visibility",
-        "peer_review",
         "migrated_urls_report_url",
         "duplicated_successfully",
         "alignment_cloned_successfully",
@@ -557,8 +556,20 @@ fn check_complex_assignment_params(
             }
         }
     }
+    // `assignment[peer_review]` is only used in Rails when `peer_reviews` is enabled
+    // (or when destroying an existing `peer_review_sub_assignment`). The EditView UI
+    // sends `{ points_possible, grading_type }` even when `peer_reviews` is false.
+    if let Some(v) = ap.get("peer_review") {
+        let effective_peer_reviews = ap
+            .get("peer_reviews")
+            .map(param_to_bool)
+            .unwrap_or_else(|| existing.is_some_and(|e| e.peer_reviews));
+        let existing_peer_reviews = existing.is_some_and(|e| e.peer_reviews);
+        if !matches!(v, Param::Null) && (effective_peer_reviews || existing_peer_reviews) {
+            return Err(Fallback("assignment complex param"));
+        }
+    }
     const FALSE_OR_BLANK_KEYS: &[&str] = &[
-        "notify_of_update",
         "moderated_grading",
         "anonymous_grading",
         "anonymous_instructor_annotations",
@@ -1052,6 +1063,16 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     )
     .await?;
 
+    let pr_sub_req = ap.get("peer_review_submission_required").map(|v| match v {
+        Param::Null => true,
+        _ => param_to_bool(v),
+    });
+    let pr_across_sec = ap.get("peer_review_across_sections").map(|v| match v {
+        Param::Null => false,
+        _ => param_to_bool(v),
+    });
+    store::update_assignment_peer_review_flags(pool, new_id, pr_sub_req, pr_across_sec).await?;
+
     if let Some(ref plan) = ov_plan {
         super::overrides::apply_sync_assignment_overrides(
             pool,
@@ -1503,6 +1524,16 @@ async fn update_action(
         },
     )
     .await?;
+
+    let pr_sub_req = ap.get("peer_review_submission_required").map(|v| match v {
+        Param::Null => true,
+        _ => param_to_bool(v),
+    });
+    let pr_across_sec = ap.get("peer_review_across_sections").map(|v| match v {
+        Param::Null => false,
+        _ => param_to_bool(v),
+    });
+    store::update_assignment_peer_review_flags(pool, asg_id, pr_sub_req, pr_across_sec).await?;
 
     if let Some(ref plan) = ov_plan {
         super::overrides::apply_sync_assignment_overrides(

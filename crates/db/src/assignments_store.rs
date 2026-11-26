@@ -3908,3 +3908,28 @@ pub async fn course_allows_student_organized_groups(
     .flatten();
     Ok(val.unwrap_or(true))
 }
+
+/// Update `peer_review_submission_required` and/or `peer_review_across_sections`
+/// when supplied by `AssignmentsApiController#{create,update}`.
+pub async fn update_assignment_peer_review_flags(
+    pool: &PgPool,
+    assignment_id: i64,
+    submission_required: Option<bool>,
+    across_sections: Option<bool>,
+) -> Result<(), sqlx::Error> {
+    if submission_required.is_none() && across_sections.is_none() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE assignments SET \
+           peer_review_submission_required = COALESCE($1, peer_review_submission_required), \
+           peer_review_across_sections = COALESCE($2, peer_review_across_sections) \
+         WHERE id = $3",
+    )
+    .bind(submission_required)
+    .bind(across_sections)
+    .bind(assignment_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
