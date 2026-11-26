@@ -1,0 +1,33 @@
+# Wave 9: the proxied tail after checkpoint 8
+
+Checkpoint 8 (HEAD `1a287ff4590`, fixes through `94c447c4c37`) served 84,600 requests in Rust (92.7%) and proxied 6,636: 5,551 named `Fallback`s across 670 reasons, and 1,085 requests to routes Rust never registered. The goal is zero proxied requests. Each worker owns an area and drives **every** fallback and unregistered route in that area toward zero, largest first.
+
+All workers run on Claude Opus at low effort, and usage is limited. Finish and commit one target before starting the next. In wave 8 most workers finished one target because they spent the box on one large port; if the largest target can't be matched exactly in about an hour, take the next ones instead and say why in the report. Commits now take turns on a lock (`commit-paths.sh`), so expect a short wait, not a race.
+
+Rankings, from `rust/runs/cp8-rust/rust-*.log`, in `rust/oracle/checkpoints/cp8-ids/` (`fallbacks.txt`, `fallbacks-by-area.tsv`, `fallback-specs.tsv`, `graphql-proxied.txt`, `unregistered.txt`). `rust/runs/cp8-rust/traffic/*.tsv` lists every request each spec file sent. Wave 8 reports are `rust/docs/groups/w8-<worker>.md`.
+
+| Slot | Worker | Owns | Start with |
+|---:|---|---|---|
+| 1 | page-k5 | K5 code in `page/`, `routes/k5*`, `crates/db/src/unported.rs` K5 rows | `k5 user` (200: subject page `/courses/:id` needs K-5 tabs, latest announcement, outcome proficiency, grading scheme), `observer links` (68) |
+| 2 | layout-dashboard | `page/layout.rs`, `routes/dashboard*`, `routes/calendar*` | `complex calendar_event update` (19), `CanvasSanitize HTML sanitization` (19), `public calendar iCal/Atom feed` (17), `series event context_code move` (11), calendar form `return_to`/non-course (18), `activity_stream api_user_content` (13), observer dashboard (8) |
+| 3 | page-shell | the rest of `page/`, `auth.rs`, `routes/chrome.rs`, `api/`, `routes/auth*` | Rails' shared 404 page, which unblocks `course state or root` (80) and `GET /api/session` (51); `user locale, time zone or pronouns` (78), `LTI tools` (76), `page views` (67), `HTML login error page` (12) |
+| 4 | graphql | `routes/graphql/ops_wave7.rs` (new ops) and fallbacks in the other `ops_*.rs` | `GetAssignments` (32), `getCoursePeopleQuery` (29), `GetDiscussionQuery` (19), `GetStudentAssignment` (18), `GetCourseModulesForPeerReviews` (14), `CreateStudentSubmissionComment` (13), ...; the discussion create/update mutations (145) only if one fits the box |
+| 5 | submissions-writes | `routes/submissions*` write handlers | land `/scratch/wave8-leftovers/submissions-writes/` first (SpeedGrader comment POST, 30, and it fixes the API comment columns); then `submissions_api#update grading` (258, Rails' `grade_student`), unregistered `POST /courses/:id/assignments/:id/submissions/:id` (29) |
+| 6 | submissions-reads | `routes/speedgrader*`, `crates/serializers/src/submission*.rs`, `routes/submissions*` read handlers | `submissions#show without ?preview` (53), `submission_attempt_json discussion checkpoints` (23), `provisional_grades#publish` (14), rubric assessments create (26), `submissions#index zip download` (12) |
+| 7 | assignments | `routes/assignments*`, `crates/serializers/src/assignment*.rs` | `assignments#show classic student view` (70), `assignment_json discussion_topic sub_assignment` (56), `assignment complex param` (53), `#create web` (25), `#syllabus` (24), active rubric association (24), `#edit module overrides` (16) |
+| 8 | modules | `routes/modules*` | `context_modules#add_item` (73), `#update_item` (60), `#index V2 student view` (52), `module_items_api update`/`create` (64), `DA filter` (25), `locked_for module prerequisites` (23), `module_assignment_overrides bulk_update` (17) |
+| 9 | courses | `routes/courses*` | `courses#show non-empty classic modules` (93, reuse the modules renderer), `courses#create` (36), `course update complex field` (26), `courses#show dynamic stream/events/todos/tools` (25), `courses#update web form` (19) |
+| 10 | discussions-pages | `routes/discussions*`, `routes/pages*` | `api_user_content` (63 + 27 + 10), Rails' `shared/unauthorized` page plus flash-in-session for `#index unauthorized` (32) and `#show unauthorized redirect` (17), `mobile_embed` (25), group pages (90) |
+| 11 | users-accounts | `routes/users*`, `routes/accounts*`, `routes/profile.rs` | `accounts#settings custom_help_links` (65), unregistered `POST /accounts/:id` (71), `GET /profile/settings` (70, never send `sis_user_id` without the permission), `update_api specialized settings` (34), `html_message` (33), `grades with grading periods` (32), theme editor (32) |
+| 12 | quizzes | `routes/quizzes*` | unregistered `POST .../quizzes/:id/questions` (32), `POST .../quizzes/:id` (25), `GET .../history` (25), `POST .../submissions` (24), question banks (68), `quizzes#show completed submission results` (31) |
+| 13 | grading-lti | `routes/gradebook*`, `routes/grading_config*`, `routes/enrollments*`, `routes/outcomes_rubrics*`, `routes/lti*`, `routes/pacing*` | unregistered `POST /courses/:id/gradebook/update_submission` (39), `lti non-application display_type` (23), `gradebooks#show post_grades LTI` (17), `#grade_summary rubrics` (17), `GET /courses/:id/grading_rubrics` (12), enrollments crosslist (13) |
+| 14 | files-smalls | `file_store.rs`, `routes/{files,groups_collab,eportfolios,migrations,inbox,audit,jobs,polls_ai,dev_keys,sis_jobs,feature_flags,accessibility}*` | `media_attachments_iframe` (54), collaborations (45), conferences (61), `groups/:id/files` (42), `upload via url` (37), `content_migrations#index legacy page` (28), eportfolio (26), `file_preview` (23) |
+
+A fallback reason can live in a shared file (`page/`, `api/`, `ctx.rs`, a serializer). Change shared code only backwards-compatibly, in its own small commit, named in the report.
+
+Rules (from waves 5 to 7):
+- Commit only with `rust/scripts/commit-paths.sh` (see `group-worker.md`). Never `git add`/`git commit` in the shared checkout; in wave 7 that reverted other workers' commits three times.
+- Kill only your own slot's processes and containers. Never `pkill -f` a pattern that matches other slots. A `pgrep -f` wait loop must not match its own command line.
+- A newly ported route must pass gate 1 (HTTP parity) and gate 2 (specs in both modes) before it counts.
+- Check redirects, tokens, and authorization order yourself. Never widen what a user can see: match Rails' permission checks, including section limits, differentiated visibility, and the context a file belongs to.
+- A fallback whose Rails behavior Rust can't reproduce deterministically (for example, rows with no `ORDER BY`) stays a fallback. Say so in the report.
