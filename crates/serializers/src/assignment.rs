@@ -2381,7 +2381,7 @@ impl AssignmentView<'_> {
     }
 
     /// Computes overridden `(unlock_at, lock_at, due_at)` matching `AssignmentOverrideApplicator`.
-    fn overridden_dates_for(
+    pub fn overridden_dates_for(
         &self,
         a: &adb::Assignment,
         user: Option<i64>,
