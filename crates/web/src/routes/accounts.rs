@@ -18,6 +18,7 @@ mod reports_misc;
 mod roles;
 pub(crate) mod settings_data;
 mod settings_page;
+mod web_update;
 
 use axum::Router;
 use axum::extract::Request;
@@ -312,7 +313,15 @@ pub fn routes() -> Router<AppState> {
             ported(delete(reports_misc::remove_user)),
         )
         // ---- HTML Pages supported by AccountShell ----
-        .route("/accounts/{account_id}", ported(get(pages::show)))
+        .route(
+            "/accounts/{account_id}",
+            ported(
+                get(pages::show)
+                    .put(web_update::update)
+                    .patch(web_update::update)
+                    .post(web_update::post_update),
+            ),
+        )
         .route("/accounts/{account_id}/", ported(get(pages::show)))
         .route("/accounts/{account_id}/settings", ported(get(settings_page::settings)))
         // POST + fallback on `/accounts/{account_id}/users` is owned by `users.rs`
@@ -1055,6 +1064,12 @@ pub(crate) fn rails_tz_to_iana(name: &str) -> Option<&'static str> {
         "Indiana (East)" => "America/Indiana/Indianapolis",
         "Atlantic Time (Canada)" => "America/Halifax",
         "Newfoundland" => "America/St_Johns",
+        "Lima" | "Quito" => "America/Lima",
+        "Bogota" => "America/Bogota",
+        "Santiago" => "America/Santiago",
+        "Mexico City" | "Guadalajara" | "Monterrey" => "America/Mexico_City",
+        "Buenos Aires" => "America/Argentina/Buenos_Aires",
+        "Brasilia" => "America/Sao_Paulo",
         "London" | "Edinburgh" => "Europe/London",
         "Dublin" => "Europe/Dublin",
         "Lisbon" => "Europe/Lisbon",

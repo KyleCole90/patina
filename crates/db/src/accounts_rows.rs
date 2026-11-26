@@ -1044,3 +1044,287 @@ pub async fn accessibility_course_statistics_for_courses(
     .fetch_all(pool)
     .await
 }
+
+/// Complete `accounts` row for `AccountsController#update` (web form + ActiveRecord `as_json`).
+#[derive(Clone, Debug, FromRow)]
+pub struct AccountFullRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub workflow_state: String,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub parent_account_id: Option<i64>,
+    pub sis_source_id: Option<String>,
+    pub sis_batch_id: Option<i64>,
+    pub current_sis_batch_id: Option<i64>,
+    pub root_account_id: i64,
+    pub last_successful_sis_batch_id: Option<i64>,
+    pub membership_types: Option<String>,
+    pub default_time_zone: Option<String>,
+    pub external_status: Option<String>,
+    pub storage_quota: Option<i64>,
+    pub default_storage_quota: Option<i64>,
+    pub allowed_services: Option<String>,
+    pub turnitin_pledge: Option<String>,
+    pub turnitin_comments: Option<String>,
+    pub turnitin_account_id: Option<String>,
+    pub turnitin_salt: Option<String>,
+    pub turnitin_crypted_secret: Option<String>,
+    pub show_section_name_as_course_name: Option<bool>,
+    pub allow_sis_import: Option<bool>,
+    pub settings: Option<String>,
+    pub uuid: Option<String>,
+    pub default_locale: Option<String>,
+    pub stuck_sis_fields: Option<String>,
+    pub default_user_storage_quota: Option<i64>,
+    pub lti_guid: Option<String>,
+    pub default_group_storage_quota: Option<i64>,
+    pub turnitin_host: Option<String>,
+    pub integration_id: Option<String>,
+    pub lti_context_id: Option<String>,
+    pub brand_config_md5: Option<String>,
+    pub turnitin_originality: Option<String>,
+    pub account_calendar_subscription_type: String,
+    pub latest_outcome_import_id: Option<i64>,
+    pub course_template_id: Option<i64>,
+    pub account_calendar_visible: bool,
+    pub grading_standard_id: Option<i64>,
+}
+
+pub async fn find_account_full(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<AccountFullRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, created_at, updated_at, workflow_state, deleted_at,
+                parent_account_id, sis_source_id, sis_batch_id, current_sis_batch_id,
+                root_account_id, last_successful_sis_batch_id, membership_types,
+                default_time_zone, external_status, storage_quota, default_storage_quota,
+                allowed_services, turnitin_pledge, turnitin_comments, turnitin_account_id,
+                turnitin_salt, turnitin_crypted_secret, show_section_name_as_course_name,
+                allow_sis_import, settings, uuid, default_locale, stuck_sis_fields,
+                default_user_storage_quota, lti_guid, default_group_storage_quota,
+                turnitin_host, integration_id, lti_context_id, brand_config_md5,
+                turnitin_originality, account_calendar_subscription_type,
+                latest_outcome_import_id, course_template_id, account_calendar_visible,
+                grading_standard_id
+         FROM public.accounts
+         WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
+
+/// Update mutable columns on `accounts` for `AccountsController#update`.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_account_web_row(
+    pool: &PgPool,
+    id: i64,
+    name: Option<&str>,
+    sis_source_id: Option<&str>,
+    default_time_zone: Option<&str>,
+    default_locale: Option<&str>,
+    storage_quota: Option<i64>,
+    default_storage_quota: Option<i64>,
+    default_user_storage_quota: Option<i64>,
+    default_group_storage_quota: Option<i64>,
+    allowed_services: Option<&str>,
+    settings: Option<&str>,
+    course_template_id: Option<i64>,
+    allow_sis_import: Option<bool>,
+    integration_id: Option<&str>,
+    brand_config_md5: Option<&str>,
+    turnitin_account_id: Option<&str>,
+    turnitin_host: Option<&str>,
+    turnitin_comments: Option<&str>,
+    turnitin_pledge: Option<&str>,
+    turnitin_originality: Option<&str>,
+    stuck_sis_fields: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.accounts
+         SET name = $2,
+             sis_source_id = $3,
+             default_time_zone = $4,
+             default_locale = $5,
+             storage_quota = $6,
+             default_storage_quota = $7,
+             default_user_storage_quota = $8,
+             default_group_storage_quota = $9,
+             allowed_services = $10,
+             settings = $11,
+             course_template_id = $12,
+             allow_sis_import = $13,
+             integration_id = $14,
+             brand_config_md5 = $15,
+             turnitin_account_id = $16,
+             turnitin_host = $17,
+             turnitin_comments = $18,
+             turnitin_pledge = $19,
+             turnitin_originality = $20,
+             stuck_sis_fields = $21,
+             updated_at = $22
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(name)
+    .bind(sis_source_id)
+    .bind(default_time_zone)
+    .bind(default_locale)
+    .bind(storage_quota)
+    .bind(default_storage_quota)
+    .bind(default_user_storage_quota)
+    .bind(default_group_storage_quota)
+    .bind(allowed_services)
+    .bind(settings)
+    .bind(course_template_id)
+    .bind(allow_sis_import)
+    .bind(integration_id)
+    .bind(brand_config_md5)
+    .bind(turnitin_account_id)
+    .bind(turnitin_host)
+    .bind(turnitin_comments)
+    .bind(turnitin_pledge)
+    .bind(turnitin_originality)
+    .bind(stuck_sis_fields)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct TermsOfServiceRow {
+    pub id: i64,
+    pub terms_type: String,
+    pub passive: bool,
+    pub terms_of_service_content_id: Option<i64>,
+    pub account_id: i64,
+}
+
+pub async fn find_terms_of_service_full(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<TermsOfServiceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, terms_type, passive, terms_of_service_content_id, account_id
+         FROM public.terms_of_services
+         WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn insert_terms_of_service(
+    pool: &PgPool,
+    account_id: i64,
+    terms_type: &str,
+    passive: bool,
+    content_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<TermsOfServiceRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.terms_of_services
+            (account_id, terms_type, passive, terms_of_service_content_id, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, 'active', $5, $5)
+         RETURNING id, terms_type, passive, terms_of_service_content_id, account_id",
+    )
+    .bind(account_id)
+    .bind(terms_type)
+    .bind(passive)
+    .bind(content_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_terms_of_service_row(
+    pool: &PgPool,
+    id: i64,
+    terms_type: &str,
+    passive: bool,
+    content_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.terms_of_services
+         SET terms_type = $2,
+             passive = $3,
+             terms_of_service_content_id = $4,
+             updated_at = $5
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(terms_type)
+    .bind(passive)
+    .bind(content_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct TermsOfServiceContentRow {
+    pub id: i64,
+    pub content: String,
+    pub account_id: Option<i64>,
+}
+
+pub async fn find_terms_of_service_content(
+    pool: &PgPool,
+    account_id: i64,
+) -> Result<Option<TermsOfServiceContentRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, content, account_id
+         FROM public.terms_of_service_contents
+         WHERE account_id = $1",
+    )
+    .bind(account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn insert_terms_of_service_content(
+    pool: &PgPool,
+    account_id: i64,
+    content: &str,
+    now: NaiveDateTime,
+) -> Result<TermsOfServiceContentRow, sqlx::Error> {
+    sqlx::query_as(
+        "INSERT INTO public.terms_of_service_contents
+            (account_id, content, terms_updated_at, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, 'active', $3, $3)
+         RETURNING id, content, account_id",
+    )
+    .bind(account_id)
+    .bind(content)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_terms_of_service_content_row(
+    pool: &PgPool,
+    id: i64,
+    content: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.terms_of_service_contents
+         SET content = $2,
+             terms_updated_at = $3,
+             updated_at = $3
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(content)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
