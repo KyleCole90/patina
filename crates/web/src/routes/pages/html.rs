@@ -746,6 +746,7 @@ async fn course_edit_inner(
     let (pg, facts) = match find_wiki_page(pool, wid, &raw_id, perm_links).await? {
         Some(pg) => {
             guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
+            guard_course_root_csp(&fenv, &shell, &course).await?;
             let facts = load_course_wiki_facts(
                 pool,
                 Some(me),
@@ -1029,6 +1030,7 @@ async fn course_revisions_inner(
         return Err(Fallback("wiki_pages#revisions page not found"));
     };
     guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
+    guard_course_root_csp(&fenv, &shell, &course).await?;
 
     let me = UserId(shell.user.id);
     let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wid, &[pg.id]).await?;
@@ -1459,12 +1461,26 @@ fn completion_requirement_is_must_view(
     Ok(false)
 }
 
+async fn guard_course_root_csp(
+    fenv: &Env<'_>,
+    shell: &Shell,
+    course: &CourseRow,
+) -> Result<(), Fallback> {
+    if course.root_account_id != shell.root.id
+        && flag_on(fenv, ContextRef::Account(course.root_account_id), "javascript_csp").await?
+    {
+        return Err(Fallback("javascript_csp on course root account"));
+    }
+    Ok(())
+}
+
 async fn guard_show_flags(
     fenv: &Env<'_>,
     shell: &Shell,
     course: &CourseRow,
     is_student: bool,
 ) -> Result<(), Fallback> {
+    guard_course_root_csp(fenv, shell, course).await?;
     if flag_on(fenv, ContextRef::Account(course.root_account_id), "outcome_alignment_non_scoring_content").await? {
         return Err(Fallback("outcome_alignment_non_scoring_content"));
     }

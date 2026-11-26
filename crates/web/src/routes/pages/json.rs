@@ -447,19 +447,24 @@ pub(crate) async fn resolve_api_user_content(
             return Ok(Some(rewritten));
         }
     }
-    // Pattern 2: static HTML5 fragment containing `<iframe ... src="/media_attachments_iframe/..." loading="lazy"></iframe>`
-    if s.contains("/media_attachments_iframe/")
-        && !s.contains("instructure_inline_media_comment")
+    // Pattern 2: full HTML5 fragment rewrite (`UserContent::HtmlRewriter` + `UrlProxy`)
+    if !s.contains("instructure_inline_media_comment")
         && !s.contains("equation_image")
-        && !s.contains("<a ")
-        && !s.contains("<img")
-        && !s.contains("<object")
-        && !s.contains("<embed")
-        && !s.contains("<source")
+        && !s.contains("user_content")
+        && !s.contains("media_comment_")
+        && !s.contains("$CANVAS_")
+        && !s.contains("$WIKI_")
+        && !s.contains("data-mathml")
+        && !s.contains("<script")
+        && !s.contains("<style")
+        && !s.contains("<svg")
+        && !s.contains("<math")
     {
-        if let Some(rewritten) = try_rewrite_media_iframe_html(
+        if let Some(rewritten) = try_rewrite_html_fragment(
             pool,
             origin,
+            ctx_type,
+            ctx_id,
             viewer,
             is_file_admin,
             no_verifiers || disable_verifiers_flag,
@@ -472,6 +477,93 @@ pub(crate) async fn resolve_api_user_content(
     }
     // Fall back with the original reason from `safe_api_user_content`
     safe_api_user_content(Some(s), has_brand_overrides)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn try_rewrite_html_fragment(
+    pool: &canvas_db::PgPool,
+    origin: &str,
+    ctx_type: &str,
+    ctx_id: i64,
+    viewer: Option<i64>,
+    is_file_admin: bool,
+    skip_verifier: bool,
+    s: &str,
+) -> Result<Option<String>, Fallback> {
+    use canvas_a11y::user_content::{finish_api_user_content, prepare_api_user_content};
+    let ctx_table = if ctx_type == "Course" {
+        "courses"
+    } else {
+        "groups"
+    };
+    let Ok((stage1, file_matches)) = prepare_api_user_content(s, ctx_table, ctx_id) else {
+        return Ok(None);
+    };
+    let mut replacements: HashMap<String, String> = HashMap::new();
+    for m in &file_matches {
+        if replacements.contains_key(&m.raw_match) {
+            continue;
+        }
+        if let Some(h) = m.host.as_deref() {
+            if h != origin {
+                return Ok(None);
+            }
+        }
+        let Some(att) = canvas_db::pages_store::find_attachment_for_rewrite(pool, m.obj_id).await?
+        else {
+            replacements.insert(m.raw_match.clone(), m.raw_match.replace("&amp;", "&"));
+            continue;
+        };
+        if att.file_state == "deleted" {
+            return Ok(None);
+        }
+        let can_access =
+            is_file_admin || (att.context_type == "User" && Some(att.context_id) == viewer);
+        if !can_access {
+            return Ok(None);
+        }
+        let unescaped_rest = m.rest.replace("&amp;", "&");
+        let (tail_path, raw_query) = match unescaped_rest.split_once('?') {
+            Some((p, q)) => (p, Some(q)),
+            None => (unescaped_rest.as_str(), None),
+        };
+        let mut qv: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        if let Some(q) = raw_query {
+            for (k, v) in form_urlencoded::parse(q.as_bytes()) {
+                qv.insert(k.into_owned(), v.into_owned());
+            }
+        }
+        qv.remove("location");
+        if !skip_verifier {
+            if let Some(uuid) = att.uuid.as_deref() {
+                qv.insert("verifier".to_string(), uuid.to_string());
+            }
+        }
+        let host_prefix = m.host.as_deref().unwrap_or("");
+        let ctx_prefix = match (m.context_type.as_deref(), m.context_id.as_deref()) {
+            (Some(ct), Some(cid)) => format!("/{ct}/{cid}"),
+            _ => String::new(),
+        };
+        let eff_id = if att.id != m.obj_id && tail_path.starts_with('/') {
+            att.id
+        } else {
+            m.obj_id
+        };
+        let mut rebuilt = format!("{host_prefix}{ctx_prefix}/{}/{eff_id}{tail_path}", m.kind);
+        if !qv.is_empty() {
+            let mut ser = form_urlencoded::Serializer::new(String::new());
+            for (k, v) in &qv {
+                ser.append_pair(k, v);
+            }
+            rebuilt.push('?');
+            rebuilt.push_str(&ser.finish());
+        }
+        replacements.insert(m.raw_match.clone(), rebuilt);
+    }
+    let Ok(out) = finish_api_user_content(&stage1, ctx_table, ctx_id, origin, &replacements) else {
+        return Ok(None);
+    };
+    Ok(Some(out))
 }
 
 async fn try_rewrite_single_file_url(
@@ -555,73 +647,6 @@ async fn try_rewrite_single_file_url(
         }
         Ok(Some(format!("{new_path}?{}", ser.finish())))
     }
-}
-
-async fn try_rewrite_media_iframe_html(
-    pool: &canvas_db::PgPool,
-    origin: &str,
-    viewer: Option<i64>,
-    is_file_admin: bool,
-    skip_verifier: bool,
-    s: &str,
-) -> Result<Option<String>, Fallback> {
-    // Only handle well-formed `<p ...><iframe ... src="/media_attachments_iframe/..." ...></iframe></p>`
-    // where `loading="lazy"` is already set and everything outside the iframe is identity HTML5.
-    let Some(ifr_start) = s.find("<iframe ") else {
-        return Ok(None);
-    };
-    let Some(ifr_open_rel_end) = s[ifr_start..].find('>') else {
-        return Ok(None);
-    };
-    let ifr_open_end = ifr_start + ifr_open_rel_end;
-    let ifr_close_start = ifr_open_end + 1;
-    let Some(after_close) = s[ifr_close_start..].strip_prefix("</iframe>") else {
-        return Ok(None);
-    };
-    let before = &s[..ifr_start];
-    let shell_without_iframe = format!("{before}{after_close}");
-    if !is_identity_html5_fragment(&shell_without_iframe) {
-        return Ok(None);
-    }
-    let ifr_tag = &s[ifr_start..=ifr_open_end];
-    if !ifr_tag.contains("loading=\"lazy\"") || ifr_tag.ends_with("/>") {
-        return Ok(None);
-    }
-    let attr_str = &s[ifr_start + "<iframe ".len()..ifr_open_end];
-    if !is_valid_attrs_impl(attr_str, true) {
-        return Ok(None);
-    }
-    let Some(src_marker) = attr_str.find("src=\"") else {
-        return Ok(None);
-    };
-    let val_start = src_marker + "src=\"".len();
-    let Some(val_rel_end) = attr_str[val_start..].find('"') else {
-        return Ok(None);
-    };
-    let raw_src_html = &attr_str[val_start..val_start + val_rel_end];
-    if !raw_src_html.starts_with("/media_attachments_iframe/") {
-        return Ok(None);
-    }
-    let unescaped_src = raw_src_html.replace("&amp;", "&");
-    let Some(rewritten_rel) = try_rewrite_single_file_url(
-        pool,
-        "Course",
-        0,
-        viewer,
-        is_file_admin,
-        skip_verifier,
-        &unescaped_src,
-    )
-    .await?
-    else {
-        return Ok(None);
-    };
-    let abs_url = format!("{origin}{rewritten_rel}").replace('&', "&amp;");
-    let mut out = String::with_capacity(s.len() + origin.len() + 64);
-    out.push_str(&s[..ifr_start + "<iframe ".len() + val_start]);
-    out.push_str(&abs_url);
-    out.push_str(&s[ifr_start + "<iframe ".len() + val_start + val_rel_end..]);
-    Ok(Some(out))
 }
 
 /// Builds `wiki_page_json` in Rails' exact key order (`lib/api/v1/wiki_page.rb`).

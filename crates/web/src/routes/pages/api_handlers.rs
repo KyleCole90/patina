@@ -309,6 +309,76 @@ pub(crate) async fn index(
     } else {
         HashMap::new()
     };
+    let mut rewritten_bodies: HashMap<i64, Option<String>> = HashMap::new();
+    if include_body {
+        let disable_verifiers = perm
+            .feature_enabled(
+                ContextRef::Account(call.ctx.domain_root_account.id),
+                "disable_adding_uuid_verifier_in_api",
+            )
+            .await?;
+        let file_assoc_flag = perm
+            .feature_enabled(
+                ContextRef::Account(call.ctx.domain_root_account.id),
+                "file_association_access",
+            )
+            .await?;
+        let no_verifiers = call.params.has("no_verifiers") && call.params.boolean("no_verifiers");
+        let is_file_admin = perm
+            .ask(|p| match &ctx {
+                PageContext::Course(c) => {
+                    let cp = &p.facts.courses[&canvas_policy::ids::CourseId(c.id)];
+                    [
+                        "read_as_admin",
+                        "manage_files_add",
+                        "manage_files_edit",
+                        "manage_files_delete",
+                    ]
+                    .iter()
+                    .any(|r| p.grants(cp, me, r))
+                }
+                PageContext::Group(_) => false,
+            })
+            .await?;
+        for pg in &pages {
+            let has_be = block_editors.contains_key(&pg.id);
+            if (bce_enabled && has_be) || (be_flag && has_be) {
+                continue;
+            }
+            let locked = perm
+                .ask(|p| {
+                    p.facts
+                        .wiki
+                        .wiki_pages
+                        .get(&pg.id)
+                        .is_some_and(|wp| {
+                            !matches!(
+                                p.wiki_page_lock_info(wp, me, true, false),
+                                canvas_policy::wiki_page::WikiPageLockInfo::Unlocked
+                            )
+                        })
+                })
+                .await?;
+            if locked {
+                continue;
+            }
+            let rw = super::json::resolve_api_user_content(
+                pool,
+                &call.origin,
+                ctx.context_type(),
+                ctx.id(),
+                me.map(|u| u.0),
+                is_file_admin,
+                no_verifiers,
+                disable_verifiers,
+                file_assoc_flag,
+                has_brand,
+                pg.body.as_deref(),
+            )
+            .await?;
+            rewritten_bodies.insert(pg.id, rw);
+        }
+    }
 
     let opts = PageJsonOpts {
         include_body,
@@ -332,6 +402,9 @@ pub(crate) async fn index(
                         .map(String::as_str);
                     let mut pg_opts = opts.clone();
                     pg_opts.master_course_data = mc_by_page.get(&pg.id).cloned();
+                    if let Some(rw) = rewritten_bodies.get(&pg.id) {
+                        pg_opts.rewritten_body = Some(rw.clone());
+                    }
                     build_wiki_page_json(
                         &call,
                         &ctx,
