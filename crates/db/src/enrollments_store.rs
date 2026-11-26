@@ -134,6 +134,20 @@ pub async fn is_master_course(pool: &PgPool, course_id: i64) -> Result<bool, sql
     .await
 }
 
+pub async fn course_row_json(pool: &PgPool, course_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(c)::text FROM public.courses c WHERE c.id = $1")
+        .bind(course_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn account_row_json(pool: &PgPool, account_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(a)::text FROM public.accounts a WHERE a.id = $1")
+        .bind(account_id)
+        .fetch_optional(pool)
+        .await
+}
+
 pub async fn course_has_assignments(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (

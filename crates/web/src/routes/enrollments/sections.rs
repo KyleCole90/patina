@@ -804,9 +804,146 @@ pub async fn crosslist_check(
     if !allowed {
         return Ok(no_store(call.json(json!({"allowed": false}))));
     }
-    // Returning full ActiveRecord `course.as_json` + `account.as_json` (50+ columns) is
-    // sensitive to column list; hand allowed=true to Rails so exact AR columns match.
-    Err(Fallback("crosslist_check allowed=true (full Course/Account as_json)"))
+    let course_raw = store::course_row_json(pool, nc.id)
+        .await?
+        .ok_or(Fallback("crosslist_check missing course row"))?;
+    let account_raw = store::account_row_json(pool, nc.account_id)
+        .await?
+        .ok_or(Fallback("crosslist_check missing account row"))?;
+    let mut course_obj = normalize_ar_row_json(&course_raw, &["settings", "tab_configuration"], true)?;
+    let mut account_obj = normalize_ar_row_json(&account_raw, &["settings"], true)?;
+    // Apply Account default getters matching ActiveRecord `as_json`
+    if account_obj.get("default_storage_quota").is_none_or(Value::is_null) {
+        account_obj.insert("default_storage_quota".into(), json!(500_000_000_i64));
+    }
+    if account_obj.get("default_user_storage_quota").is_none_or(Value::is_null) {
+        account_obj.insert("default_user_storage_quota".into(), json!(50_000_000_i64));
+    }
+    if account_obj.get("default_group_storage_quota").is_none_or(Value::is_null) {
+        account_obj.insert("default_group_storage_quota".into(), json!(50_000_000_i64));
+    }
+    if account_obj.get("default_time_zone").is_none_or(Value::is_null) {
+        account_obj.insert("default_time_zone".into(), json!("Etc/UTC"));
+    }
+    // Apply Course default getters matching ActiveRecord `as_json`
+    let acct_quota = account_obj
+        .get("default_storage_quota")
+        .cloned()
+        .unwrap_or_else(|| json!(500_000_000_i64));
+    if course_obj.get("storage_quota").is_none_or(Value::is_null) {
+        course_obj.insert("storage_quota".into(), acct_quota);
+    }
+    let acct_tz = account_obj
+        .get("default_time_zone")
+        .cloned()
+        .unwrap_or_else(|| json!("Etc/UTC"));
+    if course_obj.get("time_zone").is_none_or(Value::is_null) {
+        course_obj.insert("time_zone".into(), acct_tz);
+    }
+    if course_obj.get("tab_configuration").is_none_or(Value::is_null) {
+        course_obj.insert("tab_configuration".into(), Value::Array(vec![]));
+    }
+    let forum_att = course_obj
+        .get("settings")
+        .and_then(|s| s.get("allow_student_forum_attachments"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    course_obj.insert("allow_student_forum_attachments".into(), json!(forum_att));
+    course_obj.remove("uuid");
+    let section_obj = section_web_json(&section)
+        .as_object()
+        .and_then(|m| m.get("course_section"))
+        .cloned()
+        .ok_or(Fallback("crosslist_check section json"))?;
+    Ok(no_store(call.json(json!({
+        "allowed": true,
+        "section": section_obj,
+        "course": Value::Object(course_obj),
+        "account": Value::Object(account_obj),
+    }))))
+}
+
+fn normalize_ar_row_json(
+    raw: &str,
+    yaml_cols: &[&str],
+    has_stuck_sis_fields: bool,
+) -> Result<Map<String, Value>, Fallback> {
+    let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(raw) else {
+        return Err(Fallback("ar row_to_json not object"));
+    };
+    for (k, v) in m.iter_mut() {
+        if let Value::String(s) = v {
+            if (k.ends_with("_at") || k.ends_with("_date")) && s.len() >= 19 && s.as_bytes()[10] == b'T' {
+                if let Ok(t) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f") {
+                    *v = Value::String(api::json::time(t.and_utc()));
+                }
+            }
+        }
+    }
+    for &col in yaml_cols {
+        if let Some(val) = m.get(col) {
+            match val {
+                Value::Null => {
+                    if col == "settings" {
+                        m.insert(col.into(), Value::Object(Map::new()));
+                    }
+                }
+                Value::String(s) => {
+                    let parsed = canvas_core::yaml::decode(s)
+                        .map_err(|_| Fallback("ar row yaml decode"))?;
+                    m.insert(col.into(), yaml_to_json(&parsed)?);
+                }
+                _ => {}
+            }
+        }
+    }
+    if has_stuck_sis_fields {
+        if let Some(val) = m.get("stuck_sis_fields") {
+            let stuck: Vec<Value> = match val {
+                Value::String(s) => s
+                    .split(',')
+                    .filter(|f| !f.is_empty())
+                    .map(|f| Value::String(f.to_string()))
+                    .collect(),
+                _ => vec![],
+            };
+            m.insert("stuck_sis_fields".into(), Value::Array(stuck));
+        }
+    }
+    Ok(m)
+}
+
+fn yaml_to_json(y: &canvas_core::yaml::Value) -> Result<Value, Fallback> {
+    use canvas_core::yaml::Value as Y;
+    Ok(match y {
+        Y::Nil => Value::Null,
+        Y::Bool(b) => Value::Bool(*b),
+        Y::Int(n) => json!(n),
+        Y::Float(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .ok_or(Fallback("non-finite float in ar row"))?,
+        Y::Str(s) | Y::Symbol(s) => Value::String(s.clone()),
+        Y::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(yaml_to_json(it)?);
+            }
+            Value::Array(out)
+        }
+        Y::Hash(pairs) | Y::HashWithIndifferentAccess(pairs) => {
+            let mut out = Map::new();
+            for (k, v) in pairs {
+                let ks = match k {
+                    Y::Str(s) | Y::Symbol(s) => s.clone(),
+                    Y::Int(n) => n.to_string(),
+                    _ => return Err(Fallback("non-string yaml key")),
+                };
+                out.insert(ks, yaml_to_json(v)?);
+            }
+            Value::Object(out)
+        }
+        _ => return Err(Fallback("complex yaml value in ar row")),
+    })
 }
 
 /// `POST /api/v1/sections/:id/crosslist/:new_course_id(.json)` and
