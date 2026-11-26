@@ -3,11 +3,11 @@
 #   commit-paths.sh <message-file> <path>...
 # Paths under rust/ only: the commit object is built from a private index,
 # checked by commit-guard.sh while no git lock is held, then published with a
-# compare-and-swap on HEAD. If another commit landed meanwhile, it rebuilds on
-# the new HEAD and checks again (cargo is incremental, so a retry is cheap).
-# Committing this way never holds index.lock during the build, so workers no
-# longer queue behind each other, and it never reads the shared index, so it
-# can't revert another worker's commit.
+# compare-and-swap on HEAD. Commits take turns on /scratch/wt/commit.lock:
+# guards share one cargo target dir anyway, and without turns a slow guard
+# kept losing the race to HEAD and rebuilding forever. git itself stays
+# unlocked while a guard builds, and the shared index is never read, so a
+# commit can't revert another worker's work.
 set -u
 msg=$1; shift
 for p in "$@"; do
@@ -15,6 +15,9 @@ for p in "$@"; do
 done
 cd "$(git rev-parse --show-toplevel)"
 idx=$(mktemp /tmp/commit-paths.XXXXXX); trap 'rm -f "$idx"' EXIT
+exec 9>/scratch/wt/commit.lock
+echo "commit-paths: waiting for the commit lock" >&2
+flock 9
 for attempt in $(seq 1 30); do
   head=$(git rev-parse HEAD)
   rm -f "$idx"

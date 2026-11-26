@@ -18,12 +18,18 @@ else
   patch=$(mktemp /scratch/wt/guard-patch.XXXXXX)
   git diff --cached --binary >"$patch"
 fi
-wt=$(mktemp -d /scratch/wt/guard.XXXXXX)
-trap 'rm -f "${patch:-}"; unset GIT_INDEX_FILE; git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
 unset GIT_INDEX_FILE
 if [[ -n $sha ]]; then
-  git worktree add -q --detach "$wt" "$sha"
+  # one fixed worktree, taken in turns; its stable path keeps cargo's
+  # build incremental between commits
+  wt=/scratch/wt/guard-seq
+  exec 8>"$wt.lock"; flock 8
+  [[ -e $wt/.git ]] || { rm -rf "$wt"; git worktree add -q --detach "$wt" "$sha"; }
+  git -C "$wt" checkout -q -f --detach "$sha"
+  git -C "$wt" clean -fdxq
 else
+  wt=$(mktemp -d /scratch/wt/guard.XXXXXX)
+  trap 'rm -f "$patch"; git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
   git worktree add -q --detach "$wt" HEAD
   git -C "$wt" apply --index "$patch"
 fi
