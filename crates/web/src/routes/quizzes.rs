@@ -321,6 +321,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(submissions_api::web_submission_show)),
         )
         .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/log",
+            ported(get(show_page::submission_events_log)),
+        )
+        .route(
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/record_answer",
             ported(
                 post(web_mutations::record_answer_post).get(web_mutations::record_answer_get),

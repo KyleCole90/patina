@@ -2174,3 +2174,107 @@ async fn submission_versions_inner(
 
     Ok((StatusCode::OK, [(header::CONTENT_TYPE, "text/html; charset=utf-8")], out).into_response())
 }
+
+// ============================================================================
+// GET /courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/log
+// (`Quizzes::QuizSubmissionEventsController#index`)
+// ============================================================================
+
+pub async fn submission_events_log(
+    State(app): State<AppState>,
+    Path((course, quiz, sub)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| submission_events_log_inner(req, course, quiz, sub)).await
+}
+
+async fn submission_events_log_inner(
+    req: Req,
+    raw_course: String,
+    raw_quiz: String,
+    raw_sub: String,
+) -> Result<Response, Fallback> {
+    if raw_course.contains('.') || raw_quiz.contains('.') || raw_sub.contains('.') {
+        return Err(Fallback("quiz_submission_events#index format suffix"));
+    }
+    let (Some(course_id), Some(quiz_id), Some(qs_id)) =
+        (parse_id(&raw_course)?, parse_id(&raw_quiz)?, parse_id(&raw_sub)?)
+    else {
+        return Err(Fallback("quiz_submission_events#index non-numeric id"));
+    };
+    let shell = Shell::load(&req).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course_id, quiz_id).await? else {
+        return Err(Fallback("quiz_submission_events#index quiz not found"));
+    };
+    let Some(qs) = qdb::find_quiz_submission(pool, Some(quiz.id), qs_id, false).await? else {
+        return Err(Fallback("quiz_submission_events#index submission not found"));
+    };
+    // `can :view_log` is granted by the course's `manage_grades`.
+    if !ctx.can("manage_grades") {
+        return Err(Fallback("quiz_submission_events#index unauthorized HTML"));
+    }
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let course_target = Target::load(&fenv, ContextRef::Course(course_id))
+        .await?
+        .ok_or(Fallback("quiz_submission_events#index course flag target"))?;
+    if !fenv.feature_enabled(&course_target, "quiz_log_auditing").await? {
+        return Err(Fallback("quiz_submission_events#index auditing disabled flash"));
+    }
+
+    let me = shell.user.id;
+    let submission_crumb = match qs.user_id {
+        Some(uid) if !quiz.anonymous_submissions && uid != me => {
+            match canvas_db::discussions_store::user_name_by_id(pool, uid).await? {
+                Some(name) => name,
+                None => return Err(Fallback("quiz_submission_events#index user name")),
+            }
+        }
+        _ => format!("Submission {}", qs.id),
+    };
+
+    let base = &shell.base_url;
+    let api_quiz = format!("{base}/api/v1/courses/{course_id}/quizzes/{}", quiz.id);
+    let attempt = qs
+        .attempt
+        .map(|a| a.to_string())
+        .unwrap_or_default();
+    let mut env = Map::new();
+    env.insert("quiz_url".into(), json!(api_quiz));
+    env.insert(
+        "questions_url".into(),
+        json!(format!(
+            "{api_quiz}/questions?quiz_submission_attempt={attempt}&quiz_submission_id={}",
+            qs.id
+        )),
+    );
+    env.insert("submission_url".into(), json!(format!("{api_quiz}/submissions/{}", qs.id)));
+    env.insert("events_url".into(), json!(format!("{api_quiz}/submissions/{}/events", qs.id)));
+    env.insert("can_view_answer_audits".into(), json!(ctx.can("view_quiz_answer_audits")));
+
+    // `named_context_url` crumbs render as paths; the events crumb is a full URL.
+    let quiz_path = format!("/courses/{course_id}/quizzes/{}", quiz.id);
+    let page = ctx.page(Page {
+        title: Some(format!("{}: Event Log", qs.id)),
+        js_bundles: vec!["quiz_log_auditing"],
+        css_bundles: vec!["quizzes", "canvas_quizzes"],
+        env,
+        crumbs: vec![
+            Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes")),
+            Crumb::link(quiz.title.clone().unwrap_or_default(), quiz_path.clone()),
+            Crumb::link(submission_crumb, format!("{quiz_path}/submissions/{}", qs.id)),
+            Crumb::link("Log", format!("{base}{quiz_path}/submissions/{}/log", qs.id)),
+        ],
+        context_in_env: true,
+        content: String::new(),
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}

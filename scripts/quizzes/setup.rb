@@ -167,8 +167,11 @@ gpq_ov = mkq.("GP override closed", due_at: 1.month.from_now.change(usec: 0))
 gpq_ov.assignment_overrides.create!(set: gp_course.default_section, due_at: 18.months.ago.change(usec: 0), due_at_overridden: true)
 gpq_only = mkq.("GP only overrides", due_at: 18.months.ago.change(usec: 0), only_visible_to_overrides: true)
 gpq_only.assignment_overrides.create!(set: gp_course.default_section, due_at: 1.month.from_now.change(usec: 0), due_at_overridden: true)
+gp_qs = gpq_open.generate_submission(student1)
 gp_fixture = {
   course_id: gp_course.id,
+  qs_quiz_id: gpq_open.id,
+  qs_id: gp_qs.id,
   quiz_ids: [gpq_closed, gpq_open, gpq_nodue, gpq_ov, gpq_only].map(&:id)
 }
 

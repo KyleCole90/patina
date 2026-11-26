@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """HTTP parity + security negative gate for the `quizzes` route group.
 Usage: http_diff.py RAILS_URL RUST_URL FIXTURES_JSON"""
-import datetime, json, re, sys, urllib.error, urllib.request
+import datetime, html as H, json, re, sys, urllib.error, urllib.request
 
 rails, rust = sys.argv[1], sys.argv[2]
 fx = json.load(sys.stdin if sys.argv[3] == "-" else open(sys.argv[3]))
@@ -421,6 +421,48 @@ for label, who, qsid, want in web_qs:
             probs.append(f"{h} rails={ra[1].get(h)!r} rust={rb[1].get(h)!r}")
     if ra[0] != want:
         probs.append(f"rails status {ra[0]}, expected {want}")
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+# Quiz submission event log page (quiz_submission_events#index).
+def page_bits(body):
+    html = H.unescape(body.decode("utf-8", "replace"))
+    env = re.search(r"ENV = (\{.*?\});\n", html, re.S)
+    title = re.search(r"<title>(.*?)</title>", html, re.S)
+    crumbs = re.search(r'<nav id="breadcrumbs".*?</nav>', html, re.S)
+    bundles = sorted(set(re.findall(r"bundles/(\w+)-[0-9a-f]+\.css", html)) | set(re.findall(r"js_bundle[^']*'(\w+)'", html)))
+    envj = json.loads(env.group(1)) if env else None
+    if isinstance(envj, dict):
+        for k in ("csrf", "current_user_usage_metrics", "DEEP_LINKING_POST_MESSAGE_ORIGIN"):
+            envj.pop(k, None)
+    return {"env": envj, "title": title and title.group(1).strip(), "crumbs": crumbs and crumbs.group(0), "bundles": bundles}
+
+log_reqs = [
+    ("log_teacher_qs1", tp, c, qp, qs1, 200),
+    ("log_teacher_qs2", tp, c, qp, qs2, 200),
+    ("log_section_ta_qs2", fx["ta_limited_p"], c, qp, qs2, 200),
+    ("log_student_own_refused", s1p, c, qp, qs1, 401),
+    ("log_outsider_refused", fx["outsider_p"], c, qp, qs1, 401),
+    ("log_auditing_disabled_redirect", tp, fx["gp"]["course_id"], fx["gp"]["qs_quiz_id"], fx["gp"]["qs_id"], 302),
+]
+for label, who, lc, lq, lqs, want in log_reqs:
+    path = f"/courses/{lc}/quizzes/{lq}/submissions/{lqs}/log"
+    ra = send(rails, "GET", path, pseudonym=who, accept="text/html")
+    rb = send(rust, "GET", path, pseudonym=who, accept="text/html")
+    probs = compare_resp(label, ra, rb, html=True, html_markers=[])
+    if ra[0] != want:
+        probs.append(f"rails status {ra[0]}, expected {want}")
+    if ra[0] == 200 and rb[0] == 200:
+        pa, pb = page_bits(ra[2]), page_bits(rb[2])
+        for k in pa:
+            if pa[k] != pb[k]:
+                if k == "env" and isinstance(pa[k], dict) and isinstance(pb[k], dict):
+                    d = [f"{x}: rails={pa[k].get(x)!r} rust={pb[k].get(x)!r}" for x in sorted(set(pa[k]) | set(pb[k])) if pa[k].get(x) != pb[k].get(x)]
+                    probs.append("ENV diffs:\n  " + "\n  ".join(d[:12]))
+                else:
+                    probs.append(f"{k}: rails={str(pa[k])[:300]!r} rust={str(pb[k])[:300]!r}")
     if probs:
         failed.append((label, probs))
     else:
