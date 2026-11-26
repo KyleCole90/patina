@@ -203,6 +203,60 @@ def check_fragment(label, path, who, expect_status=200, is_json_bulk=False):
     return probs
 
 
+def post_form(base, path, who, body):
+    h = {
+        "Host": "127.0.0.1:3000",
+        "Accept": "application/json",
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Canvas-Test-Reset": "1",
+        "X-Canvas-Test-Now": FROZEN_NOW,
+        "X-Canvas-Test-Time-Frozen": "1",
+    }
+    if who:
+        h["X-Canvas-Test-Pseudonym"] = str(s[f"{who}_p"])
+    req = urllib.request.Request(base + path, data=body.encode(), headers=h, method="POST")
+    try:
+        r = opener.open(req, timeout=20)
+        return r.status, {k.lower(): v for k, v in r.headers.items()}, r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        return e.code, {k.lower(): v for k, v in e.headers.items()}, e.read().decode("utf-8", "replace")
+
+
+def check_json_post(label, path, who, expect_status, body):
+    a = post_form(rails, path, who, body)
+    b = post_form(rust, path, who, body)
+    probs = []
+    if a[0] != b[0]:
+        probs.append(f"status rails={a[0]} rust={b[0]}")
+    if b[0] != expect_status:
+        probs.append(f"expected status {expect_status}, got {b[0]}")
+    for h in ("content-type", "cache-control", "pragma"):
+        if a[1].get(h) != b[1].get(h):
+            probs.append(f"header {h}: rails={a[1].get(h)!r} rust={b[1].get(h)!r}")
+    # Allowed: attachment ids come from a sequence the per-request reset does
+    # not roll back, and the local store root is `./tmp` vs `tmp` (same dir).
+    # The key, Policy and Signature derive from both.
+    def norm(t):
+        try:
+            j = json.loads(t)
+        except ValueError:
+            return t
+        up = j.get("upload_params") if isinstance(j, dict) else None
+        if isinstance(up, dict) and "key" in up:
+            up["key"] = re.sub(r"/0000/\d+/", "/0000/<id>/", up["key"].replace("/./", "/"))
+            up["Policy"] = up["Signature"] = "<derived from key>"
+        j.pop("error_report_id", None) if isinstance(j, dict) else None
+        return json.dumps(j)
+    a, b = (a[0], a[1], norm(a[2])), (b[0], b[1], norm(b[2]))
+    try:
+        ja, jb = json.loads(a[2]), json.loads(b[2])
+        probs += env_diff(ja, jb, "body")[:20]
+    except ValueError:
+        if a[2] != b[2]:
+            probs.append(f"body rails={a[2][:200]!r} rust={b[2][:200]!r}")
+    return probs
+
+
 c, e, bk = s["course"], s["empty"], s["banked"]
 cases = [
     ("page", "import page teacher", f"/courses/{c}/content_migrations", "teacher", 200),
@@ -210,10 +264,25 @@ cases = [
     ("page", "import page admin", f"/courses/{c}/content_migrations", "admin", 200),
     ("page", "import page with bank (fallback)", f"/courses/{bk}/content_migrations", "teacher", 200),
     ("page", "import page student refused", f"/courses/{c}/content_migrations", "student", 401),
+    ("post", "course preflight teacher", f"/api/v1/courses/{c}/files", "teacher", 200,
+     "name=a.txt&size=12&content_type=text%2Fplain"),
+    ("post", "course preflight folder path", f"/api/v1/courses/{c}/files", "teacher", 200,
+     "name=b.txt&size=3&parent_folder_path=new%20folder&on_duplicate=rename"),
+    ("post", "course preflight student refused", f"/api/v1/courses/{c}/files", "student", 403,
+     "name=a.txt&size=12"),
+    ("post", "course preflight anonymous", f"/api/v1/courses/{c}/files", None, 401, "name=a.txt"),
+    ("post", "course preflight missing course", "/api/v1/courses/999999999/files", "teacher", 404, "name=a.txt"),
+    ("post", "user self preflight", "/api/v1/users/self/files", "student", 200,
+     "name=me.png&size=40&content_type=image%2Fpng&parent_folder_path=my%20files%2Fconversation%20attachments"),
+    ("post", "user self preflight no name (fallback)", "/api/v1/users/self/files", "student", 500, "size=40"),
+    ("post", "user other preflight (fallback)", f"/api/v1/users/{s['teacher']}/files", "student", 403,
+     "name=x.txt"),
 ]
 same = diffs = 0
-for kind, label, path, who, expect in cases:
-    if kind == "page":
+for kind, label, path, who, expect, *rest in cases:
+    if kind == "post":
+        probs = check_json_post(label, path, who, expect, rest[0])
+    elif kind == "page":
         probs = check_html_page(label, path, who, expect)
     elif kind == "frag":
         probs = check_fragment(label, path, who, expect, is_json_bulk=False)

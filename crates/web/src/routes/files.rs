@@ -193,7 +193,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/files",
-            ported(get(course_files_index)),
+            ported(get(course_files_index).post(course_create_file)),
         )
         .route(
             "/api/v1/groups/{group_id}/files",
@@ -201,7 +201,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/users/{user_id}/files",
-            ported(get(user_files_index)),
+            ported(get(user_files_index).post(user_create_file)),
         )
         .route(
             "/api/v1/files/capture",
@@ -3355,6 +3355,99 @@ async fn group_create_file(
         Ok(outcome.response)
     })
     .await
+}
+
+/// `POST /api/v1/courses/:course_id/files` (`CoursesController#create_file`).
+async fn course_create_file(
+    State(app): State<AppState>,
+    Path(raw_cid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let rctx = match resolve_context(&call, "Course", &raw_cid).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        context_preflight(&call, rctx).await
+    })
+    .await
+}
+
+/// `POST /api/v1/users/:user_id/files` (`UsersController#create_file`).
+/// Rails authorizes against `@user` but uploads into `@current_user`, so
+/// only the viewer's own user is ported.
+async fn user_create_file(
+    State(app): State<AppState>,
+    Path(raw_uid): Path<String>,
+    req: Request,
+) -> Response {
+    api::serve_json(app, req, |call| async move {
+        if let Some(r) = require_user(&call)? {
+            return Ok(r);
+        }
+        let rctx = match resolve_context(&call, "User", &raw_uid).await? {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        if Some(rctx.context_id) != viewer_id(&call) {
+            return Err(Fallback("users#create_file other user"));
+        }
+        context_preflight(&call, rctx).await
+    })
+    .await
+}
+
+/// `authorized_action(Attachment.new(context:), :create)` then
+/// `api_attachment_preflight(context, request, check_quota: true)`.
+async fn context_preflight(call: &Call, rctx: ResolvedContext) -> Result<Response, Fallback> {
+    if ["name", "filename", "url"]
+        .iter()
+        .all(|k| call.params.get(k).is_none_or(str::is_empty))
+    {
+        return Err(Fallback("create_file without a file name"));
+    }
+    // `before_action :check_limited_access_for_students` (courses): let Rails decide.
+    let mut perm = FilePerm::load(call, scope_for_ctx(&rctx)).await?;
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    if perm
+        .ask(|p| p.feature_enabled(domain_root, "allow_limited_access_for_students"))
+        .await?
+    {
+        return Err(Fallback("create_file limited access for students"));
+    }
+    let viewer = viewer_id(call);
+    if !perm
+        .ask(|p| {
+            p.file_context_grants(rctx.file_context(), viewer.map(UserId), "manage_files_add")
+        })
+        .await?
+    {
+        return Ok(unauthorized(call));
+    }
+    let store = LocalStore::from_env(call.ctx.app.test_mode)?;
+    let outcome = file_store::preflight(
+        call,
+        &store,
+        &PreflightOpts {
+            context_type: rctx.context_type,
+            context_id: rctx.context_id,
+            // `Attachment#set_root_account` prefers `Attachment.current_root_account`,
+            // which `load_account` sets to the domain root account.
+            root_account_id: call.ctx.domain_root_account.id,
+            user_id: viewer,
+            default_folder_id: None,
+            check_quota: true,
+            temporary: false,
+            file_param: None,
+            usage_rights_required: rctx.usage_rights_required,
+        },
+        None,
+    )
+    .await?;
+    Ok(outcome.response)
 }
 
 /// `GET /courses/:course_id/files`, `/courses/:course_id/files/folder(/*full_path)`,

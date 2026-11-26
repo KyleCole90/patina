@@ -31,4 +31,4 @@ banked = Course.create!(name: "Import Banked", account: account)
 banked.enroll_teacher(teacher, enrollment_state: "active")
 banked.assessment_question_banks.create!(title: "Bank 1")
 
-puts({ course: course.id, empty: empty.id, banked: banked.id, teacher_p: teacher_p.id, student_p: student_p.id, admin_p: admin_p.id }.to_json)
+puts({ course: course.id, empty: empty.id, banked: banked.id, teacher_p: teacher_p.id, teacher: teacher.id, student_p: student_p.id, admin_p: admin_p.id }.to_json)
