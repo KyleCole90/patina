@@ -280,6 +280,7 @@ cases = [
     ("page", "import page teacher", f"/courses/{c}/content_migrations", "teacher", 200),
     ("page", "import page teacher empty course", f"/courses/{e}/content_migrations", "teacher", 200),
     ("page", "import page admin", f"/courses/{c}/content_migrations", "admin", 200),
+    ("page", "import page course dates", f"/courses/{s['dated']}/content_migrations", "teacher", 200),
     ("page", "import page with bank (fallback)", f"/courses/{bk}/content_migrations", "teacher", 200),
     ("page", "import page student refused", f"/courses/{c}/content_migrations", "student", 401),
     ("post", "course preflight teacher", f"/api/v1/courses/{c}/files", "teacher", 200,

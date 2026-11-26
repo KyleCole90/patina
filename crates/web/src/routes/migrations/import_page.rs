@@ -63,9 +63,6 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
     let course = canvas_db::page_env_store::course_env(pool, cid)
         .await?
         .ok_or(Fallback("course env row"))?;
-    if course.start_at.is_some() || course.conclude_at.is_some() {
-        return Err(Fallback("content_migrations#index datetime_string course dates"));
-    }
     // `QUESTION_BANKS` is an unordered relation whose ids `js_env` leaves as
     // integers; the layout here stringifies every `id`.
     if !db::course_question_banks_active(pool, cid).await?.is_empty() {
@@ -139,8 +136,10 @@ async fn index_page(req: crate::page::Req, raw_cid: String) -> Result<Response, 
     env.insert("NEW_QUIZZES_MIGRATION_REQUIRED".into(), json!(require_migration));
     env.insert("NEW_QUIZZES_UNATTACHED_BANK_MIGRATIONS".into(), json!(unattached_bank));
     env.insert("CONTENT_MIGRATIONS_EXPIRE_DAYS".into(), json!(expire_days));
-    env.insert("OLD_START_DATE".into(), Value::Null);
-    env.insert("OLD_END_DATE".into(), Value::Null);
+    // `datetime_string(date, :verbose)`; `Shell` and `CourseShell` keep
+    // `Time.zone` at UTC.
+    env.insert("OLD_START_DATE".into(), json!(course.start_at.map(verbose_datetime)));
+    env.insert("OLD_END_DATE".into(), json!(course.conclude_at.map(verbose_datetime)));
     env.insert("SHOW_SELECT".into(), json!(show_course_copy_dropdown(pool, shell.user.id).await?));
     env.insert(
         "MISSING_POLICY_ENABLED".into(),
@@ -204,4 +203,16 @@ async fn folder_options(pool: &PgPool, cid: i64) -> Result<String, Fallback> {
 
 async fn target(fenv: &Env<'_>, c: ContextRef) -> Result<Target, Fallback> {
     Target::load(fenv, c).await?.ok_or(Fallback("content_migrations#index flag target"))
+}
+
+/// `Utils::DatetimeRangePresenter` `:verbose` in UTC: the medium date
+/// (`%b %-d, %Y`), then `tiny` or `tiny_on_the_hour` time.
+fn verbose_datetime(dt: chrono::NaiveDateTime) -> String {
+    use chrono::Timelike;
+    let time = if dt.minute() == 0 {
+        dt.format("%-l%P")
+    } else {
+        dt.format("%-l:%M%P")
+    };
+    format!("{} at {}", dt.format("%b %-d, %Y"), time.to_string().trim())
 }
