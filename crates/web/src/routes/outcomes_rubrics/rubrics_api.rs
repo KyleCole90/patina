@@ -196,15 +196,32 @@ fn rubric_association_json(ra: &RubricAssociationRow) -> Value {
     Value::Object(m)
 }
 
+fn rubric_assoc_full_json(raw: &str, hide_points: Option<bool>) -> Result<Value, Fallback> {
+    let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(raw) else {
+        return Err(Fallback("rubric_assessment_json style=full assoc row json"));
+    };
+    for key in ["created_at", "updated_at"] {
+        if let Some(Value::String(s)) = m.get(key) {
+            let t = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+                .map_err(|_| Fallback("rubric_assessment_json style=full assoc timestamp"))?;
+            m.insert(key.into(), json!(api::json::time(t.and_utc())));
+        }
+    }
+    if let Some(Value::String(s)) = m.get("summary_data") {
+        m.insert("summary_data".into(), decode_rubric_data(Some(s))?);
+    }
+    m.insert(
+        "hide_points".into(),
+        hide_points.map(|b| json!(b)).unwrap_or(Value::Null),
+    );
+    Ok(Value::Object(m))
+}
+
 fn rubric_assessment_json(
     ra: &RubricAssessmentRow,
     style: Option<&str>,
+    assoc_json_map: &std::collections::HashMap<i64, Value>,
 ) -> Result<Value, Fallback> {
-    if style == Some("full") {
-        // style=full embeds `rubric_association.as_json["rubric_association"]` with `hide_points(user)`
-        // (restrict_quantitative_data check); fall back when an assessment has an association and style=full
-        return Err(Fallback("rubric_assessment_json style=full with rubric_association"));
-    }
     let mut m = Map::new();
     m.insert("id".into(), json!(ra.id));
     m.insert("rubric_id".into(), json!(ra.rubric_id));
@@ -222,6 +239,12 @@ fn rubric_assessment_json(
     );
     m.insert("assessment_type".into(), opt_str(ra.assessment_type.clone()));
     m.insert("assessor_id".into(), json!(ra.assessor_id));
+    if style == Some("full") {
+        m.insert("data".into(), decode_rubric_data(ra.data.as_deref())?);
+        if let Some(aj) = assoc_json_map.get(&ra.rubric_association_id) {
+            m.insert("rubric_association".into(), aj.clone());
+        }
+    }
     if style == Some("comments_only") {
         let data = decode_rubric_data(ra.data.as_deref())?;
         let comments: Vec<Value> = match data {
@@ -241,6 +264,7 @@ fn rubric_json(
     assessments: Option<&[RubricAssessmentRow]>,
     associations: Option<&[RubricAssociationRow]>,
     style: Option<&str>,
+    assoc_json_map: &std::collections::HashMap<i64, Value>,
 ) -> Result<Value, Fallback> {
     let data = decode_rubric_data(r.data.as_deref())?;
     let mut m = Map::new();
@@ -275,7 +299,7 @@ fn rubric_json(
     if let Some(ass) = assessments {
         let mut out = Vec::with_capacity(ass.len());
         for a in ass {
-            out.push(rubric_assessment_json(a, style)?);
+            out.push(rubric_assessment_json(a, style, assoc_json_map)?);
         }
         m.insert("assessments".into(), Value::Array(out));
     }
@@ -392,9 +416,10 @@ async fn index(call: Call, scope: ScopeKind, raw_ctx_id: String) -> Outcome {
     };
     let base_url = format!("{}/api/v1/{}/rubrics", call.origin, ctx.api_segment());
     let link = page.link_header(&base_url, &call.params);
+    let empty_assocs = std::collections::HashMap::new();
     let mut out = Vec::new();
     for r in page.slice(&all) {
-        out.push(rubric_json(r, None, None, None)?);
+        out.push(rubric_json(r, None, None, None, &empty_assocs)?);
     }
     Ok(api::with_link(call.json(Value::Array(out)), &link))
 }
@@ -465,11 +490,41 @@ async fn show(call: Call, scope: ScopeKind, raw_ctx_id: String, raw_rubric_id: S
         }
     };
 
+    let style = call.params.get("style");
+    let mut assoc_json_map = std::collections::HashMap::new();
+    if style == Some("full") {
+        if let Some(ref ass_list) = assessments {
+            if !ass_list.is_empty() {
+                if perm
+                    .account_feature_enabled(
+                        ctx.root_account_id(call.ctx.domain_root_account.id),
+                        "restrict_quantitative_data",
+                    )
+                    .await?
+                {
+                    return Err(Fallback(
+                        "rubric_assessment_json style=full with restrict_quantitative_data",
+                    ));
+                }
+                let mut assoc_ids: Vec<i64> =
+                    ass_list.iter().map(|a| a.rubric_association_id).collect();
+                assoc_ids.sort_unstable();
+                assoc_ids.dedup();
+                for (aid, hp, raw) in
+                    db::active_rubric_associations_json_by_ids(pool, &assoc_ids).await?
+                {
+                    assoc_json_map.insert(aid, rubric_assoc_full_json(&raw, hp)?);
+                }
+            }
+        }
+    }
+
     let body = rubric_json(
         &rubric,
         assessments.as_deref(),
         associations.as_deref(),
-        call.params.get("style"),
+        style,
+        &assoc_json_map,
     )?;
     Ok(call.json(body))
 }

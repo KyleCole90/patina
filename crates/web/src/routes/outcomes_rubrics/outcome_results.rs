@@ -1597,6 +1597,7 @@ async fn serialize_content_tag_alignments(
     let mut quiz_ids = Vec::new();
     let mut bank_ids = Vec::new();
     let mut la_ids = Vec::new();
+    let mut rubric_ids = Vec::new();
     let mut order: Vec<(String, i64)> = Vec::new();
     let mut seen: HashSet<(String, i64)> = HashSet::new();
 
@@ -1613,6 +1614,7 @@ async fn serialize_content_tag_alignments(
             "Quizzes::Quiz" => quiz_ids.push(cid),
             "AssessmentQuestionBank" => bank_ids.push(cid),
             "LiveAssessments::Assessment" => la_ids.push(cid),
+            "Rubric" => rubric_ids.push(cid),
             _ => return Err(Fallback("unsupported alignment content_type")),
         }
     }
@@ -1636,6 +1638,11 @@ async fn serialize_content_tag_alignments(
         .await?
         .into_iter()
         .map(|l| (l.id, l))
+        .collect();
+    let rubrics: HashMap<i64, _> = db::rubrics_by_ids(pool, &rubric_ids)
+        .await?
+        .into_iter()
+        .map(|r| (r.id, r))
         .collect();
 
     let mut out = Vec::new();
@@ -1674,6 +1681,24 @@ async fn serialize_content_tag_alignments(
                         "id": format!("live_assessments_assessment_{}", l.id),
                         "name": l.title,
                         "html_url": "",
+                    }));
+                }
+            }
+            "Rubric" => {
+                if let Some(r) = rubrics.get(&cid) {
+                    let html_url = match (r.context_type.as_deref(), r.context_id) {
+                        (Some("Course"), Some(rcid)) => {
+                            format!("{}/courses/{rcid}/rubrics/{}", call.origin, r.id)
+                        }
+                        (Some("Account"), Some(raid)) => {
+                            format!("{}/accounts/{raid}/rubrics/{}", call.origin, r.id)
+                        }
+                        _ => return Err(Fallback("unsupported rubric alignment context")),
+                    };
+                    out.push(json!({
+                        "id": format!("rubric_{}", r.id),
+                        "name": r.title,
+                        "html_url": html_url,
                     }));
                 }
             }

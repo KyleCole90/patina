@@ -1781,6 +1781,42 @@ pub async fn rubrics_for_context_by_ids(
         .await
 }
 
+pub async fn rubrics_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<RubricRow>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    let sql = format!(
+        "SELECT {RUBRIC_COLS} FROM rubrics \
+         WHERE id = ANY($1) \
+         ORDER BY id ASC"
+    );
+    sqlx::query_as(&sql)
+        .bind(ids)
+        .fetch_all(pool)
+        .await
+}
+
+/// Active `rubric_associations` by id with full `row_to_json` (for `rubric_assessment_json style=full`).
+pub async fn active_rubric_associations_json_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, Option<bool>, String)>, Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, hide_points, row_to_json(ra.*)::text
+         FROM public.rubric_associations ra
+         WHERE id = ANY($1) AND workflow_state <> 'deleted'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn rubric_associations_for_rubric(
     pool: &PgPool,
     rubric_id: i64,
