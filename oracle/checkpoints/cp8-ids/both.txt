@@ -1,0 +1,1 @@
+spec/selenium/master_courses/blueprint_course_settings_spec.rb[1:1:3]
