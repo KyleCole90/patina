@@ -19,6 +19,7 @@ mod peer_reviews;
 mod previews;
 mod read_state;
 mod reads;
+pub(crate) use reads::render_submissions_batch;
 mod updates;
 
 use std::collections::{BTreeSet, HashSet};

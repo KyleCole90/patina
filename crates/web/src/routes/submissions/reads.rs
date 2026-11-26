@@ -1751,7 +1751,7 @@ async fn submission_summary_action(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-async fn render_submissions_batch(
+pub(crate) async fn render_submissions_batch(
     call: &Call,
     course_id: i64,
     sub_ids: &[i64],

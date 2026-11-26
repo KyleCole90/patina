@@ -882,7 +882,9 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
     let jwt_key = jwt_encryption_key()?;
     let stringify_ids = call.enc.string_ids;
 
-    let body = perm
+    let full_subs =
+        include_submission && includes.iter().any(|i| FULL_SUBMISSION_INCLUDES.contains(&i.as_str()));
+    let mut body = perm
         .ask(|p| {
             let v = view(&call, p, &rows.base);
             let av = AssignmentView {
@@ -918,6 +920,10 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
             if !can_assessment_reqs {
                 eff_includes.retain(|i| i != "assessment_requests");
             }
+            if full_subs {
+                // Rendered below by the full submission serializer and spliced in.
+                eff_includes.retain(|i| !FULL_SUBMISSION_INCLUDES.contains(&i.as_str()));
+            }
 
             let mut out = Vec::with_capacity(page_groups.len());
             for &gid in page_groups {
@@ -947,7 +953,61 @@ async fn assignment_groups_action(call: Call, raw: String, lang: Option<String>)
         })
         .await??;
 
+    if full_subs {
+        splice_full_submissions(&call, course.id, &mut body, &subs_by_asg, &includes, &excludes).await?;
+    }
+
     Ok(api::with_link(call.json(Value::Array(body)), &link))
+}
+
+/// Submission includes only the full `submission_json` (with comment and
+/// content-participation rows) serves.
+const FULL_SUBMISSION_INCLUDES: &[&str] = &["submission_comments", "read_state"];
+
+/// Replaces each rendered assignment's `submission` with the full
+/// `submission_json(params[:include])`, as `assignment_json` does in Rails
+/// (including `read_state`'s mark_read). Only submissions of assignments
+/// already in the output are rendered.
+async fn splice_full_submissions(
+    call: &Call,
+    course_id: i64,
+    body: &mut [Value],
+    subs_by_asg: &HashMap<i64, Vec<i64>>,
+    includes: &[String],
+    excludes: &[String],
+) -> Result<(), Fallback> {
+    let asg_of = |a: &Value| a.get("id").and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()));
+    let mut asg_ids = Vec::new();
+    let mut sub_ids = Vec::new();
+    for g in body.iter() {
+        for a in g.get("assignments").and_then(Value::as_array).into_iter().flatten() {
+            if a.get("submission").is_none() {
+                continue;
+            }
+            if let Some(aid) = asg_of(a) {
+                asg_ids.push(aid);
+                sub_ids.extend(subs_by_asg.get(&aid).into_iter().flatten().copied());
+            }
+        }
+    }
+    let rendered = crate::routes::submissions::render_submissions_batch(
+        call, course_id, &sub_ids, &asg_ids, &[], includes, None, excludes, false,
+    )
+    .await?;
+    for g in body.iter_mut() {
+        for a in g.get_mut("assignments").and_then(Value::as_array_mut).into_iter().flatten() {
+            let Some(aid) = asg_of(a) else { continue };
+            let Some(slot) = a.get_mut("submission") else { continue };
+            let ids = subs_by_asg.get(&aid).map(Vec::as_slice).unwrap_or(&[]);
+            let take = |sid: &i64| rendered.get(sid).cloned().ok_or(Fallback("assignment_groups full submission missing"));
+            *slot = if slot.is_array() {
+                Value::Array(ids.iter().map(take).collect::<Result<_, _>>()?)
+            } else {
+                take(ids.first().ok_or(Fallback("assignment_groups full submission missing"))?)?
+            };
+        }
+    }
+    Ok(())
 }
 
 async fn assignments_action(
