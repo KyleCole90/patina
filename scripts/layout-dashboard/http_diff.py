@@ -94,6 +94,8 @@ for label, method, path, body in [
     BODIES[label] = body
 CASES.append(("note_update_other_user", "PUT", f"/api/v1/planner_notes/{N}", "teacher", False, "json"))
 BODIES["note_update_other_user"] = {"title": ""}
+if __import__("os").environ.get("TOURS") == "1":
+    CASES = [c for c in CASES if c[0].startswith(("dashboard_", "course_"))]
 if __import__("os").environ.get("ONLY_CAL"):
     CASES = [c for c in CASES if c[0].startswith(("cal_", "note_"))]
 

@@ -60,7 +60,7 @@ fn svgs(help_icon: &str) -> Tpl {
 }
 
 /// Root flags that change the layout in ways the port doesn't render.
-const UNPORTED_ROOT_FLAGS: &[&str] = &["new_user_tutorial", "product_tours"];
+const UNPORTED_ROOT_FLAGS: &[&str] = &["new_user_tutorial"];
 
 /// The `widget_dashboard_overridable` and
 /// `current_user_has_teacher_enrollment` keys `ApplicationController#js_env`
@@ -128,6 +128,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     };
     let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
     let top_nav = shell.flag(Owner::Root, "top_navigation_placement");
+    let tours = shell.flag(Owner::Root, "product_tours");
     let hc = shell.flag(Owner::User, "high_contrast");
     let variant = shell.css_variant(false);
     let missing = |what| Fallback(what);
@@ -221,6 +222,17 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .iter()
         .flat_map(|b| a.scripts_for(b))
         .filter(|p| !entries.contains(p))
+        .collect();
+    // `_new_nav_header` adds nav_tourpoints after the head's
+    // include_js_bundles ran, so `_foot`'s second call emits it.
+    let foot_bundles: Vec<&str> = (tours && !page.no_headers && !bundles.contains(&"nav_tourpoints"))
+        .then_some("nav_tourpoints")
+        .into_iter()
+        .collect();
+    let foot_preloads: Vec<String> = foot_bundles
+        .iter()
+        .flat_map(|b| a.scripts_for(b))
+        .filter(|p| !entries.contains(p) && !preloads.contains(p))
         .collect();
     let mut css = vec![];
     for b in page.css_bundles.iter().copied().chain(blueprint.map(|_| "blueprint_courses")) {
@@ -337,6 +349,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 entries,
                 preloads,
                 bundles => bundles.iter().map(|b| context! { name => b, container => "window.bundles" }).collect::<Vec<_>>(),
+                foot_bundles,
+                foot_preloads,
                 prefetches => Tpl::from_safe_string(page.prefetches),
                 body_class => body.join(" "),
                 top_nav,

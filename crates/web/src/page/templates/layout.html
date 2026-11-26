@@ -171,6 +171,16 @@
       {}
     )
   </script>
+{%- for p in foot_preloads %}
+<link rel="preload" href="{{ p }}" as="script" type="text/javascript">
+{%- endfor %}
+{%- if foot_bundles %}
+<script>
+//<![CDATA[
+{% for b in foot_bundles %}(window.bundles || (window.bundles = [])).push('{{ b }}');
+{% endfor %}//]]>
+</script>
+{%- endif %}
 
 </div> <!-- #application -->
 </body>

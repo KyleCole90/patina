@@ -25,6 +25,7 @@ root.manually_created_courses_account
 root.enable_feature!(:widget_dashboard)
 root.enable_feature!(:educator_dashboard)
 root.enable_feature!(:restrict_student_access) if ENV["RESTRICT"] == "1"
+root.enable_feature!(:product_tours) if ENV["TOURS"] == "1"
 
 def mk_user(root, name, pref: nil)
   u = User.create!(name:, short_name: name, sortable_name: name)
