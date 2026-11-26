@@ -913,7 +913,7 @@ async fn show_action(
         return Ok(call.error(ApiError::NotFound));
     };
 
-    let (sub_id, _target_uid) = if anonymous {
+    let (sub_id, target_uid) = if anonymous {
         let anon_clean = super::strip_json_suffix(&raw_target);
         let Some((sid, uid)) =
             sdb::submission_by_assignment_and_anon_id(pool, asg.id, anon_clean).await?
@@ -947,10 +947,12 @@ async fn show_action(
 
     // Load rows + policy for authorization (`@submission.grants_right?(:read)` and assignment visibility)
     let now = call.ctx.clock.now_naive();
+    let (cp, cp_asgs, cp_subs) =
+        super::checkpoints::preload(&call, ctx.course.id, &[(asg.id, sub_id, target_uid)]).await?;
     let need = AssignmentNeed {
         course: Some(ctx.course.id),
-        assignments: vec![asg.id],
-        submissions: vec![sub_id],
+        assignments: [vec![asg.id], cp_asgs].concat(),
+        submissions: [vec![sub_id], cp_subs].concat(),
         viewer: Some(viewer),
         include_needs_grading: has_str(&includes, "assignment"),
         ..AssignmentNeed::default()
@@ -972,13 +974,14 @@ async fn show_action(
     let extras = SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root)
         .await?;
 
-    let rows = if extras.extra_user_ids.is_empty() {
+    let mut rows = if extras.extra_user_ids.is_empty() {
         tmp_rows
     } else {
         let mut need2 = need;
         need2.users.extend(extras.extra_user_ids.iter().copied());
         AssignmentRows::load(pool, &need2, domain_root, now).await?
     };
+    super::checkpoints::finish(&mut rows, cp);
 
     let (gscope, cw_scope) = rows.policy_scopes(Some(viewer), domain_root);
     let fscope = extras.files_scope(Some(viewer), domain_root);

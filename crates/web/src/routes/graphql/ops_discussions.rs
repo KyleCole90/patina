@@ -57,7 +57,7 @@ const HASH_GET_FOR_EDIT_PLAIN: &str =
 const HASH_GET_FOR_EDIT_APOLLO: &str =
     "96b3557eed0d5d4c0f0ebbff547c0496aa68fc391ea076cc53bfeb11f1d2da01";
 
-const PREFERRED_LANGUAGES: &[(&str, &str)] = &[
+pub(super) const PREFERRED_LANGUAGES: &[(&str, &str)] = &[
     ("ca", "CA"),
     ("zh-Hans", "ZH_HANS"),
     ("nl", "NL"),
@@ -584,14 +584,14 @@ fn serialize_post_attachment(
     Value::Object(m)
 }
 
-struct ResolvedContext {
-    course: Option<ddb::CourseMetaRow>,
-    group: Option<ddb::GroupContextRow>,
-    admin_group_id: Option<i64>,
-    root_account_id: i64,
+pub(super) struct ResolvedContext {
+    pub(super) course: Option<ddb::CourseMetaRow>,
+    pub(super) group: Option<ddb::GroupContextRow>,
+    pub(super) admin_group_id: Option<i64>,
+    pub(super) root_account_id: i64,
 }
 
-async fn resolve_topic_context(
+pub(super) async fn resolve_topic_context(
     pool: &canvas_db::PgPool,
     topic: &ddb::DiscussionTopicFullRow,
 ) -> Result<ResolvedContext, Fallback> {

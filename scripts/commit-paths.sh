@@ -11,7 +11,13 @@ for attempt in $(seq 1 120); do
   GIT_INDEX_FILE=$idx git read-tree HEAD || exit 1
   GIT_INDEX_FILE=$idx git add -A -- "$@" || exit 1
   if GIT_INDEX_FILE=$idx git diff --cached --quiet HEAD; then echo "nothing to commit"; exit 0; fi
-  if GIT_INDEX_FILE=$idx git commit -q -F "$msg"; then git log --oneline -1; exit 0; fi
+  if GIT_INDEX_FILE=$idx git commit -q -F "$msg"; then
+    git log --oneline -1
+    # Best effort: sync the shared index for these paths so a later
+    # shared-index commit does not undo this one.
+    for _ in $(seq 1 60); do git reset -q -- "$@" 2>/dev/null && break; sleep 5; done
+    exit 0
+  fi
   sleep 20
 done
 exit 1
