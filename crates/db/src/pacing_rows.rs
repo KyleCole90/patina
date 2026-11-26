@@ -1171,6 +1171,18 @@ pub async fn is_blueprint_or_child_course(pool: &PgPool, course_id: i64) -> Resu
     .await
 }
 
+/// `(MasterTemplate.is_master_course?, ChildSubscription.is_child_course?)`.
+pub async fn blueprint_status(pool: &PgPool, course_id: i64) -> Result<(bool, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT
+           EXISTS (SELECT 1 FROM public.master_courses_master_templates WHERE course_id = $1 AND workflow_state = 'active'),
+           EXISTS (SELECT 1 FROM public.master_courses_child_subscriptions WHERE child_course_id = $1 AND workflow_state = 'active')",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
 /// `course.assignments.order("assignments.created_at").pluck(:id)`.
 pub async fn course_assignment_ids(pool: &PgPool, course_id: i64) -> Result<Vec<i64>, sqlx::Error> {
     sqlx::query_scalar(
