@@ -183,3 +183,19 @@ pub async fn set_features_used(
     let done = sqlx::query(&sql).bind(id).bind(features_used).bind(now).execute(pool).await?;
     Ok(done.rows_affected() == 1)
 }
+
+/// Extra avatar columns read only when the root account's `avatars` service is on.
+#[derive(Clone, Debug, FromRow, PartialEq, Eq)]
+pub struct AvatarInfo {
+    pub avatar_image_source: Option<String>,
+    pub avatar_state: Option<String>,
+}
+
+pub async fn avatar_info(pool: &PgPool, id: i64) -> Result<Option<AvatarInfo>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT avatar_image_source, avatar_state FROM public.users WHERE id = $1",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+}
