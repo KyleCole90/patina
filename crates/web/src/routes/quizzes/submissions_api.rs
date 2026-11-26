@@ -2296,3 +2296,73 @@ async fn submission_questions_answer_action(
 
     Ok(call.json(json!({ "quiz_submission_questions": qsq_out })))
 }
+
+// ============================================================================
+// Classic web `GET /courses/{course_id}/quizzes/{quiz_id}/submissions/{id}`
+// (`Quizzes::QuizSubmissionsController#show`): redirect to the quiz history.
+// ============================================================================
+
+pub async fn web_submission_show(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| {
+        web_submission_show_action(call, course_id, quiz_id, submission_id, lang)
+    })
+    .await
+}
+
+async fn web_submission_show_action(
+    call: Call,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    raw_sub_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if call.ctx.login.is_none() {
+        return Err(Fallback("web quiz_submissions#show login redirect"));
+    }
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(_) => return Err(Fallback("web quiz_submissions#show HTML not found")),
+    };
+    english_context(&call, &course).await?;
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Err(Fallback("web quiz_submissions#show HTML not found"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Err(Fallback("web quiz_submissions#show HTML not found"));
+    };
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let Some(qs) = resolve_quiz_submission(pool, Some(quiz.id), &raw_sub_id, me, false).await?
+    else {
+        return Err(Fallback("web quiz_submissions#show HTML not found"));
+    };
+    let now = call.ctx.clock.now_naive();
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let cp = eval_course_perms(&mut perm, &course, me).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, now).await?;
+    let can_read = quiz_submission_grants_right(
+        pool, &course, &quiz, &qs, &rights, &cp, me, now, false, "read",
+    )
+    .await?;
+    if !can_read {
+        return Err(Fallback("web quiz_submissions#show HTML unauthorized"));
+    }
+    let mut url = format!(
+        "{}/courses/{}/quizzes/{}/history",
+        call.origin, course.id, quiz.id
+    );
+    if let Some(uid) = qs.user_id {
+        url.push_str(&format!("?user_id={uid}"));
+    }
+    super::super::modules::redirect_302(&url, true)
+}

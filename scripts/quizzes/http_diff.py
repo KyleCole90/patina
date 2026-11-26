@@ -402,6 +402,30 @@ if probs or ra[0] not in (401, 403):
 else:
     passed += 1
 
+# Classic web quiz_submissions#show: redirect to history, refuse other users.
+web_qs = [
+    ("web_qs_show_teacher", tp, qs1, 302),
+    ("web_qs_show_owner", s1p, qs1, 302),
+    ("web_qs_show_other_student", s1p, qs2, 401),
+    ("web_qs_show_outsider", fx["outsider_p"], qs1, 401),
+    ("web_qs_show_missing", tp, 999999999, 404),
+    ("web_qs_show_anonymous", None, qs1, 302),
+]
+for label, who, qsid, want in web_qs:
+    path = f"/courses/{c}/quizzes/{qp}/submissions/{qsid}"
+    ra = send(rails, "GET", path, pseudonym=who, accept="text/html")
+    rb = send(rust, "GET", path, pseudonym=who, accept="text/html")
+    probs = compare_resp(label, ra, rb, html=True, html_markers=[])
+    for h in ("location", "cache-control", "pragma"):
+        if ra[0] == 302 and ra[1].get(h) != rb[1].get(h):
+            probs.append(f"{h} rails={ra[1].get(h)!r} rust={rb[1].get(h)!r}")
+    if ra[0] != want:
+        probs.append(f"rails status {ra[0]}, expected {want}")
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
 total = passed + len(failed)
 print(f"quizzes http_diff: {passed}/{total} identical")
 if failed:
