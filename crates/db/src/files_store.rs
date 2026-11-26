@@ -2520,3 +2520,23 @@ pub fn clone_folder_recursive<'a>(
         Ok(new_folder)
     })
 }
+
+/// `attachment.context_module_tags.exists?` (`ContextModuleItem`).
+pub async fn attachment_has_module_tags(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_tags \
+         WHERE content_type = 'Attachment' AND content_id = $1 \
+         AND tag_type = 'context_module' AND workflow_state <> 'deleted')",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `Enrollment#type` for `@context_membership`.
+pub async fn enrollment_type(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT type FROM public.enrollments WHERE id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}

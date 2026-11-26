@@ -18,6 +18,7 @@ end
 teacher, teacher_p = make_user("Imp Teacher")
 student, student_p = make_user("Imp Student")
 admin, admin_p = make_user("Imp Admin")
+_outsider, outsider_p = make_user("Imp Outsider")
 course.enroll_teacher(teacher, enrollment_state: "active")
 course.enroll_student(student, enrollment_state: "active")
 empty.enroll_teacher(teacher, enrollment_state: "active")
@@ -31,4 +32,16 @@ banked = Course.create!(name: "Import Banked", account: account)
 banked.enroll_teacher(teacher, enrollment_state: "active")
 banked.assessment_question_banks.create!(title: "Bank 1")
 
-puts({ course: course.id, empty: empty.id, banked: banked.id, teacher_p: teacher_p.id, teacher: teacher.id, student_p: student_p.id, admin_p: admin_p.id }.to_json)
+def att(course, folder, name, ct, extra = {})
+  a = course.attachments.create!({ uploaded_data: StringIO.new("hello #{name}"), filename: name, display_name: name, content_type: ct, folder: folder }.merge(extra))
+  a.update_columns(content_type: ct)
+  a.id
+end
+txt = att(course, root, "notes.txt", "text/plain")
+pdf = att(course, root, "doc.pdf", "application/pdf")
+img = att(course, root, "pic.png", "image/png")
+htm = att(course, root, "page.html", "text/html")
+bin = att(course, root, "blob.bin", "application/octet-stream")
+locked = att(course, root, "locked.txt", "text/plain", locked: true)
+
+puts({ txt: txt, pdf: pdf, img: img, htm: htm, bin: bin, locked: locked, course: course.id, empty: empty.id, banked: banked.id, teacher_p: teacher_p.id, teacher: teacher.id, student_p: student_p.id, admin_p: admin_p.id, outsider_p: outsider_p.id }.to_json)

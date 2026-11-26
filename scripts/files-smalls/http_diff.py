@@ -257,7 +257,25 @@ def check_json_post(label, path, who, expect_status, body):
     return probs
 
 
+def check_redirect(label, path, who, expect_status):
+    a = fetch(rails, path, who)
+    b = fetch(rust, path, who)
+    probs = []
+    if a[0] != b[0]:
+        probs.append(f"status rails={a[0]} rust={b[0]}")
+    if b[0] != expect_status:
+        probs.append(f"expected status {expect_status}, got {b[0]}")
+    if a[0] == b[0] == 302:
+        for h in ("location", "content-type", "cache-control", "pragma", "x-canvas-user-id"):
+            if a[1].get(h) != b[1].get(h):
+                probs.append(f"header {h}: rails={a[1].get(h)!r} rust={b[1].get(h)!r}")
+        if a[2] != b[2]:
+            probs.append(f"body rails={a[2][:200]!r} rust={b[2][:200]!r}")
+    return probs
+
+
 c, e, bk = s["course"], s["empty"], s["banked"]
+fp = lambda f: f"/courses/{c}/files/{s[f]}/file_preview?annotate=0"
 cases = [
     ("page", "import page teacher", f"/courses/{c}/content_migrations", "teacher", 200),
     ("page", "import page teacher empty course", f"/courses/{e}/content_migrations", "teacher", 200),
@@ -277,11 +295,23 @@ cases = [
     ("post", "user self preflight no name (fallback)", "/api/v1/users/self/files", "student", 500, "size=40"),
     ("post", "user other preflight (fallback)", f"/api/v1/users/{s['teacher']}/files", "student", 403,
      "name=x.txt"),
+    ("redir", "file_preview text teacher", fp("txt"), "teacher", 302),
+    ("redir", "file_preview pdf student", fp("pdf"), "student", 302),
+    ("redir", "file_preview html student", fp("htm"), "student", 302),
+    ("redir", "file_preview locked teacher", fp("locked"), "teacher", 302),
+    ("redir", "file_preview locked student (fallback)", fp("locked"), "student", 200),
+    ("redir", "file_preview image (fallback)", fp("img"), "teacher", 200),
+    ("redir", "file_preview no preview (fallback)", fp("bin"), "student", 200),
+    ("redir", "file_preview anonymous (fallback)", fp("txt"), None, 401),
+    ("redir", "file_preview outsider refused (fallback)", fp("txt"), "outsider", 401),
+    ("redir", "file_preview wrong course (fallback)", f"/courses/{e}/files/{s['txt']}/file_preview", "teacher", 404),
 ]
 same = diffs = 0
 for kind, label, path, who, expect, *rest in cases:
     if kind == "post":
         probs = check_json_post(label, path, who, expect, rest[0])
+    elif kind == "redir":
+        probs = check_redirect(label, path, who, expect)
     elif kind == "page":
         probs = check_html_page(label, path, who, expect)
     elif kind == "frag":

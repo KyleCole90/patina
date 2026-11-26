@@ -258,6 +258,14 @@ pub fn routes() -> Router<AppState> {
             "/users/{user_id}/files/{file_id}/download",
             ported(get(user_file_download)),
         )
+        .route(
+            "/courses/{course_id}/files/{file_id}/file_preview",
+            ported(get(course_file_preview)),
+        )
+        .route(
+            "/users/{user_id}/files/{file_id}/file_preview",
+            ported(get(user_file_preview)),
+        )
         // ---- Usage Rights ----
         .route(
             "/api/v1/courses/{course_id}/content_licenses",
@@ -4148,6 +4156,216 @@ async fn file_download_action(
     };
 
     file_store::send_local_file(pool, &store, &att, inline, now).await
+}
+
+async fn course_file_preview(
+    State(app): State<AppState>,
+    Path((cid, fid)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| file_preview_action(call, "Course", cid, fid)).await
+}
+
+async fn user_file_preview(
+    State(app): State<AppState>,
+    Path((uid, fid)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    api::serve(app, req, |call| file_preview_action(call, "User", uid, fid)).await
+}
+
+/// `FilePreviewsController#show`: only the Google Docs and `text/html`
+/// redirects. Every rendered template falls back.
+async fn file_preview_action(
+    call: Call,
+    kind: &'static str,
+    raw_cid: String,
+    raw_id: String,
+) -> Outcome {
+    if call.params.has("sf_verifier") || call.params.has("access_token") {
+        return Err(Fallback("file_preview token or sf_verifier"));
+    }
+    let Some(login) = &call.ctx.login else {
+        return Err(Fallback("file_preview anonymous"));
+    };
+    if !matches!(login.source, Source::Session) || login.pseudonym.is_none() {
+        return Err(Fallback("file_preview non-session login"));
+    }
+    let user_id = login.user.id;
+    let pool = call.ctx.app.db.default_pool();
+    if call.ctx.page_view_request
+        && canvas_db::settings::get(pool, "enable_page_views")
+            .await?
+            .is_some_and(|v| v != "false")
+    {
+        return Err(Fallback("page views"));
+    }
+    let id = parse_numeric_id(&raw_id)?;
+    let rctx = match resolve_context(&call, kind, &raw_cid).await? {
+        Ok(c) => c,
+        Err(_) => return Err(Fallback("file_preview context not found")),
+    };
+    // `@context.attachments.not_deleted.find_by(id:)`
+    let att = match fdb::attachment_by_id(pool, id).await? {
+        Some(a)
+            if a.context_type.as_deref() == Some(rctx.context_type)
+                && a.context_id == Some(rctx.context_id)
+                && a.file_state.as_deref() != Some("deleted") =>
+        {
+            a
+        }
+        _ => return Err(Fallback("file_preview 404 template")),
+    };
+    let domain_root = AccountId(call.ctx.domain_root_account.id);
+    let now = call.ctx.clock.now_naive();
+    let mut perm = FilePerm::load(
+        &call,
+        FilesScope {
+            attachments: vec![att.id],
+            ..FilesScope::default()
+        },
+    )
+    .await?;
+    for access in ["read", "download"] {
+        let ok = check_attachment_access(
+            pool,
+            &mut perm,
+            &att,
+            Some(user_id),
+            call.params.get("verifier"),
+            call.params.get("location"),
+            access,
+            domain_root,
+            now,
+        )
+        .await?;
+        if !ok {
+            return Err(Fallback("file_preview unauthorized or locked template"));
+        }
+    }
+    if fdb::attachment_has_module_tags(pool, att.id).await? {
+        return Err(Fallback("file_preview context_module_action"));
+    }
+    if att.instfs_uuid.is_some() {
+        return Err(Fallback("file_preview instfs"));
+    }
+    // `canvadoc_url` is nil while Canvadocs is off.
+    if canvas_db::gradebook_rows::plugin_setting_enabled(pool, "canvadocs").await? {
+        return Err(Fallback("file_preview canvadocs"));
+    }
+    let ct = att.content_type.as_deref().unwrap_or("");
+    let services = canvas_db::accounts::layout(pool, domain_root.0)
+        .await?
+        .and_then(|a| a.allowed_services);
+    let location = if google_docs_previewable(services.as_deref(), ct) {
+        let root_acc = AccountId(att.root_account_id.unwrap_or(domain_root.0));
+        if perm
+            .ask(|p| p.feature_enabled(root_acc, "file_association_access"))
+            .await?
+        {
+            return Err(Fallback("file_preview public_url JWT verifier"));
+        }
+        // `GoogleDocsPreview.url_for` -> `public_url` -> `local_storage_path`
+        let prefix = match kind {
+            "Course" => format!("/courses/{}", rctx.context_id),
+            _ => format!("/users/{}", rctx.context_id),
+        };
+        let url = format!(
+            "http://{}{prefix}/files/{}/download?verifier={}",
+            default_canvas_host(),
+            att.id,
+            att.uuid.as_deref().unwrap_or("")
+        );
+        format!("//docs.google.com/viewer?embedded=true&url={}", form_pct(&url))
+    } else if ct == "text/html" {
+        let prefix = match kind {
+            "Course" => "courses",
+            _ => "users",
+        };
+        format!("{}/{prefix}/{}/files/{}/preview", call.origin, rctx.context_id, att.id)
+    } else {
+        return Err(Fallback("file_preview rendered template"));
+    };
+
+    // `log_asset_access(@file, "files", "files")`, logged by `log_participation`.
+    let membership = match (kind, &call.ctx.context_enrollment) {
+        ("Course", Some(e)) => fdb::enrollment_type(pool, e.id).await?,
+        ("User", _) if rctx.context_id == user_id => Some("User".to_string()),
+        _ => None,
+    };
+    let root_account_id = match kind {
+        "Course" => rctx.root_account_id,
+        _ => att.root_account_id.unwrap_or(0),
+    };
+    canvas_db::groups_collab_store::log_asset_access(
+        pool,
+        user_id,
+        rctx.context_type,
+        rctx.context_id,
+        root_account_id,
+        &format!("attachment_{}", att.id),
+        "files",
+        "files",
+        att.display_name.as_deref(),
+        membership.as_deref(),
+        now,
+    )
+    .await?;
+    let global_user = canvas_db::default_shard_id(pool).await? * 10_000_000_000_000 + user_id;
+    let mut res = crate::redirect::found(&location);
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert("x-canvas-user-id", HeaderValue::from(global_user));
+    Ok(res)
+}
+
+/// `GoogleDocsPreview.previewable?` for a locally stored file.
+fn google_docs_previewable(allowed_services: Option<&str>, content_type: &str) -> bool {
+    const TYPES: &[&str] = &[
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.template",
+        "application/vnd.oasis.opendocument.spreadsheet",
+        "application/vnd.sun.xml.writer",
+        "application/excel",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "text/rtf",
+        "text/plain",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.template",
+        "application/vnd.sun.xml.impress",
+        "application/vnd.sun.xml.calc",
+        "application/vnd.ms-excel",
+        "application/msword",
+        "application/mspowerpoint",
+        "application/rtf",
+        "application/vnd.oasis.opendocument.presentation",
+        "application/vnd.oasis.opendocument.text",
+        "application/vnd.openxmlformats-officedocument.presentationml.template",
+        "application/vnd.openxmlformats-officedocument.presentationml.slideshow",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/postscript",
+        "application/pdf",
+        "application/vnd.ms-powerpoint",
+    ];
+    google_docs_previews_enabled(allowed_services) && TYPES.contains(&content_type)
+}
+
+/// `Account#service_enabled?(:google_docs_previews)` (on by default).
+fn google_docs_previews_enabled(allowed_services: Option<&str>) -> bool {
+    let mut on = true;
+    for (i, entry) in allowed_services.unwrap_or("").split(',').filter(|s| !s.is_empty()).enumerate() {
+        let (flag, name) = match entry.as_bytes()[0] {
+            b'+' | b'-' => (&entry[..1], &entry[1..]),
+            _ => ("", entry),
+        };
+        if i == 0 && flag.is_empty() {
+            on = false;
+        }
+        if name == "google_docs_previews" {
+            on = flag != "-";
+        }
+    }
+    on
 }
 
 // ===========================================================================
