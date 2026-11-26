@@ -667,6 +667,74 @@ for label, who, path, want, markers in history_cases:
     else:
         passed += 1
 
+# 6. Extra pages: submission file upload preflight & statistics page
+for label, who, path, body, want in [
+    ("submission_files_student2_preflight", s2p, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/self/files",
+     {"name": "answer.txt", "size": 12, "content_type": "text/plain"}, 200),
+    ("submission_files_outsider_refused", op, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/self/files",
+     {"name": "answer.txt", "size": 12}, 404),
+    ("submission_files_student1_draft_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qd}/submissions/self/files",
+     {"name": "answer.txt", "size": 12}, 404),
+    ("submission_files_anon_refused", None, f"/api/v1/courses/{c}/quizzes/{qp}/submissions/self/files",
+     {"name": "answer.txt", "size": 12}, 401),
+]:
+    ra = send(rails, "POST", path, pseudonym=who, json_body=body)
+    rb = send(rust, "POST", path, pseudonym=who, json_body=body)
+    probs = []
+    if ra[0] != rb[0]:
+        probs.append(f"status rails={ra[0]} rust={rb[0]}")
+    if ra[0] != want:
+        probs.append(f"rails status {ra[0]}, expected {want}")
+    if ra[0] == 200 and rb[0] == 200:
+        ja, jb = json.loads(ra[2]), json.loads(rb[2])
+        if list(ja.keys()) != list(jb.keys()) or len(ja.get("attachments", [])) != 1 or len(jb.get("attachments", [])) != 1:
+            probs.append(f"top keys mismatch: rails={ja} rust={jb}")
+        else:
+            aa, ab = ja["attachments"][0], jb["attachments"][0]
+            if sorted(aa.keys()) != sorted(ab.keys()):
+                probs.append(f"attachment keys: rails={sorted(aa.keys())} rust={sorted(ab.keys())}")
+            ua = re.sub(r"quota_exemption=[0-9a-f]+", "quota_exemption=<HEX>", aa.get("upload_url", ""))
+            ub = re.sub(r"quota_exemption=[0-9a-f]+", "quota_exemption=<HEX>", ab.get("upload_url", ""))
+            if ua != ub:
+                probs.append(f"upload_url: rails={aa.get('upload_url')!r} rust={ab.get('upload_url')!r}")
+            if aa.get("file_param") != ab.get("file_param"):
+                probs.append(f"file_param: rails={aa.get('file_param')!r} rust={ab.get('file_param')!r}")
+            upa = sorted((aa.get("upload_params") or {}).keys())
+            upb = sorted((ab.get("upload_params") or {}).keys())
+            if upa != upb:
+                probs.append(f"upload_params keys: rails={upa} rust={upb}")
+    elif ra[0] != 200:
+        probs += compare_resp(label, ra, rb)
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+for label, who, path, want in [
+    ("html_quizzes_statistics_teacher", tp, f"/courses/{c}/quizzes/{qp}/statistics", 200),
+    ("html_quizzes_statistics_student1_refused", s1p, f"/courses/{c}/quizzes/{qp}/statistics", 401),
+    ("html_quizzes_statistics_outsider_refused", op, f"/courses/{c}/quizzes/{qp}/statistics", 401),
+    ("html_quizzes_statistics_anon_redirect", None, f"/courses/{c}/quizzes/{qp}/statistics", 302),
+]:
+    ra = send(rails, "GET", path, pseudonym=who, accept="text/html")
+    rb = send(rust, "GET", path, pseudonym=who, accept="text/html")
+    probs = compare_resp(label, ra, rb, html=True, html_markers=[])
+    if ra[0] != want:
+        probs.append(f"rails status {ra[0]}, expected {want}")
+    if ra[0] == 200 and rb[0] == 200:
+        pa, pb = page_bits(ra[2]), page_bits(rb[2])
+        for k in ("title", "crumbs", "bundles", "env"):
+            if pa[k] != pb[k]:
+                if k == "env" and isinstance(pa[k], dict) and isinstance(pb[k], dict):
+                    d = [f"{x}: rails={pa[k].get(x)!r} rust={pb[k].get(x)!r}" for x in sorted(set(pa[k]) | set(pb[k])) if pa[k].get(x) != pb[k].get(x)]
+                    probs.append("ENV diffs:\n  " + "\n  ".join(d[:12]))
+                else:
+                    probs.append(f"{k}: rails={str(pa[k])[:300]!r} rust={str(pb[k])[:300]!r}")
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
 total = passed + len(failed)
 print(f"quizzes http_diff: {passed}/{total} identical")
 if failed:

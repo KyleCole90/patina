@@ -5,6 +5,7 @@
 mod answer_serializers;
 pub mod common;
 mod edit_page;
+mod extra_pages;
 pub mod grader;
 mod groups_questions_api;
 mod history_page;
@@ -160,6 +161,14 @@ pub fn routes() -> Router<AppState> {
             ported(
                 get(submissions_api::events_index).post(submissions_api::events_create),
             ),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/self/files",
+            ported(post(extra_pages::submission_files_create)),
+        )
+        .route(
+            "/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/self/files.json",
+            ported(post(extra_pages::submission_files_create)),
         )
         // Quiz Submissions API
         .route(
@@ -318,6 +327,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/quizzes/{id}/history",
             ported(get(history_page::quizzes_history_page)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}/statistics",
+            ported(get(extra_pages::quizzes_statistics_page)),
         )
         .route(
             "/courses/{course_id}/quizzes/{id}/take",
