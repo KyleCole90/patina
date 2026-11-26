@@ -536,9 +536,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             EvalError::Unported(w) => Fallback(w),
             EvalError::Db(_) => Fallback("database error"),
         })?;
-    if sa_manage {
-        return Err(Fallback("accounts#settings site_admin impact settings"));
-    }
+    // `sa_manage` controls the Impact settings fieldset rendered below.
 
     // Load announcements (if > 10, fall back for will_paginate)
     let announcements = edb::account_settings_announcements(pool, account_id, 11).await?;
@@ -959,15 +957,21 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
 
         // Sub-account SIS ID
         if !is_root && ((account.sis_source_id.is_some() && root_read_sis) || root_manage_sis) {
-            let sis = account.sis_source_id.as_deref().unwrap_or("");
             out.push_str("          <tr>\n            <td><label for=\"account_sis_source_id\">SIS ID:</label></td>\n            <td><span class=\"course_form\">");
             if root_manage_sis {
-                let _ = write!(
-                    out,
-                    r#"<input title="SIS ID" value="{}" type="text" name="account[sis_source_id]" id="account_sis_source_id" />"#,
-                    html_esc(sis)
-                );
+                if let Some(sis) = account.sis_source_id.as_deref() {
+                    let _ = write!(
+                        out,
+                        r#"<input title="SIS ID" value="{}" type="text" name="account[sis_source_id]" id="account_sis_source_id" />"#,
+                        html_esc(sis)
+                    );
+                } else {
+                    out.push_str(
+                        r#"<input title="SIS ID" type="text" name="account[sis_source_id]" id="account_sis_source_id" />"#,
+                    );
+                }
             } else {
+                let sis = account.sis_source_id.as_deref().unwrap_or("");
                 let _ = write!(out, r#"<span class="sis_source_id">{}</span>"#, html_esc(sis));
             }
             out.push_str("</span></td>\n          </tr>\n");
@@ -1589,6 +1593,48 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             );
         }
 
+        // Impact settings (`Account.site_admin.grants_right?(@current_user, :manage)`)
+        if sa_manage {
+            let cur_impact = ystr(yget(acct_settings, "impact_account_type")).unwrap_or("account");
+            out.push_str(
+                r#"      <fieldset>
+        <legend>Impact settings</legend>
+          <table class="formtable narrow">
+            <tr>
+              <td><label for="account_settings_impact_account_type">Impact Account Type:</label></td>
+              <td>
+                <select name="account[settings][impact_account_type]" id="account_settings_impact_account_type">"#,
+            );
+            let (options, aside): (&[(&str, &str)], &str) = if is_root {
+                (
+                    &[("account", "Account (default)"), ("consortium", "Consortium")],
+                    "Send the Salesforce ID as a partner account ID (oemAccountId). Use this for special cases like Impact purchased for a consortium.",
+                )
+            } else {
+                (
+                    &[("account", "Account (default)"), ("subaccount", "Sub-account")],
+                    "Send a unique ID as a partner account ID (oemAccountId). Use this for special cases like Impact purchased for a single sub-account.",
+                )
+            };
+            for &(val, lbl) in options {
+                let sel = if cur_impact == val { r#" selected="selected""# } else { "" };
+                let _ = write!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
+                if val == "account" {
+                    out.push('\n');
+                }
+            }
+            let _ = write!(
+                out,
+                r#"</select>
+                  <p class="aside">{aside}</p>
+              </td>
+            </tr>
+          </table>
+      </fieldset>
+"#
+            );
+        }
+
         // Google Docs Domain
         if gdocs_ff && can_manage_site {
             let gd = ystr(yget(acct_settings, "google_docs_domain")).unwrap_or("");
@@ -1935,7 +1981,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                 false,
                 "",
             );
-            out.push_str(r#" <label for="account_services_account_survey_notifications">Account Survey Notifications </label></div>"#);
+            out.push_str(r#" <label for="account_services_account_survey_notifications">Account Surveys </label></div>"#);
             out.push('\n');
         }
         out.push_str("        <div>");
