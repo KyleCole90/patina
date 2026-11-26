@@ -64,6 +64,7 @@ gradeshidden = mk_user(root, "K5 Hidden")
 done = mk_user(root, "K5 Done")
 outsider = mk_user(root, "Plain Student")
 newbie = mk_user(root, "K5 Newbie")
+extpref = mk_user(root, "K5 External Pref")
 User.find(newbie[:id]).update!(features_used: nil)
 
 k5c.enroll_student(User.find(kstudent[:id]), enrollment_state: "active")
@@ -81,8 +82,12 @@ k5c.enroll_student(User.find(newbie[:id]), enrollment_state: "active")
 u = User.find(kteacher[:id])
 u.preferences[:selected_calendar_contexts] = ["course_#{k5c.id}"]
 u.save!
+# set_preference stores this key in user_preference_values (inline :external)
+k5c.enroll_student(User.find(extpref[:id]), enrollment_state: "active")
+k5c2.enroll_student(User.find(extpref[:id]), enrollment_state: "active")
+User.find(extpref[:id]).set_preference(:selected_calendar_contexts, ["course_#{k5c2.id}", "course_#{k5c.id}"])
 
 puts JSON.generate({
-  users: { kstudent:, kteacher:, disabled:, classic:, gradeshidden:, done:, outsider:, newbie: },
+  users: { kstudent:, kteacher:, disabled:, classic:, gradeshidden:, done:, outsider:, newbie:, extpref: },
   courses: { k5: k5c.id, plain: plain.id },
 })

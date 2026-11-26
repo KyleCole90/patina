@@ -419,8 +419,8 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
                 .is_some_and(|&(_, h)| h);
             hide_grades &= hidden;
         }
-        let contexts = match pref_hash_get(&prefs_vec, "selected_calendar_contexts") {
-            None | Some(Yaml::Nil) => json!([]),
+        let contexts = match read_pref_yaml(pool, me, &prefs_vec, "selected_calendar_contexts").await? {
+            None => json!([]),
             Some(Yaml::Array(a)) => {
                 let mut out = vec![];
                 for v in a {
@@ -438,8 +438,9 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
             _ => json!(10),
         };
         // `enabled_account_calendars` has no ORDER BY: only none is deterministic
-        let enabled_pref: Vec<i64> = match pref_hash_get(&prefs_vec, "enabled_account_calendars") {
+        let enabled_pref: Vec<i64> = match read_pref_yaml(pool, me, &prefs_vec, "enabled_account_calendars").await? {
             Some(Yaml::Array(a)) => a.iter().filter_map(|v| v.as_i64()).collect(),
+            Some(Yaml::Int(n)) => vec![n],
             _ => vec![],
         };
         let cals = canvas_db::calendar_rows::user_all_account_calendars(pool, me).await?;
@@ -859,12 +860,13 @@ fn yaml_to_json_any(val: &Yaml) -> Result<Value, Fallback> {
     }
 }
 
-async fn read_pref_json_value(
+/// `get_preference(key)`: the inline value, or the `user_preference_values` row when inline is `:external`.
+async fn read_pref_yaml(
     pool: &canvas_db::PgPool,
     user_id: i64,
     prefs: &[(Yaml, Yaml)],
     key: &str,
-) -> Result<Option<Value>, Fallback> {
+) -> Result<Option<Yaml>, Fallback> {
     match pref_hash_get(prefs, key) {
         None | Some(Yaml::Nil) => Ok(None),
         Some(Yaml::Symbol(s)) if s == "external" => {
@@ -874,14 +876,22 @@ async fn read_pref_json_value(
             let Some(raw) = row.value.filter(|v| !v.trim().is_empty()) else {
                 return Ok(None);
             };
-            let parsed = yaml::decode(&raw).map_err(|_| Fallback("unparseable pref value YAML"))?;
-            if parsed == Yaml::Nil {
-                return Ok(None);
+            match yaml::decode(&raw).map_err(|_| Fallback("unparseable pref value YAML"))? {
+                Yaml::Nil => Ok(None),
+                v => Ok(Some(v)),
             }
-            Ok(Some(yaml_to_json_any(&parsed)?))
         }
-        Some(other) => Ok(Some(yaml_to_json_any(other)?)),
+        Some(other) => Ok(Some(other.clone())),
     }
+}
+
+async fn read_pref_json_value(
+    pool: &canvas_db::PgPool,
+    user_id: i64,
+    prefs: &[(Yaml, Yaml)],
+    key: &str,
+) -> Result<Option<Value>, Fallback> {
+    read_pref_yaml(pool, user_id, prefs, key).await?.map(|v| yaml_to_json_any(&v)).transpose()
 }
 
 fn default_educator_layout() -> Value {
