@@ -629,7 +629,9 @@ async fn for_students_action(
                             sr.pseudonyms.get(&uid).and_then(|ps| {
                                 ps.iter().find(|p| p.account_id == ctx.course.root_account_id)
                             })
-                        });
+                        })
+                        // `SisPseudonym.for` defaults to `require_sis: true`
+                        .filter(|p| p.sis_user_id.is_some());
                     if let Some(p) = pseudo {
                         obj.insert("integration_id".into(), p.integration_id.clone().into());
                         obj.insert("sis_user_id".into(), p.sis_user_id.clone().into());
@@ -1801,13 +1803,37 @@ pub(crate) async fn render_submissions_batch(
     let extras =
         SubmissionExtrasRows::load(pool, &extras_need, &tmp_rows.submissions, domain_root).await?;
 
-    let rows = if extras.extra_user_ids.is_empty() {
+    let mut rows = if extras.extra_user_ids.is_empty() {
         tmp_rows
     } else {
         let mut need2 = need;
         need2.users.extend(extras.extra_user_ids.iter().copied());
         AssignmentRows::load(pool, &need2, domain_root, now).await?
     };
+    // Discussion checkpoint parents: preload like `show`, then reload with the
+    // sub-assignments and their submissions.
+    let parents: Vec<(i64, i64, i64)> = sub_ids
+        .iter()
+        .filter_map(|sid| rows.submissions.get(sid))
+        .filter(|s| rows.assignments.get(&s.assignment_id).is_some_and(|a| a.has_sub_assignments))
+        .map(|s| (s.assignment_id, s.id, s.user_id))
+        .collect();
+    if !parents.is_empty() {
+        let (cp, cp_asgs, cp_subs) = super::checkpoints::preload(call, course_id, &parents).await?;
+        let mut need3 = AssignmentNeed {
+            course: Some(course_id),
+            assignments: [asg_ids.to_vec(), cp_asgs].concat(),
+            submissions: [sub_ids.to_vec(), cp_subs].concat(),
+            users: extra_users.to_vec(),
+            viewer,
+            include_needs_grading: has_str(includes, "assignment"),
+            include_peer_review: has_str(includes, "peer_review_submissions"),
+            ..AssignmentNeed::default()
+        };
+        need3.users.extend(extras.extra_user_ids.iter().copied());
+        rows = AssignmentRows::load(pool, &need3, domain_root, now).await?;
+        super::checkpoints::finish(&mut rows, cp);
+    }
 
     let (gscope, cw_scope) = rows.policy_scopes(viewer, domain_root);
     let fscope = extras.files_scope(viewer, domain_root);
