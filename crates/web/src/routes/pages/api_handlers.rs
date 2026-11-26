@@ -29,6 +29,100 @@ const MAX_TITLE_LEN: usize = 255;
 const MAX_A11Y_HTML_SIZE: usize = 125 * 1024;
 const VALID_EDITING_ROLES: &[&str] = &["teachers", "students", "members", "public"];
 
+const WIKI_PAGE_MC_LOCK_KEYS: &[&str] = &[
+    "content",
+    "settings",
+    "state",
+    "points",
+    "due_dates",
+    "availability_dates",
+];
+
+async fn load_pages_mc_api_data(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    pages: &[WikiPageRow],
+) -> Result<HashMap<i64, Map<String, Value>>, Fallback> {
+    use canvas_db::discussions_store as ddb;
+    use canvas_db::page_env_store::{self as pedb, BlueprintStatus};
+    use crate::routes::discussions::edit_page::parse_mc_restrictions;
+
+    let mut out = HashMap::new();
+    if pages.is_empty() {
+        return Ok(out);
+    }
+    match pedb::course_blueprint_status(pool, course_id).await? {
+        BlueprintStatus::Master => {
+            let Some(tpl) = ddb::find_full_master_template(pool, course_id).await? else {
+                return Ok(out);
+            };
+            let ids: Vec<i64> = pages.iter().map(|p| p.id).collect();
+            let raw_map: HashMap<i64, Option<String>> = ddb::master_content_tag_restrictions_by_content(
+                pool,
+                tpl.id,
+                "WikiPage",
+                &ids,
+            )
+            .await?
+            .into_iter()
+            .collect();
+            for pg in pages {
+                let raw = raw_map.get(&pg.id).and_then(|o| o.as_deref());
+                let restrictions = parse_mc_restrictions(raw);
+                let is_restricted = restrictions.values().any(|v| v.as_bool() == Some(true));
+                let mut m = Map::new();
+                m.insert("is_master_course_master_content".into(), json!(true));
+                m.insert("restricted_by_master_course".into(), json!(is_restricted));
+                if is_restricted {
+                    m.insert("master_course_restrictions".into(), Value::Object(restrictions));
+                }
+                out.insert(pg.id, m);
+            }
+        }
+        BlueprintStatus::Child => {
+            let mids: Vec<String> = pages
+                .iter()
+                .filter_map(|p| p.migration_id.as_deref())
+                .filter(|m| m.starts_with("mastercourse_"))
+                .map(str::to_string)
+                .collect();
+            if mids.is_empty() {
+                return Ok(out);
+            }
+            let raw_map: HashMap<String, Option<String>> =
+                ddb::child_content_restrictions_by_migration_ids(pool, &mids)
+                    .await?
+                    .into_iter()
+                    .collect();
+            for pg in pages {
+                let Some(mid) = pg
+                    .migration_id
+                    .as_deref()
+                    .filter(|m| m.starts_with("mastercourse_"))
+                else {
+                    continue;
+                };
+                let raw = raw_map.get(mid).and_then(|o| o.as_deref());
+                let restrictions = parse_mc_restrictions(raw);
+                let all_locked = restrictions.get("all").and_then(Value::as_bool) == Some(true);
+                let is_restricted = all_locked
+                    || WIKI_PAGE_MC_LOCK_KEYS
+                        .iter()
+                        .any(|k| restrictions.get(*k).and_then(Value::as_bool) == Some(true));
+                let mut m = Map::new();
+                m.insert("is_master_course_child_content".into(), json!(true));
+                m.insert("restricted_by_master_course".into(), json!(is_restricted));
+                if is_restricted {
+                    m.insert("master_course_restrictions".into(), Value::Object(restrictions));
+                }
+                out.insert(pg.id, m);
+            }
+        }
+        BlueprintStatus::None => {}
+    }
+    Ok(out)
+}
+
 const GRANULAR_MANAGE_COURSE_CONTENT: &[&str] = &[
     "manage_course_content_add",
     "manage_course_content_edit",
@@ -99,10 +193,12 @@ pub(crate) async fn index(
     }
 
     let pool = call.ctx.app.db.default_pool();
+    let mc_course_id = if let Some(c) = ctx.course() {
+        (can_update_wiki && read_as_admin).then_some(c.id)
+    } else {
+        None
+    };
     let visible_ids = if let Some(c) = ctx.course() {
-        if can_update_wiki && db::course_has_master_course(pool, c.id).await? {
-            return Err(Fallback("master course restrictions"));
-        }
         if !is_teacher_or_public {
             compute_da_visible_page_ids(pool, c.id, me.map(|u| u.0)).await?
         } else {
@@ -208,6 +304,12 @@ pub(crate) async fn index(
     } else {
         false
     };
+    let mc_by_page: HashMap<i64, Map<String, Value>> = if let Some(cid) = mc_course_id {
+        load_pages_mc_api_data(pool, cid, &pages).await?
+    } else {
+        HashMap::new()
+    };
+
     let opts = PageJsonOpts {
         include_body,
         block_editor_flag: be_flag,
@@ -216,6 +318,7 @@ pub(crate) async fn index(
         has_brand_overrides: has_brand,
         deep_check_if_needed: false,
         rewritten_body: None,
+        master_course_data: None,
     };
 
     let items = perm
@@ -227,6 +330,8 @@ pub(crate) async fn index(
                         .current_lookup_id
                         .and_then(|lid| lookups.get(&lid))
                         .map(String::as_str);
+                    let mut pg_opts = opts.clone();
+                    pg_opts.master_course_data = mc_by_page.get(&pg.id).cloned();
                     build_wiki_page_json(
                         &call,
                         &ctx,
@@ -236,7 +341,7 @@ pub(crate) async fn index(
                         block_editors.get(&pg.id),
                         p,
                         &rows,
-                        opts.clone(),
+                        pg_opts,
                     )
                     .map(|mut v| {
                         insert_assignment(&mut v, pg.assignment_id.and_then(|a| asg_json.get(&a)));
@@ -432,7 +537,7 @@ pub(crate) async fn update(
         if let Some(res) = check_da_single(&call, &ctx, pg, &mut perm).await? {
             return Ok(res);
         }
-        if pg.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
+        if pg.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_")) {
             return Err(Fallback("master course child content restrictions"));
         }
         if !db::pages_with_module_tags(pool, &[pg.id]).await?.is_empty() {
@@ -1078,7 +1183,7 @@ pub(crate) async fn destroy(
     if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
         return Ok(res);
     }
-    if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
+    if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_")) {
         return Err(Fallback("master course child content delete"));
     }
 
@@ -1504,7 +1609,7 @@ pub(crate) async fn revert(
     if let Some(res) = check_da_single(&call, &ctx, &page, &mut perm).await? {
         return Ok(res);
     }
-    if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mc_")) {
+    if page.migration_id.as_deref().is_some_and(|m| m.starts_with("mastercourse_")) {
         return Err(Fallback("master course child content revert"));
     }
 
@@ -2076,6 +2181,7 @@ async fn render_single_page(
         has_brand_overrides: has_brand,
         deep_check_if_needed: false,
         rewritten_body,
+        master_course_data: None,
     };
     let body = perm
         .ask(|p| {

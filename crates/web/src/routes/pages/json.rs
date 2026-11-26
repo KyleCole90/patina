@@ -398,6 +398,8 @@ pub(crate) struct PageJsonOpts {
     pub deep_check_if_needed: bool,
     /// When `Some`, overrides `safe_api_user_content(page.body)` with pre-rewritten HTML.
     pub rewritten_body: Option<Option<String>>,
+    /// Extra `master_course_api_restriction_data` keys merged into `wiki_page_json`.
+    pub master_course_data: Option<Map<String, Value>>,
 }
 
 /// Async `api_user_content` resolver for wiki page bodies: handles static HTML5 fragments,
@@ -871,6 +873,11 @@ pub(crate) fn build_wiki_page_json_raw(
                 None => safe_api_user_content(page.body.as_deref(), opts.has_brand_overrides)?,
             };
             h.insert("body".into(), opt_str(body.as_deref()));
+        }
+    }
+    if let Some(mc) = opts.master_course_data {
+        for (k, v) in mc {
+            h.insert(k, v);
         }
     }
 

@@ -215,7 +215,6 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
     // Front page exists: render wiki_pages/show HTML
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
-    guard_blueprint(pool, cid).await?;
     guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
     guard_show_flags(&fenv, &shell, &course, false).await?;
 
@@ -319,12 +318,14 @@ pub(crate) async fn course_index(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_index_inner(req, course)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_index_inner(req, course, headers)).await
 }
 
 async fn course_index_inner(
     req: Req,
     raw_course: String,
+    headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
@@ -336,15 +337,65 @@ async fn course_index_inner(
     if course.locale.is_some() {
         return Err(Fallback("course locale"));
     }
-    guard_blueprint(pool, cid).await?;
     let wiki = ensure_course_wiki(pool, &course, req.ctx.clock.now_naive()).await?;
     let fenv = flag_env(&req, &shell);
     let me = UserId(shell.user.id);
     let facts = load_course_wiki_facts(pool, Some(me), shell.site_admin, shell.root.id, &course, wiki.id, &[]).await?;
     let now = req.ctx.clock.now_naive();
     let (wiki_rights, _, can_read_wiki) = eval_wiki_and_page_rights(&req, &fenv, &facts, wiki.id, None, me, now).await?;
-    if !can_read_wiki || !ctx.tab_enabled(page::nav::TAB_PAGES) {
-        return Err(Fallback("wiki_pages#index not authorized or tab disabled"));
+    if !can_read_wiki {
+        let account_chain = pedb::account_chain_settings(pool, course.account_id).await?;
+        let mut env = Map::new();
+        insert_js_rights(&mut env, "WIKI_RIGHTS", &wiki_rights);
+        insert_js_wiki_data(
+            &mut env,
+            &WikiDataInputs {
+                course_id: cid,
+                course_name: course.name.as_deref().unwrap_or(""),
+                default_wiki_editing_roles: course.default_wiki_editing_roles.as_deref(),
+                can_read_course: ctx.can("read"),
+                course_home: false,
+                page: None,
+            },
+        );
+        insert_rce_js_env(
+            &mut env,
+            &RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &shell.host,
+                has_user: true,
+                context: RceContext::Course {
+                    account_id: course.account_id,
+                    can_upload_files: ctx.can("manage_files_add"),
+                    can_edit_files: ctx.can("manage_files_edit"),
+                    read_as_admin: ctx.can("read_as_admin"),
+                    files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+                },
+                account_chain: Some(&account_chain),
+            },
+        )
+        .await?;
+        return crate::routes::discussions::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            crate::routes::discussions::pages::CourseUnauthOpts {
+                env,
+                active_tab: Some("pages"),
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    if !ctx.tab_enabled(page::nav::TAB_PAGES) {
+        return crate::routes::discussions::pages::redirect_course_tab_disabled(
+            &req,
+            &headers,
+            &shell.base_url,
+            cid,
+        );
     }
 
     let perm_links = shell.flag(Owner::SiteAdmin, "permanent_page_links");
@@ -514,7 +565,6 @@ async fn course_show_inner(
     // Canonical HTML render
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
-    guard_blueprint(pool, cid).await?;
     guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
     let is_student = ctx.can("participate_as_student");
     guard_show_flags(&fenv, &shell, &course, is_student).await?;
@@ -606,6 +656,12 @@ async fn course_show_inner(
         |r| ctx.try_can(r),
     )
     .await?;
+    // 5. set_master_course_js_env_data(@page, @context)
+    if ctx.can("read_as_admin") && pg.id != 0 {
+        if let Some(mc_data) = wiki_page_master_course_js_env(pool, cid, &pg).await? {
+            env.insert("MASTER_COURSE_DATA".into(), Value::Object(mc_data));
+        }
+    }
 
     let mark_done = if page_is_locked {
         String::new()
@@ -658,13 +714,15 @@ pub(crate) async fn course_edit(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    page::serve(app, req, move |req| course_edit_inner(req, course, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_edit_inner(req, course, id, headers)).await
 }
 
 async fn course_edit_inner(
     req: Req,
     raw_course: String,
     raw_id: String,
+    headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
@@ -676,7 +734,7 @@ async fn course_edit_inner(
     if course.locale.is_some() {
         return Err(Fallback("course locale"));
     }
-    guard_blueprint(pool, cid).await?;
+    let bp_status = pedb::course_blueprint_status(pool, cid).await?;
     let now = req.ctx.clock.now_naive();
     let wiki = ensure_course_wiki(pool, &course, now).await?;
     let wid = wiki.id;
@@ -799,7 +857,28 @@ async fn course_edit_inner(
     let can_edit = page_rights
         .iter()
         .any(|&(k, v)| (k == "update" || k == "update_content") && v);
-    if !can_edit {
+    let content_restricted = if pg.id != 0 && bp_status == BlueprintStatus::Child {
+        wiki_page_content_restricted(pool, &pg).await?
+    } else {
+        false
+    };
+    if !can_edit || content_restricted {
+        let can_read_page = page_rights.iter().any(|&(k, v)| k == "read" && v);
+        if can_read_page && pg.id != 0 {
+            let eff_url = resolve_effective_url(pool, &pg, perm_links)
+                .await?
+                .unwrap_or_default();
+            if !eff_url.is_empty() {
+                return redirect_cannot_edit_page(
+                    &req,
+                    &headers,
+                    &shell.base_url,
+                    cid,
+                    &eff_url,
+                    pg.title.as_deref().unwrap_or(""),
+                );
+            }
+        }
         // Rails redirects with flash[:warning] or renders 401
         return Err(Fallback("wiki_pages#edit not authorized"));
     }
@@ -870,6 +949,12 @@ async fn course_edit_inner(
         },
     )
     .await?;
+    // 3b. set_master_course_js_env_data(@page, @context)
+    if ctx.can("read_as_admin") && pg.id != 0 {
+        if let Some(mc_data) = wiki_page_master_course_js_env(pool, cid, &pg).await? {
+            env.insert("MASTER_COURSE_DATA".into(), Value::Object(mc_data));
+        }
+    }
     // 4. js_env(ConditionalRelease::Service.env_for(@context))
     insert_conditional_release_service_env(&mut env, &course_env, &account_chain);
     // 5. wiki_pages_js_env(@context)
@@ -934,7 +1019,6 @@ async fn course_revisions_inner(
     if course.locale.is_some() {
         return Err(Fallback("course locale"));
     }
-    guard_blueprint(pool, cid).await?;
     let Some(wid) = course.wiki_id else {
         return Err(Fallback("wiki_pages#revisions missing wiki"));
     };
@@ -1090,11 +1174,150 @@ async fn resolve_effective_url(
     Ok(pg.url.clone())
 }
 
-async fn guard_blueprint(pool: &canvas_db::PgPool, course_id: i64) -> Result<(), Fallback> {
-    if pedb::course_blueprint_status(pool, course_id).await? != BlueprintStatus::None {
-        return Err(Fallback("blueprint course UI"));
+const WIKI_PAGE_MC_LOCK_KEYS: &[&str] = &[
+    "content",
+    "settings",
+    "state",
+    "points",
+    "due_dates",
+    "availability_dates",
+];
+
+async fn wiki_page_content_restricted(
+    pool: &canvas_db::PgPool,
+    pg: &WikiPageRow,
+) -> Result<bool, Fallback> {
+    use canvas_db::discussions_store as ddb;
+    use crate::routes::discussions::edit_page::parse_mc_restrictions;
+    let Some(mid) = pg
+        .migration_id
+        .as_deref()
+        .filter(|m| m.starts_with("mastercourse_"))
+    else {
+        return Ok(false);
+    };
+    let raw = ddb::child_content_restrictions_by_migration_ids(pool, &[mid.to_string()])
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|(_, r)| r);
+    let restrictions = parse_mc_restrictions(raw.as_deref());
+    Ok(restrictions.get("all").and_then(Value::as_bool) == Some(true)
+        || restrictions.get("content").and_then(Value::as_bool) == Some(true))
+}
+
+async fn wiki_page_master_course_api_data(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    pg: &WikiPageRow,
+    include_defaults: bool,
+) -> Result<Option<Map<String, Value>>, Fallback> {
+    use canvas_db::discussions_store as ddb;
+    use crate::routes::discussions::edit_page::{default_restrictions_for_type, parse_mc_restrictions};
+
+    match pedb::course_blueprint_status(pool, course_id).await? {
+        BlueprintStatus::Master => {
+            let Some(tpl) = ddb::find_full_master_template(pool, course_id).await? else {
+                return Ok(None);
+            };
+            let raw = ddb::master_content_tag_restrictions_by_content(
+                pool,
+                tpl.id,
+                "WikiPage",
+                &[pg.id],
+            )
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|(_, r)| r);
+            let restrictions = parse_mc_restrictions(raw.as_deref());
+            let is_restricted = restrictions.values().any(|v| v.as_bool() == Some(true));
+            let mut m = Map::new();
+            m.insert("is_master_course_master_content".into(), json!(true));
+            m.insert("restricted_by_master_course".into(), json!(is_restricted));
+            if is_restricted {
+                m.insert("master_course_restrictions".into(), Value::Object(restrictions));
+            }
+            if include_defaults {
+                let defaults = default_restrictions_for_type(&tpl, "WikiPage");
+                m.insert("default_restrictions".into(), Value::Object(defaults));
+            }
+            Ok(Some(m))
+        }
+        BlueprintStatus::Child => {
+            if let Some(mid) = pg
+                .migration_id
+                .as_deref()
+                .filter(|m| m.starts_with("mastercourse_"))
+            {
+                let raw = ddb::child_content_restrictions_by_migration_ids(
+                    pool,
+                    &[mid.to_string()],
+                )
+                .await?
+                .into_iter()
+                .next()
+                .and_then(|(_, r)| r);
+                let restrictions = parse_mc_restrictions(raw.as_deref());
+                let all_locked = restrictions.get("all").and_then(Value::as_bool) == Some(true);
+                let is_restricted = all_locked
+                    || WIKI_PAGE_MC_LOCK_KEYS
+                        .iter()
+                        .any(|k| restrictions.get(*k).and_then(Value::as_bool) == Some(true));
+                let mut m = Map::new();
+                m.insert("is_master_course_child_content".into(), json!(true));
+                m.insert("restricted_by_master_course".into(), json!(is_restricted));
+                if is_restricted {
+                    m.insert("master_course_restrictions".into(), Value::Object(restrictions));
+                }
+                Ok(Some(m))
+            } else {
+                Ok(Some(Map::new()))
+            }
+        }
+        BlueprintStatus::None => Ok(None),
     }
-    Ok(())
+}
+
+async fn wiki_page_master_course_js_env(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    pg: &WikiPageRow,
+) -> Result<Option<Map<String, Value>>, Fallback> {
+    wiki_page_master_course_api_data(pool, course_id, pg, true).await
+}
+
+fn redirect_cannot_edit_page(
+    req: &Req,
+    headers: &header::HeaderMap,
+    base_url: &str,
+    course_id: i64,
+    page_url: &str,
+    title: &str,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("wiki_pages#edit cannot_edit outside test mode"));
+    }
+    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("wiki_pages#edit cannot_edit without cookie key"));
+    };
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let msg = format!("You are not allowed to edit the page \"{title}\".");
+    let warning = SessionVal::Str(msg.into_bytes(), canvas_core::marshal::Encoding::Utf8);
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![("warning", warning)])),
+        ]),
+    );
+    let cookie = sess.to_set_cookie(key, now);
+    let loc = format!("{base_url}/courses/{course_id}/pages/{page_url}");
+    let mut res = crate::routes::modules::redirect_302(&loc, true)?;
+    res.headers_mut().append(header::SET_COOKIE, cookie);
+    Ok(res)
 }
 
 async fn guard_page_unported(
@@ -1454,6 +1677,25 @@ async fn build_html_wiki_page_json(
     } else {
         None
     };
+    let can_edit_page = if pg.id != 0 {
+        let me = Some(UserId(shell.user.id));
+        PolicyFlags::new(&req.ctx.app.flags)
+            .settle(fenv, |fl| {
+                let p = Policy::new(facts, fl, now);
+                let wp = p.wiki_page(pg.id);
+                p.grants(wp, me, "update") || p.grants(wp, me, "update_content")
+            })
+            .await?
+    } else {
+        false
+    };
+    let master_course_data = if can_edit_page {
+        wiki_page_master_course_api_data(pool, course.id, pg, false)
+            .await?
+            .filter(|m| !m.is_empty())
+    } else {
+        None
+    };
     let opts = PageJsonOpts {
         include_body: true,
         block_editor_flag: editor_feature == EditorFeature::BlockEditor,
@@ -1462,6 +1704,7 @@ async fn build_html_wiki_page_json(
         has_brand_overrides,
         deep_check_if_needed: true,
         rewritten_body,
+        master_course_data,
     };
     let cdn_origin = req.cdn_host.as_deref().map(|h| format!("{}://{h}", req.scheme));
     let ctx_wrap = PageContext::Course(course.clone());
