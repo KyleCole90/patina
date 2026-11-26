@@ -192,10 +192,34 @@ impl Shell {
         if user.uuid.is_none() {
             return Err(Fallback("user without a uuid"));
         }
-        if user.locale.is_some() || user.time_zone.is_some() || user.pronouns.is_some() {
+        let user_locale_en = matches!(user.locale.as_deref(), Some("en"));
+        if user.locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")
+            || user
+                .time_zone
+                .as_deref()
+                .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
+            || user.pronouns.as_deref().is_some_and(|p| !p.is_empty())
+        {
             return Err(Fallback("user locale, time zone or pronouns"));
         }
-        if english_only(req.accept_language.as_deref(), user.browser_locale.as_deref())? {
+        let root = accounts::layout(pool, ctx.domain_root_account.id)
+            .await?
+            .ok_or(Fallback("root account row"))?;
+        let root_settings = Settings::parse(root.settings.as_deref());
+        let root_locale_en = matches!(root.default_locale.as_deref(), Some("en"));
+        if root.default_locale.as_deref().is_some_and(|l| !l.is_empty() && l != "en")
+            || root
+                .default_time_zone
+                .as_deref()
+                .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
+            || !root_services_match_default(root.allowed_services.as_deref())
+        {
+            return Err(Fallback("root locale, time zone or services"));
+        }
+        if !user_locale_en
+            && !root_locale_en
+            && english_only(req.accept_language.as_deref(), user.browser_locale.as_deref())?
+        {
             if !users::set_browser_locale(pool, me, "en", ctx.clock.now_naive()).await? {
                 return Err(Fallback("browser_locale save with callbacks"));
             }
@@ -211,16 +235,6 @@ impl Shell {
             let ext = unported::preference_value(pool, me, "files_ui_version").await?;
             prefs = replace_external_pref(user.preferences.as_deref(), "files_ui_version", ext.as_deref())
                 .ok_or(Fallback("external files_ui_version yaml"))?;
-        }
-        let root = accounts::layout(pool, ctx.domain_root_account.id)
-            .await?
-            .ok_or(Fallback("root account row"))?;
-        let root_settings = Settings::parse(root.settings.as_deref());
-        if root.default_locale.is_some()
-            || root.default_time_zone.as_deref().is_some_and(|z| z != "UTC")
-            || root.allowed_services.is_some()
-        {
-            return Err(Fallback("root locale, time zone or services"));
         }
         for key in [
             "dashboard_url", "horizon_account_ids",
@@ -627,9 +641,62 @@ fn replace_external_pref(raw_prefs: Option<&str>, key: &str, ext_yaml: Option<&s
     Some(Settings::parse(Some(&out)))
 }
 
+/// `Account#service_enabled?` for the built-in services in `AccountServices`.
+pub(crate) fn root_service_enabled(allowed_services: Option<&str>, service: &str) -> bool {
+    let mut enabled = matches!(service, "google_drive" | "google_docs_previews" | "diigo");
+    let Some(raw) = allowed_services else {
+        return enabled;
+    };
+    let names: Vec<&str> = raw.split(',').collect();
+    if names.is_empty() || (names.len() == 1 && names[0].is_empty()) {
+        return enabled;
+    }
+    if !names[0].starts_with('+') && !names[0].starts_with('-') {
+        enabled = false;
+    }
+    for entry in names {
+        if let Some(name) = entry.strip_prefix('-') {
+            if name == service {
+                enabled = false;
+            }
+        } else {
+            let name = entry.strip_prefix('+').unwrap_or(entry);
+            if name == service {
+                enabled = true;
+            }
+        }
+    }
+    enabled
+}
+
+/// Whether `allowed_services` leaves every built-in Canvas service that affects
+/// the page shell at its default value (e.g. `None`, `""`, `"+analytics"`, `"-avatars"`).
+fn root_services_match_default(allowed_services: Option<&str>) -> bool {
+    root_service_enabled(allowed_services, "google_drive")
+        && root_service_enabled(allowed_services, "google_docs_previews")
+        && root_service_enabled(allowed_services, "diigo")
+        && !root_service_enabled(allowed_services, "avatars")
+        && !root_service_enabled(allowed_services, "account_survey_notifications")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{english_only, replace_external_pref};
+    use super::{english_only, replace_external_pref, root_service_enabled, root_services_match_default};
+
+    #[test]
+    fn root_services_match_rails_allowed_services_hash() {
+        assert!(root_services_match_default(None));
+        assert!(root_services_match_default(Some("")));
+        assert!(root_services_match_default(Some("+analytics")));
+        assert!(root_services_match_default(Some("-avatars")));
+        assert!(!root_services_match_default(Some("+avatars")));
+        assert!(!root_services_match_default(Some("+account_survey_notifications")));
+        assert!(!root_services_match_default(Some("-google_docs_previews")));
+        assert!(!root_services_match_default(Some("avatars")));
+        assert!(root_service_enabled(Some("+avatars"), "avatars"));
+        assert!(root_service_enabled(Some("+avatars"), "google_docs_previews"));
+        assert!(!root_service_enabled(Some("avatars"), "google_docs_previews"));
+    }
 
     #[test]
     fn resolves_external_pref_into_settings() {
