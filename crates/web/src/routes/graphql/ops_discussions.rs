@@ -996,7 +996,7 @@ async fn compute_initial_post_required(
 }
 
 /// Evaluates `DiscussionTopic#subscription_hold(user, session).present?`.
-async fn compute_subscription_hold(
+pub(super) async fn compute_subscription_hold(
     pool: &canvas_db::PgPool,
     topic: &ddb::DiscussionTopicFullRow,
     user_id: i64,
@@ -1171,7 +1171,12 @@ fn serialize_discussion_permissions(
     m.insert("readAsAdmin".into(), Value::Bool(can_dt("read_as_admin")));
     m.insert(
         "viewGroupPages".into(),
-        Value::Bool(can_ctx("view_group_pages")),
+        Value::Bool(match dt.context {
+            TopicContext::Course(cid) => {
+                p.grants(&facts.courses[&cid], Some(uid), "view_group_pages")
+            }
+            _ => false,
+        }),
     );
     m.insert(
         "manageCourseContentAdd".into(),
@@ -1405,7 +1410,7 @@ fn serialize_discussion_entry(
     uid: UserId,
     origin: &str,
     include_verifier: bool,
-    _include_asset_location: bool,
+    include_asset_location: bool,
     viewer_is_instructor_or_admin: bool,
     include_anonymous_author_field: bool,
     with_typename: bool,
@@ -1475,7 +1480,15 @@ fn serialize_discussion_entry(
     let attachment_val = match entry.attachment_id.and_then(|aid| ec.attachments.get(&aid)) {
         Some(att) => {
             let blocked = ec.attachment_blocked.get(&att.id).copied().unwrap_or(false);
-            serialize_post_attachment(att, blocked, origin, include_verifier, None, with_typename)
+            let loc = include_asset_location.then(|| format!("discussion_entry_{}", entry.id));
+            serialize_post_attachment(
+                att,
+                blocked,
+                origin,
+                include_verifier,
+                loc.as_deref(),
+                with_typename,
+            )
         }
         None => Value::Null,
     };
