@@ -22,6 +22,22 @@ use crate::api::paginate::ruby_to_i;
 // Route handlers
 // ============================================================================
 
+/// Ports `Lti::ContextControl.self_and_all_parent_paths` (`app/models/lti/context_control.rb:148-224`).
+/// `account_ids` is leaf-to-root (as returned by `db::account_chain`).
+pub(crate) fn context_control_paths(account_ids: &[i64], course_id: Option<i64>) -> Vec<String> {
+    let mut paths = Vec::with_capacity(account_ids.len() + usize::from(course_id.is_some()));
+    let mut cur = String::new();
+    for &aid in account_ids.iter().rev() {
+        cur.push_str(&format!("a{aid}."));
+        paths.push(cur.clone());
+    }
+    if let Some(cid) = course_id {
+        cur.push_str(&format!("c{cid}."));
+        paths.push(cur);
+    }
+    paths
+}
+
 pub async fn course_launch_definitions(
     State(app): State<AppState>,
     Path(course_id): Path<String>,
@@ -178,16 +194,20 @@ async fn launch_definitions_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
         // Only matters if root_account is not primary_settings_root_account, rare in test env
     }
 
-    let all_tools = db::list_active_tools_for_contexts(e.pool, &course_ids, &account_ids, &[]).await?;
-    let tool_ids: Vec<i64> = all_tools.iter().map(|t| t.id).collect();
-
-    // Context controls check (LTI 1.3 only, when feature flag is enabled)
+    let mut all_tools = db::list_active_tools_for_contexts(e.pool, &course_ids, &account_ids, &[]).await?;
+    // Context controls check (LTI 1.3 only, when `lti_registrations_next` is enabled)
     if e.account_flag(root_account_id, "lti_registrations_next").await?
-        && all_tools.iter().any(|t| t.lti_version == "1.3")
-        && db::has_context_controls(e.pool, &tool_ids).await?
+        && all_tools.iter().any(|t| t.lti_version != "1.1")
     {
-        return Err(Fallback("lti_registrations_next context controls"));
+        let paths = context_control_paths(&account_ids, course_ids.first().copied());
+        let allowed_ids: std::collections::HashSet<i64> =
+            db::context_control_available_deployment_ids(e.pool, &paths)
+                .await?
+                .into_iter()
+                .collect();
+        all_tools.retain(|t| t.lti_version == "1.1" || allowed_ids.contains(&t.id));
     }
+    let tool_ids: Vec<i64> = all_tools.iter().map(|t| t.id).collect();
 
     let placement_rows = db::placements_for_tools(e.pool, &tool_ids).await?;
     let mut tool_placements: HashMap<i64, Vec<String>> = HashMap::new();
@@ -587,14 +607,19 @@ async fn lti_apps_index_action(e: &Env<'_>, ctx: ContextKind) -> Outcome {
         ContextKind::Account(_) => vec![],
     };
 
-    let tools = db::list_active_tools_for_contexts(e.pool, &course_ids, &account_ids, &[]).await?;
-    let tool_ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
+    let mut tools = db::list_active_tools_for_contexts(e.pool, &course_ids, &account_ids, &[]).await?;
     if e.account_flag(root_account_id, "lti_registrations_next").await?
-        && tools.iter().any(|t| t.lti_version == "1.3")
-        && db::has_context_controls(e.pool, &tool_ids).await?
+        && tools.iter().any(|t| t.lti_version != "1.1")
     {
-        return Err(Fallback("lti_registrations_next context controls"));
+        let paths = context_control_paths(&account_ids, course_ids.first().copied());
+        let allowed_ids: std::collections::HashSet<i64> =
+            db::context_control_available_deployment_ids(e.pool, &paths)
+                .await?
+                .into_iter()
+                .collect();
+        tools.retain(|t| t.lti_version == "1.1" || allowed_ids.contains(&t.id));
     }
+    let tool_ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
 
     let proxies = db::find_proxies_for_context(e.pool, ctx.db_type(), ctx.id(), &account_ids, false).await?;
 

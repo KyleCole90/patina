@@ -379,13 +379,18 @@ async fn index_action(e: &Env<'_>, ctx: IndexContext) -> Outcome {
         }
     };
 
-    let tool_ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
     if e.account_flag(root_account_id, "lti_registrations_next").await?
-        && tools.iter().any(|t| t.lti_version == "1.3")
-        && db::has_context_controls(e.pool, &tool_ids).await?
+        && tools.iter().any(|t| t.lti_version != "1.1")
     {
-        return Err(Fallback("lti_registrations_next context controls"));
+        let paths = super::lti_apps::context_control_paths(&account_ids, course_ids.first().copied());
+        let allowed_ids: std::collections::HashSet<i64> =
+            db::context_control_available_deployment_ids(e.pool, &paths)
+                .await?
+                .into_iter()
+                .collect();
+        tools.retain(|t| t.lti_version == "1.1" || allowed_ids.contains(&t.id));
     }
+    let tool_ids: Vec<i64> = tools.iter().map(|t| t.id).collect();
 
     // `search_term` filter (case-insensitive substring match on `name`)
     if let Some(term) = e.call.params.get("search_term").filter(|s| !s.is_empty()) {

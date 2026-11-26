@@ -341,6 +341,30 @@ pub async fn has_context_controls(pool: &PgPool, tool_ids: &[i64]) -> Result<boo
     Ok(row.is_some())
 }
 
+/// Ports `Lti::ContextControl.deployment_ids_for_context` (`app/models/lti/context_control.rb:136,246-257`).
+/// `paths` is `self_and_all_parent_paths`, e.g. `["a1.", "a1.a2.", "a1.a2.c3."]`.
+pub async fn context_control_available_deployment_ids(
+    pool: &PgPool,
+    paths: &[String],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if paths.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT deployment_id FROM (
+             SELECT DISTINCT ON (deployment_id) deployment_id, available
+             FROM public.lti_context_controls
+             WHERE workflow_state NOT IN ('deleted', 'deleted_with_context')
+               AND path = ANY($1)
+             ORDER BY deployment_id, LENGTH(path) DESC
+         ) sub
+         WHERE available = TRUE",
+    )
+    .bind(paths)
+    .fetch_all(pool)
+    .await
+}
+
 /// Whether any non-completed progress exists for the given tool IDs (`ContextExternalTool#migrating?`).
 pub async fn migrating_tool_ids(pool: &PgPool, tool_ids: &[i64]) -> Result<Vec<i64>, sqlx::Error> {
     if tool_ids.is_empty() {
