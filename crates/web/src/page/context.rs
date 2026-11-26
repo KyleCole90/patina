@@ -89,11 +89,22 @@ impl CourseShell {
     }
 
     pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
+        Self::load_with(req, shell, id, extra, false).await
+    }
+
+    /// [`CourseShell::load`] for a course under another root account, the way
+    /// Rails' `get_context` finds it. Only for handlers that read the course's
+    /// own root account (not `shell.root`) wherever Rails reads `@context.root_account`.
+    pub async fn load_any_root(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
+        Self::load_with(req, shell, id, extra, true).await
+    }
+
+    async fn load_with(req: &Req, shell: &Shell, id: i64, extra: &[&'static str], any_root: bool) -> Result<CourseShell, Fallback> {
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback("course row"))?;
-        // `Course.active`, on this root account
-        if course.workflow_state == "deleted" || course.root_account_id != shell.root.id {
+        // `Course.active`; other root accounts only for handlers that opt in
+        if course.workflow_state == "deleted" || (!any_root && course.root_account_id != shell.root.id) {
             return Err(Fallback("course state or root"));
         }
         if canvas_db::unported::k5_course(pool, id).await? {
@@ -115,7 +126,7 @@ impl CourseShell {
             pool,
             &Scope {
                 users: vec![UserId(me)],
-                accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin), AccountId(course.account_id)],
+                accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin), AccountId(course.root_account_id), AccountId(course.account_id)],
                 courses: vec![CourseId(id)],
             },
         )
