@@ -93,6 +93,36 @@ pub async fn groups_destroy(
     .await
 }
 
+/// Web `POST /courses/:id/quizzes/:id/groups/:id`: Rack's `_method`
+/// override routes it to `update` or `destroy`, like the web `PUT`.
+pub async fn groups_post_item(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id, group_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    // Rack::MethodOverride reads `_method` only from a form body
+    let form = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.starts_with("application/x-www-form-urlencoded") || ct.starts_with("multipart/form-data")
+        });
+    api::serve_json(app, req, move |call| async move {
+        if !form {
+            return Err(Fallback("quiz_groups POST item without a form body"));
+        }
+        let method = call.params.get("_method").unwrap_or("").to_ascii_lowercase();
+        match method.as_str() {
+            "put" | "patch" => groups_update_action(call, course_id, quiz_id, group_id, lang).await,
+            "delete" => groups_destroy_action(call, course_id, quiz_id, group_id, lang).await,
+            _ => Err(Fallback("quiz_groups POST item without put/delete _method")),
+        }
+    })
+    .await
+}
+
 pub async fn groups_reorder(
     State(app): State<AppState>,
     Path((course_id, quiz_id, group_id)): Path<(String, String, String)>,
@@ -645,6 +675,22 @@ pub async fn questions_show(
         questions_show_action(call, course_id, quiz_id, question_id, lang)
     })
     .await
+}
+
+/// Web `GET /courses/:id/quizzes/:id/questions/:id`: the API action, with
+/// the no-store headers Rails sends on this route.
+pub async fn web_questions_show(
+    state: State<AppState>,
+    path: Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let mut res = questions_show(state, path, req).await;
+    if res.status() == StatusCode::OK {
+        let h = res.headers_mut();
+        h.insert(axum::http::header::PRAGMA, axum::http::HeaderValue::from_static("no-cache"));
+        h.insert(axum::http::header::CACHE_CONTROL, axum::http::HeaderValue::from_static("no-store"));
+    }
+    res
 }
 
 pub async fn questions_destroy(

@@ -123,7 +123,13 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/quizzes/{quiz_id}/groups/{id}",
-            ported(put(groups_questions_api::groups_update)),
+            ported(
+                put(groups_questions_api::groups_update).post(groups_questions_api::groups_post_item),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/questions/{id}",
+            ported(get(groups_questions_api::web_questions_show)),
         )
         // Quiz Questions
         .route(

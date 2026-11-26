@@ -31,7 +31,10 @@ def send(base, method, path, pseudonym=None, accept="application/json", json_bod
     if xhr:
         h["X-Requested-With"] = "XMLHttpRequest"
     data = None
-    if json_body is not None:
+    if isinstance(json_body, str):
+        data = json_body.encode("utf-8")
+        h["Content-Type"] = "application/x-www-form-urlencoded"
+    elif json_body is not None:
         data = json.dumps(json_body).encode("utf-8")
         h["Content-Type"] = "application/json"
     req = urllib.request.Request(base + path, data=data, headers=h, method=method)
@@ -175,6 +178,8 @@ read_specs = [
     ("quizzes_show_draft_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qd}"),
     ("ip_filters_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/ip_filters"),
     ("ip_filters_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/ip_filters"),
+    ("web_question_show_teacher", tp, f"/courses/{c}/quizzes/{qp}/questions/{qmc}"),
+    ("web_question_show_student1_refused", s1p, f"/courses/{c}/quizzes/{qp}/questions/{qmc}"),
     ("groups_index_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/groups"),
     ("groups_show_teacher", tp, f"/api/v1/courses/{c}/quizzes/{qp}/groups/{g1}"),
     ("groups_show_student1_refused", s1p, f"/api/v1/courses/{c}/quizzes/{qp}/groups/{g1}"),
@@ -335,6 +340,22 @@ write_specs = [
      f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/groups/{tr['group_id']}",
      f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/groups/{tu['group_id']}",
      {"quiz_groups": [{"name": "Renamed Grp", "pick_count": 2, "question_points": 5}]}, True, False),
+    ("web_groups_post_put", "POST", tp,
+     f"/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/groups/{tr['group_id']}",
+     f"/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/groups/{tu['group_id']}",
+     "_method=PUT&quiz_groups%5B%5D%5Bname%5D=Web+Grp&quiz_groups%5B%5D%5Bpick_count%5D=1&quiz_groups%5B%5D%5Bquestion_points%5D=4", True, True),
+    ("web_groups_post_put_json_body_404", "POST", tp,
+     f"/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/groups/{tr['group_id']}",
+     f"/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/groups/{tu['group_id']}",
+     {"_method": "PUT", "quiz_groups": [{"name": "Json Grp"}]}, True, True),
+    ("web_groups_post_put_student_refused", "POST", s1p,
+     f"/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/groups/{tr['group_id']}",
+     f"/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/groups/{tu['group_id']}",
+     "_method=PUT&quiz_groups%5B%5D%5Bname%5D=Hacked", True, True),
+    ("web_groups_post_delete", "POST", tp,
+     f"/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/groups/{tr['group_id']}",
+     f"/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/groups/{tu['group_id']}",
+     "_method=DELETE", True, True),
     ("quiz_reorder", "POST", tp,
      f"/api/v1/courses/{tr['course_id']}/quizzes/{tr['quiz_id']}/reorder",
      f"/api/v1/courses/{tu['course_id']}/quizzes/{tu['quiz_id']}/reorder",
@@ -396,7 +417,7 @@ write_specs = [
 for label, method, who, p_rails, p_rust, body, strip, xhr in write_specs:
     # Fix token/ids for Rust twin where needed
     b_rails = body
-    b_rust = json.loads(json.dumps(body)) if body is not None else None
+    b_rust = json.loads(json.dumps(body)) if body is not None and not isinstance(body, str) else body
     if label == "quiz_reorder":
         b_rust = {"order": [{"id": tu["q2_id"], "type": "question"}, {"id": tu["q1_id"], "type": "question"}]}
     elif label in ("sub_question_flag", "sub_question_unflag"):
