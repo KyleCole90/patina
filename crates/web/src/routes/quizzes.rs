@@ -289,12 +289,20 @@ pub fn routes() -> Router<AppState> {
             ported(get(index_page::quizzes_index)),
         )
         .route(
+            "/courses/{course_id}/quizzes/",
+            ported(get(index_page::quizzes_index)),
+        )
+        .route(
             "/courses/{course_id}/quizzes/new",
             ported(post(index_page::quizzes_new)),
         )
         .route(
             "/courses/{course_id}/quizzes/{id}",
             ported(get(show_page::quizzes_show).delete(index_page::quizzes_web_destroy)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}/",
+            ported(get(show_page::quizzes_show)),
         )
         .route(
             "/courses/{course_id}/quizzes/{id}/edit",
