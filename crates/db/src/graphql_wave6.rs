@@ -1072,6 +1072,7 @@ pub struct SubmissionForCreateCommentRow {
     pub group_category_id: Option<i64>,
     pub moderated_grading: bool,
     pub anonymous_grading: bool,
+    pub anonymous_peer_reviews: bool,
 }
 
 pub async fn find_submission_for_create_comment(
@@ -1090,7 +1091,8 @@ pub async fn find_submission_for_create_comment(
                 a.workflow_state AS assignment_workflow_state,
                 a.group_category_id,
                 COALESCE(a.moderated_grading, FALSE) AS moderated_grading,
-                COALESCE(a.anonymous_grading, FALSE) AS anonymous_grading
+                COALESCE(a.anonymous_grading, FALSE) AS anonymous_grading,
+                COALESCE(a.anonymous_peer_reviews, FALSE) AS anonymous_peer_reviews
          FROM public.submissions s
          INNER JOIN public.assignments a ON a.id = s.assignment_id
          INNER JOIN public.courses c ON c.id = s.course_id
@@ -1136,6 +1138,7 @@ pub async fn insert_student_submission_comment(
     comment: &str,
     attempt: Option<i32>,
     hidden: bool,
+    anonymous: bool,
     now: NaiveDateTime,
 ) -> Result<(i64, NaiveDateTime), sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -1143,10 +1146,10 @@ pub async fn insert_student_submission_comment(
         "INSERT INTO public.submission_comments
             (submission_id, context_id, context_type, root_account_id,
              author_id, author_name, comment, attempt, hidden, draft,
-             anonymous, attachment_ids, cached_attachments,
+             anonymous, attachment_ids, cached_attachments, workflow_state,
              created_at, updated_at)
          VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, $8, FALSE,
-                 FALSE, '', E'--- []\n', $9, $9)
+                 $9, '', E'--- []\n', 'active', $10, $10)
          RETURNING id, updated_at",
     )
     .bind(submission_id)
@@ -1157,6 +1160,7 @@ pub async fn insert_student_submission_comment(
     .bind(comment)
     .bind(attempt)
     .bind(hidden)
+    .bind(anonymous)
     .bind(now)
     .fetch_one(&mut *tx)
     .await?;
@@ -1168,9 +1172,19 @@ pub async fn insert_student_submission_comment(
             .execute(&mut *tx)
             .await?;
     } else {
+        // Matches `Submission#add_comment` (`touch`) + `SubmissionComment#update_submission`
+        // (`after_commit`: count published, visible, non-provisional comments).
         sqlx::query(
             "UPDATE public.submissions
-             SET updated_at = $2, last_comment_at = $2
+             SET updated_at = $2,
+                 submission_comments_count = (
+                     SELECT COUNT(*)::int
+                     FROM public.submission_comments
+                     WHERE submission_id = $1
+                       AND draft = FALSE
+                       AND hidden = FALSE
+                       AND provisional_grade_id IS NULL
+                 )
              WHERE id = $1",
         )
         .bind(submission_id)

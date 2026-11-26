@@ -3907,15 +3907,24 @@ async fn handle_create_student_submission_comment(
         return graphql_exec_error(req, "createSubmissionComment", "Insufficient permissions");
     }
 
+    if attempt.is_some_and(|a| a > sub.attempt.unwrap_or(0).max(1)) {
+        return Err(Fallback("graphql: CreateStudentSubmissionComment attempt validation"));
+    }
+
     // Teacher/grader commenting on an unposted submission can trigger auto-posting or hidden comments
-    if can_manage_grades && sub.posted_at.is_none() && sub.posted_comments_at.is_none() {
+    if (can_manage_grades || req.user_id != sub.user_id) && sub.posted_at.is_none() {
         return Err(Fallback("graphql: CreateStudentSubmissionComment grader unposted"));
     }
 
     let author = gw6::find_comment_author_brief(pool, req.user_id)
         .await
         .map_err(|_| Fallback("graphql: db error"))?;
-    let author_name = author.as_ref().and_then(|a| a.name.as_deref());
+    // `SubmissionComment#infer_details`: `author&.short_name || t(:unknown_author, "Someone")`
+    let author_name = author
+        .as_ref()
+        .and_then(|a| a.short_name.as_deref().filter(|s| !s.is_empty()))
+        .or_else(|| author.as_ref().and_then(|a| a.name.as_deref().filter(|s| !s.is_empty())))
+        .or(Some("Someone"));
     let author_short_name = author.as_ref().and_then(|a| a.short_name.clone());
     let avatar_url = if let Some(ref a) = author {
         avatar_url_for_user(
@@ -3939,10 +3948,28 @@ async fn handle_create_student_submission_comment(
         comment,
         attempt,
         false,
+        sub.anonymous_peer_reviews,
         now,
     )
     .await
     .map_err(|_| Fallback("graphql: db error"))?;
+
+    // `SubmissionComment#update_participation`: mark unread for submission owner when someone else comments.
+    if req.user_id != sub.user_id {
+        canvas_db::submissions_rows::participate_submission(
+            pool,
+            sub.submission_id,
+            sub.course_id,
+            sub.user_id,
+            sub.root_account_id,
+            "comment",
+            "unread",
+            true,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
+    }
 
     let mut author_obj = Map::new();
     author_obj.insert("avatarUrl".into(), opt_str(avatar_url));
