@@ -8,6 +8,7 @@ use axum::response::Response;
 use canvas_core::yaml::{self as ryaml, Value as YVal};
 use canvas_db::calendar_rows::{
     self as cdb, CalendarEventQuery, CalendarEventRow, CourseCalRow, DateFilter, NewCalendarEvent,
+    SectionCalRow,
 };
 use canvas_db::groups_collab_store as gdb;
 use canvas_policy::enrollment_facts::GroupScope;
@@ -1239,15 +1240,273 @@ fn has_nonempty_web_conference(params: &crate::api::Params) -> bool {
     }
 }
 
-/// True when `calendar_event[child_event_data]` carries non-empty section entries
-/// (or a non-Hash/List value such as a String, which Rails treats differently).
-fn has_nonempty_child_event_data(params: &crate::api::Params) -> bool {
-    match params.value("calendar_event[child_event_data]") {
-        None | Some(crate::api::Param::Null) => false,
-        Some(crate::api::Param::Hash(h)) => !h.is_empty(),
-        Some(crate::api::Param::List(l)) => !l.is_empty(),
-        Some(_) => true,
+#[derive(Clone, Debug)]
+struct ChildEventSpec {
+    context_code: String,
+    start_at: Option<NaiveDateTime>,
+    end_at: Option<NaiveDateTime>,
+}
+
+/// Parses `calendar_event[child_event_data]` and `calendar_event[remove_child_events]`
+/// matching `CalendarEvent#validates_each :child_event_data`.
+/// Returns `Ok(None)` when child events should not be modified, `Ok(Some(specs))` otherwise.
+fn parse_child_event_specs(
+    params: &crate::api::Params,
+    req_tz: &CalTz,
+) -> Result<Option<Vec<ChildEventSpec>>, Fallback> {
+    let raw = params.value("calendar_event[child_event_data]");
+    let remove = params.boolean("calendar_event[remove_child_events]");
+    let items: Vec<&Param> = match raw {
+        None | Some(Param::Null) => {
+            if remove {
+                return Ok(Some(Vec::new()));
+            }
+            return Ok(None);
+        }
+        Some(Param::Hash(h)) => h.values().collect(),
+        Some(Param::List(l)) => l.iter().collect(),
+        Some(_) => return Err(Fallback("non-collection child_event_data")),
+    };
+    let mut specs = Vec::with_capacity(items.len());
+    for item in items {
+        let Param::Hash(_) = item else {
+            return Err(Fallback("non-hash child_event_data entry"));
+        };
+        let context_code = item
+            .get("context_code")
+            .and_then(Param::text)
+            .unwrap_or("")
+            .to_string();
+        let parse_ts = |key: &str| -> Result<Option<NaiveDateTime>, Fallback> {
+            match item.get(key) {
+                None | Some(Param::Null) => Ok(None),
+                Some(v) => match v.text().filter(|s| !s.is_empty()) {
+                    None => Ok(None),
+                    Some(s) => req_tz
+                        .parse_write_timestamp(s)
+                        .map(Some)
+                        .ok_or(Fallback("non-ISO timestamp parse")),
+                },
+            }
+        };
+        let start_at = parse_ts("start_at")?;
+        let end_at = parse_ts("end_at")?;
+        specs.push(ChildEventSpec {
+            context_code,
+            start_at,
+            end_at,
+        });
     }
+    Ok(Some(specs))
+}
+
+fn active_model_error_entry(attr: &str, err_type: &str, message: &str) -> Value {
+    json!([{
+        "attribute": attr,
+        "type": err_type,
+        "message": message,
+    }])
+}
+
+/// Validates `child_event_data` entries against `CalendarEvent#validates_each :child_event_data`.
+async fn validate_child_event_specs(
+    call: &Call,
+    pool: &canvas_db::PgPool,
+    viewer_id: i64,
+    parent_ctx: ContextRef,
+    existing_children: &[CalendarEventRow],
+    specs: &[ChildEventSpec],
+) -> Result<Result<HashMap<String, SectionCalRow>, Map<String, Value>>, Fallback> {
+    let mut errors = Map::new();
+    let mut seen_codes: HashSet<&str> = HashSet::with_capacity(specs.len());
+    for s in specs {
+        if !seen_codes.insert(s.context_code.as_str()) {
+            let msg = "Duplicate child event contexts";
+            errors.insert(
+                "child_event_data".into(),
+                active_model_error_entry("child_event_data", msg, msg),
+            );
+            return Ok(Err(errors));
+        }
+    }
+    let mut sec_ids: Vec<i64> = Vec::new();
+    for s in specs {
+        if let Ok(Some(ContextRef::CourseSection(sid))) = ContextRef::parse(&s.context_code) {
+            sec_ids.push(sid);
+        }
+    }
+    let sections = cdb::sections_by_ids(pool, &sec_ids).await?;
+    let mut sections_by_code: HashMap<String, SectionCalRow> = HashMap::new();
+    let mut course_ids: BTreeSet<CourseId> = BTreeSet::new();
+    let mut loaded_sec_ids: Vec<i64> = Vec::new();
+    for sec in sections {
+        course_ids.insert(CourseId(sec.course_id));
+        loaded_sec_ids.push(sec.id);
+        sections_by_code.insert(format!("course_section_{}", sec.id), sec);
+    }
+    let mut perm = if !loaded_sec_ids.is_empty() {
+        let scope = GroupScope {
+            users: vec![UserId(viewer_id)],
+            courses: course_ids.into_iter().collect(),
+            course_sections: loaded_sec_ids,
+            ..GroupScope::default()
+        };
+        Some(CalPerm::load(call, &scope).await?)
+    } else {
+        None
+    };
+
+    for s in specs {
+        let Some(sec) = sections_by_code.get(&s.context_code) else {
+            let msg = "Invalid child event context";
+            errors.insert(
+                "child_event_data".into(),
+                active_model_error_entry("child_event_data", msg, msg),
+            );
+            return Ok(Err(errors));
+        };
+        // Only CourseSection implements `parent_event_context` (returns `course`).
+        let parent_matches = parent_ctx == ContextRef::Course(sec.course_id);
+        if !parent_matches {
+            let msg = "Invalid child event context";
+            errors.insert(
+                "child_event_data".into(),
+                active_model_error_entry("child_event_data", msg, msg),
+            );
+            return Ok(Err(errors));
+        }
+        let existing = existing_children
+            .iter()
+            .find(|c| c.context_type == "CourseSection" && c.context_id == sec.id);
+        let unchanged = existing
+            .is_some_and(|c| c.start_at == s.start_at && c.end_at == s.end_at);
+        let can_manage = if let Some(ref mut p) = perm {
+            p.ask(|pol| {
+                context_grants(
+                    pol,
+                    ContextRef::CourseSection(sec.id),
+                    Some(UserId(viewer_id)),
+                    "manage_calendar",
+                    None,
+                )
+            })
+            .await?
+        } else {
+            false
+        };
+        if !(can_manage || unchanged) {
+            let msg = "Invalid child event context";
+            errors.insert(
+                "child_event_data".into(),
+                active_model_error_entry("child_event_data", msg, msg),
+            );
+            return Ok(Err(errors));
+        }
+    }
+    Ok(Ok(sections_by_code))
+}
+
+/// Ports `CalendarEvent#replace_child_events` and reloads `parent` after `cache_child_event_ranges!`.
+async fn replace_child_events(
+    pool: &canvas_db::PgPool,
+    parent: &CalendarEventRow,
+    viewer_id: i64,
+    req_tz: &CalTz,
+    specs: &[ChildEventSpec],
+    sections_by_code: &HashMap<String, SectionCalRow>,
+    now: NaiveDateTime,
+) -> Result<CalendarEventRow, Fallback> {
+    let existing = cdb::calendar_events_by_parent_ids(pool, &[parent.id]).await?;
+    let mut current_by_code: HashMap<String, Vec<CalendarEventRow>> = HashMap::new();
+    for ch in existing {
+        let code = ch.context_code.clone().unwrap_or_default();
+        current_by_code.entry(code).or_default().push(ch);
+    }
+
+    for spec in specs {
+        if let Some(mut list) = current_by_code.remove(&spec.context_code) {
+            let mut ch = list.remove(0);
+            if !list.is_empty() {
+                current_by_code.insert(spec.context_code.clone(), list);
+            }
+            let dates_changed = spec.start_at != ch.start_at || spec.end_at != ch.end_at;
+            let child_tz = match ch.time_zone_edited.as_deref().filter(|s| !s.trim().is_empty()) {
+                Some(t) => CalTz::resolve(Some(t))?,
+                None => req_tz.clone(),
+            };
+            ch.start_at = spec.start_at;
+            ch.end_at = spec.end_at;
+            if dates_changed {
+                let (s, e, ad, add) =
+                    apply_date_defaults(ch.start_at, ch.end_at, None, true, &child_tz);
+                ch.start_at = s;
+                ch.end_at = e;
+                ch.all_day = ad;
+                if ad == Some(true) {
+                    ch.all_day_date = add;
+                }
+            }
+            // `populate_with_parent_event`
+            ch.effective_context_code = parent.context_code.clone();
+            ch.title = parent.title.clone();
+            ch.description = parent.description.clone();
+            ch.location_name = parent.location_name.clone();
+            ch.location_address = parent.location_address.clone();
+            ch.important_dates = parent.important_dates;
+            if ch.workflow_state == "locked" {
+                ch.start_at = parent.start_at;
+                ch.end_at = parent.end_at;
+            }
+            if ch.user_id.is_none() {
+                ch.user_id = Some(viewer_id);
+            }
+            cdb::update_calendar_event_row(pool, &ch, now).await?;
+        } else if let Some(sec) = sections_by_code.get(&spec.context_code) {
+            let (s, e, ad, add) =
+                apply_date_defaults(spec.start_at, spec.end_at, None, true, req_tz);
+            cdb::insert_calendar_event(
+                pool,
+                &NewCalendarEvent {
+                    title: parent.title.as_deref(),
+                    description: parent.description.as_deref(),
+                    location_name: parent.location_name.as_deref(),
+                    location_address: parent.location_address.as_deref(),
+                    start_at: s,
+                    end_at: e,
+                    context_id: sec.id,
+                    context_type: "CourseSection",
+                    workflow_state: "active",
+                    user_id: Some(viewer_id),
+                    all_day: ad,
+                    all_day_date: add,
+                    context_code: &spec.context_code,
+                    time_zone_edited: None,
+                    parent_calendar_event_id: Some(parent.id),
+                    effective_context_code: parent.context_code.as_deref(),
+                    participants_per_appointment: None,
+                    override_participants_per_appointment: None,
+                    comments: None,
+                    root_account_id: Some(sec.root_account_id),
+                    important_dates: parent.important_dates,
+                    rrule: None,
+                    series_uuid: None,
+                    series_head: None,
+                    blackout_date: false,
+                    now,
+                },
+            )
+            .await?;
+        }
+    }
+
+    for leftover in current_by_code.into_values().flatten() {
+        cdb::soft_delete_calendar_event(pool, leftover.id, now).await?;
+    }
+    cdb::cache_child_event_ranges(pool, parent.id).await?;
+    let reloaded = cdb::calendar_event_by_id(pool, parent.id)
+        .await?
+        .unwrap_or_else(|| parent.clone());
+    Ok(reloaded)
 }
 
 async fn create_action(call: Call, lang: Option<String>) -> Outcome {
@@ -1323,15 +1582,13 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     if has_nonempty_web_conference(&call.params) {
         return Err(Fallback("web_conference create"));
     }
-    if has_nonempty_child_event_data(&call.params) {
-        return Err(Fallback("child_event_data create"));
-    }
     let user_row = cdb::users_by_ids(pool, &[viewer_id]).await?.pop();
     let root_tz = canvas_db::accounts::layout(pool, call.ctx.domain_root_account.id).await?;
     let req_tz = CalTz::for_request(
         user_row.as_ref().and_then(|u| u.time_zone.as_deref()),
         root_tz.as_ref().and_then(|r| r.default_time_zone.as_deref()),
     )?;
+    let child_specs = parse_child_event_specs(&call.params, &req_tz)?;
     let tz_edited_raw = call
         .params
         .get("calendar_event[time_zone_edited]")
@@ -1458,18 +1715,43 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
     let mut val_errors = Map::new();
     if let Some(t) = raw_title.as_deref() {
         if t.chars().count() > 255 {
-            val_errors.insert("title".into(), json!(["is too long (maximum is 255 characters)"]));
+            val_errors.insert(
+                "title".into(),
+                active_model_error_entry("title", "too_long", "is too long (maximum is 255 characters)"),
+            );
         }
     }
     if let Some(c) = comments.as_deref() {
         if c.chars().count() > 255 {
-            val_errors.insert("comments".into(), json!(["is too long (maximum is 255 characters)"]));
+            val_errors.insert(
+                "comments".into(),
+                active_model_error_entry("comments", "too_long", "is too long (maximum is 255 characters)"),
+            );
         }
     }
+    let child_sections = if let Some(ref specs) = child_specs {
+        if rrule_param.is_some() && !specs.is_empty() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "error": "recurring events cannot have child events" }),
+            )));
+        }
+        match validate_child_event_specs(&call, pool, viewer_id, ctx, &[], specs).await? {
+            Ok(map) => map,
+            Err(errs) => {
+                for (k, v) in errs {
+                    val_errors.insert(k, v);
+                }
+                HashMap::new()
+            }
+        }
+    } else {
+        HashMap::new()
+    };
     if !val_errors.is_empty() {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
-            Value::Object(val_errors),
+            json!({ "errors": Value::Object(val_errors) }),
         )));
     }
 
@@ -1583,7 +1865,7 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
             let (start_at, end_at, all_day, all_day_date) =
                 apply_date_defaults(s0, e0, explicit_all_day, true, &edited_tz);
 
-            let row = cdb::insert_calendar_event(
+            let mut row = cdb::insert_calendar_event(
                 pool,
                 &NewCalendarEvent {
                     title: Some(&title_str),
@@ -1615,6 +1897,30 @@ async fn create_action(call: Call, lang: Option<String>) -> Outcome {
                 },
             )
             .await?;
+            if let Some(ref specs) = child_specs {
+                let shifted: Vec<ChildEventSpec> = if offset.is_zero() {
+                    specs.clone()
+                } else {
+                    specs
+                        .iter()
+                        .map(|sp| ChildEventSpec {
+                            context_code: sp.context_code.clone(),
+                            start_at: sp.start_at.map(|t| t + offset),
+                            end_at: sp.end_at.map(|t| t + offset),
+                        })
+                        .collect()
+                };
+                row = replace_child_events(
+                    pool,
+                    &row,
+                    viewer_id,
+                    &req_tz,
+                    &shifted,
+                    &child_sections,
+                    now,
+                )
+                .await?;
+            }
             created.push(row);
         }
     }
@@ -1721,13 +2027,8 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         return Ok(call.error(ApiError::NotFound));
     };
 
-    if has_nonempty_web_conference(&call.params)
-        || has_nonempty_child_event_data(&call.params)
-        || call.params.boolean("calendar_event[remove_child_events]")
-        || event.context_type == "AppointmentGroup"
-        || event.web_conference_id.is_some()
-    {
-        return Err(Fallback("complex calendar_event update"));
+    if has_nonempty_web_conference(&call.params) || event.web_conference_id.is_some() {
+        return Err(Fallback("web_conference calendar_event update"));
     }
     if let Some(d) = call.params.get("calendar_event[description]") {
         if !d.is_empty() && html_needs_ruby_rewrite(d) {
@@ -1759,51 +2060,28 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
                 .parent_calendar_event_id
                 .and_then(|pid| data.parent_events.get(&pid));
             let has_children = data.child_events.get(&event.id).is_some_and(|v| !v.is_empty());
-            calendar_event_grants(p, &event, parent, has_children, Some(UserId(viewer_id)), "update", None)
+            let ag_r = if event.context_type == "AppointmentGroup" {
+                data.ag_rights.get(&event.context_id)
+            } else {
+                None
+            };
+            calendar_event_grants(p, &event, parent, has_children, Some(UserId(viewer_id)), "update", ag_r)
         })
         .await?;
     if !can_update {
         return Ok(unauthorized(&call));
     }
 
-    // Series update branch (`update_from_series` & single-to-series conversion)
-    let param_rrule_present = call.params.has("calendar_event[rrule]");
-    let param_rrule_nonempty = call
-        .params
-        .get("calendar_event[rrule]")
-        .is_some_and(|s| !s.trim().is_empty());
-    if event.series_uuid.is_some() || param_rrule_nonempty {
-        if call.params.has("calendar_event[context_code]") {
-            return Err(Fallback("series event context_code move"));
-        }
-        return update_series_event(&call, event, viewer_id, &req_tz, &edited_tz, param_rrule_present)
-            .await;
-    }
+    let orig_ctx = ContextRef::from_type_id(&event.context_type, event.context_id);
+    let mut moved_ctx: Option<(ContextRef, Option<i64>)> = None;
 
-    // Moving context_code
-    if let Some(new_code) = call.params.get("calendar_event[context_code]") {
-        let Some(new_ctx) = ContextRef::parse(new_code)? else {
-            return Ok(call.error(ApiError::NotFound));
-        };
-        let cur_ctx = ContextRef::from_type_id(&event.context_type, event.context_id);
-        if cur_ctx != Some(new_ctx) {
-            if event.context_type == "AppointmentGroup" {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "message": "Cannot move Scheduler appointments between calendars" }),
-                )));
-            }
-            let has_children = data.child_events.get(&event.id).is_some_and(|v| !v.is_empty());
-            if event.parent_calendar_event_id.is_some()
-                || has_children
-                || event.effective_context_code.as_deref().is_some_and(|s| !s.is_empty())
-            {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "message": "Cannot move events with section-specific times between calendars" }),
-                )));
-            }
-            // Verify target context exists and authorize :create
+    // Moving context_code (runs before series dispatch in Rails)
+    if let Some(raw_cc) = call.params.value("calendar_event[context_code]") {
+        if !matches!(raw_cc, Param::Null) {
+            let new_code = raw_cc.text().unwrap_or("");
+            let Some(new_ctx) = ContextRef::parse(new_code)? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
             let new_root = match new_ctx {
                 ContextRef::Course(cid) => {
                     let Some(c) = cdb::courses_by_ids(pool, &[cid]).await?.pop() else {
@@ -1831,6 +2109,25 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
                 }
                 _ => return Err(Fallback("move event to section/AG")),
             };
+            let moving = orig_ctx != Some(new_ctx);
+            if moving {
+                if event.context_type == "AppointmentGroup" {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "message": "Cannot move Scheduler appointments between calendars" }),
+                    )));
+                }
+                let has_children = data.child_events.get(&event.id).is_some_and(|v| !v.is_empty());
+                if event.parent_calendar_event_id.is_some()
+                    || has_children
+                    || event.effective_context_code.as_deref().is_some_and(|s| !s.is_empty())
+                {
+                    return Ok(call.error(ApiError::Json(
+                        StatusCode::BAD_REQUEST,
+                        json!({ "message": "Cannot move events with section-specific times between calendars" }),
+                    )));
+                }
+            }
             let mut move_scope = GroupScope {
                 users: vec![UserId(viewer_id)],
                 ..GroupScope::default()
@@ -1856,11 +2153,56 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
             if !can_create_dest {
                 return Ok(unauthorized(&call));
             }
-            event.context_type = new_ctx.context_type().into();
-            event.context_id = new_ctx.id();
-            event.context_code = Some(new_ctx.asset_string());
-            event.root_account_id = new_root;
+            if moving {
+                event.context_type = new_ctx.context_type().into();
+                event.context_id = new_ctx.id();
+                event.context_code = Some(new_ctx.asset_string());
+                moved_ctx = Some((new_ctx, new_root));
+            }
         }
+    }
+
+    if event.context_type == "AppointmentGroup" {
+        return Err(Fallback("appointment_group event update"));
+    }
+
+    let remove_child_events = call.params.boolean("calendar_event[remove_child_events]");
+    let child_specs = parse_child_event_specs(&call.params, &req_tz)?;
+
+    // Series update branch (`update_from_series` & single-to-series conversion)
+    let param_rrule_present = call.params.has("calendar_event[rrule]");
+    let param_rrule_nonempty = call
+        .params
+        .get("calendar_event[rrule]")
+        .is_some_and(|s| !s.trim().is_empty());
+    if event.series_uuid.is_some() || param_rrule_nonempty {
+        if child_specs.as_ref().is_some_and(|v| !v.is_empty()) {
+            let converting = event.series_uuid.is_none();
+            let which = if converting {
+                "all"
+            } else {
+                call.params.get("which").unwrap_or("one")
+            };
+            if which != "one" || converting {
+                return Ok(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "recurring events cannot have child events" }),
+                )));
+            }
+            return Err(Fallback("series one child_event_data update"));
+        }
+        return update_series_event(
+            &call,
+            event,
+            viewer_id,
+            &req_tz,
+            &edited_tz,
+            param_rrule_present,
+            moved_ctx,
+            orig_ctx,
+            remove_child_events,
+        )
+        .await;
     }
 
     // Apply mutable fields
@@ -1904,9 +2246,9 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         event.time_zone_edited = Some(tz.to_string());
     }
 
-    let mut dates_changed = false;
+    let old_start = event.start_at;
+    let old_end = event.end_at;
     if let Some(v) = call.params.value("calendar_event[start_at]") {
-        dates_changed = true;
         event.start_at = match v {
             Param::Null => None,
             _ => match v.text().filter(|s| !s.is_empty()) {
@@ -1920,7 +2262,6 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         };
     }
     if let Some(v) = call.params.value("calendar_event[end_at]") {
-        dates_changed = true;
         event.end_at = match v {
             Param::Null => None,
             _ => match v.text().filter(|s| !s.is_empty()) {
@@ -1933,18 +2274,24 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
             },
         };
     }
+    let dates_changed = event.start_at != old_start || event.end_at != old_end;
     let explicit_all_day = call
         .params
         .has("calendar_event[all_day]")
         .then(|| call.params.boolean("calendar_event[all_day]"));
     let all_day_changed = explicit_all_day.is_some_and(|b| Some(b) != event.all_day);
 
-    if dates_changed || all_day_changed {
+    if dates_changed || all_day_changed || remove_child_events {
+        let eff_all_day = if all_day_changed {
+            explicit_all_day
+        } else {
+            None
+        };
         let (s, e, ad, add) = apply_date_defaults(
             event.start_at,
             event.end_at,
-            if all_day_changed { explicit_all_day } else { event.all_day },
-            dates_changed,
+            eff_all_day,
+            dates_changed || remove_child_events,
             &edited_tz,
         );
         event.start_at = s;
@@ -1958,18 +2305,54 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
     let mut val_errors = Map::new();
     if let Some(t) = event.title.as_deref() {
         if t.chars().count() > 255 {
-            val_errors.insert("title".into(), json!(["is too long (maximum is 255 characters)"]));
+            val_errors.insert(
+                "title".into(),
+                active_model_error_entry("title", "too_long", "is too long (maximum is 255 characters)"),
+            );
         }
     }
     if let Some(c) = event.comments.as_deref() {
         if c.chars().count() > 255 {
-            val_errors.insert("comments".into(), json!(["is too long (maximum is 255 characters)"]));
+            val_errors.insert(
+                "comments".into(),
+                active_model_error_entry("comments", "too_long", "is too long (maximum is 255 characters)"),
+            );
         }
     }
+    let child_sections = if let Some(ref specs) = child_specs {
+        let Some(parent_ctx) = ContextRef::from_type_id(&event.context_type, event.context_id) else {
+            return Err(Fallback("unknown parent context for child_event_data"));
+        };
+        let existing_children = data
+            .child_events
+            .get(&event.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        match validate_child_event_specs(
+            &call,
+            pool,
+            viewer_id,
+            parent_ctx,
+            existing_children,
+            specs,
+        )
+        .await?
+        {
+            Ok(map) => map,
+            Err(errs) => {
+                for (k, v) in errs {
+                    val_errors.insert(k, v);
+                }
+                HashMap::new()
+            }
+        }
+    } else {
+        HashMap::new()
+    };
     if !val_errors.is_empty() {
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
-            Value::Object(val_errors),
+            json!({ "errors": Value::Object(val_errors) }),
         )));
     }
 
@@ -1977,7 +2360,19 @@ async fn update_action(call: Call, raw_id: String, lang: Option<String>) -> Outc
         event.user_id = Some(viewer_id);
     }
     let now = call.ctx.clock.now_naive();
-    let updated = cdb::update_calendar_event_row(pool, &event, now).await?;
+    let mut updated = cdb::update_calendar_event_row(pool, &event, now).await?;
+    if let Some(ref specs) = child_specs {
+        updated = replace_child_events(
+            pool,
+            &updated,
+            viewer_id,
+            &req_tz,
+            specs,
+            &child_sections,
+            now,
+        )
+        .await?;
+    }
     cdb::sync_child_events_from_parent(pool, &updated).await?;
     if let Some(pid) = updated.parent_calendar_event_id {
         if dates_changed {
@@ -2055,6 +2450,7 @@ fn apply_mutable_non_date_fields(call: &Call, ev: &mut CalendarEventRow) {
 }
 
 /// `CalendarEventsApiController#update_from_series` & `change_to_series_event`.
+#[allow(clippy::too_many_arguments)]
 async fn update_series_event(
     call: &Call,
     mut target_event: CalendarEventRow,
@@ -2062,6 +2458,9 @@ async fn update_series_event(
     req_tz: &CalTz,
     edited_tz: &CalTz,
     param_rrule_present: bool,
+    moved_ctx: Option<(ContextRef, Option<i64>)>,
+    orig_ctx: Option<ContextRef>,
+    remove_child_events: bool,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
@@ -2169,16 +2568,16 @@ async fn update_series_event(
             )));
         }
         apply_mutable_non_date_fields(call, &mut target_event);
-        let dates_changed = param_start.is_some() || param_end.is_some();
+        let dates_changed = Some(eff_start) != target_event.start_at || Some(eff_end) != target_event.end_at;
         let all_day_changed = explicit_all_day.is_some_and(|b| Some(b) != target_event.all_day);
         target_event.start_at = Some(eff_start);
         target_event.end_at = Some(eff_end);
-        if dates_changed || all_day_changed {
+        if dates_changed || all_day_changed || remove_child_events {
             let (s, e, ad, add) = apply_date_defaults(
                 target_event.start_at,
                 target_event.end_at,
-                if all_day_changed { explicit_all_day } else { target_event.all_day },
-                dates_changed,
+                if all_day_changed { explicit_all_day } else { None },
+                dates_changed || remove_child_events,
                 edited_tz,
             );
             target_event.start_at = s;
@@ -2305,6 +2704,35 @@ async fn update_series_event(
         }
     }
 
+    // If any event in the series lives in a different context from target_event's original context,
+    // verify the viewer can update it (matching Rails' per-event grants_any_right?(:update) check).
+    let other_ctx_events: Vec<CalendarEventRow> = events
+        .iter()
+        .filter(|e| ContextRef::from_type_id(&e.context_type, e.context_id) != orig_ctx)
+        .cloned()
+        .collect();
+    if !other_ctx_events.is_empty() {
+        let (edata, mut eperm) =
+            load_render_data(call, &other_ctx_events, &[], Some(viewer_id), &[]).await?;
+        let all_ok = eperm
+            .ask(|p| {
+                other_ctx_events.iter().all(|ev| {
+                    let parent = ev
+                        .parent_calendar_event_id
+                        .and_then(|pid| edata.parent_events.get(&pid));
+                    let has_children = edata.child_events.get(&ev.id).is_some_and(|v| !v.is_empty());
+                    calendar_event_grants(p, ev, parent, has_children, Some(UserId(viewer_id)), "update", None)
+                })
+            })
+            .await?;
+        if !all_ok {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNAUTHORIZED,
+                json!({ "message": "Failed updating an event in the series, update not saved" }),
+            )));
+        }
+    }
+
     // Truncate excess events if updated RRULE produces fewer events
     if param_rrule_val.is_some() && events.len() > dtstart_list.len() {
         for excess in events.drain(dtstart_list.len()..) {
@@ -2319,23 +2747,27 @@ async fn update_series_event(
     if change_to_single_event {
         let mut single = target_event.clone();
         apply_mutable_non_date_fields(call, &mut single);
+        let dates_changed = Some(eff_start) != single.start_at || Some(eff_end) != single.end_at;
+        let all_day_changed = explicit_all_day.is_some_and(|b| Some(b) != single.all_day);
         single.start_at = Some(eff_start);
         single.end_at = Some(eff_end);
         single.series_head = Some(false);
         single.series_uuid = None;
         single.rrule = None;
-        let (s, e, ad, add) = apply_date_defaults(
-            single.start_at,
-            single.end_at,
-            explicit_all_day.or(single.all_day),
-            true,
-            edited_tz,
-        );
-        single.start_at = s;
-        single.end_at = e;
-        single.all_day = ad;
-        if ad == Some(true) {
-            single.all_day_date = add;
+        if dates_changed || all_day_changed || remove_child_events {
+            let (s, e, ad, add) = apply_date_defaults(
+                single.start_at,
+                single.end_at,
+                if all_day_changed { explicit_all_day } else { None },
+                dates_changed || remove_child_events,
+                edited_tz,
+            );
+            single.start_at = s;
+            single.end_at = e;
+            single.all_day = ad;
+            if ad == Some(true) {
+                single.all_day_date = add;
+            }
         }
         let saved = cdb::update_calendar_event_row(pool, &single, now).await?;
         for other in &events {
@@ -2350,20 +2782,31 @@ async fn update_series_event(
             let e0 = Some(dts + duration);
             if let Some(mut ev) = events.get(i).cloned() {
                 apply_mutable_non_date_fields(call, &mut ev);
+                if let Some((new_ctx, _)) = moved_ctx {
+                    ev.context_type = new_ctx.context_type().into();
+                    ev.context_id = new_ctx.id();
+                    ev.context_code = Some(new_ctx.asset_string());
+                }
                 ev.rrule = new_rrule.clone();
                 ev.series_uuid = Some(new_series_uuid.clone());
-                let (s, e, ad, add) = apply_date_defaults(
-                    s0,
-                    e0,
-                    explicit_all_day.or(ev.all_day),
-                    true,
-                    edited_tz,
-                );
-                ev.start_at = s;
-                ev.end_at = e;
-                ev.all_day = ad;
-                if ad == Some(true) {
-                    ev.all_day_date = add;
+                let dates_changed = s0 != ev.start_at || e0 != ev.end_at;
+                let all_day_changed = explicit_all_day.is_some_and(|b| Some(b) != ev.all_day);
+                ev.start_at = s0;
+                ev.end_at = e0;
+                if dates_changed || all_day_changed || remove_child_events {
+                    let (s, e, ad, add) = apply_date_defaults(
+                        s0,
+                        e0,
+                        if all_day_changed { explicit_all_day } else { None },
+                        dates_changed || remove_child_events,
+                        edited_tz,
+                    );
+                    ev.start_at = s;
+                    ev.end_at = e;
+                    ev.all_day = ad;
+                    if ad == Some(true) {
+                        ev.all_day_date = add;
+                    }
                 }
                 if ev.user_id.is_none() {
                     ev.user_id = Some(viewer_id);
@@ -2373,11 +2816,14 @@ async fn update_series_event(
             } else {
                 // Create additional event in series
                 let mut template = target_event.clone();
+                if let Some((_, new_root)) = moved_ctx {
+                    template.root_account_id = new_root;
+                }
                 apply_mutable_non_date_fields(call, &mut template);
                 let (s, e, ad, add) = apply_date_defaults(
                     s0,
                     e0,
-                    explicit_all_day.or(template.all_day),
+                    explicit_all_day,
                     true,
                     edited_tz,
                 );
