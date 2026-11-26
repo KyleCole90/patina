@@ -7,7 +7,7 @@
 mod a11y_rules;
 mod announcements;
 mod edit_page;
-mod entries;
+pub(crate) mod entries;
 mod external_feeds;
 mod pages;
 mod state;
