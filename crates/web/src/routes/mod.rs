@@ -23,6 +23,7 @@ mod groups_collab;
 mod health;
 mod inbox;
 mod jobs;
+mod k5_subject;
 mod modules;
 mod outcomes_rubrics;
 mod pages;
