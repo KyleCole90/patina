@@ -792,13 +792,17 @@ pub(crate) fn build_wiki_page_json_raw(
     h.insert("front_page".into(), json!(is_front_page));
     h.insert(
         "html_url".into(),
-        Value::String(format!(
-            "{}/{}/{}/pages/{}",
-            origin,
-            ctx.path_prefix(),
-            ctx.id(),
-            escape_url_segment(effective_url)
-        )),
+        Value::String(if page.id == 0 {
+            format!("{}/{}/{}/pages", origin, ctx.path_prefix(), ctx.id())
+        } else {
+            format!(
+                "{}/{}/{}/pages/{}",
+                origin,
+                ctx.path_prefix(),
+                ctx.id(),
+                escape_url_segment(effective_url)
+            )
+        }),
     );
     h.insert("todo_date".into(), opt_time(page.todo_date));
     h.insert("publish_at".into(), opt_time(page.publish_at));
