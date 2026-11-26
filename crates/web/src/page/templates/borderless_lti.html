@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<html dir="ltr" lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#334451">
+  <meta name="robots" content="noindex,nofollow" />
+  <title>{{ title }}</title>
+
+{%- for f in font_preloads %}
+  <link rel="preload" href="{{ f }}" as="font" type="font/woff2" crossorigin="anonymous">
+{%- endfor %}
+  <link rel="stylesheet" href="{{ fonts_css }}" media="screen" />
+  <link rel="stylesheet" href="{{ brand_css }}" media="all" />
+  <script type="text/javascript">
+    window.CANVAS_COOKIE_CONSENT_STATE = {{ pre_cookie_consent }};
+  </script>
+  <link rel="stylesheet" href="{{ common_css }}" media="all" />
+  {% for c in css_bundles %}<link rel="stylesheet" href="{{ c }}" media="screen" />{% endfor %}
+  <link rel="apple-touch-icon" href="{{ apple_touch_icon }}" />
+  <link rel="icon" type="image/x-icon" href="{{ favicon }}" />
+  {{ head_extra }}
+  <script>if (navigator.userAgent.match(/(MSIE|Trident\/)/)) location.replace('/ie-is-not-supported.html')</script>
+  <script>
+    INST = {{ inst }};
+    ENV = {{ env }};
+    BRANDABLE_CSS_HANDLEBARS_INDEX = {{ handlebars_index }}
+      REMOTES = {{ remotes }};
+  </script>
+  {% for s in head_scripts %}<script src="{{ s }}" defer="defer"></script>{% endfor %}
+  {% for s in entries %}<script src="{{ s }}" crossorigin="anonymous" defer="defer"></script>{% endfor %}
+{%- for p in preloads %}
+<link rel="preload" href="{{ p }}" as="script" type="text/javascript">
+{%- endfor %}
+{%- if bundles %}
+<script>
+//<![CDATA[
+{% for b in bundles %}({{ b.container }} || ({{ b.container }} = [])).push('{{ b.name }}');
+{% endfor %}//]]>
+</script>
+{%- endif %}
+  {{ prefetches }}
+</head>
+{{ content }}
+  <iframe src="{{ forwarding_url }}" name="post_message_forwarding" title="post_message_forwarding" id="post_message_forwarding" sandbox="allow-scripts allow-same-origin" style="display:none;"></iframe>
+
+  <script>
+    Object.assign(
+      ENV,
+      {}
+    )
+  </script>
+{%- for p in foot_preloads %}
+<link rel="preload" href="{{ p }}" as="script" type="text/javascript">
+{%- endfor %}
+{%- if foot_bundles %}
+<script>
+//<![CDATA[
+{% for b in foot_bundles %}(window.bundles || (window.bundles = [])).push('{{ b }}');
+{% endfor %}//]]>
+</script>
+{%- endif %}

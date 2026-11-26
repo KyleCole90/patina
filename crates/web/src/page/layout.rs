@@ -24,6 +24,8 @@ fn templates() -> &'static Environment<'static> {
     ENV.get_or_init(|| {
         let mut e = Environment::new();
         e.add_template("layout.html", include_str!("templates/layout.html")).expect("layout template");
+        e.add_template("borderless_lti.html", include_str!("templates/borderless_lti.html"))
+            .expect("borderless_lti template");
         e.add_template("nav_header.html", include_str!("templates/nav_header.html"))
             .expect("nav header template");
         e
@@ -180,13 +182,15 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     for (k, v) in course.iter().flat_map(|c| c.features.iter()) {
         js_env["FEATURES"][*k] = v.clone();
     }
-    if top_nav {
+    if top_nav && !page.borderless_lti {
         js_env.insert("INIT_DRAWER_LAYOUT_MUTEX".into(), json!("init-drawer-layout"));
     }
-    // load_blueprint_courses_ui, skipped when the action set the key itself
-    let blueprint = course
-        .and_then(|c| c.blueprint.as_ref())
-        .filter(|_| !js_env.get("BLUEPRINT_COURSES_DATA").is_some_and(|v| !v.is_null() && v != &json!(false)));
+    // load_blueprint_courses_ui, skipped when the action set the key itself or in borderless_lti
+    let blueprint = (!page.borderless_lti).then(|| {
+        course
+            .and_then(|c| c.blueprint.as_ref())
+            .filter(|_| !js_env.get("BLUEPRINT_COURSES_DATA").is_some_and(|v| !v.is_null() && v != &json!(false)))
+    }).flatten();
     if let Some(bp) = blueprint {
         js_env.insert("BLUEPRINT_COURSES_DATA".into(), bp.data.clone());
         if bp.is_master {
@@ -195,11 +199,15 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
             }
         }
     }
-    if let Some(c) = course {
-        js_env.insert("badge_counts".into(), json!({ "submissions": c.badge }));
+    if !page.borderless_lti {
+        if let Some(c) = course {
+            js_env.insert("badge_counts".into(), json!({ "submissions": c.badge }));
+        }
+        js_env.insert("notices".into(), flash_notices(req));
     }
-    js_env.insert("notices".into(), flash_notices(req));
-    js_env.insert("active_context_tab".into(), json!(page.active_tab));
+    if page.active_tab.is_some() || !js_env.contains_key("active_context_tab") {
+        js_env.insert("active_context_tab".into(), json!(page.active_tab));
+    }
     let mut js_env = Value::Object(js_env);
     env::stringify_ids(&mut js_env);
 
@@ -210,7 +218,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .iter()
         .copied()
         .chain((!page.no_headers).then_some("navigation_header"))
-        .chain(top_nav.then_some("top_navigation_tools"))
+        .chain((top_nav && !page.borderless_lti).then_some("top_navigation_tools"))
         .chain(blueprint.map(|bp| if bp.is_master { "blueprint_course_master" } else { "blueprint_course_child" }))
     {
         if !bundles.contains(&b) {
@@ -225,10 +233,11 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .collect();
     // `_new_nav_header` adds nav_tourpoints after the head's
     // include_js_bundles ran, so `_foot`'s second call emits it.
-    let foot_bundles: Vec<&str> = (tours && !page.no_headers && !bundles.contains(&"nav_tourpoints"))
-        .then_some("nav_tourpoints")
-        .into_iter()
-        .collect();
+    let foot_bundles: Vec<&str> =
+        (tours && !page.no_headers && !page.borderless_lti && !bundles.contains(&"nav_tourpoints"))
+            .then_some("nav_tourpoints")
+            .into_iter()
+            .collect();
     let foot_preloads: Vec<String> = foot_bundles
         .iter()
         .flat_map(|b| a.scripts_for(b))
@@ -320,8 +329,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let favicon = a
         .url_for(if req.ctx.app.test_mode { "images/favicon-yellow.ico" } else { "images/favicon.ico" })
         .ok_or(missing("favicon"))?;
+    let template_name = if page.borderless_lti { "borderless_lti.html" } else { "layout.html" };
     let html = templates()
-        .get_template("layout.html")
+        .get_template(template_name)
         .and_then(|t| {
             t.render(context! {
                 title,

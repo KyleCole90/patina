@@ -145,6 +145,9 @@ pub struct Page {
     /// K-5 subject course subpage header: replaces `#breadcrumbs` with
     /// `#back_to_subject` and `.k5-heading-course-name`.
     pub k5_subject_header: Option<(i64, String)>,
+    /// `layout: "borderless_lti"`: renders `layouts/borderless_lti.html.erb`
+    /// (`_head`, `yield`, `_foot` — no `<body>` or `#application` chrome).
+    pub borderless_lti: bool,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't
