@@ -48,6 +48,10 @@ pub struct Shell {
     pub has_groups: bool,
     /// `Account#open_registration?`: `settings[:open_registration] && canvas_authentication?`.
     pub open_registration: bool,
+    /// `ApplicationHelper#help_link_name`.
+    pub help_link_name: String,
+    /// `ApplicationHelper#help_link_icon`, one of [`HELP_ICONS`].
+    pub help_link_icon: &'static str,
     /// Every active LTI tool; [`super::context`] reads their tabs.
     pub tools: Vec<canvas_db::nav_tabs::NavTool>,
     /// `k5_user?` and `use_classic_font?` (`K5::UserService`). Only
@@ -150,6 +154,9 @@ const UNPORTED_PARAMS: &[&str] = &[
     "no_avatar_fallback", "previewing_from_themeeditor", "editing_brand_config", "embed",
 ];
 
+/// The icons `_new_nav_header` renders from `shared/svg` partials.
+pub const HELP_ICONS: &[&str] = &["help", "information", "folder", "cog", "lifepreserver"];
+
 impl Shell {
     /// Refuses K-5 users: their layout differs from the classic one.
     pub async fn load(req: &Req) -> Result<Shell, Fallback> {
@@ -217,12 +224,26 @@ impl Shell {
         }
         for key in [
             "dashboard_url", "horizon_account_ids",
-            "help_link_name", "help_link_icon", "kill_joy", "avatars",
+            "kill_joy", "avatars",
         ] {
             if root_settings.truthy(key) {
                 return Err(Fallback("root account setting"));
             }
         }
+        // `help_link_name` / `help_link_icon`: a setting or the default; the
+        // nav header renders a partial for these icons, `svg_icon` otherwise
+        let help_link_name = match root_settings.get("help_link_name") {
+            None => "Help".to_string(),
+            Some(v) => v.as_str().ok_or(Fallback("root account setting"))?.to_string(),
+        };
+        let help_link_icon = match root_settings.get("help_link_icon") {
+            None => "help",
+            Some(v) => HELP_ICONS
+                .iter()
+                .copied()
+                .find(|&i| v.as_str() == Some(i))
+                .ok_or(Fallback("root account setting"))?,
+        };
         let open_registration = root_settings.truthy("open_registration")
             && canvas_db::nav_tabs::has_canvas_auth_provider(pool, root.id).await?;
         if accounts::any_brand_config(pool).await? {
@@ -349,6 +370,8 @@ impl Shell {
             can_see_dyslexic,
             has_groups,
             open_registration,
+            help_link_name,
+            help_link_icon,
             tools,
             k5_user: false,
             k5_classic_font: false,

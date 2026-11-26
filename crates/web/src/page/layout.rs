@@ -39,7 +39,7 @@ macro_rules! svg {
 }
 
 /// The nav icons, verbatim from `app/views/shared/svg`.
-fn svgs() -> Tpl {
+fn svgs(help_icon: &str) -> Tpl {
     context! {
         accounts => svg!("_svg_icon_accounts_new_styles.svg"),
         dashboard => svg!("_svg_icon_dashboard.svg"),
@@ -48,7 +48,13 @@ fn svgs() -> Tpl {
         groups => svg!("_svg_icon_groups_new_styles.svg"),
         calendar => svg!("_svg_icon_calendar_new_styles.svg"),
         inbox => svg!("_svg_icon_inbox.svg"),
-        help => svg!("_svg_icon_help.svg"),
+        help => match help_icon {
+            "information" => svg!("_svg_icon_information.svg"),
+            "folder" => svg!("_svg_icon_folder.svg"),
+            "cog" => svg!("_svg_icon_cog.svg"),
+            "lifepreserver" => svg!("_svg_icon_lifepreserver.svg"),
+            _ => svg!("_svg_icon_help.svg"),
+        },
         navtoggle => svg!("_svg_icon_navtoggle.svg"),
     }
 }
@@ -370,7 +376,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                     calendar => path.starts_with("/calendar"),
                     conversations => path.starts_with("/conversations"),
                 },
-                svg => svgs(),
+                svg => svgs(shell.help_link_icon),
+                help_link_name => Tpl::from_safe_string(super::nav::esc(&shell.help_link_name)),
             })
         })
         .map_err(|e| {

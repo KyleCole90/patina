@@ -23,6 +23,9 @@ root.enable_feature!(:a11y_checker_ga1)
 root.enable_canvas_authentication
 root.settings[:open_registration] = true
 root.settings[:enable_profiles] = true
+# help link: a custom name that needs escaping and a non-default icon
+root.settings[:help_link_name] = %(Get <Help> & "more" / 'now')
+root.settings[:help_link_icon] = "cog"
 root.save!
 
 sub1 = root.sub_accounts.create!(name: "College of Science")

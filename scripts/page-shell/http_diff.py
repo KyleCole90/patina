@@ -119,6 +119,8 @@ CASES = [
     ("crumbs", "sub-account depth 3", f"/accounts/{setup['sub3']}/outcomes", {"pseudonym": setup["admin_p"]}, "html", True),
     ("crumbs", "sub-account depth 4 ellipsis", f"/accounts/{setup['sub4']}/outcomes", {"pseudonym": setup["admin_p"]}, "html", True),
     ("crumbs", "sub-account admin (no root read)", f"/accounts/{setup['sub1']}/outcomes", {"pseudonym": setup["sub_admin_p"]}, "html", True),
+    ("help", "custom help link, account settings", f"/accounts/{setup['root']}/settings", {"pseudonym": setup["admin_p"]}, "html", True),
+    ("help", "custom help link, student course", f"/courses/{setup['course_default']}/pages", {"pseudonym": setup["student_groups_p"]}, "html", True),
     ("masq", "admin as_user_id student", f"/api/v1/release_notes/unread_count?as_user_id={setup['student_groups_id']}", {"token": setup["admin_token"], "accept": "application/json"}, "json", True),
     ("masq", "student as_user_id teacher (refused 401)", f"/api/v1/release_notes/unread_count?as_user_id={setup['teacher_id']}", {"token": setup["student_token"], "accept": "application/json"}, "json", True),
     ("masq", "admin as_user_id fake_student", f"/api/v1/release_notes/unread_count?as_user_id={setup['fake_student_id']}", {"token": setup["admin_token"], "accept": "application/json"}, "json", True),
