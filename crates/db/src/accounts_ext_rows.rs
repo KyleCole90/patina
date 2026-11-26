@@ -1265,9 +1265,7 @@ pub async fn account_settings_admins(
          INNER JOIN public.users u ON u.id = au.user_id \
          INNER JOIN public.roles r ON r.id = au.role_id \
          WHERE au.account_id = $1 \
-           AND au.workflow_state = 'active' \
-           AND u.workflow_state <> 'deleted' \
-           AND r.workflow_state = 'active'",
+           AND au.workflow_state = 'active'",
     )
     .bind(account_id)
     .fetch_all(pool)

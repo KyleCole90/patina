@@ -255,11 +255,8 @@ fn format_tiny_time(hms: &str) -> String {
         0 => 12,
         n => n,
     };
-    if m == 0 {
-        format!("{h12}{ampm}")
-    } else {
-        format!("{h12}:{m:02}{ampm}")
-    }
+    // en `time.formats.tiny` is "%l:%M%P"
+    format!("{h12:>2}:{m:02}{ampm}")
 }
 
 fn render_checkbox(
@@ -279,12 +276,12 @@ fn render_checkbox(
     }
     let _ = write!(
         out,
-        r#"<input type="checkbox" value="1"{}{} name="{}" id="{}"{} />"#,
+        r#"<input{} type="checkbox" value="1"{}{} name="{}" id="{}" />"#,
+        extra_attrs,
         if checked { r#" checked="checked""# } else { "" },
         if disabled { r#" disabled="disabled""# } else { "" },
         html_esc(name),
         html_esc(id),
-        extra_attrs,
     );
 }
 
@@ -444,9 +441,6 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     if extras.has_nav_links {
         return Err(Fallback("accounts#settings nav_menu_links"));
     }
-    if yget(acct_settings, "custom_help_links").is_some_and(|v| !matches!(v, Yaml::Nil)) {
-        return Err(Fallback("accounts#settings custom_help_links"));
-    }
     if ybool(yget(acct_settings, "enable_turnitin"), false) {
         return Err(Fallback("accounts#settings enable_turnitin"));
     }
@@ -601,17 +595,16 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         .enumerate()
         .map(|(i, r)| (r.id, i))
         .collect();
-    admin_rows.sort_by(|a, b| {
-        let oa = role_order.get(&a.role_id).copied().unwrap_or(usize::MAX);
-        let ob = role_order.get(&b.role_id).copied().unwrap_or(usize::MAX);
-        oa.cmp(&ob).then_with(|| {
-            a.sortable_name
-                .as_deref()
-                .unwrap_or("")
-                .to_ascii_lowercase()
-                .cmp(&b.sortable_name.as_deref().unwrap_or("").to_ascii_lowercase())
-        })
-    });
+    // [role position, Canvas::ICU.collation_key(sortable_name)]
+    let keys: Vec<String> = admin_rows.iter().map(|a| a.sortable_name.clone().unwrap_or_default()).collect();
+    let mut icu_rank = vec![0usize; keys.len()];
+    for (rank, i) in canvas_db::courses_rows::icu_sort_order(pool, &keys).await?.into_iter().enumerate() {
+        icu_rank[i] = rank;
+    }
+    let mut order: Vec<usize> = (0..admin_rows.len()).collect();
+    order.sort_by_key(|&i| (role_order.get(&admin_rows[i].role_id).copied().unwrap_or(usize::MAX), icu_rank[i]));
+    let mut slots: Vec<Option<edb::AccountSettingsAdminRow>> = admin_rows.drain(..).map(Some).collect();
+    let admin_rows: Vec<edb::AccountSettingsAdminRow> = order.into_iter().filter_map(|i| slots[i].take()).collect();
     // Non-root or custom-role account_user subset checks can be complex; for standard
     // AccountAdmin / same-role admins where user has `manage_account_memberships`, allow.
     let can_manage_memberships = ctx.can("manage_account_memberships");
@@ -811,7 +804,8 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         let help_icon = ystr(yget(acct_settings, "help_link_icon")).unwrap_or("help");
         env.insert("help_link_name".into(), json!(help_name));
         env.insert("help_link_icon".into(), json!(help_icon));
-        env.insert("CUSTOM_HELP_LINKS".into(), Value::Array(default_links.clone()));
+        let custom = crate::routes::chrome::account_help_links(account.settings.as_deref(), ada_chatbot_ff, show_feedback)?;
+        env.insert("CUSTOM_HELP_LINKS".into(), Value::Array(custom.into_iter().map(Value::Object).collect()));
         env.insert("DEFAULT_HELP_LINKS".into(), Value::Array(default_links));
     }
 
@@ -936,14 +930,21 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     // ---- Tab 1: Settings form ----
     let mut csrf_pad = [0u8; canvas_core::csrf::TOKEN_LEN];
     let _ = getrandom::fill(&mut csrf_pad);
-    let csrf_tok = html_esc(&canvas_core::csrf::mask(&req.ctx.csrf.token, csrf_pad));
+    let csrf_input = if req.ctx.csrf.protect {
+        format!(
+            "<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
+            html_esc(&canvas_core::csrf::mask(&req.ctx.csrf.token, csrf_pad))
+        )
+    } else {
+        String::new()
+    };
     if can_manage_settings {
         let acct_name = account.name.as_deref().unwrap_or("");
         let _ = write!(
             out,
-            r#"  <div tabindex="0" id="tab-settings-mount">
+            r#"  <div  tabindex="0" id="tab-settings-mount">
     <h2 class="screenreader-only">Account Settings</h2>
-    <form novalidate="novalidate" id="account_settings" class="account_settings" action="{base_url}/accounts/{account_id}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" /><input type="hidden" name="authenticity_token" value="{csrf_tok}" autocomplete="off" />
+    <form novalidate="novalidate" id="account_settings" class="account_settings" action="{base_url}/accounts/{account_id}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}
       <fieldset>
         <legend>Account Settings</legend>
         <table class="formtable narrow">
@@ -994,10 +995,15 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                 html_esc(label)
             );
         }
+        if out.ends_with('\n') {
+            out.pop();
+        }
         out.push_str(
             r#"</select>
               <i style="display: none;" class="locale-warning icon-warning" data-tooltip='{"tooltipClass":"popover", "position":"right"}'
-                 data-html-tooltip-title="<div class='popover-title'>Crowdsourced Language</div><div class='popover-content'><p>The language you have selected was translated via crowdsourcing. Instructure has not reviewed or verified the accuracy of the translation, and accepts no responsibility for your use of this language setting. Please use at your own discretion.</p></div>">
+                 data-html-tooltip-title="<div class='popover-title'>Crowdsourced Language</div><div class='popover-content'><p>
+    The language you have selected was translated via crowdsourcing.
+    Instructure has not reviewed or verified the accuracy of the translation, and accepts no responsibility for your use of this language setting. Please use at your own discretion.</p></div>">
               </i>
               <p class="aside">This will override any browser/OS language settings. Preferred languages can still be set at the course/user level.</p>
             </td>
@@ -1047,9 +1053,14 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                 html_esc(&format_tiny_time(ts))
             );
         }
+        if out.ends_with('\n') {
+            out.pop();
+        }
         out.push_str(
             r#"</select>
-              <p class="aside">This influences the user interface for setting due dates. It does not change the time due for any existing assignments.</p>
+                        <p class="aside">
+                          This influences the user interface for setting due dates. It does not change the time due for any existing assignments.
+                        </p>
             </td>
           </tr>
 "#,
@@ -1120,7 +1131,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             }
 
             // Self-enrollment
-            let self_enr = ystr(yget(acct_settings, "self_enrollment")).unwrap_or("");
+            let self_enr = ystr(yget(acct_settings, "self_enrollment"));
             out.push_str(
                 r#"          <tr>
             <td><label for="account_settings_self_enrollment">Allow Self-Enrollment:</label></td>
@@ -1133,27 +1144,30 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                 ("manually_created", "For Manually-Created Courses"),
                 ("any", "For Any Courses"),
             ] {
-                let sel = if self_enr == val { r#" selected="selected""# } else { "" };
+                let sel = if self_enr == Some(val) { r#" selected="selected""# } else { "" };
                 let _ = writeln!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
             }
             out.push_str("</select>\n            </td>\n          </tr>\n");
 
             // Trusted referers
-            let tr = ystr(yget(acct_settings, "trusted_referers")).unwrap_or("");
+            // text_field with `value: nil` omits the attribute
+            let tr = ystr(yget(acct_settings, "trusted_referers"))
+                .map(|v| format!(r#"value="{}" "#, html_esc(v)))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
                 r#"          <tr>
             <td><label for="account_settings_trusted_referers">Trusted HTTP Referers:</label></td>
             <td>
-              <input value="{}" class="same-width-as-select" placeholder="https://example.edu" type="text" name="account[settings][trusted_referers]" id="account_settings_trusted_referers" />
+              <input {}class="same-width-as-select" placeholder="https://example.edu" type="text" name="account[settings][trusted_referers]" id="account_settings_trusted_referers" />
               <p class="aside">This is a comma separated list of URL&#39;s to trust.  Trusting any URL&#39;s in this list will bypass the CSRF token when logging in to Canvas.</p>
             </td>
           </tr>"#,
-                html_esc(tr)
+                tr
             );
 
             // Default Dashboard View
-            let dash_view = ystr(yget(acct_settings, "default_dashboard_view")).unwrap_or("cards");
+            let dash_view = ystr(yget(acct_settings, "default_dashboard_view"));
             out.push_str(
                 r#"          <tr>
             <td><label for="account_settings_default_dashboard_view">Default View for Dashboard:</label></td>
@@ -1166,7 +1180,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                 ("activity", "Recent Activity"),
                 ("planner", "List View"),
             ] {
-                let sel = if dash_view == val { r#" selected="selected""# } else { "" };
+                let sel = if dash_view == Some(val) { r#" selected="selected""# } else { "" };
                 let _ = writeln!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
             }
             out.push_str("</select>\n              <p class=\"aside\">");
@@ -1372,7 +1386,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         if primary_settings_root {
             for &(key, default, label) in &[
                 ("allow_additional_email_at_registration", false, "Allow users to submit an additional email at registration."),
-                ("show_sections_in_course_tray", false, "Show Sections in Course Tray."),
+                ("show_sections_in_course_tray", true, "Show Sections in Course Tray."),
                 ("limit_personal_access_tokens", false, "Limit personal access token creation to Admins."),
                 ("restrict_personal_access_tokens_from_students", false, "Restrict students and observers from creating personal access tokens."),
             ] {
@@ -1428,10 +1442,10 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                 let _ = write!(
                     out,
                     r#" <label for="account_settings_enable_name_pronunciation">Enable name pronunciation</label>
-          <div id="name_pronunciation_options"{}>
+          <div id="name_pronunciation_options" {}>
             <div style="font-size: 0.8em;">Limit name pronunciation editing by base role</div>
 "#,
-                    if en_pron { "" } else { r#" style="display: none;""# }
+                    if en_pron { "" } else { "style='display:none;'" }
                 );
                 for &(key, label) in &[
                     ("allow_name_pronunciation_edit_for_admins", "Admin"),
@@ -1459,9 +1473,9 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             let _ = write!(
                 out,
                 r#" <label for="account_settings_can_add_pronouns">Enable Personal Pronouns</label>
-        <div id="personal_pronouns_options"{}>
+        <div id="personal_pronouns_options" {}>
           <div id="change_personal_pronouns">"#,
-                if can_add_pron { "" } else { r#" style="display: none;""# }
+                if can_add_pron { "" } else { "style='display:none;'" }
             );
             render_checkbox(
                 &mut out,
@@ -1502,9 +1516,9 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             let _ = write!(
                 out,
                 r#" <label for="account_settings_users_can_edit_profile">Users can edit their profile</label>
-          <div id="edit_profile_options"{}>
+          <div id="edit_profile_options" {}>
 "#,
-                if edit_prof { "" } else { r#" style="display: none;""# }
+                if edit_prof { "" } else { "style='display:none;'" }
             );
             for &(key, label) in &[
                 ("users_can_edit_title", "Users can edit their title"),
@@ -1517,7 +1531,8 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                 render_checkbox(&mut out, &name, &id, ybool(yget(acct_settings, key), true), false, "");
                 let _ = writeln!(out, r#" <label for="{id}">{}</label></div>"#, html_esc(label));
             }
-            out.push_str("          </div>\n        </div>\n      </fieldset>\n");
+            // Rails' template leaves the outer users_can_edit_profile <div> unclosed
+            out.push_str("          </div>\n      </fieldset>\n");
         }
 
         // Content Privacy & Acceptable Use Policy (root && manage_site_settings)
@@ -1646,7 +1661,12 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
           <div id="k5_account_warning_message" class="account_settings__k5-help-text">
             <i class='icon-warning-borderless'></i>
             <div class="account_settings__k5-help-text-container">
-              <p>This setting significantly changes the Canvas experience for students and teachers.</p>
+              <p>
+                    This setting significantly changes the Canvas experience for students and teachers.
+                  </p>
+                  <p>
+                    To learn more about Canvas for Elementary, please refer to <a href="https://community.instructure.com/en/kb/articles/663780-what-is-canvas-for-elementary" target="_blank">our documentation</a>.
+                  </p>
               <div>
                 <span class="screenreader-only">Canvas for Elementary Font Selection</span>
                 <input id="k5_font_disabled_radio" type="radio" value="false"{}{} name="account[settings][use_classic_font_in_k5][value]" />
@@ -1681,11 +1701,17 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         let _ = writeln!(
             out,
             r#" <label for="account_settings_allow_assign_to_differentiation_tags_value">Differentiation Tags</label>
-          <div id="differentiation_tags_account_settings_warning_message" class="account_settings__diff-tags-help-text" data-diff-tags-originally-enabled="{}" style="display: none;">
+          <div id="differentiation_tags_account_settings_warning_message" class="account_settings__diff-tags-help-text" data-diff-tags-originally-enabled="{}" style='display:none;'>
             <i class='icon-warning-borderless'></i>
-            <div class="account_settings__diff-tags-help-text-container"><p>Disabling tags will block users who have used tags to assign content from being able to modify that content.</p></div>
+            <div class="account_settings__diff-tags-help-text-container">
+                    <p>
+                      Disabling tags will block users who have used tags to assign content from being able to modify that content (assignments, modules, etc) until the differentiation tags have been converted to be assigned to individual students or assigning via tag has been removed from that content. For more details, please refer to <a href="https://community.canvaslms.com/t5/Differentiation-Tags/Differentiation-Tags-FAQ/ta-p/639336#toc-hId-278849060" target="_blank">our documentation</a>.
+                    </p>
+                  </div>
           </div>
-          <div id="differentiation_tags_account_settings_description_message" class="account_settings__help-text">Differentiation Tags allow instructors to organize students by tags for a more personalized learning experience.</div>"#,
+          <div id="differentiation_tags_account_settings_description_message" class="account_settings__help-text">
+                  Differentiation Tags allow instructors to organize students by tags for a more personalized learning experience.
+                </div>"#,
             diff_tags.value
         );
         if !diff_disabled {
@@ -1921,7 +1947,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             false,
             "",
         );
-        out.push_str(r#" <label for="account_services_avatars">Avatars </label></div>"#);
+        out.push_str(r#" <label for="account_services_avatars">User Avatars </label></div>"#);
         out.push('\n');
         if primary_settings_root {
             out.push_str(r#"        <div id="account_settings_gravatar_checkbox"><input type="hidden" name="account[settings][enable_gravatar]" id="hidden_account_settings_enable_gravatar" value="0" autocomplete="off" />"#);
@@ -2156,7 +2182,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
 
         // Similarity Detection Platform
         let pledge = extras.turnitin_pledge.as_deref().unwrap_or("");
-        let orig = extras.turnitin_originality.as_deref().unwrap_or("");
+        let orig = extras.turnitin_originality.as_deref();
         let _ = write!(
             out,
             r#"      <fieldset id="turnitin_settings">
@@ -2165,8 +2191,11 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
           <tr>
             <td><label for="account_turnitin_pledge">Similarity Pledge:</label></td>
             <td>
-              <span style="font-size: 0.9em;">students must check a box acknowledging that they agree with this pledge</span>
-              <textarea style="width: 90%; height: 50px;" name="account[turnitin_pledge]" id="account_turnitin_pledge">{}</textarea>
+              <span style="font-size: 0.9em;">
+                    students must check a box acknowledging that they agree with this pledge
+                  </span>
+                  <textarea style="width: 90%; height: 50px;" name="account[turnitin_pledge]" id="account_turnitin_pledge">
+{}</textarea>
             </td>
           </tr>
           <tr>
@@ -2177,7 +2206,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             html_esc(pledge)
         );
         if !is_root {
-            let sel = if orig.is_empty() { r#" selected="selected""# } else { "" };
+            let sel = if orig == Some("") { r#" selected="selected""# } else { "" };
             let _ = writeln!(out, r#"<option{sel} value="">Use parent account setting</option>"#);
         }
         for &(val, lbl) in &[
@@ -2186,7 +2215,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             ("after_due_date", "After the Due Date"),
             ("never", "Never"),
         ] {
-            let sel = if orig == val { r#" selected="selected""# } else { "" };
+            let sel = if orig == Some(val) { r#" selected="selected""# } else { "" };
             let _ = writeln!(out, r#"<option{sel} value="{val}">{lbl}</option>"#);
         }
         out.push_str("              </select>\n            </td>\n          </tr>\n        </table>\n      </fieldset>\n");
@@ -2212,11 +2241,22 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                 "",
             );
             out.push_str(
-                r#" <label for="account_services_google_docs_previews">Google Docs Previews </label></div>
-        <div style="display:none;">
-          <div class="service_help_dialog" title="About Google Docs Previews" id="google_docs_previews_help_dialog">
-            <p>Google Docs Previews allow users to view documents from within Canvas.</p>
-          </div>
+                r#" <label for="account_services_google_docs_previews">Google Docs Preview </label></div>
+            <div style="display:none;">
+              <!-- put all of the helpful dialogs describing what each service does in here
+                   the magic is in giving it an id of "<name_of_service>_help_dialog" and class="service_help_dialog" -->
+              <div class="service_help_dialog" title="About Google Docs Previews" id="google_docs_previews_help_dialog">
+                <p>Google Docs Previews allow users to view documents from
+within Canvas, rather than having to download them and
+open the corresponding program (e.g. Word or Excel).</p>
+
+<p>Google Docs Previews can also render file types
+not supported by the Canvas document previewer.</p>
+
+<p>By using this service you
+acknowledge that you have read and agreed to the
+<a href="https://www.google.com/drive/terms-of-service">Google Docs Viewer Terms of Service</a>.</p>
+              </div>
         </div>
       </fieldset>
       <div id="service_mount"></div>
@@ -2374,70 +2414,64 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         .unwrap_or_default();
         let _ = writeln!(
             out,
-            r#"  <div tabindex="0" id="tab-notifications-mount" data-values="{}"></div>"#,
+            r#"    <div  tabindex="0" id="tab-notifications-mount" data-values="{}"></div>"#,
             html_esc(&notif_vals)
         );
     }
 
     // ---- Tab 5: Admins ----
     out.push_str("  <div tabindex=\"0\" id=\"tab-users-mount\">\n    <h2>Account Admins</h2>\n    <ul class=\"admins_list user_list list admins\">\n");
-    for au in &admin_rows {
-        let uname = au.user_name.as_deref().unwrap_or("");
-        let rtype = if au.role_name == "AccountAdmin" {
-            "Account Admin"
-        } else {
-            au.role_name.as_str()
+    // accounts/_account_user partial, rendered for each admin and then blank
+    let account_user_li = |out: &mut String, au: Option<&edb::AccountSettingsAdminRow>, removable: bool| {
+        let (li_id, style, uid, uname, rtype, email, au_id) = match au {
+            Some(au) => (
+                au.id.to_string(),
+                "",
+                au.user_id.to_string(),
+                html_esc(au.user_name.as_deref().unwrap_or("")),
+                html_esc(if au.role_name == "AccountAdmin" { "Account Admin" } else { au.role_name.as_str() }),
+                html_esc(au.email.as_deref().unwrap_or("")),
+                au.id.to_string(),
+            ),
+            None => (
+                "blank".to_string(),
+                // `' style="display: none;"'` goes through ERB escaping in Rails
+                " style=&quot;display: none;&quot;",
+                "%7B%7B%20user_id%20%7D%7D".to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "%7B%7B%20id%20%7D%7D".to_string(),
+            ),
         };
-        let email = au.email.as_deref().unwrap_or("");
+        let base = html_esc(&base_url);
         let _ = write!(
             out,
-            r#"      <li class="user" id="enrollment_{id}">
-        <a href="{base_url}/users/{uid}" class="user_name name">{uname}</a>
-        <span class="membership_type">{rtype}</span>
-        <span class="email">{email}</span>"#,
-            id = au.id,
-            base_url = html_esc(&base_url),
-            uid = au.user_id,
-            uname = html_esc(uname),
-            rtype = html_esc(rtype),
-            email = html_esc(email),
+            "\n<li class=\"user\" id=\"enrollment_{li_id}\"{style}>\n  <a href=\"{base}/users/{uid}\" class=\"user_name name\">{uname}</a>\n  <span class=\"membership_type\">{rtype}</span>\n  <span class=\"email\">{email}</span>\n"
         );
-        if can_manage_memberships {
+        if removable {
             let _ = write!(
                 out,
-                r#"
-        <button data-href="{base_url}/accounts/{account_id}/account_users/{id}" class="remove_account_user_link">
-          <i aria-hidden="true" class="icon-end standalone-icon"></i>
-          <span class="screenreader-only">Remove {uname} as an admin</span>
-        </button>"#,
-                id = au.id,
-                base_url = html_esc(&base_url),
-                uname = html_esc(uname),
+                "    <button data-href=\"{base}/accounts/{account_id}/account_users/{au_id}\" class=\"remove_account_user_link\">\n      <i aria-hidden=\"true\" class=\"icon-end standalone-icon\"></i>\n      <span class=\"screenreader-only\">\n        Remove {uname} as an admin\n      </span>\n    </button>\n"
             );
         }
-        out.push_str("\n      </li>\n");
+        out.push_str("</li>\n");
+    };
+    out.push_str("      ");
+    for au in &admin_rows {
+        account_user_li(&mut out, Some(au), can_manage_memberships);
     }
     if !available_roles_for_add.is_empty() {
-        let _ = writeln!(
-            out,
-            r#"      <li class="user" id="enrollment_blank" style="display: none;">
-        <a href="{base_url}/users/%7B%7B%20user_id%20%7D%7D" class="user_name name"></a>
-        <span class="membership_type"></span>
-        <span class="email"></span>
-        <button data-href="{base_url}/accounts/{account_id}/account_users/%7B%7B%20id%20%7D%7D" class="remove_account_user_link">
-          <i aria-hidden="true" class="icon-end standalone-icon"></i>
-          <span class="screenreader-only">Remove  as an admin</span>
-        </button>
-      </li>"#,
-            base_url = html_esc(&base_url),
-        );
+        out.push_str("\n        ");
+        account_user_li(&mut out, None, true);
     }
+    out.push('\n');
     out.push_str("    </ul>\n");
     if !available_roles_for_add.is_empty() {
         let _ = write!(
             out,
             r#"    <button type="button" class="add_users_link Button Button--primary"><i class="icon-plus"></i> Account Admins</button>
-    <form id="enroll_users_form" style="display: none;" action="{base_url}/accounts/{account_id}/account_users" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="authenticity_token" value="{csrf_tok}" autocomplete="off" />
+    <form id="enroll_users_form" style="display: none;" action="{base_url}/accounts/{account_id}/account_users" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
       <h2>Add Account Admins</h2>
       <div style="margin-top: 5px;">
         <div>
@@ -2462,7 +2496,8 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
           <a id="user_lists_path" style="display:none;" href="/accounts/{account_id}/user_lists.json"></a>
           <div id="user_list_textarea_container" style="z-index: 2;">
             <input type="hidden" name="enrollment_type" value="StudentEnrollment" />
-            <label for="user_list">Copy and paste a list of email addresses to add users.
+            <label for="user_list">
+        Copy and paste a list of email addresses to add users.
               <textarea name="user_list" class="user_list" id="user_list"></textarea>
               Sample format: &quot;Example Student&quot; &lt;student@example.com&gt;, &quot;Lastname, Firstname&quot; &lt;firstlast@example.com&gt;, justAnEmailAddress@example.com
             </label>
@@ -2494,111 +2529,154 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     if can_manage_alerts {
         let _ = write!(
             out,
-            r#"    <button id="add_announcement_button" class="Button Button--primary element_toggler add_notification_toggle_focus" title="Add New Announcement" aria-label="Add New Announcement"><i class="icon-plus"></i> New Announcement</button>
-    <form id="add_notification_form" class="hidden_form" role="region" action="{base_url}/accounts/{account_id}/account_notifications" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="authenticity_token" value="{csrf_tok}" autocomplete="off" />
-      <div class="grid-row">
-        <div class="col-xs-12 col-lg-6">
-          <div class="ic-Form-control">
-            <label for="account_notification_subject" class="ic-Label">Title</label>
-            <input class="ic-Input" id="account_notification_subject" type="text" name="account_notification[subject]" />
-          </div>
-        </div>
-        <div class="col-xs-12 col-lg-6">
-          <div class="ic-Form-control">
-            <label for="account_notification_icon" class="ic-Label">Announcement type</label>
-            <select id="account_notification_icon" class="ic-Input" name="account_notification[icon]">
-              <option class="information" value="information">information</option>
-              <option class="error" value="error">error</option>
-              <option class="warning" value="warning">warning</option>
-              <option class="question" value="question">question</option>
-              <option class="calendar" value="calendar">calendar</option>
-            </select>
-          </div>
-        </div>
-      </div>
-      <div class="ic-Form-control">
-        <label class="ic-Label">Message</label>
-        <textarea id="account_notification_message" class="alert_message" name="account_notification[message]"></textarea>
-      </div>
-      <div class="ic-Form-control">
-        <div class="ic-Label">Show to (If none are selected, everyone in this account will see it.)</div>
+            r#"      <button id="add_announcement_button" class="Button Button--primary element_toggler add_notification_toggle_focus" title="Add New Announcement" aria-label="Add New Announcement">
+        <i class="icon-plus"></i> New Announcement
+      </button>
+      <form id="add_notification_form" class="hidden_form" role="region" action="{base_url}/accounts/{account_id}/account_notifications" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
+
         <div class="grid-row">
-          <div class="col-xs-12 col-lg-4">
-            <i id="course-roles-label">Course roles</i>
-            <div class="ic-Checkbox-group" role="group" aria-labelledby="course-roles-label">
+
+          <div class="col-xs-12 col-lg-6">
+            <div class="ic-Form-control">
+              <label for="account_notification_subject" class="ic-Label">
+                Title
+              </label>
+              <input class="ic-Input" id="account_notification_subject" type="text" name="account_notification[subject]" />
+            </div>
+          </div>
+
+          <div class="col-xs-12 col-lg-6">
+            <div class="ic-Form-control">
+              <label for="account_notification_icon" class="ic-Label">
+                Announcement type
+              </label>
+              <select
+                id="account_notification_icon"
+                class="ic-Input"
+                name="account_notification[icon]"
+              >
+                <option class="information" value="information">information</option>
+<option class="error" value="error">error</option>
+<option class="warning" value="warning">warning</option>
+<option class="question" value="question">question</option>
+<option class="calendar" value="calendar">calendar</option>
+              </select>
+            </div>
+          </div>
+
+        </div>
+
+        <div class="ic-Form-control">
+          <label class="ic-Label">Message</label>
+          <textarea id="account_notification_message" class="alert_message" name="account_notification[message]">
+</textarea>
+        </div>
+
+
+        <div class="ic-Form-control">
+          <div class="ic-Label">
+            Show to
+            {roles_message}
+          </div>
+          <div class="grid-row">
+            <div class="col-xs-12 col-lg-4">
+              <i id="course-roles-label">Course roles</i>
+              <div class="ic-Checkbox-group" role="group" aria-labelledby="course-roles-label">
 "#,
             base_url = html_esc(&base_url),
+            roles_message = if is_root {
+                "(If none are selected, show to everyone in the entire account)"
+            } else {
+                "(If none are selected, show to everyone in the entire sub-account)"
+            },
         );
-        for r in &course_roles {
-            let lbl = role_label(r);
+        let role_item = |out: &mut String, id: &str, lbl: &str, sr: &str| {
             let _ = writeln!(
                 out,
-                r#"              <div class="ic-Form-control ic-Form-control--checkbox"><input type="checkbox" name="account_notification_roles[]" id="account_notification_role_{id}_cbx" value="{id}" class="account_notification_role_cbx" /><label class="ic-Label" for="account_notification_role_{id}_cbx">{lbl}<span class="screenreader-only">Send this announcement to users with the course role of {lbl}</span></label></div>"#,
-                id = r.id,
-                lbl = html_esc(&lbl)
+                r#"                  <div class="ic-Form-control ic-Form-control--checkbox">
+                    <input type="checkbox" name="account_notification_roles[]" id="account_notification_role_{id}_cbx" value="{id}" class="account_notification_role_cbx" />
+                    <label class="ic-Label" for="account_notification_role_{id}_cbx">
+                      {lbl}
+                      <span class="screenreader-only">
+                        {sr}
+                      </span>
+                    </label>
+                  </div>"#
             );
+        };
+        for r in &course_roles {
+            let lbl = html_esc(&role_label(r));
+            let sr = format!("Send this announcement to users with the course role of {lbl}");
+            role_item(&mut out, &r.id.to_string(), &lbl, &sr);
         }
         if is_root {
-            out.push_str(
-                r#"              <div class="ic-Form-control ic-Form-control--checkbox"><input type="checkbox" name="account_notification_roles[]" id="account_notification_role_NilEnrollment_cbx" value="NilEnrollment" class="account_notification_role_cbx" /><label class="ic-Label" for="account_notification_role_NilEnrollment_cbx">Unenrolled users<span class="screenreader-only">Send this announcement to unenrolled users</span></label></div>
-"#,
-            );
+            role_item(&mut out, "NilEnrollment", "Unenrolled users", "Send this announcement to unenrolled users");
         }
         out.push_str(
-            r#"            </div>
-          </div>
-          <div class="col-xs-12 col-lg-4">
-            <i id="account-roles-label">Account roles</i>
-            <div class="ic-Checkbox-group" role="group" aria-labelledby="account-roles-label">
+            r#"              </div>
+            </div>
+            <div class="col-xs-12 col-lg-4">
+              <i id="account-roles-label">Account roles</i>
+              <div class="ic-Checkbox-group" role="group" aria-labelledby="account-roles-label">
 "#,
         );
         for r in &account_roles {
-            let lbl = role_label(r);
-            let _ = writeln!(
-                out,
-                r#"              <div class="ic-Form-control ic-Form-control--checkbox"><input type="checkbox" name="account_notification_roles[]" id="account_notification_role_{id}_cbx" value="{id}" class="account_notification_role_cbx" /><label class="ic-Label" for="account_notification_role_{id}_cbx">{lbl}<span class="screenreader-only">Send this announcement to users with the account role of {lbl}</span></label></div>"#,
-                id = r.id,
-                lbl = html_esc(&lbl)
-            );
+            let lbl = html_esc(&role_label(r));
+            let sr = format!("Send this announcement to users with the account role of {lbl}");
+            role_item(&mut out, &r.id.to_string(), &lbl, &sr);
         }
         out.push_str(
-            r#"            </div>
+            r#"              </div>
+            </div>
           </div>
         </div>
-      </div>
-      <div class="grid-row">
-        <div class="col-xs-12 col-lg-6">
-          <div class="ic-Form-control">
-            <label class="ic-Label" for="account_notification_start_at">Announcement starts at</label>
-            <span id="announcement_starts_at_hint">Enter date in the format of YYYY-MM-DD HH:MM</span>
-            <input id="account_notification_start_at" class="datetime_field" aria-describedby="announcement_starts_at_hint" data-tooltip="" title="YYYY-MM-DD HH:MM" type="text" name="account_notification[start_at]" />
+
+        <div class="grid-row">
+
+          <div class="col-xs-12 col-lg-6">
+
+            <div class="ic-Form-control">
+              <label class="ic-Label" for="account_notification_start_at">
+                Announcement starts at
+              </label>
+              <span id="announcement_starts_at_hint">Format Like YYYY-MM-DD hh:mm</span>
+              <input id="account_notification_start_at" class="datetime_field" aria-describedby="announcement_starts_at_hint" data-tooltip="" title="YYYY-MM-DD hh:mm" type="text" name="account_notification[start_at]" />
+            </div>
           </div>
-        </div>
-        <div class="col-xs-12 col-lg-6">
-          <div class="ic-Form-control">
-            <label class="ic-Label" for="account_notification_end_at">Announcement ends at</label>
-            <span id="announcement_ends_at_hint">Enter date in the format of YYYY-MM-DD HH:MM</span>
-            <input id="account_notification_end_at" class="datetime_field" aria-describedby="announcement_ends_at_hint" data-tooltip="" title="YYYY-MM-DD HH:MM" type="text" name="account_notification[end_at]" />
+
+          <div class="col-xs-12 col-lg-6">
+            <div class="ic-Form-control">
+              <label class="ic-Label" for="account_notification_end_at">
+                Announcement ends at
+              </label>
+              <span id="announcement_ends_at_hint">Format Like YYYY-MM-DD hh:mm</span>
+              <input id="account_notification_end_at" class="datetime_field" aria-describedby="announcement_ends_at_hint" data-tooltip="" title="YYYY-MM-DD hh:mm" type="text" name="account_notification[end_at]" />
+            </div>
           </div>
+
         </div>
-      </div>
-      <div class="ic-Form-control ic-Form-control--checkbox">
-        <input name="account_notification[send_message]" type="hidden" value="0" autocomplete="off" /><input id="account_notification_send_message" type="checkbox" value="1" name="account_notification[send_message]" />
-        <label class="ic-Label" for="account_notification_send_message">Send notification directly to users when announcement starts</label>
-      </div>
-      <div class="ic-Form-actions">
-        <button type="button" class="element_toggler Button Button--secondary add_notification_cancel_focus" aria-controls="add_notification_form">Cancel</button>
-        <button type="submit" class="Button Button--primary">Publish announcement</button>
-      </div>
-    </form>
-"#,
+
+          <div class="ic-Form-control ic-Form-control--checkbox">
+            <input name="account_notification[send_message]" type="hidden" value="0" autocomplete="off" /><input id="account_notification_send_message" type="checkbox" value="1" name="account_notification[send_message]" />
+            <label class="ic-Label" for="account_notification_send_message">Send notification directly to users when announcement starts</label>
+          </div>
+
+        <div class="ic-Form-actions">
+          <button type="button" class="element_toggler Button Button--secondary add_notification_cancel_focus" aria-controls="add_notification_form">
+            Cancel
+          </button>
+          <button type="submit" class="Button Button--primary">
+            Publish announcement
+          </button>
+        </div>
+</form>"#,
         );
     }
-    out.push_str("    <ul class=\"announcements_list unstyled_list\">\n    </ul>\n  </div>\n");
+    out.push_str("    <ul class=\"announcements_list unstyled_list\">\n      \n    </ul>\n  </div>\n");
 
     // ---- Remaining tabs ----
     if can_read_reports {
-        out.push_str("  <div tabindex=\"0\" id=\"tab-reports-mount\" data-state=\"loading\">\n    <p>Loading...</p>\n  </div>\n");
+        out.push_str("  <div tabindex=\"0\" id=\"tab-reports-mount\" data-state=\"loading\">\n    <p>Loading...</p>\n      <!-- this will be populated by an xhr request to AccountsController::reports_tab -->\n    </div>\n");
     }
     out.push_str("  <div tabindex=\"0\" id=\"tab-tools-mount\">\n    <div id=\"external_tools\"></div>\n  </div>\n");
     if ybool(yget(root_settings, "enable_alerts"), false) && can_manage_interaction_alerts {
