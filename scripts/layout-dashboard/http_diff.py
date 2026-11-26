@@ -69,13 +69,41 @@ def extract_env(html_text):
 CASES = [(f"dashboard_{w}", "GET", "/", w, True, "html_env") for w in U]
 CASES += [(f"course_{w}", "GET", f"/courses/{C}", w, True, "html_env") for w in U]
 CASES += [("dashboard_anon", "GET", "/", None, True, "status")]
+E, OE = s["event"], s["other_event"]
+for w in ("teacher", "admin", "opted_in", "done_teacher"):
+    CASES += [(f"cal_new_{w}", "GET", f"/courses/{C}/calendar_events/new", w, True, "html_env"),
+              (f"cal_edit_{w}", "GET", f"/courses/{C}/calendar_events/{E}/edit", w, True, "html_env")]
+CASES += [("cal_new_title", "GET", f"/courses/{C}/calendar_events/new?title=Hi%3Cx%3E&start_at=2026-12-01", "teacher", True, "html_env"),
+          ("cal_new_return_to", "GET", f"/courses/{C}/calendar_events/new?return_to=/calendar", "teacher", True, "html_env"),
+          ("cal_edit_other_course", "GET", f"/courses/{C}/calendar_events/{OE}/edit", "admin", True, "html_env"),
+          ("cal_new_anon", "GET", f"/courses/{C}/calendar_events/new", None, True, "status")]
+N = s["note"]
+BODIES = {}
+for label, method, path, body in [
+    ("note_create_empty", "POST", "/api/v1/planner_notes", {}),
+    ("note_create_no_title", "POST", "/api/v1/planner_notes", {"todo_date": "2026-12-09"}),
+    ("note_create_blank_title", "POST", "/api/v1/planner_notes", {"title": "  ", "todo_date": "2026-12-09T10:00:00Z"}),
+    ("note_create_no_date", "POST", "/api/v1/planner_notes", {"title": "x"}),
+    ("note_create_bad_date", "POST", "/api/v1/planner_notes", {"title": "x", "todo_date": "garbage"}),
+    ("note_create_course_refused", "POST", "/api/v1/planner_notes", {"title": "", "course_id": s["course"] + 1}),
+    ("note_update_blank_title", "PUT", f"/api/v1/planner_notes/{N}", {"title": ""}),
+    ("note_update_blank_date", "PUT", f"/api/v1/planner_notes/{N}", {"todo_date": ""}),
+    ("note_update_both", "PUT", f"/api/v1/planner_notes/{N}", {"title": "", "todo_date": ""}),
+]:
+    CASES.append((label, method, path, "opted_in", False, "json"))
+    BODIES[label] = body
+CASES.append(("note_update_other_user", "PUT", f"/api/v1/planner_notes/{N}", "teacher", False, "json"))
+BODIES["note_update_other_user"] = {"title": ""}
+if __import__("os").environ.get("ONLY_CAL"):
+    CASES = [c for c in CASES if c[0].startswith(("cal_", "note_"))]
 
 passed = 0
 failed = 0
 for label, method, path, who, sess, kind in CASES:
     accept = "text/html" if kind.startswith("html") or kind == "status" else "application/json"
-    ra = send(rails_url, method, path, who=who, session=sess, accept=accept)
-    ru = send(rust_url, method, path, who=who, session=sess, accept=accept)
+    body = BODIES.get(label)
+    ra = send(rails_url, method, path, who=who, session=sess, accept=accept, body=body)
+    ru = send(rust_url, method, path, who=who, session=sess, accept=accept, body=body)
     errs = []
     if ra[0] != ru[0]:
         errs.append(f"status rails={ra[0]} rust={ru[0]}")

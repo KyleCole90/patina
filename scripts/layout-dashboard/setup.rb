@@ -53,4 +53,11 @@ c.enroll_teacher(User.find(users[:done_teacher][:id]), enrollment_state: "active
 root.account_users.create!(user: User.find(users[:admin][:id]))
 c.enroll_user(User.find(users[:observer][:id]), "ObserverEnrollment", enrollment_state: "active",
               associated_user_id: users[:opted_in][:id])
-puts JSON.generate({ users:, course: c.id })
+ev = c.calendar_events.create!(title: "Exam <b>", start_at: Time.utc(2026, 12, 10, 15))
+other = root.courses.create!(name: "Other", workflow_state: "available")
+other_ev = other.calendar_events.create!(title: "Other event", start_at: Time.utc(2026, 12, 11, 15))
+note = User.find(users[:opted_in][:id]).planner_notes.create!(title: "Note", todo_date: Time.utc(2026, 12, 9))
+users.each_key do |k|
+  users[k][:token] = User.find(users[k][:id]).access_tokens.create!(purpose: "gate").full_token
+end
+puts JSON.generate({ users:, course: c.id, event: ev.id, other_event: other_ev.id, note: note.id })

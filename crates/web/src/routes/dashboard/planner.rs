@@ -2451,6 +2451,25 @@ async fn notes_show_action(call: Call, raw_id: String) -> Outcome {
     Ok(call.json(planner_note_json(&note, &call.origin)?))
 }
 
+/// `render json: note.errors, status: :bad_request` for PlannerNote's
+/// `validates :title, :todo_date, presence: true`, in validation order.
+fn planner_note_blank_errors(
+    call: &Call,
+    title: &str,
+    todo_date: Option<NaiveDateTime>,
+) -> Option<Response> {
+    let mut errors = Map::new();
+    if title.trim().is_empty() {
+        errors.insert("title".into(), json!([{ "attribute": "title", "type": "blank", "message": "can't be blank" }]));
+    }
+    if todo_date.is_none() {
+        errors.insert("todo_date".into(), json!([{ "attribute": "todo_date", "type": "blank", "message": "can't be blank" }]));
+    }
+    (!errors.is_empty()).then(|| {
+        call.error(ApiError::Json(StatusCode::BAD_REQUEST, json!({ "errors": Value::Object(errors) })))
+    })
+}
+
 pub async fn notes_create(State(app): State<AppState>, req: Request) -> Response {
     api::serve_json(app, req, notes_create_action).await
 }
@@ -2499,13 +2518,13 @@ async fn notes_create_action(call: Call) -> Outcome {
     let title = param_opt_str(&call, "title").unwrap_or_default();
     let details = param_opt_str(&call, "details");
     let todo_raw = param_opt_str(&call, "todo_date");
-    let todo_date = match parse_planner_date_in_tz("todo_date", todo_raw.as_deref(), None, false, &tz) {
-        Ok(Some(dt)) => dt,
-        _ => return Err(Fallback("planner_note validation error")),
-    };
-    if title.trim().is_empty() {
-        return Err(Fallback("planner_note validation error"));
+    // An unparseable todo_date casts differently in ActiveRecord; leave it to Rails.
+    let todo_date = parse_planner_date_in_tz("todo_date", todo_raw.as_deref(), None, false, &tz)
+        .map_err(|_| Fallback("planner_note todo_date cast"))?;
+    if let Some(res) = planner_note_blank_errors(&call, &title, todo_date) {
+        return Ok(res);
     }
+    let todo_date = todo_date.expect("checked above");
 
     let now = call.ctx.clock.now_naive();
     let note = db::create_planner_note(
@@ -2585,9 +2604,6 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
     } else {
         note.title.clone().unwrap_or_default()
     };
-    if title.trim().is_empty() {
-        return Err(Fallback("planner_note validation error"));
-    }
     let details = if has_param(&call, "details") {
         param_opt_str(&call, "details")
     } else {
@@ -2595,13 +2611,15 @@ async fn notes_update_action(call: Call, raw_id: String) -> Outcome {
     };
     let todo_date = if has_param(&call, "todo_date") {
         let raw = param_opt_str(&call, "todo_date");
-        match parse_planner_date_in_tz("todo_date", raw.as_deref(), None, false, &tz) {
-            Ok(Some(dt)) => dt,
-            _ => return Err(Fallback("planner_note validation error")),
-        }
+        parse_planner_date_in_tz("todo_date", raw.as_deref(), None, false, &tz)
+            .map_err(|_| Fallback("planner_note todo_date cast"))?
     } else {
-        note.todo_date.ok_or(Fallback("planner_note missing todo_date"))?
+        Some(note.todo_date.ok_or(Fallback("planner_note missing todo_date"))?)
     };
+    if let Some(res) = planner_note_blank_errors(&call, &title, todo_date) {
+        return Ok(res);
+    }
+    let todo_date = todo_date.expect("checked above");
 
     let updated = db::update_planner_note(
         pool,
