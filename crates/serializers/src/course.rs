@@ -200,10 +200,19 @@ impl View<'_> {
             }
             seen
         };
-        if column_includes
-            .iter()
-            .any(|i| !matches!(*i, "syllabus_body" | "public_description"))
-        {
+        if column_includes.iter().any(|i| {
+            !matches!(
+                *i,
+                "syllabus_body"
+                    | "public_description"
+                    | "conclude_at"
+                    | "allow_wiki_comments"
+                    | "allow_student_forum_attachments"
+                    | "open_enrollment"
+                    | "self_enrollment"
+                    | "restrict_enrollments_to_course_dates"
+            )
+        }) {
             return Err(Unported("course_json include naming a column"));
         }
         let id = a.course;
@@ -232,6 +241,20 @@ impl View<'_> {
         for col in &column_includes {
             match *col {
                 "syllabus_body" => json.insert("syllabus_body".into(), opt(c.syllabus_body.clone())),
+                "conclude_at" => json.insert("conclude_at".into(), time(c.conclude_at)),
+                "allow_wiki_comments" => {
+                    json.insert("allow_wiki_comments".into(), opt(c.allow_wiki_comments))
+                }
+                "allow_student_forum_attachments" => json.insert(
+                    "allow_student_forum_attachments".into(),
+                    bool_setting(s, "allow_student_forum_attachments", true)?.into(),
+                ),
+                "open_enrollment" => json.insert("open_enrollment".into(), opt(c.open_enrollment)),
+                "self_enrollment" => json.insert("self_enrollment".into(), opt(c.self_enrollment)),
+                "restrict_enrollments_to_course_dates" => json.insert(
+                    "restrict_enrollments_to_course_dates".into(),
+                    opt(c.restrict_enrollments_to_course_dates),
+                ),
                 _ => json.insert("public_description".into(), opt(c.public_description.clone())),
             };
         }
@@ -352,10 +375,11 @@ impl View<'_> {
             json!({"ics": format!("{}/feeds/calendars/course_{uuid}.ics", self.origin)}),
         );
         if has_i("syllabus_body") {
-            if c.syllabus_body.as_deref().is_some_and(|b| !b.trim().is_empty()) {
-                return Err(Unported("api_user_content"));
-            }
-            json.insert("syllabus_body".into(), opt(c.syllabus_body.clone()));
+            let body = crate::assignment::api_user_content(
+                c.syllabus_body.as_deref(),
+                self.rows.has_brand_overrides,
+            )?;
+            json.insert("syllabus_body".into(), opt(body));
         }
         let zone = match &c.time_zone {
             Some(z) => z.clone(),

@@ -119,6 +119,8 @@ pub struct Rows {
     /// Course -> `final_grades_override` flag state, filled by callers that
     /// resolved it. A course with `allow_final_grade_override` missing here is unported.
     pub final_grades_override: HashMap<i64, bool>,
+    /// True when any `brand_configs` row has mobile CSS/JS overrides (for `api_user_content`).
+    pub has_brand_overrides: bool,
 }
 
 fn uniq(ids: impl IntoIterator<Item = i64>) -> Vec<i64> {
@@ -154,6 +156,7 @@ impl Rows {
             if let Some(viewer) = need.viewer {
                 rows.viewer_nicknames = cdb::has_course_nicknames(pool, viewer).await?;
             }
+            rows.has_brand_overrides = canvas_db::discussions_store::has_brand_overrides(pool).await?;
         }
         let teachers = rows.teachers.values().flatten().map(|(u, _)| *u);
         let enrolled = enrollments.iter().map(|e| e.user_id);

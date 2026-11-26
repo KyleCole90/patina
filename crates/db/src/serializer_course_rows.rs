@@ -28,6 +28,9 @@ pub struct Course {
     pub time_zone: Option<String>,
     pub template: bool,
     pub restrict_enrollments_to_course_dates: Option<bool>,
+    pub allow_wiki_comments: Option<bool>,
+    pub open_enrollment: Option<bool>,
+    pub self_enrollment: Option<bool>,
 }
 
 pub async fn courses(pool: &PgPool, ids: &[i64]) -> Result<Vec<Course>, sqlx::Error> {
@@ -35,7 +38,8 @@ pub async fn courses(pool: &PgPool, ids: &[i64]) -> Result<Vec<Course>, sqlx::Er
         "SELECT id, name, course_code, created_at, start_at, conclude_at, default_view, enrollment_term_id,
                 is_public, uuid, license, grade_passback_setting, sis_batch_id, syllabus_body,
                 public_description, group_weighting_scheme, storage_quota, homeroom_course, locale,
-                time_zone, template, restrict_enrollments_to_course_dates
+                time_zone, template, restrict_enrollments_to_course_dates,
+                allow_wiki_comments, open_enrollment, self_enrollment
          FROM public.courses WHERE id = ANY($1)",
     )
     .bind(ids)
