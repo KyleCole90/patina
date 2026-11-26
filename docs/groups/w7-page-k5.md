@@ -21,7 +21,7 @@ Start about 20:30 UTC, end 00:45 UTC (commit retries after 22:40). Opus (low eff
   null store in test), `OPEN_TEACHER_TODOS_IN_NEW_TAB`,
   `ALLOW_ELEMENTARY_DASHBOARD`, K-5 CSS/JS bundles, `k5_font`, the K-5
   student `cc_prefs` rule, `#dashboard-app-container`. Also fixes
-  `prefetch_xhr_tag` to escape `&` as `&` like `to_json` (the classic
+  `prefetch_xhr_tag` to escape `&` as `\u0026` like `to_json` (the classic
   planner prefetches had the same bug). This touches slot 2's
   `routes/dashboard/page_views.rs`; the change is only the K-5 branch plus
   that escape.
