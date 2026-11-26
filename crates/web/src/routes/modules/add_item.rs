@@ -121,10 +121,6 @@ pub(crate) async fn add_item_action(
     if course_has_course_paces_setting(&course) {
         return Err(Fallback("context_modules#add_item with course_paces"));
     }
-    if call.params.has("item[iframe]") || call.params.has("item[iframe][width]") {
-        return Err(Fallback("context_modules#add_item launch dimensions"));
-    }
-
     let p = |k: &str| call.params.get(&format!("item[{k}]"));
     let kind = p("type").map(underscore);
     let kind = match kind.as_deref() {
@@ -136,10 +132,6 @@ pub(crate) async fn add_item_action(
         None => String::new(),
     };
 
-    // The quiz `content_details` serializer is not ported; it would fail after the write.
-    if kind == "quiz" {
-        return Err(Fallback("add_item quiz content_details"));
-    }
     // Content lookup (`item` in Rails); a missing one renders the 400 below.
     let asset = match kind.as_str() {
         "wiki_page" | "attachment" | "assignment" | "quiz" => match p("id") {

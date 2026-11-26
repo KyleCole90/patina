@@ -80,6 +80,7 @@ c, pc = s["course"], s["public_course"]
 mods = {k: s[k] for k in ["m1", "m2", "m3", "m_x", "m_lock"]}
 people = ["teacher", "student1", "student2", "observer", "outsider", None]
 cases = [(f"/courses/{c}/modules", w) for w in people]
+cases.extend((f"/courses/{c}/modules/progressions", w) for w in people)
 cases.append((f"/courses/{pc}/modules", None))
 for name, m in mods.items():
     for w in people:

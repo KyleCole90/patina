@@ -361,15 +361,22 @@ pub(crate) async fn filter_tags_for_da(
     } else {
         HashSet::new()
     };
-    let vis_asgs = if has_asg || has_disc {
+    let vis_asgs = if has_asg || has_disc || has_wp {
         mdb::visible_assignment_ids_for_students(pool, course_id, da_users).await?
     } else {
         HashSet::new()
     };
-    let vis_wps = if has_wp {
-        mdb::visible_wiki_page_ids_for_students(pool, course_id, da_users).await?
+    let (vis_wps, wp_meta) = if has_wp {
+        let wp_ids = uniq_i64(
+            tags.iter()
+                .filter(|t| t.content_type_str() == "WikiPage")
+                .filter_map(|t| t.content_id),
+        );
+        let vis = mdb::visible_wiki_page_ids_for_students(pool, course_id, da_users).await?;
+        let meta = mdb::wiki_pages_meta(pool, &wp_ids).await?;
+        (vis, meta)
     } else {
-        HashSet::new()
+        (HashSet::new(), HashMap::new())
     };
     let vis_quizzes = if has_quiz {
         mdb::visible_quiz_ids_for_students(pool, course_id, da_users).await?
@@ -384,7 +391,12 @@ pub(crate) async fn filter_tags_for_da(
 
     tags.retain(|t| match t.content_type_str() {
         "Assignment" => t.content_id.is_some_and(|id| vis_asgs.contains(&id)),
-        "WikiPage" => t.content_id.is_some_and(|id| vis_wps.contains(&id)),
+        "WikiPage" => t.content_id.is_some_and(|id| {
+            match wp_meta.get(&id).and_then(|w| w.assignment_id) {
+                Some(aid) => vis_asgs.contains(&aid),
+                None => vis_wps.contains(&id),
+            }
+        }),
         "Quizzes::Quiz" | "Quiz" => t.content_id.is_some_and(|id| vis_quizzes.contains(&id)),
         "DiscussionTopic" => t.content_id.is_some_and(|id| vis_discs.contains(&id)),
         _ => !require_module_vis || t.context_module_id.is_some_and(|mid| vis_mods.contains(&mid)),

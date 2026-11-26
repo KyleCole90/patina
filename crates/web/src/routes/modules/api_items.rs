@@ -208,11 +208,6 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
         return Ok(bad_request_msg(&call, "missing asset_id"));
     };
 
-    // Check CYOE / mastery paths enabled in context
-    if course_conditional_release_enabled(&mut perm, &course).await? {
-        return Err(Fallback("item_sequence mastery_paths"));
-    }
-
     // Assemble ordered visible tag_ids
     let seq_ids = mdb::sequential_module_item_ids(pool, course.id).await?;
     let vis_tags = module_items_visible_to(pool, &mut perm, &course, me).await?;
@@ -334,6 +329,39 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
     };
     let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
 
+    // Check CYOE / mastery paths only when returning items; Rails leaves
+    // `mastery_path` null unless an active rule matches a returned item's assignment.
+    let cyoe_enabled = course_conditional_release_enabled(&mut perm, &course).await?;
+    if cyoe_enabled && me.is_some() {
+        let rules = mdb::conditional_release_rules_for_course(pool, course.id, None).await?;
+        if !rules.is_empty() {
+            let triggers: HashSet<i64> = rules
+                .iter()
+                .filter_map(|r| r.trigger_assignment_id)
+                .collect();
+            for &ix in &tag_indices {
+                if let Some(tag) = mrows.tags.get(&tag_ids[ix]) {
+                    let asg_id = match (tag.content_type_str(), tag.content_id) {
+                        ("Assignment", Some(id)) => Some(id),
+                        ("Quizzes::Quiz" | "Quiz", Some(id)) => {
+                            mrows.quizzes.get(&id).and_then(|q| q.assignment_id)
+                        }
+                        ("DiscussionTopic", Some(id)) => {
+                            mrows.discussions.get(&id).and_then(|d| d.assignment_id)
+                        }
+                        ("WikiPage", Some(id)) => {
+                            mrows.wiki_pages.get(&id).and_then(|w| w.assignment_id)
+                        }
+                        _ => None,
+                    };
+                    if asg_id.is_some_and(|id| triggers.contains(&id)) {
+                        return Err(Fallback("item_sequence mastery_paths active rule"));
+                    }
+                }
+            }
+        }
+    }
+
     let scope = GroupScope {
         users: me.into_iter().map(UserId).collect(),
         courses: vec![CourseId(course.id)],
@@ -355,14 +383,21 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
                 now,
             };
             let mut items_out = Vec::with_capacity(tag_indices.len());
-            for &ix in &tag_indices {
+            for (item_pos, &ix) in tag_indices.iter().enumerate() {
+                // Rails overwrites local `opts` inside the CYOE block after item 0,
+                // dropping `:can_view_published` for subsequent items and `modules`.
+                let item_cvp = if cyoe_enabled && item_pos > 0 {
+                    None
+                } else {
+                    Some(read_as_admin)
+                };
                 let current = mv
                     .module_item_json(&ModuleItemArgs {
                         tag_id: tag_ids[ix],
                         module_id: None,
                         progression: None,
                         includes: &[],
-                        can_view_published: Some(read_as_admin),
+                        can_view_published: item_cvp,
                         can_have_estimated_time: false,
                         frame_external_urls: frame_ext,
                         only: None,
@@ -376,7 +411,7 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
                             module_id: None,
                             progression: None,
                             includes: &[],
-                            can_view_published: Some(read_as_admin),
+                            can_view_published: item_cvp,
                             can_have_estimated_time: false,
                             frame_external_urls: frame_ext,
                             only: None,
@@ -394,7 +429,7 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
                             module_id: None,
                             progression: None,
                             includes: &[],
-                            can_view_published: Some(read_as_admin),
+                            can_view_published: item_cvp,
                             can_have_estimated_time: false,
                             frame_external_urls: frame_ext,
                             only: None,
@@ -409,6 +444,9 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
                 node.insert("current".into(), Value::Object(current));
                 node.insert("prev".into(), prev);
                 node.insert("next".into(), next);
+                if cyoe_enabled {
+                    node.insert("mastery_path".into(), Value::Null);
+                }
                 items_out.push(Value::Object(node));
             }
             let mut mods_out = Vec::with_capacity(needed_mod_ids.len());
@@ -418,7 +456,7 @@ async fn item_sequence_action(call: Call, raw_course: String, lang: Option<Strin
                         module_id: mid,
                         progression: None,
                         includes: &[],
-                        can_view_published: read_as_admin,
+                        can_view_published: if cyoe_enabled { false } else { read_as_admin },
                         can_have_estimated_time: false,
                         can_have_requirement_count: false,
                         search_term: None,

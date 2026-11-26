@@ -341,10 +341,13 @@ pub(crate) async fn progressions(
     Path(course): Path<String>,
     req: Request,
 ) -> Response {
-    let lang = accept_language(&req);
     let accept = accept_header(&req);
+    if !wants_json(accept.as_deref()) {
+        return super::html_views::progressions_html(State(app), Path(course), req).await;
+    }
+    let lang = accept_language(&req);
     api::serve(app, req, move |call| {
-        progressions_action(call, course, lang, wants_json(accept.as_deref()))
+        progressions_action(call, course, lang, true)
     })
     .await
 }
