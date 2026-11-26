@@ -68,6 +68,8 @@ pub struct Csrf {
     pub token: csrf::Raw,
     /// Whether this request must carry a matching token.
     pub checked: bool,
+    /// Whether forgery protection is on, so `form_tag` emits a token.
+    pub protect: bool,
 }
 
 impl Csrf {
@@ -234,6 +236,7 @@ impl Ctx {
             checked: forgery
                 && !matches!(parts.method, Method::GET | Method::HEAD)
                 && !(api && !in_app),
+            protect: forgery,
         };
 
         let is_xhr = parts
