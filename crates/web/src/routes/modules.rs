@@ -8,6 +8,7 @@
 mod add_item;
 mod api_items;
 mod api_modules;
+mod api_modules_writes;
 mod assignment_info;
 mod html_fragments;
 mod html_views;

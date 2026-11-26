@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use canvas_core::yaml::{self, Value as YamlVal};
 use chrono::NaiveDateTime;
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgConnection, PgPool};
 
 pub fn uniq_i64(it: impl IntoIterator<Item = i64>) -> Vec<i64> {
     it.into_iter().collect::<BTreeSet<_>>().into_iter().collect()
@@ -4253,4 +4253,450 @@ pub async fn wiki_front_page_url(
             .fetch_optional(pool)
             .await?;
     Ok(raw.flatten())
+}
+
+// --- API module & item write helpers ---
+
+pub async fn find_wiki_page_for_add_by_url(
+    pool: &PgPool,
+    course_id: i64,
+    url: &str,
+) -> Result<Option<AddItemAsset>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT wp.id, wp.title, wp.workflow_state, NULL::text AS submission_types \
+         FROM public.wiki_pages wp \
+         JOIN public.courses c ON c.wiki_id = wp.wiki_id \
+         WHERE c.id = $1 AND wp.url = $2 AND wp.workflow_state <> 'deleted' \
+         ORDER BY wp.id LIMIT 1",
+    )
+    .bind(course_id)
+    .bind(url)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn resolve_tag_position_conflicts(
+    conn: &mut PgConnection,
+    module_id: i64,
+    requested_position: i32,
+) -> Result<(), sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.content_tags \
+         WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND position = $2)",
+    )
+    .bind(module_id)
+    .bind(requested_position)
+    .fetch_one(&mut *conn)
+    .await?;
+    if exists {
+        sqlx::query(
+            "UPDATE public.content_tags SET position = position + 1 \
+             WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND position >= $2",
+        )
+        .bind(module_id)
+        .bind(requested_position)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn max_tag_position_conn(
+    conn: &mut PgConnection,
+    module_id: i64,
+) -> Result<i32, sqlx::Error> {
+    let max: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.content_tags \
+         WHERE context_module_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(module_id)
+    .fetch_one(conn)
+    .await?;
+    Ok(max.unwrap_or(0))
+}
+
+pub async fn insert_module_tag_conn(
+    conn: &mut PgConnection,
+    t: &NewModuleTag<'_>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.content_tags \
+           (content_id, content_type, context_id, context_type, title, url, created_at, updated_at, \
+            comments, tag_type, context_module_id, position, indent, context_code, workflow_state, \
+            new_tab, root_account_id) \
+         VALUES ($1, $2, $3, 'Course', $4, $5, $6, $6, '', 'context_module', $7, $8, $9, \
+                 'course_' || $3::text, $10, $11, $12) RETURNING id",
+    )
+    .bind(t.content_id)
+    .bind(t.content_type)
+    .bind(t.course_id)
+    .bind(t.title)
+    .bind(t.url)
+    .bind(now)
+    .bind(t.module_id)
+    .bind(t.position)
+    .bind(t.indent)
+    .bind(t.workflow_state)
+    .bind(t.new_tab)
+    .bind(t.root_account_id)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn mark_could_be_locked_conn(
+    conn: &mut PgConnection,
+    table: &str,
+    ids: &[i64],
+) -> Result<(), sqlx::Error> {
+    let table = match table {
+        "assignments" | "attachments" | "discussion_topics" | "quizzes" | "wiki_pages" => table,
+        _ => return Ok(()),
+    };
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(&format!(
+        "UPDATE public.{table} SET could_be_locked = TRUE WHERE id = ANY($1)"
+    ))
+    .bind(ids)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn touch_context_modules_conn(
+    conn: &mut PgConnection,
+    ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE public.context_modules SET updated_at = $2 WHERE id = ANY($1)")
+        .bind(ids)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+pub async fn tag_insert_at(
+    conn: &mut PgConnection,
+    module_id: i64,
+    tag_id: i64,
+    cur_pos: Option<i32>,
+    target_pos: i32,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if cur_pos == Some(target_pos) {
+        return Ok(());
+    }
+    match cur_pos {
+        Some(cp) if target_pos < cp => {
+            sqlx::query(
+                "UPDATE public.content_tags SET position = position + 1 \
+                 WHERE context_module_id = $1 AND workflow_state <> 'deleted' \
+                   AND position >= $2 AND position <= $3",
+            )
+            .bind(module_id)
+            .bind(target_pos)
+            .bind(cp - 1)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Some(cp) => {
+            sqlx::query(
+                "UPDATE public.content_tags SET position = position - 1 \
+                 WHERE context_module_id = $1 AND workflow_state <> 'deleted' \
+                   AND position >= $2 AND position <= $3",
+            )
+            .bind(module_id)
+            .bind(cp + 1)
+            .bind(target_pos)
+            .execute(&mut *conn)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "UPDATE public.content_tags SET position = position + 1 \
+                 WHERE context_module_id = $1 AND workflow_state <> 'deleted' \
+                   AND position >= $2",
+            )
+            .bind(module_id)
+            .bind(target_pos)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    sqlx::query("UPDATE public.content_tags SET position = $2, updated_at = $3 WHERE id = $1")
+        .bind(tag_id)
+        .bind(target_pos)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+pub async fn tag_remove_from_list(
+    conn: &mut PgConnection,
+    module_id: i64,
+    tag_id: i64,
+    cur_pos: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let Some(cp) = cur_pos else {
+        return Ok(());
+    };
+    sqlx::query(
+        "UPDATE public.content_tags SET position = position - 1 \
+         WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND position > $2",
+    )
+    .bind(module_id)
+    .bind(cp)
+    .execute(&mut *conn)
+    .await?;
+    sqlx::query("UPDATE public.content_tags SET position = NULL, updated_at = $2 WHERE id = $1")
+        .bind(tag_id)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+pub async fn context_modules_by_ids_conn(
+    conn: &mut PgConnection,
+    ids: &[i64],
+) -> Result<Vec<ContextModuleRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, name, position, prerequisites,
+                completion_requirements, created_at, updated_at, workflow_state, deleted_at,
+                unlock_at, require_sequential_progress, completion_events, requirement_count,
+                root_account_id
+         FROM public.context_modules WHERE id = ANY($1)
+         ORDER BY position, id",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await
+}
+
+pub async fn module_non_deleted_tags_conn(
+    conn: &mut PgConnection,
+    module_id: i64,
+) -> Result<Vec<ContentTagRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, content_id, content_type, context_id, context_type, title, tag, url, \
+                created_at, updated_at, comments, tag_type, context_module_id, position, indent, \
+                learning_outcome_id, context_code, workflow_state, associated_asset_id, \
+                associated_asset_type, new_tab, link_settings::text AS link_settings, \
+                root_account_id, external_data::text AS external_data \
+         FROM public.content_tags \
+         WHERE context_module_id = $1 AND workflow_state <> 'deleted' \
+         ORDER BY position ASC, id ASC",
+    )
+    .bind(module_id)
+    .fetch_all(conn)
+    .await
+}
+
+pub async fn graded_discussion_ids_conn(
+    conn: &mut PgConnection,
+    ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.discussion_topics \
+         WHERE id = ANY($1) AND assignment_id IS NOT NULL",
+    )
+    .bind(ids)
+    .fetch_all(conn)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_content_tag_full(
+    conn: &mut PgConnection,
+    tag_id: i64,
+    title: Option<&str>,
+    url: Option<&str>,
+    indent: Option<i32>,
+    new_tab: Option<bool>,
+    context_module_id: i64,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.content_tags \
+         SET title = $2, url = $3, indent = $4, new_tab = $5, context_module_id = $6, \
+             workflow_state = $7, updated_at = $8 \
+         WHERE id = $1",
+    )
+    .bind(tag_id)
+    .bind(title)
+    .bind(url)
+    .bind(indent)
+    .bind(new_tab)
+    .bind(context_module_id)
+    .bind(workflow_state)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn update_assignment_workflow_state_conn(
+    conn: &mut PgConnection,
+    assignment_id: i64,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assignments SET workflow_state = $2, updated_at = $3 WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .bind(workflow_state)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
+}
+
+pub async fn sync_content_tags_workflow_state_conn(
+    conn: &mut PgConnection,
+    content_type: &str,
+    content_id: i64,
+    exclude_tag_id: i64,
+    workflow_state: &str,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let ids: Vec<Option<i64>> = sqlx::query_scalar(
+        "UPDATE public.content_tags SET workflow_state = $4, updated_at = $5 \
+         WHERE content_type = $1 AND content_id = $2 AND id <> $3 \
+           AND workflow_state <> 'deleted' AND workflow_state <> $4 \
+         RETURNING context_module_id",
+    )
+    .bind(content_type)
+    .bind(content_id)
+    .bind(exclude_tag_id)
+    .bind(workflow_state)
+    .bind(now)
+    .fetch_all(conn)
+    .await?;
+    Ok(uniq_i64(ids.into_iter().flatten()))
+}
+
+pub async fn module_insert_at(
+    conn: &mut PgConnection,
+    course_id: i64,
+    module_id: i64,
+    cur_pos: Option<i32>,
+    target_pos: i32,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if cur_pos == Some(target_pos) {
+        return Ok(());
+    }
+    match cur_pos {
+        Some(cp) if target_pos < cp => {
+            sqlx::query(
+                "UPDATE public.context_modules SET position = position + 1 \
+                 WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
+                   AND position >= $2 AND position <= $3",
+            )
+            .bind(course_id)
+            .bind(target_pos)
+            .bind(cp - 1)
+            .execute(&mut *conn)
+            .await?;
+        }
+        Some(cp) => {
+            sqlx::query(
+                "UPDATE public.context_modules SET position = position - 1 \
+                 WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
+                   AND position >= $2 AND position <= $3",
+            )
+            .bind(course_id)
+            .bind(cp + 1)
+            .bind(target_pos)
+            .execute(&mut *conn)
+            .await?;
+        }
+        None => {
+            sqlx::query(
+                "UPDATE public.context_modules SET position = position + 1 \
+                 WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
+                   AND position >= $2",
+            )
+            .bind(course_id)
+            .bind(target_pos)
+            .execute(&mut *conn)
+            .await?;
+        }
+    }
+    sqlx::query("UPDATE public.context_modules SET position = $2, updated_at = $3 WHERE id = $1")
+        .bind(module_id)
+        .bind(target_pos)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+}
+
+pub async fn course_modules_not_deleted_conn(
+    conn: &mut PgConnection,
+    course_id: i64,
+) -> Result<Vec<ContextModuleRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_id, context_type, name, position, prerequisites,
+                completion_requirements, created_at, updated_at, workflow_state, deleted_at,
+                unlock_at, require_sequential_progress, completion_events, requirement_count,
+                root_account_id
+         FROM public.context_modules
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'
+         ORDER BY position, id",
+    )
+    .bind(course_id)
+    .fetch_all(conn)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_context_module_settings_conn(
+    conn: &mut PgConnection,
+    module_id: i64,
+    name: Option<&str>,
+    unlock_at: Option<NaiveDateTime>,
+    require_sequential_progress: Option<bool>,
+    prerequisites: &str,
+    completion_requirements: Option<&str>,
+    completion_events: Option<&str>,
+    requirement_count: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.context_modules \
+         SET name = $2, unlock_at = $3, require_sequential_progress = $4, \
+             prerequisites = $5, completion_requirements = $6, completion_events = $7, \
+             requirement_count = $8, updated_at = $9 \
+         WHERE id = $1",
+    )
+    .bind(module_id)
+    .bind(name)
+    .bind(unlock_at)
+    .bind(require_sequential_progress)
+    .bind(prerequisites)
+    .bind(completion_requirements)
+    .bind(completion_events)
+    .bind(requirement_count)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
 }

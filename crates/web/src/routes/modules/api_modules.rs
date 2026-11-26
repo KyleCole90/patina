@@ -50,7 +50,10 @@ pub(crate) async fn create(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| create_action(call, course, lang)).await
+    api::serve_json(app, req, move |call| {
+        super::api_modules_writes::create_action(call, course, lang)
+    })
+    .await
 }
 
 pub(crate) async fn update(
@@ -59,7 +62,10 @@ pub(crate) async fn update(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| update_action(call, course, module_id, lang)).await
+    api::serve_json(app, req, move |call| {
+        super::api_modules_writes::update_action(call, course, module_id, lang)
+    })
+    .await
 }
 
 pub(crate) async fn destroy(
@@ -566,136 +572,6 @@ async fn show_action(
         .await?;
 
     Ok(call.json(Value::Object(obj?)))
-}
-
-async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> Outcome {
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
-    let course = match find_course(&call, &raw_course).await? {
-        Ok(c) => c,
-        Err(res) => return Ok(res),
-    };
-    check_english(&call, lang.as_deref(), Some(&course)).await?;
-
-    let pool = call.ctx.app.db.default_pool();
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let scope = GroupScope {
-        users: me.into_iter().map(UserId).collect(),
-        courses: vec![CourseId(course.id)],
-        ..Default::default()
-    };
-    let mut perm = ModPerm::load(&call, scope, None, &[], &[]).await?;
-    let can_create = perm
-        .ask(|p| {
-            me.is_some()
-                && p.grants(
-                    &p.facts.courses[&CourseId(course.id)],
-                    me.map(UserId),
-                    "manage_course_content_add",
-                )
-        })
-        .await?;
-    if !can_create {
-        return Ok(unauthorized(&call));
-    }
-
-    if !call.params.has("module") {
-        return Ok(bad_request_msg(&call, "missing module parameter"));
-    }
-    let name = call.params.get("module[name]").unwrap_or("");
-    if name.trim().is_empty() {
-        return Ok(bad_request_msg(&call, "missing module name"));
-    }
-
-    // Complex create options (explicit position reordering, unlock_at parsing with TZ, prereqs, horizon requirement_count)
-    if call.params.has("module[position]")
-        || call.params.has("module[prerequisite_module_ids]")
-        || call.params.has("module[unlock_at]")
-        || call.params.has("module[requirement_count]")
-    {
-        return Err(Fallback("context_modules_api create complex params"));
-    }
-    if super::course_has_course_paces_setting(&course) {
-        return Err(Fallback("context_modules_api create with course_paces"));
-    }
-
-    let req_seq = call
-        .params
-        .has("module[require_sequential_progress]")
-        .then(|| call.params.boolean("module[require_sequential_progress]"));
-    let pub_final = call.params.boolean("module[publish_final_grade]");
-    let comp_events = pub_final.then_some("publish_final_grade");
-
-    let now = call.ctx.clock.now_naive();
-    let max_pos = mdb::max_module_position(pool, course.id).await?;
-    let empty_prereqs = mdb::dump_prerequisites(&[]);
-    let empty_reqs = mdb::dump_completion_requirements(&[]);
-    let created = mdb::insert_context_module(
-        pool,
-        course.id,
-        course.root_account_id,
-        name,
-        max_pos + 1,
-        None,
-        req_seq,
-        Some(&empty_prereqs),
-        Some(&empty_reqs),
-        comp_events,
-        None,
-        now,
-    )
-    .await?;
-    mdb::touch_course(pool, course.id, now).await?;
-
-    render_single_module_json(&call, &course, created.id, me, now).await
-}
-
-async fn update_action(
-    call: Call,
-    raw_course: String,
-    raw_module: String,
-    lang: Option<String>,
-) -> Outcome {
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
-    let course = match find_course(&call, &raw_course).await? {
-        Ok(c) => c,
-        Err(res) => return Ok(res),
-    };
-    check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module id")?;
-
-    let pool = call.ctx.app.db.default_pool();
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let mods = mdb::context_modules_by_ids(pool, &[module_id]).await?;
-    let Some(cm) = mods
-        .into_iter()
-        .find(|m| m.context_id == course.id && m.context_type == "Course" && !m.deleted())
-    else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-
-    let scope = GroupScope {
-        users: me.into_iter().map(UserId).collect(),
-        courses: vec![CourseId(course.id)],
-        ..Default::default()
-    };
-    let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[]).await?;
-    let can_update = perm
-        .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "update"))
-        .await?;
-    if !can_update {
-        return Ok(unauthorized(&call));
-    }
-
-    if !call.params.has("module") {
-        return Ok(bad_request_msg(&call, "missing module parameter"));
-    }
-
-    // Hand all module updates with progression/publish/position/prereq side effects to Rails
-    Err(Fallback("context_modules_api update side effects"))
 }
 
 async fn destroy_action(

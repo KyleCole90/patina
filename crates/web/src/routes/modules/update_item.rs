@@ -89,7 +89,7 @@ fn safe_asset_title(title: &str) -> String {
     }
 }
 
-enum AssetRenamePlan {
+pub(super) enum AssetRenamePlan {
     None,
     Assignment {
         id: i64,
@@ -375,7 +375,7 @@ async fn apply_estimated_duration(
     Ok(())
 }
 
-async fn plan_asset_rename(
+pub(super) async fn plan_asset_rename(
     pool: &canvas_db::PgPool,
     perm: &ModPerm<'_>,
     course: &CourseRow,
@@ -500,7 +500,7 @@ async fn plan_asset_rename(
     }
 }
 
-async fn apply_asset_rename(
+pub(super) async fn apply_asset_rename(
     pool: &canvas_db::PgPool,
     course: &CourseRow,
     me: i64,
@@ -687,7 +687,7 @@ async fn update_module_link_default_tab(
     Ok(())
 }
 
-fn encode_wiki_version_yaml(page: &WikiPageRow) -> String {
+pub(super) fn encode_wiki_version_yaml(page: &WikiPageRow) -> String {
     let s = |o: &Option<String>| match o {
         Some(v) => Yaml::Str(v.clone()),
         None => Yaml::Nil,
