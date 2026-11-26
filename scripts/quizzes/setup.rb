@@ -152,6 +152,47 @@ end
 twin_rails = make_write_twin(account, teacher, student1, "Rails")
 twin_rust = make_write_twin(account, teacher, student1, "Rust")
 
+# Sync quiz_questions and assessment_questions sequences so newly created
+# questions have id == assessment_question_id, exercising Rails'
+# QuestionReferenceDataFixer when a fresh submission is created.
+conn = ActiveRecord::Base.connection
+max_q = [
+  conn.select_value("SELECT last_value FROM public.quiz_questions_id_seq").to_i,
+  conn.select_value("SELECT last_value FROM public.assessment_questions_id_seq").to_i
+].max + 10
+conn.execute("SELECT setval('public.quiz_questions_id_seq', #{max_q}, true)")
+conn.execute("SELECT setval('public.assessment_questions_id_seq', #{max_q}, true)")
+
+def make_take_twin(account, teacher, student1, student2, label)
+  c = Course.create!(name: "Quiz Take Twin #{label}", account:, workflow_state: "available")
+  c.enroll_teacher(teacher, enrollment_state: "active")
+  c.enroll_student(student1, enrollment_state: "active")
+  c.enroll_student(student2, enrollment_state: "active")
+  q = c.quizzes.create!(
+    title: "Take Twin Quiz #{label}",
+    quiz_type: "practice_quiz",
+    allowed_attempts: 2
+  )
+  qq = q.quiz_questions.create!(
+    position: 1,
+    question_data: {
+      name: "Synced Q",
+      question_type: "multiple_choice_question",
+      question_text: "<p>Pick one</p>",
+      points_possible: 1.0,
+      answers: [
+        { id: 4001, text: "A", weight: 100 },
+        { id: 4002, text: "B", weight: 0 }
+      ]
+    }
+  )
+  q.publish!
+  { course_id: c.id, quiz_id: q.id, question_id: qq.id }
+end
+
+take_rails = make_take_twin(account, teacher, student1, student2, "Rails")
+take_rust = make_take_twin(account, teacher, student1, student2, "Rust")
+
 # Closed grading period delete right (Quiz#due_for_any_student_in_closed_grading_period?)
 gp_course = Course.create!(name: "Quizzes GP Course", account:, workflow_state: "available")
 gp_course.enroll_teacher(teacher, enrollment_state: "active")
@@ -197,5 +238,7 @@ puts JSON.generate(
   ta_limited_p: ta_limited_p.id,
   twin_rails:,
   twin_rust:,
+  take_rails:,
+  take_rust:,
   gp: gp_fixture
 )

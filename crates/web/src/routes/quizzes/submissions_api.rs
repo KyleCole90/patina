@@ -1914,11 +1914,18 @@ async fn submissions_create_action(
         return Err(Fallback("quiz_submissions create module lock check"));
     }
 
-    // Security check: `quiz.grants_right?(participant.user, :submit)`
+    // Security check: `module_locked?` (`locked_for?`) runs before `@service.create`,
+    // returning 400 when missing `participate_as_student` on a non-public course,
+    // and `@service.create` returns 403 when `!quiz.grants_right?(user, :submit)`.
     if !rights.submit {
+        let status = if !cp.course_is_public && !cp.participate_as_student {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::FORBIDDEN
+        };
         return Ok(reject_json(
             &call,
-            StatusCode::FORBIDDEN,
+            status,
             "you are not allowed to participate in this quiz",
         ));
     }

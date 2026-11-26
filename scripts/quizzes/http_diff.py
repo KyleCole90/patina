@@ -524,6 +524,80 @@ for label, who, lc, lq, lqs, want in log_reqs:
     else:
         passed += 1
 
+# Starting a quiz (POST /take and POST /api/v1/.../submissions) when
+# quiz_question.id == assessment_question.id must set question_references_fixed
+# so Rails' QuestionReferenceDataFixer never rewrites quiz_data.
+tkr, tku = fx["take_rails"], fx["take_rust"]
+for label, who, pr, pu, accept, want in [
+    ("take_post_outsider_refused", op,
+     f"/courses/{tkr['course_id']}/quizzes/{tkr['quiz_id']}/take",
+     f"/courses/{tku['course_id']}/quizzes/{tku['quiz_id']}/take",
+     "text/html", (302, 401, 403)),
+    ("take_post_student2_start", s2p,
+     f"/courses/{tkr['course_id']}/quizzes/{tkr['quiz_id']}/take",
+     f"/courses/{tku['course_id']}/quizzes/{tku['quiz_id']}/take",
+     "text/html", (302,)),
+]:
+    ra = send(rails, "POST", pr, pseudonym=who, accept=accept)
+    rb = send(rust, "POST", pu, pseudonym=who, accept=accept)
+    probs = compare_resp(label, ra, rb, html=True, html_markers=[])
+    if ra[0] not in want:
+        probs.append(f"rails status {ra[0]}, expected in {want}")
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+# Verify created submission JSON parity and that Rails can read its questions
+# across two requests without QuestionReferenceDataFixer corrupting quiz_data.
+ra_sub = send(rails, "GET", f"/api/v1/courses/{tkr['course_id']}/quizzes/{tkr['quiz_id']}/submission", pseudonym=s2p)
+rb_sub = send(rust, "GET", f"/api/v1/courses/{tku['course_id']}/quizzes/{tku['quiz_id']}/submission", pseudonym=s2p)
+probs = compare_resp("take_post_created_submission_json", ra_sub, rb_sub, strip_ids=True)
+if probs or ra_sub[0] != 200:
+    failed.append(("take_post_created_submission_json", probs or [f"status={ra_sub[0]}"]))
+else:
+    passed += 1
+if ra_sub[0] == 200 and rb_sub[0] == 200:
+    qsr = json.loads(ra_sub[2])["quiz_submissions"][0]["id"]
+    qsu = json.loads(rb_sub[2])["quiz_submissions"][0]["id"]
+    for pass_n in (1, 2):
+        # Hit Rails directly on both twins so QuestionReferenceDataFixer runs if unfixed.
+        qa = send(rails, "GET", f"/api/v1/courses/{tkr['course_id']}/quizzes/{tkr['quiz_id']}/questions?quiz_submission_id={qsr}&quiz_submission_attempt=1", pseudonym=tp)
+        qb = send(rails, "GET", f"/api/v1/courses/{tku['course_id']}/quizzes/{tku['quiz_id']}/questions?quiz_submission_id={qsu}&quiz_submission_attempt=1", pseudonym=tp)
+        probs = compare_resp(f"take_post_rails_read_questions_pass{pass_n}", qa, qb, strip_ids=True)
+        if probs or qa[0] != 200:
+            failed.append((f"take_post_rails_read_questions_pass{pass_n}", probs or [f"status={qa[0]}"]))
+        else:
+            passed += 1
+
+# API POST /api/v1/.../submissions create (student1) + outsider refused
+ra_api_ref = send(rails, "POST", f"/api/v1/courses/{tkr['course_id']}/quizzes/{tkr['quiz_id']}/submissions", pseudonym=op)
+rb_api_ref = send(rust, "POST", f"/api/v1/courses/{tku['course_id']}/quizzes/{tku['quiz_id']}/submissions", pseudonym=op)
+probs = compare_resp("api_submissions_create_outsider_refused", ra_api_ref, rb_api_ref, strip_ids=True)
+if probs or ra_api_ref[0] not in (400, 401, 403):
+    failed.append(("api_submissions_create_outsider_refused", probs or [f"status={ra_api_ref[0]}"]))
+else:
+    passed += 1
+
+ra_api = send(rails, "POST", f"/api/v1/courses/{tkr['course_id']}/quizzes/{tkr['quiz_id']}/submissions", pseudonym=s1p)
+rb_api = send(rust, "POST", f"/api/v1/courses/{tku['course_id']}/quizzes/{tku['quiz_id']}/submissions", pseudonym=s1p)
+probs = compare_resp("api_submissions_create_student1", ra_api, rb_api, strip_ids=True)
+if probs or ra_api[0] != 200:
+    failed.append(("api_submissions_create_student1", probs or [f"status={ra_api[0]}"]))
+else:
+    passed += 1
+if ra_api[0] == 200 and rb_api[0] == 200:
+    qsr = json.loads(ra_api[2])["quiz_submissions"][0]["id"]
+    qsu = json.loads(rb_api[2])["quiz_submissions"][0]["id"]
+    for pass_n in (1, 2):
+        qa = send(rails, "GET", f"/api/v1/courses/{tkr['course_id']}/quizzes/{tkr['quiz_id']}/questions?quiz_submission_id={qsr}&quiz_submission_attempt=1", pseudonym=tp)
+        qb = send(rails, "GET", f"/api/v1/courses/{tku['course_id']}/quizzes/{tku['quiz_id']}/questions?quiz_submission_id={qsu}&quiz_submission_attempt=1", pseudonym=tp)
+        probs = compare_resp(f"api_submissions_create_rails_read_questions_pass{pass_n}", qa, qb, strip_ids=True)
+        if probs or qa[0] != 200:
+            failed.append((f"api_submissions_create_rails_read_questions_pass{pass_n}", probs or [f"status={qa[0]}"]))
+        else:
+            passed += 1
+
 total = passed + len(failed)
 print(f"quizzes http_diff: {passed}/{total} identical")
 if failed:

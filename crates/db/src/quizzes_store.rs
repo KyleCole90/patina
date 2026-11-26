@@ -2285,8 +2285,9 @@ pub async fn create_or_start_first_quiz_submission(
              SET workflow_state = 'untaken', attempt = 1, quiz_version = $2, \
                  quiz_data = $3, quiz_points_possible = $4, validation_token = $5, \
                  started_at = $6, end_at = $7, finished_at = NULL, \
+                 score = NULL, fudge_points = NULL, score_before_regrade = NULL, \
                  submission_data = $8, was_preview = false, \
-                 has_seen_results = false, updated_at = $6 \
+                 question_references_fixed = true, updated_at = $6 \
              WHERE id = $1",
         )
         .bind(id)
@@ -2305,13 +2306,13 @@ pub async fn create_or_start_first_quiz_submission(
         "INSERT INTO public.quiz_submissions ( \
            quiz_id, user_id, workflow_state, attempt, quiz_version, \
            quiz_data, submission_data, quiz_points_possible, validation_token, \
-           started_at, end_at, fudge_points, was_preview, has_seen_results, \
-           root_account_id, created_at, updated_at \
+           started_at, end_at, fudge_points, was_preview, \
+           question_references_fixed, root_account_id, created_at, updated_at \
          ) VALUES ( \
            $1, $2, 'untaken', 1, $3, \
            $4, $10, $5, $6, \
-           $7, $8, 0.0, false, false, \
-           $9, $7, $7 \
+           $7, $8, NULL, false, \
+           true, $9, $7, $7 \
          ) RETURNING id",
     )
     .bind(quiz_id)

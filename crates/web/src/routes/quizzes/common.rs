@@ -1895,7 +1895,14 @@ pub fn serialize_quiz_submission_json(
         "overdue_and_needs_submission".into(),
         Value::Bool(overdue_and_needs),
     );
-    m.insert("excused?".into(), Value::Bool(excused));
+    m.insert(
+        "excused?".into(),
+        if qs.submission_id.is_some() {
+            Value::Bool(excused)
+        } else {
+            Value::Null
+        },
+    );
     m.insert(
         "html_url".into(),
         Value::String(format!(
