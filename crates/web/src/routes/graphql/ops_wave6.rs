@@ -2946,11 +2946,10 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
     let Some(post_manually) = var_bool(&req.variables, "postManually") else {
         return Err(Fallback("graphql: SetAssignmentPostPolicy missing postManually"));
     };
-    let post_comments_at = var_str(&req.variables, "postCommentsAt").filter(|s| !s.is_empty());
-    let post_grades_at = var_str(&req.variables, "postGradesAt").filter(|s| !s.is_empty());
-    if post_comments_at.is_some() || post_grades_at.is_some() {
-        return Err(Fallback("graphql: SetAssignmentPostPolicy scheduled release"));
-    }
+    // `String#blank?`
+    let post_comments_at = var_str(&req.variables, "postCommentsAt").filter(|s| !s.trim().is_empty());
+    let post_grades_at = var_str(&req.variables, "postGradesAt").filter(|s| !s.trim().is_empty());
+    let post_params_blank = post_comments_at.is_none() && post_grades_at.is_none();
 
     let assignment_id = parse_relay_or_legacy_id(&raw_aid, "Assignment")
         .map_err(|_| Fallback("graphql: SetAssignmentPostPolicy invalid assignmentId"))?;
@@ -2997,6 +2996,48 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
     }
 
     let now = req.call.ctx.clock.now_naive();
+    let sched_on = if post_manually {
+        let env = flag_env(&req.call).await?;
+        if let Some(sa_id) = env.site_admin_id {
+            let site_admin_target = Target::account(&env, sa_id)
+                .await
+                .map_err(|_| Fallback("graphql: flag eval error"))?;
+            env.feature_enabled(&site_admin_target, "scheduled_feedback_releases")
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    // `PostPolicy#create_or_update_scheduled_post`, checked before any write.
+    // Only RFC 3339 times that pass ScheduledPost's validations and are more
+    // than 30 minutes out (no `process_scheduled_posts` job) are served here.
+    let schedule = if sched_on && !post_params_blank {
+        let (Some(pc), Some(pg)) = (post_comments_at.as_deref(), post_grades_at.as_deref()) else {
+            return Err(Fallback("graphql: SetAssignmentPostPolicy scheduled release missing time"));
+        };
+        let parse = |raw: &str| {
+            chrono::DateTime::parse_from_rfc3339(raw.trim())
+                .map(|t| t.naive_utc())
+                .map_err(|_| Fallback("graphql: SetAssignmentPostPolicy scheduled release time format"))
+        };
+        let (pc, pg) = (parse(pc)?, parse(pg)?);
+        if pg < pc {
+            return Err(Fallback("graphql: SetAssignmentPostPolicy scheduled release order"));
+        }
+        if pc <= now + chrono::Duration::minutes(30) || pg <= now + chrono::Duration::minutes(30) {
+            return Err(Fallback("graphql: SetAssignmentPostPolicy scheduled release immediate"));
+        }
+        Some((pc, pg))
+    } else {
+        None
+    };
+
+    let prior_manual = gw6::assignment_post_policy_manual(pool, asgn.context_id, asgn.id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
     let (pp_id, saved_pm) = gw6::upsert_assignment_post_policy(
         pool,
         asgn.context_id,
@@ -3007,25 +3048,38 @@ async fn handle_set_assignment_post_policy(req: &GqlRequest, include_typename: b
     )
     .await
     .map_err(|_| Fallback("graphql: db error"))?;
+    let existing = gw6::scheduled_post_for_policy(pool, pp_id)
+        .await
+        .map_err(|_| Fallback("graphql: db error"))?;
 
-    if post_manually {
-        let env = flag_env(&req.call).await?;
-        let sched_on = if let Some(sa_id) = env.site_admin_id {
-            let site_admin_target = Target::account(&env, sa_id)
+    // after_update :remove_scheduled_post when post_manually turns false.
+    if !post_manually && prior_manual == Some(true) {
+        if let Some(sp) = &existing {
+            gw6::delete_scheduled_post(pool, sp.id)
                 .await
-                .map_err(|_| Fallback("graphql: flag eval error"))?;
-            env.feature_enabled(&site_admin_target, "scheduled_feedback_releases")
-                .await
-                .unwrap_or(false)
-        } else {
-            false
-        };
-        if sched_on
-            && gw6::post_policy_has_scheduled_post(pool, pp_id)
-                .await
-                .map_err(|_| Fallback("graphql: db error"))?
-        {
-            return Err(Fallback("graphql: SetAssignmentPostPolicy remove scheduled post"));
+                .map_err(|_| Fallback("graphql: db error"))?;
+        }
+    }
+    if sched_on {
+        match (schedule, &existing) {
+            (Some((pc, pg)), None) => {
+                gw6::insert_scheduled_post(pool, asgn.id, pp_id, asgn.root_account_id, pc, pg, now)
+                    .await
+                    .map_err(|_| Fallback("graphql: db error"))?;
+            }
+            (Some((pc, pg)), Some(sp)) => {
+                if sp.post_comments_at != pc || sp.post_grades_at != pg {
+                    gw6::update_scheduled_post(pool, sp.id, pc, pg, now)
+                        .await
+                        .map_err(|_| Fallback("graphql: db error"))?;
+                }
+            }
+            (None, Some(sp)) => {
+                gw6::delete_scheduled_post(pool, sp.id)
+                    .await
+                    .map_err(|_| Fallback("graphql: db error"))?;
+            }
+            (None, None) => {}
         }
     }
 

@@ -578,6 +578,105 @@ pub async fn post_policy_has_scheduled_post(
     Ok(exists.is_some())
 }
 
+/// `post_manually` of the assignment's post policy before the mutation, so
+/// the caller can run `PostPolicy#remove_scheduled_post` (after_update when
+/// `post_manually` changes to false).
+pub async fn assignment_post_policy_manual(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT post_manually FROM public.post_policies
+         WHERE course_id = $1 AND assignment_id = $2",
+    )
+    .bind(course_id)
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ScheduledPostRow {
+    pub id: i64,
+    pub post_comments_at: NaiveDateTime,
+    pub post_grades_at: NaiveDateTime,
+}
+
+pub async fn scheduled_post_for_policy(
+    pool: &PgPool,
+    post_policy_id: i64,
+) -> Result<Option<ScheduledPostRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, post_comments_at, post_grades_at
+         FROM public.scheduled_posts WHERE post_policy_id = $1",
+    )
+    .bind(post_policy_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn insert_scheduled_post(
+    pool: &PgPool,
+    assignment_id: i64,
+    post_policy_id: i64,
+    root_account_id: i64,
+    post_comments_at: NaiveDateTime,
+    post_grades_at: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.scheduled_posts
+            (post_comments_at, post_grades_at, root_account_id, post_policy_id,
+             assignment_id, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $6)",
+    )
+    .bind(post_comments_at)
+    .bind(post_grades_at)
+    .bind(root_account_id)
+    .bind(post_policy_id)
+    .bind(assignment_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `ScheduledPost#save!` on a changed record: `reset_ran_at_timestamps`
+/// clears the ran_at of each changed time.
+pub async fn update_scheduled_post(
+    pool: &PgPool,
+    id: i64,
+    post_comments_at: NaiveDateTime,
+    post_grades_at: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.scheduled_posts SET
+            post_comments_ran_at = CASE WHEN post_comments_at IS DISTINCT FROM $2
+                                        THEN NULL ELSE post_comments_ran_at END,
+            post_grades_ran_at = CASE WHEN post_grades_at IS DISTINCT FROM $3
+                                      THEN NULL ELSE post_grades_ran_at END,
+            post_comments_at = $2, post_grades_at = $3, updated_at = $4
+         WHERE id = $1",
+    )
+    .bind(id)
+    .bind(post_comments_at)
+    .bind(post_grades_at)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn delete_scheduled_post(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.scheduled_posts WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
 // ============================================================================
 // 8. UpdateRubricArchivedState
 // ============================================================================
