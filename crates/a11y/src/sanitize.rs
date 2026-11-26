@@ -1,0 +1,1626 @@
+//! Port of `CanvasSanitize` (`gems/canvas_sanitize/lib/canvas_sanitize/canvas_sanitize.rb`)
+//! over `sanitize` 7.0.0 + Nokogiri HTML5 (`html5ever` + `markup5ever_rcdom`).
+//!
+//! Designed to be reusable across route groups (`calendar`, `users`, `pages`,
+//! `discussions`, `eportfolios`, `groups`, `outcomes_rubrics`, `dashboard`).
+//! Any input whose HTML/CSS edge cases might diverge from Ruby's Nokogiri/Crass
+//! returns `Err(Unsupported(...))` so callers can safely fall back to Rails.
+
+use std::sync::LazyLock;
+
+use html5ever::tendril::TendrilSink;
+use html5ever::{QualName, local_name, ns};
+use markup5ever_rcdom::{Handle, NodeData, RcDom};
+use regex::Regex;
+
+use crate::Unsupported;
+
+const MAX_TREE_DEPTH: usize = 10_000;
+const MAX_ATTRIBUTES: usize = 400;
+
+/// Canvas's customized `Sanitize::Transformers::CleanElement::REGEX_DATA_ATTR`.
+/// Note: Rust's `regex` crate does not support lookahead, so the forbidden prefixes
+/// are checked explicitly before matching this regex.
+static DATA_ATTR_TAIL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^[a-z_][0-9A-Za-z_.\u{00E0}-\u{00F6}\u{00F8}-\u{017F}\u{01DD}-\u{02AF}-]*$")
+        .unwrap()
+});
+
+const FORBIDDEN_DATA_PREFIXES: &[&str] = &[
+    "xml",
+    "kyle-menu",
+    "turn-into-dialog",
+    "flash-message",
+    "popup-within",
+    "html-tooltip-title",
+    "method",
+];
+
+/// `Sanitize::REGEX_PROTOCOL`.
+static REGEX_PROTOCOL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)^\s*([^/#]*?)(?::|&#0*58|&#x0*3a)").unwrap());
+
+/// `Sanitize::Config::DEFAULT[:remove_contents]`.
+const REMOVE_CONTENTS: &[&str] = &[
+    "iframe",
+    "math",
+    "noembed",
+    "noframes",
+    "noscript",
+    "plaintext",
+    "script",
+    "style",
+    "svg",
+    "xmp",
+];
+
+/// `Sanitize::Config::DEFAULT[:whitespace_elements]`.
+const WHITESPACE_ELEMENTS: &[&str] = &[
+    "address",
+    "article",
+    "aside",
+    "blockquote",
+    "br",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hgroup",
+    "hr",
+    "li",
+    "nav",
+    "ol",
+    "p",
+    "pre",
+    "section",
+    "ul",
+];
+
+/// HTML5 void elements (serialized without a closing tag).
+const VOID_ELEMENTS: &[&str] = &[
+    "area", "base", "basefont", "bgsound", "br", "col", "embed", "frame", "hr", "img", "input",
+    "keygen", "link", "meta", "param", "source", "track", "wbr",
+];
+
+/// `CanvasSanitize::SANITIZE[:elements]`.
+const ALLOWED_ELEMENTS: &[&str] = &[
+    "a",
+    "abbr",
+    "acronym",
+    "address",
+    "annotation",
+    "annotation-xml",
+    "area",
+    "article",
+    "aside",
+    "audio",
+    "b",
+    "bdo",
+    "big",
+    "blockquote",
+    "br",
+    "caption",
+    "cite",
+    "code",
+    "col",
+    "colgroup",
+    "dd",
+    "del",
+    "details",
+    "dfn",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "figcaption",
+    "figure",
+    "font",
+    "footer",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "header",
+    "hr",
+    "i",
+    "iframe",
+    "img",
+    "ins",
+    "kbd",
+    "legend",
+    "li",
+    "maction",
+    "maligngroup",
+    "malignmark",
+    "map",
+    "mark",
+    "math",
+    "menclose",
+    "merror",
+    "mfenced",
+    "mfrac",
+    "mglyph",
+    "mi",
+    "mlabeledtr",
+    "mlongdiv",
+    "mmultiscripts",
+    "mn",
+    "mo",
+    "mover",
+    "mpadded",
+    "mphantom",
+    "mprescripts",
+    "mroot",
+    "mrow",
+    "ms",
+    "mscarries",
+    "mscarry",
+    "msgroup",
+    "msline",
+    "mspace",
+    "msqrt",
+    "msrow",
+    "mstack",
+    "mstyle",
+    "msub",
+    "msubsup",
+    "msup",
+    "mtable",
+    "mtd",
+    "mtext",
+    "mtr",
+    "munder",
+    "munderover",
+    "nav",
+    "none",
+    "object",
+    "ol",
+    "p",
+    "param",
+    "picture",
+    "pre",
+    "q",
+    "rp",
+    "rt",
+    "ruby",
+    "samp",
+    "section",
+    "semantics",
+    "small",
+    "source",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "summary",
+    "sup",
+    "table",
+    "tbody",
+    "td",
+    "tfoot",
+    "th",
+    "thead",
+    "time",
+    "tr",
+    "track",
+    "tt",
+    "u",
+    "ul",
+    "var",
+    "video",
+];
+
+/// `CanvasSanitize::SANITIZE[:attributes][:all]` (excluding `:data`, handled separately).
+const ALL_ATTRS: &[&str] = &[
+    "aria-atomic",
+    "aria-autocomplete",
+    "aria-busy",
+    "aria-checked",
+    "aria-controls",
+    "aria-describedby",
+    "aria-description",
+    "aria-disabled",
+    "aria-dropeffect",
+    "aria-expanded",
+    "aria-flowto",
+    "aria-grabbed",
+    "aria-haspopup",
+    "aria-hidden",
+    "aria-invalid",
+    "aria-label",
+    "aria-labelledby",
+    "aria-level",
+    "aria-live",
+    "aria-multiline",
+    "aria-multiselectable",
+    "aria-orientation",
+    "aria-owns",
+    "aria-pressed",
+    "aria-readonly",
+    "aria-relevant",
+    "aria-required",
+    "aria-selected",
+    "aria-sort",
+    "aria-valuemax",
+    "aria-valuemin",
+    "aria-valuenow",
+    "aria-valuetext",
+    "class",
+    "dir",
+    "id",
+    "lang",
+    "role",
+    "style",
+    "title",
+];
+
+fn element_attrs(el: &str) -> &'static [&'static str] {
+    match el {
+        "a" => &["href", "target", "name"],
+        "area" => &["alt", "coords", "href", "shape", "target"],
+        "blockquote" | "q" => &["cite"],
+        "col" | "colgroup" => &["span", "width"],
+        "img" => &["align", "alt", "height", "src", "usemap", "width", "longdesc"],
+        "iframe" => &[
+            "src",
+            "width",
+            "height",
+            "name",
+            "align",
+            "frameborder",
+            "scrolling",
+            "allow",
+            "sandbox",
+            "loading",
+            "allowfullscreen",
+            "webkitallowfullscreen",
+            "mozallowfullscreen",
+        ],
+        "ol" => &["start", "type"],
+        "table" => &[
+            "summary",
+            "width",
+            "border",
+            "cellpadding",
+            "cellspacing",
+            "center",
+            "frame",
+            "rules",
+        ],
+        "tr" => &["align", "valign", "dir"],
+        "td" => &[
+            "abbr", "axis", "colspan", "rowspan", "width", "align", "valign", "dir",
+        ],
+        "th" => &[
+            "abbr", "axis", "colspan", "rowspan", "width", "align", "valign", "dir", "scope",
+        ],
+        "ul" => &["type"],
+        "param" => &["name", "value"],
+        "object" => &["width", "height", "style", "data", "type", "classid", "codebase"],
+        "source" => &["media", "width", "height", "sizes", "src", "srcset", "type"],
+        "embed" => &[
+            "name",
+            "src",
+            "type",
+            "allowfullscreen",
+            "pluginspage",
+            "wmode",
+            "allowscriptaccess",
+            "width",
+            "height",
+        ],
+        "video" | "audio" => &[
+            "name",
+            "src",
+            "allowfullscreen",
+            "allow",
+            "muted",
+            "poster",
+            "width",
+            "height",
+            "controls",
+            "playsinline",
+        ],
+        "track" => &["default", "kind", "label", "src", "srclang"],
+        "font" => &["face", "color", "size"],
+        "map" => &["name"],
+        // MathML
+        "annotation" | "annotation-xml" => &[
+            "href",
+            "xref",
+            "intent",
+            "arg",
+            "definitionurl",
+            "encoding",
+            "cd",
+            "name",
+            "src",
+        ],
+        "maction" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "actiontype",
+            "selection",
+        ],
+        "maligngroup" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "groupalign",
+        ],
+        "malignmark" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "edge",
+        ],
+        "math" => &[
+            "href",
+            "xref",
+            "display",
+            "maxwidth",
+            "overflow",
+            "altimg",
+            "altimg-width",
+            "altimg-height",
+            "altimg-valign",
+            "alttext",
+            "cdgroup",
+            "intent",
+            "arg",
+            "mathcolor",
+            "mathbackground",
+            "scriptlevel",
+            "displaystyle",
+            "scriptsizemultiplier",
+            "scriptminsize",
+            "infixlinebreakstyle",
+            "decimalpoint",
+            "mathvariant",
+            "mathsize",
+            "width",
+            "height",
+            "valign",
+            "form",
+            "fence",
+            "separator",
+            "lspace",
+            "rspace",
+            "stretchy",
+            "symmetric",
+            "maxsize",
+            "minsize",
+            "largeop",
+            "movablelimits",
+            "accent",
+            "linebreak",
+            "lineleading",
+            "linebreakstyle",
+            "linebreakmultchar",
+            "indentalign",
+            "indentshift",
+            "indenttarget",
+            "indentalignfirst",
+            "indentshiftfirst",
+            "indentalignlast",
+            "indentshiftlast",
+            "depth",
+            "lquote",
+            "rquote",
+            "linethickness",
+            "numalign",
+            "denomalign",
+            "bevelled",
+            "voffset",
+            "open",
+            "close",
+            "separators",
+            "notation",
+            "subscriptshift",
+            "superscriptshift",
+            "accentunder",
+            "align",
+            "rowalign",
+            "columnalign",
+            "groupalign",
+            "alignmentscope",
+            "columnwidth",
+            "rowspacing",
+            "columnspacing",
+            "rowlines",
+            "columnlines",
+            "frame",
+            "framespacing",
+            "equalrows",
+            "equalcolumns",
+            "side",
+            "minlabelspacing",
+            "rowspan",
+            "columnspan",
+            "edge",
+            "stackalign",
+            "charalign",
+            "charspacing",
+            "longdivstyle",
+            "position",
+            "shift",
+            "location",
+            "crossout",
+            "length",
+            "leftoverhang",
+            "rightoverhang",
+            "mslinethickness",
+            "selection",
+            "xmlns",
+        ],
+        "menclose" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "notation",
+        ],
+        "merror" | "mlabeledtr" | "mphantom" | "mprescripts" | "mroot" | "mrow" | "msqrt"
+        | "none" => &["href", "xref", "mathcolor", "mathbackground", "intent", "arg"],
+        "mfenced" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "open",
+            "close",
+            "separators",
+        ],
+        "mfrac" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "linethickness",
+            "numalign",
+            "denomalign",
+            "bevelled",
+        ],
+        "mglyph" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "src",
+            "alt",
+            "width",
+            "height",
+            "valign",
+        ],
+        "mi" | "mn" | "mspace" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "mathvariant",
+            "mathsize",
+        ],
+        "mlongdiv" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "longdivstyle",
+            "align",
+            "stackalign",
+            "charalign",
+            "charspacing",
+        ],
+        "mmultiscripts" | "msubsup" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "subscriptshift",
+            "superscriptshift",
+        ],
+        "mo" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "mathvariant",
+            "mathsize",
+            "form",
+            "fence",
+            "separator",
+            "lspace",
+            "rspace",
+            "stretchy",
+            "symmetric",
+            "maxsize",
+            "minsize",
+            "largeop",
+            "movablelimits",
+            "accent",
+            "linebreak",
+            "lineleading",
+            "linebreakstyle",
+            "linebreakmultchar",
+            "indentalign",
+            "indentshift",
+            "indenttarget",
+            "indentalignfirst",
+            "indentshiftfirst",
+            "indentalignlast",
+            "indentshiftlast",
+        ],
+        "mover" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "accent",
+            "align",
+        ],
+        "mpadded" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "height",
+            "depth",
+            "width",
+            "lspace",
+            "voffset",
+        ],
+        "ms" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "mathvariant",
+            "mathsize",
+            "lquote",
+            "rquote",
+        ],
+        "mscarries" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "position",
+            "location",
+            "crossout",
+            "scriptsizemultiplier",
+        ],
+        "mscarry" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "location",
+            "crossout",
+        ],
+        "msgroup" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "position",
+            "shift",
+        ],
+        "msline" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "position",
+            "length",
+            "leftoverhang",
+            "rightoverhang",
+            "mslinethickness",
+        ],
+        "msrow" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "position",
+        ],
+        "mstack" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "align",
+            "stackalign",
+            "charalign",
+            "charspacing",
+        ],
+        "mstyle" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "scriptlevel",
+            "displaystyle",
+            "scriptsizemultiplier",
+            "scriptminsize",
+            "infixlinebreakstyle",
+            "decimalpoint",
+            "mathvariant",
+            "mathsize",
+            "width",
+            "height",
+            "valign",
+            "form",
+            "fence",
+            "separator",
+            "lspace",
+            "rspace",
+            "stretchy",
+            "symmetric",
+            "maxsize",
+            "minsize",
+            "largeop",
+            "movablelimits",
+            "accent",
+            "linebreak",
+            "lineleading",
+            "linebreakstyle",
+            "linebreakmultchar",
+            "indentalign",
+            "indentshift",
+            "indenttarget",
+            "indentalignfirst",
+            "indentshiftfirst",
+            "indentalignlast",
+            "indentshiftlast",
+            "depth",
+            "lquote",
+            "rquote",
+            "linethickness",
+            "numalign",
+            "denomalign",
+            "bevelled",
+            "voffset",
+            "open",
+            "close",
+            "separators",
+            "notation",
+            "subscriptshift",
+            "superscriptshift",
+            "accentunder",
+            "align",
+            "rowalign",
+            "columnalign",
+            "groupalign",
+            "alignmentscope",
+            "columnwidth",
+            "rowspacing",
+            "columnspacing",
+            "rowlines",
+            "columnlines",
+            "frame",
+            "framespacing",
+            "equalrows",
+            "equalcolumns",
+            "side",
+            "minlabelspacing",
+            "rowspan",
+            "columnspan",
+            "edge",
+            "stackalign",
+            "charalign",
+            "charspacing",
+            "longdivstyle",
+            "position",
+            "shift",
+            "location",
+            "crossout",
+            "length",
+            "leftoverhang",
+            "rightoverhang",
+            "mslinethickness",
+            "selection",
+        ],
+        "msub" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "subscriptshift",
+        ],
+        "msup" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "superscriptshift",
+        ],
+        "mtable" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "align",
+            "rowalign",
+            "columnalign",
+            "groupalign",
+            "alignmentscope",
+            "columnwidth",
+            "width",
+            "rowspacing",
+            "columnspacing",
+            "rowlines",
+            "columnlines",
+            "frame",
+            "framespacing",
+            "equalrows",
+            "equalcolumns",
+            "displaystyle",
+            "side",
+            "minlabelspacing",
+        ],
+        "mtd" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "rowspan",
+            "columnspan",
+            "rowalign",
+            "columnalign",
+            "groupalign",
+        ],
+        "mtext" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "mathvariant",
+            "mathsize",
+            "width",
+            "height",
+            "depth",
+            "linebreak",
+        ],
+        "mtr" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "rowalign",
+            "columnalign",
+            "groupalign",
+        ],
+        "munder" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "accentunder",
+            "align",
+        ],
+        "munderover" => &[
+            "href",
+            "xref",
+            "mathcolor",
+            "mathbackground",
+            "intent",
+            "arg",
+            "accent",
+            "accentunder",
+            "align",
+        ],
+        "semantics" => &["href", "xref", "intent", "arg", "definitionurl", "encoding"],
+        _ => &[],
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ProtocolRule {
+    Default,      // http, https, relative
+    AnchorHref,   // ftp, http, https, mailto, tel, relative
+    MediaSrc,     // data, http, https, relative
+}
+
+impl ProtocolRule {
+    fn allows(&self, proto: Option<&str>) -> bool {
+        match proto {
+            None => true, // :relative is in all Canvas protocol lists
+            Some(p) => match self {
+                ProtocolRule::Default => matches!(p, "http" | "https"),
+                ProtocolRule::AnchorHref => {
+                    matches!(p, "ftp" | "http" | "https" | "mailto" | "tel")
+                }
+                ProtocolRule::MediaSrc => matches!(p, "data" | "http" | "https"),
+            },
+        }
+    }
+}
+
+fn protocol_rule(el: &str, attr: &str) -> Option<ProtocolRule> {
+    match (el, attr) {
+        ("a", "href") => Some(ProtocolRule::AnchorHref),
+        ("a", "data-url" | "data-item-href") => Some(ProtocolRule::Default),
+        ("blockquote" | "q", "cite") => Some(ProtocolRule::Default),
+        ("img" | "embed" | "iframe", "src") => Some(ProtocolRule::Default),
+        ("object", "data") => Some(ProtocolRule::Default),
+        ("audio" | "video" | "source" | "track", "src") => Some(ProtocolRule::MediaSrc),
+        // `missing_protocol_elements` fallback in CanvasSanitize: any other element
+        // that allows href/src/cite gets DEFAULT_PROTOCOLS.
+        (_, "href" | "src" | "cite") if element_attrs(el).contains(&attr) => {
+            Some(ProtocolRule::Default)
+        }
+        _ => None,
+    }
+}
+
+/// `CanvasSanitize::SANITIZE[:css][:properties]`.
+const ALLOWED_CSS_PROPS: &[&str] = &[
+    "align-content",
+    "align-items",
+    "align-self",
+    "background",
+    "background-attachment",
+    "background-color",
+    "background-image",
+    "background-position",
+    "background-position-x",
+    "background-position-y",
+    "background-repeat",
+    "border",
+    "border-bottom",
+    "border-bottom-color",
+    "border-bottom-style",
+    "border-bottom-width",
+    "border-collapse",
+    "border-color",
+    "border-left",
+    "border-left-color",
+    "border-left-style",
+    "border-left-width",
+    "border-radius",
+    "border-right",
+    "border-right-color",
+    "border-right-style",
+    "border-right-width",
+    "border-spacing",
+    "border-style",
+    "border-top",
+    "border-top-color",
+    "border-top-style",
+    "border-top-width",
+    "border-width",
+    "clear",
+    "clip",
+    "color",
+    "column-gap",
+    "cursor",
+    "direction",
+    "display",
+    "flex",
+    "flex-basis",
+    "flex-direction",
+    "flex-flow",
+    "flex-grow",
+    "flex-shrink",
+    "flex-wrap",
+    "float",
+    "font",
+    "font-family",
+    "font-size",
+    "font-stretch",
+    "font-style",
+    "font-variant",
+    "font-weight",
+    "font-width",
+    "gap",
+    "grid",
+    "grid-area",
+    "grid-auto-columns",
+    "grid-auto-flow",
+    "grid-auto-rows",
+    "grid-column",
+    "grid-column-end",
+    "grid-column-gap",
+    "grid-column-start",
+    "grid-gap",
+    "grid-row",
+    "grid-row-end",
+    "grid-row-gap",
+    "grid-row-start",
+    "grid-template",
+    "grid-template-areas",
+    "grid-template-columns",
+    "grid-template-rows",
+    "height",
+    "justify-content",
+    "justify-items",
+    "justify-self",
+    "left",
+    "line-height",
+    "list-style",
+    "list-style-image",
+    "list-style-position",
+    "list-style-type",
+    "margin",
+    "margin-bottom",
+    "margin-left",
+    "margin-offset",
+    "margin-right",
+    "margin-top",
+    "max-height",
+    "max-width",
+    "min-height",
+    "min-width",
+    "order",
+    "overflow",
+    "overflow-x",
+    "overflow-y",
+    "padding",
+    "padding-bottom",
+    "padding-left",
+    "padding-right",
+    "padding-top",
+    "place-content",
+    "place-items",
+    "place-self",
+    "position",
+    "right",
+    "row-gap",
+    "table-layout",
+    "text-align",
+    "text-decoration",
+    "text-indent",
+    "top",
+    "user-select",
+    "vertical-align",
+    "visibility",
+    "white-space",
+    "width",
+    "z-index",
+    "zoom",
+];
+
+fn is_allowed_data_attr(attr_name: &str) -> bool {
+    let Some(rest) = attr_name.strip_prefix("data-") else {
+        return false;
+    };
+    if FORBIDDEN_DATA_PREFIXES
+        .iter()
+        .any(|p| rest.starts_with(p))
+    {
+        return false;
+    }
+    DATA_ATTR_TAIL.is_match(rest)
+}
+
+fn is_unsuitable_char(c: char) -> bool {
+    let cp = c as u32;
+    matches!(cp, 0x0001..=0x0008 | 0x000B | 0x000E..=0x001F | 0x007F..=0x009F | 0xFDD0..=0xFDEF)
+        || (cp & 0xFFFF) == 0xFFFE
+        || (cp & 0xFFFF) == 0xFFFF
+}
+
+fn preprocess(html: &str) -> String {
+    if !html.chars().any(is_unsuitable_char) {
+        return html.to_string();
+    }
+    html.chars().filter(|&c| !is_unsuitable_char(c)).collect()
+}
+
+/// Sanitizes inline CSS property lists matching `Sanitize::CSS.properties(css, CanvasSanitize::SANITIZE)`.
+/// Returns `Err(Unsupported)` for syntax where Crass tokenization/whitespace preservation could diverge.
+fn clean_inline_css(css: &str) -> Result<String, Unsupported> {
+    if css.contains(['\\', '{', '}', '\n', '\r', '\x0C'])
+        || css.contains("/*")
+        || css.contains("<!--")
+        || css.contains("-->")
+    {
+        return Err(Unsupported("complex-inline-css"));
+    }
+    // Any CSS function call (url(), expression(), rgb(), etc.) is delegated to Ruby's Crass sanitizer
+    if css.contains('(') || css.contains(')') {
+        return Err(Unsupported("css-function-or-url"));
+    }
+
+    let mut out = String::new();
+    let mut i = 0usize;
+    let bytes = css.as_bytes();
+    while i < bytes.len() {
+        // Preserve leading whitespace segments the way Crass does
+        let ws_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let ws = &css[ws_start..i];
+        if i >= bytes.len() {
+            out.push_str(ws);
+            break;
+        }
+        if bytes[i] == b';' {
+            // Bare semicolon with no preceding allowlisted property -> omitted
+            out.push_str(ws);
+            i += 1;
+            continue;
+        }
+        // Scan until ';' (respecting single/double quotes)
+        let decl_start = i;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'\'' || b == b'"' {
+                quote = Some(b);
+            } else if b == b';' {
+                break;
+            }
+            i += 1;
+        }
+        if quote.is_some() {
+            return Err(Unsupported("unclosed-css-quote"));
+        }
+        let decl = &css[decl_start..i];
+        let has_semi = i < bytes.len() && bytes[i] == b';';
+        if has_semi {
+            i += 1;
+        }
+        out.push_str(ws);
+        let Some(colon) = decl.find(':') else {
+            return Err(Unsupported("malformed-css-decl"));
+        };
+        let prop_name = decl[..colon].trim();
+        let prop_val = decl[colon + 1..].trim();
+        if prop_name.is_empty() || prop_val.is_empty() {
+            return Err(Unsupported("empty-css-decl"));
+        }
+        let prop_lower = prop_name.to_ascii_lowercase();
+        if ALLOWED_CSS_PROPS.binary_search(&prop_lower.as_str()).is_ok() {
+            out.push_str(decl);
+            if has_semi {
+                out.push(';');
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug)]
+enum OutNode {
+    Text(String),
+    Element {
+        name: String,
+        attrs: Vec<(String, String)>,
+        children: Vec<OutNode>,
+    },
+}
+
+fn sanitize_children(
+    kids: &[Handle],
+    depth: usize,
+    out: &mut Vec<OutNode>,
+) -> Result<(), Unsupported> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(Unsupported("html-tree-too-deep"));
+    }
+    for kid in kids {
+        match &kid.data {
+            NodeData::Text { contents } => {
+                out.push(OutNode::Text(contents.borrow().to_string()));
+            }
+            NodeData::Comment { .. } | NodeData::Doctype { .. } | NodeData::ProcessingInstruction { .. } => {
+                // Stripped by CleanComment / CleanDoctype
+            }
+            NodeData::Document => {
+                let inner = kid.children.borrow().clone();
+                sanitize_children(&inner, depth + 1, out)?;
+            }
+            NodeData::Element {
+                name,
+                attrs,
+                template_contents,
+                ..
+            } => {
+                if template_contents.borrow().is_some() {
+                    return Err(Unsupported("template-element"));
+                }
+                let el_ns = &*name.ns;
+                if el_ns != "http://www.w3.org/1999/xhtml"
+                    && el_ns != "http://www.w3.org/1998/Math/MathML"
+                    && el_ns != "http://www.w3.org/2000/svg"
+                {
+                    return Err(Unsupported("unknown-namespace"));
+                }
+                let raw_name = name.local.to_string();
+                let lower = raw_name.to_ascii_lowercase();
+                if el_ns == "http://www.w3.org/2000/svg" {
+                    // svg is not allowlisted and is in REMOVE_CONTENTS
+                    continue;
+                }
+                if ALLOWED_ELEMENTS.binary_search(&lower.as_str()).is_err() {
+                    let inner = kid.children.borrow().clone();
+                    let is_ws = WHITESPACE_ELEMENTS.binary_search(&lower.as_str()).is_ok();
+                    if is_ws {
+                        out.push(OutNode::Text(" ".to_string()));
+                    }
+                    if REMOVE_CONTENTS.binary_search(&lower.as_str()).is_err() && !inner.is_empty() {
+                        sanitize_children(&inner, depth + 1, out)?;
+                    }
+                    if is_ws && !inner.is_empty() {
+                        out.push(OutNode::Text(" ".to_string()));
+                    }
+                    continue;
+                }
+
+                let borrowed_attrs = attrs.borrow();
+                if borrowed_attrs.len() > MAX_ATTRIBUTES {
+                    return Err(Unsupported("too-many-attributes"));
+                }
+                let el_specific = element_attrs(&lower);
+                let mut clean_attrs: Vec<(String, String)> = Vec::with_capacity(borrowed_attrs.len());
+                for attr in borrowed_attrs.iter() {
+                    if !attr.name.ns.is_empty() && &*attr.name.local != "xmlns" {
+                        return Err(Unsupported("namespaced-attribute"));
+                    }
+                    let attr_name = (&*attr.name.local).to_ascii_lowercase();
+                    let allowed = ALL_ATTRS.binary_search(&attr_name.as_str()).is_ok()
+                        || el_specific.contains(&attr_name.as_str())
+                        || is_allowed_data_attr(&attr_name);
+                    if !allowed {
+                        continue;
+                    }
+                    let mut val = attr.value.to_string();
+                    // CanvasSanitize custom transformer: `remove_spaces_from_ids`
+                    if attr_name == "id" && val.chars().any(char::is_whitespace) {
+                        val = val.chars().filter(|c| !c.is_whitespace()).collect();
+                    }
+                    // Protocol check
+                    if let Some(rule) = protocol_rule(&lower, &attr_name) {
+                        let proto = REGEX_PROTOCOL
+                            .captures(&val)
+                            .and_then(|c| c.get(1))
+                            .map(|m| m.as_str().to_ascii_lowercase());
+                        if !rule.allows(proto.as_deref()) {
+                            continue;
+                        }
+                        val = val.trim().to_string();
+                    }
+                    // Libxml2 workaround escaping
+                    if matches!(attr_name.as_str(), "action" | "href" | "src")
+                        || (lower == "a" && attr_name == "name")
+                    {
+                        if val.contains([' ', '"']) {
+                            val = val.replace(' ', "%20").replace('"', "%22");
+                        }
+                    }
+                    // Inline CSS sanitization
+                    if attr_name == "style" {
+                        let cleaned = clean_inline_css(&val)?;
+                        if cleaned.trim().is_empty() {
+                            continue;
+                        }
+                        val = cleaned;
+                    }
+                    clean_attrs.push((attr_name, val));
+                }
+
+                let mut clean_children = Vec::new();
+                if lower != "iframe" {
+                    let inner = kid.children.borrow().clone();
+                    sanitize_children(&inner, depth + 1, &mut clean_children)?;
+                }
+                out.push(OutNode::Element {
+                    name: lower,
+                    attrs: clean_attrs,
+                    children: clean_children,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn escape_text(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '\u{00A0}' => out.push_str("&nbsp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn escape_attr(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '\u{00A0}' => out.push_str("&nbsp;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(c),
+        }
+    }
+}
+
+fn serialize_nodes(nodes: &[OutNode], out: &mut String) {
+    for node in nodes {
+        match node {
+            OutNode::Text(t) => escape_text(t, out),
+            OutNode::Element {
+                name,
+                attrs,
+                children,
+            } => {
+                out.push('<');
+                out.push_str(name);
+                for (k, v) in attrs {
+                    out.push(' ');
+                    out.push_str(k);
+                    out.push_str("=\"");
+                    escape_attr(v, out);
+                    out.push('"');
+                }
+                out.push('>');
+                if VOID_ELEMENTS.binary_search(&name.as_str()).is_err() {
+                    serialize_nodes(children, out);
+                    out.push_str("</");
+                    out.push_str(name);
+                    out.push('>');
+                }
+            }
+        }
+    }
+}
+
+/// Ports `Sanitize.clean(html, CanvasSanitize::SANITIZE)`.
+pub fn clean_canvas(html: &str) -> Result<String, Unsupported> {
+    if html.is_empty() {
+        return Ok(String::new());
+    }
+    let pre = preprocess(html);
+    let rc = html5ever::parse_fragment(
+        RcDom::default(),
+        Default::default(),
+        QualName::new(None, ns!(html), local_name!("body")),
+        vec![],
+        false,
+    )
+    .one(pre.as_str());
+    // html5ever wraps fragment content inside an `<html>` child of document
+    let root_kids: Vec<Handle> = {
+        let doc_kids = rc.document.children.borrow();
+        if let Some(first) = doc_kids.first() {
+            if matches!(&first.data, NodeData::Element { name, .. } if &*name.local == "html")
+            {
+                first.children.borrow().clone()
+            } else {
+                doc_kids.clone()
+            }
+        } else {
+            vec![]
+        }
+    };
+    let mut cleaned = Vec::new();
+    sanitize_children(&root_kids, 0, &mut cleaned)?;
+    let mut out = String::with_capacity(pre.len());
+    serialize_nodes(&cleaned, &mut out);
+    Ok(out)
+}
+
+/// Ports `Nokogiri::HTML(html).text`: extracts all text content after HTML parsing.
+pub fn html_text(html: &str) -> String {
+    if !html.contains('<') && !html.contains('&') {
+        return html.to_string();
+    }
+    let rc = html5ever::parse_document(RcDom::default(), Default::default()).one(html);
+    let mut out = String::with_capacity(html.len());
+    collect_text(&rc.document, &mut out);
+    out
+}
+
+fn collect_text(handle: &Handle, out: &mut String) {
+    match &handle.data {
+        NodeData::Text { contents } => out.push_str(&contents.borrow()),
+        NodeData::Document | NodeData::Element { .. } => {
+            for kid in handle.children.borrow().iter() {
+                collect_text(kid, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basic_canvas_sanitize_cases() {
+        assert_eq!(
+            clean_canvas(r#"<a href="tel:+14123815500">Call Number</a>"#).unwrap(),
+            r#"<a href="tel:+14123815500">Call Number</a>"#
+        );
+        assert_eq!(
+            clean_canvas("<p lang='es' dir='rtl'>Hola</p>").unwrap(),
+            r#"<p lang="es" dir="rtl">Hola</p>"#
+        );
+        assert_eq!(
+            clean_canvas("<p data-item-id='1234'>Item</p>").unwrap(),
+            r#"<p data-item-id="1234">Item</p>"#
+        );
+        assert_eq!(
+            clean_canvas("<a data-method='post' data-url='javascript:alert(1)'>X</a>").unwrap(),
+            "<a>X</a>"
+        );
+        assert_eq!(
+            clean_canvas("<p><style>button { color: white; }</style>keep</p>").unwrap(),
+            "<p>keep</p>"
+        );
+        assert_eq!(
+            clean_canvas("<script>alert(1)</script><p>ok</p>").unwrap(),
+            "<p>ok</p>"
+        );
+        assert_eq!(
+            clean_canvas(r#"<div id="my id   with  tabs"></div>"#).unwrap(),
+            r#"<div id="myidwithtabs"></div>"#
+        );
+        assert_eq!(
+            clean_canvas(r#"<font face="Comic Sans MS" color="blue" size="3" bacon="yes">hi</font>"#)
+                .unwrap(),
+            r#"<font face="Comic Sans MS" color="blue" size="3">hi</font>"#
+        );
+        assert_eq!(
+            clean_canvas(r#"<math href="javascript:alert(1)">CLICKME</math>"#).unwrap(),
+            "<math>CLICKME</math>"
+        );
+        assert_eq!(
+            clean_canvas(r#"<div style="bacon: 5px; border-left-color: #fff;"></div>"#).unwrap(),
+            r#"<div style=" border-left-color: #fff;"></div>"#
+        );
+        assert_eq!(
+            clean_canvas(r#"<audio controls="" src="data:audio/mp3;base64,abc"></audio>"#).unwrap(),
+            r#"<audio controls="" src="data:audio/mp3;base64,abc"></audio>"#
+        );
+    }
+
+    #[test]
+    fn ruby_oracle_parity() {
+        let cases: &[(&str, &str, &str)] = &[
+            (
+                "<p>Hello <b>world</b> &amp; friends</p>",
+                "<p>Hello <b>world</b> &amp; friends</p>",
+                "Hello world & friends",
+            ),
+            ("<p>Line 1<br>Line 2</p>", "<p>Line 1<br>Line 2</p>", "Line 1Line 2"),
+            (
+                r#"<p><a href="https://example.com?a=1&b=2" target="_blank" onclick="evil()">Link</a></p>"#,
+                r#"<p><a href="https://example.com?a=1&amp;b=2" target="_blank">Link</a></p>"#,
+                "Link",
+            ),
+            (
+                r#"<a href="tel:+14123815500">Call Number</a>"#,
+                r#"<a href="tel:+14123815500">Call Number</a>"#,
+                "Call Number",
+            ),
+            ("<p lang='es' dir='rtl'>Hola</p>", r#"<p lang="es" dir="rtl">Hola</p>"#, "Hola"),
+            (
+                "<p data-item-id='1234' data-method='post' data-url='javascript:alert(1)' data-item-href='javascript:alert(2)'>Item</p>",
+                r#"<p data-item-id="1234" data-url="javascript:alert(1)" data-item-href="javascript:alert(2)">Item</p>"#,
+                "Item",
+            ),
+            (
+                r#"<track src="http://google.com"></track>"#,
+                r#"<track src="http://google.com">"#,
+                "",
+            ),
+            (r#"<math href="javascript:alert(1)">CLICKME</math>"#, "<math>CLICKME</math>", "CLICKME"),
+            (
+                r#"<abbr title="Internationalization">I18N</abbr>"#,
+                r#"<abbr title="Internationalization">I18N</abbr>"#,
+                "I18N",
+            ),
+            (
+                "<div style='margin: -18px;height: 10px;'></div>",
+                r#"<div style="margin: -18px;height: 10px;"></div>"#,
+                "",
+            ),
+            (
+                "<div style='bacon: 5px; border-left-color: #fff;'></div>",
+                r#"<div style=" border-left-color: #fff;"></div>"#,
+                "",
+            ),
+            (
+                r#"<font face="Comic Sans MS" color="blue" size="3" bacon="yes">hello</font>"#,
+                r#"<font face="Comic Sans MS" color="blue" size="3">hello</font>"#,
+                "hello",
+            ),
+            (
+                r#"<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow intent="power($base, $exp)"><mi arg="base" foo="bar">x</mi><mn arg="exp">2</mn></mrow></math>"#,
+                r#"<math xmlns="http://www.w3.org/1998/Math/MathML"><mrow intent="power($base, $exp)"><mi arg="base">x</mi><mn arg="exp">2</mn></mrow></math>"#,
+                "x2",
+            ),
+            (
+                r#"<math xmlns="http://www.w3.org/1998/Math/MathML"><mfrac numalign="left" denomalign="right"><mn>1</mn><mn>2</mn></mfrac></math>"#,
+                r#"<math xmlns="http://www.w3.org/1998/Math/MathML"><mfrac numalign="left" denomalign="right"><mn>1</mn><mn>2</mn></mfrac></math>"#,
+                "12",
+            ),
+            (
+                "<p><style>button { color: white !important; }</style>but not me</p>",
+                "<p>but not me</p>",
+                "button { color: white !important; }but not me",
+            ),
+            (
+                r#"<audio controls="" src="data:audio/mp3;base64,abc"></audio>"#,
+                r#"<audio controls="" src="data:audio/mp3;base64,abc"></audio>"#,
+                "",
+            ),
+            (
+                r#"<video controls="" src="data:video/mp4;base64,abc"></video>"#,
+                r#"<video controls="" src="data:video/mp4;base64,abc"></video>"#,
+                "",
+            ),
+            (
+                r#"<source type="audio/mp3" src="data:audio/mp3;base64,abc">"#,
+                r#"<source type="audio/mp3" src="data:audio/mp3;base64,abc">"#,
+                "",
+            ),
+            (
+                r#"<div id="my id    with      tabs    and  spaces"></div>"#,
+                r#"<div id="myidwithtabsandspaces"></div>"#,
+                "",
+            ),
+            ("<script>alert(1)</script><p>ok</p>", "<p>ok</p>", "alert(1)ok"),
+            ("<!-- comment --><p>hi</p>", "<p>hi</p>", "hi"),
+            (
+                "<p>foo &nbsp; bar < unknown > baz</p>",
+                "<p>foo &nbsp; bar &lt; unknown &gt; baz</p>",
+                "foo \u{00A0} bar < unknown > baz",
+            ),
+            (
+                "<div><p>nested</p><custom-tag>inner</custom-tag></div>",
+                "<div><p>nested</p>inner</div>",
+                "nestedinner",
+            ),
+            (
+                r#"<img src="https://example.com/a b.png" alt="pic" width="100">"#,
+                r#"<img src="https://example.com/a%20b.png" alt="pic" width="100">"#,
+                "",
+            ),
+            (
+                r#"<iframe src="https://example.com/embed" width="300" height="200">fallback</iframe>"#,
+                r#"<iframe src="https://example.com/embed" width="300" height="200"></iframe>"#,
+                "fallback",
+            ),
+            (
+                r#"<table><thead><tr><th scope="col">H</th></tr></thead><tbody><tr><td colspan="2">C</td></tr></tbody></table>"#,
+                r#"<table><thead><tr><th scope="col">H</th></tr></thead><tbody><tr><td colspan="2">C</td></tr></tbody></table>"#,
+                "HC",
+            ),
+            (
+                r#"<span style="font-family: 'Times New Roman','serif'; color: #17375e; font-size: 12pt; mso-fareast-font-family: 'Times New Roman';"><p></p></span>"#,
+                r#"<span style="font-family: 'Times New Roman','serif'; color: #17375e; font-size: 12pt; "><p></p></span>"#,
+                "",
+            ),
+        ];
+        for &(input, expected_clean, expected_text) in cases {
+            assert_eq!(clean_canvas(input).unwrap(), expected_clean, "clean mismatch for {input}");
+            assert_eq!(html_text(input), expected_text, "text mismatch for {input}");
+        }
+    }
+
+    #[test]
+    fn xss_fixtures_safe() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../gems/canvas_sanitize/spec/fixtures/xss");
+        let mut checked = 0usize;
+        for entry in std::fs::read_dir(&dir).expect("xss fixtures dir") {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) != Some("xss") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let mut lines = raw.splitn(2, '\n');
+            let check = lines.next().unwrap().trim();
+            let body = lines.next().unwrap_or("");
+            if let Ok(cleaned) = clean_canvas(body) {
+                let re = Regex::new(&format!("(?i){check}")).unwrap();
+                assert!(
+                    !re.is_match(&cleaned),
+                    "XSS fixture {:?} matched /{check}/i in cleaned output: {cleaned:?}",
+                    path.file_name().unwrap()
+                );
+            }
+            checked += 1;
+        }
+        assert!(checked >= 90, "expected >= 90 xss fixtures, got {checked}");
+    }
+
+    #[test]
+    fn html_text_extracts_plain_text() {
+        assert_eq!(html_text("plain text"), "plain text");
+        assert_eq!(html_text("<p>Hello <b>world</b> &amp; friends</p>"), "Hello world & friends");
+    }
+
+    #[test]
+    fn sorted_tables_invariant() {
+        assert!(ALLOWED_ELEMENTS.windows(2).all(|w| w[0] < w[1]));
+        assert!(ALL_ATTRS.windows(2).all(|w| w[0] < w[1]));
+        assert!(ALLOWED_CSS_PROPS.windows(2).all(|w| w[0] < w[1]));
+        assert!(REMOVE_CONTENTS.windows(2).all(|w| w[0] < w[1]));
+        assert!(WHITESPACE_ELEMENTS.windows(2).all(|w| w[0] < w[1]));
+        assert!(VOID_ELEMENTS.windows(2).all(|w| w[0] < w[1]));
+    }
+}
