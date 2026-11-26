@@ -19,15 +19,15 @@ use serde_json::{Map, Value, json};
 
 use super::crypto::{RedisClient, hmac_sha1_hex, random_hex, random_uuid_v4, sign_lti1_post_params};
 use super::settings::{
-    extension_setting_prop, label_for, parse_settings, tool_matches_domain, tool_matches_host,
-    tool_matches_url, valid_placements,
+    extension_setting_prop, has_placement, label_for, parse_settings, tool_matches_domain,
+    tool_matches_host, tool_matches_url, valid_placements,
 };
 use super::{ContextKind, Env, Outcome, path_id, require_user};
 use crate::AppState;
 use crate::api::{self, ApiError, Fallback};
 use crate::auth::Source;
 use crate::page::nav::{Crumb, esc};
-use crate::page::{self, CourseShell, Owner, Page, Shell};
+use crate::page::{self, AccountShell, CourseShell, Page, Shell};
 
 const SESSIONLESS_LAUNCH_PREFIX: &str = "external_tool:sessionless_launch:";
 const IFRAME_ALLOWANCES: &str = "geolocation *; microphone *; camera *; midi *; encrypted-media *; autoplay *; clipboard-write *; display-capture *; fullscreen *";
@@ -462,7 +462,10 @@ async fn external_tool_show_html_action(
     }
 
     let shell = Shell::load(&req).await?;
-    let cshell = CourseShell::load(&req, &shell, cid, &[]).await?;
+    let cshell = CourseShell::load(&req, &shell, cid, &["read"]).await?;
+    if !cshell.can("read") {
+        return Err(Fallback("external_tool_show unauthorized"));
+    }
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
@@ -479,9 +482,15 @@ async fn external_tool_show_html_action(
 
     let placement = req
         .params
-        .get("launch_type")
+        .get("placement")
+        .or_else(|| req.params.get("launch_type"))
         .filter(|s| !s.is_empty())
         .unwrap_or("course_navigation");
+    let placement_rows = db::placements_for_tools(pool, &[tool.id]).await?;
+    let tp: Vec<String> = placement_rows.into_iter().map(|(_, p)| p).collect();
+    if !has_placement(&tool, &tp, placement) {
+        return Err(Fallback("external tool not found redirect"));
+    }
     let settings = parse_settings(tool.settings.as_deref())?;
     let msg_type = extension_setting_prop(&tool, &settings, placement, "message_type");
     if matches!(
@@ -500,22 +509,44 @@ async fn external_tool_show_html_action(
         return Err(Fallback("lti custom variable expansion"));
     }
 
-    let display_type = req
-        .params
-        .get("display")
-        .filter(|s| !s.is_empty())
+    let is_valid_display = |d: &str| {
+        matches!(
+            d,
+            "borderless"
+                | "in_rce"
+                | "full_width"
+                | "in_context"
+                | "in_nav_context"
+                | "default"
+                | "full_width_in_context"
+                | "full_width_with_nav"
+        )
+    };
+    let tool_display = extension_setting_prop(&tool, &settings, placement, "display_type")
+        .as_str()
         .map(str::to_string)
-        .or_else(|| {
-            extension_setting_prop(&tool, &settings, placement, "display_type")
-                .as_str()
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| "default".to_string());
-    if !matches!(
-        display_type.as_str(),
-        "default" | "in_context" | "full_width" | "full_width_in_context" | "in_nav_context" | "full_width_with_nav"
-    ) {
+        .unwrap_or_else(|| "in_context".to_string());
+    let mut display_type = if is_valid_display(&tool_display) {
+        tool_display
+    } else {
+        "default".to_string()
+    };
+    let display_override = req
+        .params
+        .get("borderless")
+        .map(|_| "borderless")
+        .or_else(|| req.params.get("display"));
+    if let Some(ov) = display_override {
+        if is_valid_display(ov) {
+            display_type = ov.to_string();
+        }
+    }
+    if display_type == "in_rce" {
         return Err(Fallback("lti non-application display_type"));
+    }
+    let is_borderless = display_type == "borderless";
+    if is_borderless && tool.tool_id.as_deref() == Some("quizzes-2") {
+        return Err(Fallback("lti quizzes_next borderless launch"));
     }
 
     let preferred_url = req
@@ -564,7 +595,13 @@ async fn external_tool_show_html_action(
     )
     .await?;
 
-    let disable_post_only = shell.flag(Owner::Root, "disable_lti_post_only")
+    let disable_post_only = page_flag_enabled(
+        &req,
+        &shell,
+        canvas_db::feature_flags::ContextRef::Account(shell.root.id),
+        "disable_lti_post_only",
+    )
+    .await?
         || settings
             .get("oauth_compliant")
             .and_then(Value::as_bool)
@@ -607,79 +644,34 @@ async fn external_tool_show_html_action(
     }
 
     let label = label_for(&tool, &settings, Some(placement), "en");
-    let tool_form_id = format!("tool_form_{}", random_hex(8));
+    let tool_form_id = (u32::from_str_radix(&random_hex(4), 16).unwrap_or(0) % 1000).to_string();
     let post_message_token = random_uuid_v4();
     let analytics_id = tool
         .tool_id
         .clone()
         .unwrap_or_else(|| host_of_url(&resource_url).unwrap_or_else(|| "unknown".into()));
     let resource_path = path_of_url(&resource_url);
-    let launch_type_attr = if extension_setting_prop(&tool, &settings, placement, "windowTarget")
-        .as_str()
-        == Some("_blank")
-    {
-        "window"
-    } else {
-        ""
-    };
+    let launch_type_attr = if is_borderless { "self" } else { "" };
 
-    let mut html = String::with_capacity(4096);
-    if resource_url.starts_with("http://") {
-        html.push_str(
-            r#"<div class="alert alert-error" id="insecure_content_msg">
-    <p>You are trying to launch insecure content from within a secure site (canvas).  Some web browsers may prevent this content from loading.</p>
-    <p id="load_failure" class="hide">It looks like your content might not load.  You can use this button to try launching it in a new tab.</p>
-</div>
-"#,
-        );
-    }
-    html.push_str(&format!(
-        r#"<div class="tool_content_wrapper " data-tool-wrapper-id="{pmt}">
-  <form action="{action}" class="hide" method="POST" target="tool_content_{fid}" id="tool_form_{fid}" data-tool-launch-type="{ltype}" data-tool-id="{aid}" data-tool-path="{rpath}" data-message-type="tool_launch">
-"#,
-        pmt = esc(&post_message_token),
-        action = esc(&resource_url),
-        fid = esc(&tool_form_id),
-        ltype = esc(launch_type_attr),
-        aid = esc(&analytics_id),
-        rpath = esc(&resource_path),
-    ));
-    for (k, v) in &signed {
-        html.push_str(&format!(
-            "      <input type=\"hidden\" name=\"{}\" id=\"{}\" value=\"{}\" autocomplete=\"off\" />\n",
-            esc(k),
-            esc(k),
-            esc(v),
-        ));
-    }
-    html.push_str(&format!(
-        r#"  <div style="margin-bottom: 20px;">
-      <div class="load_tab">
-          This tool needs to be loaded in a new browser window
-          <div style="margin: 10px 0;">
-              <button class="btn" type="submit" data-expired_message="The session for this tool has expired. Please reload the page to access the tool again">
-                  Load {tool_label} in a new window
-              </button>
-          </div>
-      </div>
-      <div class="tab_loaded" style="display: none;">
-          This tool was successfully loaded in a new browser window. Reload the page to access the tool again.
-      </div>
-  </div>
-  </form>
-"#,
-        tool_label = esc(&label),
-    ));
-    if launch_type_attr != "window" {
-        html.push_str(&format!(
-            r#"  <iframe src="about:blank" name="tool_content_{fid}" id="tool_content_{fid}" class="tool_launch" allowfullscreen="true" webkitallowfullscreen="true" mozallowfullscreen="true" tabindex="0" title="{title}" style="height:100%;width:100%;" allow="{allow}" data-lti-launch="true"></iframe>
-"#,
-            fid = esc(&tool_form_id),
-            title = esc(&label),
-            allow = IFRAME_ALLOWANCES,
-        ));
-    }
-    html.push_str("</div>\n<div id=\"module_sequence_footer\"></div>");
+    let delay_key = format!(
+        "interop_8200_delay_form_submit_{}",
+        shell.global_id(shell.root.id)
+    );
+    let form_submit_delay = canvas_db::settings::get(pool, &delay_key).await?;
+
+    let html = render_lti_message_html(
+        &resource_url,
+        &signed,
+        Some(&tool_form_id),
+        &post_message_token,
+        launch_type_attr,
+        &analytics_id,
+        &resource_path,
+        "tool_launch",
+        &label,
+        "100%",
+        "100%",
+    );
 
     let mut page = Page::default();
     page.title = Some(label.clone());
@@ -689,27 +681,36 @@ async fn external_tool_show_html_action(
     });
     page.js_bundles.push("external_tools_show");
     page.js_bundles.push("external_tool_redirect");
-    page.js_bundles.push("edit_rubric");
+    let enhanced_rubrics_assignments =
+        page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Account(shell.site_admin), "enhanced_rubrics_assignments").await?
+            && page_flag_enabled(&req, &shell, canvas_db::feature_flags::ContextRef::Course(course.id), "enhanced_rubrics").await?;
+    if !enhanced_rubrics_assignments {
+        page.js_bundles.push("edit_rubric");
+    }
     let mut page = cshell.page(page);
-    match display_type.as_str() {
-        "full_width" => {
-            page.tabs = None;
-            page.crumbs.clear();
-            page.body_classes
-                .push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
-            page.css_bundles.push("external_tool_full_width");
-        }
-        "full_width_in_context" | "in_nav_context" => {
-            page.body_classes.push("full-width");
-            page.css_bundles.push("external_tool_full_width_in_context");
-        }
-        "full_width_with_nav" => {
-            page.body_classes
-                .push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
-            page.css_bundles.push("external_tool_full_width");
-        }
-        _ => {
-            page.body_classes.push("ic-framed-lti-tool");
+    if is_borderless {
+        page.borderless_lti = true;
+    } else {
+        match display_type.as_str() {
+            "full_width" => {
+                page.tabs = None;
+                page.crumbs.clear();
+                page.body_classes
+                    .push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
+                page.css_bundles.push("external_tool_full_width");
+            }
+            "full_width_in_context" | "in_nav_context" => {
+                page.body_classes.push("full-width");
+                page.css_bundles.push("external_tool_full_width_in_context");
+            }
+            "full_width_with_nav" => {
+                page.body_classes
+                    .push("full-width ic-no-flex-layout ic-full-screen-lti-tool");
+                page.css_bundles.push("external_tool_full_width");
+            }
+            _ => {
+                page.body_classes.push("ic-framed-lti-tool");
+            }
         }
     }
 
@@ -729,9 +730,15 @@ async fn external_tool_show_html_action(
         .insert("redirect_return_cancel_url".into(), json!(cancel_url));
     page.env.insert("course_id".into(), json!(course.id));
     page.env
+        .insert("active_context_tab".into(), json!(format!("context_external_tool_{}", tool.id)));
+    page.env
         .insert("LTI_TOOL_FORM_ID".into(), json!(tool_form_id));
     page.env
         .insert("LTI_LAUNCH_RESOURCE_URL".into(), json!(resource_url));
+    if let Some(delay) = form_submit_delay.filter(|s| !s.is_empty()) {
+        page.env
+            .insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
+    }
     page.content = html;
 
     page::render(&req, &shell, page).await
@@ -952,6 +959,20 @@ async fn build_lti1_launch_params(
         }
     }
 
+    let dim_param = |key: &str, default: &str| -> String {
+        let v = placement
+            .map(|p| extension_setting_prop(tool, settings, p, key))
+            .filter(|v| !v.is_null())
+            .or_else(|| settings.get(key).cloned())
+            .unwrap_or(Value::Null);
+        match v {
+            Value::Number(n) if n.as_i64().unwrap_or(0) > 0 => n.to_string(),
+            Value::String(s) if !s.is_empty() && s != "0" => s,
+            _ => default.to_string(),
+        }
+    };
+    out.insert("launch_presentation_width".into(), dim_param("selection_width", "800"));
+    out.insert("launch_presentation_height".into(), dim_param("selection_height", "400"));
     out.insert("launch_presentation_locale".into(), "en".into());
     out.insert("launch_presentation_document_target".into(), "iframe".into());
     out.insert("launch_presentation_return_url".into(), return_url.to_string());
@@ -1082,6 +1103,15 @@ async fn build_lti1_html_params(
         }
     }
 
+    let dim_param = |key: &str, default: &str| -> String {
+        match extension_setting_prop(tool, settings, placement, key) {
+            Value::Number(n) if n.as_i64().unwrap_or(0) > 0 => n.to_string(),
+            Value::String(s) if !s.is_empty() && s != "0" => s,
+            _ => default.to_string(),
+        }
+    };
+    out.insert("launch_presentation_width".into(), dim_param("selection_width", "800"));
+    out.insert("launch_presentation_height".into(), dim_param("selection_height", "400"));
     out.insert("launch_presentation_locale".into(), "en".into());
     out.insert("launch_presentation_document_target".into(), "iframe".into());
     out.insert("launch_presentation_return_url".into(), return_url.to_string());
@@ -1267,56 +1297,359 @@ fn path_of_url(raw: &str) -> String {
     }
 }
 
-/// Helper for `GET /{courses,accounts}/{id}/external_tools/sessionless_launch`:
-/// returns 404 plain text when verifier is missing/expired; falls back to Rails
-/// for the `borderless_lti` HTML layout when a valid cached launch exists.
+/// `ApplicationController#tool_dimensions` (`app/controllers/application_controller.rb`).
+async fn page_flag_enabled(
+    req: &page::Req,
+    shell: &Shell,
+    target_ref: canvas_db::feature_flags::ContextRef,
+    flag: &str,
+) -> Result<bool, Fallback> {
+    let fenv = canvas_flags::Env {
+        pool: req.ctx.app.db.default_pool(),
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let Some(t) = canvas_flags::Target::load(&fenv, target_ref)
+        .await
+        .map_err(|_| Fallback("flag target"))?
+    else {
+        return Ok(false);
+    };
+    fenv.feature_enabled(&t, flag)
+        .await
+        .map_err(|_| Fallback("flag eval"))
+}
+
+/// Renders `app/views/lti/_lti_message.html.erb` + `app/views/lti/_launch_iframe.html.erb`.
+#[allow(clippy::too_many_arguments)]
+fn render_lti_message_html(
+    resource_url: &str,
+    params: &BTreeMap<String, String>,
+    tool_form_id: Option<&str>,
+    post_message_token: &str,
+    launch_type_attr: &str,
+    analytics_id: &str,
+    resource_path: &str,
+    message_type: &str,
+    label: &str,
+    selection_width: &str,
+    selection_height: &str,
+) -> String {
+    let mut html = String::with_capacity(4096);
+    if resource_url.starts_with("http://") {
+        html.push_str(
+            r#"<div class="alert alert-error" id="insecure_content_msg">
+    <p>You are trying to launch insecure content from within a secure site (canvas).  Some web browsers may prevent this content from loading.</p>
+    <p id="load_failure" class="hide">It looks like your content might not load.  You can use this button to try launching it in a new tab.</p>
+</div>
+"#,
+        );
+    }
+    let full_height = selection_height == "100%";
+    let custom_cls = if full_height { "" } else { "custom_height" };
+    let height_attr = if full_height {
+        ""
+    } else {
+        " data-height_overridden=\"true\""
+    };
+    let (target_name, form_id) = match tool_form_id {
+        Some(fid) => (format!("tool_content_{fid}"), format!("tool_form_{fid}")),
+        None => ("tool_content".to_string(), "tool_form".to_string()),
+    };
+    html.push_str(&format!(
+        r#"<div class="tool_content_wrapper {cls}" data-tool-wrapper-id="{pmt}"{hattr}>
+  <form action="{action}" class="hide" method="POST" target="{target}" id="{fid}" data-tool-launch-type="{ltype}" data-tool-id="{aid}" data-tool-path="{rpath}" data-message-type="{mtype}">
+"#,
+        cls = custom_cls,
+        pmt = esc(post_message_token),
+        hattr = height_attr,
+        action = esc(resource_url),
+        target = esc(&target_name),
+        fid = esc(&form_id),
+        ltype = esc(launch_type_attr),
+        aid = esc(analytics_id),
+        rpath = esc(resource_path),
+        mtype = esc(message_type),
+    ));
+    for (k, v) in params {
+        html.push_str(&format!(
+            "      <input type=\"hidden\" name=\"{}\" id=\"{}\" value=\"{}\" autocomplete=\"off\" />\n",
+            esc(k),
+            esc(k),
+            esc(v),
+        ));
+    }
+    html.push_str(&format!(
+        r#"  <div style="margin-bottom: 20px;">
+      <div class="load_tab">
+          This tool needs to be loaded in a new browser window
+          <div style="margin: 10px 0;">
+              <button class="btn" type="submit" data-expired_message="The session for this tool has expired. Please reload the page to access the tool again">
+                  Load {tool_label} in a new window
+              </button>
+          </div>
+      </div>
+      <div class="tab_loaded" style="display: none;">
+          This tool was successfully loaded in a new browser window. Reload the page to access the tool again.
+      </div>
+  </div>
+  </form>
+"#,
+        tool_label = esc(label),
+    ));
+    if launch_type_attr != "window" {
+        html.push_str(&format!(
+            r#"  <iframe src="about:blank" name="{target}" id="{target}" class="tool_launch" allowfullscreen="allowfullscreen" webkitallowfullscreen="true" mozallowfullscreen="true" tabindex="0" title="{title}" style="height:{h};width:{w};" allow="{allow}" data-lti-launch="true"></iframe>
+"#,
+            target = esc(&target_name),
+            title = esc(label),
+            h = esc(selection_height),
+            w = esc(selection_width),
+            allow = IFRAME_ALLOWANCES,
+        ));
+    }
+    html.push_str("</div>\n<div id=\"module_sequence_footer\"></div>");
+    html
+}
+
+/// `GET /courses/{course_id}/external_tools/sessionless_launch`:
+/// returns 404 plain text when verifier is missing/expired, or renders
+/// `lti/unframed_launch` with `layout: "borderless_lti"` and consumes the Redis key.
 pub async fn course_sessionless_launch_html(
     State(app): State<AppState>,
-    Path(_course_id): Path<String>,
+    Path(course_id): Path<String>,
     req: Request,
 ) -> Response {
-    sessionless_launch_missing_check(app, req, "Course").await
+    sessionless_launch_html(app, req, "Course", course_id).await
 }
 
 pub async fn account_sessionless_launch_html(
     State(app): State<AppState>,
-    Path(_account_id): Path<String>,
+    Path(account_id): Path<String>,
     req: Request,
 ) -> Response {
-    sessionless_launch_missing_check(app, req, "Account").await
+    sessionless_launch_html(app, req, "Account", account_id).await
 }
 
-async fn sessionless_launch_missing_check(
+fn sessionless_not_found() -> Response {
+    let mut res = (
+        StatusCode::NOT_FOUND,
+        "Cannot locate launch request, please try again.",
+    )
+        .into_response();
+    res.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    super::ims_services::with_no_store(res)
+}
+
+async fn sessionless_launch_html(
     app: AppState,
     req: Request,
     context_type: &'static str,
+    raw_context_id: String,
 ) -> Response {
-    let (parts, body) = req.into_parts();
-    let params = api::Params::from_query(parts.uri.query().unwrap_or(""));
+    let query = req.uri().query().unwrap_or("");
+    let params = api::Params::from_query(query);
     if params.get("session_token").is_some() {
-        return crate::proxy::forward_parts(&app, parts, body, "sessionless launch session_token").await;
+        let (parts, body) = req.into_parts();
+        return crate::proxy::forward_parts(&app, parts, body, "sessionless launch session_token")
+            .await;
     }
-    let verifier = params.get("verifier").unwrap_or("");
-    let not_found = || {
-        let mut res = (
-            StatusCode::NOT_FOUND,
-            "Cannot locate launch request, please try again.",
-        )
-            .into_response();
-        res.headers_mut().insert(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static("text/plain; charset=utf-8"),
-        );
-        super::ims_services::with_no_store(res)
-    };
+    let verifier = params.get("verifier").unwrap_or("").to_string();
     if verifier.is_empty() {
-        return not_found();
+        return sessionless_not_found();
     }
     let redis_key = format!("{context_type}:{SESSIONLESS_LAUNCH_PREFIX}{verifier}");
-    if let Some(mut redis) = RedisClient::connect() {
-        if redis.get(&redis_key).is_none() {
-            return not_found();
+    let cached = RedisClient::connect().and_then(|mut r| r.get(&redis_key));
+    if cached.is_none() {
+        return sessionless_not_found();
+    }
+    page::serve(app, req, move |req| async move {
+        sessionless_launch_page(req, context_type, raw_context_id, redis_key).await
+    })
+    .await
+}
+
+async fn sessionless_launch_page(
+    req: page::Req,
+    context_type: &'static str,
+    raw_context_id: String,
+    redis_key: String,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let shard = canvas_db::default_shard_id(pool).await?;
+    let ctx_id = parse_local_id(&raw_context_id, shard)?;
+
+    let shell = Shell::load(&req).await?;
+    let mut redis = RedisClient::connect().ok_or(Fallback("redis unavailable"))?;
+    let Some(raw_json) = redis.get(&redis_key) else {
+        return Ok(sessionless_not_found());
+    };
+    let ls: Value = serde_json::from_str(&raw_json).map_err(|_| Fallback("sessionless json"))?;
+    let raw_launch_url = ls
+        .get("launch_url")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let tool_name = ls
+        .get("tool_name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let mut tool_params = BTreeMap::new();
+    if let Some(obj) = ls.get("tool_settings").and_then(Value::as_object) {
+        for (k, v) in obj {
+            let s = match v {
+                Value::String(s) => s.clone(),
+                Value::Null => String::new(),
+                other => other.to_string(),
+            };
+            tool_params.insert(k.clone(), s);
         }
     }
-    crate::proxy::forward_parts(&app, parts, body, "borderless_lti layout").await
+
+    // Look up tool (to check quizzes_next redirect / environment overrides / asset logging).
+    let tool_id_meta = ls
+        .pointer("/metadata/tool_id")
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    let mut found_tool: Option<ExternalToolRow> = None;
+    let sa_enh_rubrics = page_flag_enabled(
+        &req,
+        &shell,
+        canvas_db::feature_flags::ContextRef::Account(shell.site_admin),
+        "enhanced_rubrics_assignments",
+    )
+    .await?;
+
+    let (mut page, enhanced_rubrics_assignments, course_root_for_log) = match context_type {
+        "Course" => {
+            let cshell = CourseShell::load(&req, &shell, ctx_id, &[]).await?;
+            let Some(course) = db::find_course(pool, ctx_id).await? else {
+                return Err(Fallback("course not found"));
+            };
+            let chain = db::account_chain(pool, course.account_id).await?;
+            let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+            let tools =
+                db::list_active_tools_for_contexts(pool, &[course.id], &account_ids, &[]).await?;
+            if let Some(tid) = tool_id_meta {
+                found_tool = tools.iter().find(|t| t.id == tid).cloned();
+            }
+            if found_tool.is_none() && !raw_launch_url.is_empty() {
+                found_tool = find_tool_from_url(&tools, &raw_launch_url, None);
+            }
+            let enh = sa_enh_rubrics
+                && page_flag_enabled(
+                    &req,
+                    &shell,
+                    canvas_db::feature_flags::ContextRef::Course(course.id),
+                    "enhanced_rubrics",
+                )
+                .await?;
+            (cshell.page(Page::default()), enh, Some((course.id, course.root_account_id)))
+        }
+        "Account" => {
+            let ashell = AccountShell::load(&req, &shell, ctx_id, &[]).await?;
+            let chain = db::account_chain(pool, ctx_id).await?;
+            let account_ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+            let tools = db::list_active_tools_for_contexts(pool, &[], &account_ids, &[]).await?;
+            if let Some(tid) = tool_id_meta {
+                found_tool = tools.iter().find(|t| t.id == tid).cloned();
+            }
+            if found_tool.is_none() && !raw_launch_url.is_empty() {
+                found_tool = find_tool_from_url(&tools, &raw_launch_url, None);
+            }
+            let enh = sa_enh_rubrics
+                && page_flag_enabled(
+                    &req,
+                    &shell,
+                    canvas_db::feature_flags::ContextRef::Account(ctx_id),
+                    "enhanced_rubrics",
+                )
+                .await?;
+            (ashell.page(Page::default()), enh, None)
+        }
+        _ => return Err(Fallback("sessionless unknown context")),
+    };
+
+    if let Some(ref tool) = found_tool {
+        if tool.tool_id.as_deref() == Some("quizzes-2") {
+            return Err(Fallback("sessionless quizzes_next"));
+        }
+        let settings = parse_settings(tool.settings.as_deref())?;
+        if settings.get("environments").is_some_and(|v| !v.is_null()) {
+            return Err(Fallback("sessionless environment overrides"));
+        }
+    }
+
+    let resource_url = if raw_launch_url.starts_with("http://") || raw_launch_url.starts_with("https://") {
+        raw_launch_url
+    } else {
+        "about:blank".to_string()
+    };
+    let analytics_id = ls
+        .get("analytics_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| host_of_url(&resource_url))
+        .unwrap_or_else(|| "unknown".into());
+    let resource_path = path_of_url(&resource_url);
+    let msg_type = match tool_params.get("lti_message_type").map(String::as_str) {
+        Some("basic-lti-launch-request") | None => "tool_launch",
+        Some(other) => other,
+    };
+    let post_message_token = random_uuid_v4();
+    let html = render_lti_message_html(
+        &resource_url,
+        &tool_params,
+        None,
+        &post_message_token,
+        "self",
+        &analytics_id,
+        &resource_path,
+        msg_type,
+        &tool_name,
+        "100%",
+        "100%",
+    );
+
+    let delay_key = format!(
+        "interop_8200_delay_form_submit_{}",
+        shell.global_id(shell.root.id)
+    );
+    if let Some(delay) = canvas_db::settings::get(pool, &delay_key).await?.filter(|s| !s.is_empty()) {
+        page.env
+            .insert("LTI_FORM_SUBMIT_DELAY".into(), json!(delay));
+    }
+    page.title = Some(tool_name);
+    page.js_bundles.push("external_tools_show");
+    if !enhanced_rubrics_assignments {
+        page.js_bundles.push("edit_rubric");
+    }
+    page.borderless_lti = true;
+    page.content = html;
+
+    let res = page::render(&req, &shell, page).await?;
+    // Only consume the single-use verifier once Rust is definitely serving the response.
+    redis.del(&redis_key);
+    if let (Some(tool), Some((cid, raid)), Some(login)) =
+        (found_tool, course_root_for_log, req.ctx.login.as_ref())
+    {
+        let _ = db::log_asset_user_access(
+            pool,
+            login.user.id,
+            cid,
+            raid,
+            &format!("context_external_tool_{}", tool.id),
+            "external_tools",
+            "external_tools",
+            req.ctx.clock.now_naive(),
+        )
+        .await;
+    }
+    Ok(res)
 }
