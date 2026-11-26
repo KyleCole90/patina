@@ -51,6 +51,7 @@ pub fn routes() -> Router<AppState> {
         .route("/favicon.ico", ported(get(favicon)))
         .route("/api/v1/error_reports", ported(post(error_reports_create)))
         .route("/courses/{course_id}/canvas_career_validation", ported(get(horizon_validate_course)))
+        .route("/api/session", ported(get(api_session_not_found)))
 }
 
 type Outcome = Result<Response, Fallback>;
@@ -975,6 +976,64 @@ pub async fn horizon_validate_course(
             return Err(Fallback("horizon course entities"));
         }
         Ok(call.json(json!({ "errors": {} })))
+    })
+    .await
+}
+
+/// Unmatched `GET /api/session` handled by Rails `ExceptionsApp` (404).
+/// XHR and explicit JSON requests get the rescue JSON body; browser HTML
+/// requests (including `fetch` with `Accept: */*`) get the 404 layout page.
+pub async fn api_session_not_found(State(app): State<AppState>, req: Request) -> Response {
+    let is_xhr = req
+        .headers()
+        .get("x-requested-with")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("xmlhttprequest"));
+    let accept = req
+        .headers()
+        .get(header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("*/*");
+    let explicit_json = accept.contains("application/json")
+        && !accept.contains("text/html")
+        && !accept.contains("*/*");
+    if is_xhr || explicit_json {
+        let mut res = (
+            StatusCode::NOT_FOUND,
+            serde_json::to_string(&json!({
+                "errors": { "base": "Unexpected error, ID: unknown" },
+                "status": "404 Not Found",
+            }))
+            .expect("json"),
+        )
+            .into_response();
+        let h = res.headers_mut();
+        h.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json; charset=utf-8"),
+        );
+        h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        h.insert(header::VARY, HeaderValue::from_static("Accept"));
+        return res;
+    }
+    page::serve(app, req, |r| async move {
+        let shell = page::Shell::load(&r).await?;
+        let mut p = page::Page {
+            title: Some("Page Not Found".into()),
+            js_bundles: vec!["not_found_index"],
+            css_bundles: vec!["not_found_index"],
+            content: "<div>\n  <div id=\"not_found_root\"></div>\n\n<div class=\"ic-Error-page\">\n  <h1>Page Not Found</h1>\n</div>\n</div>".into(),
+            ..Default::default()
+        };
+        // ApplicationController#render_rescue_action checks `if ActionController::InvalidAuthenticityToken`
+        // (the class constant is always truthy), so every HTML rescue sets this key.
+        p.env.insert(
+            "SENTRY_BOOT_MESSAGE".into(),
+            json!("Invalid authenticity token on post"),
+        );
+        let mut res = page::render(&r, &shell, p).await?;
+        *res.status_mut() = StatusCode::NOT_FOUND;
+        Ok(res)
     })
     .await
 }
