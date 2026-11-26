@@ -399,7 +399,7 @@ async fn course_user_search_page(
         "temporary_enrollments_edit",
         "temporary_enrollments_delete",
     ];
-    let ctx = AccountShell::load(&req, &shell, account_id, EXTRA_RIGHTS).await?;
+    let ctx = AccountShell::load_any_root(&req, &shell, account_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return Err(Fallback("course_user_search unauthorized"));
     }
@@ -579,7 +579,12 @@ async fn course_user_search_page(
     let mut js_perms = Map::new();
     js_perms.insert("can_read_course_list".into(), json!(can_read_course_list));
     js_perms.insert("can_read_roster".into(), json!(can_read_roster));
-    js_perms.insert("can_create_dsr".into(), json!(dsr_on && ctx.can("manage_dsr_requests")));
+    let can_create_dsr = if req.ctx.app.flags.exists("enable_dsr_requests") {
+        json!(dsr_on && ctx.can("manage_dsr_requests"))
+    } else {
+        Value::Null
+    };
+    js_perms.insert("can_create_dsr".into(), can_create_dsr);
     js_perms.insert("can_create_courses".into(), json!(ctx.can("create_courses")));
     js_perms.insert("can_create_users".into(), json!(root_manage_user_logins));
     js_perms.insert("can_read_sis".into(), json!(ctx.can("read_sis")));

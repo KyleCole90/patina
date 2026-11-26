@@ -448,6 +448,22 @@ impl AccountShell {
     }
 
     pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
+        Self::load_with(req, shell, id, extra, false).await
+    }
+
+    /// [`AccountShell::load`] for an account under another root account. Only
+    /// for handlers that read the account's own root account (not `shell.root`).
+    pub async fn load_any_root(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<AccountShell, Fallback> {
+        Self::load_with(req, shell, id, extra, true).await
+    }
+
+    async fn load_with(
+        req: &Req,
+        shell: &Shell,
+        id: i64,
+        extra: &[&'static str],
+        any_root: bool,
+    ) -> Result<AccountShell, Fallback> {
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let account = db::account(pool, id).await?.ok_or(Fallback("account row"))?;
@@ -455,7 +471,7 @@ impl AccountShell {
             return Err(Fallback("account state"));
         }
         let root = account.root_account_id.filter(|&r| r != 0).unwrap_or(account.id);
-        if root != shell.root.id || id == shell.site_admin {
+        if (!any_root && root != shell.root.id) || id == shell.site_admin {
             return Err(Fallback("account outside the domain root"));
         }
         if account.default_time_zone.as_deref().is_some_and(|z| z != "UTC" && z != "Etc/UTC") {
@@ -469,7 +485,7 @@ impl AccountShell {
             pool,
             &Scope {
                 users: vec![UserId(me)],
-                accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin), AccountId(id)],
+                accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin), AccountId(root), AccountId(id)],
                 courses: vec![],
             },
         )
@@ -481,7 +497,7 @@ impl AccountShell {
         let mut flags = Flags::new(&env).await?;
         let ctx = ContextRef::Account(id);
         let sa = ContextRef::Account(shell.site_admin);
-        let rootc = ContextRef::Account(shell.root.id);
+        let rootc = ContextRef::Account(root);
         if flags.get(ctx, "new_quizzes_native_experience").await? {
             return Err(Fallback("account navigation flag"));
         }
@@ -501,6 +517,14 @@ impl AccountShell {
         }
         let a11y = flags.get(ctx, "a11y_checker").await? || flags.get(sa, "a11y_checker_ga2_features").await?;
         let stats = flags.get(sa, "a11y_checker_account_statistics").await? && a11y;
+        let eportfolios_deprecated = if root == shell.root.id {
+            shell.root_settings.get("enable_eportfolios") == Some(&Yaml::Boolean(true))
+                && shell.flag(Owner::Root, "eportfolio_deprecation_notice")
+        } else {
+            facts.accounts.get(&AccountId(root)).is_some_and(|ra| {
+                ra.settings.get("enable_eportfolios") == Some(&Yaml::Boolean(true))
+            }) && flags.get(rootc, "eportfolio_deprecation_notice").await?
+        };
         let af = AccountFacts {
             id,
             root: is_root,
@@ -514,8 +538,7 @@ impl AccountShell {
             admin_tools: ["undelete_courses", "view_course_changes", "view_grade_changes", "view_notifications"]
                 .iter()
                 .any(|p| manageable(&facts, &flags, id, is_root, p) && can(p)),
-            eportfolios_deprecated: shell.root_settings.get("enable_eportfolios") == Some(&Yaml::Boolean(true))
-                && shell.flag(Owner::Root, "eportfolio_deprecation_notice"),
+            eportfolios_deprecated,
             tools,
         };
         let tabs = nav::account_tabs(&af, &can);
