@@ -587,6 +587,28 @@ fn build_custom_help_links(
     feedback: bool,
     roles: &[&str],
 ) -> Result<Vec<Value>, Fallback> {
+    let featured = account_help_links(raw_settings, ada, feedback)?;
+    // InfoController#help_links role filter
+    let out: Vec<Value> = featured
+        .into_iter()
+        .filter(|m| {
+            let Some(Value::Array(avail)) = m.get("available_to") else { return false };
+            avail.iter().any(|r| {
+                let Some(rs) = r.as_str() else { return false };
+                rs == "user" || roles.contains(&rs) || (roles == ["user"] && rs == "unenrolled")
+            })
+        })
+        .map(Value::Object)
+        .collect();
+    Ok(out)
+}
+
+/// `Account#help_links` for an account's raw `settings` YAML.
+pub(crate) fn account_help_links(
+    raw_settings: Option<&str>,
+    ada: bool,
+    feedback: bool,
+) -> Result<Vec<Map<String, Value>>, Fallback> {
     let raw = raw_settings.ok_or(Fallback("custom help links yaml"))?;
     let doc = yaml::decode(raw).map_err(|_| Fallback("custom help links yaml"))?;
     let pairs = match &doc {
@@ -668,20 +690,7 @@ fn build_custom_help_links(
     let (mut featured, not_featured): (Vec<_>, Vec<_>) =
         result.into_iter().partition(|m| m.get("is_featured").is_some_and(|v| !matches!(v, Value::Null | Value::Bool(false))));
     featured.extend(not_featured);
-
-    // InfoController#help_links role filter
-    let out: Vec<Value> = featured
-        .into_iter()
-        .filter(|m| {
-            let Some(Value::Array(avail)) = m.get("available_to") else { return false };
-            avail.iter().any(|r| {
-                let Some(rs) = r.as_str() else { return false };
-                rs == "user" || roles.contains(&rs) || (roles == ["user"] && rs == "unenrolled")
-            })
-        })
-        .map(Value::Object)
-        .collect();
-    Ok(out)
+    Ok(featured)
 }
 
 /// `GET /favicon.ico`: static file served from `public/favicon.ico`.
