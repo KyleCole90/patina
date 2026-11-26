@@ -1,0 +1,69 @@
+<div id="sidebar_content">
+{% if syllabus_course_summary %}<div class="mini_month">
+  <div class="mini-cal-header">
+    <button class="prev_month_link Button Button--icon-action"><i class="icon-arrow-open-left"></i><span class="screenreader-only">Prev month</span></button>
+    <button class="next_month_link Button Button--icon-action"><i class="icon-arrow-open-right"></i><span class="screenreader-only">Next month</span></button>
+    <span class="mini-cal-month-and-year">
+      <span class="month_name">{{ month_name }}</span>
+      <span class="year_number">{{ year_number }}</span>
+    </span>
+  </div>
+  <div style="display: none;">
+    <span class="month_number">{{ month_number }}</span>
+  </div>
+  <table class="mini_calendar" cellspacing="0">
+    <caption class="screenreader-only">Calendar</caption>
+    <thead>
+      <tr>
+        {% for dn in day_names %}<th scope="col">
+            <span class="screenreader-only">
+              {{ dn }}
+            </span>
+          </th>
+        {% endfor %}</tr>
+    </thead>
+    <tbody>
+      {% for week in weeks %}<tr class="mini_calendar_week">
+        {% for d in week %}<td id="{{ d.id }}" class="{{ d.class_attr }}">
+            <div class="day_wrapper">
+              <span class="screenreader-only">{{ d.sr_date }}</span>
+              <span class="day_number" aria-hidden="true">
+                {{ d.day }}
+              </span>
+              <span class="screenreader-only previous_month_text">Previous month</span>
+              <span class="screenreader-only next_month_text">Next month</span>
+              <span class="screenreader-only today_text">Today</span>
+              <span class="screenreader-only event_link_text">Click to view event details</span>
+            </div>
+          </td>
+        {% endfor %}</tr>
+      {% endfor %}</tbody>
+  </table>
+</div>
+<div aria-label="Assignment Weights">
+{% if weighted %}<h2>Assignments are weighted by group:</h2>
+
+  <table class="summary">
+    <thead>
+    <tr>
+      <th scope='col'>Group</th>
+      <th scope='col'>Weight</th>
+    </tr>
+    </thead>
+    <tbody>
+    {% if groups|length == 0 %}<tr>
+        <th scope='row' colspan="2">No Groups Set Up</th>
+      </tr>
+    {% else %}{% for g in groups %}<tr>
+          <th scope='row'>{{ g.name }}</th>
+          <td>{{ g.weight_display }}</td>
+        </tr>
+      {% endfor %}<tr style="font-weight: bold;">
+        <th scope='row'>Total</th>
+        <td>{{ total_weight_display }}</td>
+      </tr>
+    {% endif %}</tbody>
+  </table>
+{% else %}<h2>Course assignments are not weighted.</h2>
+{% endif %}</div>
+{% endif %}</div>

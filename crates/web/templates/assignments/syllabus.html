@@ -1,0 +1,67 @@
+<div class="ic-Action-header">
+  <div class="ic-Action-header__Primary">
+    <h1 class="ic-Action-header__Heading">{{ header_content }}</h1>
+  </div>
+  <div class="ic-Action-header__Secondary">
+  {% if show_summary %}<a href="#" class="jump_to_today_link">Jump to Today</a>
+  {% endif %}{% if can_edit %}{% if syllabus_versioning %}<button
+        id="syllabus_revisions_btn"
+        class="btn btn-primary"
+        data-show-text="View revision history"
+        data-hide-text="Hide revision history"
+      >
+        View revision history
+      </button>
+    {% endif %}<button class="edit_syllabus_link btn button-sidebar-wide" aria-expanded="false"><i class="icon-edit"></i> Edit</button>
+  {% endif %}</div>
+</div>
+
+<div id="course_syllabus" style="margin-bottom: 10px;" class="user_content" data-resource-type="syllabus.body" data-resource-id="{{ course_id }}">
+  {{ syllabus_body_html|safe }}
+</div>
+<div id="course_syllabus_details" style="{% if not show_help_text %}display: none;{% endif %}">
+  {{ help_text_html|safe }}
+</div>
+<form id="edit_course_syllabus_form" style="display: none; margin-bottom: 10px;" action="/courses/{{ course_id }}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{{ csrf_input|safe }}
+  <label for="course_syllabus_body">{{ description_label }}:</label>
+  <div class="clear"></div>
+  <textarea style="width: 100%; height: 300px;" id="course_syllabus_body" name="course[syllabus_body]">
+</textarea>
+
+  {% if show_summary_checkbox %}<div class="ic-Form-control ic-Form-control--checkbox">
+      <input name="course[syllabus_course_summary]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1" {% if syllabus_course_summary %}checked="checked" {% endif %}name="course[syllabus_course_summary]" id="course_syllabus_course_summary" />
+      <label class="ic-Label" for="course_syllabus_course_summary">Show Course Summary</label>
+    </div>
+  {% endif %}
+  <div class='form-actions'>
+    <button type="button" class="btn cancel_button">Cancel</button>
+    <button type="submit" class='btn btn-primary'>{{ submit_btn_text }}</button>
+  </div>
+</form>
+
+{% if show_summary %}<h2>Course Summary:</h2>
+
+<div id="syllabusContainer">
+  <div id="syllabus_links">
+  </div>
+  <table id="syllabus" class="ic-Table ic-Table--condensed">
+    <caption class="screenreader-only">
+      Course Summary
+    </caption>
+    <thead>
+      <tr>
+        <th scope="col">Date</th>
+        <th scope="col">Details</th>
+        <th scope="col" class='due'>Due</th>
+      </tr>
+    </thead>
+    <tbody id="syllabusTableBody">
+      <tr>
+        <td scope="row" colspan="3">
+          <div id="loading_indicator" />
+        </td>
+      </tr>
+    </tbody>
+  </table>
+</div>
+{% endif %}

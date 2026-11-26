@@ -41,7 +41,8 @@ use super::{jwt_encryption_key, parse_id, random_uuid_v4};
 use crate::AppState;
 use crate::api::Fallback;
 use crate::page::env_helpers::{
-    ConditionalReleaseOpts, account_inherited_bool, course_date_range_json, course_inherited_bool,
+    ConditionalReleaseOpts, ContextActionSource, account_inherited_bool, insert_context_action_source,
+    insert_tutorial_js_env, course_date_range_json, course_inherited_bool,
     insert_conditional_release_js_env, section_list_json,
 };
 use crate::page::rce::{RceContext, RceInputs, ToolContext, external_tools_display_hashes, insert_rce_js_env};
@@ -72,6 +73,18 @@ const SHOW_RIGHTS: &[&'static str] = &[
     "manage_groups_manage",
     "direct_share",
     "use_student_view",
+];
+
+const SYLLABUS_RIGHTS: &[&'static str] = &[
+    "read",
+    "read_syllabus",
+    "read_as_admin",
+    "manage",
+    "manage_files_add",
+    "manage_files_edit",
+    "manage_course_content_add",
+    "manage_course_content_edit",
+    "manage_course_content_delete",
 ];
 
 const DEFAULT_GRADING_SCHEME: &[(&str, f64)] = &[
@@ -126,6 +139,13 @@ fn templates() -> &'static Environment<'static> {
             include_str!("../../../templates/assignments/show_sidebar.html"),
         )
         .expect("show_sidebar.html template");
+        e.add_template("syllabus.html", include_str!("../../../templates/assignments/syllabus.html"))
+            .expect("syllabus.html template");
+        e.add_template(
+            "syllabus_right_side.html",
+            include_str!("../../../templates/assignments/syllabus_right_side.html"),
+        )
+        .expect("syllabus_right_side.html template");
         e.add_template(
             "rubrics_component.html",
             include_str!("../../../templates/assignments/rubrics_component.html"),
@@ -3110,11 +3130,266 @@ async fn syllabus_inner(req: Req, raw_course: String) -> Result<Response, Fallba
     }
     let course_id = parse_id(&raw_course, "course_id")?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, SYLLABUS_RIGHTS).await?;
     if !ctx.can("read") && !ctx.can("read_syllabus") {
         return Err(Fallback("assignments#syllabus unauthorized HTML"));
     }
-    Err(Fallback("assignments#syllabus html view"))
+    // `syllabus_user_content` passes `user: nil, is_public: true` without `read`.
+    if !ctx.can("read") {
+        return Err(Fallback("assignments#syllabus public read_syllabus"));
+    }
+    if !ctx.tab_enabled(page::nav::TAB_SYLLABUS) {
+        return Err(Fallback("assignments#syllabus tab disabled"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let course = store::syllabus_course(pool, course_id).await?;
+    let body = course.syllabus_body.as_deref();
+    if body.is_some_and(|b| !syllabus_body_is_plain(b)) {
+        return Err(Fallback("assignments#syllabus html view"));
+    }
+    let summary = Settings::parse(course.settings.as_deref())
+        .get("syllabus_course_summary")
+        .map_or(true, |v| !matches!(v, Yaml::Boolean(false)) && !matches!(v, Yaml::String(s) if s == "false" || s == "0"));
+    let weighted = course.group_weighting_scheme.as_deref() == Some("percent");
+    let groups = if summary {
+        if store::course_has_grading_periods(pool, course_id, course.enrollment_term_id).await? {
+            return Err(Fallback("assignments#syllabus grading periods sidebar"));
+        }
+        let g = store::syllabus_assignment_groups(pool, course_id).await?;
+        if weighted && g.windows(2).any(|w| w[0].0 == w[1].0) {
+            // Rails orders ties by an ICU collation key on `name`.
+            return Err(Fallback("assignments#syllabus group position tie"));
+        }
+        g
+    } else {
+        vec![]
+    };
+    let fenv = flag_env(&req, &shell);
+    let acct_target = Target::load(&fenv, ContextRef::Account(course.account_id))
+        .await?
+        .ok_or(Fallback("syllabus account flag target"))?;
+    let versioning = fenv.feature_enabled(&acct_target, "syllabus_versioning").await?;
+    // `show_immersive_reader?` adds a layout mount point the port doesn't render.
+    let root_target = Target::load(&fenv, ContextRef::Account(course.root_account_id))
+        .await?
+        .ok_or(Fallback("syllabus root flag target"))?;
+    let user_target = Target::load(&fenv, ContextRef::User(shell.user.id))
+        .await?
+        .ok_or(Fallback("syllabus user flag target"))?;
+    if fenv.feature_enabled(&root_target, "immersive_reader_wiki_pages").await?
+        || fenv.feature_enabled(&user_target, "user_immersive_reader_wiki_pages").await?
+    {
+        return Err(Fallback("assignments#syllabus immersive reader"));
+    }
+    let can_edit = ctx.can("manage_course_content_edit");
+    let can_manage_content = ctx.can("manage_course_content_add")
+        || ctx.can("manage_course_content_edit")
+        || ctx.can("manage_course_content_delete");
+
+    // `rce_js_env` runs first in the action.
+    let mut env = Map::new();
+    let files_tab_enabled = ctx.tab_enabled(page::nav::TAB_FILES);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &req.host,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled,
+            },
+            account_chain: None,
+        },
+    )
+    .await?;
+    insert_context_action_source(&mut env, ContextActionSource::Syllabus);
+    insert_tutorial_js_env(&mut env, pool, &fenv, &shell, true, ctx.can("manage")).await?;
+    if summary {
+        env.insert("SYLLABUS_PER_PAGE".into(), json!(100));
+    }
+    env.insert("CAN_READ".into(), json!(true));
+    env.insert("SYLLABUS_BODY".into(), json!(body.unwrap_or("")));
+
+    // `log_asset_access(["syllabus", @context], "syllabus", "other")`
+    let me = shell.user.id;
+    let membership_type = canvas_db::courses_rows::first_course_enrollment_type(pool, course_id, me).await?;
+    let _ = canvas_db::courses_rows::log_course_asset_access(
+        pool,
+        me,
+        course_id,
+        course.root_account_id,
+        &format!("syllabus:course_{course_id}"),
+        "syllabus",
+        "other",
+        membership_type.as_deref(),
+        course.name.as_deref(),
+        req.ctx.clock.now_naive(),
+    )
+    .await;
+
+    let today = req.ctx.clock.now_naive().date();
+    let weeks = mini_calendar_weeks(today);
+    let (month_name, year) = (MONTH_NAMES[today.month0() as usize], today.year());
+    let mut tally = 0.0;
+    let groups_ctx: Vec<Value> = groups
+        .iter()
+        .map(|(_, name, w)| {
+            tally += w.unwrap_or(0.0);
+            json!({
+                "name": name.clone().unwrap_or_else(|| "Group".into()),
+                "weight_display": w.map_or_else(|| "none".to_string(), percentage),
+            })
+        })
+        .collect();
+    let help_text_html = "<p>The syllabus page shows a table-oriented view of the course schedule, and the basics of\ncourse grading.  You can add any other comments, notes, or thoughts you have about the course\nstructure, course policies or anything else.</p>\n\n<p>To add some comments, click the &quot;Edit&quot; link at the top.</p>";
+    let tpl = templates();
+    let content = tpl
+        .get_template("syllabus.html")
+        .and_then(|t| {
+            t.render(context! {
+                header_content => "Course Syllabus",
+                show_summary => summary,
+                can_edit,
+                syllabus_versioning => versioning,
+                course_id,
+                syllabus_body_html => body.unwrap_or(""),
+                show_help_text => can_manage_content && body.is_none_or(|b| b.trim().is_empty()),
+                help_text_html,
+                csrf_input => syllabus_csrf_input(&req),
+                description_label => "Syllabus Description",
+                show_summary_checkbox => true,
+                syllabus_course_summary => summary,
+                submit_btn_text => "Update Syllabus",
+            })
+        })
+        .map_err(|_| Fallback("syllabus template"))?;
+    let right_side = tpl
+        .get_template("syllabus_right_side.html")
+        .and_then(|t| {
+            t.render(context! {
+                syllabus_course_summary => summary,
+                month_name,
+                year_number => year,
+                month_number => today.month(),
+                day_names => DAY_NAMES,
+                weeks,
+                weighted,
+                groups => groups_ctx,
+                total_weight_display => percentage(tally),
+            })
+        })
+        .map_err(|_| Fallback("syllabus right side template"))?;
+
+    let name = ctx.course.name.clone().unwrap_or_default();
+    let mut css_bundles = vec!["tinymce"];
+    if summary {
+        css_bundles.push("syllabus");
+    }
+    let mut prefetches = String::new();
+    let a = assets::get().map_err(Fallback)?;
+    let entries = a.entries();
+    for url in a.scripts_for("syllabus") {
+        if !entries.contains(&url) {
+            prefetches.push_str(&format!(
+                "<link rel=\"preload\" href=\"{}\" as=\"script\" type=\"text/javascript\">\n",
+                crate::redirect::html_escape(&url)
+            ));
+        }
+    }
+    prefetches.push_str("<script>\n//<![CDATA[\n(window.deferredBundles || (window.deferredBundles = [])).push('syllabus');\n//]]>\n</script>");
+    let page = ctx.page(Page {
+        title: Some(format!("Syllabus for {name}")),
+        css_bundles,
+        env,
+        crumbs: vec![Crumb::link("Syllabus", format!("/courses/{course_id}/assignments/syllabus"))],
+        active_tab: Some("syllabus"),
+        context_in_env: true,
+        content,
+        right_side: Some(right_side),
+        prefetches,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
+}
+
+const MONTH_NAMES: [&str; 12] = [
+    "January", "February", "March", "April", "May", "June", "July", "August", "September", "October",
+    "November", "December",
+];
+const DAY_NAMES: [&str; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/// `user_content` reparses the body with Nokogiri; only bodies it leaves byte-identical are served.
+fn syllabus_body_is_plain(b: &str) -> bool {
+    let mut rest = b;
+    if b.contains('&') {
+        return false;
+    }
+    while let Some(i) = rest.find('<') {
+        let Some(j) = rest[i..].find('>') else { return false };
+        let tag = &rest[i + 1..i + j];
+        if !matches!(tag, "p" | "/p" | "strong" | "/strong" | "em" | "/em" | "br") {
+            return false;
+        }
+        rest = &rest[i + j + 1..];
+    }
+    !rest.contains('>')
+}
+
+/// `I18n.n(x, percentage: true)`: precision 5, insignificant zeros stripped.
+fn percentage(x: f64) -> String {
+    let s = format!("{x:.5}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    format!("{s}%")
+}
+
+fn syllabus_csrf_input(req: &Req) -> String {
+    if !req.ctx.csrf.protect {
+        return String::new();
+    }
+    let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+    getrandom::fill(&mut pad).expect("OS randomness");
+    let tok = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+    format!(
+        "<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
+        crate::redirect::html_escape(&tok)
+    )
+}
+
+/// `calendars/_mini_calendar.html.erb`'s six weeks, starting the Sunday on or before the
+/// last day of the previous month.
+fn mini_calendar_weeks(today: chrono::NaiveDate) -> Vec<Vec<Value>> {
+    let first = today.with_day(1).expect("day 1");
+    let last_prev = first.pred_opt().expect("prev day");
+    let mut day = last_prev - chrono::Duration::days(i64::from(last_prev.weekday().num_days_from_sunday()));
+    let cur = first.month();
+    let mut weeks = vec![];
+    for _ in 0..6 {
+        let mut week = vec![];
+        for _ in 0..7 {
+            let month_class = if day.month() == cur {
+                "current_month".to_string()
+            } else if day.month() == (cur + 1) % 12 {
+                "other_month next_month".to_string()
+            } else {
+                "other_month previous_month".to_string()
+            };
+            let today_class = if day == today { " today" } else { "" };
+            week.push(json!({
+                "id": day.format("mini_day_%Y_%m_%d").to_string(),
+                "class_attr": format!("mini_calendar_day day {month_class}{today_class} {}", day.format("date_%m_%d_%Y")),
+                "sr_date": day.format("%e %B %Y").to_string(),
+                "day": day.day(),
+            }));
+            day = day.succ_opt().expect("next day");
+        }
+        weeks.push(week);
+    }
+    weeks
 }
 
 async fn rubric_inner(

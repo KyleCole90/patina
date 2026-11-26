@@ -3589,3 +3589,41 @@ pub async fn touch_assignment(
         .await?;
     Ok(())
 }
+
+/// The `courses` columns `assignments#syllabus` reads.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SyllabusCourse {
+    pub name: Option<String>,
+    pub syllabus_body: Option<String>,
+    pub settings: Option<String>,
+    pub group_weighting_scheme: Option<String>,
+    pub enrollment_term_id: Option<i64>,
+    pub account_id: i64,
+    pub root_account_id: i64,
+}
+
+pub async fn syllabus_course(pool: &PgPool, course_id: i64) -> Result<SyllabusCourse, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT name, syllabus_body, settings, group_weighting_scheme, enrollment_term_id, \
+                account_id, root_account_id \
+         FROM courses WHERE id = $1",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `@context.assignment_groups.active.order(:position, name)` for the syllabus sidebar.
+pub async fn syllabus_assignment_groups(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(Option<i32>, Option<String>, Option<f64>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT position, name, group_weight FROM assignment_groups \
+         WHERE context_id = $1 AND context_type = 'Course' AND workflow_state <> 'deleted' \
+         ORDER BY position, name, id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
