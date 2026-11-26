@@ -445,9 +445,15 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     }
     let account_chain = db::account_chain_settings(pool, course.account_id).await?;
     let account_chain_ids: Vec<i64> = account_chain.iter().map(|(id, _)| *id).collect();
-    if db::has_post_grades_lti_tools(pool, course.id, &account_chain_ids).await? {
-        return Err(Fallback("gradebooks#show with post_grades LTI tools"));
-    }
+    let post_grades_ltis = load_post_grades_ltis(
+        pool,
+        &fenv,
+        course.id,
+        course.root_account_id,
+        &account_chain_ids,
+        &shell.base_url,
+    )
+    .await?;
     // Note: `performance_improvements_for_gradebook` flag is on by default in Canvas,
     // while `Services::PlatformServiceGradebook.use_graphql?` is false unless configured
     // via private DynamicSettings (`platform_service_gradebook.yml`, default `{}`).
@@ -798,7 +804,7 @@ async fn handle_gradebook_show(req: Req, raw_course_id: String) -> Result<Respon
     );
     gb_options.insert("post_grades_feature".into(), json!(false));
     gb_options.insert("post_grades_enhanced_modal".into(), json!(post_grades_enhanced));
-    gb_options.insert("post_grades_ltis".into(), json!([]));
+    gb_options.insert("post_grades_ltis".into(), Value::Array(post_grades_ltis));
     gb_options.insert("post_manually".into(), json!(post_manually));
     gb_options.insert("proxy_submissions_allowed".into(), json!(proxy_uploads));
     gb_options.insert("publish_to_sis_enabled".into(), json!(false));
@@ -1737,4 +1743,127 @@ async fn handle_gradebook_uploads_new(
         ..Default::default()
     });
     page::render(&req, &shell, page).await
+}
+
+/// Ports `GradebooksController#post_grades_ltis` (`app/controllers/gradebooks_controller.rb:440-488`)
+/// via `Lti::AppLaunchCollator.bookmarked_collection(@context, [:post_grades]).paginate(per_page: 11)`.
+async fn load_post_grades_ltis(
+    pool: &canvas_db::PgPool,
+    fenv: &FlagEnv<'_>,
+    course_id: i64,
+    root_account_id: i64,
+    account_chain_ids: &[i64],
+    base_url: &str,
+) -> Result<Vec<Value>, Fallback> {
+    use canvas_db::lti_rows as lti_db;
+    use crate::routes::lti::settings as lti_settings;
+
+    const MAX_POST_GRADES_TOOLS_PLUS_ONE: usize = 11;
+    let mut all_tools =
+        lti_db::list_active_tools_for_contexts(pool, &[course_id], account_chain_ids, &[]).await?;
+    if flag_on(fenv, ContextRef::Account(root_account_id), "lti_registrations_next").await?
+        && all_tools.iter().any(|t| t.lti_version != "1.1")
+    {
+        let mut paths = Vec::with_capacity(account_chain_ids.len() + 1);
+        let mut cur = String::new();
+        for &aid in account_chain_ids.iter().rev() {
+            cur.push_str(&format!("a{aid}."));
+            paths.push(cur.clone());
+        }
+        cur.push_str(&format!("c{course_id}."));
+        paths.push(cur);
+        let allowed_ids: std::collections::HashSet<i64> =
+            lti_db::context_control_available_deployment_ids(pool, &paths)
+                .await?
+                .into_iter()
+                .collect();
+        all_tools.retain(|t| t.lti_version == "1.1" || allowed_ids.contains(&t.id));
+    }
+    let tool_ids: Vec<i64> = all_tools.iter().map(|t| t.id).collect();
+
+    let placement_rows = lti_db::placements_for_tools(pool, &tool_ids).await?;
+    let mut has_post_grades_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    for (tid, p) in placement_rows {
+        if p == "post_grades" {
+            has_post_grades_ids.insert(tid);
+        }
+    }
+
+    enum Item {
+        Lti1(lti_db::ExternalToolRow),
+        Lti2(lti_db::MessageHandlerLaunchRow),
+    }
+    impl Item {
+        fn sort_key(&self) -> (String, i64) {
+            match self {
+                Item::Lti1(t) => (t.name.to_lowercase(), t.id),
+                Item::Lti2(m) => (m.resource_name.to_lowercase(), m.id),
+            }
+        }
+    }
+
+    let mut items: Vec<Item> = all_tools
+        .into_iter()
+        .filter(|t| has_post_grades_ids.contains(&t.id))
+        .map(Item::Lti1)
+        .collect();
+
+    let proxies =
+        lti_db::find_proxies_for_context(pool, "Course", course_id, account_chain_ids, true).await?;
+    if !proxies.is_empty() {
+        let proxy_ids: Vec<i64> = proxies.iter().map(|p| p.id).collect();
+        let exclude_migrated =
+            flag_on(fenv, ContextRef::Account(root_account_id), "lti_asset_processor_tii_migration")
+                .await?;
+        let mhs = lti_db::find_message_handlers_for_proxies(
+            pool,
+            &proxy_ids,
+            &["post_grades".to_string()],
+            exclude_migrated,
+        )
+        .await?;
+        items.extend(mhs.into_iter().map(Item::Lti2));
+    }
+
+    items.sort_by_key(Item::sort_key);
+    items.truncate(MAX_POST_GRADES_TOOLS_PLUS_ONE);
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item {
+            Item::Lti1(tool) => {
+                let settings = lti_settings::parse_settings(tool.settings.as_deref())?;
+                let name = lti_settings::label_for(&tool, &settings, Some("post_grades"), "en");
+                let data_width =
+                    lti_settings::extension_setting_prop(&tool, &settings, "post_grades", "launch_width");
+                let data_height =
+                    lti_settings::extension_setting_prop(&tool, &settings, "post_grades", "launch_height");
+                out.push(json!({
+                    "id": tool.id,
+                    "data_url": format!(
+                        "{base_url}/courses/{course_id}/external_tools/{}?display=borderless&launch_type=post_grades",
+                        tool.id
+                    ),
+                    "name": name,
+                    "type": "lti",
+                    "data_width": data_width,
+                    "data_height": data_height,
+                }));
+            }
+            Item::Lti2(mh) => {
+                out.push(json!({
+                    "id": mh.id,
+                    "data_url": format!(
+                        "{base_url}/courses/{course_id}/lti/basic_lti_launch_request/{}?display=borderless",
+                        mh.id
+                    ),
+                    "name": mh.resource_name,
+                    "type": "lti",
+                    "data_width": Value::Null,
+                    "data_height": Value::Null,
+                }));
+            }
+        }
+    }
+    Ok(out)
 }
