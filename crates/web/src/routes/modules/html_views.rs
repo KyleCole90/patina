@@ -753,13 +753,67 @@ async fn index_page(
     {
         return Err(Fallback("context_modules#index k5 subject course"));
     }
+    let page = index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false).await?;
+    page::render(&req, &shell, page).await
+}
 
-    let ctx = CourseShell::load(&req, &shell, cid, INDEX_RIGHTS).await?;
+/// The classic modules content `courses#show` renders when the course
+/// home view is modules (`_content_next` with `course_home: true`).
+pub(crate) struct CourseHomeModules {
+    pub env: Map<String, Value>,
+    pub content: String,
+    pub keyboard_navigation: Option<String>,
+    pub instui_header: bool,
+    pub can_add_or_edit: bool,
+}
+
+/// `load_modules` plus `_content_next` for the course home page. The
+/// caller has already authorized `read`; no side effects run here.
+pub(crate) async fn course_home_classic(
+    req: &Req,
+    shell: &Shell,
+    cid: i64,
+) -> Result<CourseHomeModules, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let Some(course_row) = mdb::find_course(pool, cid).await? else {
+        return Err(Fallback("course not found"));
+    };
+    let name = course_row.name.clone().unwrap_or_default();
+    let mut page = index_build(req, shell, cid, course_row, None, true).await?;
+    // `_content_next` with `course_home: true` swaps the h1 for these.
+    const H1: &str = r##"<h1 class="context-modules-title screenreader-only">Course Modules</h1>"##;
+    page.content = page.content.replacen(
+        H1,
+        &format!(
+            r##"<div class="screenreader-only">{}</div><h2 class="context-modules-title screenreader-only">Course Modules</h2>"##,
+            crate::redirect::html_escape(&name)
+        ),
+        1,
+    );
+    Ok(CourseHomeModules {
+        instui_header: !page.js_bundles.contains(&"context_modules_publish_menu"),
+        can_add_or_edit: page.js_bundles.contains(&"select_content_dialog"),
+        env: page.env,
+        content: page.content,
+        keyboard_navigation: page.keyboard_navigation,
+    })
+}
+
+async fn index_build(
+    req: &Req,
+    shell: &Shell,
+    cid: i64,
+    course_row: mdb::CourseRow,
+    cookie_header: Option<&str>,
+    course_home: bool,
+) -> Result<Page, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let ctx = CourseShell::load(req, shell, cid, INDEX_RIGHTS).await?;
     if !ctx.can("read") {
         return Err(Fallback("context_modules#index unauthorized"));
     }
     let is_student = ctx.can("participate_as_student");
-    if is_student && !ctx.tab_enabled(TAB_MODULES) {
+    if is_student && !course_home && !ctx.tab_enabled(TAB_MODULES) {
         return Err(Fallback("context_modules#index modules tab disabled"));
     }
 
@@ -785,6 +839,9 @@ async fn index_page(
     // reload (course_modules2_student_spec :82, :413); Rails keeps it.
     if use_rewrite && !can_read_as_admin {
         return Err(Fallback("context_modules#index V2 student view"));
+    }
+    if use_rewrite && course_home {
+        return Err(Fallback("courses#show modules V2 via modules"));
     }
 
     let me = shell.user.id;
@@ -1476,6 +1533,9 @@ async fn index_page(
         (Some(page_title), jb, cb, html, kb)
     };
 
+    if course_home {
+        return Ok(Page { js_bundles, env, content, keyboard_navigation, ..Page::default() });
+    }
     // Side effects (ONLY after all fallbacks!)
     if is_student && !modules.is_empty() {
         let _ = super::progression::evaluate_for_modules(
@@ -1522,7 +1582,7 @@ async fn index_page(
         student_view_button,
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    Ok(page)
 }
 
 // ============================================================================

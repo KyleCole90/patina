@@ -628,7 +628,32 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
     let mut classic_instui_header = false;
     let mut classic_can_add_or_edit = false;
     let mut classic_kb_nav: Option<String> = None;
-    if is_modules_home {
+    // Non-empty classic modules: render `load_modules` + `_content_next`
+    // with the modules index renderer (`course_home: true`).
+    let mut delegated = false;
+    if is_modules_classic
+        && !mdb::course_modules(pool, cid, can_read_as_admin).await?.is_empty()
+    {
+        if is_student {
+            let mods = mdb::course_modules(pool, cid, can_read_as_admin).await?;
+            let mod_ids: Vec<i64> = mods.iter().map(|m| m.id).collect();
+            let progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
+            let prog_mids: HashSet<i64> =
+                progs.iter().filter_map(|p| p.context_module_id).collect();
+            if mod_ids.iter().any(|mid| !prog_mids.contains(mid)) {
+                return Err(Fallback("courses#show modules student progression"));
+            }
+        }
+        let m: crate::routes::modules::progression::CourseHomeModules =
+            crate::routes::modules::progression::course_home_classic(&req, &shell, cid).await?;
+        env.extend(m.env);
+        classic_modules_html = Some(m.content);
+        classic_instui_header = m.instui_header;
+        classic_can_add_or_edit = m.can_add_or_edit;
+        classic_kb_nav = m.keyboard_navigation;
+        delegated = true;
+    }
+    if is_modules_home && !delegated {
         let course_env = pedb::course_env(pool, cid)
             .await?
             .ok_or(Fallback("courses#show modules course_env"))?;
@@ -670,9 +695,6 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
             return Err(Fallback("courses#show modules selective release"));
         }
         let modules = mdb::course_modules(pool, cid, can_read_as_admin).await?;
-        if is_modules_classic && !modules.is_empty() {
-            return Err(Fallback("courses#show non-empty classic modules"));
-        }
         let mod_ids: Vec<i64> = modules.iter().map(|m| m.id).collect();
         if is_student && !modules.is_empty() {
             let progs = mdb::progressions_for_user(pool, me, &mod_ids).await?;
