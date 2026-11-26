@@ -10,11 +10,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use canvas_db::calendar_rows::CalendarEventRow;
 use canvas_db::dashboard_rows::{
-    self as db, PlannerAssignmentRow, PlannerDiscussionRow, PlannerNoteRow, PlannerOverrideRow,
-    PlannerQuizRow, PlannerSubAssignmentRow, PlannerSubStatusRow, PlannerSubmittableDiscussionRow,
-    PlannerUngradedQuizRow, PlannerWikiPageRow,
+    self as db, PlannerAssignmentRow, PlannerDiscussionRow, PlannerFeedbackCommentRow,
+    PlannerNoteRow, PlannerOverrideRow, PlannerQuizRow, PlannerSubAssignmentRow,
+    PlannerSubStatusRow, PlannerSubmittableDiscussionRow, PlannerUngradedQuizRow,
+    PlannerWikiPageRow,
 };
 use canvas_flags::{Env, Target};
+use canvas_policy::Policy;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::assignment::{AssignmentNeed, AssignmentRows, AssignmentView};
@@ -29,6 +31,7 @@ use super::{
 };
 use crate::AppState;
 use crate::api::{self, ApiError, Call, Fallback, Page};
+use crate::policy_flags::PolicyFlags;
 use crate::routes::calendar::assignments_cal::{CwCalPerm, encryption_key, jwt_encryption_key};
 use crate::routes::calendar::json::calendar_url_for;
 use crate::routes::calendar::tz::CalTz;
@@ -1202,10 +1205,90 @@ async fn planner_items_action(
             .into_iter()
             .map(|s| (s.assignment_id, s))
             .collect();
-    // If any submission has teacher feedback comments, fall back so avatar_url + Nokogiri text stripping match Rails.
-    if sub_statuses.values().any(|s| s.has_teacher_comment) {
-        return Err(Fallback("planner submission feedback_data"));
-    }
+    let feedback_sub_ids: Vec<i64> = sub_statuses
+        .values()
+        .filter(|s| s.has_teacher_comment)
+        .map(|s| s.id)
+        .collect();
+    // Match `Submission#read_state(target_user)`: when no `content_participations`
+    // row exists for `(Submission, s.id, target_user)`, a posted submission with
+    // a score or teacher comment is unread.
+    let candidate_unread_sub_ids: Vec<i64> = sub_statuses
+        .values()
+        .filter(|s| {
+            !s.has_unread_participation
+                && s.posted_at.is_some()
+                && (s.score.is_some() || s.has_teacher_comment)
+        })
+        .map(|s| s.id)
+        .collect();
+    let subs_with_any_participation: HashSet<i64> = if candidate_unread_sub_ids.is_empty() {
+        HashSet::new()
+    } else {
+        canvas_db::submissions_rows::content_participations_for_submissions(
+            pool,
+            &candidate_unread_sub_ids,
+            target_user,
+        )
+        .await?
+        .into_iter()
+        .map(|cp| cp.content_id)
+        .collect()
+    };
+    let unread_sub_ids: HashSet<i64> = sub_statuses
+        .values()
+        .filter(|s| {
+            s.has_unread_participation
+                || (s.posted_at.is_some()
+                    && (s.score.is_some() || s.has_teacher_comment)
+                    && !subs_with_any_participation.contains(&s.id))
+        })
+        .map(|s| s.id)
+        .collect();
+    let use_html_comment = call
+        .params
+        .value("use_html_comment")
+        .is_some_and(|v| !matches!(v, crate::api::Param::Null | crate::api::Param::Bool(false)));
+    let teacher_comments: HashMap<i64, PlannerFeedbackCommentRow> = if feedback_sub_ids.is_empty() {
+        HashMap::new()
+    } else {
+        db::planner_last_teacher_comments(pool, target_user, &feedback_sub_ids)
+            .await?
+            .into_iter()
+            .map(|c| (c.submission_id, c))
+            .collect()
+    };
+    let feedback_authors: HashMap<i64, canvas_db::serializer_rows::User> =
+        if teacher_comments.is_empty() {
+            HashMap::new()
+        } else {
+            let aids: Vec<i64> = teacher_comments
+                .values()
+                .filter_map(|c| c.author_id)
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            if aids.is_empty() {
+                HashMap::new()
+            } else {
+                canvas_db::serializer_rows::users(pool, &aids)
+                    .await?
+                    .into_iter()
+                    .map(|u| (u.id, u))
+                    .collect()
+            }
+        };
+    let avatar_fallback_url = if teacher_comments.is_empty() {
+        String::new()
+    } else {
+        let cdn = canvas_db::settings::get(pool, "cdn_host")
+            .await?
+            .filter(|s| !s.trim().is_empty());
+        match cdn {
+            Some(host) => format!("http://{host}/images/messages/avatar-50.png"),
+            None => format!("{image_origin}/images/messages/avatar-50.png"),
+        }
+    };
 
     let sub_quizzes: HashMap<i64, PlannerQuizRow> = db::planner_submittable_quizzes(pool, &sub_quiz_ids)
         .await?
@@ -1309,21 +1392,78 @@ async fn planner_items_action(
     let gids_vec: Vec<i64> = ref_gids.into_iter().collect();
     let uids_vec: Vec<i64> = ref_uids.into_iter().collect();
     let aids_vec: Vec<i64> = ref_aids.into_iter().collect();
-    let cinfo_map: HashMap<i64, (Option<String>, Option<String>)> = db::course_basic_info(pool, &cids_vec)
-        .await?
-        .into_iter()
-        .map(|(id, name, settings, ..)| (id, (name, settings)))
-        .collect();
+    let cinfo_raw = db::course_basic_info(pool, &cids_vec).await?;
+    let mut cinfo_map: HashMap<i64, (Option<String>, Option<String>)> = HashMap::new();
+    let mut rqd_candidates: Vec<(i64, i64, i64)> = Vec::new();
+    for (id, name, settings, account_id, root_account_id, _) in cinfo_raw {
+        let s = canvas_policy::facts::Settings::parse(settings.as_deref());
+        if s.truthy("horizon_course") {
+            return Err(Fallback("planner horizon or restrict_quantitative_data course"));
+        }
+        if s.truthy("restrict_quantitative_data") {
+            rqd_candidates.push((id, account_id, root_account_id));
+        }
+        cinfo_map.insert(id, (name, settings));
+    }
     let gnames: HashMap<i64, Option<String>> = db::group_names(pool, &gids_vec).await?.into_iter().collect();
     let unames: HashMap<i64, Option<String>> = db::user_names(pool, &uids_vec).await?.into_iter().collect();
     let anames: HashMap<i64, Option<String>> = db::account_names(pool, &aids_vec).await?.into_iter().collect();
 
-    // Check for Horizon courses or restrict_quantitative_data
-    for (cid, (_, csettings)) in &cinfo_map {
-        let s = canvas_policy::facts::Settings::parse(csettings.as_deref());
-        if s.truthy("horizon_course") || s.truthy("restrict_quantitative_data") {
-            let _ = cid;
-            return Err(Fallback("planner horizon or restrict_quantitative_data course"));
+    // Course#restrict_quantitative_data?(@current_user):
+    // root_account.feature_enabled?(:restrict_quantitative_data) && course.restrict_quantitative_data
+    // && !account.grants_right?(@current_user, :manage)
+    let mut rqd_courses: HashSet<i64> = HashSet::new();
+    if !rqd_candidates.is_empty() {
+        let mut rqd_flag_cache: HashMap<i64, bool> = HashMap::new();
+        let mut flagged_candidates: Vec<(i64, i64)> = Vec::new();
+        for (cid, aid, raid) in rqd_candidates {
+            let enabled = if let Some(&v) = rqd_flag_cache.get(&raid) {
+                v
+            } else {
+                let t = Target::account(&flag_env, raid).await?;
+                let v = flag_env.feature_enabled(&t, "restrict_quantitative_data").await?;
+                rqd_flag_cache.insert(raid, v);
+                v
+            };
+            if enabled {
+                flagged_candidates.push((cid, aid));
+            }
+        }
+        if !flagged_candidates.is_empty() {
+            let mut acct_ids: Vec<AccountId> = flagged_candidates
+                .iter()
+                .map(|&(_, aid)| AccountId(aid))
+                .collect();
+            acct_ids.push(AccountId(site_admin));
+            acct_ids.push(AccountId(call.ctx.domain_root_account.id));
+            acct_ids.sort_by_key(|a| a.0);
+            acct_ids.dedup();
+            let scope = GroupScope {
+                users: vec![UserId(me)],
+                accounts: acct_ids,
+                ..GroupScope::default()
+            };
+            let rqd_facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
+            let mut rqd_flags = PolicyFlags::new(&call.ctx.app.flags);
+            let managed_accts: HashSet<i64> = rqd_flags
+                .settle(&flag_env, |features| {
+                    let p = Policy::new(&rqd_facts, features, now);
+                    let mut out = HashSet::new();
+                    for &(_, aid) in &flagged_candidates {
+                        if let Some(pa) = p.facts.accounts.get(&AccountId(aid)) {
+                            if p.grants(pa, Some(UserId(me)), "manage") {
+                                out.insert(aid);
+                            }
+                        }
+                    }
+                    out
+                })
+                .await?;
+            for (cid, aid) in flagged_candidates {
+                if !managed_accts.contains(&aid) {
+                    rqd_courses.insert(cid);
+                }
+            }
         }
     }
 
@@ -1376,8 +1516,16 @@ async fn planner_items_action(
             }
             Entry::Asg(a) => {
                 let sub_opt = sub_statuses.get(&a.id);
-                let (subs_json, sub_new_act, has_feedback_url) =
-                    build_planner_sub_status(a, sub_opt, now)?;
+                let (subs_json, sub_new_act, has_feedback_url) = build_planner_sub_status(
+                    a,
+                    sub_opt,
+                    &unread_sub_ids,
+                    &teacher_comments,
+                    &feedback_authors,
+                    use_html_comment,
+                    &avatar_fallback_url,
+                    now,
+                )?;
                 let quiz_opt = if a.submission_types.as_deref() == Some("online_quiz") {
                     a.quiz_id.and_then(|qid| sub_quizzes.get(&qid))
                 } else {
@@ -1547,6 +1695,11 @@ async fn planner_items_action(
                     };
                     item.insert("html_url".into(), json!(html_url));
                 }
+                if rqd_courses.contains(&a.context_id) {
+                    if let Some(Value::Object(p)) = item.get_mut("plannable") {
+                        p.insert("restrict_quantitative_data".into(), json!(true));
+                    }
+                }
                 if let Some((cname, _)) = cinfo_map.get(&a.context_id) {
                     let display_name = nicks.get(&a.context_id).cloned().or_else(|| cname.clone());
                     item.insert("context_name".into(), json!(display_name));
@@ -1609,7 +1762,17 @@ async fn planner_items_action(
                     sub_opt
                 };
                 let (subs_json, sub_new_act, has_feedback_url) =
-                    build_planner_sub_status_for_sub_asg(sa, sub_opt, parent_sub_opt, now)?;
+                    build_planner_sub_status_for_sub_asg(
+                        sa,
+                        sub_opt,
+                        parent_sub_opt,
+                        &unread_sub_ids,
+                        &teacher_comments,
+                        &feedback_authors,
+                        use_html_comment,
+                        &avatar_fallback_url,
+                        now,
+                    )?;
                 let mut item = Map::new();
                 item.insert("context_type".into(), json!("Course"));
                 item.insert("course_id".into(), json!(sa.context_id));
@@ -1709,6 +1872,11 @@ async fn planner_items_action(
                         "html_url".into(),
                         json!(format!("/courses/{}/assignments/{pid}/peer_reviews", sa.context_id)),
                     );
+                }
+                if rqd_courses.contains(&sa.context_id) {
+                    if let Some(Value::Object(p)) = item.get_mut("plannable") {
+                        p.insert("restrict_quantitative_data".into(), json!(true));
+                    }
                 }
                 if let Some((cname, _)) = cinfo_map.get(&sa.context_id) {
                     let display_name = nicks.get(&sa.context_id).cloned().or_else(|| cname.clone());
@@ -2182,9 +2350,59 @@ fn build_discussion_planner_item(
     Value::Object(item)
 }
 
+fn build_feedback_json(
+    c: &PlannerFeedbackCommentRow,
+    feedback_authors: &HashMap<i64, canvas_db::serializer_rows::User>,
+    use_html_comment: bool,
+    avatar_fallback_url: &str,
+) -> Result<Value, Fallback> {
+    if c.anonymous.unwrap_or(false) || c.anonymous_peer_reviews.unwrap_or(false) {
+        return Err(Fallback("planner anonymous feedback_data"));
+    }
+    let comment_val = if use_html_comment {
+        c.comment.clone().map(Value::String).unwrap_or(Value::Null)
+    } else {
+        Value::String(canvas_a11y::sanitize::html_text(
+            c.comment.as_deref().unwrap_or(""),
+        ))
+    };
+    let is_media = c.media_comment_id.as_deref().is_some_and(|s| !s.is_empty());
+    let author_name = c.author_name.clone().map(Value::String).unwrap_or(Value::Null);
+    let author_avatar_url = match c.author_id.and_then(|aid| feedback_authors.get(&aid)) {
+        None => Value::Null,
+        Some(u) => {
+            if u.avatar_image_source.as_deref() == Some("gravatar") {
+                return Err(Fallback("planner feedback gravatar"));
+            } else if let Some(url) = u.avatar_image_url.as_deref().filter(|s| !s.is_empty()) {
+                if matches!(
+                    u.avatar_image_source.as_deref(),
+                    Some("attachment" | "external")
+                ) {
+                    return Err(Fallback("planner feedback custom avatar"));
+                }
+                Value::String(url.to_string())
+            } else {
+                Value::String(avatar_fallback_url.to_string())
+            }
+        }
+    };
+    let mut m = Map::new();
+    m.insert("comment".into(), comment_val);
+    m.insert("is_media".into(), Value::Bool(is_media));
+    m.insert("author_name".into(), author_name);
+    m.insert("author_avatar_url".into(), author_avatar_url);
+    Ok(Value::Object(m))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_planner_sub_status(
     a: &PlannerAssignmentRow,
     sub_opt: Option<&PlannerSubStatusRow>,
+    unread_sub_ids: &HashSet<i64>,
+    teacher_comments: &HashMap<i64, PlannerFeedbackCommentRow>,
+    feedback_authors: &HashMap<i64, canvas_db::serializer_rows::User>,
+    use_html_comment: bool,
+    avatar_fallback_url: &str,
     now: NaiveDateTime,
 ) -> Result<(Value, bool, bool), Fallback> {
     build_planner_sub_status_raw(
@@ -2192,14 +2410,25 @@ fn build_planner_sub_status(
         a.submission_types.as_deref(),
         sub_opt,
         sub_opt,
+        unread_sub_ids,
+        teacher_comments,
+        feedback_authors,
+        use_html_comment,
+        avatar_fallback_url,
         now,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_planner_sub_status_for_sub_asg(
     sa: &PlannerSubAssignmentRow,
     sub_opt: Option<&PlannerSubStatusRow>,
     parent_sub_opt: Option<&PlannerSubStatusRow>,
+    unread_sub_ids: &HashSet<i64>,
+    teacher_comments: &HashMap<i64, PlannerFeedbackCommentRow>,
+    feedback_authors: &HashMap<i64, canvas_db::serializer_rows::User>,
+    use_html_comment: bool,
+    avatar_fallback_url: &str,
     now: NaiveDateTime,
 ) -> Result<(Value, bool, bool), Fallback> {
     build_planner_sub_status_raw(
@@ -2207,20 +2436,39 @@ fn build_planner_sub_status_for_sub_asg(
         sa.submission_types.as_deref(),
         sub_opt,
         parent_sub_opt,
+        unread_sub_ids,
+        teacher_comments,
+        feedback_authors,
+        use_html_comment,
+        avatar_fallback_url,
         now,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_planner_sub_status_raw(
     muted: bool,
     submission_types: Option<&str>,
     sub_opt: Option<&PlannerSubStatusRow>,
     feedback_sub_opt: Option<&PlannerSubStatusRow>,
+    unread_sub_ids: &HashSet<i64>,
+    teacher_comments: &HashMap<i64, PlannerFeedbackCommentRow>,
+    feedback_authors: &HashMap<i64, canvas_db::serializer_rows::User>,
+    use_html_comment: bool,
+    avatar_fallback_url: &str,
     now: NaiveDateTime,
 ) -> Result<(Value, bool, bool), Fallback> {
-    if feedback_sub_opt.is_some_and(|s| s.has_teacher_comment) {
-        return Err(Fallback("planner submission feedback"));
-    }
+    let feedback_comment = feedback_sub_opt.and_then(|fs| teacher_comments.get(&fs.id));
+    let has_feedback = feedback_comment.is_some();
+    let feedback_val = match feedback_comment {
+        Some(c) => Some(build_feedback_json(
+            c,
+            feedback_authors,
+            use_html_comment,
+            avatar_fallback_url,
+        )?),
+        None => None,
+    };
     let Some(s) = sub_opt else {
         let mut m = Map::new();
         m.insert("submitted".into(), Value::Null);
@@ -2230,10 +2478,13 @@ fn build_planner_sub_status_raw(
         m.insert("late".into(), Value::Null);
         m.insert("missing".into(), Value::Null);
         m.insert("needs_grading".into(), Value::Null);
-        m.insert("has_feedback".into(), Value::Bool(false));
+        m.insert("has_feedback".into(), Value::Bool(has_feedback));
         m.insert("redo_request".into(), Value::Null);
-        let new_activity = !muted && feedback_sub_opt.is_some_and(|fs| fs.has_unread_participation);
-        return Ok((Value::Object(m), new_activity, false));
+        if let Some(fv) = feedback_val {
+            m.insert("feedback".into(), fv);
+        }
+        let new_activity = feedback_sub_opt.is_some_and(|fs| unread_sub_ids.contains(&fs.id));
+        return Ok((Value::Object(m), new_activity, has_feedback));
     };
     let submitted = s.submission_type.is_some();
     let excused = s.excused.unwrap_or(false);
@@ -2258,9 +2509,8 @@ fn build_planner_sub_status_raw(
         && (s.workflow_state == "pending_review"
             || (matches!(s.workflow_state.as_str(), "submitted" | "graded")
                 && (s.score.is_none() || !s.grade_matches_current_submission.unwrap_or(true))));
-    let has_feedback = false;
     let redo_request = s.redo_request.unwrap_or(false);
-    let new_activity = !muted && feedback_sub_opt.is_some_and(|fs| fs.has_unread_participation);
+    let new_activity = feedback_sub_opt.is_some_and(|fs| unread_sub_ids.contains(&fs.id));
     let has_feedback_url = submitted || graded || has_feedback;
 
     let mut m = Map::new();
@@ -2273,6 +2523,9 @@ fn build_planner_sub_status_raw(
     m.insert("needs_grading".into(), Value::Bool(needs_grading));
     m.insert("has_feedback".into(), Value::Bool(has_feedback));
     m.insert("redo_request".into(), Value::Bool(redo_request));
+    if let Some(fv) = feedback_val {
+        m.insert("feedback".into(), fv);
+    }
     Ok((Value::Object(m), new_activity, has_feedback_url))
 }
 
