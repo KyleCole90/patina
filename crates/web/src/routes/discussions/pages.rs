@@ -683,7 +683,8 @@ pub(crate) async fn course_topic_show(
         })
         .await;
     }
-    page::serve(app, req, move |req| course_topic_show_inner(req, course, id)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_topic_show_inner(req, course, id, headers)).await
 }
 
 pub(crate) async fn group_topic_show(
@@ -697,10 +698,45 @@ pub(crate) async fn group_topic_show(
     .await
 }
 
+/// `DiscussionTopicsController#show` for a logged-in user who can't read the
+/// topic: `flash[:error]` and a redirect to the topic list.
+fn unreadable_topic_redirect(
+    req: &Req,
+    headers: &header::HeaderMap,
+    base_url: &str,
+    course_id: i64,
+    announcement: bool,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("discussion_topics#show unauthorized redirect"));
+    };
+    let (msg, list) = if announcement {
+        ("You do not have access to the requested announcement.", "announcements")
+    } else {
+        ("You do not have access to the requested discussion.", "discussion_topics")
+    };
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let error = SessionVal::Str(msg.as_bytes().to_vec(), canvas_core::marshal::Encoding::Utf8);
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![("error", error)])),
+        ]),
+    );
+    let cookie = sess.to_set_cookie(key, now);
+    let mut res = crate::routes::modules::redirect_302(&format!("{base_url}/courses/{course_id}/{list}"), true)?;
+    res.headers_mut().append(header::SET_COOKIE, cookie);
+    Ok(res)
+}
+
 async fn course_topic_show_inner(
     req: Req,
     raw_course: String,
     raw_id: String,
+    headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_id.contains('.') {
         return Err(Fallback("discussion_topics#show format suffix"));
@@ -863,7 +899,7 @@ async fn course_topic_show_inner(
         && !ctx.can("read_as_admin")
         && (topic.lock_at.is_some_and(|t| now > t) || topic.unlock_at.is_some_and(|t| t > now));
     if !can_read || ann_hidden_by_date {
-        return Err(Fallback("discussion_topics#show unauthorized redirect"));
+        return unreadable_topic_redirect(&req, &headers, &shell.base_url, course_id, topic.is_announcement());
     }
 
     let course_env = penv::course_env(pool, course_id)
