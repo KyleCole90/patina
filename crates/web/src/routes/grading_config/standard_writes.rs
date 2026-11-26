@@ -19,6 +19,8 @@ struct Draft {
     data: Vec<(String, Num)>,
     /// `data=` ran in this request.
     data_assigned: bool,
+    /// `standard_data=` divided by `BigDecimal` `scaling_factor` (Psych writes `!ruby/object:BigDecimal`).
+    data_bigdecimal: bool,
     points_based: bool,
     scaling_factor: f64,
     workflow_state: String,
@@ -32,6 +34,7 @@ impl Draft {
             title: None,
             data: vec![],
             data_assigned: false,
+            data_bigdecimal: false,
             points_based: false,
             scaling_factor: 1.0,
             workflow_state: "active".into(),
@@ -44,6 +47,7 @@ impl Draft {
             title: s.row.title.clone(),
             data: s.data,
             data_assigned: false,
+            data_bigdecimal: false,
             points_based: s.row.points_based,
             scaling_factor: s.row.scaling_factor,
             workflow_state: s.row.workflow_state.clone(),
@@ -61,16 +65,20 @@ impl Draft {
         self.data_assigned = true;
     }
 
-    /// `standard_data=`: rows of `name`/`value`, values as percents.
+    /// `standard_data=`: rows of `name`/`value`, divided by `scaling_factor` (points-based) or 100.0.
     fn set_standard_data(&mut self, rows: Vec<(Option<String>, Option<String>)>) -> Result<(), Fallback> {
-        if self.points_based {
-            // `value.to_f / scaling_factor` is a BigDecimal, which Psych writes with a tag
-            return Err(Fallback("points-based scheme data"));
-        }
+        let divisor = if self.points_based {
+            if !self.scaling_factor.is_finite() || self.scaling_factor <= 0.0 {
+                return Err(Fallback("points-based scheme data"));
+            }
+            self.scaling_factor
+        } else {
+            100.0
+        };
         let mut res: Vec<(String, f64)> = Vec::new();
         for (name, value) in rows {
             let (Some(name), Some(value)) = (name, value) else { continue };
-            let v = ruby_to_f(&value)? / 100.0;
+            let v = ruby_to_f(&value)? / divisor;
             match res.iter_mut().find(|(n, _)| *n == name) {
                 Some(slot) => slot.1 = v,
                 None => res.push((name, v)),
@@ -80,6 +88,7 @@ impl Draft {
         // values, which fail validation
         res.sort_by(|a, b| b.1.total_cmp(&a.1));
         self.set_data(res.into_iter().map(|(n, v)| (n, Num { v, int: false })).collect());
+        self.data_bigdecimal = self.points_based;
         Ok(())
     }
 
@@ -182,7 +191,12 @@ fn ruby_to_f(s: &str) -> Result<f64, Fallback> {
 
 /// Psych's YAML for the data rows, or `None` for a name this writer
 /// doesn't know how Psych would quote.
+#[cfg(test)]
 fn dump_data(data: &[(String, Num)]) -> Option<String> {
+    dump_data_fmt(data, false)
+}
+
+fn dump_data_fmt(data: &[(String, Num)], bigdecimal: bool) -> Option<String> {
     if data.is_empty() {
         return Some("--- []\n".into());
     }
@@ -202,9 +216,38 @@ fn dump_data(data: &[(String, Num)]) -> Option<String> {
             }
             _ => return None,
         };
-        out.push_str(&format!("- - {name}\n  - {}\n", ruby_number(*value)?));
+        let rendered = if bigdecimal {
+            format!("!ruby/object:BigDecimal {}", ruby_bigdecimal(value.v)?)
+        } else {
+            ruby_number(*value)?
+        };
+        out.push_str(&format!("- - {name}\n  - {rendered}\n"));
     }
     Some(out)
+}
+
+/// Formats a 4-decimal-place rounded finite `f64` as Ruby's `BigDecimal#_dump`
+/// (e.g. `0.9 -> "9:0.9e0"`, `0.0 -> "9:0.0"`, `1.25 -> "18:0.125e1"`).
+fn ruby_bigdecimal(v: f64) -> Option<String> {
+    if !v.is_finite() {
+        return None;
+    }
+    let scaled = (v * 10_000.0).round() as i64;
+    if scaled == 0 {
+        return Some("9:0.0".to_string());
+    }
+    let neg = scaled < 0;
+    let abs = scaled.unsigned_abs();
+    let int_part = abs / 10_000;
+    let frac_part = abs % 10_000;
+    let prec = if int_part > 0 && frac_part > 0 { 18 } else { 9 };
+    let full = format!("{int_part}{frac_part:04}");
+    let trimmed_lead = full.trim_start_matches('0');
+    let lead_zeros = full.len() - trimmed_lead.len();
+    let exp = (full.len() as i32 - 4) - (lead_zeros as i32);
+    let sig = trimmed_lead.trim_end_matches('0');
+    let sign = if neg { "-" } else { "" };
+    Some(format!("{prec}:{sign}0.{sig}e{exp}"))
 }
 
 /// `Float#to_s` / `Integer#to_s` in the range scheme values take.
@@ -254,7 +297,7 @@ async fn save(call: &Call, ctx: &Context, d: &mut Draft) -> Result<Result<Standa
     }
     let data = match (&d.old, d.data_assigned) {
         (Some(old), false) => old.data.clone().unwrap_or_default(),
-        _ => dump_data(&d.data).ok_or(Fallback("scheme name Psych would quote"))?,
+        _ => dump_data_fmt(&d.data, d.data_bigdecimal).ok_or(Fallback("scheme name Psych would quote"))?,
     };
     let (context_type, context_id) = match &d.old {
         Some(old) => (if old.context_type == "Course" { "Course" } else { "Account" }, old.context_id),
