@@ -317,6 +317,9 @@ pub const SUPPORTED_TOOL_PLACEMENTS: &[&str] = &[
     "assignment_selection",
     "resource_selection",
     "post_grades",
+    "module_index_menu",
+    "module_group_menu",
+    "migration_selection",
 ];
 
 /// Context descriptor for LTI tool queries (`external_tools_display_hashes`, `editor_buttons`).
