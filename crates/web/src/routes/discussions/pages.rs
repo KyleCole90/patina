@@ -6,7 +6,7 @@
 //! - `DiscussionTopicsController#insights` (`GET /courses/:course_id/discussion_topics/:id/insights`)
 
 use axum::extract::{Path, Request, State};
-use axum::http::header;
+use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use base64::Engine as _;
 use canvas_db::discussions_store::{self as ddb, TopicParticipantUpsert};
@@ -157,6 +157,234 @@ fn auto_discovery_link(kind: &str, href: &str, title: &str) -> String {
     )
 }
 
+fn is_ms_office(ua: Option<&str>) -> bool {
+    let Some(ua) = ua else {
+        return false;
+    };
+    if ua.contains("ms-office") {
+        return true;
+    }
+    let bytes = ua.as_bytes();
+    let mut i = 0;
+    while let Some(pos) = ua[i..].find("Word/") {
+        let mut j = i + pos + 5;
+        let d1_start = j;
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
+            j += 1;
+        }
+        if j > d1_start && j < bytes.len() && bytes[j] == b'.' {
+            j += 1;
+            let d2_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > d2_start {
+                return true;
+            }
+        }
+        i = i + pos + 5;
+    }
+    false
+}
+
+/// Controller state established before `render_unauthorized_action` ran.
+#[derive(Default)]
+pub(crate) struct CourseUnauthOpts {
+    pub env: Map<String, Value>,
+    pub active_tab: Option<&'static str>,
+    pub instui_topnav: bool,
+    pub halted_before_action: bool,
+}
+
+/// Populate `before_action :rce_js_env` for a course context (used when
+/// unauthorized occurs inside an action after `require_context_and_read_access`).
+pub(crate) async fn rce_env_for_course(
+    req: &Req,
+    shell: &Shell,
+    ctx: &CourseShell,
+    course_id: i64,
+) -> Result<Map<String, Value>, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("unauthorized rce course row"))?;
+    let account_chain = penv::account_chain_settings(pool, course_env.account_id).await?;
+    let mut env = Map::new();
+    let domain = shell
+        .base_url
+        .split("://")
+        .nth(1)
+        .unwrap_or(&shell.base_url);
+    insert_rce_js_env(
+        &mut env,
+        &RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain,
+            has_user: true,
+            context: RceContext::Course {
+                account_id: course_env.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+            },
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    Ok(env)
+}
+
+/// `ApplicationController#render_unauthorized_action` (`shared/unauthorized.html.erb`)
+/// for an authenticated HTML request on a `Course` context.
+pub(crate) async fn render_course_unauthorized(
+    req: &Req,
+    shell: &Shell,
+    ctx: CourseShell,
+    headers: &header::HeaderMap,
+    opts: CourseUnauthOpts,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::SessionHash;
+    if is_ms_office(req.user_agent.as_deref()) {
+        return Err(Fallback("ms_office unauthorized"));
+    }
+    if headers.contains_key(header::REFERER) {
+        return Err(Fallback("unauthorized referer send_broken_content"));
+    }
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("unauthorized outside test mode"));
+    }
+    let key = req
+        .ctx
+        .app
+        .cookie_key
+        .as_ref()
+        .ok_or(Fallback("unauthorized without cookie key"))?;
+    if req.ctx.session.as_ref().is_some_and(|s| s.flash.is_some()) {
+        return Err(Fallback("unauthorized with flash"));
+    }
+    if !req.path.starts_with('/') || req.fullpath.contains(['\r', '\n']) {
+        return Err(Fallback("unauthorized return_to"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let course_id = ctx.course.id;
+    let cenv = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("unauthorized course row"))?;
+
+    let mut has_enrollment = false;
+    let mut has_pending_enrollment = false;
+    for e in &shell.facts.enrollments {
+        if e.user == shell.me()
+            && e.course == CourseId(course_id)
+            && !matches!(e.workflow_state.as_str(), "deleted" | "rejected")
+        {
+            has_enrollment = true;
+            if matches!(
+                e.date_state,
+                canvas_policy::facts::DateState::PendingInvited
+                    | canvas_policy::facts::DateState::PendingActive
+            ) {
+                has_pending_enrollment = true;
+            }
+        }
+    }
+
+    let content = if has_enrollment && cenv.workflow_state == "claimed" {
+        "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_unpublished.svg\">\n      <h1>Not Yet Available</h1>\n      <p>This course has not been published by the instructor yet.</p>\n</div>".to_string()
+    } else if has_enrollment && has_pending_enrollment {
+        return Err(Fallback("unauthorized pending enrollment start_date"));
+    } else {
+        let heading = if req.params.has("embedded") {
+            "        <h3>Access Denied</h3>"
+        } else {
+            "        <h1>Access Denied</h1>"
+        };
+        let pub_line = if cenv.is_public.unwrap_or(false) {
+            let name = page::nav::esc(cenv.name.as_deref().unwrap_or(""));
+            format!(
+                "          This page is part of the content for the course, <strong>{name}</strong>.\n"
+            )
+        } else {
+            String::new()
+        };
+        format!(
+            "<div id=\"unauthorized_message\" class=\"ic-Error-page\">\n      <img class=\"ic-Error-img\" role=\"presentation\" alt=\"\" aria-hidden=\"true\" src=\"/images/401_permissions.svg\">\n{heading}\n      <p>\n{pub_line}        You don&#39;t have access to view this resource.\n      </p>\n</div>"
+        )
+    };
+
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let return_to = format!("{}://{}{}", req.scheme, req.host, req.fullpath);
+    sess.set_str("return_to", &return_to);
+    let set_cookie = sess.to_set_cookie(key, now);
+
+    let mut body_classes = Vec::with_capacity(2);
+    if req.params.has("embedded") {
+        body_classes.push("embedded");
+    }
+    body_classes.push("full-width");
+    let mut page = ctx.page(Page {
+        title: Some("  Unauthorized\n".into()),
+        env: opts.env,
+        body_classes,
+        active_tab: opts.active_tab,
+        context_in_env: true,
+        instui_topnav: opts.instui_topnav,
+        content,
+        ..Page::default()
+    });
+    page.tabs = None;
+    page.crumbs.clear();
+    page.crumb_ids.clear();
+    page.term_subtitle = None;
+
+    let mut res = page::render(req, shell, page).await?;
+    *res.status_mut() = StatusCode::UNAUTHORIZED;
+    if opts.halted_before_action {
+        res.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+        res.headers_mut().remove(header::PRAGMA);
+    }
+    res.headers_mut().append(header::SET_COOKIE, set_cookie);
+    Ok(res)
+}
+
+/// `ApplicationController#render_tab_disabled` for an HTML request on a `Course`.
+pub(crate) fn redirect_course_tab_disabled(
+    req: &Req,
+    headers: &header::HeaderMap,
+    base_url: &str,
+    course_id: i64,
+) -> Result<Response, Fallback> {
+    use crate::routes::auth::session_cookie::{SessionHash, SessionVal, marshal_hash};
+    if !req.ctx.app.test_mode {
+        return Err(Fallback("tab disabled outside test mode"));
+    }
+    let Some(key) = req.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("tab disabled without cookie key"));
+    };
+    let now = req.ctx.clock.now().timestamp();
+    let mut sess = SessionHash::from_headers(key, headers, now);
+    let notice = SessionVal::Str(
+        b"That page has been disabled for this course".to_vec(),
+        canvas_core::marshal::Encoding::Utf8,
+    );
+    sess.set(
+        "flash",
+        marshal_hash(vec![
+            ("discard", SessionVal::Array(Vec::new())),
+            ("flashes", marshal_hash(vec![("notice", notice)])),
+        ]),
+    );
+    let cookie = sess.to_set_cookie(key, now);
+    let mut res = crate::routes::modules::redirect_302(&format!("{base_url}/courses/{course_id}"), true)?;
+    res.headers_mut().append(header::SET_COOKIE, cookie);
+    Ok(res)
+}
+
 // ============================================================================
 // AnnouncementsController#index
 // ============================================================================
@@ -172,8 +400,9 @@ pub(crate) async fn course_announcements_index(
         })
         .await;
     }
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        course_announcements_index_inner(req, course)
+        course_announcements_index_inner(req, course, headers)
     })
     .await
 }
@@ -192,6 +421,7 @@ pub(crate) async fn group_announcements_index(
 async fn course_announcements_index_inner(
     req: Req,
     raw_course: String,
+    headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("announcements#index format suffix"));
@@ -200,10 +430,20 @@ async fn course_announcements_index_inner(
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("announcements#index unauthorized HTML"));
+        return render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            CourseUnauthOpts {
+                active_tab: Some("announcements"),
+                ..Default::default()
+            },
+        )
+        .await;
     }
     if !ctx.tab_enabled(page::nav::TAB_ANNOUNCEMENTS) {
-        return Err(Fallback("announcements#index tab disabled"));
+        return redirect_course_tab_disabled(&req, &headers, &shell.base_url, course_id);
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -325,7 +565,8 @@ pub(crate) async fn course_topics_index(
         })
         .await;
     }
-    page::serve(app, req, move |req| course_topics_index_inner(req, course)).await
+    let headers = req.headers().clone();
+    page::serve(app, req, move |req| course_topics_index_inner(req, course, headers)).await
 }
 
 pub(crate) async fn group_topics_index(
@@ -339,7 +580,11 @@ pub(crate) async fn group_topics_index(
     .await
 }
 
-async fn course_topics_index_inner(req: Req, raw_course: String) -> Result<Response, Fallback> {
+async fn course_topics_index_inner(
+    req: Req,
+    raw_course: String,
+    headers: header::HeaderMap,
+) -> Result<Response, Fallback> {
     if raw_course.contains('.') {
         return Err(Fallback("discussion_topics#index format suffix"));
     }
@@ -354,8 +599,33 @@ async fn course_topics_index_inner(req: Req, raw_course: String) -> Result<Respo
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
-    if !ctx.can("read") || !ctx.can("read_forum") {
-        return Err(Fallback("discussion_topics#index unauthorized HTML"));
+    if !ctx.can("read") {
+        return render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            CourseUnauthOpts {
+                halted_before_action: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    }
+    if !ctx.can("read_forum") {
+        let env = rce_env_for_course(&req, &shell, &ctx, course_id).await?;
+        return render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            CourseUnauthOpts {
+                env,
+                instui_topnav: true,
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -749,7 +1019,17 @@ async fn course_topic_show_inner(
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("discussion_topics#show unauthorized HTML"));
+        return render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            CourseUnauthOpts {
+                halted_before_action: true,
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -1391,8 +1671,9 @@ pub(crate) async fn course_topic_insights(
     Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        course_topic_insights_inner(req, course, id)
+        course_topic_insights_inner(req, course, id, headers)
     })
     .await
 }
@@ -1401,13 +1682,24 @@ async fn course_topic_insights_inner(
     req: Req,
     raw_course: String,
     raw_id: String,
+    headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     let course_id = parse_local_id(&raw_course, "course_id")?;
     let topic_id = parse_local_id(&raw_id, "topic_id")?;
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("discussion_topics#insights unauthorized HTML"));
+        return render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            CourseUnauthOpts {
+                halted_before_action: true,
+                ..Default::default()
+            },
+        )
+        .await;
     }
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -1424,7 +1716,18 @@ async fn course_topic_insights_inner(
         && is_instructor
         && fenv.feature_enabled(&course_target, "discussion_insights").await?;
     if !allowed {
-        return Err(Fallback("discussion_topics#insights unauthorized"));
+        let env = rce_env_for_course(&req, &shell, &ctx, course_id).await?;
+        return render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            CourseUnauthOpts {
+                env,
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     let survey_link = canvas_db::settings::get(pool, "discussion_ai_survey_link")
@@ -1527,8 +1830,9 @@ pub(crate) async fn course_topics_new(
         })
         .await;
     }
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        super::edit_page::course_topic_edit_or_new_inner(req, course, None)
+        super::edit_page::course_topic_edit_or_new_inner(req, course, None, headers)
     })
     .await
 }
@@ -1555,8 +1859,9 @@ pub(crate) async fn course_topic_edit(
         })
         .await;
     }
+    let headers = req.headers().clone();
     page::serve(app, req, move |req| {
-        super::edit_page::course_topic_edit_or_new_inner(req, course, Some(id))
+        super::edit_page::course_topic_edit_or_new_inner(req, course, Some(id), headers)
     })
     .await
 }

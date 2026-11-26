@@ -2,6 +2,7 @@
 //! (`GET /courses/:course_id/discussion_topics/new`,
 //!  `GET /courses/:course_id/discussion_topics/:id/edit`).
 
+use axum::http::header;
 use axum::response::Response;
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -102,6 +103,7 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     req: Req,
     raw_course: String,
     raw_id: Option<String>,
+    headers: header::HeaderMap,
 ) -> Result<Response, Fallback> {
     if raw_course.contains('.') || raw_id.as_deref().is_some_and(|s| s.contains('.')) {
         return Err(Fallback("discussion_topics#edit format suffix"));
@@ -118,7 +120,17 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     let shell = Shell::load(&req).await?;
     let ctx = CourseShell::load(&req, &shell, course_id, EDIT_EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
-        return Err(Fallback("discussion_topics#edit unauthorized HTML"));
+        return super::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            super::pages::CourseUnauthOpts {
+                halted_before_action: true,
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     let pool = req.ctx.app.db.default_pool();
@@ -267,7 +279,19 @@ pub(crate) async fn course_topic_edit_or_new_inner(
     };
 
     if !can_action || !is_visible {
-        return Err(Fallback("discussion_topics#edit unauthorized"));
+        let env = super::pages::rce_env_for_course(&req, &shell, &ctx, course_id).await?;
+        return super::pages::render_course_unauthorized(
+            &req,
+            &shell,
+            ctx,
+            &headers,
+            super::pages::CourseUnauthOpts {
+                env,
+                instui_topnav: true,
+                ..Default::default()
+            },
+        )
+        .await;
     }
 
     // Side effect: `@context.try(:require_assignment_group) unless @topic.is_announcement`

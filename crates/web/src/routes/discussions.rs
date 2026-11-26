@@ -6,10 +6,10 @@
 
 mod a11y_rules;
 mod announcements;
-mod edit_page;
+pub(crate) mod edit_page;
 pub(crate) mod entries;
 mod external_feeds;
-mod pages;
+pub(crate) mod pages;
 mod state;
 mod topics;
 
