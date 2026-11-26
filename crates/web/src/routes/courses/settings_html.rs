@@ -453,8 +453,30 @@ async fn flag_on(
         .map_err(|_| Fallback("feature flag lookup"))
 }
 
+/// `Account#self_enrollment_allowed?`: the nearest account with a non-blank
+/// `self_enrollment` setting decides. `chain` is root first.
+fn self_enrollment_allowed(chain: &[pedb::AccountSettingRow], has_sis_id: bool) -> bool {
+    for acc in chain.iter().rev() {
+        let s = Settings::parse(acc.settings.as_deref());
+        let blank = match s.get("self_enrollment") {
+            None | Some(yaml_rust2::Yaml::Null) | Some(yaml_rust2::Yaml::Boolean(false)) => true,
+            Some(yaml_rust2::Yaml::String(v)) => v.trim().is_empty(),
+            _ => false,
+        };
+        if blank {
+            continue;
+        }
+        return match s.word("self_enrollment") {
+            Some("any") => true,
+            Some("manually_created") => !has_sis_id,
+            _ => false,
+        };
+    }
+    false
+}
+
 fn masked_csrf_input(req: &Req) -> String {
-    if !req.ctx.csrf.checked {
+    if !req.ctx.csrf.protect {
         return String::new();
     }
     let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
@@ -789,11 +811,6 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         "course_settings_navigation_react",
     )
     .await?;
-    if course_settings_nav_react {
-        // Its React nav form's save is refused (CSRF 422) when Rust renders
-        // the page; course_settings_spec.rb[1:6:6]. Not yet understood.
-        return Err(Fallback("courses#settings react course navigation"));
-    }
     let msft_sync_flag = flag_on(
         &req,
         &shell,
@@ -858,8 +875,7 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
         root_settings.word("self_registration"),
         Some("all" | "observer")
     );
-    let self_enrollment_allowed = account_inherited_bool(&account_chain, "open_registration", false)
-        || self_registration;
+    let self_enrollment_allowed = self_enrollment_allowed(&account_chain, course.sis_source_id.is_some());
 
     let app_center_enabled = aedb::find_plugin_setting(pool, "app_center")
         .await

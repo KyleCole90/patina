@@ -1771,6 +1771,10 @@ async fn update_nav_action(
         if obj.get("type").and_then(Value::as_str) == Some("link") {
             return Err(Fallback("update_nav custom nav_menu_link"));
         }
+        // Rails stores the whole tab hash; the React form sends label, href, ...
+        if obj.keys().any(|k| k != "id" && k != "hidden") {
+            return Err(Fallback("update_nav full tab hash"));
+        }
         let Some(id_val) = obj.get("id") else {
             return Err(Fallback("update_nav missing tab id"));
         };
