@@ -8,6 +8,7 @@ use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_db::courses_rows as cdb;
+use canvas_db::enrollments_store as estore;
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::page_env_store as pedb;
 use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
@@ -224,16 +225,23 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         return Err(Fallback("course not found"));
     };
 
-    // Bail on concluded/completed/date-restricted courses (let Rails compute section conclusion & soft_concluded)
-    if course.workflow_state == "completed"
-        || (course.restrict_enrollments_to_course_dates.unwrap_or(false)
-            && course.conclude_at.is_some())
+    let now = req.ctx.clock.now_naive();
+    let completed = course.workflow_state == "completed";
+    let term_end_at = estore::term_by_id(pool, course.root_account_id, course.enrollment_term_id)
+        .await?
+        .and_then(|t| t.end_at);
+    let soft_concluded = if course.restrict_enrollments_to_course_dates.unwrap_or(false)
+        && course.conclude_at.is_some()
     {
-        return Err(Fallback("concluded or date-restricted course roster"));
+        course.conclude_at.unwrap() < now
+    } else {
+        term_end_at.is_some_and(|e| e < now)
+    };
+    let concluded = completed || soft_concluded;
+    if concluded {
+        return Err(Fallback("concluded course roster"));
     }
-    if !cdb::master_course_ids(pool, &[cid]).await?.is_empty() {
-        return Err(Fallback("blueprint course roster"));
-    }
+    let is_master_course = !cdb::master_course_ids(pool, &[cid]).await?.is_empty();
     if cdb::course_has_section_restricted_enrollment(pool, cid, me).await? {
         return Err(Fallback("section restricted course roster"));
     }
@@ -280,7 +288,9 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
 
     let mut all_roles: Vec<Value> = Vec::with_capacity(BUILTIN_ROLES.len() + custom_roles.len());
     for &(base, label, plural, add_right, del_right) in BUILTIN_ROLES {
-        let addable = ctx.can(add_right);
+        let bp_blocked = is_master_course
+            && matches!(base, "StudentEnrollment" | "ObserverEnrollment");
+        let addable = ctx.can(add_right) && !bp_blocked;
         let deleteable = ctx.can(del_right);
         all_roles.push(json!({
             "base_role_name": base,
@@ -322,6 +332,17 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     let course_name = course.name.clone().unwrap_or_default();
     let base_url = req.base_url();
     let available = course.workflow_state == "available";
+    let recently_ended = course.conclude_at.is_some_and(|e| {
+        e < now && e > (now - chrono::Duration::days(30))
+    });
+    let course_ctx_state = if !concluded {
+        "active"
+    } else if recently_ended {
+        "recently_active"
+    } else {
+        "inactive"
+    };
+    let course_ctx_available = !concluded && available;
     let mut contexts_courses = Map::new();
     contexts_courses.insert(
         cid.to_string(),
@@ -331,8 +352,8 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
             "name": course_name,
             "type": "course",
             "term": Value::Null,
-            "state": "active",
-            "available": available,
+            "state": course_ctx_state,
+            "available": course_ctx_available,
             "default_section_id": default_section_id,
             "allow_differentiation_tags": allow_assign_to_diff_tags,
             "permissions": {},
@@ -436,10 +457,27 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         None
     };
 
+    let concluded_sections: Vec<String> = if concluded {
+        let mut secs = estore::active_sections_for_course(pool, cid).await?;
+        secs.sort_by_key(|s| s.id);
+        secs.into_iter()
+            .filter(|s| {
+                if s.restrict_enrollments_to_section_dates.unwrap_or(false) && s.end_at.is_some() {
+                    s.end_at.unwrap() < now
+                } else {
+                    true
+                }
+            })
+            .map(|s| format!("section_{}", s.id))
+            .collect()
+    } else {
+        vec![]
+    };
+
     let js_permissions = json!({
         "read_sis": ctx.can("read_sis") || ctx.can("manage_sis"),
         "view_user_logins": ctx.can("view_user_logins"),
-        "manage_students": ctx.can("manage_students"),
+        "manage_students": ctx.can("manage_students") && !is_master_course,
         "add_users_to_course": can_add_enrollments,
         "active_granular_enrollment_permissions": active_granular,
         "read_reports": ctx.can("read_reports"),
@@ -458,7 +496,7 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
     let mut env = Map::new();
     env.insert("ALL_ROLES".into(), Value::Array(all_roles));
     env.insert("SECTIONS".into(), Value::Array(sections_env));
-    env.insert("CONCLUDED_SECTIONS".into(), json!([]));
+    env.insert("CONCLUDED_SECTIONS".into(), json!(concluded_sections));
     env.insert("SEARCH_URL".into(), json!(format!("{base_url}/search/recipients")));
     env.insert("COURSE_ROOT_URL".into(), json!(format!("/courses/{cid}")));
     env.insert("CONTEXTS".into(), contexts_val);
@@ -471,9 +509,9 @@ async fn course_roster_page(req: Req, raw_course: String) -> Result<Response, Fa
         "course".into(),
         json!({
             "id": cid,
-            "completed": false,
-            "soft_concluded": false,
-            "concluded": false,
+            "completed": completed,
+            "soft_concluded": soft_concluded,
+            "concluded": concluded,
             "available": available,
             "pendingInvitationsCount": pending_invitations,
             "hideSectionsOnCourseUsersPage": hide_sections_on_roster,
