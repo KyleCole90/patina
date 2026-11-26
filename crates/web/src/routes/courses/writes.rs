@@ -142,8 +142,18 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         Err(res) => return Ok(res),
     };
     english_context_full(&call, &course).await?;
-
     let me = call.ctx.login.as_ref().unwrap().user.id;
+    run_course_update(call, course, me, true, None, true).await
+}
+
+async fn run_course_update(
+    call: Call,
+    course: cdb::CourseFull,
+    me: i64,
+    api_req: bool,
+    headers_opt: Option<HeaderMap>,
+    accept_json: bool,
+) -> Outcome {
     let params = &call.params;
 
     // `params[:offer]` sets `params[:course][:event] = :offer`
@@ -177,7 +187,7 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         };
 
     if let Some(ev) = single_event {
-        return handle_course_event_only(&call, &course, me, ev, true).await;
+        return handle_course_event_only(&call, &course, me, ev, api_req).await;
     }
 
     let scope = GroupScope {
@@ -212,6 +222,9 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         })
         .await?;
     if !can_update_details {
+        if !api_req && !accept_json {
+            return Err(Fallback("courses#update unauthorized html"));
+        }
         return Ok(unauthorized(&call));
     }
 
@@ -221,45 +234,75 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
     }
 
     let Some(cm) = course_map else {
-        // No `course[...]` params: return course_json immediately (like Rails no-op update)
-        return render_updated_course_json(&call, course.id, me).await;
+        // No `course[...]` params: render success immediately (like Rails no-op update)
+        return render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await;
     };
 
-    // Check for any complex/callback-heavy field that should go to Rails
+    let get_str = |k: &str| -> Option<String> {
+        cm.get(k).and_then(|p| match p {
+            Param::Str(s) => Some(s.clone()),
+            Param::Num(s) => Some(s.clone()),
+            Param::Bool(b) => Some(b.to_string()),
+            Param::Null => Some(String::new()),
+            _ => None,
+        })
+    };
+
+    // Check for truly complex/callback-heavy fields that require Rails.
+    // Form submissions often send no-op values (e.g. account_id == current,
+    // locale == "", blueprint == "0", disable_csp == "0"); don't fall back on no-ops.
     for complex_key in [
-        "syllabus_body",
-        "account_id",
-        "root_account_id",
         "image_id",
         "image_url",
-        "remove_image",
         "banner_image_id",
         "banner_image_url",
-        "remove_banner_image",
-        "disable_csp",
-        "blueprint",
         "blueprint_restrictions",
         "use_blueprint_restrictions_by_object_type",
         "blueprint_restrictions_by_object_type",
-        "course_visibility",
-        "custom_course_visibility",
-        "homeroom_course",
         "homeroom_course_id",
         "sync_enrollments_from_homeroom",
-        "enable_course_paces",
-        "horizon_course",
-        "conditional_release",
-        "self_enrollment",
-        "locale",
-        "career_learning_library_only",
-        "friendly_name",
     ] {
         if cm.contains_key(complex_key) {
             return Err(Fallback("course update complex field"));
         }
     }
+    if cm.contains_key("remove_image") && param_to_bool(cm.get("remove_image"))? {
+        return Err(Fallback("course update complex field"));
+    }
+    if cm.contains_key("remove_banner_image") && param_to_bool(cm.get("remove_banner_image"))? {
+        return Err(Fallback("course update complex field"));
+    }
+    if cm.contains_key("disable_csp") && param_to_bool(cm.get("disable_csp"))? {
+        return Err(Fallback("course update complex field"));
+    }
+    if cm.contains_key("syllabus_body") {
+        let sb = get_str("syllabus_body").unwrap_or_default();
+        if !sb.is_empty() && course.syllabus_body.as_deref() != Some(sb.as_str()) {
+            return Err(Fallback("course update complex field"));
+        }
+    }
+    if let Some(aid_s) = get_str("account_id").filter(|s| !s.is_empty()) {
+        if aid_s.parse::<i64>().ok() != Some(course.account_id) {
+            return Err(Fallback("course update complex field"));
+        }
+    }
+    if let Some(raid_s) = get_str("root_account_id").filter(|s| !s.is_empty()) {
+        if raid_s.parse::<i64>().ok() != Some(course.root_account_id) {
+            return Err(Fallback("course update complex field"));
+        }
+    }
+    if get_str("locale").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("course update complex field"));
+    }
 
     let pool = call.ctx.app.db.default_pool();
+    if cm.contains_key("blueprint") {
+        let want_bp = param_to_bool(cm.get("blueprint"))?;
+        let is_bp = !cdb::master_course_ids(pool, &[course.id]).await?.is_empty();
+        if want_bp != is_bp {
+            return Err(Fallback("course update complex field"));
+        }
+    }
     let chain = cdb::account_chain(pool, course.account_id).await?;
     let root_settings = Settings::parse(chain.last().and_then(|a| a.settings.as_deref()));
 
@@ -294,15 +337,15 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
     };
 
-    let get_str = |k: &str| -> Option<String> {
-        cm.get(k).and_then(|p| match p {
-            Param::Str(s) => Some(s.clone()),
-            Param::Num(s) => Some(s.clone()),
-            Param::Bool(b) => Some(b.to_string()),
-            Param::Null => Some(String::new()),
-            _ => None,
-        })
-    };
+    if cm.contains_key("conditional_release") {
+        let want_cr = param_to_bool(cm.get("conditional_release"))?;
+        let cur_cr = get_yaml_val(&old_entries, "conditional_release")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if want_cr != cur_cr {
+            return Err(Fallback("course update complex field"));
+        }
+    }
 
     let mut audit_changes: Map<String, Value> = Map::new();
     let mut fields = CourseUpdateFields {
@@ -324,10 +367,12 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         sync_enrollments_from_homeroom: course.sync_enrollments_from_homeroom,
         homeroom_course_id: course.homeroom_course_id,
         horizon_course: course.horizon_course,
+        career_learning_library_only: course.career_learning_library_only,
         template: course.template,
         is_public: course.is_public,
         open_enrollment: course.open_enrollment,
         self_enrollment: course.self_enrollment,
+        self_enrollment_code: course.self_enrollment_code.clone(),
         restrict_enrollments_to_course_dates: course.restrict_enrollments_to_course_dates,
         start_at: course.start_at,
         conclude_at: course.conclude_at,
@@ -347,6 +392,39 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         settings_yaml: String::new(),
         updated_at: call.ctx.clock.now_naive(),
     };
+
+    if cm.contains_key("locale") {
+        // Non-empty locale fell back above; blank sets nil.
+        if fields.locale.is_some() {
+            audit_changes.insert("locale".into(), json!([fields.locale, Value::Null]));
+            fields.locale = None;
+        }
+    }
+    if cm.contains_key("syllabus_body") && get_str("syllabus_body").is_some_and(|s| s.is_empty()) {
+        let next = match cm.get("syllabus_body") {
+            Some(Param::Null) => None,
+            _ => Some(String::new()),
+        };
+        if fields.syllabus_body != next {
+            audit_changes.insert("syllabus_body".into(), json!([fields.syllabus_body, next]));
+            fields.syllabus_body = next;
+        }
+    }
+    if cm.contains_key("friendly_name") {
+        let next = match cm.get("friendly_name") {
+            Some(Param::Null) => None,
+            _ => get_str("friendly_name"),
+        };
+        let old_v = yaml_to_json(get_yaml_val(&old_entries, "alt_name"));
+        let new_v = match &next {
+            Some(s) => Value::String(s.clone()),
+            None => Value::Null,
+        };
+        set_yaml("alt_name", next.map(YamlVal::Str));
+        if old_v != new_v {
+            audit_changes.insert("alt_name".into(), json!([old_v, new_v]));
+        }
+    }
 
     if !prevent_rename {
         if let Some(name) = get_str("name") {
@@ -413,6 +491,9 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
 
     if cm.contains_key("grade_passback_setting") {
         if !can_manage_grades {
+            if !api_req && !accept_json {
+                return Err(Fallback("courses#update unauthorized html"));
+            }
             return Ok(unauthorized(&call));
         }
         let gps = get_str("grade_passback_setting").unwrap_or_default();
@@ -533,12 +614,15 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
     }
 
-    // `sis_course_id` / `sis_source_id`
-    if cm.contains_key("sis_course_id") || cm.contains_key("sis_source_id") {
+    // `sis_course_id` (API only) / `sis_source_id`
+    if (api_req && cm.contains_key("sis_course_id")) || cm.contains_key("sis_source_id") {
         if can_manage_sis {
-            let next = get_str("sis_course_id")
-                .or_else(|| get_str("sis_source_id"))
-                .filter(|s| !s.is_empty());
+            let next = if api_req {
+                get_str("sis_course_id").or_else(|| get_str("sis_source_id"))
+            } else {
+                get_str("sis_source_id")
+            }
+            .filter(|s| !s.is_empty());
             if next != fields.sis_source_id {
                 if let Some(ref s) = next {
                     if cdb::sis_course_id_taken(pool, course.root_account_id, s, course.id).await? {
@@ -629,7 +713,7 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
     if cm.contains_key("start_at") {
         fields.start_at = parse_course_timestamp(cm.get("start_at"))?;
     }
-    if cm.contains_key("end_at") {
+    if api_req && cm.contains_key("end_at") {
         fields.conclude_at = parse_course_timestamp(cm.get("end_at"))?;
     } else if cm.contains_key("conclude_at") {
         fields.conclude_at = parse_course_timestamp(cm.get("conclude_at"))?;
@@ -670,6 +754,9 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
             })
             .await?;
         if !can_avail {
+            if !api_req && !accept_json {
+                return Err(Fallback("courses#update unauthorized html"));
+            }
             return Ok(unauthorized(&call));
         }
     }
@@ -692,18 +779,182 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         return Err(Fallback("course update invalidate enrollment states"));
     }
 
+    let old_is_public = fields.is_public;
+    let old_is_public_to_auth = get_yaml_val(&old_entries, "is_public_to_auth_users")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let mut new_is_public_to_auth = old_is_public_to_auth;
+
     if cm.contains_key("is_public") {
         let b = param_to_bool(cm.get("is_public"))?;
         if fields.is_public != Some(b) {
-            // Changing public visibility touches content via delay_if_production -> fallback if changed!
-            return Err(Fallback("is_public changed touch_content"));
+            audit_changes.insert("is_public".into(), json!([fields.is_public, b]));
+            fields.is_public = Some(b);
         }
     }
     if cm.contains_key("is_public_to_auth_users") {
         let b = param_to_bool(cm.get("is_public_to_auth_users"))?;
-        let old = get_yaml_val(&old_entries, "is_public_to_auth_users").and_then(|v| v.as_bool()).unwrap_or(false);
-        if b != old {
-            return Err(Fallback("is_public_to_auth_users changed touch_content"));
+        set_yaml("is_public_to_auth_users", Some(YamlVal::Bool(b)));
+        new_is_public_to_auth = b;
+        if b != old_is_public_to_auth {
+            audit_changes.insert("is_public_to_auth_users".into(), json!([old_is_public_to_auth, b]));
+        }
+    }
+    // `visibility_configuration(params[:course])`
+    if let Some(cv) = get_str("course_visibility").filter(|s| !s.is_empty()) {
+        if can_manage_visibility {
+            if !matches!(cv.as_str(), "course" | "institution" | "public") {
+                return Err(Fallback("course update overridden course_visibility"));
+            }
+            set_yaml("overridden_course_visibility", None);
+            match cv.as_str() {
+                "institution" => {
+                    set_yaml("is_public_to_auth_users", Some(YamlVal::Bool(true)));
+                    new_is_public_to_auth = true;
+                    fields.is_public = Some(false);
+                }
+                "public" => {
+                    fields.is_public = Some(true);
+                }
+                _ => {
+                    set_yaml("is_public_to_auth_users", Some(YamlVal::Bool(false)));
+                    new_is_public_to_auth = false;
+                    fields.is_public = Some(false);
+                }
+            }
+            if fields.is_public != old_is_public {
+                audit_changes.insert("is_public".into(), json!([old_is_public, fields.is_public]));
+            }
+            if new_is_public_to_auth != old_is_public_to_auth {
+                audit_changes.insert(
+                    "is_public_to_auth_users".into(),
+                    json!([old_is_public_to_auth, new_is_public_to_auth]),
+                );
+            }
+            if cm.contains_key("custom_course_visibility") {
+                let custom_vis = param_to_bool(cm.get("custom_course_visibility"))?;
+                if !custom_vis {
+                    set_yaml("public_syllabus", None);
+                    set_yaml("public_syllabus_to_auth", None);
+                    set_yaml("files_visibility", None);
+                } else if get_str("syllabus_visibility_option").is_some_and(|s| !s.is_empty())
+                    || get_str("files_visibility_option").is_some_and(|s| !s.is_empty())
+                {
+                    return Err(Fallback("course update custom_course_visibility options"));
+                }
+            }
+        }
+    }
+    let public_visibility_changed =
+        fields.is_public != old_is_public || new_is_public_to_auth != old_is_public_to_auth;
+
+    // `self_enrollment` & `set_self_enrollment_code`
+    if cm.contains_key("self_enrollment") {
+        let b = param_to_bool(cm.get("self_enrollment"))?;
+        if fields.self_enrollment != Some(b) {
+            audit_changes.insert("self_enrollment".into(), json!([fields.self_enrollment, b]));
+            fields.self_enrollment = Some(b);
+        }
+    }
+    if fields.self_enrollment == Some(true)
+        && fields.self_enrollment_code.is_none()
+        && account_chain_self_enrollment_allowed(&chain, fields.sis_source_id.is_some())
+    {
+        fields.self_enrollment_code = generate_self_enrollment_code(pool).await?;
+    }
+
+    // `career_learning_library_only` (`set_career_learning_library_only`)
+    if cm.contains_key("career_learning_library_only") {
+        let want = param_to_bool(cm.get("career_learning_library_only"))?;
+        let acct_settings = Settings::parse(chain.first().and_then(|a| a.settings.as_deref()));
+        let horizon_acct_val = match acct_settings.get("horizon_account") {
+            Some(yaml_rust2::Yaml::Boolean(true)) => true,
+            Some(yaml_rust2::Yaml::Hash(h)) => h.iter().any(|(k, v)| {
+                matches!(k, yaml_rust2::Yaml::String(s) if s == "value" || s == ":value")
+                    && matches!(v, yaml_rust2::Yaml::Boolean(true))
+            }),
+            _ => false,
+        };
+        let is_horizon_acct = horizon_acct_val
+            && flag_enabled(&call, ContextRef::Account(course.account_id), "horizon_course_setting")
+                .await?;
+        let ms2 = is_horizon_acct
+            && flag_enabled(
+                &call,
+                ContextRef::Account(course.root_account_id),
+                "horizon_learning_library_ms2",
+            )
+            .await?;
+        let eff = want && ms2;
+        if fields.career_learning_library_only != eff {
+            audit_changes.insert(
+                "career_learning_library_only".into(),
+                json!([fields.career_learning_library_only, eff]),
+            );
+            fields.career_learning_library_only = eff;
+        }
+    }
+
+    // `horizon_course`
+    if cm.contains_key("horizon_course") {
+        let raw_hc = get_str("horizon_course").unwrap_or_default();
+        if !raw_hc.is_empty()
+            && !flag_enabled(&call, ContextRef::Account(course.account_id), "horizon_course_setting")
+                .await?
+        {
+            add_err(
+                &mut errors,
+                "horizon_course",
+                "Canvas Career cannot be set without the feature flag enabled",
+            );
+        } else {
+            let want_hc = param_to_bool(cm.get("horizon_course"))?;
+            if want_hc != fields.horizon_course {
+                return Err(Fallback("course update horizon_course transition"));
+            }
+        }
+    }
+
+    // `homeroom_course` and `enable_course_paces` mutual exclusion
+    let cur_paces = get_yaml_val(&old_entries, "enable_course_paces")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let want_homeroom = if cm.contains_key("homeroom_course") {
+        Some(param_to_bool(cm.get("homeroom_course"))?)
+    } else {
+        None
+    };
+    let want_paces = if cm.contains_key("enable_course_paces") {
+        Some(param_to_bool(cm.get("enable_course_paces"))?)
+    } else {
+        None
+    };
+    let eff_homeroom = want_homeroom.unwrap_or(fields.homeroom_course);
+    let eff_paces = want_paces.unwrap_or(cur_paces);
+    if want_homeroom == Some(true) && eff_paces {
+        add_err(
+            &mut errors,
+            "homeroom_course",
+            "Homeroom Course cannot be used with Course Pacing",
+        );
+    }
+    if want_paces == Some(true) && eff_homeroom {
+        add_err(
+            &mut errors,
+            "enable_course_paces",
+            "Course Pacing cannot be used with Homeroom Course",
+        );
+    }
+    if errors.is_empty() {
+        if let Some(wh) = want_homeroom {
+            if wh != fields.homeroom_course {
+                return Err(Fallback("course update homeroom_course transition"));
+            }
+        }
+        if let Some(wp) = want_paces {
+            if wp != cur_paces {
+                return Err(Fallback("course update enable_course_paces transition"));
+            }
         }
     }
     if cm.contains_key("indexed") && can_manage_visibility {
@@ -933,15 +1184,30 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
     }
 
     if !errors.is_empty() {
+        if !api_req && !accept_json {
+            return render_web_update_redirect(
+                &call,
+                course.id,
+                headers_opt.as_ref(),
+                "error",
+                "There was an error saving the changes to the course",
+                false,
+            );
+        }
         return Ok(call.error(ApiError::Json(
             StatusCode::BAD_REQUEST,
             json!({ "errors": errors }),
         )));
     }
+    // Non-API web JSON returns ActiveRecord `@course.as_json(methods: ...)`; fall back before writing
+    if !api_req && accept_json {
+        return Err(Fallback("courses#update web non-api json"));
+    }
 
     fields.settings_yaml = yaml::encode(&YamlVal::Hash(yaml_entries));
     let now = call.ctx.clock.now_naive();
     fields.updated_at = now;
+    let event_source = if api_req { "api" } else { "manual" };
 
     let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
     if lock_announcements_now {
@@ -959,7 +1225,7 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
                 account_id: course.account_id,
                 course_id: course.id,
                 data_json: "{}",
-                event_source: "api",
+                event_source,
                 event_type: ev_type,
                 request_id: &req_id,
                 user_id: Some(me),
@@ -981,6 +1247,11 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
     cdb::update_course_full(&mut tx, course.id, &fields)
         .await
         .map_err(|_| Fallback("update_course_full"))?;
+    if public_visibility_changed {
+        cdb::touch_course_public_content(&mut tx, course.id, course.wiki_id, now)
+            .await
+            .map_err(|_| Fallback("touch_course_public_content"))?;
+    }
 
     if !audit_changes.is_empty() {
         let audit_data = Value::Object(audit_changes).to_string();
@@ -993,7 +1264,7 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
                 account_id: fields.account_id,
                 course_id: course.id,
                 data_json: &audit_data,
-                event_source: "api",
+                event_source,
                 event_type: "updated",
                 request_id: &req_id,
                 user_id: Some(me),
@@ -1012,7 +1283,88 @@ async fn api_update_action(call: Call, raw_id: String, lang: Option<String>) -> 
         .map_err(|_| Fallback("touch user"))?;
     tx.commit().await.map_err(|_| Fallback("db commit"))?;
 
-    render_updated_course_json(&call, course.id, me).await
+    render_course_update_success(&call, course.id, me, api_req, headers_opt.as_ref(), accept_json).await
+}
+
+async fn render_course_update_success(
+    call: &Call,
+    course_id: i64,
+    me: i64,
+    api_req: bool,
+    headers_opt: Option<&HeaderMap>,
+    accept_json: bool,
+) -> Outcome {
+    if !api_req && !accept_json {
+        return render_web_update_redirect(
+            call,
+            course_id,
+            headers_opt,
+            "notice",
+            "Course was successfully updated.",
+            true,
+        );
+    }
+    render_updated_course_json(call, course_id, me).await
+}
+
+fn render_web_update_redirect(
+    call: &Call,
+    course_id: i64,
+    headers_opt: Option<&HeaderMap>,
+    flash_key: &str,
+    flash_msg: &str,
+    allow_continue_to: bool,
+) -> Outcome {
+    let Some(headers) = headers_opt else {
+        return Err(Fallback("courses#update web missing headers"));
+    };
+    if allow_continue_to {
+        if let Some(ct) = call.params.get("continue_to").filter(|s| !s.is_empty()) {
+            let safe = (ct.starts_with('/') && !ct.starts_with("//")) || ct.starts_with(&call.origin);
+            if !safe {
+                return Err(Fallback("courses#update web external continue_to"));
+            }
+        }
+    }
+    let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
+        return Err(Fallback("courses#update web missing cookie_key"));
+    };
+    let now_ts = call.ctx.clock.now().timestamp();
+    let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
+        cookie_key,
+        headers,
+        now_ts,
+    );
+    let flash = crate::routes::auth::session_cookie::marshal_hash(vec![
+        (
+            "discard",
+            crate::routes::auth::session_cookie::SessionVal::Array(Vec::new()),
+        ),
+        (
+            "flashes",
+            crate::routes::auth::session_cookie::marshal_hash(vec![(
+                flash_key,
+                crate::routes::auth::session_cookie::SessionVal::Str(
+                    flash_msg.as_bytes().to_vec(),
+                    canvas_core::marshal::Encoding::Utf8,
+                ),
+            )]),
+        ),
+    ]);
+    sess.set("flash", flash);
+    let sess_cookie = sess.to_set_cookie(cookie_key, now_ts);
+    let target = if allow_continue_to {
+        call.params
+            .get("continue_to")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{}/courses/{}", call.origin, course_id))
+    } else {
+        format!("{}/courses/{}", call.origin, course_id)
+    };
+    let mut res = crate::redirect::found(&target);
+    res.headers_mut().append(header::SET_COOKIE, sess_cookie);
+    Ok(res)
 }
 
 async fn render_updated_course_json(call: &Call, course_id: i64, me: i64) -> Outcome {
@@ -1347,10 +1699,12 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
             sync_enrollments_from_homeroom: existing.sync_enrollments_from_homeroom,
             homeroom_course_id: existing.homeroom_course_id,
             horizon_course: existing.horizon_course,
+            career_learning_library_only: existing.career_learning_library_only,
             template: existing.template,
             is_public: existing.is_public,
             open_enrollment: existing.open_enrollment,
             self_enrollment: existing.self_enrollment,
+            self_enrollment_code: existing.self_enrollment_code.clone(),
             restrict_enrollments_to_course_dates: existing.restrict_enrollments_to_course_dates,
             start_at: existing.start_at,
             conclude_at: existing.conclude_at,
@@ -2885,8 +3239,11 @@ async fn web_update_action(
         }
     }
     english(&call, lang.as_deref()).await?;
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
+    if call.ctx.login.is_none() {
+        if !accept_json {
+            return Err(Fallback("courses#update unauthenticated html"));
+        }
+        return Ok(call.error(ApiError::Unauthenticated));
     }
     let course = match find_course_full(&call, strip_json(&raw_id), true).await? {
         Ok(c) => c,
@@ -2895,7 +3252,6 @@ async fn web_update_action(
     english_context_full(&call, &course).await?;
     let me = call.ctx.login.as_ref().unwrap().user.id;
 
-    // Fast path for `for_reload=true` (course settings reload form)
     if call.params.boolean("for_reload") && !accept_json {
         let scope = GroupScope {
             users: vec![UserId(me)],
@@ -2910,52 +3266,17 @@ async fn web_update_action(
         if !ok {
             return Err(Fallback("courses#update for_reload unauthorized HTML"));
         }
-        if let Some(ct) = call.params.get("continue_to").filter(|s| !s.is_empty()) {
-            let safe = (ct.starts_with('/') && !ct.starts_with("//"))
-                || ct.starts_with(&call.origin);
-            if !safe {
-                return Err(Fallback("courses#update for_reload external continue_to"));
-            }
-        }
-        let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() else {
-            return Err(Fallback("courses#update for_reload missing cookie_key"));
-        };
-        let now_ts = call.ctx.clock.now().timestamp();
-        let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
-            cookie_key,
-            &headers,
-            now_ts,
+        return render_web_update_redirect(
+            &call,
+            course.id,
+            Some(&headers),
+            "notice",
+            "Course was successfully updated.",
+            true,
         );
-        let flash = crate::routes::auth::session_cookie::marshal_hash(vec![
-            (
-                "discard",
-                crate::routes::auth::session_cookie::SessionVal::Array(Vec::new()),
-            ),
-            (
-                "flashes",
-                crate::routes::auth::session_cookie::marshal_hash(vec![(
-                    "notice",
-                    crate::routes::auth::session_cookie::SessionVal::Str(
-                        b"Course was successfully updated.".to_vec(),
-                        canvas_core::marshal::Encoding::Utf8,
-                    ),
-                )]),
-            ),
-        ]);
-        sess.set("flash", flash);
-        let sess_cookie = sess.to_set_cookie(cookie_key, now_ts);
-        let target = call
-            .params
-            .get("continue_to")
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("{}/courses/{}", call.origin, course.id));
-        let mut res = crate::redirect::found(&target);
-        res.headers_mut().append(header::SET_COOKIE, sess_cookie);
-        return Ok(res);
     }
 
-    Err(Fallback("courses#update web form submission"))
+    run_course_update(call, course, me, false, Some(headers), accept_json).await
 }
 
 // ============================================================================

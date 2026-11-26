@@ -33,10 +33,12 @@ pub struct CourseFull {
     pub sync_enrollments_from_homeroom: bool,
     pub homeroom_course_id: Option<i64>,
     pub horizon_course: bool,
+    pub career_learning_library_only: bool,
     pub template: bool,
     pub is_public: Option<bool>,
     pub open_enrollment: Option<bool>,
     pub self_enrollment: Option<bool>,
+    pub self_enrollment_code: Option<String>,
     pub restrict_enrollments_to_course_dates: Option<bool>,
     pub start_at: Option<NaiveDateTime>,
     pub conclude_at: Option<NaiveDateTime>,
@@ -60,7 +62,6 @@ pub struct CourseFull {
     pub wiki_id: Option<i64>,
     pub default_wiki_editing_roles: Option<String>,
     pub stuck_sis_fields: Option<String>,
-    pub career_learning_library_only: bool,
     pub show_public_context_messages: Option<bool>,
 }
 
@@ -72,6 +73,7 @@ const COURSE_FULL_COLS: &str = "
     show_announcements_on_home_page, home_page_announcement_limit,
     homeroom_course, sync_enrollments_from_homeroom, homeroom_course_id,
     horizon_course, template, is_public, open_enrollment, self_enrollment,
+    self_enrollment_code,
     restrict_enrollments_to_course_dates, start_at, conclude_at,
     default_view, syllabus_body, public_description, license, locale,
     time_zone, storage_quota, group_weighting_scheme, sis_source_id,
@@ -862,10 +864,12 @@ pub struct CourseUpdateFields {
     pub sync_enrollments_from_homeroom: bool,
     pub homeroom_course_id: Option<i64>,
     pub horizon_course: bool,
+    pub career_learning_library_only: bool,
     pub template: bool,
     pub is_public: Option<bool>,
     pub open_enrollment: Option<bool>,
     pub self_enrollment: Option<bool>,
+    pub self_enrollment_code: Option<String>,
     pub restrict_enrollments_to_course_dates: Option<bool>,
     pub start_at: Option<NaiveDateTime>,
     pub conclude_at: Option<NaiveDateTime>,
@@ -908,7 +912,9 @@ pub async fn update_course_full(
              time_zone = $32, storage_quota = $33, group_weighting_scheme = $34,
              sis_source_id = $35, integration_id = $36, indexed = $37,
              default_wiki_editing_roles = $38, show_public_context_messages = $39,
-             settings = $40, updated_at = $41
+             settings = $40, updated_at = $41,
+             self_enrollment_code = $42,
+             career_learning_library_only = $43
          WHERE id = $1",
     )
     .bind(course_id)
@@ -952,9 +958,50 @@ pub async fn update_course_full(
     .bind(f.show_public_context_messages)
     .bind(&f.settings_yaml)
     .bind(f.updated_at)
+    .bind(&f.self_enrollment_code)
+    .bind(f.career_learning_library_only)
     .execute(conn)
     .await
     .map(drop)
+}
+
+/// `Course#touch_content_if_public_visibility_changed`: touches updated_at on
+/// the course's content associations when `is_public` or `is_public_to_auth_users` changes.
+pub async fn touch_course_public_content(
+    conn: &mut PgConnection,
+    course_id: i64,
+    wiki_id: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    for table in [
+        "assignments",
+        "attachments",
+        "calendar_events",
+        "context_modules",
+        "discussion_topics",
+        "quizzes",
+    ] {
+        sqlx::query(&format!(
+            "UPDATE public.{table} SET updated_at = $2 WHERE context_type = 'Course' AND context_id = $1"
+        ))
+        .bind(course_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    if let Some(wid) = wiki_id {
+        sqlx::query("UPDATE public.wikis SET updated_at = $2 WHERE id = $1")
+            .bind(wid)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+        sqlx::query("UPDATE public.wiki_pages SET updated_at = $2 WHERE wiki_id = $1")
+            .bind(wid)
+            .bind(now)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(())
 }
 
 // ============================================================================
