@@ -196,7 +196,7 @@ fn build_sis_options_yaml(entries: Vec<(&str, RubyValue)>) -> String {
     yaml::encode_ruby(&RubyValue::Hash(pairs))
 }
 
-async fn enqueue_sis_batch_job(
+pub(crate) async fn enqueue_sis_batch_job(
     conn: &mut canvas_db::PgConnection,
     account_id: i64,
     run_at: Option<chrono::NaiveDateTime>,

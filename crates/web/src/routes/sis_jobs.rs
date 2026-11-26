@@ -11,7 +11,7 @@ mod jobs_v1;
 mod jobs_v2;
 mod progress;
 mod sis_api;
-mod sis_imports;
+pub(crate) mod sis_imports;
 
 use axum::Router;
 use axum::response::Response;

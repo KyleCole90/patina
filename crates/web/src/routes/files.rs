@@ -216,6 +216,10 @@ pub fn routes() -> Router<AppState> {
             ported(get(files_public_url)),
         )
         .route(
+            "/api/v1/files/{id}/public_url.json",
+            ported(get(files_public_url)),
+        )
+        .route(
             "/api/v1/files/{id}/reset_verifier",
             ported(post(files_reset_verifier)),
         )
@@ -3658,7 +3662,87 @@ async fn files_create_success(
             Ok(id) => id,
             Err(r) => return Ok(r),
         };
-        file_store::complete_upload(call, id).await
+        let (att, cb, now) = match file_store::complete_upload_begin(&call, id, |mtype| {
+            super::migrations::find_migration_plugin(mtype).is_some()
+        })
+        .await?
+        {
+            file_store::CompleteUploadStep::Response(r) => return Ok(r),
+            file_store::CompleteUploadStep::Ready { att, callback, now } => (att, callback, now),
+        };
+        let pool = call.ctx.app.db.default_pool();
+        match cb {
+            file_store::ContextCallback::None => {}
+            file_store::ContextCallback::ContentMigration(mut cm) => {
+                let plugin = super::migrations::find_migration_plugin(
+                    cm.migration_type.as_deref().unwrap_or(""),
+                )
+                .ok_or(Fallback("create_success unknown migration plugin"))?;
+                canvas_db::migrations_rows::delete_migration_issues(pool, cm.id).await?;
+                cm = canvas_db::migrations_rows::update_content_migration(
+                    pool,
+                    cm.id,
+                    "pre_processed",
+                    cm.migration_settings.as_deref(),
+                    cm.started_at,
+                    cm.finished_at,
+                    cm.source_course_id,
+                    Some(att.id),
+                    cm.progress,
+                    now,
+                )
+                .await?;
+                let root_acc = if let Some(raid) = cm.root_account_id.filter(|&id| id > 0) {
+                    canvas_db::migrations_rows::account_by_id(pool, raid).await?
+                } else {
+                    None
+                };
+                super::migrations::queue_content_migration(
+                    &call,
+                    &mut cm,
+                    plugin,
+                    root_acc.as_ref().and_then(|a| a.settings.as_deref()),
+                )
+                .await?;
+            }
+            file_store::ContextCallback::SisBatch(batch) => {
+                canvas_db::sis_jobs_rows::update_sis_batch(
+                    pool,
+                    &canvas_db::sis_jobs_rows::UpdateSisBatch {
+                        id: batch.id,
+                        attachment_id: Some(att.id),
+                        workflow_state: "created",
+                        options: batch.options.as_deref().unwrap_or(""),
+                        batch_mode: batch.batch_mode,
+                        batch_mode_term_id: batch.batch_mode_term_id,
+                        diffing_data_set_identifier: batch.diffing_data_set_identifier.as_deref(),
+                        diffing_remaster: batch.diffing_remaster,
+                        change_threshold: batch.change_threshold,
+                        now,
+                    },
+                )
+                .await?;
+                let delay_secs: f64 =
+                    canvas_db::settings::get(pool, "sis_batch_process_start_delay")
+                        .await?
+                        .and_then(|s| s.trim().parse().ok())
+                        .unwrap_or(0.0);
+                let run_at = (delay_secs > 0.0)
+                    .then(|| now + chrono::TimeDelta::milliseconds((delay_secs * 1000.0) as i64));
+                let default_shard = canvas_db::default_shard_id(pool).await?;
+                let shard_id = canvas_jobs::ruby::shard_id_from_default(default_shard);
+                let mut conn = pool.acquire().await?;
+                super::sis_jobs::sis_imports::enqueue_sis_batch_job(
+                    &mut conn,
+                    batch.account_id,
+                    run_at,
+                    shard_id,
+                    now,
+                )
+                .await?;
+            }
+        }
+        file_store::complete_upload_finish(call, att, now).await
     })
     .await
 }
@@ -3763,37 +3847,67 @@ async fn files_public_url(
         let domain_root = AccountId(call.ctx.domain_root_account.id);
         let now = call.ctx.clock.now_naive();
 
-        if let Some(sub_raw) = call.params.get("submission_id").filter(|s| !s.is_empty()) {
+        let mut perm = if let Some(sub_raw) = call.params.get("submission_id").filter(|s| !s.is_empty()) {
             let sub_id = parse_numeric_id(sub_raw)?;
+            let mut probe = Facts::default();
+            let cw_scope = canvas_policy::coursework_facts::CourseworkScope {
+                submissions: vec![sub_id],
+                ..Default::default()
+            };
+            canvas_policy::coursework_facts::load(pool, &mut probe, &cw_scope).await?;
+            let Some(sub) = probe.coursework.submissions.get(&sub_id) else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            if sub.workflow_state == "deleted" {
+                return Ok(call.error(ApiError::NotFound));
+            }
             if !fdb::submission_includes_attachment(pool, sub_id, att.id).await? {
                 return Ok(unauthorized(&call));
             }
-            return Err(Fallback("public_url with submission_id"));
-        }
-
-        let mut perm = FilePerm::load(
-            &call,
-            FilesScope {
-                attachments: vec![att.id],
-                ..FilesScope::default()
-            },
-        )
-        .await?;
-        let allowed = check_attachment_access(
-            pool,
-            &mut perm,
-            &att,
-            viewer,
-            call.params.get("verifier"),
-            call.params.get("location"),
-            "download",
-            domain_root,
-            now,
-        )
-        .await?;
-        if !allowed {
-            return Ok(unauthorized(&call));
-        }
+            let mut perm = FilePerm::load(
+                &call,
+                FilesScope {
+                    attachments: vec![att.id],
+                    courses: vec![sub.course_id],
+                    users: vec![sub.user_id],
+                    ..FilesScope::default()
+                },
+            )
+            .await?;
+            canvas_policy::coursework_facts::load(pool, &mut perm.facts, &cw_scope).await?;
+            let can_read_sub = perm
+                .ask(|p| p.grants(&p.facts.coursework.submissions[&sub_id], viewer.map(UserId), "read"))
+                .await?;
+            if !can_read_sub {
+                return Ok(unauthorized(&call));
+            }
+            perm
+        } else {
+            let mut perm = FilePerm::load(
+                &call,
+                FilesScope {
+                    attachments: vec![att.id],
+                    ..FilesScope::default()
+                },
+            )
+            .await?;
+            let allowed = check_attachment_access(
+                pool,
+                &mut perm,
+                &att,
+                viewer,
+                call.params.get("verifier"),
+                call.params.get("location"),
+                "download",
+                domain_root,
+                now,
+            )
+            .await?;
+            if !allowed {
+                return Ok(unauthorized(&call));
+            }
+            perm
+        };
 
         let root_acc = AccountId(att.root_account_id.unwrap_or(call.ctx.domain_root_account.id));
         if perm

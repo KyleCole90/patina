@@ -234,10 +234,11 @@ pub struct PreflightOpts<'a> {
 }
 
 /// Result of [`preflight`]: either a ready HTTP response (error or upload params)
-/// plus the created `AttachmentRow` on success.
+/// plus the created `AttachmentRow` and raw JSON payload on success.
 pub struct PreflightOutcome {
     pub response: Response,
     pub attachment: Option<AttachmentRow>,
+    pub json_body: Option<Value>,
 }
 
 /// `Api::V1::Attachment#api_attachment_preflight` for local storage.
@@ -273,6 +274,7 @@ pub async fn preflight(
                 json!({ "message": "Can't set folder path and folder id" }),
             )),
             attachment: None,
+            json_body: None,
         });
     }
 
@@ -286,6 +288,7 @@ pub async fn preflight(
                     json!({ "message": "invalid on_duplicate option" }),
                 )),
                 attachment: None,
+                json_body: None,
             });
         }
     }
@@ -307,6 +310,7 @@ pub async fn preflight(
                         json!({ "message": "file size exceeds quota" }),
                     )),
                     attachment: None,
+                    json_body: None,
                 });
             }
         }
@@ -329,6 +333,7 @@ pub async fn preflight(
                         json!({ "message": "The specified resource does not exist." }),
                     )),
                     attachment: None,
+                    json_body: None,
                 });
             }
         } else if let Some(path) = parent_folder_path {
@@ -344,6 +349,15 @@ pub async fn preflight(
                 .await?,
             );
         }
+    } else if parent_folder_id_raw.is_some() {
+        return Ok(PreflightOutcome {
+            response: call.error(ApiError::Json(
+                StatusCode::NOT_FOUND,
+                json!({ "message": "The specified resource does not exist." }),
+            )),
+            attachment: None,
+            json_body: None,
+        });
     }
 
     if let Some(ref f) = folder {
@@ -352,6 +366,7 @@ pub async fn preflight(
             return Ok(PreflightOutcome {
                 response: unauthorized(call),
                 attachment: None,
+                json_body: None,
             });
         }
     }
@@ -386,6 +401,7 @@ pub async fn preflight(
                         json!({ "message": "file already exists; use on_duplicate='overwrite' or 'rename'" }),
                     )),
                     attachment: None,
+                    json_body: None,
                 });
             }
         }
@@ -526,9 +542,11 @@ pub async fn preflight(
         opts.file_param.unwrap_or("attachment[uploaded_data]").into(),
     );
 
+    let body_val = Value::Object(body);
     Ok(PreflightOutcome {
-        response: call.json(Value::Object(body)),
+        response: call.json(body_val.clone()),
         attachment: Some(att),
+        json_body: Some(body_val),
     })
 }
 
@@ -795,53 +813,65 @@ async fn receive_upload_inner(
 }
 
 /// `FilesController#api_create_success` (`GET|POST /api/v1/files/:id/create_success`).
-pub async fn complete_upload(call: Call, id: i64) -> Result<Response, Fallback> {
+pub enum ContextCallback {
+    None,
+    ContentMigration(canvas_db::migrations_rows::ContentMigrationRow),
+    SisBatch(canvas_db::sis_jobs_rows::SisBatchRow),
+}
+
+pub enum CompleteUploadStep {
+    Response(Response),
+    Ready {
+        att: AttachmentRow,
+        callback: ContextCallback,
+        now: NaiveDateTime,
+    },
+}
+
+pub async fn complete_upload_begin(
+    call: &Call,
+    id: i64,
+    can_handle_migration_type: impl FnOnce(&str) -> bool,
+) -> Result<CompleteUploadStep, Fallback> {
     let _store = LocalStore::from_env(call.ctx.app.test_mode)?;
     let pool = call.ctx.app.db.default_pool();
     let now = call.ctx.clock.now_naive();
 
     let Some(uuid) = call.params.get("uuid") else {
-        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+        return Ok(CompleteUploadStep::Response(StatusCode::BAD_REQUEST.into_response_empty()));
     };
     let Some(att) = fdb::attachment_by_id_and_uuid(pool, id, uuid).await? else {
-        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+        return Ok(CompleteUploadStep::Response(StatusCode::BAD_REQUEST.into_response_empty()));
     };
     if att.file_state.as_deref() != Some("deleted") {
-        return Ok(StatusCode::BAD_REQUEST.into_response_empty());
+        return Ok(CompleteUploadStep::Response(StatusCode::BAD_REQUEST.into_response_empty()));
     }
 
     // validate_on_duplicate
     let on_dup = call.params.get("on_duplicate").filter(|s| !s.is_empty());
     if let Some(od) = on_dup {
         if !matches!(od, "rename" | "overwrite" | "error") {
-            return Ok(call.error(ApiError::Json(
+            return Ok(CompleteUploadStep::Response(call.error(ApiError::Json(
                 StatusCode::BAD_REQUEST,
                 json!({ "message": "invalid on_duplicate option" }),
-            )));
+            ))));
         }
     }
 
-    // Check quota unless valid `quota_exemption` hmac is present
-    let exempt = call
-        .params
-        .get("quota_exemption")
-        .is_some_and(|hmac| verify_quota_exemption_key(hmac, uuid, &call.ctx.app.encryption_keys));
-    if !exempt {
-        if let (Some(ct), Some(cid)) = (att.context_type.as_deref(), att.context_id) {
-            let site_admin = canvas_db::accounts::special(pool, "site_admin")
-                .await?
-                .map(|a| a.id);
-            let (quota, used) = fdb::get_quota(pool, ct, cid, site_admin).await?;
-            if quota < used.saturating_add(att.size.unwrap_or(0)) {
-                return Ok(call.error(ApiError::Json(
-                    StatusCode::BAD_REQUEST,
-                    json!({ "message": "file size exceeds quota limits" }),
-                )));
-            }
-        }
-    }
+    // Check quota unless valid `quota_exemption` hmac or submission folder is present.
+    let folder_for_submissions = match att.folder_id {
+        Some(fid) => fdb::folder_by_id(pool, fid)
+            .await?
+            .is_some_and(|f| f.submission_context_code.is_some()),
+        None => false,
+    };
+    let exempt = folder_for_submissions
+        || call
+            .params
+            .get("quota_exemption")
+            .is_some_and(|hmac| verify_quota_exemption_key(hmac, uuid, &call.ctx.app.encryption_keys));
 
-    // Bail before mutating DB on unported serializer includes or special context callbacks.
+    // Bail before mutating DB on unported serializer includes or unknown context callbacks.
     let req_includes = call.params.array("include");
     if req_includes.iter().any(|s| s == "preview_url") {
         return Err(Fallback("create_success preview_url (canvadoc)"));
@@ -849,16 +879,76 @@ pub async fn complete_upload(call: Call, id: i64) -> Result<Response, Fallback> 
     if req_includes.iter().any(|s| s == "avatar") {
         return Err(Fallback("create_success avatar_json"));
     }
-    if !matches!(
-        att.context_type.as_deref(),
-        Some("Course" | "Group" | "User" | "Account" | "Assignment" | "Submission")
-    ) {
-        return Err(Fallback("create_success context callback"));
+
+    // Pre-validate callback targets before mutating attachment state.
+    let (quota_ctx, callback) = match (att.context_type.as_deref(), att.context_id) {
+        (
+            Some("Course" | "Group" | "User" | "Account" | "Assignment" | "Submission" | "Quizzes::QuizSubmission"),
+            Some(cid),
+        ) => (
+            Some((att.context_type.clone().unwrap(), cid)),
+            ContextCallback::None,
+        ),
+        (Some("ContentMigration"), Some(cid)) => {
+            let poly = canvas_db::sis_jobs_rows::content_migration_context(pool, cid)
+                .await?
+                .ok_or(Fallback("create_success content_migration missing"))?;
+            let (Some(qct), Some(qcid)) = (poly.context_type.as_deref(), poly.context_id) else {
+                return Err(Fallback("create_success content_migration no context"));
+            };
+            let cm = canvas_db::migrations_rows::find_content_migration(pool, qct, qcid, cid)
+                .await?
+                .ok_or(Fallback("create_success content_migration row missing"))?;
+            if !can_handle_migration_type(cm.migration_type.as_deref().unwrap_or("")) {
+                return Err(Fallback("create_success unknown migration plugin"));
+            }
+            (
+                Some((qct.to_string(), qcid)),
+                ContextCallback::ContentMigration(cm),
+            )
+        }
+        (Some("SisBatch"), Some(cid)) => {
+            let acc_id = canvas_db::sis_jobs_rows::sis_batch_account_id(pool, cid)
+                .await?
+                .ok_or(Fallback("create_success sis_batch missing"))?;
+            let batch = canvas_db::sis_jobs_rows::find_sis_batch(pool, acc_id, cid)
+                .await?
+                .ok_or(Fallback("create_success sis_batch row missing"))?;
+            (
+                Some(("Account".to_string(), acc_id)),
+                ContextCallback::SisBatch(batch),
+            )
+        }
+        _ => return Err(Fallback("create_success context callback")),
+    };
+
+    if !exempt {
+        if let Some((ref ct, cid)) = quota_ctx {
+            let site_admin = canvas_db::accounts::special(pool, "site_admin")
+                .await?
+                .map(|a| a.id);
+            let (quota, used) = fdb::get_quota(pool, ct, cid, site_admin).await?;
+            if quota < used.saturating_add(att.size.unwrap_or(0)) {
+                return Ok(CompleteUploadStep::Response(call.error(ApiError::Json(
+                    StatusCode::BAD_REQUEST,
+                    json!({ "message": "file size exceeds quota limits" }),
+                ))));
+            }
+        }
     }
 
     let att = fdb::mark_attachment_available(pool, att.id, now).await?;
     let on_dup_mode = on_dup.unwrap_or("overwrite");
     let att = handle_duplicates(pool, &att, on_dup_mode, None, now).await?;
+    Ok(CompleteUploadStep::Ready { att, callback, now })
+}
+
+pub async fn complete_upload_finish(
+    call: Call,
+    att: AttachmentRow,
+    now: NaiveDateTime,
+) -> Result<Response, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
 
     let mut includes = Vec::new();
     if matches!(
