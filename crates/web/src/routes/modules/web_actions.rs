@@ -122,11 +122,13 @@ pub(crate) async fn item_post(
 
 pub(crate) async fn update_module(
     State(app): State<AppState>,
-    Path((_course, _module_id)): Path<(String, String)>,
+    Path((course, module_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("context_modules#update web write"))
+    let lang = accept_language(&req);
+    let accept = accept_header(&req);
+    api::serve_json(app, req, move |call| {
+        web_writes::update_module_action(call, course, module_id, lang, accept)
     })
     .await
 }

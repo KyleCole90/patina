@@ -203,7 +203,10 @@ fn evaluate_progression<'a>(
         }
 
         // Serialize YAML arrays
-        prog.requirements_met = Some(mdb::dump_requirements_met(&reqs_met));
+        // `serialize type: Array` loads NULL as []; an unchanged [] isn't written.
+        if prog.requirements_met.is_some() || !reqs_met.is_empty() {
+            prog.requirements_met = Some(mdb::dump_requirements_met(&reqs_met));
+        }
         if unlocked || prog.incomplete_requirements.is_some() {
             prog.incomplete_requirements = Some(mdb::dump_incomplete_requirements(&inc_reqs));
         }

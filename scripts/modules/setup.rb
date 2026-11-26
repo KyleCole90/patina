@@ -219,7 +219,18 @@ m1.add_item({ id: ck_topic.id, type: "discussion_topic" })
 Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ck_topic, checkpoint_label: CheckpointLabels::REPLY_TO_TOPIC, dates: [{ type: "everyone", due_at: 5.years.ago }], points_possible: 5)
 Checkpoints::DiscussionCheckpointCreatorService.call(discussion_topic: ck_topic, checkpoint_label: CheckpointLabels::REPLY_TO_ENTRY, dates: [{ type: "everyone", due_at: 5.years.ago }], points_possible: 5, replies_required: 2)
 
+# wave 8 web update_module pairs: tags for requirements, one active pair for relock_warning
+upd = {}
+[["rails", 19], ["rust", 20]].each do |side, pos|
+  m = course.context_modules.create!(name: "Upd Tray #{side}", position: pos, workflow_state: "active")
+  upd["m_tray_#{side}"] = m.id
+  upd["t_tray_asg_#{side}"] = m.add_item({ id: asg1.id, type: "assignment" }).id
+  upd["t_tray_page_#{side}"] = m.add_item({ id: wp1.id, type: "wiki_page" }).id
+  upd["t_tray_sub_#{side}"] = m.add_item(type: "sub_header", title: "Hdr #{side}").id
+end
+
 puts({
+  **upd.transform_keys(&:to_sym),
   course: course.id,
   public_course: public_course.id,
   master_course: master_course.id,

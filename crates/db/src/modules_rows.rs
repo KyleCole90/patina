@@ -3725,3 +3725,113 @@ pub async fn account_default_time_zone(
         .await
         .map(|o| o.flatten())
 }
+
+/// `context.context_modules.not_deleted` as `(id, name, position)`.
+pub async fn not_deleted_module_names_positions(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<(i64, Option<String>, Option<i32>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, position FROM public.context_modules
+         WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// Saves the settings columns `ContextModule#update` writes.
+#[allow(clippy::too_many_arguments)]
+pub async fn update_context_module_settings(
+    pool: &PgPool,
+    module_id: i64,
+    name: Option<&str>,
+    unlock_at: Option<NaiveDateTime>,
+    require_sequential_progress: Option<bool>,
+    prerequisites: &str,
+    completion_requirements: &str,
+    completion_events: Option<&str>,
+    requirement_count: Option<i32>,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.context_modules
+         SET name = $2, unlock_at = $3, require_sequential_progress = $4, prerequisites = $5,
+             completion_requirements = $6, completion_events = $7, requirement_count = $8,
+             updated_at = $9
+         WHERE id = $1",
+    )
+    .bind(module_id)
+    .bind(name)
+    .bind(unlock_at)
+    .bind(require_sequential_progress)
+    .bind(prerequisites)
+    .bind(completion_requirements)
+    .bind(completion_events)
+    .bind(requirement_count)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `context_module_progressions.where(current: true).update_all(current: false)`.
+pub async fn invalidate_module_progressions(pool: &PgPool, module_id: i64) -> Result<u64, sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.context_module_progressions
+         SET current = false, lock_version = COALESCE(lock_version, 0) + 1
+         WHERE context_module_id = $1 AND current",
+    )
+    .bind(module_id)
+    .execute(pool)
+    .await
+    .map(|r| r.rows_affected())
+}
+
+/// `context_module_progressions.where("current IS NULL OR current = false")`, by id.
+pub async fn stale_module_progressions(
+    pool: &PgPool,
+    module_id: i64,
+) -> Result<Vec<ProgressionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, context_module_id, user_id, requirements_met, workflow_state,
+                created_at, updated_at, collapsed, current_position, completed_at,
+                current, lock_version, evaluated_at, incomplete_requirements, root_account_id
+         FROM public.context_module_progressions
+         WHERE context_module_id = $1 AND (current IS NULL OR current = false)
+         ORDER BY id",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// `progression.update_column(:current, true)`.
+pub async fn mark_progression_current(pool: &PgPool, progression_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.context_module_progressions SET current = true WHERE id = $1")
+        .bind(progression_id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// `ContextModule#concluded_enrollment_user_ids` for one user: every enrollment
+/// (joined to its state, deleted ones included) is `completed`.
+pub async fn concluded_enrollment_user(
+    pool: &PgPool,
+    course_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let hit: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM public.enrollments e
+         INNER JOIN public.enrollment_states es ON es.enrollment_id = e.id
+         WHERE e.course_id = $1 AND e.user_id = $2
+         GROUP BY e.user_id
+         HAVING COUNT(CASE WHEN es.state <> 'completed' THEN 1 END) = 0",
+    )
+    .bind(course_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(hit.is_some())
+}

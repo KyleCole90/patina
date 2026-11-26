@@ -556,5 +556,65 @@ for path in [f"/courses/{c}/modules", f"/courses/{c}/modules/", f"/courses/{c}/m
             write_diffs += 1
             print(f"HTML DIFF GET {path} who={who}: rails=({a[0]}, loc={a[1].get('location')}) rust=({b[0]}, loc={b[1].get('location')})")
 
+
+# wave 8: web update_module with the tray's JSON body (prereqs, requirements, counts)
+def tray_body(side, extra):
+    t = lambda k: s[f"t_tray_{k}_{side}"]
+    body = {"context_module": {
+        "unlock_at": None,
+        "prerequisites": f"module_{s['m1']},module_{s['m3']},module_{s['m_del_ov_rails']},module_999999",
+        "completion_requirements": {
+            str(t("asg")): {"type": "min_score", "min_score": "7.5", "min_percentage": ""},
+            str(t("page")): {"type": "must_view", "min_score": "", "min_percentage": ""},
+            str(t("sub")): {"type": "must_submit", "min_score": "", "min_percentage": ""},
+            "999999": {"type": "must_view"},
+        },
+        "requirement_count": "",
+        "require_sequential_progress": True,
+        "publish_final_grade": False,
+    }}
+    body["context_module"].update(extra)
+    return json.dumps(body)
+
+def swap_ids(text, side):
+    return text.replace(f"Upd Tray {side}", "Upd Tray").replace(f"Hdr {side}", "Hdr")
+
+for label, extra in [
+    ("tray_full", {}),
+    ("tray_again_same", {}),
+    ("tray_one_named", {"requirement_count": "1", "name": "Tray Renamed", "publish_final_grade": True,
+                        "completion_requirements": {}}),
+    ("tray_unlock", {"unlock_at": "2031-02-03T04:05:06.000Z"}),
+    ("tray_unlock_offset", {"unlock_at": "2031-02-03T04:05:06-07:00"}),
+    ("tray_clear", {"prerequisites": "", "completion_requirements": {}, "require_sequential_progress": False}),
+]:
+    a = send(rails, "PUT", f"/courses/{c}/modules/{s['m_tray_rails']}", "teacher", "session",
+             extra={"Accept": "application/json"}, body=tray_body("rails", extra), content_type="application/json")
+    b = send(rust, "PUT", f"/courses/{c}/modules/{s['m_tray_rust']}", "teacher", "session",
+             extra={"Accept": "application/json"}, body=tray_body("rust", extra), content_type="application/json")
+    ja = norm_dynamic(json.loads(swap_ids(a[2].decode() if isinstance(a[2], bytes) else a[2], "rails")))
+    jb = norm_dynamic(json.loads(swap_ids(b[2].decode() if isinstance(b[2], bytes) else b[2], "rust")))
+    for d in (ja, jb):
+        for t in (d.get("context_module") or {}).get("content_tags", []):
+            t.get("content_tag", {}).pop("position", None)
+            t.get("content_tag", {}).pop("context_module_id", None)
+    if a[0] == b[0] == 200 and ja == jb:
+        write_same += 1
+    else:
+        write_diffs += 1
+        print(f"WRITE DIFF {label}: rails=({a[0]}, {ja}) rust=({b[0]}, {jb})")
+
+# refused: a student cannot update a module (JSON and HTML)
+for acc in ("application/json", "text/html"):
+    a = send(rails, "PUT", f"/courses/{c}/modules/{s['m_tray_rails']}", "student1", "session",
+             extra={"Accept": acc}, body=tray_body("rails", {}), content_type="application/json")
+    b = send(rust, "PUT", f"/courses/{c}/modules/{s['m_tray_rails']}", "student1", "session",
+             extra={"Accept": acc}, body=tray_body("rails", {}), content_type="application/json")
+    if a[0] == b[0] and a[0] in (401, 403, 302):
+        write_same += 1
+    else:
+        write_diffs += 1
+        print(f"WRITE DIFF tray_student {acc}: rails={a[0]} rust={b[0]}")
+
 print(f"reads: {same} same, {diffs} differ | writes: {write_same} same, {write_diffs} differ")
 sys.exit(1 if (diffs or write_diffs) else 0)
