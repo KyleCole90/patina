@@ -352,18 +352,27 @@ pub async fn observed_users_for_course(
 }
 
 /// Whether a wiki page is restricted by a MasterCourses blueprint child tag for `:content`.
+/// `WikiPage#editing_restricted?(:content)`: whether the wiki page is a
+/// blueprint child whose effective restrictions lock `:content`.
 pub async fn wiki_page_content_restricted(
     pool: &PgPool,
     wiki_page_id: i64,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS(
-            SELECT 1 FROM public.master_courses_child_content_tags
-            WHERE content_type = 'WikiPage'
-              AND content_id = $1
-              AND restrictions IS NOT NULL
-              AND restrictions != ''
-              AND restrictions != '--- {}\n'
+            SELECT 1
+            FROM public.master_courses_child_content_tags cct
+            JOIN public.master_courses_child_subscriptions cs
+              ON cs.id = cct.child_subscription_id
+            JOIN public.master_courses_master_templates mt
+              ON mt.id = cs.master_template_id
+            LEFT JOIN public.master_courses_master_content_tags mct
+              ON mct.master_template_id = cs.master_template_id
+             AND mct.migration_id = cct.migration_id
+             AND mct.content_type = cct.content_type
+            WHERE cct.content_type = 'WikiPage'
+              AND cct.content_id = $1
+              AND COALESCE(mct.restrictions, mt.default_restrictions) LIKE '%content: true%'
         )",
     )
     .bind(wiki_page_id)
