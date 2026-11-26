@@ -3609,8 +3609,8 @@ async fn course_files_html_inner(
     // log_asset_access(["files", @context], "files", "other")
     let mem_type = canvas_db::groups_collab_store::user_course_membership_type(
         pool,
-        shell.user.id,
         cid,
+        shell.user.id,
     )
     .await?;
     canvas_db::groups_collab_store::log_asset_access(
@@ -3619,10 +3619,10 @@ async fn course_files_html_inner(
         "Course",
         cid,
         ctx.course.root_account_id,
-        &format!("files_course_{cid}"),
+        &format!("files:course_{cid}"),
         "files",
         "other",
-        Some("Files"),
+        None,
         mem_type.as_deref(),
         now,
     )
