@@ -138,6 +138,8 @@ pub struct ModuleRows {
     pub da_has_selective_release: bool,
     pub visible_assignment_ids: HashSet<i64>,
     pub visible_wiki_page_ids: HashSet<i64>,
+    pub visible_quiz_ids: HashSet<i64>,
+    pub visible_discussion_ids: HashSet<i64>,
     /// Reused shared serializer rows for `content_details` on Assignments and Attachments.
     pub assignment_rows: Option<AssignmentRows>,
     pub attachment_rows: Option<AttachmentRows>,
@@ -286,7 +288,7 @@ impl ModuleRows {
             r.da_has_selective_release =
                 mdb::course_has_selective_release_overrides(pool, need.course_id).await?;
             if r.da_has_selective_release {
-                if !asg_ids.is_empty() {
+                if !asg_ids.is_empty() || !disc_ids.is_empty() {
                     r.visible_assignment_ids = mdb::visible_assignment_ids_for_students(
                         pool,
                         need.course_id,
@@ -302,14 +304,37 @@ impl ModuleRows {
                     )
                     .await?;
                 }
+                if !quiz_ids.is_empty() {
+                    r.visible_quiz_ids = mdb::visible_quiz_ids_for_students(
+                        pool,
+                        need.course_id,
+                        &need.da_user_ids,
+                    )
+                    .await?;
+                }
+                if !disc_ids.is_empty() {
+                    r.visible_discussion_ids = mdb::visible_discussion_ids_for_students(
+                        pool,
+                        need.course_id,
+                        &need.da_user_ids,
+                        &r.visible_assignment_ids,
+                    )
+                    .await?;
+                }
             }
         }
 
         if need.include_content_details {
-            if !asg_ids.is_empty() {
+            let detail_asg_ids = uniq_i64(
+                asg_ids
+                    .iter()
+                    .copied()
+                    .chain(r.discussions.values().filter_map(|d| d.assignment_id)),
+            );
+            if !detail_asg_ids.is_empty() {
                 let aneed = AssignmentNeed {
                     course: Some(need.course_id),
-                    assignments: asg_ids.clone(),
+                    assignments: detail_asg_ids,
                     viewer: need.viewer,
                     ..AssignmentNeed::default()
                 };
@@ -417,12 +442,6 @@ impl<'a> ModuleView<'a> {
             .collect();
 
         if !is_teacher && self.viewer.is_some() && self.rows.da_filtered && self.rows.da_has_selective_release {
-            // Check if any tag is a quiz or discussion when selective release is active
-            for t in &tags {
-                if matches!(t.content_type_str(), "Quizzes::Quiz" | "Quiz" | "DiscussionTopic") {
-                    return Err(Unported("DA filter for quiz/discussion module item"));
-                }
-            }
             tags.retain(|t| match t.content_type_str() {
                 "Assignment" => t
                     .content_id
@@ -430,6 +449,12 @@ impl<'a> ModuleView<'a> {
                 "WikiPage" => t
                     .content_id
                     .is_some_and(|cid| self.rows.visible_wiki_page_ids.contains(&cid)),
+                "Quizzes::Quiz" | "Quiz" => t
+                    .content_id
+                    .is_some_and(|cid| self.rows.visible_quiz_ids.contains(&cid)),
+                "DiscussionTopic" => t
+                    .content_id
+                    .is_some_and(|cid| self.rows.visible_discussion_ids.contains(&cid)),
                 _ => true,
             });
         }
@@ -800,63 +825,7 @@ impl<'a> ModuleView<'a> {
                 let cid = tag
                     .content_id
                     .ok_or(Unported("assignment tag missing content_id"))?;
-                let av = self
-                    .assignment_view
-                    .as_ref()
-                    .ok_or(Unported("assignment_view not provided"))?;
-                let a = av
-                    .rows
-                    .assignments
-                    .get(&cid)
-                    .ok_or(Unported("assignment not loaded"))?;
-                // Reuse assignment_json's overridden dates via assignment_json? Even better:
-                // check if assignment has overrides; if none, use base fields directly, else use
-                // assignment_json with minimal fields or delegate to assignment_lock_info.
-                let has_overrides = av
-                    .rows
-                    .overrides
-                    .iter()
-                    .any(|o| o.assignment_id == Some(cid) && o.workflow_state == "active");
-                let (due_at, unlock_at, lock_at) = if !has_overrides {
-                    (a.due_at, a.unlock_at, a.lock_at)
-                } else {
-                    // Use assignment_json to get exact overridden_for dates (reusing existing serializer)
-                    let aj = av.assignment_json(&crate::assignment::AssignmentArgs {
-                        assignment: cid,
-                        include_discussion_topic: false,
-                        override_dates: true,
-                        ..Default::default()
-                    })?;
-                    let parse_t = |k: &str| {
-                        aj.get(k)
-                            .and_then(|v| v.as_str())
-                            .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok())
-                    };
-                    (parse_t("due_at"), parse_t("unlock_at"), parse_t("lock_at"))
-                };
-                if let Some(d) = due_at {
-                    details.insert("due_at".into(), time(Some(d)));
-                }
-                if let Some(u) = unlock_at {
-                    details.insert("unlock_at".into(), time(Some(u)));
-                }
-                if let Some(l) = lock_at {
-                    details.insert("lock_at".into(), time(Some(l)));
-                }
-                if let Some(pp) = a.points_possible {
-                    details.insert("points_possible".into(), float_or_null(Some(pp)));
-                }
-                if !for_admin {
-                    let lock_info = av.assignment_lock_info(a)?;
-                    locked_json(
-                        &mut details,
-                        lock_info.as_ref(),
-                        "assignment",
-                        Some(cm.context_id),
-                        self.origin,
-                        self.now,
-                    )?;
-                }
+                self.assignment_content_details(cid, cm, "assignment", for_admin, &mut details)?;
             }
             "Attachment" => {
                 let cid = tag
@@ -956,8 +925,93 @@ impl<'a> ModuleView<'a> {
                     )?;
                 }
             }
-            "Quizzes::Quiz" | "Quiz" | "DiscussionTopic" => {
-                return Err(Unported("content_details for quiz/discussion"));
+            "Quizzes::Quiz" | "Quiz" => {
+                let cid = tag
+                    .content_id
+                    .ok_or(Unported("quiz tag missing content_id"))?;
+                let q = self
+                    .rows
+                    .quizzes
+                    .get(&cid)
+                    .ok_or(Unported("quiz not loaded"))?;
+                if !self.cm_can(cm.id, "read_as_admin") {
+                    return Err(Unported("content_details for quiz non-admin"));
+                }
+                if let Some(d) = q.due_at {
+                    details.insert("due_at".into(), time(Some(d)));
+                }
+                if let Some(u) = q.unlock_at {
+                    details.insert("unlock_at".into(), time(Some(u)));
+                }
+                if let Some(l) = q.lock_at {
+                    details.insert("lock_at".into(), time(Some(l)));
+                }
+                if let Some(pp) = q.points_possible {
+                    details.insert("points_possible".into(), float_or_null(Some(pp)));
+                }
+                if !for_admin {
+                    let course_id = cm.context_id;
+                    let q_asset = format!("quizzes:quiz_{cid}");
+                    let course = &self.p.facts.courses[&CourseId(course_id)];
+                    let lock_info = if q.unlock_at.is_some_and(|u| u > self.now) {
+                        Some(LockInfo {
+                            asset_string: q_asset,
+                            unlock_at: q.unlock_at,
+                            lock_at: None,
+                            can_view: None,
+                            context_module: None,
+                            manually_locked: None,
+                            missing_permission: None,
+                        })
+                    } else if q.lock_at.is_some_and(|l| l <= self.now) {
+                        Some(LockInfo {
+                            asset_string: q_asset,
+                            unlock_at: None,
+                            lock_at: q.lock_at,
+                            can_view: Some(true),
+                            context_module: None,
+                            manually_locked: None,
+                            missing_permission: None,
+                        })
+                    } else if !course.is_public
+                        && !self.p.grants(course, self.viewer.map(UserId), "participate_as_student")
+                    {
+                        Some(LockInfo {
+                            asset_string: q_asset,
+                            unlock_at: None,
+                            lock_at: None,
+                            can_view: None,
+                            context_module: None,
+                            manually_locked: None,
+                            missing_permission: Some("participate_as_student".into()),
+                        })
+                    } else {
+                        None
+                    };
+                    locked_json(
+                        &mut details,
+                        lock_info.as_ref(),
+                        "quiz",
+                        Some(course_id),
+                        self.origin,
+                        self.now,
+                    )?;
+                }
+            }
+            "DiscussionTopic" => {
+                let cid = tag
+                    .content_id
+                    .ok_or(Unported("discussion tag missing content_id"))?;
+                let dt = self
+                    .rows
+                    .discussions
+                    .get(&cid)
+                    .ok_or(Unported("discussion not loaded"))?;
+                if let Some(aid) = dt.assignment_id {
+                    self.assignment_content_details(aid, cm, "topic", for_admin, &mut details)?;
+                } else {
+                    return Err(Unported("content_details for ungraded discussion"));
+                }
             }
             _ => {
                 // SubHeader, ExternalUrl, ContextExternalTool: lock_item = content_tag
@@ -975,6 +1029,70 @@ impl<'a> ModuleView<'a> {
             }
         }
         Ok(details)
+    }
+
+    fn assignment_content_details(
+        &self,
+        cid: i64,
+        cm: &ContextModuleRow,
+        item_type: &str,
+        for_admin: bool,
+        details: &mut Map<String, Value>,
+    ) -> Result<(), Unported> {
+        let av = self
+            .assignment_view
+            .as_ref()
+            .ok_or(Unported("assignment_view not provided"))?;
+        let a = av
+            .rows
+            .assignments
+            .get(&cid)
+            .ok_or(Unported("assignment not loaded"))?;
+        let has_overrides = av
+            .rows
+            .overrides
+            .iter()
+            .any(|o| o.assignment_id == Some(cid) && o.workflow_state == "active");
+        let (due_at, unlock_at, lock_at) = if !has_overrides {
+            (a.due_at, a.unlock_at, a.lock_at)
+        } else {
+            let aj = av.assignment_json(&crate::assignment::AssignmentArgs {
+                assignment: cid,
+                include_discussion_topic: false,
+                override_dates: true,
+                ..Default::default()
+            })?;
+            let parse_t = |k: &str| {
+                aj.get(k)
+                    .and_then(|v| v.as_str())
+                    .and_then(|s| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ").ok())
+            };
+            (parse_t("due_at"), parse_t("unlock_at"), parse_t("lock_at"))
+        };
+        if let Some(d) = due_at {
+            details.insert("due_at".into(), time(Some(d)));
+        }
+        if let Some(u) = unlock_at {
+            details.insert("unlock_at".into(), time(Some(u)));
+        }
+        if let Some(l) = lock_at {
+            details.insert("lock_at".into(), time(Some(l)));
+        }
+        if let Some(pp) = a.points_possible {
+            details.insert("points_possible".into(), float_or_null(Some(pp)));
+        }
+        if !for_admin {
+            let lock_info = av.assignment_lock_info(a)?;
+            locked_json(
+                details,
+                lock_info.as_ref(),
+                item_type,
+                Some(cm.context_id),
+                self.origin,
+                self.now,
+            )?;
+        }
+        Ok(())
     }
 
     fn content_tag_lock_info(
