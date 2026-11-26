@@ -364,7 +364,7 @@ pub struct CourseFacts {
 }
 
 /// `Course.default_tabs`, hrefs resolved.
-fn course_defaults(id: i64) -> Vec<Tab> {
+fn course_defaults(id: i64, conference_label: &str) -> Vec<Tab> {
     let b = format!("/courses/{id}");
     let p = |s: &str| format!("{b}{s}");
     let mut rubrics = Tab::link(TAB_RUBRICS, "Rubrics", "rubrics", p("/rubrics"));
@@ -383,7 +383,7 @@ fn course_defaults(id: i64) -> Vec<Tab> {
         rubrics,
         Tab::link(TAB_QUIZZES, "Quizzes", "quizzes", p("/quizzes")),
         Tab::link(TAB_MODULES, "Modules", "modules", p("/modules")),
-        Tab::link(TAB_CONFERENCES, "Conferences", "conferences", p("/conferences")),
+        Tab::link(TAB_CONFERENCES, conference_label, "conferences", p("/conferences")),
         Tab::link(TAB_COLLABORATIONS, "Collaborations", "collaborations", p("/collaborations")),
         Tab::link(TAB_COLLABORATIONS_NEW, "Collaborations", "collaborations", p("/lti_collaborations")),
         Tab::link(TAB_SETTINGS, "Settings", "settings", p("/settings")),
@@ -396,7 +396,7 @@ pub fn course_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);
-    let mut defaults = course_defaults(c.id);
+    let mut defaults = course_defaults(c.id, c.content.conference_tab_name());
     if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
         let at = defaults.iter().position(|t| t.is(TAB_MODULES)).expect("modules tab") + 1;
         defaults.insert(at, Tab::link(TAB_COURSE_PACES, "Course Pacing", "course_paces", p("/course_pacing")));
@@ -514,10 +514,10 @@ pub fn course_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
         !((t.hidden || t.unused) && !staff && (extra.is_empty() || !any(extra)))
     });
 
-    // AvailableSectionTabs: no collaboration plugins or tools, no conference
-    // plugins (the loader checks)
+    // AvailableSectionTabs filter
     tabs.retain(|t| match t.id {
-        TabId::Builtin(TAB_COLLABORATIONS | TAB_CONFERENCES) => false,
+        TabId::Builtin(TAB_COLLABORATIONS) => !c.new_collaborations && c.content.has_collaborations,
+        TabId::Builtin(TAB_CONFERENCES) => c.content.has_conference_plugin(),
         TabId::Builtin(TAB_COLLABORATIONS_NEW) => c.new_collaborations,
         TabId::Builtin(TAB_PEOPLE) => !c.template,
         _ => true,
@@ -532,7 +532,7 @@ pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -
     use rights::*;
     let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
     let p = |s: &str| format!("/courses/{}{s}", c.id);
-    let mut defaults: Vec<Tab> = course_defaults(c.id)
+    let mut defaults: Vec<Tab> = course_defaults(c.id, c.content.conference_tab_name())
         .into_iter()
         .filter(|t| !t.is(TAB_HOME))
         .map(|mut t| {
@@ -650,7 +650,8 @@ pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -
         !((t.hidden || t.unused) && !staff && (extra.is_empty() || !any(extra)))
     });
     tabs.retain(|t| match t.id {
-        TabId::Builtin(TAB_COLLABORATIONS | TAB_CONFERENCES) => false,
+        TabId::Builtin(TAB_COLLABORATIONS) => !c.new_collaborations && c.content.has_collaborations,
+        TabId::Builtin(TAB_CONFERENCES) => c.content.has_conference_plugin(),
         TabId::Builtin(TAB_COLLABORATIONS_NEW) => c.new_collaborations,
         TabId::Builtin(TAB_PEOPLE) => !c.template,
         _ => true,

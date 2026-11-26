@@ -90,7 +90,8 @@ pub async fn active_tools(pool: &PgPool) -> Result<Vec<NavTool>, sqlx::Error> {
     .await
 }
 
-/// `Context#active_record_types` for the tabs a course can mark unused.
+/// `Context#active_record_types` for the tabs a course can mark unused,
+/// plus enabled collaboration/conference plugin flags for `Course#tabs_available`.
 #[derive(Clone, Copy, Debug, Default, FromRow)]
 pub struct CourseContent {
     pub files: bool,
@@ -101,6 +102,25 @@ pub struct CourseContent {
     pub announcements: bool,
     pub outcomes: bool,
     pub discussions: bool,
+    pub has_collaborations: bool,
+    pub wimba_plugin: bool,
+    pub bbb_plugin: bool,
+}
+
+impl CourseContent {
+    pub fn has_conference_plugin(&self) -> bool {
+        self.bbb_plugin || self.wimba_plugin
+    }
+
+    /// `WebConference.conference_tab_name` (`Canvas::Plugin.all_for_tag` sorts by id: `big_blue_button` before `wimba`).
+    pub fn conference_tab_name(&self) -> &'static str {
+        match (self.bbb_plugin, self.wimba_plugin) {
+            (true, true) => "BigBlueButton Wimba",
+            (true, false) => "BigBlueButton",
+            (false, true) => "Wimba",
+            (false, false) => "Conferences",
+        }
+    }
 }
 
 pub async fn course_content(pool: &PgPool, course: i64) -> Result<CourseContent, sqlx::Error> {
@@ -117,7 +137,21 @@ pub async fn course_content(pool: &PgPool, course: i64) -> Result<CourseContent,
            EXISTS (SELECT 1 FROM public.wiki_pages WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'active') AS pages,
            EXISTS (SELECT 1 FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND type = 'Announcement' AND workflow_state <> 'deleted') AS announcements,
            EXISTS (SELECT 1 FROM public.content_tags ct JOIN public.learning_outcomes o ON o.id = ct.content_id WHERE ct.context_type = 'Course' AND ct.context_id = $1 AND ct.tag_type = 'learning_outcome_association' AND ct.workflow_state <> 'deleted' AND ct.content_type = 'LearningOutcome') AS outcomes,
-           EXISTS (SELECT 1 FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND type IS NULL AND workflow_state <> 'deleted') AS discussions",
+           EXISTS (SELECT 1 FROM public.discussion_topics WHERE context_type = 'Course' AND context_id = $1 AND type IS NULL AND workflow_state <> 'deleted') AS discussions,
+           (EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name IN ('etherpad', 'google_drive'))
+            OR EXISTS (SELECT 1 FROM public.context_external_tools t
+                       JOIN public.context_external_tool_placements p ON p.context_external_tool_id = t.id
+                       WHERE p.placement_type = 'collaboration' AND t.workflow_state NOT IN ('deleted', 'disabled')
+                         AND ((t.context_type = 'Course' AND t.context_id = $1)
+                              OR (t.context_type = 'Account' AND t.context_id IN (
+                                  WITH RECURSIVE chain AS (
+                                    SELECT account_id AS id FROM public.courses WHERE id = $1
+                                    UNION ALL
+                                    SELECT a.parent_account_id FROM public.accounts a JOIN chain ch ON a.id = ch.id WHERE a.parent_account_id IS NOT NULL
+                                  ) SELECT id FROM chain
+                              ))))) AS has_collaborations,
+           EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name = 'wimba') AS wimba_plugin,
+           EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE AND name = 'big_blue_button') AS bbb_plugin",
     )
     .bind(course)
     .fetch_one(pool)
@@ -333,13 +367,17 @@ pub async fn user_has_account_users_in_root(
     .await
 }
 
-/// LTI 2 message handlers (`Lti::MessageHandler.lti_apps_tabs`) or an
-/// enabled plugin setting (web conferences, collaborations): tabs the port
-/// doesn't build.
+/// LTI 2 message handlers (`Lti::MessageHandler.lti_apps_tabs`), LTI
+/// conference selection placements, or an enabled plugin setting outside the
+/// ported collaboration/conference plugins: tabs the port doesn't build.
 pub async fn unported_tab_sources(pool: &PgPool) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM public.lti_message_handlers)
-             OR EXISTS (SELECT 1 FROM public.plugin_settings WHERE disabled IS NOT TRUE)",
+             OR EXISTS (SELECT 1 FROM public.context_external_tool_placements
+                        WHERE placement_type = 'conference_selection')
+             OR EXISTS (SELECT 1 FROM public.plugin_settings
+                        WHERE disabled IS NOT TRUE
+                          AND name NOT IN ('etherpad', 'google_drive', 'wimba', 'big_blue_button'))",
     )
     .fetch_one(pool)
     .await
