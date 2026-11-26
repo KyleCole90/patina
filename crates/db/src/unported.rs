@@ -161,3 +161,19 @@ pub async fn k5_user_association(pool: &PgPool, user_id: i64) -> Result<bool, sq
 pub async fn k5_course(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::Error> {
     k5_chain(pool, "SELECT account_id AS id FROM public.courses WHERE id = $1", course_id).await
 }
+
+/// `tab_configuration` of each course in
+/// `Course.where(id: user.enrollments.active_by_date.select(:course_id), homeroom_course: false)`
+/// (the K-5 dashboard's `HIDE_K5_DASHBOARD_GRADES_TAB`).
+pub async fn k5_active_course_tab_configs(pool: &PgPool, user_id: i64) -> Result<Vec<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT c.tab_configuration FROM public.courses c
+         WHERE NOT c.homeroom_course AND c.id IN (
+           SELECT e.course_id FROM public.enrollments e
+           JOIN public.enrollment_states es ON es.enrollment_id = e.id
+           WHERE e.user_id = $1 AND es.state = 'active')",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}

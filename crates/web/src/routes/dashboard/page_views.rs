@@ -131,7 +131,8 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
             }
         }
     }
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let k5 = shell.k5_user;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let root_id = shell.root.id;
@@ -151,9 +152,11 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     let obs = load_observed_users(pool, &req, &shell, cookie_hdr.as_deref()).await?;
 
     // Widget / Educator Dashboard (`UsersController#user_dashboard:410-475`)
-    if shell.flag(Owner::Root, "widget_dashboard")
-        || shell.flag(Owner::Root, "educator_dashboard")
-        || flag_env.feature_allowed(&root_target, "widget_dashboard").await?
+    // `should_show_widget_dashboard?` is false for `k5_user?`
+    if !k5
+        && (shell.flag(Owner::Root, "widget_dashboard")
+            || shell.flag(Owner::Root, "educator_dashboard")
+            || flag_env.feature_allowed(&root_target, "widget_dashboard").await?)
     {
         if let Some(res) = try_render_widget_or_educator_dashboard(
             &req,
@@ -235,7 +238,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     };
 
     let planner_enabled = facts.has_student_enrollment;
-    let show_planner = effective_view == "planner";
+    let show_planner = effective_view == "planner" || k5;
     let show_recent_activity = effective_view == "activity";
     let show_cards = effective_view == "cards";
 
@@ -379,7 +382,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     let mut env = Map::new();
     env.insert("INCOMPLETE_REGISTRATION".into(), incomplete_reg);
     env.insert("USER_EMAIL".into(), json!(shell.email));
-    env.insert("K5_USER".into(), json!(false));
+    env.insert("K5_USER".into(), json!(k5));
     env.insert(
         "PREFERENCES".into(),
         json!({
@@ -391,7 +394,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     env.insert("STUDENT_PLANNER_ENABLED".into(), json!(planner_enabled));
     env.insert("STUDENT_PLANNER_COURSES".into(), courses_for_planner_json);
     env.insert("STUDENT_PLANNER_GROUPS".into(), groups_for_planner_json);
-    env.insert("ALLOW_ELEMENTARY_DASHBOARD".into(), json!(false));
+    env.insert("ALLOW_ELEMENTARY_DASHBOARD".into(), json!(shell.k5_disabled_user));
     env.insert(
         "CREATE_COURSES_PERMISSIONS".into(),
         json!({
@@ -406,16 +409,82 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     env.insert("CAN_ADD_OBSERVEE".into(), json!(can_add_observee));
     let cards_prefetch_obs = if is_observer { obs.selected_id } else { None };
 
+    if k5 {
+        let mut hide_grades = true;
+        for config in unported::k5_active_course_tab_configs(pool, me).await? {
+            let config = crate::page::context::tab_configuration(config.as_deref())?;
+            let hidden = config
+                .iter()
+                .find(|(id, _)| *id == page::nav::TabId::Builtin(page::nav::TAB_GRADES))
+                .is_some_and(|&(_, h)| h);
+            hide_grades &= hidden;
+        }
+        let contexts = match pref_hash_get(&prefs_vec, "selected_calendar_contexts") {
+            None | Some(Yaml::Nil) => json!([]),
+            Some(Yaml::Array(a)) => {
+                let mut out = vec![];
+                for v in a {
+                    match v {
+                        Yaml::Str(s) => out.push(json!(s)),
+                        _ => return Err(Fallback("k5 selected_calendar_contexts")),
+                    }
+                }
+                Value::Array(out)
+            }
+            Some(_) => json!([]),
+        };
+        let limit = match shell.root_settings.get("calendar_contexts_limit") {
+            Some(v) if !v.is_null() => json!(v.as_i64().ok_or(Fallback("calendar_contexts_limit"))?),
+            _ => json!(10),
+        };
+        // `enabled_account_calendars` has no ORDER BY: only none is deterministic
+        let enabled_pref: Vec<i64> = match pref_hash_get(&prefs_vec, "enabled_account_calendars") {
+            Some(Yaml::Array(a)) => a.iter().filter_map(|v| v.as_i64()).collect(),
+            _ => vec![],
+        };
+        let cals = canvas_db::calendar_rows::user_all_account_calendars(pool, me).await?;
+        if cals
+            .iter()
+            .any(|c| c.account_calendar_subscription_type == "auto" || enabled_pref.contains(&c.id))
+        {
+            return Err(Fallback("k5 account calendars"));
+        }
+        env.insert("HIDE_K5_DASHBOARD_GRADES_TAB".into(), json!(hide_grades));
+        env.insert("SELECTED_CONTEXT_CODES".into(), contexts);
+        env.insert("SELECTED_CONTEXTS_LIMIT".into(), limit);
+        // `Rails.cache` is a null store in the test environment
+        env.insert("INITIAL_NUM_K5_CARDS".into(), json!(5));
+        let todos_new_tab = flag_env
+            .feature_enabled(
+                &Target::load(&flag_env, canvas_db::feature_flags::ContextRef::User(me))
+                    .await?
+                    .ok_or(Fallback("flag target"))?,
+                "open_todos_in_new_tab",
+            )
+            .await?;
+        env.insert("OPEN_TEACHER_TODOS_IN_NEW_TAB".into(), json!(todos_new_tab));
+        env.insert("ACCOUNT_CALENDAR_CONTEXTS".into(), json!([]));
+    }
+
     // CSS and JS bundles (in Rails order!)
     let mut css_bundles = Vec::new();
     if planner_enabled && !facts.has_non_student_enrollment {
         css_bundles.push("react_todo_sidebar");
     }
-    css_bundles.push("dashboard");
-    css_bundles.push("dashboard_card");
-
-    // View calls `js_bundle :past_global_alert` inside `shared/_dashboard_messages` AFTER `js_bundle :dashboard`.
-    let js_bundles = vec!["dashboard", "past_global_alert"];
+    let js_bundles = if k5 {
+        css_bundles.extend(["k5_common", "k5_dashboard", "dashboard_card"]);
+        // `mobile_device?` is false: the shell hands mobile requests to Rails
+        if !shell.k5_classic_font && !shell.flag(Owner::User, "use_dyslexic_font") {
+            css_bundles.push("k5_font");
+        }
+        vec!["k5_dashboard", "past_global_alert"]
+    } else {
+        css_bundles.push("dashboard");
+        css_bundles.push("dashboard_card");
+        // View calls `js_bundle :past_global_alert` inside `shared/_dashboard_messages` AFTER `js_bundle :dashboard`.
+        vec!["dashboard", "past_global_alert"]
+    };
+    let title = if k5 { "Home" } else { "Dashboard" };
 
     // Atom feed auto-discovery link in <head>
     let uuid = shell.user.uuid.as_deref().unwrap_or("");
@@ -434,7 +503,27 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         let six_months_ago = subtract_months_utc(today, 6);
         let six_mo_esc = url_escape_iso(six_months_ago);
         let bod_esc = url_escape_iso(today);
-        if !is_observer || cards_prefetch_obs == Some(me) {
+        if k5 && !is_observer {
+            // `Time.zone` is UTC (the shell refuses other zones)
+            use chrono::Datelike;
+            let iso = |dt: chrono::NaiveDateTime| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string().replace(':', "%3A");
+            let last_year = iso(today.checked_sub_months(chrono::Months::new(12)).ok_or(Fallback("date"))?);
+            let next_year = iso(today.checked_add_months(chrono::Months::new(12)).ok_or(Fallback("date"))?);
+            let bow = today - chrono::Duration::days(i64::from(today.weekday().num_days_from_sunday()));
+            let eow = bow + chrono::Duration::days(7) - chrono::Duration::microseconds(1);
+            let (bow, eow) = (iso(bow), iso(eow));
+            if !graphql_dash {
+                content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+            }
+            for url in [
+                format!("/api/v1/planner/items?start_date={last_year}&order=asc&per_page=1"),
+                format!("/api/v1/planner/items?end_date={next_year}&order=desc&per_page=1"),
+                format!("/api/v1/planner/items?start_date={bow}&end_date={eow}&per_page=100"),
+                "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable&per_page=100".into(),
+            ] {
+                content.push_str(&prefetch_xhr_tag(&url));
+            }
+        } else if !is_observer || cards_prefetch_obs == Some(me) {
             if !graphql_dash {
                 content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
             }
@@ -484,7 +573,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     }
 
     content.push_str("<div id=\"dashboard\" class=\"ic-dashboard-app\">\n");
-    content.push_str("  <h1 class=\"screenreader-only\">Dashboard</h1>\n");
+    content.push_str(&format!("  <h1 class=\"screenreader-only\">{title}</h1>\n"));
     content.push_str("  <div id='announcementWrapper'>\n</div>\n");
 
     // users/_welcome
@@ -509,11 +598,15 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         .any(|f| f == "cc_prefs");
     let show_cc = facts.pseudonym_login_count.is_some_and(|c| c < 10)
         && !shell.fake_student()
-        && !used_cc;
+        && !used_cc
+        && !(k5 && roles.iter().all(|r| ["user", "student"].contains(r)));
     if show_cc {
         content.push_str("<div class=\"ic-notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"icon-info\"></i>\n    <span class=\"screenreader-only\">\n      information\n    </span>\n  </div>\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h4 class=\"ic-notification__title\">\n        Notifications.\n      </h4>\n      <span class=\"notification_message\">\n        Tell us how and when you would like to be notified of events in Canvas.\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a class=\"Button Button--small Button--primary element_toggler_inst_focus_ring\" role=\"button\" href=\"/profile/communication\">Notification Preferences</a>\n    </div>\n  </div>\n</div>\n");
     }
 
+    if k5 {
+        content.push_str("    <div id=\"dashboard-app-container\"></div>\n</div>");
+    } else {
     // dashboard_header_container
     let header_props = if instui_header {
         if show_create_btn {
@@ -578,6 +671,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         content.push_str(EMPTY_CARD_SVG);
     }
     content.push_str("  </div>\n</div>\n</div>");
+    }
 
     let right_side = if !show_planner {
         Some("<div class=\"placeholder\"></div>".into())
@@ -591,7 +685,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     }
 
     let page = Page {
-        title: Some("Dashboard".into()),
+        title: Some(title.into()),
         js_bundles,
         css_bundles,
         env,
@@ -1260,7 +1354,8 @@ fn create_courses_right(
 }
 
 fn prefetch_xhr_tag(url: &str) -> String {
-    let url_json = serde_json::to_string(url).unwrap();
+    // `to_json` escapes `&`, `<` and `>`
+    let url_json = serde_json::to_string(url).unwrap().replace('&', "\\u0026").replace('<', "\\u003c").replace('>', "\\u003e");
     format!(
         "<script>\n//<![CDATA[\n(window.prefetched_xhrs = (window.prefetched_xhrs || {{}}))[{url_json}] = fetch({url_json}, {{\"credentials\":\"same-origin\",\"headers\":{{\"Accept\":\"application/json+canvas-string-ids, application/json\",\"X-Requested-With\":\"XMLHttpRequest\"}}}})\n//]]>\n</script>\n"
     )
