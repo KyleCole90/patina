@@ -1,4 +1,4 @@
-<a href="/courses/{{ course_id }}/rubrics" id="add_rubric_url" style="display: none;"></a>
+{% if can_update %}<a href="/courses/{{ course_id }}/rubrics" id="add_rubric_url" style="display: none;"></a>{% endif %}
 
   <div id="rubrics" class="mathjax_ignore" style="margin-bottom: 10px;">
     <div style="display: none;" id="rubric_parameters">
@@ -6,7 +6,7 @@
       <input type="hidden" name="rubric_association[association_id]" value="{{ assignment_id }}"/>
       <input type="hidden" name="rubric_association[purpose]" value="grading"/>
     </div>
-      
+      {% if can_update %}
 
 <div class="rubric_dialog mathjax_ignore" id="rubric_dialog" style="display: none;">
   <h2 class="pull-left">Find a Rubric</h2>
@@ -149,7 +149,7 @@
     <span class="rubric_association_purpose">grading</span>
   </div>
 </div>
-
+{% endif %}
     
 <div id="rubric_long_description_dialog" style="display: none;">
   <div class="editing">
@@ -287,7 +287,7 @@
         You&#39;ve already rated students with this rubric.  Any major changes could affect their assessment results.
       </div>
 
-      <div style="" class="links displaying pull-right" >
+      <div style="{% if not can_update %}display: none;{% endif %}" class="links displaying pull-right" >
         <a
           href="/courses/{{ course_id }}/rubrics/%7B%7B%20id%20%7D%7D"
           class=" edit_rubric_link no-print no-hover"
@@ -327,7 +327,7 @@
         </div>
       </div>
       <div style="font-size: 0.8em; display: none"class="links displaying locked">
-        <span style="display: none;">Can&#39;t change a rubric once you&#39;ve started using it.</span>
+        <span style="{% if can_update %}display: none;{% endif %}">Can&#39;t change a rubric once you&#39;ve started using it.</span>
           <a href="/courses/{{ course_id }}/rubric_associations/%7B%7B%20association_id%20%7D%7D" class="delete_rubric_url" style="display: none;">&nbsp;</a>
       </div>
     </div>
@@ -507,7 +507,7 @@
           I&#39;ll write free-form comments when assessing students
         </label>
       </div>
-        <div class="hide_points" style="">
+        {% if non_scoring_rubrics %}<div class="hide_points" style="">
           <label>
             <input type="checkbox" id="hide_points" name="hide_points" class="hide_points_checkbox" />
             Remove points from rubric
@@ -518,13 +518,13 @@
             <input type="checkbox" id="hide_outcome_results" class="hide_outcome_results_checkbox" />
             Don&#39;t post Outcomes results to Learning Mastery Gradebook
           </label>
-        </div>
-        <div class="rubric_grading" style="">
+        </div>{% endif %}
+        {% if show_grading %}<div class="rubric_grading" style="">
           <label>
             <input type="checkbox" id="grading_rubric" class="grading_rubric_checkbox" />
             Use this rubric for assignment grading
           </label>
-        </div>
+        </div>{% endif %}
       <div class="totalling_rubric" style="">
         <label>
           <input type="checkbox" id="totalling_rubric" class="totalling_rubric_checkbox" />
@@ -541,8 +541,8 @@
   </div>
 
 
-  <div id="assignment_external_tools"></div>
-    <div style="text-align: center; font-size: 1.2em; margin-top: 10px; display: none;">
+  {% if show_external_tools_div %}<div id="assignment_external_tools"></div>{% endif %}
+    {% if can_update %}<div style="text-align: center; font-size: 1.2em; margin-top: 10px; display: none;">
       <a href="/courses/{{ course_id }}/rubrics" class="add_rubric_link rubric" style="">Assign Rubric</a>
-    </div>
+    </div>{% endif %}
 {% if has_module_tags %}<div id="sequence_footer" data-course-id="{{ course_id }}" data-asset-id="{{ assignment_id }}" data-asset-type="Assignment"></div>{% endif %}

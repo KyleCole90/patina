@@ -1,0 +1,72 @@
+<div id="sidebar_content">
+{% if has_submission %}<div class="details">
+  <h2>Submission</h2>
+  {% if sub_excused %}<div class="header">
+      Excused!
+     </div>
+  {% elif expects_submission %}<div class="header">
+      {% if sub_has_submission %}<i class="icon-check" aria-hidden="true"></i>
+        Submitted!
+      {% else %}<i class="icon-x" aria-hidden="true"></i>
+        Not Submitted!
+      {% endif %}</div>
+  {% endif %}<div class="content">
+    {% if proxy_submitter_name %}by {{ proxy_submitter_name }}
+      <br />
+    {% endif %}<span class="{% if sub_late %}late{% endif %}">
+      {% if sub_late %}{{ sub_submitted_at }} (late){% else %}{{ sub_submitted_at }}{% endif %}
+    </span>
+
+    <div>
+      <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ user_id }}">
+        Submission Details
+      </a>
+    </div>
+
+    {% if sub_url %}<div>
+        <a href="{{ sub_url }}" target="_new" id="view-original-link">
+          View the Original Page
+        </a>
+      </div>
+    {% elif sub_attachments|length > 0 %}{% for att in sub_attachments %}<div>
+          <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ user_id }}?download={{ att.id }}">
+            Download {{ att.display_name }}
+          </a>
+        </div>
+        <span class="assignment_presenter_for_submission" style="display: none;">{{ att.upload_status }}</span>
+        <span class="react_pill_container"></span>
+      {% endfor %}{% endif %}<div class="module">
+      {% if show_grade %}{% if sub_excused %}<span>This assignment has been excused.</span>
+        {% else %}<div>Grade: {{ grade_display }} <span style="font-size: 0.8em;">({{ points_possible_display }} pts possible)</span></div>
+          <div>Graded Anonymously: {% if graded_anonymously %}yes{% else %}no{% endif %}</div>
+        {% endif %}{% endif %}{% if has_rubric_assessment %}<a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ user_id }}#rubric" class='Submission__Link--has-icon'>
+          <i class="icon-rubric" aria-hidden="true"></i>
+          View Rubric Evaluation
+        </a>{% endif %}</div>
+
+    {% if has_peer_reviews %}<h3>Assigned Peer Reviews</h3>
+
+      <ul class="unstyled_list Submission__List">
+        <li style="{% if peer_reviews|length > 0 %}display: none;{% endif %}">None Assigned</li>
+        {% for pr in peer_reviews %}<li><a href="{{ pr.url }}" class="{{ pr.class_name }}">{{ pr.label }}</a></li>
+        {% endfor %}</ul>
+    {% endif %}<div class="comments module">
+      {% if hide_grade %}
+        <p>You may not see all comments right now because the assignment is currently being graded.</p>
+      {% else %}<h3>Comments: </h3>
+
+        {% if comments|length == 0 %}No Comments{% endif %}{% for c in comments %}<div id="comment-{{ c.id }}" class="comment">
+            <div class="comment_content" data-content="{{ c.comment }}"></div>
+            <div class="comment_attachments">
+              {% for att in c.attachments %}<div class="comment_attachment">
+                  <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions/{{ user_id }}?comment_id={{ c.id }}&amp;download={{ att.id }}" class="comment_attachment_link {{ att.mime_class }}">{{ att.display_name }}</a>
+                </div>
+              {% endfor %}
+            </div>
+            <div class="signature" style="font-size: 0.8em; text-align: right;">
+              {{ c.author }}, {{ c.created_at }}
+            </div>
+          </div>
+        {% endfor %}{% endif %}</div>
+  </div>
+</div>{% endif %}</div>

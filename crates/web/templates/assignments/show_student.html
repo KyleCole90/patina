@@ -1,0 +1,372 @@
+<style>
+  #right-side-wrapper {
+    height: 100%;
+  }
+
+  .assignment_header {
+    border-bottom: 1px solid #a4a4a4;
+    overflow: hidden;
+  }
+
+  #assignment_head {
+    margin-top: 0;
+    font-weight: bold;
+  }
+
+  .lock_explanation {
+    text-align: left;
+    margin-top: 20px;
+  }
+</style>
+
+{% if show_locked_page %}
+  <div class="assignment_header">
+    <h1 id="assignment_head">{{ title }}</h1>
+    <style>
+  ul#assignment_student_details {
+    list-style: none;
+    padding: 0;
+    border-top: 1px solid #BBB;
+    border-bottom: 1px solid #BBB;
+    width: 100%;
+    font-size: 1.1em;
+    padding: 0.5em 0.25em;
+    margin: 0 0 1em;
+  }
+
+  ul#assignment_student_details li {
+    display: inline-block;
+  }
+
+  .title {
+    font-weight: bold;
+  }
+
+  .value {
+    padding-inline-end: 2.5em;
+  }
+</style>
+
+<base target="_top" />
+<ul id="assignment_student_details">
+  <li>
+    <span class="title">Due</span>
+    <span class="value">
+      {% if locked_due_display %}
+        <span data-tooltip data-html-tooltip-title="{{ locked_due_display }}">
+          {{ locked_due_display }}
+        </span>
+      {% else %}
+        No due date
+      {% endif %}
+    </span>
+  </li>
+
+  <li>
+    <span class="title">Points</span>
+    <span class="value">{{ locked_points_display }}</span>
+  </li>
+
+  {% if available_display %}<li>
+    <span class="title">Available</span>
+    <span class="value"> {{ available_display }}{% if available_duration %} <span style="font-size: 0.8em;">{{ available_duration }}</span>{% endif %} </span>
+  </li>{% endif %}
+</ul>
+    <div class="lock_explanation">
+      {{ lock_explanation }}
+    </div>
+  </div>
+{% else %}
+{% if omit_from_final_grade %}<div class="alert alert-info omit-from-final-warning">
+    This assignment does not count toward the final grade.
+  </div>
+{% endif %}<div id="assignment_show" class="assignment content_underline_links" data-lti-page-content="true">
+    <!--Student View-->
+    <div class='assignment-title'>
+      <div class='title-content'>
+        <h1 class="title">
+          {{ title }}
+        </h1>
+      </div>
+      <div class='assignment-buttons'>
+        {% if show_submit_button %}<button type="button" class="Button Button--primary submit_assignment_link {{ submit_late_class }}"{% if submit_disabled %} disabled="disabled"{% endif %}>{{ submit_button_text }}</button>{% endif %}
+      </div>
+    </div>
+    {% if lti_asset_processor %}<div id="assignment_asset_processor_eula"></div>{% endif %}
+    <ul class='student-assignment-overview'>
+  <li>
+    <span class='title'>Due</span>
+    <span class='value'>
+          <span class="date_text">
+            {% if due_date_display %}<span class="display_date">{{ due_date_display }}</span> by <span class="display_time">{{ due_time_display }}</span>{% else %}No Due Date{% endif %}
+          </span><!--
+        --></span>
+  </li>
+  {% if not restrict_quantitative_data %}<li>
+      <span class='title'>Points</span>
+      <span class='value'>{{ points_display }}</span>
+    </li>
+  {% endif %}{% if expects_submission_or_external %}<li>
+      <span class='title'>Submitting</span>
+      <span class='value'>{{ submitting_display }}</span>
+    </li>
+    {% if file_types_display %}<li>
+        <span class='title'>File Types</span>
+        <span class='value'>{{ file_types_display }}</span>
+      </li>
+    {% endif %}{% endif %}{% if allowed_attempts %}<li>
+      <span class='title'>Attempts</span>
+      <span class='value'>{{ current_attempts }}</span>
+    </li>
+    <li>
+      <span class='title'>Allowed Attempts</span>
+      <span class='value'>{{ allowed_attempts }}</span>
+    </li>
+  {% endif %}{% if available_display %}<li>
+    <span class="title">Available</span>
+    <span class="value"> {{ available_display }}{% if available_duration %} <span style="font-size: 0.8em;">{{ available_duration }}</span>{% endif %} </span>
+  </li>{% endif %}
+  <div class="clear"></div>
+</ul>
+
+  <div class="clear"></div>
+
+  {% if lock_explanation %}{{ lock_explanation }}{% endif %}
+
+  <div class="clear"></div>
+
+  {% if show_external_tools_before_results %}<div id="assignment_external_tools"></div>{% endif %}
+
+  <div class="description user_content " data-resource-type="assignment.body" data-resource-id={{ assignment_id }}>{{ description_html|safe }}</div>
+
+  <div style="display: none;">
+    <span class="timestamp">{{ due_timestamp }}</span>
+    <span class="due_date_string">{{ due_date_string }}</span>
+    <span class="due_time_string">{{ due_time_string }}</span>
+  </div>
+</div>
+{% endif %}
+
+{% if show_submit_form %}<div style="display: none;" id="submit_assignment" data-context_code="course_{{ course_id }}" data-asset_string="assignment_{{ assignment_id }}">
+  <div class="content" id="submit_assignment_tabs">
+    <ul>
+      {% if has_online_upload %}<li><a href="#submit_online_upload_form" class="submit_online_upload_option">File Upload</a></li>{% endif %}
+      {% if has_online_text_entry %}<li><a href="#submit_online_text_entry_form" class="submit_online_text_entry_option">Text Entry</a></li>{% endif %}
+      {% if has_online_url %}<li><a href="#submit_online_url_form" class="submit_online_url_option">Website URL</a></li>{% endif %}
+      {% if has_media_recording %}<li><a href="#submit_media_recording_form" class="submit_media_recording_option">Media</a></li>{% endif %}
+    </ul>
+    {% if has_online_upload %}<form id="submit_online_upload_form" class="submit_assignment_form" enctype="multipart/form-data" action="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
+    <input value="online_upload" autocomplete="off" type="hidden" name="submission[submission_type]" id="submission_submission_type" />
+    <input value="" id="submission_attachment_ids" autocomplete="off" type="hidden" name="submission[attachment_ids]" />
+    <input id="eula_agreement_timestamp" autocomplete="off" type="hidden" name="submission[eula_agreement_timestamp]" />
+    <table class="formtable" style="width: 100%;">
+      <tr>
+        <td colspan="2">
+          Upload a file, or choose a file you&#39;ve already uploaded.
+          {% if show_group_submission_alert %}<div class="group_submission_alert" data-group-type="{{ group_category_name }}" ></div>{% endif %}
+        </td>
+      </tr><tr>
+        <td colspan="2">
+          <span style="visibility: hidden"><label id="attachmentLabel" for="attachment_uploaded_data">File:</label></span>
+          <button class="Button Button--link add_another_file_link">
+            <i class="icon-add" aria-hidden="true"></i>
+            Add Another File
+          </button>
+          <div id="submission_attachment_blank" class="submission_attachment" style="display: none; margin-bottom: 1em;">
+          <div class="attachment_wrapper" style="display: inline-block;"></div>
+            <a href="#" class="remove_attachment_link no-hover" style="display: none;"><i class="icon-end" aria-hidden="true"></i><span class="screenreader-only">remove empty attachment</span></a>
+            {% if file_types_display %}<div class='bad_ext_msg error_message' style="display: none">
+                This file type is not allowed. Accepted file types are: {{ file_types_display }}
+              </div>
+            {% endif %}</div>
+        </td>
+      </tr>
+      {% if user_has_attachments %}<tr>
+        <td style="font-size: 0.8em;">
+          <button class="Button Button--link toggle_uploaded_files_link">Click here to find a file you&#39;ve already uploaded</button><br/>
+          <div id="uploaded_files" style="display: none;" />
+        </td>
+      </tr>
+      {% endif %}{% if show_comment_box %}<tr>
+          <td colspan="2">
+            <div class="textarea-emoji-container">
+              <div class="textarea-container">
+                <textarea class="submission_comment_textarea" placeholder="Comments..." title="Additional comments" name="submission[comment]" id="submission_comment">
+</textarea>
+                <span class="emoji-picker-container" style="display: none;"></span>
+              </div>
+              <div class="emoji-quick-picker-container" style="display: none;"></div>
+            </div>
+          </td>
+        </tr>
+        {% if show_group_comment_hidden %}<tr><td colspan="2">
+          All comments are sent to the whole group.
+          <input type="hidden" name="submission[group_comment]" value="1" />
+        </td></tr>{% elif show_group_comment_radios %}<tr><td colspan="2">
+          <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
+            <div class="ic-Form-control ic-Form-control--radio">
+              <div class="ic-Radio">
+                <input type="radio" name="submission[group_comment]" id="not_submission_group_comment" value="0" checked />
+                <label for="not_submission_group_comment" class="ic-Label">Send comment to instructor only</label>
+              </div>
+              <div class="ic-Radio">
+                <input type="radio" name="submission[group_comment]" id="submission_group_comment" value="1" />
+                <label for="submission_group_comment" class="ic-Label">Send comment to the whole group</label>
+              </div>
+            </div>
+          </fieldset>
+        </td></tr>{% endif %}
+      {% endif %}<tr>
+        <td colspan="2" class='button-container'>
+          <button type="button" class='cancel_button btn'>Cancel</button>
+          <button type="submit" class="btn btn-primary" id="submit_file_button">Submit Assignment</button>
+          <span id="progress_indicator"></span>
+        </td>
+      </tr>
+    </table>
+    </form>{% endif %}
+    {% if has_online_text_entry %}<form id="submit_online_text_entry_form" class="submit_assignment_form" action="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
+    <input value="online_text_entry" autocomplete="off" type="hidden" name="submission[submission_type]" id="submission_submission_type" />
+    <input id="eula_agreement_timestamp" autocomplete="off" type="hidden" name="submission[eula_agreement_timestamp]" />
+    <!-- fixed layout works because I know there is only 1 column (look at turnitin and vericite too)
+         it is necessary to keep the RCE from overflowing its container in mobile  -->
+
+    <table class="formtable" style="width: 100%;">
+      <tr>
+        <td>
+        Copy and paste or type your submission right here.
+        {% if show_group_submission_alert %}<div class="group_submission_alert" data-group-type="{{ group_category_name }}" ></div>{% endif %}
+        </td>
+      </tr>
+      <tr>
+        <td>
+          <textarea style="width: 100%; height: 250px;" name="submission[body]" id="submission_body">
+</textarea>
+          <div id="body_errors"></div>
+        </td>
+      </tr>
+      {% if show_comment_box %}<tr>
+          <td>
+            <div class="textarea-emoji-container">
+              <div class="textarea-container">
+                <textarea class="submission_comment_textarea" placeholder="Comments..." title="Additional comments" name="submission[comment]" id="submission_comment">
+</textarea>
+                <span class="emoji-picker-container" style="display: none;"></span>
+              </div>
+              <div class="emoji-quick-picker-container" style="display: none;"></div>
+            </div>
+          </td>
+        </tr>
+        {% if show_group_comment_hidden %}<tr><td colspan="2">
+          All comments are sent to the whole group.
+          <input type="hidden" name="submission[group_comment]" value="1" />
+        </td></tr>{% elif show_group_comment_radios %}<tr><td colspan="2">
+          <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
+            <div class="ic-Form-control ic-Form-control--radio">
+              <div class="ic-Radio">
+                <input type="radio" name="submission[group_comment]" id="not_submission_group_comment" value="0" checked />
+                <label for="not_submission_group_comment" class="ic-Label">Send comment to instructor only</label>
+              </div>
+              <div class="ic-Radio">
+                <input type="radio" name="submission[group_comment]" id="submission_group_comment" value="1" />
+                <label for="submission_group_comment" class="ic-Label">Send comment to the whole group</label>
+              </div>
+            </div>
+          </fieldset>
+        </td></tr>{% endif %}
+      {% endif %}<tr>
+        <td class='button-container'>
+          <button type="button" class='cancel_button btn'>Cancel</button>
+          <button type="submit" class="btn btn-primary">Submit Assignment</button>
+        </td>
+      </tr>
+    </table>
+    </form>{% endif %}
+    {% if has_online_url %}<form id="submit_online_url_form" class="submit_assignment_form" action="/courses/{{ course_id }}/assignments/{{ assignment_id }}/submissions" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{{ csrf_input|safe }}
+        <input value="online_url" autocomplete="off" type="hidden" name="submission[submission_type]" id="submission_submission_type" />
+        <table class="formtable" style="width: 100%;">
+          {% if has_group_category %}<tr>
+            <td colspan="2">
+              {% if show_group_submission_alert %}<div class="group_submission_alert" data-group-type="{{ group_category_name }}" ></div>{% endif %}
+            </td>
+          </tr>{% endif %}
+          <tr>
+            <td colspan="2">
+              <input autocomplete="off" type="hidden" name="submission[url]" id="submission_url" />
+              <div id="online_url_submission_input"></div>
+            </td>
+          </tr>
+          {% if show_comment_box %}<tr>
+              <td colspan="2" style="text-align: center;">
+                <div style="text-align: left;">
+                  <div class="textarea-emoji-container">
+                    <div class="textarea-container">
+                      <textarea class="submission_comment_textarea" placeholder="Comments..." title="Additional comments" name="submission[comment]" id="submission_comment">
+</textarea>
+                      <span class="emoji-picker-container" style="display: none;"></span>
+                    </div>
+                    <div class="emoji-quick-picker-container" style="display: none;"></div>
+                  </div>
+                </div>
+              </td>
+            </tr>
+            {% if show_group_comment_hidden %}<tr><td colspan="2">
+              All comments are sent to the whole group.
+              <input type="hidden" name="submission[group_comment]" value="1" />
+            </td></tr>{% elif show_group_comment_radios %}<tr><td colspan="2">
+              <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
+                <div class="ic-Form-control ic-Form-control--radio">
+                  <div class="ic-Radio">
+                    <input type="radio" name="submission[group_comment]" id="not_submission_group_comment" value="0" checked />
+                    <label for="not_submission_group_comment" class="ic-Label">Send comment to instructor only</label>
+                  </div>
+                  <div class="ic-Radio">
+                    <input type="radio" name="submission[group_comment]" id="submission_group_comment" value="1" />
+                    <label for="submission_group_comment" class="ic-Label">Send comment to the whole group</label>
+                  </div>
+                </div>
+              </fieldset>
+            </td></tr>{% endif %}
+          {% endif %}<tr>
+            <td colspan="2" class='button-container'>
+              <button type="button" class='cancel_button btn'>Cancel</button>
+              <button type="submit" class="btn btn-primary">Submit Assignment</button>
+            </td>
+          </tr>
+        </table>
+      </form>{% endif %}
+    <style>
+    #google_docs_tree li.folder {
+      cursor: pointer;
+    }
+    #google_docs_tree li.file {
+      cursor: pointer;
+      -moz-border-radius: 3px;
+      width: 80%;
+      padding-right: 20px;
+    }
+    #google_docs_tree li.file:hover {
+      background-color: #eee;
+    }
+    ul.instTree li span.active {
+      background: none;
+    }
+    #google_docs_tree li.file.leaf.active {
+      background-color: #ddd;
+    }
+    #google_docs_tree li.file .filename {
+      float: left;
+      max-width: 98%;
+    }
+    #google_docs_tree li.file .popout {
+      float: right;
+    }
+    </style>
+    {% if has_media_recording %}<div id="submit_media_recording_form">
+          <h3>Media recordings are not enabled for this Canvas site</h3>
+          <p>Media recordings are not enabled for this Canvas site, and you will not be able to submit these types of assignments.  Please contact your instructor about changing the settings for this assignment, or your system administrator about enabling media recordings.</p>
+        </div>{% endif %}
+  </div>
+</div>{% endif %}
+<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->
+{{ legacy_rubrics_html|safe }}
