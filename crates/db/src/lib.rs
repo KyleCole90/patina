@@ -58,6 +58,7 @@ pub mod settings;
 pub mod sis_jobs_rows;
 pub mod speedgrader_rows;
 pub mod submissions_checkpoints;
+pub mod submissions_grading;
 pub mod submissions_rows;
 mod shards;
 pub mod unported;
