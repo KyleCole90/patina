@@ -97,10 +97,6 @@ pub(crate) async fn speed_grader_json_action(call: Call, course_raw: String) -> 
         return Err(Fallback("speed_grader.json external_tool_tag"));
     }
     let quiz = db::quiz_for_assignment(pool, assignment.id).await?;
-    if quiz.is_some() {
-        // quiz version history doesn't match Rails' submission attributes yet
-        return Err(Fallback("speed_grader.json classic quiz"));
-    }
     let overrides = db::active_overrides_for_assignment(pool, assignment.id).await?;
     if assignment.only_visible_to_overrides.unwrap_or(false) || !overrides.is_empty() {
         return Err(Fallback("speed_grader.json assignment overrides"));
