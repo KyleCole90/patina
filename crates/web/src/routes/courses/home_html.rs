@@ -144,7 +144,12 @@ pub async fn course_show(
         let app2 = app.clone();
         return crate::proxy::forward(State(app2), req).await;
     }
-    page::serve(app, req, move |r| course_show_page(r, id)).await
+    let cookie_header = req
+        .headers()
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    page::serve(app, req, move |r| course_show_page(r, id, cookie_header)).await
 }
 
 pub async fn courses_index(State(app): State<AppState>, req: Request) -> Response {
@@ -230,7 +235,11 @@ async fn flag_enabled_on(
 // GET /courses/:id (`courses#show` HTML — 538 reqs)
 // ============================================================================
 
-async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback> {
+async fn course_show_page(
+    req: Req,
+    raw_id: String,
+    cookie_header: Option<String>,
+) -> Result<Response, Fallback> {
     if raw_id.contains('.') {
         return Err(Fallback("courses#show format suffix"));
     }
@@ -247,17 +256,36 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
         return Err(Fallback("courses#show non-feed view param"));
     }
 
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let Some(course) = cdb::course_by_id(pool, cid).await? else {
+        if shell.k5_user {
+            return Err(Fallback("k5 user"));
+        }
+        return Err(Fallback("course not found"));
+    };
+    if !course.horizon_course && !course.homeroom_course {
+        let acct_chain = pedb::account_chain_settings(pool, course.account_id).await?;
+        if account_inherited_bool(&acct_chain, "enable_as_k5_account", false) {
+            return crate::routes::k5_subject::course_show_k5_subject(
+                req,
+                shell,
+                cid,
+                course,
+                cookie_header,
+            )
+            .await;
+        }
+    }
+    if shell.k5_user {
+        return Err(Fallback("k5 user"));
+    }
     if shell.fake_student() {
         return Err(Fallback("student view masquerade bar"));
     }
-    let pool = req.ctx.app.db.default_pool();
     if unported::account_notifications(pool).await? {
         return Err(Fallback("courses#show global announcements"));
     }
-    let Some(course) = cdb::course_by_id(pool, cid).await? else {
-        return Err(Fallback("course not found"));
-    };
     if course.workflow_state == "created" {
         return Err(Fallback("courses#show claim created course"));
     }
