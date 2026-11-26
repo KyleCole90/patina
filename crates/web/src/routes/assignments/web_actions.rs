@@ -107,7 +107,11 @@ pub async fn web_create_assignment(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| web_create_assignment_action(call, course, lang)).await
+    let wants_json = wants_json_request(&req);
+    api::serve_json(app, req, move |call| {
+        web_create_assignment_action(call, course, wants_json, lang)
+    })
+    .await
 }
 
 pub async fn web_destroy_assignment(
@@ -356,6 +360,7 @@ async fn assign_peer_reviews_action(
 async fn web_create_assignment_action(
     call: Call,
     raw_course: String,
+    wants_json: bool,
     lang: Option<String>,
 ) -> Outcome {
     english(&call, lang.as_deref()).await?;
@@ -388,9 +393,436 @@ async fn web_create_assignment_action(
         return Ok(unauthorized(&call));
     }
 
-    // `AssignmentsController#create` returns ActiveModel root-wrapped `as_json(permissions: ...)`
-    // (used by quick-add modal) with flash[:notice] on HTML redirect.
-    Err(Fallback("assignments#create web active_model as_json"))
+    if !wants_json {
+        return Err(Fallback("assignments#create web html flash redirect"));
+    }
+    if call.params.has("quiz_lti") {
+        return Err(Fallback("assignments#create web quiz_lti"));
+    }
+    let Some(crate::api::Param::Hash(ap)) = call.params.value("assignment") else {
+        return Err(Fallback("assignments#create web missing assignment param"));
+    };
+
+    // Only handle clean quick-add params; fall back on any complex or exotic key.
+    const ALLOWED_WEB_KEYS: &[&str] = &[
+        "title",
+        "name",
+        "description",
+        "due_at",
+        "unlock_at",
+        "lock_at",
+        "points_possible",
+        "grading_type",
+        "submission_types",
+        "assignment_group_id",
+        "position",
+        "omit_from_final_grade",
+        "hide_in_gradebook",
+        "post_to_sis",
+        "only_visible_to_overrides",
+        "important_dates",
+        "notify_of_update",
+        "peer_reviews",
+        "automatic_peer_reviews",
+        "anonymous_peer_reviews",
+        "intra_group_peer_reviews",
+        "grade_group_students_individually",
+        "time_zone_edited",
+    ];
+    for (k, v) in ap {
+        if !ALLOWED_WEB_KEYS.contains(&k.as_str()) {
+            // Allow blank/null values for known harmless keys sent by forms.
+            if matches!(
+                k.as_str(),
+                "group_category_id"
+                    | "grading_standard_id"
+                    | "sis_assignment_id"
+                    | "integration_id"
+                    | "peer_reviews_due_at"
+                    | "peer_reviews_assign_at"
+                    | "peer_review_count"
+            ) && v.text().is_none_or(|s| s.trim().is_empty() || s == "0")
+            {
+                continue;
+            }
+            return Err(Fallback("assignments#create web complex param"));
+        }
+    }
+    if ap.get("peer_reviews").is_some_and(super::param_to_bool) {
+        return Err(Fallback("assignments#create web peer_reviews"));
+    }
+    if let Some(desc) = ap.get("description").and_then(crate::api::Param::text) {
+        if !desc.is_empty() && (desc.contains('<') || desc.contains("http://") || desc.contains("https://")) {
+            return Err(Fallback("assignments#create web description html"));
+        }
+    }
+
+    let pool = call.ctx.app.db.default_pool();
+    let cmeta = store::course_write_meta(pool, course.id).await?;
+    if cmeta.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+        return Err(Fallback("assignments#create web non-UTC course time zone"));
+    }
+    if let Some(uid) = me {
+        if let Some(u) = canvas_db::users::profile(pool, uid).await? {
+            if u.time_zone.as_deref().is_some_and(|tz| tz != "UTC") {
+                return Err(Fallback("assignments#create web non-UTC user time zone"));
+            }
+        }
+    }
+    if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
+        return Err(Fallback("assignments#create web grading periods"));
+    }
+    if store::any_notifications_exist(pool).await? {
+        return Err(Fallback("assignments#create web broadcast notifications"));
+    }
+    let acct_chain = canvas_db::serializer_rows::accounts_with_chain(pool, &[course.account_id]).await?;
+    for a in &acct_chain {
+        if let Some(s) = a.settings.as_deref() {
+            if s.contains("require_due_date")
+                || s.contains("max_assignment_name_length")
+                || s.contains("sis_default_grade_export")
+                || s.contains("post_grades_to_sis")
+            {
+                return Err(Fallback("assignments#create web account setting"));
+            }
+        }
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let title = ap
+        .get("title")
+        .or_else(|| ap.get("name"))
+        .and_then(crate::api::Param::text)
+        .filter(|s| !s.is_empty())
+        .ok_or(Fallback("assignments#create web blank title"))?;
+    if title.chars().count() > 255 {
+        return Err(Fallback("assignments#create web title length"));
+    }
+
+    let grading_type = ap
+        .get("grading_type")
+        .and_then(crate::api::Param::text)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("points");
+    if !matches!(grading_type, "points" | "percent" | "pass_fail" | "not_graded") {
+        return Err(Fallback("assignments#create web grading_type"));
+    }
+
+    let submission_types_str = match ap.get("submission_types").and_then(crate::api::Param::text) {
+        None | Some("") => {
+            if grading_type == "not_graded" {
+                "not_graded".to_string()
+            } else {
+                "none".to_string()
+            }
+        }
+        Some(raw) => {
+            let parts: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if parts.is_empty() {
+                "none".to_string()
+            } else if parts.iter().all(|s| {
+                matches!(
+                    *s,
+                    "none" | "on_paper" | "online_upload" | "online_text_entry" | "online_url" | "not_graded"
+                )
+            }) {
+                parts.join(",")
+            } else {
+                return Err(Fallback("assignments#create web non-simple submission_types"));
+            }
+        }
+    };
+
+    let parse_opt_date = |key: &str| -> Result<Option<chrono::NaiveDateTime>, Fallback> {
+        match ap.get(key) {
+            None | Some(crate::api::Param::Null) => Ok(None),
+            Some(p) => match p.text() {
+                None | Some("") => Ok(None),
+                Some(s) => super::parse_iso8601_utc(s)
+                    .map(Some)
+                    .ok_or(Fallback("assignments#create web invalid date")),
+            },
+        }
+    };
+    let due_at = parse_opt_date("due_at")?.map(super::fancy_midnight);
+    let unlock_at = parse_opt_date("unlock_at")?;
+    let lock_at = parse_opt_date("lock_at")?.map(super::fancy_midnight);
+    if let (Some(u), Some(d)) = (unlock_at, due_at) {
+        if u > d {
+            return Err(Fallback("assignments#create web date validation"));
+        }
+    }
+    if let (Some(d), Some(l)) = (due_at, lock_at) {
+        if d > l {
+            return Err(Fallback("assignments#create web date validation"));
+        }
+    }
+    if let (Some(u), Some(l)) = (unlock_at, lock_at) {
+        if u > l {
+            return Err(Fallback("assignments#create web date validation"));
+        }
+    }
+
+    let points_possible: Option<f64> = match ap.get("points_possible") {
+        None | Some(crate::api::Param::Null) => None,
+        Some(p) => match p.text() {
+            None | Some("") => None,
+            Some(_) => {
+                let v = super::param_to_f64(p)
+                    .ok_or(Fallback("assignments#create web non-numeric points"))?;
+                if v < 0.0 || v > 1_000_000_000.0 || v.is_nan() {
+                    return Err(Fallback("assignments#create web points validation"));
+                }
+                Some(v)
+            }
+        },
+    };
+
+    let hide_in_gradebook = ap.get("hide_in_gradebook").is_some_and(super::param_to_bool);
+    let omit_from_final_grade = ap.get("omit_from_final_grade").is_some_and(super::param_to_bool);
+    if hide_in_gradebook && (!omit_from_final_grade || points_possible.is_some_and(|p| p > 0.0)) {
+        return Err(Fallback("assignments#create web hide_in_gradebook validation"));
+    }
+
+    let group_id = if let Some(ag_p) = ap.get("assignment_group_id") {
+        let s = ag_p.text().unwrap_or("").trim();
+        if s.is_empty() {
+            store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now)
+                .await?
+                .id
+        } else {
+            let gid = s.parse::<i64>().unwrap_or(0);
+            if gid <= 0 {
+                return Err(Fallback("assignments#create web invalid assignment_group_id"));
+            }
+            let Some(g) = store::find_active_assignment_group(pool, course.id, gid).await? else {
+                return Ok(call.error(ApiError::NotFound));
+            };
+            g.id
+        }
+    } else {
+        store::ensure_default_assignment_group(pool, course.id, Some(course.root_account_id), now)
+            .await?
+            .id
+    };
+
+    let position = match ap.get("position").and_then(super::param_to_i32) {
+        Some(p) => p,
+        None => store::next_assignment_position(pool, group_id).await?,
+    };
+    let (all_day, all_day_date) = super::all_day_interpretation(due_at, None, false, None);
+    let post_to_sis =
+        ap.get("post_to_sis").is_some_and(super::param_to_bool) && grading_type != "not_graded";
+    let only_visible_to_overrides = ap
+        .get("only_visible_to_overrides")
+        .is_some_and(super::param_to_bool);
+    let important_dates = ap.get("important_dates").is_some_and(super::param_to_bool);
+    let description = ap.get("description").and_then(crate::api::Param::text);
+    let lti_context_id = super::random_uuid_v4()?;
+    let time_zone_edited = Some("UTC");
+    let muted = true;
+
+    let has_students = store::course_has_student_enrollments(pool, course.id).await?;
+    let new_id = store::create_assignment(
+        pool,
+        &store::NewAssignmentRow {
+            course_id: course.id,
+            root_account_id: Some(course.root_account_id),
+            assignment_group_id: group_id,
+            title,
+            description,
+            position,
+            points_possible,
+            grading_type,
+            grading_standard_id: None,
+            submission_types: &submission_types_str,
+            workflow_state: "unpublished",
+            due_at,
+            unlock_at,
+            lock_at,
+            all_day,
+            all_day_date,
+            only_visible_to_overrides,
+            omit_from_final_grade,
+            hide_in_gradebook,
+            post_to_sis,
+            peer_reviews: false,
+            automatic_peer_reviews: false,
+            peer_review_count: 0,
+            peer_reviews_due_at: None,
+            intra_group_peer_reviews: false,
+            anonymous_peer_reviews: false,
+            group_category_id: None,
+            grade_group_students_individually: false,
+            allowed_attempts: None,
+            allowed_extensions: None,
+            important_dates,
+            sis_source_id: None,
+            integration_id: None,
+            integration_data: None,
+            lti_context_id: &lti_context_id,
+            time_zone_edited,
+            muted,
+            now,
+        },
+    )
+    .await?;
+
+    if has_students {
+        super::enqueue_slm_recompute(
+            pool,
+            course.id,
+            vec![new_id],
+            false,
+            me,
+            "rust:assignments#create",
+            now,
+        )
+        .await?;
+    }
+
+    // Compute `rights_status` for ActiveModel `as_json(permissions: { user:, session: })`.
+    let need = AssignmentNeed {
+        course: Some(course.id),
+        assignments: vec![new_id],
+        viewer: me,
+        ..AssignmentNeed::default()
+    };
+    let rows = AssignmentRows::load(pool, &need, call.ctx.domain_root_account.id, now).await?;
+    let (gscope, cw_scope) = rows.policy_scopes(me, call.ctx.domain_root_account.id);
+    let mut aperm = CwPerm::load(&call, &gscope, &cw_scope).await?;
+    let perms_obj = aperm
+        .ask(|p| {
+            let a_fact = &p.facts.coursework.assignments[&new_id];
+            let u = me.map(UserId);
+            json!({
+                "read": p.grants(a_fact, u, "read"),
+                "read_own_submission": p.grants(a_fact, u, "read_own_submission"),
+                "submit": p.grants(a_fact, u, "submit"),
+                "attach_submission_comment_files": p.grants(a_fact, u, "attach_submission_comment_files"),
+                "grade": p.grants(a_fact, u, "grade"),
+                "manage_files_add": p.grants(a_fact, u, "manage_files_add"),
+                "manage_files_edit": p.grants(a_fact, u, "manage_files_edit"),
+                "manage_files_delete": p.grants(a_fact, u, "manage_files_delete"),
+                "set_grading_scheme": p.grants(a_fact, u, "set_grading_scheme"),
+                "create": p.grants(a_fact, u, "create"),
+                "update": p.grants(a_fact, u, "update"),
+                "delete": p.grants(a_fact, u, "delete"),
+                "manage_assign_to": p.grants(a_fact, u, "manage_assign_to"),
+            })
+        })
+        .await?;
+
+    let fmt_ts = |t: Option<chrono::NaiveDateTime>| -> Value {
+        t.map_or(Value::Null, |dt| {
+            Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+        })
+    };
+    let fmt_dt = |d: Option<chrono::NaiveDate>| -> Value {
+        d.map_or(Value::Null, |dt| Value::String(dt.format("%Y-%m-%d").to_string()))
+    };
+    let mut a = serde_json::Map::with_capacity(88);
+    a.insert("id".into(), json!(new_id));
+    a.insert("title".into(), json!(title));
+    a.insert("description".into(), json!(description));
+    a.insert("due_at".into(), fmt_ts(due_at));
+    a.insert("unlock_at".into(), fmt_ts(unlock_at));
+    a.insert("lock_at".into(), fmt_ts(lock_at));
+    a.insert("points_possible".into(), json!(points_possible));
+    a.insert("min_score".into(), Value::Null);
+    a.insert("max_score".into(), Value::Null);
+    a.insert("mastery_score".into(), Value::Null);
+    a.insert("grading_type".into(), json!(grading_type));
+    a.insert("submission_types".into(), json!(submission_types_str));
+    a.insert("workflow_state".into(), json!("unpublished"));
+    a.insert("context_id".into(), json!(course.id));
+    a.insert("context_type".into(), json!("Course"));
+    a.insert("assignment_group_id".into(), json!(group_id));
+    a.insert("grading_standard_id".into(), Value::Null);
+    a.insert("created_at".into(), fmt_ts(Some(now)));
+    a.insert("updated_at".into(), fmt_ts(Some(now)));
+    a.insert("submissions_downloads".into(), json!(0));
+    a.insert("peer_review_count".into(), json!(0));
+    a.insert("peer_reviews_due_at".into(), Value::Null);
+    a.insert("peer_reviews_assigned".into(), json!(false));
+    a.insert("peer_reviews".into(), json!(false));
+    a.insert("automatic_peer_reviews".into(), json!(false));
+    a.insert("all_day".into(), json!(all_day));
+    a.insert("all_day_date".into(), fmt_dt(all_day_date));
+    a.insert("could_be_locked".into(), json!(false));
+    a.insert("cloned_item_id".into(), Value::Null);
+    a.insert("position".into(), json!(position));
+    a.insert("migration_id".into(), Value::Null);
+    a.insert("grade_group_students_individually".into(), json!(false));
+    a.insert("anonymous_peer_reviews".into(), json!(false));
+    a.insert("time_zone_edited".into(), json!("UTC"));
+    a.insert("turnitin_enabled".into(), json!(false));
+    a.insert("allowed_extensions".into(), json!([]));
+    a.insert(
+        "turnitin_settings".into(),
+        json!({
+            "originality_report_visibility": "immediate",
+            "s_paper_check": "1",
+            "internet_check": "1",
+            "journal_check": "1",
+            "exclude_biblio": "1",
+            "exclude_quoted": "1",
+            "exclude_type": "0",
+            "exclude_value": "",
+            "submit_papers_to": "1",
+        }),
+    );
+    a.insert("muted".into(), json!(muted));
+    a.insert("group_category_id".into(), Value::Null);
+    a.insert("freeze_on_copy".into(), json!(false));
+    a.insert("copied".into(), json!(false));
+    a.insert("only_visible_to_overrides".into(), json!(only_visible_to_overrides));
+    a.insert("post_to_sis".into(), json!(post_to_sis));
+    a.insert("integration_id".into(), Value::Null);
+    a.insert("integration_data".into(), json!({}));
+    a.insert("turnitin_id".into(), Value::Null);
+    a.insert("moderated_grading".into(), json!(false));
+    a.insert("grades_published_at".into(), Value::Null);
+    a.insert("omit_from_final_grade".into(), json!(omit_from_final_grade));
+    a.insert("vericite_enabled".into(), json!(false));
+    a.insert("intra_group_peer_reviews".into(), json!(false));
+    a.insert("lti_context_id".into(), json!(lti_context_id));
+    a.insert("anonymous_instructor_annotations".into(), json!(false));
+    a.insert("duplicate_of_id".into(), Value::Null);
+    a.insert("anonymous_grading".into(), json!(false));
+    a.insert("graders_anonymous_to_graders".into(), json!(false));
+    a.insert("grader_count".into(), json!(0));
+    a.insert("grader_comments_visible_to_graders".into(), json!(true));
+    a.insert("grader_section_id".into(), Value::Null);
+    a.insert("final_grader_id".into(), Value::Null);
+    a.insert("grader_names_visible_to_final_grader".into(), json!(true));
+    a.insert("duplication_started_at".into(), Value::Null);
+    a.insert("importing_started_at".into(), Value::Null);
+    a.insert("allowed_attempts".into(), Value::Null);
+    a.insert("root_account_id".into(), json!(course.root_account_id));
+    a.insert("sis_source_id".into(), Value::Null);
+    a.insert("migrate_from_id".into(), Value::Null);
+    a.insert("settings".into(), Value::Null);
+    a.insert("annotatable_attachment_id".into(), Value::Null);
+    a.insert("important_dates".into(), json!(important_dates));
+    a.insert("hide_in_gradebook".into(), json!(hide_in_gradebook));
+    a.insert("ab_guid".into(), json!([]));
+    a.insert("parent_assignment_id".into(), Value::Null);
+    a.insert("sub_assignment_tag".into(), Value::Null);
+    a.insert("has_sub_assignments".into(), json!(false));
+    a.insert("rubric_self_assessment_enabled".into(), json!(false));
+    a.insert("suppress_assignment".into(), json!(false));
+    a.insert("peer_review_submission_required".into(), json!(true));
+    a.insert("peer_review_across_sections".into(), json!(true));
+    a.insert("lti_resource_link_custom_params".into(), Value::Null);
+    a.insert("lti_resource_link_lookup_uuid".into(), Value::Null);
+    a.insert("lti_resource_link_url".into(), Value::Null);
+    a.insert("lti_resource_link_title".into(), Value::Null);
+    a.insert("line_item_resource_id".into(), Value::Null);
+    a.insert("line_item_tag".into(), Value::Null);
+    a.insert("permissions".into(), perms_obj);
+    let body = json!({ "assignment": Value::Object(a) });
+    Ok(call.enc.render(StatusCode::CREATED, body))
 }
 
 async fn web_destroy_assignment_action(
