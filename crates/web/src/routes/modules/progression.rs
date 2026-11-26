@@ -777,4 +777,4 @@ pub(crate) async fn evaluate_for_modules(
 
 // `courses#show` renders the classic modules home through these;
 // `progression` is the modules submodule already visible to the crate.
-pub(crate) use super::html_views::{CourseHomeModules, course_home_classic};
+pub(crate) use super::html_views::{CourseHomeModules, course_home_classic, course_home_classic_k5};

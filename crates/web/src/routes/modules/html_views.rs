@@ -753,7 +753,7 @@ async fn index_page(
     {
         return Err(Fallback("context_modules#index k5 subject course"));
     }
-    let page = index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false).await?;
+    let page = index_build(&req, &shell, cid, course_row, cookie_header.as_deref(), false, false).await?;
     page::render(&req, &shell, page).await
 }
 
@@ -774,12 +774,31 @@ pub(crate) async fn course_home_classic(
     shell: &Shell,
     cid: i64,
 ) -> Result<CourseHomeModules, Fallback> {
+    course_home_classic_inner(req, shell, cid, false).await
+}
+
+/// Like [`course_home_classic`] for K-5 subject courses (`k5_dashboard`):
+/// loads `CourseShell::load_k5` and always renders classic `_content_next`.
+pub(crate) async fn course_home_classic_k5(
+    req: &Req,
+    shell: &Shell,
+    cid: i64,
+) -> Result<CourseHomeModules, Fallback> {
+    course_home_classic_inner(req, shell, cid, true).await
+}
+
+async fn course_home_classic_inner(
+    req: &Req,
+    shell: &Shell,
+    cid: i64,
+    k5_subject_home: bool,
+) -> Result<CourseHomeModules, Fallback> {
     let pool = req.ctx.app.db.default_pool();
     let Some(course_row) = mdb::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
     };
     let name = course_row.name.clone().unwrap_or_default();
-    let mut page = index_build(req, shell, cid, course_row, None, true).await?;
+    let mut page = index_build(req, shell, cid, course_row, None, true, k5_subject_home).await?;
     // `_content_next` with `course_home: true` swaps the h1 for these.
     const H1: &str = r##"<h1 class="context-modules-title screenreader-only">Course Modules</h1>"##;
     page.content = page.content.replacen(
@@ -806,9 +825,14 @@ async fn index_build(
     course_row: mdb::CourseRow,
     cookie_header: Option<&str>,
     course_home: bool,
+    k5_subject_home: bool,
 ) -> Result<Page, Fallback> {
     let pool = req.ctx.app.db.default_pool();
-    let ctx = CourseShell::load(req, shell, cid, INDEX_RIGHTS).await?;
+    let ctx = if k5_subject_home {
+        CourseShell::load_k5(req, shell, cid, INDEX_RIGHTS).await?
+    } else {
+        CourseShell::load(req, shell, cid, INDEX_RIGHTS).await?
+    };
     if !ctx.can("read") {
         return Err(Fallback("context_modules#index unauthorized"));
     }
@@ -818,7 +842,9 @@ async fn index_build(
     }
 
     let can_read_as_admin = ctx.can("read_as_admin");
-    let use_rewrite = if can_read_as_admin {
+    let use_rewrite = if k5_subject_home {
+        false
+    } else if can_read_as_admin {
         flag_enabled_on(
             &req,
             &shell,
