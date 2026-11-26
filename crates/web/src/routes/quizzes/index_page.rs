@@ -511,10 +511,7 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
         css_bundles: vec!["quizzes"],
         env,
         body_classes: vec!["with_item_groups"],
-        crumbs: vec![Crumb::link(
-            "Quizzes",
-            format!("{}/courses/{course_id}/quizzes", shell.base_url),
-        )],
+        crumbs: vec![Crumb::link("Quizzes", format!("/courses/{course_id}/quizzes"))],
         active_tab: Some("quizzes"),
         context_in_env: true,
         content: String::new(),
