@@ -4,6 +4,7 @@
 
 mod categories;
 mod collab_conf;
+mod collab_conf_html;
 mod groups;
 mod memberships;
 mod pages;
@@ -216,12 +217,31 @@ pub fn routes() -> Router<AppState> {
         .route("/accounts/{account_id}/groups", ported(get(pages::account_groups_html)))
         .route("/groups", ported(get(pages::groups_index_html)))
         .route("/groups/{id}", ported(get(pages::group_show_html)))
-        .route("/courses/{course_id}/collaborations", ported(get(pages::collaborations_html)))
-        .route("/courses/{course_id}/collaborations/{id}", ported(get(pages::collaborations_html).delete(pages::collaborations_write_fallback)))
-        .route("/courses/{course_id}/lti_collaborations", ported(get(pages::collaborations_html)))
+        .route(
+            "/courses/{course_id}/collaborations",
+            ported(get(collab_conf_html::course_collaborations_html)),
+        )
+        .route(
+            "/courses/{course_id}/collaborations/",
+            ported(get(collab_conf_html::course_collaborations_html)),
+        )
+        .route(
+            "/courses/{course_id}/collaborations/{id}",
+            ported(get(pages::collaborations_html).delete(pages::collaborations_write_fallback)),
+        )
+        .route(
+            "/courses/{course_id}/lti_collaborations",
+            ported(get(collab_conf_html::course_lti_collaborations_html)),
+        )
         .route("/groups/{group_id}/collaborations", ported(get(pages::collaborations_html)))
-        .route("/courses/{course_id}/conferences", ported(get(pages::conferences_html).post(pages::conferences_write_fallback)))
-        .route("/courses/{course_id}/conferences/{id}", ported(get(pages::conferences_html)))
+        .route(
+            "/courses/{course_id}/conferences",
+            ported(get(collab_conf_html::course_conferences_html).post(pages::conferences_write_fallback)),
+        )
+        .route(
+            "/courses/{course_id}/conferences/{id}",
+            ported(get(collab_conf_html::course_conference_show)),
+        )
         .route("/courses/{course_id}/conferences/{conference_id}/join", ported(get(pages::conferences_html)))
         .route("/courses/{course_id}/conferences/{conference_id}/close", ported(post(pages::conferences_write_fallback)))
         .route("/groups/{group_id}/conferences", ported(get(pages::conferences_html).post(pages::conferences_write_fallback)))

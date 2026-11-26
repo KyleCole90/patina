@@ -663,10 +663,6 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
     if enabled_types.is_empty() {
         return Err(Fallback("conferences require_config redirect"));
     }
-    // BigBlueButton calls external preload_recordings; let Rails handle it if enabled
-    if enabled_types.iter().any(|t| t == "BigBlueButton") {
-        return Err(Fallback("BigBlueButton preload_recordings"));
-    }
     let site_admin = canvas_db::accounts::special(pool, "site_admin")
         .await?
         .ok_or(Fallback("no site admin"))?
@@ -791,6 +787,13 @@ async fn conferences_index_action(call: Call, ctx_in: ConfContext, lang: Option<
     )
     .await?;
     let (page_list, link) = paginate_slice(&call, &base_path, &list)?;
+    if page_list.iter().any(|c| {
+        c.conference_type.as_deref() == Some("BigBlueButton")
+            && c.conference_key.is_some()
+            && super::collab_conf_html::yaml_get_bool_pub(c.settings.as_deref(), "record")
+    }) {
+        return Err(Fallback("BigBlueButton preload_recordings"));
+    }
     let rendered = render_conferences_json(&call, page_list, lti_placement).await?;
     Ok(api::with_link(
         call.json(json!({ "conferences": rendered })),
@@ -922,7 +925,12 @@ async fn render_conferences_json(
         m.insert("has_advanced_settings".into(), Value::Bool(has_advanced));
         m.insert("has_calendar_event".into(), json!(0));
         m.insert("long_running".into(), Value::Bool(long_running));
-        m.insert("user_settings".into(), json!({}));
+        let user_settings = if c.conference_type.as_deref() == Some("BigBlueButton") {
+            super::collab_conf_html::bbb_user_settings_json_pub(c.settings.as_deref())
+        } else {
+            json!({})
+        };
+        m.insert("user_settings".into(), user_settings);
         m.insert("recordings".into(), json!([]));
         let url_prefix = match c.context_type.as_str() {
             "Course" => format!("/courses/{}/conferences/{}", c.context_id, c.id),

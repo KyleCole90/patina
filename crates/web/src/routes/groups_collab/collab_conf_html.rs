@@ -1,0 +1,1263 @@
+//! HTML views and web writes for `CollaborationsController` and `ConferencesController`.
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use canvas_db::PgPool;
+use canvas_db::feature_flags::ContextRef;
+use canvas_db::groups_collab_store::{self as gdb, CollabHtmlRow, WebConferenceRow};
+use canvas_flags::{Env as FlagEnv, Target as FlagTarget};
+use canvas_serializers::locked_for::datetime_string_event;
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value, json};
+use yaml_rust2::{Yaml, YamlLoader};
+
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::env_helpers::insert_tutorial_js_env;
+use crate::page::nav::{self, Crumb, esc};
+use crate::page::{self, CourseShell, Owner, Page, Req, Shell};
+
+const FRAME_ALLOWANCES_JOINED: &str =
+    "geolocation; microphone; camera; midi; encrypted-media; autoplay; clipboard-write; display-capture; fullscreen";
+
+async fn account_flag_enabled(
+    req: &Req,
+    shell: &Shell,
+    account_id: i64,
+    flag: &str,
+) -> Result<bool, Fallback> {
+    let fenv = FlagEnv {
+        pool: req.ctx.app.db.default_pool(),
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    let Some(target) = FlagTarget::load(&fenv, ContextRef::Account(account_id)).await? else {
+        return Ok(false);
+    };
+    Ok(fenv.feature_enabled(&target, flag).await?)
+}
+
+// ---------------------------------------------------------------------------
+// Collaborations HTML (`CollaborationsController#index` & `#lti_index`)
+// ---------------------------------------------------------------------------
+
+pub async fn course_collaborations_html(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| course_collaborations_page(req, course_id)).await
+}
+
+pub async fn course_lti_collaborations_html(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| course_lti_collaborations_page(req, course_id)).await
+}
+
+fn yaml_get_str<'a>(yaml: Option<&'a str>, key: &str) -> Option<String> {
+    let raw = yaml?;
+    let docs = YamlLoader::load_from_str(raw).ok()?;
+    let Yaml::Hash(map) = docs.first()? else {
+        return None;
+    };
+    for (k, v) in map {
+        let ks = match k {
+            Yaml::String(s) => s.trim_start_matches(':'),
+            _ => continue,
+        };
+        if ks == key {
+            return match v {
+                Yaml::String(s) => Some(s.clone()),
+                Yaml::Boolean(b) => Some(b.to_string()),
+                Yaml::Integer(i) => Some(i.to_string()),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+pub(super) fn yaml_get_bool_pub(yaml: Option<&str>, key: &str) -> bool {
+    yaml_get_bool(yaml, key)
+}
+
+pub(super) fn bbb_user_settings_json_pub(settings_yaml: Option<&str>) -> Value {
+    bbb_user_settings_json(settings_yaml)
+}
+
+fn yaml_get_bool(yaml: Option<&str>, key: &str) -> bool {
+    let Some(raw) = yaml else { return false };
+    let Ok(docs) = YamlLoader::load_from_str(raw) else {
+        return false;
+    };
+    let Some(Yaml::Hash(map)) = docs.first() else {
+        return false;
+    };
+    for (k, v) in map {
+        let ks = match k {
+            Yaml::String(s) => s.trim_start_matches(':'),
+            _ => continue,
+        };
+        if ks == key {
+            return match v {
+                Yaml::Boolean(b) => *b,
+                Yaml::String(s) => matches!(s.as_str(), "true" | "1" | "t" | "yes"),
+                Yaml::Integer(i) => *i != 0,
+                _ => false,
+            };
+        }
+    }
+    false
+}
+
+pub(crate) struct CollabContextInfo<'a> {
+    pub context_type: &'static str,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub name: String,
+    pub path_prefix: String,
+    pub can_read: bool,
+    pub tab_enabled: bool,
+    pub can_create: bool,
+    pub can_manage_groups: bool,
+    pub can_manage_content_add: bool,
+    pub can_manage_content_edit: bool,
+    pub can_manage_content_delete: bool,
+    pub can_manage_content: bool,
+    pub account_chain: Vec<i64>,
+    pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
+}
+
+async fn course_collaborations_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("collaborations student view"));
+    }
+    let extra = &[
+        "read",
+        "create_collaborations",
+        "manage_groups_add",
+        "manage_groups_manage",
+        "manage_groups_delete",
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+        "manage_content",
+    ];
+    let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let chain: Vec<i64> = canvas_db::serializer_rows::accounts_with_chain(pool, &[ctx.course.account_id])
+        .await?
+        .into_iter()
+        .map(|a| a.id)
+        .collect();
+    let info = CollabContextInfo {
+        context_type: "Course",
+        context_id: cid,
+        root_account_id: ctx.course.root_account_id,
+        name: ctx.course.name.clone().unwrap_or_default(),
+        path_prefix: format!("/courses/{cid}"),
+        can_read: ctx.can("read"),
+        tab_enabled: ctx.tab_enabled(nav::TAB_COLLABORATIONS),
+        can_create: ctx.can("create_collaborations"),
+        can_manage_groups: ctx.can("manage_groups_add")
+            || ctx.can("manage_groups_manage")
+            || ctx.can("manage_groups_delete"),
+        can_manage_content_add: ctx.can("manage_course_content_add"),
+        can_manage_content_edit: ctx.can("manage_course_content_edit"),
+        can_manage_content_delete: ctx.can("manage_course_content_delete"),
+        can_manage_content: ctx.can("manage_content"),
+        account_chain: chain,
+        wrap_page: Box::new(move |p| ctx.page(p)),
+    };
+    render_collaborations_index(&req, &shell, info).await
+}
+
+async fn course_lti_collaborations_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("collaborations student view"));
+    }
+    let extra = &["read", "create_collaborations", "manage_content"];
+    let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    if !ctx.can("read") || !ctx.tab_enabled(nav::TAB_COLLABORATIONS_NEW) {
+        return Err(Fallback("lti_collaborations unauthorized or tab disabled"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let can_create = ctx.can("create_collaborations");
+    let can_manage = ctx.can("manage_content");
+    let page = render_lti_collaborations_page(
+        &req,
+        &shell,
+        pool,
+        format!("/courses/{cid}/lti_collaborations"),
+        None,
+        can_create,
+        can_manage,
+        ctx.page(Page::default()),
+    )
+    .await?;
+    page::render(&req, &shell, page).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_lti_collaborations_page(
+    req: &Req,
+    shell: &Shell,
+    pool: &PgPool,
+    crumb_href: String,
+    parent_context_asset: Option<String>,
+    can_create: bool,
+    can_manage_content: bool,
+    mut base_page: Page,
+) -> Result<Page, Fallback> {
+    let mut env = Map::new();
+    if let Some(parent_asset) = parent_context_asset {
+        env.insert(
+            "PARENT_CONTEXT".into(),
+            json!({ "context_asset_string": parent_asset }),
+        );
+    }
+    env.insert("CREATE_PERMISSION".into(), json!(can_create));
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    insert_tutorial_js_env(&mut env, pool, &fenv, shell, true, can_manage_content).await?;
+
+    base_page.title = Some("External Collaborations".into());
+    base_page.body_classes = vec!["full-width", "padless-content"];
+    base_page.js_bundles = vec!["lti_collaborations"];
+    base_page.css_bundles = vec!["react_collaborations"];
+    base_page.crumbs.push(Crumb::link("Collaborations", crumb_href));
+    base_page.active_tab = Some("collaborations");
+    base_page.env = env;
+    base_page.content = String::new();
+    Ok(base_page)
+}
+
+pub(crate) async fn render_collaborations_index(
+    req: &Req,
+    shell: &Shell,
+    info: CollabContextInfo<'_>,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+
+    let collab_plugins = gdb::enabled_collab_plugins(pool).await?;
+
+    let etherpad_plugin = collab_plugins.iter().find(|p| p.name == "etherpad");
+    let google_drive_plugin = collab_plugins.iter().find(|p| p.name == "google_drive");
+
+    // Matching LTI tools with `collaboration` placement (`Lti::ContextToolFinder.all_tools_for(@context, placements: :collaboration)`)
+    let lti_collab_tools: Vec<&canvas_db::nav_tabs::NavTool> = shell
+        .tools
+        .iter()
+        .filter(|t| {
+            t.placements.iter().any(|p| p == "collaboration")
+                && ((t.context_type == info.context_type && t.context_id == info.context_id)
+                    || (t.context_type == "Account" && info.account_chain.contains(&t.context_id)))
+        })
+        .collect();
+
+    let new_collab_root = account_flag_enabled(req, shell, shell.root.id, "new_collaborations").await?;
+    if etherpad_plugin.is_none()
+        && google_drive_plugin.is_none()
+        && lti_collab_tools.is_empty()
+        && !new_collab_root
+    {
+        return Err(Fallback("collaborations not configured redirect"));
+    }
+
+    if !info.can_read || !info.tab_enabled {
+        return Err(Fallback("collaborations HTML unauthorized or tab disabled"));
+    }
+
+    // Load active collaborations in Rails' association order: `ORDER BY title, created_at`
+    let all_collabs =
+        gdb::list_context_collaborations_html(pool, info.context_type, info.context_id).await?;
+
+    // Check which collaborations the viewer is a collaborator on (user or group member)
+    let collab_ids: Vec<i64> = all_collabs.iter().map(|c| c.id).collect();
+    let member_collab_ids: HashSet<i64> = gdb::user_member_collab_ids(pool, &collab_ids, me)
+        .await?
+        .into_iter()
+        .collect();
+
+    let visible_collabs: Vec<&CollabHtmlRow> = all_collabs
+        .iter()
+        .filter(|c| {
+            info.can_manage_content_edit
+                || info.can_manage_content_delete
+                || c.user_id == Some(me)
+                || member_collab_ids.contains(&c.id)
+        })
+        .collect();
+
+    // ExternalToolCollaboration with resource_link_lookup_uuid needs Lti::ResourceLink lookup
+    if visible_collabs
+        .iter()
+        .any(|c| c.kind.as_deref() == Some("ExternalToolCollaboration"))
+    {
+        return Err(Fallback("external tool collaboration HTML item"));
+    }
+
+    // `user_has_google_drive`: true if logged-in user has an active google_drive user_service with token
+    let user_has_google_drive: bool = if google_drive_plugin.is_some() {
+        gdb::user_has_google_drive_service(pool, me).await?
+    } else {
+        false
+    };
+
+    // `Collaboration.collaboration_types`: `etherpad` is registered before `google_drive` in default_plugins.rb
+    let mut collab_types: Vec<(&'static str, &'static str)> = Vec::new();
+    if etherpad_plugin.is_some() {
+        collab_types.push(("EtherPad", "etherpad"));
+    }
+    if google_drive_plugin.is_some() {
+        collab_types.push(("Google Docs", "google_docs"));
+    }
+
+    let etherpad_domain = etherpad_plugin.and_then(|p| yaml_get_str(p.settings.as_deref(), "domain"));
+    let sunsetting_etherpad = etherpad_domain.as_deref() == Some("etherpad.instructure.com/p");
+    let etherpad_only = collab_types.len() == 1 && collab_types[0].1 == "etherpad";
+    let hide_create_ui = sunsetting_etherpad && etherpad_only;
+    let show_create_ui = info.can_create && !hide_create_ui;
+    let instui_nav = shell.flag(Owner::Root, "instui_nav");
+
+    let assets = page::assets::get().map_err(Fallback)?;
+    let edit_img = assets
+        .url_for("images/edit.png")
+        .ok_or(Fallback("missing edit.png asset"))?;
+    let delete_img = assets
+        .url_for("images/delete.png")
+        .ok_or(Fallback("missing delete.png asset"))?;
+
+    let full_url = format!("{}{}", shell.base_url, shell.fullpath);
+    let oauth_return_url = |ret: &str| {
+        let enc: String = form_urlencoded::byte_serialize(ret.as_bytes()).collect();
+        format!("{}/oauth?return_to={enc}&service=google_drive", shell.base_url)
+    };
+
+    // Build HTML body matching `app/views/collaborations/index.html.erb`
+    let mut html = String::with_capacity(4096);
+    html.push_str("<a href=\"#\" class=\"external_link\" target=\"_blank\" style=\"display: none;\">&nbsp;</a>\n");
+    if instui_nav {
+        html.push_str("<div class=\"page_header_container\">\n  <h1 class=\"collab-page_header\">Current Collaborations</h1>\n  <div class=\"actions_buttons-container\">\n");
+        if show_create_ui {
+            html.push_str("    <a role=\"button\" class=\"Button Button--primary add_collaboration_link\" href=\"#\">\n      <i class=\"icon-add\" aria-hidden=\"true\"></i>\n      Add Collaboration\n    </a>\n");
+        }
+        html.push_str("  </div>\n</div>\n");
+    } else {
+        html.push_str("<header class=\"collaborations-header clearfix\">\n  <h1>Current Collaborations</h1>\n");
+        if show_create_ui {
+            html.push_str("  <a role=\"button\" href=\"#\" class=\"btn add_collaboration_link\">\n    <i class=\"icon-add\" aria-hidden=\"true\"></i>\n    Start a new collaboration\n  </a>\n");
+        }
+        html.push_str("</header>\n");
+    }
+
+    let hidden_style = if visible_collabs.is_empty() { "" } else { "display: none;" };
+    html.push_str(&format!("<div id=\"no_collaborations_message\" style=\"{hidden_style}\">\n"));
+    if info.can_manage_content_add || info.can_manage_content_edit || info.can_manage_content_delete {
+        html.push_str("  <p><strong>What do we mean by collaborations?</strong> We're talking\n      about web-based tools that students are already familiar with. Students can use\n      online web tools to work collaboratively on tasks like group papers or note-taking.\n      This page gives teachers and students an easy place to keep track of those\n      collaborations, and also to set them up without having to swap emails.</p>\n");
+    } else {
+        html.push_str("  <p><strong>What do we mean by collaborations?</strong>  We're talking about web-based tools for\n      working together on a shared document.\n      You can use online web tools to work collaboratively on tasks like group papers or note-taking.  This page is\n      an easy place to keep track of those collaborations, and also to set them\n      up without having to swap emails.</p>\n");
+    }
+    if show_create_ui {
+        html.push_str("  <p>To find out more about a particular type of collaboration, click &quot;Start a New Collaboration&quot; and then choose that type in the dropdown list.</p>\n");
+    }
+    html.push_str("</div>\n<div id=\"collaborations\">\n");
+
+    let user_url_prefix = format!("{}/users", info.path_prefix);
+    for c in &visible_collabs {
+        let is_gdocs = c.kind.as_deref() == Some("GoogleDocsCollaboration");
+        let style_class = match c.kind.as_deref() {
+            Some("GoogleDocsCollaboration") => "google_docs",
+            Some("EtherpadCollaboration") => "etherpad",
+            _ => "collaboration",
+        };
+        let dt_str = datetime_string_event(c.created_at, now);
+        let author_name = c
+            .user_short_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(c.user_name.as_deref())
+            .unwrap_or("Unknown User");
+        let author_href = match c.user_id {
+            Some(uid) => format!("{user_url_prefix}/{uid}"),
+            None => format!("{user_url_prefix}/"),
+        };
+        let footer = format!(
+            "<small data-tooltip data-html-tooltip-title=\"{dt}\">\n  Started by <a href=\"{href}\" class=\"collaborator_link\">{author}</a>, {dt}\n</small>",
+            dt = esc(&dt_str),
+            href = esc(&author_href),
+            author = esc(author_name),
+        );
+
+        if is_gdocs && !user_has_google_drive {
+            let auth_href = oauth_return_url(&full_url);
+            html.push_str(&format!(
+                "<div class=\"collaboration {style_class} collaboration_{id}\" data-id=\"{id}\">\n\
+                  <h3>{title}</h3>\n\
+                  <div style=\"margin-bottom: 5px;\" class=\"description\">\n\
+                    <a href=\"{auth_href}\">To access this collaboration you must authorize Canvas to access your Google Drive account</a>\n\
+                  </div>\n\
+                  {footer}\n\
+                </div>",
+                id = c.id,
+                title = esc(&c.title),
+                auth_href = esc(&auth_href),
+            ));
+        } else {
+            let collab_href = format!("{}/collaborations/{}", info.path_prefix, c.id);
+            let is_owner = c.user_id == Some(me);
+            let can_update = info.can_manage_content_edit || (is_owner && info.can_create);
+            let can_delete = info.can_manage_content_delete || (is_owner && info.can_create);
+            let links_html = if can_update || can_delete {
+                let mut l = String::from("<div class=\"links\">\n");
+                if can_update {
+                    l.push_str(&format!(
+                        " <a class=\"edit_collaboration_link no-hover\" role=\"button\" href=\"{href}\" title=\"Edit this Collaboration\"><img alt=\"Edit this Collaboration\" src=\"{img}\" /></a>\n",
+                        href = esc(&collab_href),
+                        img = esc(&edit_img),
+                    ));
+                }
+                if can_delete {
+                    l.push_str(&format!(
+                        " <a class=\"delete_collaboration_link no-hover\" role=\"button\" href=\"{href}\" title=\"Delete this Collaboration\"><img alt=\"Delete this Collaboration\" src=\"{img}\" /></a>\n",
+                        href = esc(&collab_href),
+                        img = esc(&delete_img),
+                    ));
+                }
+                l.push_str("</div>");
+                l
+            } else {
+                String::new()
+            };
+            html.push_str(&format!(
+                "<div class=\"collaboration {style_class} collaboration_{id}\" data-id=\"{id}\">\n\
+                  <div class=\"collaboration-header clearfix\">\n\
+                    <h2>\n\
+                      <a class=\"title\" href=\"{href}\" target=\"_blank\">{title}</a>\n\
+                    </h2>\n\
+                    {links_html}\n\
+                  </div>\n\
+                  <div class=\"description\">{desc}</div>\n\
+                  {footer}\n\
+                </div>\n",
+                id = c.id,
+                href = esc(&collab_href),
+                title = esc(&c.title),
+                desc = esc(c.description.as_deref().unwrap_or("")),
+            ));
+        }
+    }
+    html.push_str("</div>\n");
+
+    if show_create_ui {
+        let form_action = format!("{}/collaborations", info.path_prefix);
+        let csrf_input = if req.ctx.app.test_mode {
+            String::new()
+        } else {
+            let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+            let _ = getrandom::fill(&mut pad);
+            let csrf = canvas_core::csrf::mask(&req.ctx.csrf.token, pad);
+            format!("<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />", esc(&csrf))
+        };
+        html.push_str(&format!(
+            "<form class=\"new_collaboration\" id=\"new_collaboration\" target=\"_blank\" style=\"display: none;\" action=\"{action}\" accept-charset=\"UTF-8\" method=\"post\">\
+            <input name=\"utf8\" type=\"hidden\" value=\"&#x2713;\" autocomplete=\"off\" />{csrf_input}\n\
+            <h2 tabindex=\"-1\">Start a New Collaboration</h2>\n\
+            <div class=\"ic-Form-control\">\n\
+              <label class=\"ic-Label\" for=\"collaboration_collaboration_type\">Collaborate using</label>\n\
+              <select id=\"collaboration_collaboration_type\" name=\"collaboration[collaboration_type]\" class=\"ic-Input labeled-error\">\n",
+            action = esc(&form_action),
+        ));
+        for &(name, kind) in &collab_types {
+            if kind == "etherpad" && sunsetting_etherpad {
+                continue;
+            }
+            html.push_str(&format!("    <option value=\"{n}\">{n}</option>\n", n = esc(name)));
+        }
+        for tool in &lti_collab_tools {
+            let launch_url = format!(
+                "{}{}/external_tools/{}?display=borderless&launch_type=collaboration",
+                shell.base_url, info.path_prefix, tool.id
+            );
+            html.push_str(&format!(
+                "    <option value=\"{n}\" data-launch-url=\"{u}\">{n}</option>\n",
+                n = esc(&tool.name),
+                u = esc(&launch_url),
+            ));
+        }
+        let unauth_class = if user_has_google_drive { "" } else { "unauthorized" };
+        html.push_str(&format!(
+            "  </select>\n</div>\n\
+            <div class=\"collaboration_type_descriptions\">\n\
+              <div id=\"google_docs_description\" style=\"display: none;\" class=\"collaboration_type {unauth_class}\">\n\
+                <strong>Warning:</strong> you (and all your collaborators) will need accounts from the supported web tool in order to participate in any collaborations.\n\
+                 Free online web tools are an excellent place for students to work on group projects or papers, take shared notes, etc.\n\
+                 Teachers or students can set up group collaborations.\n\
+              </div>\n\
+              <div id=\"etherpad_description\" style=\"display: none;\" class=\"collaboration_type\">\n\
+                <p>EtherPad is an open source project that lets you quickly set up shared documents.  It's fast enough that you can see what others are typing as they're typing it. On the other hand, &quot;pads&quot; aren't protected by a password so anyone with a link to them can edit them. EtherPad is better suited than Google Docs if you want to support anonymity and/or allowing people without Google accounts to participate.</p>\n\
+                <p><strong>Warning</strong>: be sure you are familiar with <a href=\"http://titanpad.com/ep/pro-help/#deletionpolicy\">EtherPad's deletion policy</a> to ensure your work is preserved.</p>\n\
+              </div>\n\
+            </div>\n\
+            <div class=\"collaborate_data\">\n\
+              <div class=\"ic-Form-control\">\n\
+                <label class=\"ic-Label\" for=\"collaboration_title\">\n\
+                  Document name\n\
+                  <span aria-hidden=\"true\" title=\"This field is required\" class=\"required_symbol\"> *</span>\n\
+                </label>\n\
+                <input class=\"ic-Input labeled-error\" type=\"text\" name=\"collaboration[title]\" id=\"collaboration_title\" />\n\
+              </div>\n\
+              <div class=\"ic-Form-control\">\n\
+                <label class=\"ic-Label\" for=\"collaboration_description\">Description</label>\n\
+                <textarea class=\"ic-Input labeled-error\" name=\"collaboration[description]\" id=\"collaboration_description\"></textarea>\n\
+              </div>\n\
+              <div class=\"collaborator_list\"></div>\n\
+              <div class=\"collaboration-actions form-actions\">\n\
+                <button type=\"button\" class=\"btn cancel_button\">Cancel</button>\n\
+                <button type=\"submit\" class=\"btn btn-primary\">Start Collaborating</button>\n\
+              </div>\n\
+            </div>\n\
+            <div id=\"collaborate_authorize_google_docs\" class=\"collaboration_authorization\" style=\"display: none;\">\n"
+        ));
+        if !user_has_google_drive {
+            let auth_href = oauth_return_url(&format!("{}#add_collaboration", full_url.trim_end_matches('/')));
+            html.push_str(&format!(
+                "  Before you can collaborate on documents, you need to authorize Canvas\n\
+                  to access your Google Drive account:\n\
+                  <div class=\"button-container\">\n\
+                    <a class=\"btn button-default-action\" href=\"{href}\">Authorize Google Drive Access</a>\n\
+                    <button type=\"button\" class=\"btn button-secondary cancel_button\">Cancel</button>\n\
+                  </div>\n",
+                href = esc(&auth_href),
+            ));
+        }
+        html.push_str(&format!(
+            "</div>\n\
+            <iframe class=\"tool_launch\" id=\"lti_new_collaboration_iframe\" allow=\"{FRAME_ALLOWANCES_JOINED}\" data-lti-launch=\"true\"></iframe>\n\
+            </form>\n\
+            <div id=\"delete_collaboration_dialog\" style=\"display: none;\">\n\
+              This collaboration is being stored as a Google Doc.  Did you want to delete it just\n\
+              from Canvas, or remove it from Google Docs as well?\n\
+              <div style=\"margin-top: 15px;\">\n\
+              <button type=\"button\" class=\"btn delete_button\">Just Delete<br />from Canvas</button>\n\
+              <button type=\"button\" class=\"btn delete_button delete_document_button\">Also Delete From<br />Google Docs</button>\n\
+              </div>\n\
+            </div>\n"
+        ));
+    }
+
+    let right_side = "<p>Free online web tools are an excellent place for students to work on group projects or papers, take shared notes, etc.\nTeachers or students can set up group collaborations.</p>".to_string();
+
+    let collab_types_json: Vec<Value> = collab_types
+        .iter()
+        .map(|&(name, kind)| json!({ "name": name, "type": kind }))
+        .collect();
+    let mut env = Map::new();
+    env.insert("TITLE_MAX_LEN".into(), json!(255));
+    env.insert("CAN_MANAGE_GROUPS".into(), json!(info.can_manage_groups));
+    env.insert("collaboration_types".into(), Value::Array(collab_types_json));
+    env.insert(
+        "POTENTIAL_COLLABORATORS_URL".into(),
+        json!(format!("{}/api/v1{}/potential_collaborators", shell.base_url, info.path_prefix)),
+    );
+
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    insert_tutorial_js_env(&mut env, pool, &fenv, shell, true, info.can_manage_content).await?;
+
+    // log_asset_access(["collaborations", @context], "collaborations", "other")
+    let mem_type = match info.context_type {
+        "Course" => gdb::user_course_membership_type(pool, info.context_id, me).await?,
+        "Group" => {
+            if gdb::user_has_group_membership(pool, info.context_id, me).await? {
+                Some("GroupMembership".to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let _ = gdb::log_asset_access(
+        pool,
+        me,
+        info.context_type,
+        info.context_id,
+        info.root_account_id,
+        &format!("collaborations:{}_{}", info.context_type.to_ascii_lowercase(), info.context_id),
+        "collaborations",
+        "other",
+        Some(&info.name),
+        mem_type.as_deref(),
+        now,
+    )
+    .await;
+
+    let page = (info.wrap_page)(Page {
+        title: Some(format!("Collaboration: {}", info.name)),
+        js_bundles: vec!["collaborations"],
+        env,
+        crumbs: vec![Crumb::link("Collaborations", format!("{}/collaborations", info.path_prefix))],
+        active_tab: Some("collaborations"),
+        instui_topnav: true,
+        content: html,
+        right_side: Some(right_side),
+        ..Page::default()
+    });
+    page::render(req, shell, page).await
+}
+
+// ---------------------------------------------------------------------------
+// Conferences HTML (`ConferencesController#index` web_index & `#show`)
+// ---------------------------------------------------------------------------
+
+pub async fn course_conferences_html(
+    State(app): State<AppState>,
+    Path(course_id): Path<String>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| course_conferences_page(req, course_id)).await
+}
+
+pub async fn course_conference_show(
+    State(app): State<AppState>,
+    Path((course_id, conf_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| course_conference_show_inner(req, course_id, conf_id)).await
+}
+
+async fn course_conference_show_inner(
+    req: Req,
+    raw_course: String,
+    raw_conf: String,
+) -> Result<Response, Fallback> {
+    if req.params.has("external_url") {
+        return Err(Fallback("conference show external_url"));
+    }
+    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let conf_id: i64 = raw_conf.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("conferences student view"));
+    }
+    let pool = req.ctx.app.db.default_pool();
+    let plugins = gdb::enabled_conference_plugins(pool).await?;
+    if plugins.is_empty() {
+        return Err(Fallback("conferences require_config redirect"));
+    }
+    let extra = &[
+        "read",
+        "create_conferences",
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+    ];
+    let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    let conf = gdb::find_course_conference_owner(pool, cid, conf_id).await?;
+    let Some((id, _owner)) = conf else {
+        return Err(Fallback("conference not found"));
+    };
+    let is_participant = gdb::is_conference_participant(pool, id, shell.user.id).await?;
+    let can_read = (is_participant && ctx.can("read"))
+        || (ctx.can("create_conferences")
+            && (ctx.can("manage_course_content_add")
+                || ctx.can("manage_course_content_edit")
+                || ctx.can("manage_course_content_delete")));
+    if !can_read {
+        return Err(Fallback("conference show unauthorized"));
+    }
+    let loc = format!("{}/courses/{cid}/conferences#conference_{id}", shell.base_url);
+    Ok(crate::redirect::found(&loc))
+}
+
+pub(crate) struct ConfContextInfo<'a> {
+    pub context_type: &'static str,
+    pub context_id: i64,
+    pub root_account_id: i64,
+    pub name: String,
+    pub course_code: Option<String>,
+    pub path_prefix: String,
+    pub can_read: bool,
+    pub tab_enabled: bool,
+    pub can_create: bool,
+    pub can_manage_calendar: bool,
+    pub can_manage_content_add: bool,
+    pub can_manage_content_edit: bool,
+    pub can_manage_content_delete: bool,
+    pub can_manage_content: bool,
+    pub show_conference_alternatives: bool,
+    pub wrap_page: Box<dyn FnOnce(Page) -> Page + Send + 'a>,
+}
+
+async fn course_conferences_page(req: Req, raw_course: String) -> Result<Response, Fallback> {
+    let cid: i64 = raw_course.parse().map_err(|_| Fallback("non-numeric id"))?;
+    let shell = Shell::load(&req).await?;
+    if shell.fake_student() {
+        return Err(Fallback("conferences student view"));
+    }
+    let extra = &[
+        "read",
+        "create_conferences",
+        "manage_calendar",
+        "manage_course_content_add",
+        "manage_course_content_edit",
+        "manage_course_content_delete",
+        "manage_content",
+    ];
+    let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
+    let pool = req.ctx.app.db.default_pool();
+    let course_row = gdb::find_course(pool, cid)
+        .await?
+        .ok_or(Fallback("course row"))?;
+    let show_alt = yaml_get_bool(course_row.settings.as_deref(), "show_conference_alternatives");
+    let info = ConfContextInfo {
+        context_type: "Course",
+        context_id: cid,
+        root_account_id: ctx.course.root_account_id,
+        name: ctx.course.name.clone().unwrap_or_default(),
+        course_code: ctx.course.course_code.clone(),
+        path_prefix: format!("/courses/{cid}"),
+        can_read: ctx.can("read"),
+        tab_enabled: ctx.tab_enabled(nav::TAB_CONFERENCES),
+        can_create: ctx.can("create_conferences"),
+        can_manage_calendar: ctx.can("manage_calendar"),
+        can_manage_content_add: ctx.can("manage_course_content_add"),
+        can_manage_content_edit: ctx.can("manage_course_content_edit"),
+        can_manage_content_delete: ctx.can("manage_course_content_delete"),
+        can_manage_content: ctx.can("manage_content"),
+        show_conference_alternatives: show_alt,
+        wrap_page: Box::new(move |p| ctx.page(p)),
+    };
+    render_conferences_index(&req, &shell, info).await
+}
+
+fn bbb_needs_external_call(c: &WebConferenceRow, now: NaiveDateTime) -> bool {
+    if c.conference_type.as_deref() != Some("BigBlueButton") {
+        return false;
+    }
+    // 1. `BigBlueButtonConference.preload_recordings` makes HTTP call iff `conference_key && settings[:record]`
+    if c.conference_key.is_some() && yaml_get_bool(c.settings.as_deref(), "record") {
+        return true;
+    }
+    // 2. `active?` makes HTTP call (`conference_status`) if not resolved by timestamps
+    //    and either `started_at` (for `finished?` in `:update`) or `duration.is_none()` (for `long_running?` in `:resume`)
+    let timestamp_resolved = c.ended_at.is_some()
+        || c.start_at
+            .is_some_and(|st| c.end_at.is_none() || (now > st && c.end_at.is_some_and(|en| now < en)));
+    if !timestamp_resolved && (c.started_at.is_some() || c.duration.is_none()) {
+        return true;
+    }
+    false
+}
+
+fn conference_active_local(c: &WebConferenceRow, now: NaiveDateTime) -> bool {
+    if let Some(ended) = c.ended_at {
+        return now < ended;
+    }
+    if let Some(start) = c.start_at {
+        if c.end_at.is_none() || (now > start && c.end_at.is_some_and(|en| now < en)) {
+            return true;
+        }
+    }
+    // Wimba / default WebConference#conference_status returns :active
+    true
+}
+
+fn bbb_user_settings_json(settings_yaml: Option<&str>) -> Value {
+    let mut m = Map::new();
+    let keys = [
+        "record",
+        "scheduled_date",
+        "create_time",
+        "share_webcam",
+        "share_microphone",
+        "send_public_chat",
+        "send_private_chat",
+        "enable_waiting_room",
+        "share_other_webcams",
+    ];
+    let parsed_map = settings_yaml
+        .and_then(|s| YamlLoader::load_from_str(s).ok())
+        .and_then(|mut docs| docs.pop());
+    for k in keys {
+        let mut val = Value::Null;
+        if let Some(Yaml::Hash(ref h)) = parsed_map {
+            for (yk, yv) in h {
+                if let Yaml::String(s) = yk {
+                    if s.trim_start_matches(':') == k {
+                        val = match yv {
+                            Yaml::Boolean(b) => Value::Bool(*b),
+                            Yaml::Integer(i) => json!(*i),
+                            Yaml::String(st) => Value::String(st.clone()),
+                            Yaml::Null => Value::Null,
+                            _ => Value::Null,
+                        };
+                    }
+                }
+            }
+        }
+        m.insert(k.into(), val);
+    }
+    Value::Object(m)
+}
+
+pub(crate) async fn render_conferences_index(
+    req: &Req,
+    shell: &Shell,
+    info: ConfContextInfo<'_>,
+) -> Result<Response, Fallback> {
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let now = req.ctx.clock.now_naive();
+
+    if account_flag_enabled(req, shell, shell.site_admin, "conference_selection_lti_placement").await? {
+        return Err(Fallback("conference_selection_lti_placement enabled"));
+    }
+
+    let plugins = gdb::enabled_conference_plugins(pool).await?;
+    let wimba = plugins.iter().find(|p| p.name == "wimba");
+    let bbb = plugins.iter().find(|p| p.name == "big_blue_button");
+    let mut enabled_types: Vec<String> = Vec::new();
+    // Order matches `Canvas::Plugin.all_for_tag(:web_conferencing)` (sorted by id: big_blue_button before wimba)
+    if bbb.is_some() {
+        enabled_types.push("BigBlueButton".to_string());
+    }
+    if wimba.is_some() {
+        enabled_types.push("Wimba".to_string());
+    }
+    if enabled_types.is_empty() {
+        return Err(Fallback("conferences require_config redirect"));
+    }
+
+    if !info.can_read || !info.tab_enabled {
+        return Err(Fallback("conferences HTML unauthorized or tab disabled"));
+    }
+
+    let can_manage_any = info.can_manage_content_add
+        || info.can_manage_content_edit
+        || info.can_manage_content_delete;
+    let participant_filter = if can_manage_any { None } else { Some(me) };
+    let conferences = gdb::list_context_conferences(
+        pool,
+        info.context_type,
+        info.context_id,
+        &enabled_types,
+        participant_filter,
+    )
+    .await?;
+
+    if conferences.iter().any(|c| bbb_needs_external_call(c, now)) {
+        return Err(Fallback("BigBlueButton external API call"));
+    }
+
+    let conf_ids: Vec<i64> = conferences.iter().map(|c| c.id).collect();
+    let participants = gdb::list_conference_participants(pool, &conf_ids).await?;
+    let mut users_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut invitees_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut attendees_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    for p in participants {
+        users_map.entry(p.web_conference_id).or_default().push(p.user_id);
+        match p.participation_type.as_deref() {
+            Some("invitee") => invitees_map.entry(p.web_conference_id).or_default().push(p.user_id),
+            Some("attendee") => attendees_map.entry(p.web_conference_id).or_default().push(p.user_id),
+            _ => {}
+        }
+    }
+
+    let cal_conf_ids: HashSet<i64> = gdb::active_calendar_conference_ids(pool, &conf_ids)
+        .await?
+        .into_iter()
+        .collect();
+
+    let serialize_ui_conf = |c: &WebConferenceRow| -> Value {
+        let u = users_map.get(&c.id).cloned().unwrap_or_default();
+        let inv = invitees_map.get(&c.id).cloned().unwrap_or_default();
+        let att = attendees_map.get(&c.id).cloned().unwrap_or_default();
+        let in_users = u.contains(&me);
+        let is_owner = c.user_id == me;
+        let long_running = c.duration.is_none();
+        let active = conference_active_local(c, now);
+        let finished = c.started_at.is_some() && !active;
+
+        let p_read = (in_users && info.can_read)
+            || (info.can_create && can_manage_any);
+        let p_join = p_read;
+        let p_resume = in_users && info.can_read && long_running && active;
+        let p_create = info.can_create;
+        let p_initiate = (is_owner && info.can_create)
+            || (info.can_manage_content_add && info.can_create);
+        let p_close = (is_owner && info.can_create)
+            || (info.can_manage_content_delete && info.can_create);
+        let p_delete = info.can_manage_content_delete && info.can_create;
+        let p_manage_recordings = info.can_manage_content_edit && info.can_create;
+        let p_update = !finished && info.can_manage_content_edit && info.can_create;
+
+        let has_advanced = if matches!(c.conference_type.as_deref(), Some("Wimba" | "AdobeConnect")) { 1 } else { 0 };
+        let user_settings = if c.conference_type.as_deref() == Some("BigBlueButton") {
+            bbb_user_settings_json(c.settings.as_deref())
+        } else {
+            json!({})
+        };
+        let context_code = format!("{}_{}", c.context_type.to_ascii_lowercase(), c.context_id);
+        let url = format!("{}/conferences/{}", info.path_prefix, c.id);
+
+        json!({
+            "id": c.id,
+            "title": c.title,
+            "conference_type": c.conference_type,
+            "description": c.description,
+            "duration": c.duration.map(|d| d as i64),
+            "started_at": canvas_serializers::time(c.started_at),
+            "ended_at": canvas_serializers::time(c.ended_at),
+            "start_at": canvas_serializers::time(c.start_at),
+            "end_at": canvas_serializers::time(c.end_at),
+            "context_id": c.context_id,
+            "context_type": c.context_type,
+            "context_code": context_code,
+            "user_ids": u,
+            "has_advanced_settings": has_advanced,
+            "invitees_ids": inv,
+            "attendees_ids": att,
+            "has_calendar_event": if cal_conf_ids.contains(&c.id) { 1 } else { 0 },
+            "long_running": if long_running { 1 } else { 0 },
+            "user_settings": user_settings,
+            "recordings": [],
+            "permissions": {
+                "read": p_read,
+                "join": p_join,
+                "resume": p_resume,
+                "create": p_create,
+                "initiate": p_initiate,
+                "close": p_close,
+                "delete": p_delete,
+                "manage_recordings": p_manage_recordings,
+                "update": p_update,
+            },
+            "url": url,
+            "join_url": null,
+        })
+    };
+
+    let mut current_conferences = Vec::new();
+    let mut concluded_conferences = Vec::new();
+    for c in &conferences {
+        let j = serialize_ui_conf(c);
+        if c.ended_at.is_none() {
+            current_conferences.push(j);
+        } else {
+            concluded_conferences.push(j);
+        }
+    }
+
+    let bbb_recording_enabled = bbb
+        .map(|p| yaml_get_bool(p.settings.as_deref(), "recording_enabled"))
+        .unwrap_or(false);
+
+    let mut all_replace_with_alt = true;
+    let mut conference_type_details = Vec::new();
+    if let Some(p) = bbb {
+        let replace_alt = yaml_get_bool(p.settings.as_deref(), "replace_with_alternatives");
+        if !replace_alt {
+            all_replace_with_alt = false;
+        }
+        let mut settings_fields = Vec::new();
+        if bbb_recording_enabled {
+            settings_fields.push(json!({
+                "name": "Recording",
+                "description": "Enable recording for this conference",
+                "type": "boolean",
+                "default": false,
+                "field": "record",
+            }));
+        }
+        conference_type_details.push(json!({
+            "name": "BigBlueButton",
+            "type": "BigBlueButton",
+            "settings": settings_fields,
+            "free_trial": yaml_get_bool(p.settings.as_deref(), "free_trial"),
+            "send_avatar": yaml_get_bool(p.settings.as_deref(), "send_avatar"),
+            "lti_settings": null,
+            "contexts": null,
+        }));
+    }
+    if let Some(p) = wimba {
+        let replace_alt = yaml_get_bool(p.settings.as_deref(), "replace_with_alternatives");
+        if !replace_alt {
+            all_replace_with_alt = false;
+        }
+        conference_type_details.push(json!({
+            "name": "Wimba",
+            "type": "Wimba",
+            "settings": [],
+            "free_trial": yaml_get_bool(p.settings.as_deref(), "free_trial"),
+            "send_avatar": yaml_get_bool(p.settings.as_deref(), "send_avatar"),
+            "lti_settings": null,
+            "contexts": null,
+        }));
+    }
+
+    let render_alternatives = all_replace_with_alt || info.show_conference_alternatives;
+
+    // `default_conference_json`: built unsaved `WebConference` (`has_advanced_settings: 0`, `user_settings: {}`)
+    let default_context_code = format!("{}_{}", info.context_type.to_ascii_lowercase(), info.context_id);
+    let default_conference = json!({
+        "id": null,
+        "title": format!("{} Conference", info.name),
+        "description": null,
+        "conference_type": null,
+        "duration": 60,
+        "started_at": null,
+        "ended_at": null,
+        "start_at": null,
+        "end_at": null,
+        "context_id": info.context_id,
+        "context_type": info.context_type,
+        "context_code": default_context_code,
+        "user_ids": [],
+        "has_advanced_settings": 0,
+        "invitees_ids": [],
+        "attendees_ids": [],
+        "has_calendar_event": 0,
+        "long_running": 0,
+        "user_settings": {},
+        "recordings": [],
+        "permissions": {
+            "read": info.can_create && can_manage_any,
+            "join": info.can_create && can_manage_any,
+            "resume": false,
+            "create": info.can_create,
+            "initiate": info.can_manage_content_add && info.can_create,
+            "close": info.can_manage_content_delete && info.can_create,
+            "delete": info.can_manage_content_delete && info.can_create,
+            "manage_recordings": info.can_manage_content_edit && info.can_create,
+            "update": info.can_manage_content_edit && info.can_create,
+        },
+        "url": format!("{}/conferences", info.path_prefix),
+        "join_url": null,
+    });
+
+    // Users, groups, sections, maps
+    let (users_json, groups_json, sections_json, group_user_ids_map, section_user_ids_map) =
+        if info.context_type == "Course" {
+            let users = gdb::conference_course_users(pool, info.context_id, me).await?;
+            let sections = gdb::conference_course_sections(pool, info.context_id).await?;
+            let groups = gdb::conference_course_groups(pool, info.context_id).await?;
+
+            let mut sec_map = Map::new();
+            for s in &sections {
+                let uids = gdb::conference_section_user_ids(pool, info.context_id, s.id).await?;
+                sec_map.insert(
+                    s.id.to_string(),
+                    Value::Array(uids.into_iter().map(|id| json!(id.to_string())).collect()),
+                );
+            }
+
+            let mut grp_map = Map::new();
+            let suffix = info
+                .course_code
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(&info.name);
+            let mut grps_arr = Vec::with_capacity(groups.len());
+            for g in &groups {
+                let gname = g.name.as_deref().unwrap_or("");
+                let full_name = format!("{gname}: {suffix}");
+                grps_arr.push(json!({ "id": g.id, "name": full_name }));
+                let uids =
+                    gdb::conference_course_group_user_ids(pool, g.id, info.context_id).await?;
+                grp_map.insert(
+                    g.id.to_string(),
+                    Value::Array(uids.into_iter().map(|id| json!(id.to_string())).collect()),
+                );
+            }
+
+            let u_arr: Vec<Value> = users
+                .into_iter()
+                .map(|u| json!({ "id": u.id, "name": u.sortable_name }))
+                .collect();
+            let s_arr: Vec<Value> = sections
+                .into_iter()
+                .map(|s| json!({ "id": s.id, "name": s.name }))
+                .collect();
+            (
+                Value::Array(u_arr),
+                Value::Array(grps_arr),
+                Value::Array(s_arr),
+                Value::Object(grp_map),
+                Value::Object(sec_map),
+            )
+        } else {
+            // Group context
+            let grp = gdb::find_active_group(pool, info.context_id)
+                .await?
+                .ok_or(Fallback("group row"))?;
+            let course_id = (grp.context_type == "Course").then_some(grp.context_id);
+            let users = gdb::conference_group_users(pool, info.context_id, course_id, me).await?;
+            let u_arr: Vec<Value> = users
+                .into_iter()
+                .map(|u| json!({ "id": u.id, "name": u.sortable_name }))
+                .collect();
+            (
+                Value::Array(u_arr),
+                Value::Null,
+                Value::Null,
+                Value::Null,
+                Value::Null,
+            )
+        };
+
+    // Build HTML body matching `app/views/conferences/index.html.erb`
+    let instui_nav = shell.flag(Owner::Root, "instui_nav");
+    let mut html = String::with_capacity(2048);
+    html.push_str(
+        "<h1 class=\"screenreader-only\">Conferences</h1>\n\
+         <div id=\"big-blue-button-message-container\"></div>\n\
+         <div id=\"conference-alternatives-container\"></div>\n\
+         <div id=\"react-conference-modal-container\"></div>\n",
+    );
+    if !render_alternatives && info.can_create {
+        if instui_nav {
+            html.push_str(
+                "<div class=\"page_header_container\">\n\
+                   <h1 class=\"page_header\">Conferences</h1>\n\
+                   <div class=\"actions_buttons-container\">\n\
+                     <button type=\"button\" id=\"new-conference\" title=\"Create Conference\" class=\"btn btn-primary new-conference-btn\">\n\
+                       <i class=\"icon-plus\" role=\"presentation\"></i>\n\
+                       Add Conference\n\
+                     </button>\n\
+                   </div>\n\
+                 </div>\n",
+            );
+        } else {
+            html.push_str(
+                "<div class=\"ic-Action-header ic-Action-header--before-item-groups\">\n\
+                   <div class=\"ic-Action-header__Secondary\">\n\
+                     <button type=\"button\" class=\"btn btn-primary new-conference-btn\" title=\"New Conference\" aria-label=\"New Conference\">\n\
+                       <i class=\"icon-plus\"></i>\n\
+                       Add Conference\n\
+                     </button>\n\
+                   </div>\n\
+                 </div>\n",
+            );
+        }
+    }
+    html.push_str("<div class=\"item-group-container item-box\">\n");
+    if !render_alternatives {
+        html.push_str(
+            "  <div class=\"item-group-condensed\">\n\
+                 <div class=\"ig-header\">\n\
+                   <h2 class=\"ig-header-title\">\n\
+                     <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label=\"New Conferences\" aria-controls=\"new-conference-list\" aria-expanded=\"true\">\n\
+                       <i class=\"icon-mini-arrow-down auto_rotate\"></i>\n\
+                       New Conferences\n\
+                     </a>\n\
+                   </h2>\n\
+                 </div>\n\
+                 <div class=\"item-group-expandable\" id=\"new-conference-list\"></div>\n\
+               </div>\n",
+        );
+    }
+    html.push_str(
+        "  <div class=\"item-group-condensed\">\n\
+             <div class=\"ig-header\">\n\
+               <h2 class=\"ig-header-title\">\n\
+                 <a class=\"element_toggler accessible-toggler\" href=\"#\" aria-label=\"Concluded Conferences\" aria-controls=\"concluded-conference-list\" aria-expanded=\"true\">\n\
+                   <i class=\"icon-mini-arrow-down auto_rotate\"></i>\n\
+                   Concluded Conferences\n\
+                 </a>\n\
+               </h2>\n\
+             </div>\n\
+             <div class=\"item-group-expandable\" id=\"concluded-conference-list\"></div>\n\
+           </div>\n\
+         </div>\n\
+         <div id=\"add_conference_form\"></div>\n",
+    );
+
+    let mut env = Map::new();
+    env.insert("current_conferences".into(), Value::Array(current_conferences));
+    env.insert("concluded_conferences".into(), Value::Array(concluded_conferences));
+    env.insert("default_conference".into(), default_conference);
+    env.insert("conference_type_details".into(), Value::Array(conference_type_details));
+    env.insert("users".into(), users_json);
+    env.insert("groups".into(), groups_json);
+    env.insert("sections".into(), sections_json);
+    env.insert("group_user_ids_map".into(), group_user_ids_map);
+    env.insert("section_user_ids_map".into(), section_user_ids_map);
+    env.insert("can_create_conferences".into(), json!(info.can_create));
+    env.insert("can_manage_calendar".into(), json!(info.can_manage_calendar));
+    env.insert("render_alternatives".into(), json!(render_alternatives));
+    env.insert("bbb_recording_enabled".into(), json!(bbb_recording_enabled));
+    env.insert("context_name".into(), json!(info.name));
+
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(shell.root.id),
+        local: req.ctx.app.test_mode,
+    };
+    insert_tutorial_js_env(&mut env, pool, &fenv, shell, true, info.can_manage_content).await?;
+
+    // log_asset_access(["conferences", @context], "conferences", "other")
+    let mem_type = match info.context_type {
+        "Course" => gdb::user_course_membership_type(pool, info.context_id, me).await?,
+        "Group" => {
+            if gdb::user_has_group_membership(pool, info.context_id, me).await? {
+                Some("GroupMembership".to_string())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let _ = gdb::log_asset_access(
+        pool,
+        me,
+        info.context_type,
+        info.context_id,
+        info.root_account_id,
+        &format!("conferences:{}_{}", info.context_type.to_ascii_lowercase(), info.context_id),
+        "conferences",
+        "other",
+        Some(&info.name),
+        mem_type.as_deref(),
+        now,
+    )
+    .await;
+
+    let page = (info.wrap_page)(Page {
+        title: Some(format!("Web Conferences: {}", info.name)),
+        js_bundles: vec!["conferences"],
+        css_bundles: vec!["conferences"],
+        env,
+        crumbs: vec![Crumb::link("Conferences", format!("{}/conferences", info.path_prefix))],
+        active_tab: Some("conferences"),
+        instui_topnav: true,
+        content: html,
+        ..Page::default()
+    });
+    page::render(req, shell, page).await
+}

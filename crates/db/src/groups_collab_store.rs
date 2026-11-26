@@ -2831,3 +2831,282 @@ pub async fn set_progress_completion(
         .await
         .map(drop)
 }
+
+#[derive(Clone, Debug, FromRow)]
+pub struct CollabHtmlRow {
+    pub id: i64,
+    pub collaboration_type: String,
+    pub user_id: Option<i64>,
+    pub title: String,
+    pub description: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub kind: Option<String>,
+    pub data: Option<String>,
+    pub resource_link_lookup_uuid: Option<String>,
+    pub user_short_name: Option<String>,
+    pub user_name: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SimpleUserRow {
+    pub id: i64,
+    pub sortable_name: Option<String>,
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct SimpleNamedRow {
+    pub id: i64,
+    pub name: Option<String>,
+}
+
+pub async fn enabled_collab_plugins(pool: &PgPool) -> Result<Vec<PluginSettingRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, name, settings, disabled FROM public.plugin_settings \
+         WHERE name IN ('etherpad', 'google_drive') AND (disabled IS NULL OR disabled = false)",
+    )
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_context_collaborations_html(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<CollabHtmlRow>, Error> {
+    sqlx::query_as(
+        "SELECT c.id, c.collaboration_type, c.user_id, c.title, c.description, c.created_at, \
+                c.type AS kind, c.data, c.resource_link_lookup_uuid, \
+                u.short_name AS user_short_name, u.name AS user_name \
+         FROM public.collaborations c \
+         LEFT JOIN public.users u ON u.id = c.user_id \
+         WHERE c.context_type = $1 AND c.context_id = $2 AND c.workflow_state <> 'deleted' \
+         ORDER BY c.title, c.created_at",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_member_collab_ids(
+    pool: &PgPool,
+    collab_ids: &[i64],
+    user_id: i64,
+) -> Result<Vec<i64>, Error> {
+    if collab_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT col.collaboration_id FROM public.collaborators col \
+         WHERE col.collaboration_id = ANY($1) AND ( \
+             col.user_id = $2 \
+             OR EXISTS ( \
+                 SELECT 1 FROM public.group_memberships gm \
+                 WHERE gm.group_id = col.group_id AND gm.user_id = $2 \
+                   AND gm.workflow_state <> 'deleted' \
+             ) \
+         )",
+    )
+    .bind(collab_ids)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_has_google_drive_service(pool: &PgPool, user_id: i64) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.user_services \
+         WHERE user_id = $1 AND service = 'google_drive' \
+           AND workflow_state <> 'deleted' AND token IS NOT NULL AND token <> '')",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn find_course_conference_owner(
+    pool: &PgPool,
+    course_id: i64,
+    conf_id: i64,
+) -> Result<Option<(i64, i64)>, Error> {
+    sqlx::query_as(
+        "SELECT id, user_id FROM public.web_conferences \
+         WHERE context_type = 'Course' AND context_id = $1 AND id = $2",
+    )
+    .bind(course_id)
+    .bind(conf_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn is_conference_participant(
+    pool: &PgPool,
+    conf_id: i64,
+    user_id: i64,
+) -> Result<bool, Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.web_conference_participants \
+         WHERE web_conference_id = $1 AND user_id = $2)",
+    )
+    .bind(conf_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn active_calendar_conference_ids(
+    pool: &PgPool,
+    conf_ids: &[i64],
+) -> Result<Vec<i64>, Error> {
+    if conf_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "SELECT web_conference_id FROM ( \
+             SELECT DISTINCT ON (web_conference_id) web_conference_id, workflow_state \
+             FROM public.calendar_events \
+             WHERE web_conference_id = ANY($1) \
+             ORDER BY web_conference_id, updated_at DESC \
+         ) sub WHERE sub.workflow_state <> 'deleted'",
+    )
+    .bind(conf_ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conference_course_users(
+    pool: &PgPool,
+    course_id: i64,
+    exclude_user_id: i64,
+) -> Result<Vec<SimpleUserRow>, Error> {
+    sqlx::query_as(
+        "SELECT u.id, u.sortable_name FROM public.users u \
+         WHERE u.id IN ( \
+             SELECT e.user_id FROM public.enrollments e \
+             LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+             WHERE e.course_id = $1 AND e.type <> 'StudentViewEnrollment' \
+               AND e.user_id <> $2 \
+               AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+               AND COALESCE(es.state, e.workflow_state) IN ('active', 'invited', 'creation_pending') \
+         ) \
+         ORDER BY u.sortable_name COLLATE \"und-x-icu\", u.id",
+    )
+    .bind(course_id)
+    .bind(exclude_user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conference_course_sections(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<SimpleNamedRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, name FROM public.course_sections \
+         WHERE course_id = $1 AND workflow_state <> 'deleted' \
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conference_course_groups(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<Vec<SimpleNamedRow>, Error> {
+    sqlx::query_as(
+        "SELECT id, name FROM public.groups \
+         WHERE context_type = 'Course' AND context_id = $1 \
+           AND workflow_state <> 'deleted' AND non_collaborative = false \
+         ORDER BY id",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conference_section_user_ids(
+    pool: &PgPool,
+    course_id: i64,
+    section_id: i64,
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT e.user_id FROM public.enrollments e \
+         INNER JOIN public.users u ON u.id = e.user_id \
+         WHERE e.course_id = $1 AND e.course_section_id = $2 \
+           AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment') \
+           AND e.workflow_state = 'active' AND u.workflow_state <> 'deleted' \
+         UNION ALL \
+         SELECT e.user_id FROM public.enrollments e \
+         INNER JOIN public.users u ON u.id = e.user_id \
+         WHERE e.course_id = $1 \
+           AND (e.course_section_id = $2 OR NOT COALESCE(e.limit_privileges_to_course_section, false)) \
+           AND e.type IN ('TaEnrollment', 'TeacherEnrollment', 'DesignerEnrollment') \
+           AND e.workflow_state = 'active' AND u.workflow_state <> 'deleted'",
+    )
+    .bind(course_id)
+    .bind(section_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conference_course_group_user_ids(
+    pool: &PgPool,
+    group_id: i64,
+    course_id: i64,
+) -> Result<Vec<i64>, Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT gm.user_id FROM public.group_memberships gm \
+         INNER JOIN public.users u ON u.id = gm.user_id \
+         INNER JOIN public.enrollments e ON e.user_id = gm.user_id AND e.course_id = $2 \
+         LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+         WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+           AND u.workflow_state <> 'deleted' \
+           AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+           AND COALESCE(es.state, e.workflow_state) IN ('active', 'invited', 'creation_pending') \
+         ORDER BY gm.user_id",
+    )
+    .bind(group_id)
+    .bind(course_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn conference_group_users(
+    pool: &PgPool,
+    group_id: i64,
+    course_id: Option<i64>,
+    exclude_user_id: i64,
+) -> Result<Vec<SimpleUserRow>, Error> {
+    if let Some(cid) = course_id {
+        sqlx::query_as(
+            "SELECT DISTINCT u.id, u.sortable_name FROM public.users u \
+             INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
+             INNER JOIN public.enrollments e ON e.user_id = u.id AND e.course_id = $2 \
+             LEFT JOIN public.enrollment_states es ON es.enrollment_id = e.id \
+             WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+               AND u.workflow_state <> 'deleted' AND u.id <> $3 \
+               AND e.workflow_state NOT IN ('rejected', 'completed', 'deleted', 'inactive') \
+               AND COALESCE(es.state, e.workflow_state) IN ('active', 'invited', 'creation_pending') \
+             ORDER BY u.sortable_name COLLATE \"und-x-icu\", u.id",
+        )
+        .bind(group_id)
+        .bind(cid)
+        .bind(exclude_user_id)
+        .fetch_all(pool)
+        .await
+    } else {
+        sqlx::query_as(
+            "SELECT DISTINCT u.id, u.sortable_name FROM public.users u \
+             INNER JOIN public.group_memberships gm ON gm.user_id = u.id \
+             WHERE gm.group_id = $1 AND gm.workflow_state = 'accepted' \
+               AND u.workflow_state <> 'deleted' AND u.id <> $2 \
+             ORDER BY u.sortable_name COLLATE \"und-x-icu\", u.id",
+        )
+        .bind(group_id)
+        .bind(exclude_user_id)
+        .fetch_all(pool)
+        .await
+    }
+}
