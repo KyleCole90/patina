@@ -51,7 +51,7 @@ def norm_json(val, strip_ids=False):
     if isinstance(val, dict):
         out = {}
         for k, v in val.items():
-            if strip_ids and k in ("id", "quiz_id", "quiz_submission_id", "course_id", "assignment_id", "assignment_group_id", "assessment_question_id", "asset_string", "created_at", "updated_at", "published_at", "url", "progress_url", "html_url", "mobile_url", "preview_url", "speed_grader_url", "message_students_url", "quiz_reports_url", "quiz_statistics_url", "quiz_submission_versions_html_url", "validation_token", "client_timestamp", "end_at", "started_at", "time_left", "hard_time_left"):
+            if strip_ids and k in ("id", "quiz_id", "quiz_submission_id", "course_id", "assignment_id", "assignment_group_id", "assessment_question_id", "assessment_question_bank_id", "context_id", "asset_string", "created_at", "updated_at", "published_at", "url", "progress_url", "html_url", "mobile_url", "preview_url", "speed_grader_url", "message_students_url", "quiz_reports_url", "quiz_statistics_url", "quiz_submission_versions_html_url", "validation_token", "client_timestamp", "end_at", "started_at", "time_left", "hard_time_left"):
                 out[k] = "<NORM>"
             elif strip_ids and k == "quiz_submission_questions" and isinstance(v, list):
                 # Rails queries `quiz_questions.where(id: answers.keys)` without ORDER BY.
@@ -734,6 +734,105 @@ for label, who, path, want in [
         failed.append((label, probs))
     else:
         passed += 1
+
+
+# 7. Quiz Questions CRUD (web & API create/update + refused users)
+qcr_r, qcr_u = fx["twin_rails"], fx["twin_rust"]
+q_create_payload = {
+    "question": {
+        "question_name": "Crud MC Q",
+        "question_text": "<p>What is 2+2?</p>",
+        "question_type": "multiple_choice_question",
+        "points_possible": 5,
+        "answers": {
+            "0": {"answer_text": "4", "answer_weight": 100},
+            "1": {"answer_text": "5", "answer_weight": 0},
+        },
+    }
+}
+for label, who, path_r, path_u, want in [
+    ("questions_create_student1_refused", s1p,
+     f"/courses/{qcr_r['course_id']}/quizzes/{qcr_r['quiz_id']}/questions",
+     f"/courses/{qcr_u['course_id']}/quizzes/{qcr_u['quiz_id']}/questions", 403),
+    ("questions_create_outsider_refused", op,
+     f"/api/v1/courses/{qcr_r['course_id']}/quizzes/{qcr_r['quiz_id']}/questions",
+     f"/api/v1/courses/{qcr_u['course_id']}/quizzes/{qcr_u['quiz_id']}/questions", 403),
+]:
+    ra = send(rails, "POST", path_r, pseudonym=who, json_body=q_create_payload)
+    rb = send(rust, "POST", path_u, pseudonym=who, json_body=q_create_payload)
+    probs = compare_resp(label, ra, rb, strip_ids=True)
+    if ra[0] != want:
+        probs.append(f"rails status {ra[0]}, expected {want}")
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+ra_qc = send(rails, "POST", f"/courses/{qcr_r['course_id']}/quizzes/{qcr_r['quiz_id']}/questions", pseudonym=tp, json_body=q_create_payload)
+rb_qc = send(rust, "POST", f"/courses/{qcr_u['course_id']}/quizzes/{qcr_u['quiz_id']}/questions", pseudonym=tp, json_body=q_create_payload)
+probs = compare_resp("questions_web_create_mc_teacher", ra_qc, rb_qc, strip_ids=True)
+if probs or ra_qc[0] != 200:
+    failed.append(("questions_web_create_mc_teacher", probs or [f"status={ra_qc[0]}"]))
+else:
+    passed += 1
+
+if ra_qc[0] == 200 and rb_qc[0] == 200:
+    qid_r = json.loads(ra_qc[2])["id"]
+    qid_u = json.loads(rb_qc[2])["id"]
+    q_upd_payload = {
+        "question": {
+            "question_name": "Crud MC Q Updated",
+            "question_text": "<p>What is 3+3?</p>",
+            "question_type": "multiple_choice_question",
+            "points_possible": 7,
+            "answers": {
+                "0": {"answer_text": "6", "answer_weight": 100},
+                "1": {"answer_text": "7", "answer_weight": 0},
+            },
+        }
+    }
+    ra_qu = send(rails, "PUT", f"/courses/{qcr_r['course_id']}/quizzes/{qcr_r['quiz_id']}/questions/{qid_r}", pseudonym=tp, json_body=q_upd_payload)
+    rb_qu = send(rust, "PUT", f"/courses/{qcr_u['course_id']}/quizzes/{qcr_u['quiz_id']}/questions/{qid_u}", pseudonym=tp, json_body=q_upd_payload)
+    probs = compare_resp("questions_web_update_mc_teacher", ra_qu, rb_qu, strip_ids=True)
+    if probs or ra_qu[0] != 200:
+        failed.append(("questions_web_update_mc_teacher", probs or [f"status={ra_qu[0]}"]))
+    else:
+        passed += 1
+
+    # Verify Rails can read the Rust-created+updated question cleanly
+    ra_rd = send(rails, "GET", f"/api/v1/courses/{qcr_r['course_id']}/quizzes/{qcr_r['quiz_id']}/questions/{qid_r}", pseudonym=tp)
+    rb_rd = send(rails, "GET", f"/api/v1/courses/{qcr_u['course_id']}/quizzes/{qcr_u['quiz_id']}/questions/{qid_u}", pseudonym=tp)
+    probs = compare_resp("questions_rails_read_after_crud", ra_rd, rb_rd, strip_ids=True)
+    if probs or ra_rd[0] != 200:
+        failed.append(("questions_rails_read_after_crud", probs or [f"status={ra_rd[0]}"]))
+    else:
+        passed += 1
+
+    # Refused student update
+    ra_ur = send(rails, "PUT", f"/api/v1/courses/{qcr_r['course_id']}/quizzes/{qcr_r['quiz_id']}/questions/{qid_r}", pseudonym=s1p, json_body=q_upd_payload)
+    rb_ur = send(rust, "PUT", f"/api/v1/courses/{qcr_u['course_id']}/quizzes/{qcr_u['quiz_id']}/questions/{qid_u}", pseudonym=s1p, json_body=q_upd_payload)
+    probs = compare_resp("questions_api_update_student1_refused", ra_ur, rb_ur, strip_ids=True)
+    if probs or ra_ur[0] != 403:
+        failed.append(("questions_api_update_student1_refused", probs or [f"status={ra_ur[0]}"]))
+    else:
+        passed += 1
+
+q_api_payload = {
+    "question": {
+        "question_name": "API SA Q",
+        "question_text": "<p>Capital of Spain?</p>",
+        "question_type": "short_answer_question",
+        "points_possible": 3,
+        "answers": [{"answer_text": "Madrid", "answer_weight": 100}],
+    }
+}
+ra_qa = send(rails, "POST", f"/api/v1/courses/{qcr_r['course_id']}/quizzes/{qcr_r['quiz_id']}/questions", pseudonym=tp, json_body=q_api_payload)
+rb_qa = send(rust, "POST", f"/api/v1/courses/{qcr_u['course_id']}/quizzes/{qcr_u['quiz_id']}/questions", pseudonym=tp, json_body=q_api_payload)
+probs = compare_resp("questions_api_create_sa_teacher", ra_qa, rb_qa, strip_ids=True)
+if probs or ra_qa[0] != 200:
+    failed.append(("questions_api_create_sa_teacher", probs or [f"status={ra_qa[0]}"]))
+else:
+    passed += 1
 
 total = passed + len(failed)
 print(f"quizzes http_diff: {passed}/{total} identical")

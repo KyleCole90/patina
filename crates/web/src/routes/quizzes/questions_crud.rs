@@ -1,0 +1,1405 @@
+//! Classic Quiz Question CRUD (`Quizzes::QuizQuestionsController` `create` / `update`):
+//! - `POST /api/v1/courses/{course_id}/quizzes/{quiz_id}/questions(.json)`
+//! - `PUT  /api/v1/courses/{course_id}/quizzes/{quiz_id}/questions/{id}`
+//! - `POST /courses/{course_id}/quizzes/{quiz_id}/questions`
+//! - `POST /courses/{course_id}/quizzes/{quiz_id}/questions/{id}` (dispatches `_method=put|delete`)
+//! - `PUT  /courses/{course_id}/quizzes/{quiz_id}/questions/{id}`
+//! - `GET  /courses/{course_id}/quizzes/{quiz_id}/questions/{id}`
+//!
+//! Ported directly from:
+//! - `app/controllers/quizzes/quiz_questions_controller.rb`
+//! - `app/models/quizzes/quiz_question.rb`
+//! - `app/models/assessment_question.rb`
+//! - `app/models/quizzes/quiz_question/{question_data,answer_group,raw_fields}.rb`
+//! - `app/models/quizzes/quiz_question/answer_parsers/*.rb`
+//!
+//! Security: strictly requires `rights.update` on the quiz before creating, updating,
+//! or viewing any question, and checks master-course restrictions before mutating.
+
+use std::collections::{HashMap, HashSet};
+
+use axum::extract::{Path, Request, State};
+use axum::response::Response;
+use canvas_core::yaml;
+use canvas_db::quizzes_store::{self as qdb, AssessmentQuestionRow, QuizQuestionRow};
+use serde_json::{Map, Number, Value, json};
+
+use super::super::courses::{
+    Outcome, accept_language, english, english_context, find_course, require_user, unauthorized,
+};
+use super::common::{
+    decode_yaml_json, eval_course_perms, eval_quiz_rights, fmt_time, json_to_yaml,
+    load_course_perm, load_observer_context, parse_id, serialize_question_json,
+    site_admin_feature_enabled,
+};
+use super::groups_questions_api;
+use crate::AppState;
+use crate::api::{self, ApiError, Call, Fallback, Param};
+
+const MAX_COMMENT_BYTES: usize = 5 * 1024;
+const MAX_TEXT_BYTES: usize = 16 * 1024;
+
+// ============================================================================
+// Route entrypoints
+// ============================================================================
+
+fn add_web_no_store(mut res: Response) -> Response {
+    if res.status() == axum::http::StatusCode::OK {
+        let h = res.headers_mut();
+        h.insert(
+            axum::http::header::PRAGMA,
+            axum::http::HeaderValue::from_static("no-cache"),
+        );
+        h.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-store"),
+        );
+    }
+    res
+}
+
+pub async fn web_questions_create(
+    state: State<AppState>,
+    path: Path<(String, String)>,
+    req: Request,
+) -> Response {
+    add_web_no_store(questions_create(state, path, req).await)
+}
+
+pub async fn web_questions_update(
+    state: State<AppState>,
+    path: Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    add_web_no_store(questions_update(state, path, req).await)
+}
+
+pub async fn web_questions_post_item(
+    state: State<AppState>,
+    path: Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    add_web_no_store(questions_post_item(state, path, req).await)
+}
+
+pub async fn questions_create(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        questions_create_action(call, course_id, quiz_id, lang)
+    })
+    .await
+}
+
+pub async fn questions_update(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id, question_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| {
+        questions_update_action(call, course_id, quiz_id, question_id, lang)
+    })
+    .await
+}
+
+/// Handles `POST /courses/{course_id}/quizzes/{quiz_id}/questions/{id}` with
+/// Rails `_method` form tunneling (`_method=put` or `_method=delete`).
+pub async fn questions_post_item(
+    State(app): State<AppState>,
+    Path((course_id, quiz_id, question_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    let form = req
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            ct.starts_with("application/x-www-form-urlencoded")
+                || ct.starts_with("multipart/form-data")
+        });
+    api::serve_json(app, req, move |call| async move {
+        if !form {
+            return Err(Fallback("quiz_questions POST item without a form body"));
+        }
+        let method = call
+            .params
+            .get("_method")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        match method.as_str() {
+            "put" | "patch" => {
+                questions_update_action(call, course_id, quiz_id, question_id, lang).await
+            }
+            "delete" => {
+                groups_questions_api::questions_destroy_action(
+                    call,
+                    course_id,
+                    quiz_id,
+                    question_id,
+                    lang,
+                )
+                .await
+            }
+            _ => Err(Fallback("quiz_questions POST item unknown _method")),
+        }
+    })
+    .await
+}
+
+// ============================================================================
+// HTML sanitization & Param conversion helpers
+// ============================================================================
+
+/// Returns `true` when `s` is guaranteed unchanged by both
+/// `process_incoming_html_content` and `Sanitize.clean(s, CanvasSanitize::SANITIZE)`
+/// AND contains no Canvas file links that `AssessmentQuestion#translate_links` would rewrite.
+fn is_safe_question_html(s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    // Reject anything that `translate_links` or RCE attachment association would touch
+    if s.contains("/courses/")
+        || s.contains("/users/")
+        || s.contains("/media_attachments_iframe/")
+        || s.contains("/files/")
+        || s.contains("$CANVAS_")
+        || s.contains("instructure_file_link")
+        || s.contains('&')
+    {
+        return false;
+    }
+    if !s.contains('<') && !s.contains('>') {
+        return true;
+    }
+    // Allow strictly plain text wrapped in bare `<p>...</p>` tags (the common TinyMCE output).
+    let mut rest = s;
+    let mut in_p = false;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix("<p>") {
+            if in_p {
+                return false;
+            }
+            in_p = true;
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("</p>") {
+            if !in_p {
+                return false;
+            }
+            in_p = false;
+            rest = after;
+        } else {
+            let next_tag = rest.find(['<', '>']);
+            match next_tag {
+                None => break,
+                Some(0) => return false,
+                Some(idx) => {
+                    if rest.as_bytes()[idx] == b'>' {
+                        return false;
+                    }
+                    rest = &rest[idx..];
+                }
+            }
+        }
+    }
+    !in_p
+}
+
+#[allow(dead_code)]
+pub(super) fn param_to_json_pub(p: &Param) -> Value {
+    param_to_json(p)
+}
+
+fn param_to_json(p: &Param) -> Value {
+    match p {
+        Param::Null => Value::Null,
+        Param::Bool(b) => Value::Bool(*b),
+        Param::Num(s) => {
+            if let Ok(i) = s.parse::<i64>() {
+                Value::Number(i.into())
+            } else if let Ok(f) = s.parse::<f64>() {
+                Number::from_f64(f).map(Value::Number).unwrap_or(Value::Null)
+            } else {
+                Value::String(s.clone())
+            }
+        }
+        Param::Str(s) => Value::String(s.clone()),
+        Param::List(items) => Value::Array(items.iter().map(param_to_json).collect()),
+        Param::Hash(map) => {
+            let mut obj = Map::new();
+            for (k, v) in map {
+                obj.insert(k.clone(), param_to_json(v));
+            }
+            Value::Object(obj)
+        }
+    }
+}
+
+fn val_to_string(v: &Value) -> String {
+    match v {
+        Value::Null => String::new(),
+        Value::String(s) => s.clone(),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Ruby `String#to_f` / `Numeric#to_f` / `nil.to_f` semantics.
+fn ruby_to_f64(v: Option<&Value>) -> f64 {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(_)) => 0.0,
+        Some(Value::Number(n)) => n.as_f64().unwrap_or(0.0),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                return 0.0;
+            }
+            // Match Ruby's prefix float parsing (e.g. "10" -> 10.0, "3.5pts" -> 3.5)
+            let mut end = 0usize;
+            let bytes = t.as_bytes();
+            if bytes.first().is_some_and(|&b| b == b'+' || b == b'-') {
+                end += 1;
+            }
+            let mut seen_dot = false;
+            let mut seen_exp = false;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if b.is_ascii_digit() {
+                    end += 1;
+                } else if b == b'.' && !seen_dot && !seen_exp {
+                    seen_dot = true;
+                    end += 1;
+                } else if (b == b'e' || b == b'E') && !seen_exp && end > 0 {
+                    seen_exp = true;
+                    end += 1;
+                    if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+                        end += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            t[..end].parse::<f64>().unwrap_or(0.0)
+        }
+        _ => 0.0,
+    }
+}
+
+/// Ruby `String#to_i` / `Numeric#to_i` / `nil.to_i` semantics.
+fn ruby_to_i64(v: Option<&Value>) -> i64 {
+    match v {
+        None | Some(Value::Null) | Some(Value::Bool(_)) => 0,
+        Some(Value::Number(n)) => n
+            .as_i64()
+            .or_else(|| n.as_f64().map(|f| f as i64))
+            .unwrap_or(0),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            let mut end = 0usize;
+            let bytes = t.as_bytes();
+            if bytes.first().is_some_and(|&b| b == b'+' || b == b'-') {
+                end += 1;
+            }
+            while end < bytes.len() && bytes[end].is_ascii_digit() {
+                end += 1;
+            }
+            t[..end].parse::<i64>().unwrap_or(0)
+        }
+        _ => 0,
+    }
+}
+
+fn f64_val(f: f64) -> Value {
+    Number::from_f64(f)
+        .map(Value::Number)
+        .unwrap_or_else(|| Value::Number(0.into()))
+}
+
+fn random_answer_id(taken: &mut HashSet<i64>) -> i64 {
+    let mut buf = [0u8; 4];
+    loop {
+        getrandom::fill(&mut buf).expect("OS randomness");
+        let id = (u32::from_le_bytes(buf) % 9999 + 1) as i64;
+        if taken.insert(id) {
+            return id;
+        }
+    }
+}
+
+fn assign_unique_id(suggested: Option<i64>, taken: &mut HashSet<i64>) -> i64 {
+    if let Some(id) = suggested {
+        if id > 0 && taken.insert(id) {
+            return id;
+        }
+    }
+    random_answer_id(taken)
+}
+
+fn fetch_any<'a>(map: &'a Map<String, Value>, keys: &[&str]) -> Option<&'a Value> {
+    for &k in keys {
+        if let Some(v) = map.get(k) {
+            if !v.is_null() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn fetch_str(map: &Map<String, Value>, keys: &[&str], default: &str) -> String {
+    fetch_any(map, keys)
+        .map(val_to_string)
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn fetch_str_enforced(
+    map: &Map<String, Value>,
+    keys: &[&str],
+    default: &str,
+    max_len: usize,
+) -> Result<String, Fallback> {
+    let s = fetch_str(map, keys, default);
+    if s.chars().count() > max_len {
+        return Err(Fallback("quiz_questions field too long"));
+    }
+    Ok(s)
+}
+
+fn fetch_sanitized_enforced(
+    map: &Map<String, Value>,
+    keys: &[&str],
+    default: &str,
+    max_len: usize,
+) -> Result<String, Fallback> {
+    let s = fetch_str_enforced(map, keys, default, max_len)?;
+    if !is_safe_question_html(&s) {
+        return Err(Fallback("quiz_questions html sanitization"));
+    }
+    Ok(s)
+}
+
+fn extract_answers_list(raw: Option<&Value>) -> Result<Vec<Map<String, Value>>, Fallback> {
+    match raw {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(arr)) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for item in arr {
+                match item {
+                    Value::Object(m) => out.push(m.clone()),
+                    _ => return Err(Fallback("quiz_questions non-object answer")),
+                }
+            }
+            Ok(out)
+        }
+        Some(Value::Object(map)) => {
+            let mut indexed: Vec<(usize, Map<String, Value>)> = Vec::with_capacity(map.len());
+            for (k, v) in map {
+                let idx = k
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| Fallback("quiz_questions non-numeric answer hash key"))?;
+                let Value::Object(m) = v else {
+                    return Err(Fallback("quiz_questions non-object answer in hash"));
+                };
+                indexed.push((idx, m.clone()));
+            }
+            indexed.sort_by_key(|(i, _)| *i);
+            // Check for sparse holes (e.g. keys 0 and 2 without 1)
+            for (pos, (idx, _)) in indexed.iter().enumerate() {
+                if *idx != pos {
+                    return Err(Fallback("quiz_questions sparse answer hash"));
+                }
+            }
+            Ok(indexed.into_iter().map(|(_, m)| m).collect())
+        }
+        _ => Err(Fallback("quiz_questions invalid answers param")),
+    }
+}
+
+fn set_correct_if_none(answers: &mut [Map<String, Value>]) {
+    if answers.is_empty() {
+        return;
+    }
+    let has_correct = answers
+        .iter()
+        .any(|a| ruby_to_i64(a.get("weight")) == 100);
+    if !has_correct {
+        answers[0].insert("weight".into(), f64_val(100.0));
+    }
+}
+
+#[allow(dead_code)]
+pub(super) fn build_question_data_pub(
+    incoming: &Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+    assessment_question_id: Option<i64>,
+) -> Result<Map<String, Value>, Fallback> {
+    build_question_data(incoming, previous, assessment_question_id)
+}
+
+/// Port of `AssessmentQuestion.parse_question` + `Quizzes::QuizQuestion::QuestionData.generate`
+/// + `AnswerGroup.generate` + `QuizQuestion#validate_blank_questions`.
+fn build_question_data(
+    incoming: &Map<String, Value>,
+    previous: Option<&Map<String, Value>>,
+    assessment_question_id: Option<i64>,
+) -> Result<Map<String, Value>, Fallback> {
+    // Reject regrade_option (triggers Quizzes::QuizRegrader)
+    if let Some(ro) = incoming.get("regrade_option") {
+        let is_regrade = match ro {
+            Value::Null | Value::Bool(false) => false,
+            Value::String(s) => !s.trim().is_empty() && s != "false",
+            _ => true,
+        };
+        if is_regrade {
+            return Err(Fallback("quiz_questions regrade_option"));
+        }
+    }
+
+    // Merge previous + incoming.compact, sliced to AssessmentQuestion.parse_question allowlist
+    const ALLOWED_KEYS: &[&str] = &[
+        "id",
+        "regrade_option",
+        "points_possible",
+        "correct_comments",
+        "incorrect_comments",
+        "neutral_comments",
+        "question_type",
+        "question_name",
+        "question_text",
+        "answers",
+        "formulas",
+        "variables",
+        "answer_tolerance",
+        "formula_decimal_places",
+        "matching_answer_incorrect_matches",
+        "matches",
+        "correct_comments_html",
+        "incorrect_comments_html",
+        "neutral_comments_html",
+        "text_after_answers",
+        "allow_partial_credit",
+    ];
+
+    let mut merged = Map::new();
+    if let Some(prev) = previous {
+        for (k, v) in prev {
+            if ALLOWED_KEYS.contains(&k.as_str()) {
+                merged.insert(k.clone(), v.clone());
+            }
+        }
+    }
+    for (k, v) in incoming {
+        if !v.is_null() && ALLOWED_KEYS.contains(&k.as_str()) {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    if !merged.contains_key("question_name") {
+        if let Some(n) = incoming.get("name").filter(|v| !v.is_null()) {
+            merged.insert("question_name".into(), n.clone());
+        }
+    }
+
+    // Clear non-html comments when *_comments_html is explicitly blank and non-html is blank
+    for (html_k, plain_k) in [
+        ("correct_comments_html", "correct_comments"),
+        ("incorrect_comments_html", "incorrect_comments"),
+        ("neutral_comments_html", "neutral_comments"),
+    ] {
+        if incoming.contains_key(html_k) {
+            let h_blank = incoming
+                .get(html_k)
+                .map(val_to_string)
+                .is_none_or(|s| s.trim().is_empty());
+            let p_blank = incoming
+                .get(plain_k)
+                .map(val_to_string)
+                .is_none_or(|s| s.trim().is_empty());
+            if h_blank && p_blank {
+                merged.remove(plain_k);
+            }
+        }
+    }
+
+    let qtype = fetch_str(&merged, &["question_type"], "text_only_question");
+    if qtype == "calculated_question" || qtype == "missing_word_question" {
+        return Err(Fallback("quiz_questions unsupported question_type"));
+    }
+    if !matches!(
+        qtype.as_str(),
+        "multiple_choice_question"
+            | "true_false_question"
+            | "multiple_answers_question"
+            | "short_answer_question"
+            | "essay_question"
+            | "file_upload_question"
+            | "numerical_question"
+            | "matching_question"
+            | "fill_in_multiple_blanks_question"
+            | "multiple_dropdowns_question"
+            | "text_only_question"
+    ) {
+        return Err(Fallback("quiz_questions unknown question_type"));
+    }
+
+    let mut q = Map::new();
+    let qid_val = fetch_any(&merged, &["answer_id", "id"])
+        .cloned()
+        .unwrap_or(Value::Null);
+    q.insert("id".into(), qid_val);
+    q.insert(
+        "regrade_option".into(),
+        merged
+            .get("regrade_option")
+            .cloned()
+            .unwrap_or(Value::Bool(false)),
+    );
+    q.insert(
+        "points_possible".into(),
+        f64_val(ruby_to_f64(merged.get("points_possible"))),
+    );
+    q.insert(
+        "correct_comments".into(),
+        Value::String(fetch_str_enforced(
+            &merged,
+            &["correct_comments"],
+            "",
+            MAX_COMMENT_BYTES,
+        )?),
+    );
+    q.insert(
+        "incorrect_comments".into(),
+        Value::String(fetch_str_enforced(
+            &merged,
+            &["incorrect_comments"],
+            "",
+            MAX_COMMENT_BYTES,
+        )?),
+    );
+    q.insert(
+        "neutral_comments".into(),
+        Value::String(fetch_str_enforced(
+            &merged,
+            &["neutral_comments"],
+            "",
+            MAX_COMMENT_BYTES,
+        )?),
+    );
+    q.insert(
+        "correct_comments_html".into(),
+        Value::String(fetch_sanitized_enforced(
+            &merged,
+            &["correct_comments_html"],
+            "",
+            MAX_COMMENT_BYTES,
+        )?),
+    );
+    q.insert(
+        "incorrect_comments_html".into(),
+        Value::String(fetch_sanitized_enforced(
+            &merged,
+            &["incorrect_comments_html"],
+            "",
+            MAX_COMMENT_BYTES,
+        )?),
+    );
+    q.insert(
+        "neutral_comments_html".into(),
+        Value::String(fetch_sanitized_enforced(
+            &merged,
+            &["neutral_comments_html"],
+            "",
+            MAX_COMMENT_BYTES,
+        )?),
+    );
+
+    q.insert("question_type".into(), Value::String(qtype.clone()));
+    let mut qname = fetch_str(&merged, &["question_name"], "Question");
+    if qname.trim().is_empty() {
+        qname = "Question".to_string();
+    }
+    q.insert("question_name".into(), Value::String(qname.clone()));
+    q.insert("name".into(), Value::String(qname));
+    q.insert(
+        "question_text".into(),
+        Value::String(fetch_sanitized_enforced(
+            &merged,
+            &["question_text"],
+            "Question text",
+            MAX_TEXT_BYTES,
+        )?),
+    );
+    let text_after = fetch_sanitized_enforced(&merged, &["text_after_answers"], "", MAX_TEXT_BYTES)?;
+    q.insert("text_after_answers".into(), Value::String(text_after));
+
+    let raw_answers = extract_answers_list(merged.get("answers"))?;
+    let mut taken_ids: HashSet<i64> = HashSet::new();
+    let mut parsed_answers: Vec<Map<String, Value>> = Vec::with_capacity(raw_answers.len());
+
+    match qtype.as_str() {
+        "multiple_choice_question" => {
+            for ans in &raw_answers {
+                let suggested = fetch_any(ans, &["id", "answer_id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let text = fetch_str_enforced(ans, &["answer_text", "text"], "", MAX_TEXT_BYTES)?;
+                let html = fetch_sanitized_enforced(ans, &["answer_html", "html"], "", MAX_TEXT_BYTES)?;
+                let comments =
+                    fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
+                let comments_html = fetch_sanitized_enforced(
+                    ans,
+                    &["answer_comment_html", "comments_html"],
+                    "",
+                    MAX_TEXT_BYTES,
+                )?;
+                let weight = ruby_to_f64(fetch_any(ans, &["answer_weight", "weight"]));
+
+                let mut m = Map::new();
+                m.insert("id".into(), Value::Number(id.into()));
+                m.insert("text".into(), Value::String(text));
+                m.insert("html".into(), Value::String(html));
+                m.insert("comments".into(), Value::String(comments));
+                m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("weight".into(), f64_val(weight));
+                parsed_answers.push(m);
+            }
+            set_correct_if_none(&mut parsed_answers);
+        }
+        "true_false_question" => {
+            for ans in &raw_answers {
+                let suggested = fetch_any(ans, &["id", "answer_id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let text = fetch_str(ans, &["answer_text", "text"], "");
+                let comments =
+                    fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
+                let comments_html = fetch_sanitized_enforced(
+                    ans,
+                    &["answer_comment_html", "comments_html"],
+                    "",
+                    MAX_TEXT_BYTES,
+                )?;
+                let weight = ruby_to_i64(fetch_any(ans, &["answer_weight", "weight"]));
+
+                let mut m = Map::new();
+                m.insert("id".into(), Value::Number(id.into()));
+                m.insert("text".into(), Value::String(text));
+                m.insert("comments".into(), Value::String(comments));
+                m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("weight".into(), Value::Number(weight.into()));
+                parsed_answers.push(m);
+            }
+        }
+        "multiple_answers_question" => {
+            for ans in &raw_answers {
+                let suggested = fetch_any(ans, &["id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let text = fetch_str_enforced(ans, &["answer_text", "text"], "", MAX_TEXT_BYTES)?;
+                let comments =
+                    fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
+                let comments_html = fetch_sanitized_enforced(
+                    ans,
+                    &["answer_comment_html", "comments_html"],
+                    "",
+                    MAX_TEXT_BYTES,
+                )?;
+                let weight = ruby_to_f64(fetch_any(ans, &["answer_weight", "weight"]));
+
+                let mut m = Map::new();
+                m.insert("id".into(), Value::Number(id.into()));
+                m.insert("text".into(), Value::String(text));
+                m.insert("comments".into(), Value::String(comments));
+                m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("weight".into(), f64_val(weight));
+                let raw_html = fetch_str(ans, &["answer_html"], "");
+                if !raw_html.trim().is_empty() {
+                    if !is_safe_question_html(&raw_html) {
+                        return Err(Fallback("quiz_questions multiple_answers html sanitize"));
+                    }
+                    m.insert("html".into(), Value::String(raw_html));
+                }
+                parsed_answers.push(m);
+            }
+            set_correct_if_none(&mut parsed_answers);
+        }
+        "short_answer_question" => {
+            for ans in &raw_answers {
+                let text = fetch_str_enforced(ans, &["answer_text", "text"], "", MAX_TEXT_BYTES)?;
+                // `validate_blank_questions` rejects answers with empty `text`
+                if text.is_empty() {
+                    continue;
+                }
+                let suggested = fetch_any(ans, &["id", "answer_id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let comments =
+                    fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
+                let comments_html = fetch_sanitized_enforced(
+                    ans,
+                    &["answer_comment_html", "comments_html"],
+                    "",
+                    MAX_TEXT_BYTES,
+                )?;
+                let mut m = Map::new();
+                m.insert("id".into(), Value::Number(id.into()));
+                m.insert("text".into(), Value::String(text));
+                m.insert("comments".into(), Value::String(comments));
+                m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("weight".into(), Value::Number(100.into()));
+                parsed_answers.push(m);
+            }
+        }
+        "fill_in_multiple_blanks_question" => {
+            for ans in &raw_answers {
+                let text = fetch_str_enforced(ans, &["answer_text", "text"], "", MAX_TEXT_BYTES)?;
+                // `validate_blank_questions` rejects answers with empty `text`
+                if text.is_empty() {
+                    continue;
+                }
+                let suggested = fetch_any(ans, &["id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let comments =
+                    fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
+                let comments_html = fetch_sanitized_enforced(
+                    ans,
+                    &["answer_comment_html", "comments_html"],
+                    "",
+                    MAX_TEXT_BYTES,
+                )?;
+                let weight = ruby_to_f64(fetch_any(ans, &["answer_weight", "weight"]));
+                let blank_id = fetch_str_enforced(ans, &["blank_id"], "", MAX_TEXT_BYTES)?;
+
+                let mut m = Map::new();
+                m.insert("id".into(), Value::Number(id.into()));
+                m.insert("text".into(), Value::String(text));
+                m.insert("comments".into(), Value::String(comments));
+                m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("weight".into(), f64_val(weight));
+                m.insert("blank_id".into(), Value::String(blank_id));
+                parsed_answers.push(m);
+            }
+        }
+        "multiple_dropdowns_question" => {
+            let mut var_has_correct: Vec<(String, bool)> = Vec::new();
+            for ans in &raw_answers {
+                let suggested = fetch_any(ans, &["id", "answer_id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let text = fetch_str_enforced(ans, &["answer_text", "text"], "", MAX_TEXT_BYTES)?;
+                let comments =
+                    fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
+                let comments_html = fetch_sanitized_enforced(
+                    ans,
+                    &["answer_comment_html", "comments_html"],
+                    "",
+                    MAX_TEXT_BYTES,
+                )?;
+                let weight = ruby_to_f64(fetch_any(ans, &["answer_weight", "weight"]));
+                let blank_id = fetch_str_enforced(ans, &["blank_id"], "", MAX_TEXT_BYTES)?;
+
+                let is_corr = (weight as i64) == 100;
+                if let Some(entry) = var_has_correct.iter_mut().find(|(b, _)| b == &blank_id) {
+                    if is_corr {
+                        entry.1 = true;
+                    }
+                } else {
+                    var_has_correct.push((blank_id.clone(), is_corr));
+                }
+
+                let mut m = Map::new();
+                m.insert("id".into(), Value::Number(id.into()));
+                m.insert("text".into(), Value::String(text));
+                m.insert("comments".into(), Value::String(comments));
+                m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("weight".into(), f64_val(weight));
+                m.insert("blank_id".into(), Value::String(blank_id));
+                parsed_answers.push(m);
+            }
+            for (var, found) in var_has_correct {
+                if !found {
+                    if let Some(a) = parsed_answers
+                        .iter_mut()
+                        .find(|a| a.get("blank_id").and_then(Value::as_str) == Some(var.as_str()))
+                    {
+                        a.insert("weight".into(), Value::Number(100.into()));
+                    }
+                }
+            }
+        }
+        "numerical_question" => {
+            for ans in &raw_answers {
+                let suggested = fetch_any(ans, &["id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let text = fetch_str_enforced(ans, &["answer_text", "text"], "", MAX_TEXT_BYTES)?;
+                let comments =
+                    fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
+                let comments_html = fetch_sanitized_enforced(
+                    ans,
+                    &["answer_comment_html", "comments_html"],
+                    "",
+                    MAX_TEXT_BYTES,
+                )?;
+                let num_type = fetch_str(ans, &["numerical_answer_type"], "");
+
+                let mut m = Map::new();
+                m.insert("id".into(), Value::Number(id.into()));
+                m.insert("text".into(), Value::String(text));
+                m.insert("comments".into(), Value::String(comments));
+                m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("weight".into(), Value::Number(100.into()));
+                match num_type.as_str() {
+                    "exact_answer" => {
+                        m.insert(
+                            "numerical_answer_type".into(),
+                            Value::String("exact_answer".into()),
+                        );
+                        m.insert(
+                            "exact".into(),
+                            f64_val(ruby_to_f64(fetch_any(ans, &["answer_exact", "exact"]))),
+                        );
+                        m.insert(
+                            "margin".into(),
+                            f64_val(ruby_to_f64(fetch_any(
+                                ans,
+                                &["answer_error_margin", "margin"],
+                            ))),
+                        );
+                    }
+                    "precision_answer" => {
+                        m.insert(
+                            "numerical_answer_type".into(),
+                            Value::String("precision_answer".into()),
+                        );
+                        m.insert(
+                            "approximate".into(),
+                            f64_val(ruby_to_f64(fetch_any(
+                                ans,
+                                &["answer_approximate", "approximate"],
+                            ))),
+                        );
+                        m.insert(
+                            "precision".into(),
+                            Value::Number(
+                                ruby_to_i64(fetch_any(ans, &["answer_precision", "precision"]))
+                                    .into(),
+                            ),
+                        );
+                    }
+                    _ => {
+                        m.insert(
+                            "numerical_answer_type".into(),
+                            Value::String("range_answer".into()),
+                        );
+                        m.insert(
+                            "start".into(),
+                            f64_val(ruby_to_f64(fetch_any(
+                                ans,
+                                &["answer_range_start", "start"],
+                            ))),
+                        );
+                        m.insert(
+                            "end".into(),
+                            f64_val(ruby_to_f64(fetch_any(ans, &["answer_range_end", "end"]))),
+                        );
+                    }
+                }
+                parsed_answers.push(m);
+            }
+        }
+        "matching_question" => {
+            let incorrect_matches =
+                fetch_str(&merged, &["matching_answer_incorrect_matches"], "");
+            q.insert(
+                "matching_answer_incorrect_matches".into(),
+                Value::String(incorrect_matches.clone()),
+            );
+            let mut match_ids: HashMap<String, i64> = HashMap::new();
+            let mut taken_match_ids: HashSet<i64> = HashSet::new();
+            let mut matches: Vec<Value> = Vec::new();
+            let mut seen_match_texts: HashSet<String> = HashSet::new();
+
+            for ans in &raw_answers {
+                let suggested = fetch_any(ans, &["id"]).map(|v| ruby_to_i64(Some(v)));
+                let id = assign_unique_id(suggested, &mut taken_ids);
+                let left =
+                    fetch_str_enforced(ans, &["answer_match_left", "left"], "", MAX_TEXT_BYTES)?;
+                let right =
+                    fetch_str_enforced(ans, &["answer_match_right", "right"], "", MAX_TEXT_BYTES)?;
+                let comments =
+                    fetch_str_enforced(ans, &["answer_comment", "comments"], "", MAX_TEXT_BYTES)?;
+                let comments_html = fetch_sanitized_enforced(
+                    ans,
+                    &["answer_comment_html", "comments_html"],
+                    "",
+                    MAX_TEXT_BYTES,
+                )?;
+                let suggested_mid = fetch_any(ans, &["match_id"]).map(|v| ruby_to_i64(Some(v)));
+                let mid = if let Some(&existing_mid) = match_ids.get(&right) {
+                    existing_mid
+                } else {
+                    let generated = assign_unique_id(suggested_mid, &mut taken_match_ids);
+                    match_ids.insert(right.clone(), generated);
+                    generated
+                };
+                if seen_match_texts.insert(right.clone()) {
+                    matches.push(json!({ "text": right, "match_id": mid }));
+                }
+
+                let mut m = Map::new();
+                m.insert("id".into(), Value::Number(id.into()));
+                m.insert("text".into(), Value::String(left.clone()));
+                m.insert("left".into(), Value::String(left));
+                m.insert("right".into(), Value::String(right));
+                m.insert("comments".into(), Value::String(comments));
+                m.insert("comments_html".into(), Value::String(comments_html));
+                m.insert("match_id".into(), Value::Number(mid.into()));
+                parsed_answers.push(m);
+            }
+            for line in incorrect_matches.split('\n') {
+                if line.is_empty() && incorrect_matches.is_empty() {
+                    continue;
+                }
+                let truncated: String = line.chars().take(256).collect();
+                if !truncated.is_empty() && seen_match_texts.insert(truncated.clone()) {
+                    let mid = assign_unique_id(None, &mut taken_match_ids);
+                    matches.push(json!({ "text": truncated, "match_id": mid }));
+                }
+            }
+            q.insert("matches".into(), Value::Array(matches));
+        }
+        "essay_question" => {
+            let (comment, comments_html) = if let Some(first) = raw_answers.first() {
+                (
+                    fetch_str_enforced(
+                        first,
+                        &["answer_comments", "comments"],
+                        "",
+                        MAX_COMMENT_BYTES,
+                    )?,
+                    fetch_sanitized_enforced(
+                        first,
+                        &["answer_comment_html", "comments_html"],
+                        "",
+                        MAX_COMMENT_BYTES,
+                    )?,
+                )
+            } else {
+                (String::new(), String::new())
+            };
+            q.insert("comments".into(), Value::String(comment));
+            q.insert("comments_html".into(), Value::String(comments_html));
+            parsed_answers = raw_answers;
+        }
+        "file_upload_question" => {
+            parsed_answers = raw_answers;
+        }
+        "text_only_question" => {
+            q.insert("points_possible".into(), Value::Number(0.into()));
+            parsed_answers = raw_answers;
+        }
+        _ => return Err(Fallback("quiz_questions unsupported question_type")),
+    }
+
+    q.insert(
+        "answers".into(),
+        Value::Array(parsed_answers.into_iter().map(Value::Object).collect()),
+    );
+    q.insert(
+        "assessment_question_id".into(),
+        assessment_question_id
+            .map(|id| Value::Number(id.into()))
+            .unwrap_or(Value::Null),
+    );
+    Ok(q)
+}
+
+fn serialize_assessment_question_json(
+    aq: &AssessmentQuestionRow,
+    qdata: &Map<String, Value>,
+    ctx_type: &str,
+    ctx_id: i64,
+) -> Value {
+    json!({
+        "assessment_question_bank_id": aq.assessment_question_bank_id,
+        "context_id": aq.context_id.unwrap_or(ctx_id),
+        "context_type": aq.context_type.as_deref().unwrap_or(ctx_type),
+        "created_at": fmt_time(aq.created_at),
+        "deleted_at": fmt_time(aq.deleted_at),
+        "id": aq.id,
+        "migration_id": aq.migration_id,
+        "name": aq.name,
+        "position": aq.position,
+        "question_data": Value::Object(qdata.clone()),
+        "root_account_id": aq.root_account_id,
+        "updated_at": fmt_time(aq.updated_at),
+        "workflow_state": aq.workflow_state,
+    })
+}
+
+async fn render_created_or_updated_question(
+    call: &Call,
+    qq: &QuizQuestionRow,
+    aq: Option<&AssessmentQuestionRow>,
+    aq_qdata: Option<&Map<String, Value>>,
+    ctx_type: &str,
+    ctx_id: i64,
+) -> Result<Response, Fallback> {
+    let include_bank_id =
+        site_admin_feature_enabled(call, "ams_add_question_bank_to_quiz_question").await?;
+    let bank_id = aq.and_then(|a| a.assessment_question_bank_id);
+    let mut val = serialize_question_json(qq, None, false, include_bank_id, bank_id, true)?;
+    if let Value::Object(ref mut m) = val {
+        let aq_json = match (aq, aq_qdata) {
+            (Some(a), Some(qd)) => serialize_assessment_question_json(a, qd, ctx_type, ctx_id),
+            _ => Value::Null,
+        };
+        m.insert("assessment_question".into(), aq_json);
+    }
+    Ok(call.json(val))
+}
+
+// ============================================================================
+// POST /questions (`create`)
+// ============================================================================
+
+async fn questions_create_action(
+    call: Call,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let now = call.ctx.clock.now_naive();
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, now).await?;
+
+    if !rights.update {
+        return Ok(unauthorized(&call));
+    }
+    if call.params.get("existing_questions").is_some() {
+        return Err(Fallback("quiz_questions create existing_questions"));
+    }
+    if qdb::course_has_master_course(pool, course.id).await? {
+        return Err(Fallback("quiz_questions create master course"));
+    }
+
+    let incoming: Map<String, Value> = match call.params.value("question") {
+        None | Some(Param::Null) => Map::new(),
+        Some(Param::Hash(h)) => {
+            let mut m = Map::new();
+            for (k, v) in h {
+                m.insert(k.clone(), param_to_json(v));
+            }
+            m
+        }
+        _ => return Err(Fallback("quiz_questions create non-hash question param")),
+    };
+
+    let quiz_group_id = match incoming.get("quiz_group_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.trim().is_empty() => None,
+        Some(v) => {
+            let gid = ruby_to_i64(Some(v));
+            if qdb::find_quiz_group(pool, quiz.id, gid).await?.is_none() {
+                return Ok(call.error(ApiError::NotFound));
+            }
+            Some(gid)
+        }
+    };
+
+    let explicit_pos = incoming
+        .get("position")
+        .filter(|v| !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty()))
+        .map(|v| ruby_to_i64(Some(v)) as i32);
+
+    let mut qdata = build_question_data(&incoming, None, None)?;
+    let now = call.ctx.clock.now_naive();
+    let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
+
+    let position = match explicit_pos {
+        Some(p) => p,
+        None => match quiz_group_id {
+            Some(gid) => qdb::max_question_position_in_group(pool, gid).await? + 1,
+            None => qdb::root_entries_max_position(pool, quiz.id).await? + 1,
+        },
+    };
+
+    let is_text_only = qdata.get("question_type").and_then(Value::as_str)
+        == Some("text_only_question");
+
+    let aq_row = if is_text_only {
+        None
+    } else {
+        let bank_id = qdb::find_or_create_unfiled_bank(
+            pool,
+            "Course",
+            course.id,
+            root_account_id,
+            now,
+        )
+        .await?;
+        let aq_name = qdata
+            .get("question_name")
+            .and_then(Value::as_str)
+            .unwrap_or("Question");
+        let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
+        let aq = qdb::insert_assessment_question(
+            pool,
+            bank_id,
+            "Course",
+            course.id,
+            aq_name,
+            &aq_yaml,
+            root_account_id,
+            now,
+        )
+        .await?;
+        qdata.insert("assessment_question_id".into(), Value::Number(aq.id.into()));
+        Some(aq)
+    };
+
+    let qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
+    let qq = qdb::insert_quiz_question(
+        pool,
+        quiz.id,
+        quiz_group_id,
+        aq_row.as_ref().map(|a| a.id),
+        aq_row.as_ref().map(|_| 0),
+        position,
+        &qq_yaml,
+        root_account_id,
+        now,
+    )
+    .await?;
+
+    qdb::mark_quiz_edited(pool, quiz.id, now).await?;
+    if quiz.workflow_state == "created" {
+        qdb::mark_quiz_did_edit(pool, quiz.id, now).await?;
+    }
+
+    render_created_or_updated_question(
+        &call,
+        &qq,
+        aq_row.as_ref(),
+        Some(&qdata),
+        "Course",
+        course.id,
+    )
+    .await
+}
+
+// ============================================================================
+// PUT /questions/{id} (`update`)
+// ============================================================================
+
+async fn questions_update_action(
+    call: Call,
+    raw_course_id: String,
+    raw_quiz_id: String,
+    raw_question_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(resp) = require_user(&call)? {
+        return Ok(resp);
+    }
+    english(&call, lang.as_deref()).await?;
+    let course = match find_course(&call, &raw_course_id).await? {
+        Ok(c) => c,
+        Err(resp) => return Ok(resp),
+    };
+    english_context(&call, &course).await?;
+
+    let Some(quiz_id) = parse_id(&raw_quiz_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(question_id) = parse_id(&raw_question_id)? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(quiz) = qdb::find_course_quiz(pool, course.id, quiz_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mut perm = load_course_perm(&call, course.id, &[]).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, me).await?;
+    load_observer_context(pool, course.id, me, &mut cp).await?;
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let now = call.ctx.clock.now_naive();
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, me, true, has_gp, now).await?;
+
+    if !rights.update {
+        return Ok(unauthorized(&call));
+    }
+    if qdb::course_has_master_course(pool, course.id).await? {
+        return Err(Fallback("quiz_questions update master course"));
+    }
+
+    let Some(existing) = qdb::find_active_quiz_question(pool, quiz.id, question_id).await? else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if existing.workflow_state.as_deref() == Some("generated") {
+        return Err(Fallback("quiz_questions update generated question"));
+    }
+
+    let Some(Param::Hash(h)) = call.params.value("question") else {
+        return Err(Fallback("quiz_questions update missing question hash"));
+    };
+    let mut incoming = Map::new();
+    for (k, v) in h {
+        incoming.insert(k.clone(), param_to_json(v));
+    }
+
+    let mut new_group_id = existing.quiz_group_id;
+    let mut new_position = existing.position.unwrap_or(1);
+    if let Some(v) = incoming.get("quiz_group_id") {
+        if !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty()) {
+            let gid = ruby_to_i64(Some(v));
+            if qdb::find_quiz_group(pool, quiz.id, gid).await?.is_none() {
+                return Ok(call.error(ApiError::NotFound));
+            }
+            if Some(gid) != existing.quiz_group_id {
+                new_group_id = Some(gid);
+                new_position = qdb::count_active_questions_in_group(pool, gid).await? as i32;
+            }
+        }
+    }
+    if let Some(v) = incoming.get("position") {
+        if !v.is_null() && !matches!(v, Value::String(s) if s.trim().is_empty()) {
+            new_position = ruby_to_i64(Some(v)) as i32;
+        }
+    }
+
+    let existing_aq = match existing.assessment_question_id {
+        Some(aid) => qdb::find_assessment_question(pool, aid).await?,
+        None => None,
+    };
+    let prev_qdata_val = match &existing_aq {
+        Some(aq) => decode_yaml_json(aq.question_data.as_deref())?,
+        None => decode_yaml_json(existing.question_data.as_deref())?,
+    };
+    let prev_qdata_map = prev_qdata_val.as_ref().and_then(Value::as_object);
+
+    let mut qdata = build_question_data(
+        &incoming,
+        prev_qdata_map,
+        existing_aq.as_ref().map(|a| a.id),
+    )?;
+    let now = call.ctx.clock.now_naive();
+    let root_account_id = quiz.root_account_id.unwrap_or(course.root_account_id);
+    let is_text_only = qdata.get("question_type").and_then(Value::as_str)
+        == Some("text_only_question");
+
+    // Update or create linked AssessmentQuestion when editable
+    let aq_row = if is_text_only {
+        existing_aq
+    } else if let Some(aq) = existing_aq {
+        let bank_title = match aq.assessment_question_bank_id {
+            Some(bid) => qdb::find_assessment_question_bank_title(pool, bid).await?,
+            None => None,
+        };
+        let qq_count = qdb::count_quiz_questions_for_aq(pool, aq.id).await?;
+        let created_out_of_window = match (aq.created_at, existing.created_at) {
+            (Some(aq_c), Some(qq_c)) => {
+                aq_c < qq_c + chrono::TimeDelta::minutes(5)
+                    && aq_c > qq_c + chrono::TimeDelta::seconds(30)
+            }
+            _ => false,
+        };
+        let editable = aq.workflow_state.as_deref() != Some("independently_edited")
+            && !created_out_of_window
+            && bank_title.as_deref().is_none_or(|t| t == "Unfiled Questions")
+            && qq_count <= 1;
+        if editable {
+            let aq_name = aq.name.as_deref().unwrap_or("Question");
+            let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
+            Some(qdb::update_assessment_question(pool, aq.id, aq_name, &aq_yaml, now).await?)
+        } else {
+            Some(aq)
+        }
+    } else {
+        let bank_id = qdb::find_or_create_unfiled_bank(
+            pool,
+            "Course",
+            course.id,
+            root_account_id,
+            now,
+        )
+        .await?;
+        let aq_name = qdata
+            .get("question_name")
+            .and_then(Value::as_str)
+            .unwrap_or("Question");
+        let aq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
+        let aq = qdb::insert_assessment_question(
+            pool,
+            bank_id,
+            "Course",
+            course.id,
+            aq_name,
+            &aq_yaml,
+            root_account_id,
+            now,
+        )
+        .await?;
+        qdata.insert("assessment_question_id".into(), Value::Number(aq.id.into()));
+        Some(aq)
+    };
+
+    let qq_yaml = yaml::encode(&json_to_yaml(&Value::Object(qdata.clone())));
+    let updated_qq = qdb::update_quiz_question(
+        pool,
+        existing.id,
+        new_group_id,
+        aq_row.as_ref().map(|a| a.id),
+        existing.assessment_question_version.or(Some(0)),
+        new_position,
+        &qq_yaml,
+        now,
+    )
+    .await?;
+
+    qdb::mark_quiz_edited(pool, quiz.id, now).await?;
+    if quiz.workflow_state == "created" {
+        qdb::mark_quiz_did_edit(pool, quiz.id, now).await?;
+    }
+
+    let aq_qdata_for_json = if let Some(ref aq) = aq_row {
+        decode_yaml_json(aq.question_data.as_deref())?
+            .and_then(|v| v.as_object().cloned())
+    } else {
+        None
+    };
+
+    render_created_or_updated_question(
+        &call,
+        &updated_qq,
+        aq_row.as_ref(),
+        aq_qdata_for_json.as_ref(),
+        "Course",
+        course.id,
+    )
+    .await
+}

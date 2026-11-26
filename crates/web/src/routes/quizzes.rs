@@ -11,6 +11,7 @@ mod groups_questions_api;
 mod history_page;
 mod index_page;
 mod overrides_api;
+mod questions_crud;
 pub mod quizzes_api;
 mod show_page;
 mod stats_reports_api;
@@ -130,22 +131,36 @@ pub fn routes() -> Router<AppState> {
             ),
         )
         .route(
+            "/courses/{course_id}/quizzes/{quiz_id}/questions",
+            ported(post(questions_crud::web_questions_create)),
+        )
+        .route(
             "/courses/{course_id}/quizzes/{quiz_id}/questions/{id}",
-            ported(get(groups_questions_api::web_questions_show)),
+            ported(
+                get(groups_questions_api::web_questions_show)
+                    .put(questions_crud::web_questions_update)
+                    .post(questions_crud::web_questions_post_item)
+                    .delete(groups_questions_api::questions_destroy),
+            ),
         )
         // Quiz Questions
         .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/questions",
-            ported(get(groups_questions_api::questions_index)),
+            ported(
+                get(groups_questions_api::questions_index).post(questions_crud::questions_create),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/questions.json",
-            ported(get(groups_questions_api::questions_index)),
+            ported(
+                get(groups_questions_api::questions_index).post(questions_crud::questions_create),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/quizzes/{quiz_id}/questions/{id}",
             ported(
                 get(groups_questions_api::questions_show)
+                    .put(questions_crud::questions_update)
                     .delete(groups_questions_api::questions_destroy),
             ),
         )

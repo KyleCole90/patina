@@ -976,7 +976,7 @@ async fn questions_show_action(
     Ok(call.json(v))
 }
 
-async fn questions_destroy_action(
+pub(super) async fn questions_destroy_action(
     call: Call,
     raw_course_id: String,
     raw_quiz_id: String,

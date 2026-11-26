@@ -3046,3 +3046,264 @@ pub async fn submission_needs_mark_read(
     .await?;
     Ok(has_other_comment.0)
 }
+
+// ============================================================================
+// Quiz Questions CRUD & AssessmentQuestion helpers
+// ============================================================================
+
+/// Row from `public.assessment_questions`.
+#[derive(Debug, Clone, FromRow)]
+pub struct AssessmentQuestionRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub question_data: Option<String>,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub workflow_state: Option<String>,
+    pub created_at: Option<NaiveDateTime>,
+    pub updated_at: Option<NaiveDateTime>,
+    pub assessment_question_bank_id: Option<i64>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub migration_id: Option<String>,
+    pub position: Option<i32>,
+    pub root_account_id: Option<i64>,
+}
+
+const AQ_COLS: &str = "\
+    id, name, question_data, context_id, context_type, workflow_state, \
+    created_at, updated_at, assessment_question_bank_id, deleted_at, \
+    migration_id, position, root_account_id";
+
+pub async fn max_question_position_in_group(
+    pool: &PgPool,
+    quiz_group_id: i64,
+) -> Result<i32, sqlx::Error> {
+    let m: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.quiz_questions \
+         WHERE quiz_group_id = $1 AND (workflow_state = 'active' OR workflow_state IS NULL)",
+    )
+    .bind(quiz_group_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(m.unwrap_or(0))
+}
+
+pub async fn find_or_create_unfiled_bank(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.assessment_question_banks \
+         WHERE context_type = $1 AND context_id = $2 \
+           AND title = 'Unfiled Questions' AND workflow_state = 'active' \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+    sqlx::query_scalar(
+        "INSERT INTO public.assessment_question_banks \
+           (context_type, context_id, title, workflow_state, created_at, updated_at, root_account_id) \
+         VALUES ($1, $2, 'Unfiled Questions', 'active', $3, $3, $4) \
+         RETURNING id",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .bind(now)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_assessment_question(
+    pool: &PgPool,
+    bank_id: i64,
+    _context_type: &str,
+    _context_id: i64,
+    name: &str,
+    question_data: &str,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<AssessmentQuestionRow, sqlx::Error> {
+    let max_pos: Option<i32> = sqlx::query_scalar(
+        "SELECT MAX(position) FROM public.assessment_questions WHERE assessment_question_bank_id = $1",
+    )
+    .bind(bank_id)
+    .fetch_one(pool)
+    .await?;
+    let next_pos = max_pos.unwrap_or(0) + 1;
+    let sql = format!(
+        "INSERT INTO public.assessment_questions \
+           (assessment_question_bank_id, name, question_data, workflow_state, position, \
+            root_account_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'active', $4, $5, $6, $6) \
+         RETURNING {AQ_COLS}"
+    );
+    let row: AssessmentQuestionRow = sqlx::query_as(&sql)
+        .bind(bank_id)
+        .bind(name)
+        .bind(question_data)
+        .bind(next_pos)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await?;
+    let _ = sqlx::query(
+        "UPDATE public.assessment_question_banks SET updated_at = $2 WHERE id = $1",
+    )
+    .bind(bank_id)
+    .bind(now)
+    .execute(pool)
+    .await;
+    Ok(row)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_quiz_question(
+    pool: &PgPool,
+    quiz_id: i64,
+    quiz_group_id: Option<i64>,
+    assessment_question_id: Option<i64>,
+    assessment_question_version: Option<i32>,
+    position: i32,
+    question_data: &str,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<QuizQuestionRow, sqlx::Error> {
+    let sql = format!(
+        "INSERT INTO public.quiz_questions \
+           (quiz_id, quiz_group_id, assessment_question_id, assessment_question_version, \
+            position, question_data, workflow_state, root_account_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, 'active', $7, $8, $8) \
+         RETURNING {QUESTION_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(quiz_id)
+        .bind(quiz_group_id)
+        .bind(assessment_question_id)
+        .bind(assessment_question_version)
+        .bind(position)
+        .bind(question_data)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn mark_quiz_did_edit(
+    pool: &PgPool,
+    quiz_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.quizzes SET workflow_state = 'edited', updated_at = $2 \
+         WHERE id = $1 AND workflow_state = 'created'",
+    )
+    .bind(quiz_id)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn find_assessment_question(
+    pool: &PgPool,
+    id: i64,
+) -> Result<Option<AssessmentQuestionRow>, sqlx::Error> {
+    let sql = format!("SELECT {AQ_COLS} FROM public.assessment_questions WHERE id = $1");
+    sqlx::query_as(&sql).bind(id).fetch_optional(pool).await
+}
+
+pub async fn find_assessment_question_bank_title(
+    pool: &PgPool,
+    bank_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT title FROM public.assessment_question_banks WHERE id = $1",
+    )
+    .bind(bank_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(t,)| t))
+}
+
+pub async fn count_quiz_questions_for_aq(
+    pool: &PgPool,
+    aq_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.quiz_questions WHERE assessment_question_id = $1",
+    )
+    .bind(aq_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn update_assessment_question(
+    pool: &PgPool,
+    id: i64,
+    name: &str,
+    question_data: &str,
+    now: NaiveDateTime,
+) -> Result<AssessmentQuestionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.assessment_questions \
+         SET name = $2, question_data = $3, updated_at = $4 \
+         WHERE id = $1 RETURNING {AQ_COLS}"
+    );
+    let row: AssessmentQuestionRow = sqlx::query_as(&sql)
+        .bind(id)
+        .bind(name)
+        .bind(question_data)
+        .bind(now)
+        .fetch_one(pool)
+        .await?;
+    if let Some(bid) = row.assessment_question_bank_id {
+        let _ = sqlx::query(
+            "UPDATE public.assessment_question_banks SET updated_at = $2 WHERE id = $1",
+        )
+        .bind(bid)
+        .bind(now)
+        .execute(pool)
+        .await;
+    }
+    Ok(row)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_quiz_question(
+    pool: &PgPool,
+    id: i64,
+    quiz_group_id: Option<i64>,
+    assessment_question_id: Option<i64>,
+    assessment_question_version: Option<i32>,
+    position: i32,
+    question_data: &str,
+    now: NaiveDateTime,
+) -> Result<QuizQuestionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.quiz_questions \
+         SET quiz_group_id = $2, assessment_question_id = $3, \
+             assessment_question_version = $4, position = $5, \
+             question_data = $6, updated_at = $7 \
+         WHERE id = $1 RETURNING {QUESTION_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(id)
+        .bind(quiz_group_id)
+        .bind(assessment_question_id)
+        .bind(assessment_question_version)
+        .bind(position)
+        .bind(question_data)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
