@@ -17,7 +17,7 @@ while IFS= read -r line; do
 done < rust/config/test-mode.env
 
 docker exec canvas-lms-redis-1 redis-cli -n $((SLOT + 1)) FLUSHDB >/dev/null
-docker exec "${ENV_ARGS[@]}" -e RAILS_ENV=test -e DISABLE_SPRING=1 -e PARALLEL_INDEX=$((SLOT + 1)) -e CANVAS_DATABASE_TEST="$DB" "$WEB" \
+docker exec "${ENV_ARGS[@]}" -e RAILS_ENV=test -e DISABLE_SPRING=1 -e PARALLEL_INDEX=$((SLOT + 1)) -e CANVAS_DATABASE_TEST="$DB" -e CREATION="${CREATION:-}" "$WEB" \
   bash -c "cd /usr/src/app && bin/rails runner rust/scripts/page-k5/setup.rb" >"tmp/w8-page-k5/setup-$SLOT.log" 2>&1 || { cat "tmp/w8-page-k5/setup-$SLOT.log" >&2; exit 1; }
 grep '^{' "tmp/w8-page-k5/setup-$SLOT.log" >"$SETUP"
 

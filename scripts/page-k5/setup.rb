@@ -88,7 +88,20 @@ k5c.enroll_student(User.find(extpref[:id]), enrollment_state: "active")
 k5c2.enroll_student(User.find(extpref[:id]), enrollment_state: "active")
 User.find(extpref[:id]).set_preference(:selected_calendar_contexts, ["course_#{k5c2.id}", "course_#{k5c.id}"])
 
+pteacher = mk_user(root, "Plain Teacher")
+plain.enroll_teacher(User.find(pteacher[:id]), enrollment_state: "active")
+# CREATION=anywhere|restricted: course creation settings on the root (wave 9)
+if %w[anywhere restricted].include?(ENV["CREATION"])
+  root.settings[:teachers_can_create_courses] = true
+  root.settings[:students_can_create_courses] = true
+  if ENV["CREATION"] == "restricted"
+    root.settings[:teachers_can_create_courses_anywhere] = false
+    root.settings[:students_can_create_courses_anywhere] = false
+  end
+  root.save!
+end
+
 puts JSON.generate({
-  users: { kstudent:, kteacher:, disabled:, classic:, gradeshidden:, done:, outsider:, newbie:, extpref: },
+  users: { kstudent:, kteacher:, disabled:, classic:, gradeshidden:, done:, outsider:, newbie:, extpref:, pteacher: },
   courses: { k5: k5c.id, plain: plain.id },
 })
