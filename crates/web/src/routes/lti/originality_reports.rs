@@ -9,12 +9,12 @@ use axum::extract::{Path, Request, State};
 use axum::http::StatusCode;
 use axum::response::Response;
 use canvas_core::id::{GlobalId, IDS_PER_SHARD};
-use canvas_core::yaml;
+use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::lti_rows::{
     self as db, AssignmentLookupRow, LtiLinkRow, OriginalityReportRow, SubmissionLookupRow,
     ToolProxyRow, UpsertOriginalityReport,
 };
-use chrono::NaiveDateTime;
+use chrono::{Duration, NaiveDate, NaiveDateTime, NaiveTime};
 use serde_json::{Map, Value, json};
 
 use super::crypto::random_uuid_v4;
@@ -242,9 +242,9 @@ async fn load_report_context(
             else {
                 return Ok(Err(call.error(ApiError::NotFound)));
             };
-            version_submitted_at = Some(ts);
+            version_submitted_at = ts;
             report =
-                db::find_originality_report_by_submission_time(&call.pool, submission.id, Some(ts))
+                db::find_originality_report_by_submission_time(&call.pool, submission.id, ts)
                     .await?;
         } else {
             report =
@@ -340,33 +340,64 @@ async fn attachment_in_history(
     Ok(false)
 }
 
+fn yaml_map_get<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
+    entries.iter().find_map(|(k, v)| match k {
+        Yaml::Str(s) | Yaml::Symbol(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+fn yaml_to_naive_utc(v: &Yaml) -> Option<NaiveDateTime> {
+    match v {
+        Yaml::Time(t) | Yaml::DateTime(t) => {
+            let d = NaiveDate::from_ymd_opt(t.year, t.month as u32, t.day as u32)?;
+            let tm = NaiveTime::from_hms_nano_opt(t.hour as u32, t.min as u32, t.sec as u32, t.nsec)?;
+            let ndt = NaiveDateTime::new(d, tm);
+            if t.utc {
+                Some(ndt)
+            } else {
+                Some(ndt - Duration::seconds(t.utc_offset as i64))
+            }
+        }
+        Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
+            yaml_map_get(ivars, "utc").and_then(yaml_to_naive_utc)
+        }
+        Yaml::Str(s) => chrono::DateTime::parse_from_rfc3339(s)
+            .map(|dt| dt.naive_utc())
+            .ok()
+            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.fZ").ok())
+            .or_else(|| NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f").ok()),
+        _ => None,
+    }
+}
+
 async fn find_submission_version_time(
     pool: &canvas_db::PgPool,
     submission_id: i64,
     attempt: &str,
-) -> Result<Option<NaiveDateTime>, Fallback> {
+) -> Result<Option<Option<NaiveDateTime>>, Fallback> {
     let yamls = db::submission_versions_yaml(pool, submission_id).await?;
     for y in yamls {
-        if let Ok(v) = yaml::decode(&y) {
-            if let Value::Object(m) = yaml_to_json(&v) {
-                let att = match m.get("attempt") {
-                    Some(Value::Number(n)) => Some(n.to_string()),
-                    Some(Value::String(s)) => Some(s.clone()),
-                    _ => None,
-                };
-                if att.as_deref() == Some(attempt) {
-                    if let Some(s) = m.get("submitted_at").and_then(Value::as_str) {
-                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
-                            return Ok(Some(dt.naive_utc()));
-                        }
-                        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%SZ") {
-                            return Ok(Some(ndt));
-                        }
-                    }
-                    // Version exists even if submitted_at is null -> fall back to be safe
-                    return Err(Fallback("originality_report version without submitted_at"));
-                }
-            }
+        let Ok(v) = yaml::decode(&y) else {
+            continue;
+        };
+        let entries = match &v {
+            Yaml::Hash(e) | Yaml::HashWithIndifferentAccess(e) => e,
+            _ => continue,
+        };
+        let att_matches = match yaml_map_get(entries, "attempt") {
+            Some(Yaml::Int(n)) => n.to_string() == attempt,
+            Some(Yaml::Str(s)) => s == attempt,
+            _ => false,
+        };
+        if att_matches {
+            return match yaml_map_get(entries, "submitted_at") {
+                None | Some(Yaml::Nil) => Ok(Some(None)),
+                Some(val) => match yaml_to_naive_utc(val) {
+                    Some(ndt) => Ok(Some(Some(ndt))),
+                    None => Err(Fallback("originality_report version without submitted_at")),
+                },
+            };
         }
     }
     Ok(None)
