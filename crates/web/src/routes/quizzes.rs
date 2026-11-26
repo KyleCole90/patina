@@ -7,6 +7,7 @@ pub mod common;
 mod edit_page;
 pub mod grader;
 mod groups_questions_api;
+mod history_page;
 mod index_page;
 mod overrides_api;
 pub mod quizzes_api;
@@ -313,6 +314,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/courses/{course_id}/quizzes/{id}/edit",
             ported(get(edit_page::quizzes_edit)),
+        )
+        .route(
+            "/courses/{course_id}/quizzes/{id}/history",
+            ported(get(history_page::quizzes_history_page)),
         )
         .route(
             "/courses/{course_id}/quizzes/{id}/take",

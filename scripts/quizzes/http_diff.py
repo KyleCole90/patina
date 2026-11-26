@@ -598,6 +598,75 @@ if ra_api[0] == 200 and rb_api[0] == 200:
         else:
             passed += 1
 
+# 5. Completed submission results (`quizzes#show`) & History page (`quizzes#history`)
+qres = fx["quiz_res_id"]
+qrh = fx["quiz_res_hidden_id"]
+qrp = fx["quiz_res_pending_id"]
+s1_id = fx["student1_id"]
+
+show_res_cases = [
+    ("html_quizzes_show_completed_student1", s1p, f"/courses/{c}/quizzes/{qres}",
+     [b"quiz-submission", b"Results MC", b"Results SA", b"Results Num", b"Last Attempt Details:", b"Score for this attempt:"]),
+    ("html_quizzes_show_hidden_student1", s1p, f"/courses/{c}/quizzes/{qrh}",
+     [b"quiz-submission", b"Quiz results are protected for this quiz and are not visible to students.", b"Correct answers are hidden."]),
+    ("html_quizzes_show_pending_student1", s1p, f"/courses/{c}/quizzes/{qrp}",
+     [b"quiz-submission", b"Essay Prompt", b"My thoughtful answer", b"Not yet graded", b"Some questions not yet graded"]),
+]
+for label, who, path, markers in show_res_cases:
+    ra = send(rails, "GET", path, pseudonym=who, accept="text/html")
+    rb = send(rust, "GET", path, pseudonym=who, accept="text/html")
+    probs = compare_resp(label, ra, rb, html=True, html_markers=markers)
+    if ra[0] == 200 and rb[0] == 200:
+        probs += env_diffs(ra[2], rb[2])
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+# Verify hidden results NEVER leak question text or answer text to student1
+r_hid = send(rust, "GET", f"/courses/{c}/quizzes/{qrh}", pseudonym=s1p, accept="text/html")
+hid_str = r_hid[2].decode("utf-8", errors="replace")
+hid_leaks = [tok for tok in ("Secret question body", "SecretAnswerA", "Secret Hidden Q") if tok in hid_str]
+if r_hid[0] != 200 or hid_leaks:
+    failed.append(("SEC hidden quiz results censoring", [f"status={r_hid[0]} leaks={hid_leaks}"]))
+else:
+    passed += 1
+
+history_cases = [
+    ("history_teacher_graded", tp, f"/courses/{c}/quizzes/{qres}/history?user_id={s1_id}", 200,
+     [b"update_history_form", b"Fudge Points:", b"Allow this student an extra attempt", b"View Log", b"Results MC"]),
+    ("history_teacher_headless", tp, f"/courses/{c}/quizzes/{qres}/history?user_id={s1_id}&headless=1&version=1", 200,
+     [b"quizzes-speedgrader", b"headless", b"update_history_form", b"Results MC"]),
+    ("history_teacher_pending", tp, f"/courses/{c}/quizzes/{qrp}/history?user_id={s1_id}", 200,
+     [b"questions_needing_review", b"Essay Prompt", b"My thoughtful answer", b"update_history_form"]),
+    ("history_student1_hidden_practice", s1p, f"/courses/{c}/quizzes/{qrh}/history", 200,
+     [b"Quiz results are protected for this quiz and are not visible to students."]),
+    ("history_student1_graded_own", s1p, f"/courses/{c}/quizzes/{qres}/history", 200,
+     [b"Results MC", b"quiz-submission"]),
+    ("history_student2_other_refused", s2p, f"/courses/{c}/quizzes/{qres}/history?user_id={s1_id}", 401, []),
+    ("history_outsider_refused", op, f"/courses/{c}/quizzes/{qres}/history?user_id={s1_id}", 401, []),
+    ("history_anon_redirect", None, f"/courses/{c}/quizzes/{qres}/history?user_id={s1_id}", 302, []),
+]
+for label, who, path, want, markers in history_cases:
+    ra = send(rails, "GET", path, pseudonym=who, accept="text/html")
+    rb = send(rust, "GET", path, pseudonym=who, accept="text/html")
+    probs = compare_resp(label, ra, rb, html=True, html_markers=markers)
+    if ra[0] != want:
+        probs.append(f"rails status {ra[0]}, expected {want}")
+    if ra[0] == 200 and rb[0] == 200:
+        pa, pb = page_bits(ra[2]), page_bits(rb[2])
+        for k in ("title", "crumbs", "bundles", "env"):
+            if pa[k] != pb[k]:
+                if k == "env" and isinstance(pa[k], dict) and isinstance(pb[k], dict):
+                    d = [f"{x}: rails={pa[k].get(x)!r} rust={pb[k].get(x)!r}" for x in sorted(set(pa[k]) | set(pb[k])) if pa[k].get(x) != pb[k].get(x)]
+                    probs.append("ENV diffs:\n  " + "\n  ".join(d[:12]))
+                else:
+                    probs.append(f"{k}: rails={str(pa[k])[:300]!r} rust={str(pb[k])[:300]!r}")
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
 total = passed + len(failed)
 print(f"quizzes http_diff: {passed}/{total} identical")
 if failed:

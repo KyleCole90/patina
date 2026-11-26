@@ -2968,3 +2968,81 @@ pub async fn soft_delete_assignment(
     .await?;
     Ok(())
 }
+
+/// Read raw `users.preferences` YAML for a user.
+pub async fn user_preferences_raw(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let row: Option<(Option<String>,)> = sqlx::query_as(
+        "SELECT preferences FROM public.users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.and_then(|(p,)| p))
+}
+
+/// `Quizzes::QuizzesController#lock_results`: sets `has_seen_results = true`
+/// via `update_all` (does not touch `updated_at`).
+pub async fn mark_quiz_submission_results_seen(
+    pool: &PgPool,
+    quiz_submission_id: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.quiz_submissions SET has_seen_results = true WHERE id = $1")
+        .bind(quiz_submission_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Returns true if `Submission#mark_read(user)` would change state (i.e. `read_state(user) != 'read'`).
+pub async fn submission_needs_mark_read(
+    pool: &PgPool,
+    submission_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    // Check explicit ContentParticipation first
+    let cp_states: Vec<(String,)> = sqlx::query_as(
+        "SELECT workflow_state FROM public.content_participations
+         WHERE content_type = 'Submission' AND content_id = $1 AND user_id = $2",
+    )
+    .bind(submission_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?;
+    if !cp_states.is_empty() {
+        return Ok(cp_states.iter().any(|(s,)| s != "read"));
+    }
+
+    let row: Option<(Option<NaiveDateTime>, Option<String>, Option<f64>, Option<i64>, String)> =
+        sqlx::query_as(
+            "SELECT s.posted_at, s.grade, s.score, s.user_id, a.workflow_state
+             FROM public.submissions s
+             JOIN public.assignments a ON a.id = s.assignment_id
+             WHERE s.id = $1",
+        )
+        .bind(submission_id)
+        .fetch_optional(pool)
+        .await?;
+    let Some((posted_at, grade, score, sub_uid, asg_ws)) = row else {
+        return Ok(false);
+    };
+    if asg_ws == "deleted" || posted_at.is_none() || sub_uid.is_none() {
+        return Ok(false);
+    }
+    if grade.is_some() || score.is_some() {
+        return Ok(true);
+    }
+    let has_other_comment: (bool,) = sqlx::query_as(
+        "SELECT EXISTS(
+           SELECT 1 FROM public.submission_comments
+           WHERE submission_id = $1 AND author_id IS DISTINCT FROM $2 AND hidden IS NOT TRUE
+         )",
+    )
+    .bind(submission_id)
+    .bind(sub_uid)
+    .fetch_one(pool)
+    .await?;
+    Ok(has_other_comment.0)
+}

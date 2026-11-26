@@ -306,7 +306,7 @@ fn time_limit_label(minutes: i32) -> String {
     }
 }
 
-fn is_utc_tz(tz: Option<&str>) -> bool {
+pub(super) fn is_utc_tz(tz: Option<&str>) -> bool {
     match tz {
         None | Some("") | Some("UTC") | Some("Etc/UTC") | Some("GMT") => true,
         _ => false,
@@ -359,7 +359,7 @@ pub async fn course_perms_from_shell(
 }
 
 /// Check if a quiz submission is overdue / needs grading (`QuizSubmission#needs_grading?`).
-fn submission_needs_grading(
+pub(super) fn submission_needs_grading(
     sub: &QuizSubmissionRow,
     quiz: &QuizRow,
     now: NaiveDateTime,
@@ -585,9 +585,8 @@ async fn quizzes_show_inner(
         if submission_needs_grading(sub, &quiz, now, timer_autosubmit_disabled, false) {
             return Err(Fallback("quizzes#show submission needs grading"));
         }
-        if sub.is_completed() {
-            // Renders `_quiz_submission_results` + `_quiz_submission` + `after_action :lock_results`.
-            return Err(Fallback("quizzes#show completed submission results"));
+        if sub.is_completed() && sub.score_before_regrade.is_some() {
+            return Err(Fallback("quizzes#show regraded submission"));
         }
         if sub.is_preview() {
             return Err(Fallback("quizzes#show preview submission"));
@@ -680,7 +679,12 @@ async fn quizzes_show_inner(
     let locked = lock_info.is_some() && !rights.preview;
 
     // `can_take_quiz?` (`QuizEligibility#potentially_eligible?`)
-    let can_take = if rights.manage {
+    let can_take = if submission
+        .as_ref()
+        .is_some_and(|s| s.is_completed() && super::history_page::attempts_left(&quiz, s) == 0)
+    {
+        false
+    } else if rights.manage {
         true
     } else if !rights.submit || locked {
         false
@@ -830,6 +834,7 @@ async fn quizzes_show_inner(
     );
 
     let mut attachments_map = Map::new();
+    let mut sub_is_posted = true;
     if let Some(ref sub) = submission {
         let upload_url = format!("/api/v1/courses/{course_id}/quizzes/{quiz_id}/submissions/self/files");
         env.insert("UPLOAD_URL".into(), json!(upload_url));
@@ -841,6 +846,7 @@ async fn quizzes_show_inner(
         } else {
             false
         };
+        sub_is_posted = is_posted;
         if is_posted {
             env.insert(
                 "SUBMISSION_VERSIONS_URL".into(),
@@ -1010,16 +1016,89 @@ async fn quizzes_show_inner(
     let headers = req.params.get("headless").is_none();
     let csrf = masked_csrf_token(&req);
 
+    // Completed submission results (`_quiz_submission_results` + `_quiz_right_side`)
+    let mut completed_results_html: Option<String> = None;
+    let mut completed_right_side_html: Option<String> = None;
+    let mut js_bundles = vec!["quiz_show"];
+    let mut lock_results_sub_id: Option<i64> = None;
+    if let Some(ref sub) = submission {
+        if sub.is_completed() {
+            if !is_utc_tz(course_tz.as_deref()) && sub.finished_at.is_some() {
+                return Err(Fallback("quizzes#show non-UTC submission finished_at"));
+            }
+            let results_visible =
+                super::history_page::results_visible_for_user(&quiz, sub, rights.review_grades);
+            let show_correct = super::history_page::show_correct_answers_for_user(
+                &quiz,
+                sub,
+                rights.grade,
+                Some(me),
+                now,
+            );
+            let sub_ver =
+                qdb::version_number(pool, "Quizzes::QuizSubmission", sub.id).await? as i32;
+            let results_html = super::history_page::render_quiz_submission_results_html(
+                &shell.base_url,
+                course_id,
+                &quiz,
+                sub,
+                ver,
+                sub_ver,
+                sub_is_posted,
+                results_visible,
+                show_correct,
+                rights.grade,
+                rights.update,
+                rights.review_grades,
+                false,
+                headers,
+                "",
+                now,
+            )?;
+            if sub_is_posted || sub.was_preview.unwrap_or(false) {
+                env.insert("IS_SURVEY".into(), json!(quiz.is_survey()));
+                if results_visible {
+                    js_bundles.push("quiz_submission");
+                }
+            }
+            completed_results_html = Some(results_html);
+            completed_right_side_html = Some(super::history_page::render_quiz_right_side_html(
+                &shell.base_url,
+                course_id,
+                &quiz,
+                sub,
+                sub_ver,
+                sub_is_posted,
+                rights.grade,
+                rights.update,
+                rights.submit,
+                locked,
+                me,
+            ));
+            if quiz.one_time_results
+                && !rights.preview
+                && results_visible
+                && !sub.has_seen_results.unwrap_or(false)
+            {
+                lock_results_sub_id = Some(sub.id);
+            }
+        }
+    }
+
     // Right sidebar HTML (`provide :right_side`)
     let right_side = if headers {
-        Some(render_show_right_side(
+        let mut rs = render_show_right_side(
             &shell.base_url,
             course_id,
             &quiz,
             &rights,
             submitted_student_count,
             can_view_speed_grader,
-        ))
+        );
+        if let Some(sub_rs) = completed_right_side_html {
+            rs.push_str(&sub_rs);
+        }
+        Some(rs)
     } else {
         None
     };
@@ -1058,6 +1137,7 @@ async fn quizzes_show_inner(
         eff_lock_at,
         multiple_due_dates_for_student,
         submission: submission.as_ref(),
+        completed_results_html: completed_results_html.as_deref(),
         can_take,
         excused,
         locked,
@@ -1079,7 +1159,7 @@ async fn quizzes_show_inner(
 
     let page = ctx.page(Page {
         title: Some(title),
-        js_bundles: vec!["quiz_show"],
+        js_bundles,
         css_bundles: vec!["quizzes", "learning_outcomes"],
         env,
         crumbs: vec![
@@ -1098,7 +1178,11 @@ async fn quizzes_show_inner(
         student_view_button,
         ..Page::default()
     });
-    page::render(&req, &shell, page).await
+    let resp = page::render(&req, &shell, page).await?;
+    if let Some(sub_id) = lock_results_sub_id {
+        let _ = qdb::mark_quiz_submission_results_seen(pool, sub_id).await;
+    }
+    Ok(resp)
 }
 
 fn render_show_right_side(
@@ -1204,6 +1288,7 @@ struct ShowContentArgs<'a> {
     eff_lock_at: Option<NaiveDateTime>,
     multiple_due_dates_for_student: bool,
     submission: Option<&'a QuizSubmissionRow>,
+    completed_results_html: Option<&'a str>,
     can_take: bool,
     excused: bool,
     locked: bool,
@@ -1213,7 +1298,7 @@ struct ShowContentArgs<'a> {
     csrf: &'a str,
 }
 
-fn link_to_take_quiz(
+pub(super) fn link_to_take_quiz(
     course_id: i64,
     quiz: &QuizRow,
     body: &str,
@@ -1616,6 +1701,11 @@ fn render_show_content(a: ShowContentArgs<'_>) -> String {
     out.push_str("<div id=\"quiz-submission-version-table\"></div>\n</header>\n");
     out.push_str("<div id=\"direct-share-mount-point\"></div>\n");
     out.push_str("<div id=\"assign-to-mount-point\"></div>\n");
+
+    if let Some(results_html) = a.completed_results_html {
+        out.push_str(results_html);
+        out.push('\n');
+    }
 
     if q.cant_go_back {
         let warn_href = if preview_mode {

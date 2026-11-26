@@ -216,11 +216,116 @@ gp_fixture = {
   quiz_ids: [gpq_closed, gpq_open, gpq_nodue, gpq_ov, gpq_only].map(&:id)
 }
 
+# Real graded completed submissions for quizzes#show completed results & quizzes#history
+quiz_res = course.quizzes.create!(
+  title: "Graded Results Quiz",
+  quiz_type: "assignment",
+  allowed_attempts: 2,
+  scoring_policy: "keep_highest",
+  show_correct_answers: true
+)
+qr_mc = quiz_res.quiz_questions.create!(
+  position: 1,
+  question_data: {
+    question_name: "Results MC",
+    question_type: "multiple_choice_question",
+    question_text: "<p>Pick Paris</p>",
+    points_possible: 2.0,
+    correct_comments: "Nice job",
+    answers: [
+      { id: 5001, text: "Paris", weight: 100, comments: "Capital" },
+      { id: 5002, text: "Lyon", weight: 0 }
+    ]
+  }
+)
+qr_sa = quiz_res.quiz_questions.create!(
+  position: 2,
+  question_data: {
+    question_name: "Results SA",
+    question_type: "short_answer_question",
+    question_text: "<p>Say hello</p>",
+    points_possible: 1.0,
+    answers: [{ id: 5003, text: "hello", weight: 100 }]
+  }
+)
+qr_num = quiz_res.quiz_questions.create!(
+  position: 3,
+  question_data: {
+    question_name: "Results Num",
+    question_type: "numerical_question",
+    question_text: "<p>Enter 42</p>",
+    points_possible: 1.0,
+    answers: [{ id: 5004, numerical_answer_type: "exact_answer", exact: 42.0, margin: 0.5, weight: 100 }]
+  }
+)
+quiz_res.publish!
+qs_res = quiz_res.generate_submission(student1)
+qs_res.submission_data = {
+  "question_#{qr_mc.id}" => "5001",
+  "question_#{qr_sa.id}" => "wrong",
+  "question_#{qr_num.id}" => "42"
+}
+Quizzes::SubmissionGrader.new(qs_res).grade_submission
+qs_res.reload
+
+quiz_res_hidden = course.quizzes.create!(
+  title: "Hidden Results Quiz",
+  quiz_type: "practice_quiz",
+  allowed_attempts: 1,
+  hide_results: "always",
+  show_correct_answers: false
+)
+qrh_mc = quiz_res_hidden.quiz_questions.create!(
+  position: 1,
+  question_data: {
+    question_name: "Secret Hidden Q",
+    question_type: "multiple_choice_question",
+    question_text: "<p>Secret question body</p>",
+    points_possible: 1.0,
+    answers: [
+      { id: 5101, text: "SecretAnswerA", weight: 100 },
+      { id: 5102, text: "WrongB", weight: 0 }
+    ]
+  }
+)
+quiz_res_hidden.publish!
+qs_res_hidden = quiz_res_hidden.generate_submission(student1)
+qs_res_hidden.submission_data = { "question_#{qrh_mc.id}" => "5101" }
+Quizzes::SubmissionGrader.new(qs_res_hidden).grade_submission
+qs_res_hidden.reload
+
+quiz_res_pending = course.quizzes.create!(
+  title: "Pending Review Quiz",
+  quiz_type: "assignment",
+  allowed_attempts: 1,
+  show_correct_answers: true
+)
+qrp_essay = quiz_res_pending.quiz_questions.create!(
+  position: 1,
+  question_data: {
+    question_name: "Essay Prompt",
+    question_type: "essay_question",
+    question_text: "<p>Write an essay</p>",
+    points_possible: 5.0
+  }
+)
+quiz_res_pending.publish!
+qs_res_pending = quiz_res_pending.generate_submission(student1)
+qs_res_pending.submission_data = { "question_#{qrp_essay.id}" => "<p>My thoughtful answer</p>" }
+Quizzes::SubmissionGrader.new(qs_res_pending).grade_submission
+qs_res_pending.reload
+
 puts JSON.generate(
   course_id: course.id,
   quiz_pub_id: quiz_pub.id,
   quiz_draft_id: quiz_draft.id,
   quiz_survey_id: quiz_survey.id,
+  quiz_res_id: quiz_res.id,
+  quiz_res_hidden_id: quiz_res_hidden.id,
+  quiz_res_pending_id: quiz_res_pending.id,
+  qs_res_id: qs_res.id,
+  qs_res_hidden_id: qs_res_hidden.id,
+  qs_res_pending_id: qs_res_pending.id,
   group1_id: group1.id,
   q_mc_id: q_mc.id,
   q_num_id: q_num.id,
