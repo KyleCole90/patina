@@ -1031,9 +1031,50 @@ pub async fn calendar_event_edit_html(
     page::serve(app, req, move |req| calendar_event_form_page(req, path, true)).await
 }
 
+/// `return_to_calendar`'s explicit `return_to`: Rails keeps it only when
+/// it mentions "calendar", and `clean_return_to` re-anchors its path,
+/// query and fragment on this host. `Ok(None)` is Rails ignoring it.
+/// Anything `URI.parse` might split differently falls back.
+fn calendar_return_to(raw: &str, base: &str) -> Result<Option<String>, Fallback> {
+    if !raw.contains("calendar") {
+        return Ok(None);
+    }
+    let unsure = Fallback("calendar_events form return_to");
+    let rest = match raw.strip_prefix("http://").or_else(|| raw.strip_prefix("https://")) {
+        Some(after) => {
+            let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+            let (host, port) = after[..end].split_once(':').unwrap_or((&after[..end], "0"));
+            let host_ok = !host.is_empty() && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+            if !host_ok || port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(unsure);
+            }
+            &after[end..]
+        }
+        None => raw,
+    };
+    let b = rest.as_bytes();
+    let escapes_ok = b
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| **c == b'%')
+        .all(|(i, _)| b.len() > i + 2 && b[i + 1].is_ascii_hexdigit() && b[i + 2].is_ascii_hexdigit());
+    let chars_ok = b.iter().all(|c| c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=:@/?#%".contains(c));
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    if !rest.starts_with('/')
+        || rest.starts_with("//")
+        || rest.matches('#').count() > 1
+        || rest[..path_end].ends_with("/download")
+        || !escapes_ok
+        || !chars_ok
+    {
+        return Err(unsure);
+    }
+    Ok(Some(format!("{base}{rest}")))
+}
+
 /// `calendar_events#new` and `#edit` (both render `new.html.erb`) for a
-/// course context. Other contexts, conferences, `return_to` and
-/// unauthorized users go to Rails.
+/// course context. Other contexts, conferences and unauthorized users go
+/// to Rails.
 async fn calendar_event_form_page(
     req: Req,
     path: HashMap<String, String>,
@@ -1047,9 +1088,14 @@ async fn calendar_event_form_page(
         Some(raw) if edit => Some(parse_id(raw)?),
         _ => None,
     };
-    if req.params.has("return_to") || req.params.has("web_conference") {
+    if req.params.has("web_conference") {
         return Err(Fallback("calendar_events form return_to or web_conference"));
     }
+    let return_to = match req.params.get("return_to") {
+        Some(raw) => calendar_return_to(raw, &req.base_url())?,
+        None if req.params.has("return_to") => return Err(Fallback("calendar_events form return_to")),
+        None => None,
+    };
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     // add_conference_types_to_js_env: no conference plugin or LTI
@@ -1116,7 +1162,8 @@ async fn calendar_event_form_page(
         json!({
             "id": event_id,
             "context_code": format!("course_{cid}"),
-            "return_to_url": format!("{base}/calendar?include_contexts=course_{cid}"),
+            "return_to_url": return_to
+                .unwrap_or_else(|| format!("{base}/calendar?include_contexts=course_{cid}")),
             "sections_url": format!("/api/v1/courses/{cid}/sections"),
         }),
     );

@@ -75,6 +75,12 @@ for w in ("teacher", "admin", "opted_in", "done_teacher"):
               (f"cal_edit_{w}", "GET", f"/courses/{C}/calendar_events/{E}/edit", w, True, "html_env")]
 CASES += [("cal_new_title", "GET", f"/courses/{C}/calendar_events/new?title=Hi%3Cx%3E&start_at=2026-12-01", "teacher", True, "html_env"),
           ("cal_new_return_to", "GET", f"/courses/{C}/calendar_events/new?return_to=/calendar", "teacher", True, "html_env"),
+          ("cal_new_return_to_full", "GET", f"/courses/{C}/calendar_events/new?return_to=" + urllib.parse.quote("http://www.example.com/calendar#view_name=month&view_start=2026-12-01", safe=""), "teacher", True, "html_env"),
+          ("cal_new_return_to_query", "GET", f"/courses/{C}/calendar_events/new?return_to=" + urllib.parse.quote("/calendar?include_contexts=course_1&x=%20y", safe=""), "teacher", True, "html_env"),
+          ("cal_new_return_to_other_host", "GET", f"/courses/{C}/calendar_events/new?return_to=" + urllib.parse.quote("https://evil.example.org:8443/calendar2", safe=""), "teacher", True, "html_env"),
+          ("cal_new_return_to_ignored", "GET", f"/courses/{C}/calendar_events/new?return_to=/courses", "teacher", True, "html_env"),
+          ("cal_edit_return_to", "GET", f"/courses/{C}/calendar_events/{E}/edit?return_to=" + urllib.parse.quote("http://www.example.com/calendar#view_name=week", safe=""), "teacher", True, "html_env"),
+          ("cal_new_return_to_student", "GET", f"/courses/{C}/calendar_events/new?return_to=/calendar", "opted_in", True, "html_env"),
           ("cal_edit_other_course", "GET", f"/courses/{C}/calendar_events/{OE}/edit", "admin", True, "html_env"),
           ("cal_new_anon", "GET", f"/courses/{C}/calendar_events/new", None, True, "status")]
 N = s["note"]
