@@ -50,6 +50,11 @@ def norm_html(raw):
     text = re.sub(r'nonce="[^"]+"', 'nonce="<NONCE>"', text)
     return text
 
+def ws(text):
+    # whitespace between and inside tags, and trailing in class attrs
+    text = re.sub(r'class="([^"]*?)\s+"', r'class="\1"', text)
+    return re.sub(r'\s+<', '<', re.sub(r'>\s+', '>', re.sub(r'\s+>', '>', text)))
+
 def extract_env(html_text):
     m = re.search(r'ENV = (\{.*?\});\n', html_text, re.S)
     if not m:
@@ -61,10 +66,12 @@ def extract_env(html_text):
 
 # (label, method, path, who, session, kind)
 CASES = [(f"dashboard_{w}", "GET", "/", w, True, "html_env") for w in U]
+CASES += [(f"courses_{w}", "GET", "/courses", w, True, "html_env") for w in U]
 CASES += [
     ("dashboard_planner_view_k5", "GET", "/?login_success=1", "kstudent", True, "html_env"),
     ("show_k5_dashboard", "GET", "/api/v1/show_k5_dashboard", "kstudent", False, "json"),
     ("dashboard_anon", "GET", "/", None, True, "status"),
+    ("courses_anon", "GET", "/courses", None, True, "status"),
 ]
 
 passed = 0
@@ -99,8 +106,9 @@ for label, method, path, who, sess, kind in CASES:
             errs.append(f"ENV keys differ: {diff_keys[:10]}")
             for k in diff_keys[:3]:
                 errs.append(f"  ENV[{k}]: rails={str(ea.get(k))[:180]} | rust={str(eb.get(k))[:180]}")
-        ha = re.sub(r'ENV = \{.*?\};\n', '', html.unescape(re.sub(r'<!--.*?-->', '', norm_html(ra[2]), flags=re.S)), flags=re.S).split()
-        hb = re.sub(r'ENV = \{.*?\};\n', '', html.unescape(re.sub(r'<!--.*?-->', '', norm_html(ru[2]), flags=re.S)), flags=re.S).split()
+        ha = re.sub(r'ENV = \{.*?\};\n', '', html.unescape(re.sub(r'<!--.*?-->', '', norm_html(ra[2]), flags=re.S)), flags=re.S)
+        hb = re.sub(r'ENV = \{.*?\};\n', '', html.unescape(re.sub(r'<!--.*?-->', '', norm_html(ru[2]), flags=re.S)), flags=re.S)
+        ha, hb = ws(ha).split(), ws(hb).split()
         if ha != hb:
             d = [l for l in difflib.unified_diff(ha, hb, "rails", "rust", n=0, lineterm="")][:40]
             errs.append("html differs:\n    " + "\n    ".join(x[:200] for x in d))

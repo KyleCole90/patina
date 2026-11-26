@@ -1562,7 +1562,8 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
             return Err(Fallback("courses#index sort accessibility"));
         }
     }
-    let shell = Shell::load(&req).await?;
+    // `set_k5_mode(require_k5_theme: true)` and the K-5 titles are ported
+    let shell = Shell::load_k5(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
@@ -1601,12 +1602,31 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         return Err(Fallback("courses#index create course button / admin permissions"));
     }
 
-    let enrolls = cdb::user_enrollments_for_courses_index(pool, me).await?;
-    if enrolls.iter().any(|e| {
-        e.workflow_state == "invited" || e.homeroom_course || e.horizon_course
-    }) {
+    let mut enrolls = cdb::user_enrollments_for_courses_index(pool, me).await?;
+    if enrolls.iter().any(|e| e.workflow_state == "invited" || e.horizon_course) {
         return Err(Fallback("courses#index invited or k5/horizon enrollment"));
     }
+    // `Course#elementary_enabled?` per listed course
+    let mut elementary = HashSet::new();
+    for e in &enrolls {
+        let course = cdb::course_by_id(pool, e.course_id).await?.ok_or(Fallback("course row"))?;
+        let chain = cdb::account_chain(pool, course.account_id).await?;
+        if super::settings::resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0 {
+            elementary.insert(e.course_id);
+        }
+    }
+    let roles = shell.roles();
+    // `load_enrollments_for_index`: students drop `elementary_homeroom_course?`
+    if roles.iter().all(|r| matches!(*r, "student" | "user")) {
+        enrolls.retain(|e| !(e.homeroom_course && elementary.contains(&e.course_id)));
+    }
+    let teacher_role = roles.contains(&"teacher");
+    // `Enrollment#allows_favoriting?`
+    let allows_favoriting = |e: &cdb::CourseIndexEnrollmentRow| {
+        !elementary.contains(&e.course_id)
+            || matches!(e.r#type.as_str(), "TeacherEnrollment" | "TaEnrollment" | "DesignerEnrollment")
+            || teacher_role
+    };
 
     let fav_ids = cdb::user_favorite_course_ids(pool, me).await?;
     let nicknames: HashMap<String, String> = cdb::user_course_nicknames(pool, me)
@@ -1722,7 +1742,7 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
             if show_star {
                 out.push_str("  <td class=\"course-list-star-column\">\n");
                 let is_fav = fav_ids.contains(&e.course_id);
-                if !(is_past && !is_fav) {
+                if allows_favoriting(e) && !(is_past && !is_fav) {
                     let fav_past = is_past && is_fav;
                     let tooltip = if !show_link {
                         format!("{cname} cannot be added to the courses menu unless the course is active.")
@@ -1807,15 +1827,16 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         out
     };
 
+    let course_label = if shell.k5_user { "Subject" } else { "Course" };
     let render_table = |id: &str, prefix: &str, rows: &[&cdb::CourseIndexEnrollmentRow], is_current: bool, is_past: bool| -> String {
-        let show_star = is_current || (is_past && rows.iter().any(|e| fav_ids.contains(&e.course_id)));
+        let show_star = rows.iter().any(|e| allows_favoriting(e));
         let mut t = format!(
             "<div class=\"table-overflow-container\">\n<table id=\"{id}\" class=\"ic-Table ic-Table--bordered course-list-table\">\n<thead><tr>"
         );
         if show_star {
             t.push_str(&sortable_th(prefix, "favorite", "Favorite", "course-list-star-column course-list-column-header course-list-no-left-border", &req.params));
         }
-        t.push_str(&sortable_th(prefix, "course", "Course", "course-list-course-title-column course-list-column-header course-list-no-left-border", &req.params));
+        t.push_str(&sortable_th(prefix, "course", course_label, "course-list-course-title-column course-list-column-header course-list-no-left-border", &req.params));
         t.push_str(&sortable_th(prefix, "nickname", "Nickname", "course-list-nickname-column course-list-column-header course-list-no-left-border", &req.params));
         t.push_str(&sortable_th(prefix, "term", "Term", "course-list-term-column course-list-column-header course-list-no-left-border", &req.params));
         t.push_str(&sortable_th(prefix, "enrolled_as", "Enrolled as", "course-list-enrolled-as-column course-list-column-header course-list-no-left-border", &req.params));
@@ -1826,8 +1847,9 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         t
     };
 
-    let mut content = String::from(
-        "<div class=\"header-bar\">\n  <h1>All Courses</h1>\n</div>\n<div class=\"ic-Action-header content--hasMarginTop\">\n  <div class=\"ic-Action-header__Secondary\">\n  </div>\n</div>\n",
+    let (all_title, title) = if shell.k5_user { ("All Subjects", "Subjects") } else { ("All Courses", "Courses") };
+    let mut content = format!(
+        "<div class=\"header-bar\">\n  <h1>{all_title}</h1>\n</div>\n<div class=\"ic-Action-header content--hasMarginTop\">\n  <div class=\"ic-Action-header__Secondary\">\n  </div>\n</div>\n",
     );
     if current.is_empty() {
         content.push_str("You are not enrolled in any courses.\n");
@@ -1860,10 +1882,18 @@ async fn courses_index_page(req: Req) -> Result<Response, Fallback> {
         None => String::new(),
     };
 
+    let mut css_bundles = vec!["context_list", "course_list"];
+    if shell.k5_user {
+        css_bundles.push("k5_theme");
+        // `mobile_device?` is false: the shell hands mobile requests to Rails
+        if !shell.k5_classic_font && !shell.flag(Owner::User, "use_dyslexic_font") {
+            css_bundles.push("k5_font");
+        }
+    }
     let page = Page {
-        title: Some("Courses".into()),
+        title: Some(title.into()),
         js_bundles: vec!["course_list", "courses"],
-        css_bundles: vec!["context_list", "course_list"],
+        css_bundles,
         env,
         content,
         right_side: Some(String::new()),

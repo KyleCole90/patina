@@ -70,6 +70,7 @@ User.find(newbie[:id]).update!(features_used: nil)
 k5c.enroll_student(User.find(kstudent[:id]), enrollment_state: "active")
 home.enroll_student(User.find(kstudent[:id]), enrollment_state: "active")
 k5c.enroll_teacher(User.find(kteacher[:id]), enrollment_state: "active")
+home.enroll_teacher(User.find(kteacher[:id]), enrollment_state: "active")
 k5c.enroll_teacher(User.find(disabled[:id]), enrollment_state: "active")
 u = User.find(disabled[:id])
 u.preferences[:elementary_dashboard_disabled] = true
