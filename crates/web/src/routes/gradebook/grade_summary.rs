@@ -7,11 +7,12 @@ use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
-use canvas_core::yaml::Value as Yaml;
+use canvas_core::yaml::{self, Value as Yaml};
 use canvas_db::feature_flags::ContextRef;
 use canvas_db::gradebook_rows::{
     self as db, CourseRow, GradeSummaryAssignmentRow, GradeSummaryCommentRow,
-    GradeSummaryGroupRow, GradeSummaryStatRow, GradeSummaryStudentRow, GradeSummarySubmissionRow,
+    GradeSummaryGroupRow, GradeSummaryRubricAssessmentRow, GradeSummaryRubricAssociationRow,
+    GradeSummaryRubricRow, GradeSummaryStatRow, GradeSummaryStudentRow, GradeSummarySubmissionRow,
     GradingPeriodRow,
 };
 use canvas_flags::Env as FlagEnv;
@@ -37,6 +38,7 @@ const GRADE_SUMMARY_RIGHTS: &[&'static str] = &[
     "read",
     "manage",
     "manage_grades",
+    "manage_rubrics",
     "view_all_grades",
     "manage_students",
     "manage_grading_schemes",
@@ -801,9 +803,11 @@ async fn handle_grade_summary(
     // Submissions & related rows
     let submissions = db::grade_summary_submissions(pool, course.id, student.user_id).await?;
     let sub_ids: Vec<i64> = submissions.iter().map(|s| s.id).collect();
-    if db::grade_summary_has_rubrics_or_originality(pool, &sub_ids).await? {
+    if db::grade_summary_has_originality(pool, &sub_ids).await? {
         return Err(Fallback("gradebooks#grade_summary rubrics or originality"));
     }
+    let rubric_assocs = db::grade_summary_rubric_associations(pool, &raw_aids).await?;
+    let rubric_assessments_raw = db::grade_summary_rubric_assessments(pool, &sub_ids).await?;
     for s in &submissions {
         if s.attachment_ids.as_deref().is_some_and(|a| !a.trim().is_empty()) {
             return Err(Fallback("gradebooks#grade_summary submission attachments"));
@@ -858,6 +862,157 @@ async fn handle_grade_summary(
     let course_post_manually = db::course_post_manually(pool, course.id).await?;
     let eff_by_id: HashMap<i64, &EffectiveAssignment<'_>> =
         effective_asgs.iter().map(|ea| (ea.row.id, ea)).collect();
+
+    // Visible rubric assessments per assignment (`Submission#visible_rubric_assessments_for`)
+    let mut assoc_by_asg: HashMap<i64, &GradeSummaryRubricAssociationRow> = HashMap::new();
+    for ra in &rubric_assocs {
+        if let Some(aid) = ra.association_id {
+            assoc_by_asg.entry(aid).or_insert(ra);
+        }
+    }
+    let mut raw_ass_by_sub: HashMap<i64, Vec<&GradeSummaryRubricAssessmentRow>> = HashMap::new();
+    for ra in &rubric_assessments_raw {
+        if let Some(sid_ref) = ra.artifact_id {
+            raw_ass_by_sub.entry(sid_ref).or_default().push(ra);
+        }
+    }
+    let can_read_grade_all = ctx.can("manage_grades") || ctx.can("view_all_grades");
+    let can_manage_rubrics = ctx.can("manage_rubrics");
+    let can_view_all_grades = ctx.can("view_all_grades");
+    let can_grade_course = ctx.can("manage_grades");
+
+    let mut visible_rubrics_by_asg: HashMap<i64, Vec<VisibleRubricAssessment>> = HashMap::new();
+    let mut flat_visible_assessments: Vec<(VisibleRubricAssessment, &GradeSummaryRubricAssociationRow)> =
+        Vec::new();
+    let mut needed_rubric_ids: Vec<i64> = Vec::new();
+    let mut seen_rubric_ids: HashSet<i64> = HashSet::new();
+
+    for ea in &effective_asgs {
+        let a = ea.row;
+        let (Some(sub), Some(assoc)) = (sub_by_asg.get(&a.id).copied(), assoc_by_asg.get(&a.id).copied()) else {
+            continue;
+        };
+        let raw_list = raw_ass_by_sub.get(&sub.id).map(Vec::as_slice).unwrap_or(&[]);
+        if raw_list.is_empty() {
+            continue;
+        }
+        let sub_posted = sub.posted_at.is_some();
+        let can_read_grade = can_read_grade_all
+            || (student_is_user
+                && !submission_hide_grade_from_student(Some(sub), a, course_post_manually));
+        let moderated_published =
+            a.moderated_grading.unwrap_or(false) && a.grades_published_at.is_some();
+
+        let mut vis: Vec<VisibleRubricAssessment> = Vec::new();
+        if !sub_posted && !can_read_grade {
+            if sub.posted_comments_at.is_some() {
+                for ra in raw_list {
+                    vis.push(make_visible_rubric_assessment(
+                        ra,
+                        a,
+                        assoc,
+                        me,
+                        can_view_all_grades,
+                        false,
+                        true,
+                    ));
+                }
+            } else {
+                for ra in raw_list {
+                    if ra.assessor_id == me {
+                        vis.push(make_visible_rubric_assessment(
+                            ra,
+                            a,
+                            assoc,
+                            me,
+                            can_view_all_grades,
+                            false,
+                            false,
+                        ));
+                    }
+                }
+            }
+        } else if moderated_published {
+            if let Some(ra) = raw_list.iter().find(|ra| {
+                ra.assessment_type.as_deref() == Some("grading")
+                    && ra.rubric_association_id == assoc.id
+            }) {
+                vis.push(make_visible_rubric_assessment(
+                    ra,
+                    a,
+                    assoc,
+                    me,
+                    can_view_all_grades,
+                    false,
+                    false,
+                ));
+            }
+        } else {
+            let hide_peer_reviewer = a.anonymous_peer_reviews.unwrap_or(false) && !can_grade_course;
+            for ra in raw_list {
+                if ra.rubric_association_id != assoc.id {
+                    continue;
+                }
+                let can_read = ra.assessor_id == me
+                    || ra.user_id == me
+                    || user_is_observer
+                    || can_manage_rubrics
+                    || can_view_all_grades;
+                if !can_read {
+                    continue;
+                }
+                let hide_assessor = hide_peer_reviewer
+                    && ra.assessment_type.as_deref() == Some("peer_review")
+                    && ra.assessor_id != me;
+                vis.push(make_visible_rubric_assessment(
+                    ra,
+                    a,
+                    assoc,
+                    me,
+                    can_view_all_grades,
+                    hide_assessor,
+                    false,
+                ));
+            }
+            vis.sort_by(|x, y| {
+                let xg = x.row.assessment_type.as_deref() != Some("grading");
+                let yg = y.row.assessment_type.as_deref() != Some("grading");
+                xg.cmp(&yg)
+                    .then_with(|| x.assessor_name.to_lowercase().cmp(&y.assessor_name.to_lowercase()))
+            });
+        }
+
+        if !vis.is_empty() {
+            for item in &vis {
+                if seen_rubric_ids.insert(item.row.rubric_id) {
+                    needed_rubric_ids.push(item.row.rubric_id);
+                }
+                flat_visible_assessments.push((item.clone(), assoc));
+            }
+            visible_rubrics_by_asg.insert(a.id, vis);
+        }
+    }
+
+    if !flat_visible_assessments.is_empty() && !non_scoring_rubrics {
+        return Err(Fallback("gradebooks#grade_summary legacy rubric partial"));
+    }
+
+    let rubrics_rows = db::grade_summary_rubrics(pool, &needed_rubric_ids).await?;
+    let rubric_map: HashMap<i64, &GradeSummaryRubricRow> =
+        rubrics_rows.iter().map(|r| (r.id, r)).collect();
+
+    let mut rubric_assessments_env = Vec::with_capacity(flat_visible_assessments.len());
+    for (vis, assoc) in &flat_visible_assessments {
+        rubric_assessments_env.push(serialize_grade_summary_rubric_assessment(
+            vis, assoc, rqd,
+        )?);
+    }
+    let mut rubrics_env = Vec::with_capacity(needed_rubric_ids.len());
+    for rid in &needed_rubric_ids {
+        if let Some(r) = rubric_map.get(rid) {
+            rubrics_env.push(serialize_grade_summary_rubric(r)?);
+        }
+    }
 
     // Build `submissions` JSON for ENV
     let mut submissions_json = Vec::with_capacity(submissions.len());
@@ -1174,8 +1329,8 @@ async fn handle_grade_summary(
     env.insert("effective_due_dates".into(), effective_due_dates_env);
     env.insert("exclude_total".into(), json!(exclude_total));
     env.insert("gradebook_non_scoring_rubrics_enabled".into(), json!(non_scoring_rubrics));
-    env.insert("rubric_assessments".into(), json!([]));
-    env.insert("rubrics".into(), json!([]));
+    env.insert("rubric_assessments".into(), Value::Array(rubric_assessments_env));
+    env.insert("rubrics".into(), Value::Array(rubrics_env));
     env.insert(
         "save_assignment_order_url".into(),
         json!(format!("{}/courses/{}/save_assignment_order", shell.base_url, course.id)),
@@ -1286,6 +1441,9 @@ async fn handle_grade_summary(
         &comments_by_sub,
         &stats_map,
         &unread_by_sub,
+        &visible_rubrics_by_asg,
+        &rubric_map,
+        &shell.base_url,
         now,
         instui_nav,
         use_responsive,
@@ -1580,6 +1738,9 @@ fn render_grade_summary_body(
     comments_by_sub: &HashMap<i64, Vec<&GradeSummaryCommentRow>>,
     stats_map: &HashMap<i64, &GradeSummaryStatRow>,
     unread_by_sub: &HashMap<i64, HashSet<String>>,
+    visible_rubrics_by_asg: &HashMap<i64, Vec<VisibleRubricAssessment>>,
+    rubric_map: &HashMap<i64, &GradeSummaryRubricRow>,
+    base_url: &str,
     now: NaiveDateTime,
     instui_nav: bool,
     use_responsive: bool,
@@ -1946,11 +2107,34 @@ fn render_grade_summary_body(
                 String::new()
             };
 
+            let asg_rubrics = visible_rubrics_by_asg
+                .get(&a.id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let has_rubric_assessments = !asg_rubrics.is_empty();
+            let rubric_link_style = if has_rubric_assessments {
+                ""
+            } else {
+                "visibility: hidden;"
+            };
+            let rubric_unread_dot = if sub.is_some_and(|s| {
+                unread_by_sub
+                    .get(&s.id)
+                    .is_some_and(|set| set.contains("rubric"))
+            }) {
+                format!(
+                    "<div class=\"unread_dot rubric_dot\" data-href=\"{base_url}/api/v1/courses/{cid}/assignments/{}/submissions/{sid}/read/rubric\">&nbsp;</div>",
+                    a.id
+                )
+            } else {
+                String::new()
+            };
+
             out.push_str(&format!(
                 "<td class=\"details\">\n\
                  <a href=\"#\" class=\"toggle_final_grade_info tooltip\" aria-label=\"This assignment does not count toward the final grade.\" {omit_attrs}><span class=\"tooltip_wrap right\"><span class=\"tooltip_text\">Grade Info</span></span><i class=\"icon-warning standalone-icon\"></i></a>\n\
                  <a href=\"#\" class=\"toggle_score_details_link tooltip\" aria-label=\"See scoring details\" {score_attrs}><span class=\"tooltip_wrap right\"><span class=\"tooltip_text\">See scoring details</span></span><i class=\"icon-check-plus standalone-icon\"></i></a>\n\
-                 <a href=\"#\" role=\"button\" class=\"toggle_rubric_assessments_link tooltip\" aria-label=\"See rubric results\" aria-expanded='false' aria-controls=\"rubric_{}\" tabindex='0' style=\"visibility: hidden;\"><span class=\"tooltip_wrap right\"><span class=\"tooltip_text\">See rubric results</span></span><i class=\"icon-rubric\"></i></a>\n\
+                 <a href=\"#\" role=\"button\" class=\"toggle_rubric_assessments_link tooltip\" aria-label=\"See rubric results\" aria-expanded='false' aria-controls=\"rubric_{}\" tabindex='0' style=\"{rubric_link_style}\"><span class=\"tooltip_wrap right\"><span class=\"tooltip_text\">See rubric results</span></span><i class=\"icon-rubric\"></i>{rubric_unread_dot}</a>\n\
                  <a href=\"#\" id=\"assignment_comment_{}\" class=\"toggle_comments_link tooltip\" aria-label=\"Read comments\" aria-haspopup=\"true\" aria-describedby=\"comment_count_for_assignment_{}\" {cmt_attrs}><span class=\"tooltip_wrap right\"><span class=\"tooltip_text\" id=\"comment_count_for_assignment_{}\">{cmt_count_text}</span></span><i class=\"icon-discussion standalone-icon\"></i><span class=\"comment_count\">{cmt_count_span}</span>{comment_unread_dot}</a>\n\
                  </td>\n<td></td>\n</tr>\n",
                 a.id, a.id, a.id, a.id
@@ -2020,9 +2204,39 @@ fn render_grade_summary_body(
                 ""
             };
             out.push_str(&format!(
-                "<tr id=\"rubric_{}\" class=\"rubric_assessments {rubric_graded_cls}\" style=\"display: none;\"></tr>\n",
+                "<tr id=\"rubric_{}\" class=\"rubric_assessments {rubric_graded_cls}\" style=\"display: none;\">",
                 a.id
             ));
+            if has_rubric_assessments {
+                out.push_str("<td colspan=\"6\">");
+                for vis in asg_rubrics {
+                    let assessor_label = if vis.can_read_assessor {
+                        format!("Assessment by {}", html_escape(&vis.assessor_name))
+                    } else {
+                        "Anonymous User".to_string()
+                    };
+                    let for_grading = if vis.use_for_grading { "for_grading" } else { "" };
+                    let has_rubric = rubric_map.contains_key(&vis.row.rubric_id);
+                    let div_id = if has_rubric {
+                        format!("rubric_{}", vis.row.rubric_id)
+                    } else {
+                        "default_rubric".to_string()
+                    };
+                    let data_rid = if has_rubric {
+                        vis.row.rubric_id.to_string()
+                    } else {
+                        "default".to_string()
+                    };
+                    out.push_str(&format!(
+                        "<div class=\"assessor\" style=\"text-align: right; margin-bottom: 5px\">{assessor_label}</div>\
+                         <div class=\"rubric-toggle\"><a href=\"#\" data-aria=\"rubric_{}\" class=\"screenreader-toggle pull-left\">Close Rubric</a></div>\
+                         <div class=\"react_rubric_container rubric {for_grading}\" id=\"{div_id}\" data-rubric-id=\"{data_rid}\" data-rubric-assessment-id=\"{}\" data-assignment-id=\"{}\" tabindex=\"0\"></div>",
+                        a.id, vis.row.id, a.id
+                    ));
+                }
+                out.push_str("</td>");
+            }
+            out.push_str("</tr>\n");
         }
 
         // Pseudo-assignment rows: grading period totals (when viewing all weighted GPs)
@@ -2298,3 +2512,173 @@ const RUBRIC_CRITERION_DIALOG: &str = r#"<div id="rubric_long_description_dialog
     </form>
   </div>
 </div>"#;
+
+#[derive(Clone)]
+struct VisibleRubricAssessment {
+    row: GradeSummaryRubricAssessmentRow,
+    assessor_name: String,
+    can_read_assessor: bool,
+    use_for_grading: bool,
+    strip_points: bool,
+}
+
+fn make_visible_rubric_assessment(
+    ra: &GradeSummaryRubricAssessmentRow,
+    a: &GradeSummaryAssignmentRow,
+    assoc: &GradeSummaryRubricAssociationRow,
+    me: i64,
+    can_view_all_grades: bool,
+    hide_assessor: bool,
+    strip_points: bool,
+) -> VisibleRubricAssessment {
+    let assessor_name = if hide_assessor {
+        "Unknown User".to_string()
+    } else {
+        ra.assessor_short_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or_else(|| ra.assessor_name.as_deref().filter(|s| !s.is_empty()))
+            .unwrap_or("Unknown User")
+            .to_string()
+    };
+    let can_read_assessor = if ra.assessor_id == me {
+        true
+    } else if !a.grader_names_visible_to_final_grader {
+        false
+    } else if ra.assessment_type.as_deref() == Some("grading") {
+        true
+    } else if !a.anonymous_peer_reviews.unwrap_or(false) {
+        true
+    } else {
+        can_view_all_grades
+    };
+    VisibleRubricAssessment {
+        row: ra.clone(),
+        assessor_name,
+        can_read_assessor,
+        use_for_grading: assoc.use_for_grading.unwrap_or(false),
+        strip_points,
+    }
+}
+
+fn decode_rubric_yaml(raw: Option<&str>) -> Result<Value, Fallback> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Ok(Value::Array(vec![]));
+    };
+    let doc = yaml::decode(s).map_err(|_| Fallback("grade_summary rubric YAML decode"))?;
+    yaml_to_json_rubric(&doc)
+}
+
+fn yaml_to_json_rubric(v: &Yaml) -> Result<Value, Fallback> {
+    Ok(match v {
+        Yaml::Nil => Value::Null,
+        Yaml::Bool(b) => json!(b),
+        Yaml::Int(n) => json!(n),
+        Yaml::Float(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .ok_or(Fallback("grade_summary rubric non-finite float"))?,
+        Yaml::BigDecimal(s) => {
+            let f = canvas_core::yaml::parse_bigdecimal(s)
+                .map_err(|_| Fallback("grade_summary rubric bigdecimal"))?;
+            serde_json::Number::from_f64(f)
+                .map(Value::Number)
+                .ok_or(Fallback("grade_summary rubric non-finite float"))?
+        }
+        Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
+        Yaml::Array(arr) => {
+            Value::Array(arr.iter().map(yaml_to_json_rubric).collect::<Result<_, _>>()?)
+        }
+        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
+            let mut m = Map::new();
+            for (k, val) in entries {
+                let key = match k {
+                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+                    Yaml::Int(n) => n.to_string(),
+                    _ => return Err(Fallback("grade_summary rubric non-string YAML key")),
+                };
+                m.insert(key, yaml_to_json_rubric(val)?);
+            }
+            Value::Object(m)
+        }
+        _ => return Err(Fallback("grade_summary rubric unsupported YAML")),
+    })
+}
+
+fn rubric_assoc_as_json(
+    assoc: &GradeSummaryRubricAssociationRow,
+    rqd: bool,
+) -> Result<Value, Fallback> {
+    let Ok(Value::Object(mut m)) = serde_json::from_str::<Value>(&assoc.row_json) else {
+        return Err(Fallback("grade_summary rubric_association row json"));
+    };
+    for key in ["created_at", "updated_at"] {
+        if let Some(Value::String(s)) = m.get(key) {
+            let t = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S%.f")
+                .map_err(|_| Fallback("grade_summary rubric_association timestamp"))?;
+            m.insert(key.into(), json!(crate::api::json::time(t.and_utc())));
+        }
+    }
+    if let Some(Value::String(s)) = m.get("summary_data") {
+        let doc = yaml::decode(s).map_err(|_| Fallback("grade_summary rubric_association YAML"))?;
+        m.insert("summary_data".into(), yaml_to_json_rubric(&doc)?);
+    }
+    let hide_points = rqd || assoc.hide_points.unwrap_or(false);
+    m.insert("hide_points".into(), json!(hide_points));
+    Ok(Value::Object(m))
+}
+
+fn serialize_grade_summary_rubric_assessment(
+    vis: &VisibleRubricAssessment,
+    assoc: &GradeSummaryRubricAssociationRow,
+    rqd: bool,
+) -> Result<Value, Fallback> {
+    let ra = &vis.row;
+    let mut data = decode_rubric_yaml(ra.data.as_deref())?;
+    let score = if vis.strip_points {
+        if let Value::Array(ref mut items) = data {
+            for item in items.iter_mut() {
+                if let Value::Object(obj) = item {
+                    obj.remove("points");
+                }
+            }
+        }
+        Value::Null
+    } else {
+        ra.score
+            .map(|s| json!((s * 10000.0).round() / 10000.0))
+            .unwrap_or(Value::Null)
+    };
+    let mut m = Map::new();
+    m.insert("id".into(), json!(ra.id));
+    m.insert("rubric_id".into(), json!(ra.rubric_id));
+    m.insert("rubric_association_id".into(), json!(ra.rubric_association_id));
+    m.insert("score".into(), score);
+    m.insert("artifact_type".into(), json!(ra.artifact_type));
+    m.insert("artifact_id".into(), json!(ra.artifact_id));
+    m.insert("artifact_attempt".into(), json!(ra.artifact_attempt));
+    m.insert("assessment_type".into(), json!(ra.assessment_type));
+    m.insert("assessor_id".into(), json!(ra.assessor_id));
+    m.insert("data".into(), data);
+    m.insert("rubric_association".into(), rubric_assoc_as_json(assoc, rqd)?);
+    Ok(Value::Object(m))
+}
+
+fn serialize_grade_summary_rubric(r: &GradeSummaryRubricRow) -> Result<Value, Fallback> {
+    let data = decode_rubric_yaml(r.data.as_deref())?;
+    let mut m = Map::new();
+    m.insert("id".into(), json!(r.id));
+    m.insert("title".into(), json!(r.title));
+    m.insert("context_id".into(), json!(r.context_id));
+    m.insert("context_type".into(), json!(r.context_type));
+    m.insert("points_possible".into(), json!(r.points_possible));
+    m.insert("reusable".into(), json!(r.reusable));
+    m.insert("public".into(), json!(r.public));
+    m.insert("read_only".into(), json!(r.read_only));
+    m.insert("free_form_criterion_comments".into(), json!(r.free_form_criterion_comments));
+    m.insert("hide_score_total".into(), json!(r.hide_score_total));
+    m.insert("data".into(), data.clone());
+    m.insert("rating_order".into(), json!(r.rating_order));
+    m.insert("button_display".into(), json!(r.button_display));
+    m.insert("criteria".into(), data);
+    Ok(Value::Object(m))
+}

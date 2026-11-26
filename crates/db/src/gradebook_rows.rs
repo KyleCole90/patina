@@ -2618,7 +2618,11 @@ pub struct GradeSummaryAssignmentRow {
     pub only_visible_to_overrides: bool,
     pub has_sub_assignments: bool,
     pub peer_reviews: Option<bool>,
+    pub anonymous_peer_reviews: Option<bool>,
     pub anonymous_grading: Option<bool>,
+    pub moderated_grading: Option<bool>,
+    pub grades_published_at: Option<NaiveDateTime>,
+    pub grader_names_visible_to_final_grader: bool,
     pub turnitin_enabled: Option<bool>,
     pub vericite_enabled: Option<bool>,
     pub suppress_assignment: Option<bool>,
@@ -2637,7 +2641,9 @@ pub async fn grade_summary_assignments(
                 a.omit_from_final_grade, a.muted,
                 COALESCE(a.only_visible_to_overrides, FALSE) AS only_visible_to_overrides,
                 COALESCE(a.has_sub_assignments, FALSE) AS has_sub_assignments,
-                a.peer_reviews, a.anonymous_grading,
+                a.peer_reviews, a.anonymous_peer_reviews, a.anonymous_grading,
+                a.moderated_grading, a.grades_published_at,
+                COALESCE(a.grader_names_visible_to_final_grader, TRUE) AS grader_names_visible_to_final_grader,
                 a.turnitin_enabled, a.vericite_enabled, a.suppress_assignment,
                 pp.post_manually
          FROM public.assignments a
@@ -2723,6 +2729,7 @@ pub struct GradeSummarySubmissionRow {
     pub seconds_late_override: Option<i64>,
     pub grading_period_id: Option<i64>,
     pub posted_at: Option<NaiveDateTime>,
+    pub posted_comments_at: Option<NaiveDateTime>,
     pub custom_grade_status_id: Option<i64>,
     pub cached_quiz_lti: bool,
     pub student_entered_score: Option<f64>,
@@ -2744,6 +2751,7 @@ pub async fn grade_summary_submissions(
                 s.workflow_state, s.submission_type, s.submitted_at,
                 s.cached_due_date, s.excused, s.late_policy_status,
                 s.seconds_late_override, s.grading_period_id, s.posted_at,
+                s.posted_comments_at,
                 s.custom_grade_status_id,
                 COALESCE(s.cached_quiz_lti, FALSE) AS cached_quiz_lti,
                 s.student_entered_score::float8 AS student_entered_score,
@@ -2872,6 +2880,132 @@ pub async fn grade_summary_unread_items(
     .await
 }
 
+pub async fn grade_summary_has_originality(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(false);
+    }
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM public.originality_reports
+            WHERE submission_id = ANY($1) AND workflow_state <> 'deleted'
+         )",
+    )
+    .bind(submission_ids)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryRubricAssociationRow {
+    pub id: i64,
+    pub rubric_id: Option<i64>,
+    pub association_id: Option<i64>,
+    pub use_for_grading: Option<bool>,
+    pub hide_points: Option<bool>,
+    pub row_json: String,
+}
+
+pub async fn grade_summary_rubric_associations(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<GradeSummaryRubricAssociationRow>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ra.id, ra.rubric_id, ra.association_id, ra.use_for_grading, ra.hide_points,
+                row_to_json(ra.*)::text AS row_json
+         FROM public.rubric_associations ra
+         WHERE ra.association_type = 'Assignment'
+           AND ra.association_id = ANY($1)
+           AND ra.workflow_state <> 'deleted'
+         ORDER BY ra.id ASC",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryRubricAssessmentRow {
+    pub id: i64,
+    pub rubric_id: i64,
+    pub rubric_association_id: i64,
+    pub user_id: i64,
+    pub assessor_id: i64,
+    pub score: Option<f64>,
+    pub artifact_type: Option<String>,
+    pub artifact_id: Option<i64>,
+    pub artifact_attempt: Option<i32>,
+    pub assessment_type: Option<String>,
+    pub data: Option<String>,
+    pub assessor_short_name: Option<String>,
+    pub assessor_name: Option<String>,
+}
+
+pub async fn grade_summary_rubric_assessments(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<Vec<GradeSummaryRubricAssessmentRow>, sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT ra.id, ra.rubric_id, ra.rubric_association_id, ra.user_id, ra.assessor_id,
+                ra.score::float8 AS score, ra.artifact_type, ra.artifact_id, ra.artifact_attempt,
+                ra.assessment_type, ra.data,
+                u.short_name AS assessor_short_name, u.name AS assessor_name
+         FROM public.rubric_assessments ra
+         LEFT JOIN public.users u ON u.id = ra.assessor_id
+         WHERE ra.artifact_type = 'Submission'
+           AND ra.artifact_id = ANY($1)
+         ORDER BY ra.id ASC",
+    )
+    .bind(submission_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradeSummaryRubricRow {
+    pub id: i64,
+    pub title: Option<String>,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub points_possible: Option<f64>,
+    pub reusable: Option<bool>,
+    pub public: Option<bool>,
+    pub read_only: Option<bool>,
+    pub free_form_criterion_comments: Option<bool>,
+    pub hide_score_total: Option<bool>,
+    pub data: Option<String>,
+    pub rating_order: Option<String>,
+    pub button_display: Option<String>,
+}
+
+pub async fn grade_summary_rubrics(
+    pool: &PgPool,
+    rubric_ids: &[i64],
+) -> Result<Vec<GradeSummaryRubricRow>, sqlx::Error> {
+    if rubric_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, title, context_id, context_type,
+                points_possible::float8 AS points_possible,
+                reusable, public, read_only, free_form_criterion_comments,
+                hide_score_total, data, rating_order, button_display
+         FROM public.rubrics
+         WHERE id = ANY($1)",
+    )
+    .bind(rubric_ids)
+    .fetch_all(pool)
+    .await
+}
+
 pub async fn grade_summary_has_rubrics_or_originality(
     pool: &PgPool,
     submission_ids: &[i64],
@@ -2995,4 +3129,37 @@ pub async fn grade_summary_user_has_nicknames(
     .bind(user_id)
     .fetch_one(pool)
     .await
+}
+
+pub async fn attachment_row_json(pool: &PgPool, id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT row_to_json(a)::text FROM public.attachments a WHERE a.id = $1")
+        .bind(id)
+        .fetch_optional(pool)
+        .await
+}
+
+/// Returns `(submission_id, assignment_id, user_id, grader_id)` for `gradebook_history_api#feed`.
+pub async fn submission_meta_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<(i64, i64, i64, Option<i64>)>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, assignment_id, user_id, grader_id
+         FROM public.submissions
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_time_zone(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT time_zone FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(|o| o.flatten())
 }
