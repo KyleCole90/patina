@@ -974,7 +974,7 @@ async fn show_assignment_inner(
     let (
         can_read,
         visible,
-        locked_is_some,
+        lock,
         can_update,
         can_grade,
         can_manage_assign_to,
@@ -990,7 +990,7 @@ async fn show_assignment_inner(
                 .ok_or(Unported("show assignment policy fact missing"))?;
             let can_read = p.grants(a_fact, Some(UserId(me)), "read");
             if !can_read {
-                return Ok((false, false, false, false, false, false, false, false));
+                return Ok((false, false, None, false, false, false, false, false));
             }
             let v = View {
                 p: &p,
@@ -1016,7 +1016,7 @@ async fn show_assignment_inner(
             Ok::<_, Unported>((
                 true,
                 visible,
-                lock.is_some(),
+                lock,
                 can_update,
                 can_grade,
                 can_manage_assign_to,
@@ -1059,9 +1059,6 @@ async fn show_assignment_inner(
     let is_quiz_lti = is_external_tool && rows.external_tool_tags.get(&asg_id).is_some_and(|t| t.url.as_deref().is_some_and(|u| u.contains("quizzes")));
     if is_external_tool || is_wiki_page {
         return Err(Fallback("assignments#show external_tool or wiki_page"));
-    }
-    if locked_is_some {
-        return Err(Fallback("assignments#show locked"));
     }
 
     let course_env = penv::course_env(pool, course_id)
@@ -1219,9 +1216,20 @@ async fn show_assignment_inner(
         env.insert("ASSET_PROCESSOR_EULA_LAUNCH_URLS".into(), json!([]));
         env.insert(
             "OBSERVER_OPTIONS".into(),
+            // `observed_users`: a student with an own enrollment sees only themself.
             json!({
-                "OBSERVED_USERS_LIST": [],
-                "CAN_ADD_OBSERVEE": false,
+                "OBSERVED_USERS_LIST": [{
+                    "id": me.to_string(),
+                    "name": shell.user.name.as_deref().unwrap_or(""),
+                    "created_at": shell.user.created_at.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    "sortable_name": canvas_db::courses_rows::user_sortable_name(pool, me)
+                        .await?
+                        .unwrap_or_else(|| shell.user.name.clone().unwrap_or_default()),
+                    "short_name": shell.user.short_name(),
+                }],
+                "CAN_ADD_OBSERVEE": shell.root_settings.get("self_registration").is_some_and(|v| {
+                    matches!(v.as_str(), Some("all" | "observer"))
+                }),
             }),
         );
         env.insert("enrollment_state".into(), json!("active"));
@@ -1271,7 +1279,22 @@ async fn show_assignment_inner(
         env.insert("COURSE_ID".into(), json!(course_id));
         env.insert("ISOBSERVER".into(), json!(false));
         env.insert("ORIGINALITY_REPORTS_FOR_A2".into(), json!(orig_reports));
-        env.insert("PREREQS".into(), json!({}));
+        // `assignment_prereqs`: the lock hash when locked by `unlock_at`. Module locks
+        // fall back above (`in_module`), and a passed `lock_at` keeps `can_view`.
+        let prereqs = match &lock {
+            Some(l) if l.unlock_at.is_some() => {
+                if l.context_module.is_some() {
+                    return Err(Fallback("assignments#show locked"));
+                }
+                let mut m = Map::new();
+                m.insert("unlock_at".into(), json!(l.unlock_at.map(|t| t.format("%Y-%m-%dT%H:%M:%SZ").to_string())));
+                m.insert("asset_string".into(), json!(l.asset_string));
+                Value::Object(m)
+            }
+            Some(l) if l.can_view != Some(true) => return Err(Fallback("assignments#show locked")),
+            _ => json!({}),
+        };
+        env.insert("PREREQS".into(), prereqs);
         env.insert("SUBMISSION_ID".into(), graphql_sub_id);
 
         let page = ctx.page(Page {
@@ -1295,6 +1318,10 @@ async fn show_assignment_inner(
             ..Page::default()
         });
         return page::render(&req, &shell, page).await;
+    }
+
+    if lock.is_some() {
+        return Err(Fallback("assignments#show locked"));
     }
 
     // Classic student view (when `assignments_2_student` is off) stays a narrow fallback.
