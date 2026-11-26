@@ -6,7 +6,7 @@
   </button>
   <div class="mobile-header-space"></div>
 {%- if crumbs %}
-    <a class="mobile-header-title expandable" href="{{ crumbs[0].url }}" role="button" aria-controls="mobileContextNavContainer">
+    <a class="mobile-header-title expandable" href="{{ crumbs[0].url or '' }}" role="button" aria-controls="mobileContextNavContainer">
       <div>{{ crumbs[0].name }}</div>
 {%- if crumbs|length > 1 %}
         <div>{{ crumbs[-1].name }}</div>
