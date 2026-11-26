@@ -104,6 +104,12 @@ pub struct Rows {
     pub course_sections: HashMap<i64, Vec<i64>>,
     /// Courses with an active course-level grading period group.
     pub grading_period_courses: HashSet<i64>,
+    /// Course -> its active course groups, then its term's active group.
+    pub period_groups: HashMap<i64, Vec<cdb::CoursePeriodGroup>>,
+    /// Grading period group -> its active grading periods.
+    pub grading_periods: HashMap<i64, Vec<cdb::GradingPeriod>>,
+    /// `(enrollment, grading period)` -> the active grading period score.
+    pub period_scores: HashMap<(i64, i64), db::Score>,
     pub viewer_nicknames: bool,
     /// Grading standards referenced by loaded courses or accounts.
     pub grading_standards: HashMap<i64, canvas_db::grading_config_rows::Standard>,
@@ -177,6 +183,24 @@ impl Rows {
         let students: Vec<i64> = enrollments.iter().filter(|e| enrollment::is_student(&e.kind)).map(|e| e.id).collect();
         for s in db::course_scores(pool, &students).await? {
             rows.scores.insert(s.enrollment_id, s);
+        }
+        if !course_json.is_empty() {
+            for g in cdb::course_period_groups(pool, &course_json).await? {
+                rows.period_groups.entry(g.course_id).or_default().push(g);
+            }
+            for list in rows.period_groups.values_mut() {
+                list.sort_by_key(|g| !g.course_group);
+            }
+            let groups = uniq(rows.period_groups.values().flatten().map(|g| g.id));
+            if !groups.is_empty() {
+                for p in cdb::active_grading_periods(pool, &groups).await? {
+                    rows.grading_periods.entry(p.grading_period_group_id).or_default().push(p);
+                }
+                let periods: Vec<i64> = rows.grading_periods.values().flatten().map(|p| p.id).collect();
+                for (gp, s) in db::grading_period_scores(pool, &students, &periods).await? {
+                    rows.period_scores.insert((s.enrollment_id, gp), s);
+                }
+            }
         }
         rows.roles = db::role_names(pool, &uniq(enrollments.iter().map(|e| e.role_id))).await?.into_iter().collect();
         if let Some(course) = need.course {

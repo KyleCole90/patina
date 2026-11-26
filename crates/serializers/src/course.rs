@@ -142,6 +142,13 @@ struct ScoreFlags {
     period_scores: bool,
 }
 
+struct CoursePeriods<'a> {
+    has: bool,
+    weighted: bool,
+    display_totals: bool,
+    current: Option<&'a cdb::GradingPeriod>,
+}
+
 fn has(list: &[String], name: &str) -> bool {
     list.iter().any(|s| s == name)
 }
@@ -435,10 +442,6 @@ impl View<'_> {
             period_info: period_scores && has_i("total_scores"),
             period_scores: period_scores && total_scores,
         };
-        let grading_periods = self.rows.grading_period_courses.contains(&id) || term.grading_period_group_id.is_some();
-        if period_scores && grading_periods {
-            return Err(Unported("current_grading_period_scores with grading periods"));
-        }
         if let Some(ids) = a.enrollments {
             let list = ids
                 .iter()
@@ -472,9 +475,10 @@ impl View<'_> {
             json.insert("overridden_course_visibility".into(), v.into());
         }
         if period_scores {
-            json.insert("has_grading_periods".into(), false.into());
-            json.insert("multiple_grading_periods_enabled".into(), false.into());
-            json.insert("has_weighted_grading_periods".into(), false.into());
+            let periods = self.course_periods(id)?;
+            json.insert("has_grading_periods".into(), periods.has.into());
+            json.insert("multiple_grading_periods_enabled".into(), periods.has.into());
+            json.insert("has_weighted_grading_periods".into(), periods.weighted.into());
         }
         Ok(json)
     }
@@ -569,10 +573,11 @@ impl View<'_> {
         }
         let student = is_student(&e.kind);
         if f.period_info && student {
-            m.insert("current_grading_period_id".into(), Value::Null);
-            m.insert("current_grading_period_title".into(), Value::Null);
-            m.insert("has_grading_periods".into(), false.into());
-            m.insert("multiple_grading_periods_enabled".into(), false.into());
+            let periods = self.course_periods(e.course_id)?;
+            m.insert("current_grading_period_id".into(), opt(periods.current.map(|p| p.id)));
+            m.insert("current_grading_period_title".into(), opt(periods.current.and_then(|p| p.title.clone())));
+            m.insert("has_grading_periods".into(), periods.has.into());
+            m.insert("multiple_grading_periods_enabled".into(), periods.has.into());
         }
         if f.total_scores && student {
             self.total_scores(e, f.period_scores, &mut m)?;
@@ -580,7 +585,43 @@ impl View<'_> {
         Ok(m)
     }
 
-    /// `CourseJson#total_scores`, with no grading periods.
+    /// `Course#grading_periods?`, `#weighted_grading_periods?`,
+    /// `#display_totals_for_all_grading_periods?` and
+    /// `CourseJson#current_grading_period`.
+    fn course_periods(&self, id: i64) -> Result<CoursePeriods<'_>, Unported> {
+        use chrono::Timelike;
+        let groups = self.rows.period_groups.get(&id).map(Vec::as_slice).unwrap_or(&[]);
+        let course_groups = groups.iter().filter(|g| g.course_group).count();
+        if course_groups > 1 {
+            // `grading_period_groups.detect` has no ORDER BY
+            return Err(Unported("several active course grading period groups"));
+        }
+        let Some(group) = groups.first() else {
+            return Ok(CoursePeriods { has: false, weighted: false, display_totals: false, current: None });
+        };
+        // `GradingPeriod#date_for_comparison`: compared to the minute
+        let minute = |t: chrono::NaiveDateTime| t.with_second(0).and_then(|t| t.with_nanosecond(0)).unwrap_or(t);
+        let now = minute(self.p.now());
+        let mut current = self
+            .rows
+            .grading_periods
+            .get(&group.id)
+            .into_iter()
+            .flatten()
+            .filter(|p| minute(p.start_date) < now && now <= minute(p.end_date));
+        let first = current.next();
+        if current.next().is_some() {
+            return Err(Unported("overlapping current grading periods"));
+        }
+        Ok(CoursePeriods {
+            has: true,
+            weighted: course_groups == 0 && group.weighted,
+            display_totals: group.display_totals_for_all_grading_periods,
+            current: first,
+        })
+    }
+
+    /// `CourseJson#total_scores`.
     fn total_scores(&self, e: &Enrollment, period_scores: bool, m: &mut Map<String, Value>) -> Result<(), Unported> {
         let course = self.course(e.course_id);
         // `course.allow_final_grade_override?`
@@ -635,13 +676,31 @@ impl View<'_> {
             m.insert("computed_final_score".into(), opt(fin));
         }
         if period_scores {
-            m.insert("totals_for_all_grading_periods_option".into(), false.into());
-            for k in ["current_score", "final_score", "current_grade", "final_grade"] {
-                m.insert(format!("current_period_computed_{k}"), Value::Null);
-            }
+            let periods = self.course_periods(e.course_id)?;
+            m.insert("totals_for_all_grading_periods_option".into(), periods.display_totals.into());
+            let ps = periods.current.and_then(|p| self.rows.period_scores.get(&(e.id, p.id)));
+            let pfield = |f: fn(&canvas_db::serializer_rows::Score) -> Option<f64>| ps.and_then(f);
+            let pov = if allow_override { pfield(|s| s.override_score) } else { None };
+            // `computed_*` for graders, else `effective_*` (the override wins)
+            let (cur, fin) = (pfield(|s| s.current_score), pfield(|s| s.final_score));
+            let (cur, fin) = if admin { (cur, fin) } else { (pov.or(cur), pov.or(fin)) };
+            m.insert("current_period_computed_current_score".into(), opt(cur));
+            m.insert("current_period_computed_final_score".into(), opt(fin));
+            m.insert("current_period_computed_current_grade".into(), grade(cur)?);
+            m.insert("current_period_computed_final_grade".into(), grade(fin)?);
             if admin {
-                for k in ["current_score", "final_score", "current_grade", "final_grade"] {
-                    m.insert(format!("current_period_unposted_{k}"), Value::Null);
+                let (ucur, ufin) = (pfield(|s| s.unposted_current_score), pfield(|s| s.unposted_final_score));
+                m.insert("current_period_unposted_current_score".into(), opt(ucur));
+                m.insert("current_period_unposted_final_score".into(), opt(ufin));
+                m.insert("current_period_unposted_current_grade".into(), grade(ucur)?);
+                m.insert("current_period_unposted_final_grade".into(), grade(ufin)?);
+                if let Some(os) = pov {
+                    if let Value::String(g) = grade(Some(os))? {
+                        if !g.is_empty() {
+                            m.insert("current_period_override_grade".into(), g.into());
+                        }
+                    }
+                    m.insert("current_period_override_score".into(), os.into());
                 }
             }
         }

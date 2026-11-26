@@ -524,3 +524,42 @@ pub async fn any_admin_analytics_tool(pool: &PgPool) -> Result<bool, sqlx::Error
     .fetch_one(pool)
     .await
 }
+
+/// The active grading period scores of the enrollments in the periods,
+/// as `(grading_period_id, score)`.
+pub async fn grading_period_scores(
+    pool: &PgPool,
+    enrollment_ids: &[i64],
+    period_ids: &[i64],
+) -> Result<Vec<(i64, Score)>, sqlx::Error> {
+    let rows: Vec<(i64, i64, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>, Option<f64>)> =
+        sqlx::query_as(
+            "SELECT grading_period_id, enrollment_id, current_score::float8, final_score::float8,
+                    unposted_current_score::float8, unposted_final_score::float8, override_score::float8,
+                    current_points::float8, unposted_current_points::float8
+             FROM public.scores
+             WHERE enrollment_id = ANY($1) AND grading_period_id = ANY($2) AND workflow_state <> 'deleted'",
+        )
+        .bind(enrollment_ids)
+        .bind(period_ids)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            (
+                r.0,
+                Score {
+                    enrollment_id: r.1,
+                    current_score: r.2,
+                    final_score: r.3,
+                    unposted_current_score: r.4,
+                    unposted_final_score: r.5,
+                    override_score: r.6,
+                    current_points: r.7,
+                    unposted_current_points: r.8,
+                },
+            )
+        })
+        .collect())
+}

@@ -193,3 +193,50 @@ pub async fn has_course_nicknames(pool: &PgPool, user_id: i64) -> Result<bool, s
     .fetch_one(pool)
     .await
 }
+
+/// An active grading period group a course or its term uses.
+#[derive(Clone, Debug, FromRow)]
+pub struct CoursePeriodGroup {
+    pub course_id: i64,
+    pub id: i64,
+    pub course_group: bool,
+    pub weighted: bool,
+    pub display_totals_for_all_grading_periods: bool,
+}
+
+/// The courses' active course-level grading period groups and their terms'
+/// active groups (`Course#relevant_grading_period_group` candidates).
+pub async fn course_period_groups(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<CoursePeriodGroup>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT c.id AS course_id, g.id, g.course_id IS NOT NULL AS course_group,
+                COALESCE(g.weighted, false) AS weighted, g.display_totals_for_all_grading_periods
+         FROM public.courses c
+         JOIN public.enrollment_terms t ON t.id = c.enrollment_term_id
+         JOIN public.grading_period_groups g ON g.workflow_state = 'active'
+           AND (g.course_id = c.id OR g.id = t.grading_period_group_id)
+         WHERE c.id = ANY($1)",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct GradingPeriod {
+    pub id: i64,
+    pub grading_period_group_id: i64,
+    pub title: Option<String>,
+    pub start_date: NaiveDateTime,
+    pub end_date: NaiveDateTime,
+}
+
+/// The groups' active grading periods (`group.grading_periods.active`).
+pub async fn active_grading_periods(pool: &PgPool, group_ids: &[i64]) -> Result<Vec<GradingPeriod>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, grading_period_group_id, title, start_date, end_date FROM public.grading_periods
+         WHERE grading_period_group_id = ANY($1) AND workflow_state = 'active'",
+    )
+    .bind(group_ids)
+    .fetch_all(pool)
+    .await
+}
