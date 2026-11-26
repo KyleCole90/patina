@@ -32,6 +32,7 @@ use crate::routes::auth::crypto::{
     canvas_slug, friendly_token, normalize_unique_id_ascii, random_uuid, scrypt_encrypt,
     verify_pseudonym_password,
 };
+use crate::routes::auth::login_pages;
 use crate::routes::auth::oauth2;
 use crate::routes::auth::redis_client::RedisClient;
 use crate::routes::auth::session_cookie::{
@@ -411,6 +412,11 @@ async fn canvas_create_action(
         .await
         .map_err(|_| Fallback("db error"))?;
 
+    let now_dt = ctx.clock.now();
+    let now_ts = now_dt.timestamp();
+    let now = now_dt.naive_utc();
+    let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
+
     // 1. CSRF check (`Login::CanvasController#create` lines 57-63)
     //    If authenticity_token param is present OR referer is NOT trusted, verify CSRF!
     let has_auth_token_param = params.value("authenticity_token").is_some();
@@ -422,15 +428,23 @@ async fn canvas_create_action(
             header_str(&parts.headers, "x-csrf-token"),
         ];
         if !submitted.iter().any(|t| ctx.csrf.accepts(*t)) {
-            return unsuccessful_login(is_json, "Invalid Authenticity Token");
+            return unsuccessful_login(
+                &ctx,
+                &parts,
+                &params,
+                root_row.as_ref(),
+                &canvas_aac,
+                &mut sess,
+                cookie_key,
+                now_ts,
+                is_json,
+                "Invalid Authenticity Token",
+            )
+            .await;
         }
     }
 
     // 2. Session fixation protection (`reset_session_for_login`)
-    let now_dt = ctx.clock.now();
-    let now_ts = now_dt.timestamp();
-    let now = now_dt.naive_utc();
-    let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
     sess.reset_saving_keys(LOGIN_SAVED_SESSION_KEYS);
 
     // 3. Blank password check
@@ -441,7 +455,19 @@ async fn canvas_create_action(
         .to_string();
     let password = params.get("pseudonym_session[password]").unwrap_or("");
     if params.value("pseudonym_session").is_none() || password.is_empty() {
-        return unsuccessful_login(is_json, "No password was given");
+        return unsuccessful_login(
+            &ctx,
+            &parts,
+            &params,
+            root_row.as_ref(),
+            &canvas_aac,
+            &mut sess,
+            cookie_key,
+            now_ts,
+            is_json,
+            "No password was given",
+        )
+        .await;
     }
 
     let remember_me = matches!(
@@ -454,9 +480,18 @@ async fn canvas_create_action(
 
     if unique_id_raw.len() > 255 {
         return unsuccessful_login(
+            &ctx,
+            &parts,
+            &params,
+            root_row.as_ref(),
+            &canvas_aac,
+            &mut sess,
+            cookie_key,
+            now_ts,
             is_json,
             "Please verify your username or password and try again.",
-        );
+        )
+        .await;
     }
 
     let Some(unique_id_norm) = normalize_unique_id_ascii(&unique_id_raw) else {
@@ -496,7 +531,11 @@ async fn canvas_create_action(
         if !pw_ok && has_ldap && ps.authentication_provider_id.is_none() {
             return Err(Fallback("LDAP fallback login"));
         }
-        if !pw_ok && !is_json {
+        if !pw_ok
+            && !is_json
+            && !login_pages::can_render_login_error(&ctx, &parts, root_row.as_ref(), &canvas_aac)
+                .await?
+        {
             return Err(Fallback("HTML login error page"));
         }
         let acct_for_ps = root_row.as_ref();
@@ -571,7 +610,19 @@ async fn canvas_create_action(
                 "You have recently logged in multiple times too quickly. Please wait a few seconds and try again."
             }
         };
-        return unsuccessful_login(is_json, msg);
+        return unsuccessful_login(
+            &ctx,
+            &parts,
+            &params,
+            root_row.as_ref(),
+            &canvas_aac,
+            &mut sess,
+            cookie_key,
+            now_ts,
+            is_json,
+            msg,
+        )
+        .await;
     }
 
     let Some((mut ps, needs_rehash)) = matched_pseudonym else {
@@ -589,9 +640,6 @@ async fn canvas_create_action(
                 .filter(|u| !u.is_empty()),
         };
         if let Some(url) = link_url {
-            if !is_json {
-                return Err(Fallback("HTML invalid login with login_help_url"));
-            }
             let escaped = url
                 .replace('&', "&amp;")
                 .replace('"', "&quot;")
@@ -600,12 +648,33 @@ async fn canvas_create_action(
             let msg = format!(
                 "Please verify your username or password and try again. Trouble logging in? <a href=\"{escaped}\">Check out our Login FAQs</a>."
             );
-            return unsuccessful_login(true, &msg);
+            return unsuccessful_login(
+                &ctx,
+                &parts,
+                &params,
+                root_row.as_ref(),
+                &canvas_aac,
+                &mut sess,
+                cookie_key,
+                now_ts,
+                is_json,
+                &msg,
+            )
+            .await;
         }
         return unsuccessful_login(
+            &ctx,
+            &parts,
+            &params,
+            root_row.as_ref(),
+            &canvas_aac,
+            &mut sess,
+            cookie_key,
+            now_ts,
             is_json,
             "Please verify your username or password and try again.",
-        );
+        )
+        .await;
     };
 
     // 6. Check user availability (deleted user refused!)
@@ -614,15 +683,33 @@ async fn canvas_create_action(
         .map_err(|_| Fallback("db error"))?;
     let Some(user) = user else {
         return unsuccessful_login(
+            &ctx,
+            &parts,
+            &params,
+            root_row.as_ref(),
+            &canvas_aac,
+            &mut sess,
+            cookie_key,
+            now_ts,
             is_json,
             "That user account has been deleted.  Please contact your system administrator to have your account re-activated.",
-        );
+        )
+        .await;
     };
     if user.workflow_state == "deleted" {
         return unsuccessful_login(
+            &ctx,
+            &parts,
+            &params,
+            root_row.as_ref(),
+            &canvas_aac,
+            &mut sess,
+            cookie_key,
+            now_ts,
             is_json,
             "That user account has been deleted.  Please contact your system administrator to have your account re-activated.",
-        );
+        )
+        .await;
     }
 
     // 7. Check MFA / wrong-account redirect / terms of use
@@ -846,18 +933,28 @@ async fn check_require_acceptance_of_terms(
     Ok(true)
 }
 
-fn unsuccessful_login(is_json: bool, message: &str) -> Outcome {
+#[allow(clippy::too_many_arguments)]
+async fn unsuccessful_login(
+    ctx: &Ctx,
+    parts: &axum::http::request::Parts,
+    params: &Params,
+    root_row: Option<&AuthAccountRow>,
+    canvas_ap: &db::AuthProviderRow,
+    sess: &mut SessionHash,
+    cookie_key: &canvas_core::cookie::CookieKey,
+    now_ts: i64,
+    is_json: bool,
+    message: &str,
+) -> Outcome {
     if is_json {
         let res = api_json::Encoding::default()
             .render(StatusCode::BAD_REQUEST, json!({ "errors": [message] }));
         Ok(res)
     } else {
-        // HTML login error renders the full login page with flash[:error] in Rails,
-        // returning 400 (note: only called before/without double-counting or for classic form).
-        // Return 400 HTML with flash error when not needing full ERB, OR fall back?
-        // Wait: Selenium `login_logout_spec.rb` expects `#flash_message_holder` in HTML body.
-        // Fall back only for non-JSON HTML error page so Selenium flash check passes cleanly.
-        Err(Fallback("HTML login error page"))
+        login_pages::render_login_error(
+            ctx, parts, params, root_row, canvas_ap, sess, cookie_key, now_ts, message,
+        )
+        .await
     }
 }
 

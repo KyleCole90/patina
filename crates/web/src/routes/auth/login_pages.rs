@@ -210,9 +210,6 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
     if params.get("session_token").is_some() {
         return Err(Fallback("initiate_session_from_token"));
     }
-    if params.get("message").is_some() || params.get("password_changed").is_some() {
-        return Err(Fallback("login/canvas flash query param"));
-    }
 
     // `forbid_on_files_domain`
     let host = header_str(&parts.headers, "host").unwrap_or("localhost");
@@ -246,9 +243,10 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
     }
 
     let pool = ctx.app.db.default_pool();
-    if canvas_db::settings::get(pool, "enable_page_views")
-        .await?
-        .is_some_and(|v| v != "false")
+    if ctx.login.is_some()
+        && canvas_db::settings::get(pool, "enable_page_views")
+            .await?
+            .is_some_and(|v| v != "false")
     {
         return Err(Fallback("page views"));
     }
@@ -300,31 +298,27 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
     let mut outgoing_session_cookie: Option<HeaderValue> = None;
     let mut used_remember_me = false;
     let mut logged_out_flash = false;
+    let mut flash_notices = Vec::new();
     if let Some(cookie_key) = ctx.app.cookie_key.as_ref() {
         let mut sess = SessionHash::from_headers(cookie_key, &parts.headers, now_ts);
         used_remember_me = matches!(sess.get("used_remember_me_token"), Some(SessionVal::Bool(true)));
-        if let Some(flash) = sess.get("flash").cloned()
-            && let Some(SessionVal::Hash(entries, _)) = hash_get(&flash, "flashes")
-        {
-            for (k, v) in entries {
-                let key_str = match k {
-                    SessionVal::Symbol(s) => s.clone(),
-                    SessionVal::Str(b, _) => String::from_utf8_lossy(&b).into_owned(),
-                    _ => String::new(),
-                };
-                if key_str == "logged_out" {
-                    if !matches!(v, SessionVal::Nil | SessionVal::Bool(false)) {
-                        logged_out_flash = true;
-                    }
-                } else if !matches!(v, SessionVal::Nil | SessionVal::Bool(false)) {
-                    return Err(Fallback("login/canvas incoming session flash"));
-                }
-            }
-            if logged_out_flash {
-                sess.delete("flash");
-                outgoing_session_cookie = Some(sess.to_set_cookie(cookie_key, now_ts));
-            }
+        if let Some(flash) = sess.get("flash").cloned() {
+            let Some((notices, lo)) = extract_flash_notices(&flash) else {
+                return Err(Fallback("login/canvas incoming session flash"));
+            };
+            flash_notices = notices;
+            logged_out_flash = lo;
+            sess.delete("flash");
+            outgoing_session_cookie = Some(sess.to_set_cookie(cookie_key, now_ts));
         }
+    }
+    if let Some(msg) = params.get("message") {
+        flash_notices.retain(|n| n.get("type").and_then(Value::as_str) != Some("error"));
+        flash_notices.insert(0, json!({ "type": "error", "content": msg, "icon": "warning" }));
+    }
+    if params.get("password_changed") == Some("1") {
+        flash_notices.retain(|n| n.get("type").and_then(Value::as_str) != Some("success"));
+        flash_notices.push(json!({ "type": "success", "content": "Your password has been changed.", "icon": "check" }));
     }
 
     // Feature flags on domain root account & site admin
@@ -437,6 +431,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
             self_reg_type,
             confetti_branding,
             discovery_allowed,
+            &flash_notices,
         )
         .await?
     } else {
@@ -462,6 +457,7 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
             logged_out_flash,
             &masked_csrf,
             confetti_branding,
+            &flash_notices,
         )
         .await?
     };
@@ -490,6 +486,305 @@ async fn canvas_new_action(ctx: Ctx, parts: axum::http::request::Parts) -> Outco
     Ok(res)
 }
 
+fn session_val_to_json(v: &SessionVal) -> Option<Value> {
+    match v {
+        SessionVal::Nil => Some(Value::Null),
+        SessionVal::Bool(b) => Some(Value::Bool(*b)),
+        SessionVal::Int(n) => Some(json!(n)),
+        SessionVal::Str(b, _) => Some(Value::String(String::from_utf8(b.clone()).ok()?)),
+        SessionVal::Symbol(s) => Some(Value::String(s.clone())),
+        SessionVal::Hash(entries, _) => {
+            let mut m = Map::new();
+            for (k, val) in entries {
+                let ks = match k {
+                    SessionVal::Symbol(s) => s.clone(),
+                    SessionVal::Str(b, _) => String::from_utf8(b.clone()).ok()?,
+                    _ => return None,
+                };
+                m.insert(ks, session_val_to_json(val)?);
+            }
+            Some(Value::Object(m))
+        }
+        _ => None,
+    }
+}
+
+/// Convert `session["flash"]` into `(ENV.notices, logged_out_flash)`, matching
+/// `ApplicationController#flash_notices`. Returns `None` on unsupported keys/types.
+fn extract_flash_notices(flash: &SessionVal) -> Option<(Vec<Value>, bool)> {
+    let key_str = |v: &SessionVal| match v {
+        SessionVal::Symbol(s) => Some(s.clone()),
+        SessionVal::Str(b, _) => String::from_utf8(b.clone()).ok(),
+        _ => None,
+    };
+    let discard: Vec<String> = match hash_get(flash, "discard") {
+        None | Some(SessionVal::Nil) => Vec::new(),
+        Some(SessionVal::Array(items)) => items.iter().map(key_str).collect::<Option<_>>()?,
+        Some(_) => return None,
+    };
+    let Some(SessionVal::Hash(entries, _)) = hash_get(flash, "flashes") else {
+        return Some((Vec::new(), false));
+    };
+    let mut logged_out = false;
+    let mut error = None;
+    let mut warning = None;
+    let mut info = None;
+    let mut html_notice = None;
+    let mut notice = None;
+    for (k, v) in entries {
+        let ks = key_str(k)?;
+        if discard.contains(&ks) || matches!(v, SessionVal::Nil | SessionVal::Bool(false)) {
+            continue;
+        }
+        match ks.as_str() {
+            "logged_out" => logged_out = true,
+            "error" => error = Some(session_val_to_json(v)?),
+            "warning" => warning = Some(session_val_to_json(v)?),
+            "info" => info = Some(session_val_to_json(v)?),
+            "html_notice" => html_notice = Some(session_val_to_json(v)?),
+            "notice" => notice = Some(session_val_to_json(v)?),
+            _ => return None,
+        }
+    }
+    let mut notices = Vec::new();
+    if let Some(c) = error {
+        notices.push(json!({ "type": "error", "content": c, "icon": "warning" }));
+    }
+    if let Some(c) = warning {
+        notices.push(json!({ "type": "warning", "content": c, "icon": "warning" }));
+    }
+    if let Some(c) = info {
+        notices.push(json!({ "type": "info", "content": c, "icon": "info" }));
+    }
+    if let Some(c) = html_notice {
+        notices.push(json!({ "type": "success", "content": { "html": c }, "icon": "check" }));
+    } else if let Some(c) = notice {
+        notices.push(json!({ "type": "success", "content": c, "icon": "check" }));
+    }
+    Some((notices, logged_out))
+}
+
+fn is_mobile_or_office_ua(headers: &HeaderMap) -> bool {
+    let ua = header_str(headers, "user-agent")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [
+        "ipod",
+        "iphone",
+        "ipad",
+        "android",
+        "ms-office",
+        "microsoft office",
+        "word",
+        "excel",
+        "powerpoint",
+        "onenote",
+    ]
+    .iter()
+    .any(|m| ua.contains(m))
+}
+
+/// Fast check before mutating login lockout state on HTML login failure.
+pub(crate) async fn can_render_login_error(
+    ctx: &Ctx,
+    parts: &axum::http::request::Parts,
+    root_row: Option<&AuthAccountRow>,
+    canvas_ap: &AuthProviderRow,
+) -> Result<bool, Fallback> {
+    if !ctx.app.test_mode || is_mobile_or_office_ua(&parts.headers) {
+        return Ok(false);
+    }
+    let Some(root_row) = root_row else {
+        return Ok(false);
+    };
+    if root_row
+        .default_locale
+        .as_deref()
+        .is_some_and(|l| !l.is_empty() && l != "en")
+    {
+        return Ok(false);
+    }
+    let pool = ctx.app.db.default_pool();
+    if canvas_db::settings::get(pool, "deferred_js_bundles")
+        .await?
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Ok(false);
+    }
+    if db::account_brand_config_md5(pool, root_row.id)
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .is_some()
+    {
+        return Ok(false);
+    }
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .map(|a| a.id);
+    let mut acc_ids = vec![root_row.id];
+    if let Some(sa) = site_admin_id {
+        acc_ids.push(sa);
+    }
+    let (new_login_ui, default_recaptcha) = eval_policy(ctx, &[], &acc_ids, |p| {
+        let new_ui = p.feature_enabled(AccountId(root_row.id), "login_registration_ui_identity");
+        let recaptcha = site_admin_id
+            .is_some_and(|sa| p.feature_enabled(AccountId(sa), "default_recaptcha_registration_enable"));
+        (new_ui, recaptcha)
+    })
+    .await?;
+    let captcha_enabled = serde_json::from_str::<Value>(&canvas_ap.settings)
+        .ok()
+        .and_then(|v| v.get("enable_captcha").and_then(Value::as_bool))
+        .unwrap_or(default_recaptcha);
+    if captcha_enabled {
+        return Ok(false);
+    }
+    if !new_login_ui && canvas_ap.jit_provisioning && canvas_ap.auth_filter.as_deref() == Some("observer") {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Renders `Login::CanvasController#unsuccessful_login` HTML 400 response with
+/// `flash[:error] = { html: message, timeout: 15_000 }` rendered into `ENV.notices`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn render_login_error(
+    ctx: &Ctx,
+    parts: &axum::http::request::Parts,
+    params: &Params,
+    root_row: Option<&AuthAccountRow>,
+    canvas_ap: &AuthProviderRow,
+    sess: &mut SessionHash,
+    cookie_key: &canvas_core::cookie::CookieKey,
+    now_ts: i64,
+    message: &str,
+) -> Outcome {
+    if !can_render_login_error(ctx, parts, root_row, canvas_ap).await? {
+        return Err(Fallback("HTML login error page"));
+    }
+    let Some(root_row) = root_row else {
+        return Err(Fallback("HTML login error page"));
+    };
+    let pool = ctx.app.db.default_pool();
+    let root_id = root_row.id;
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await
+        .map_err(|_| Fallback("db error"))?
+        .map(|a| a.id);
+    let mut acc_ids = vec![root_id];
+    if let Some(sa) = site_admin_id {
+        acc_ids.push(sa);
+    }
+    let (new_login_ui, confetti_branding, discovery_allowed) = eval_policy(ctx, &[], &acc_ids, |p| {
+        let root = AccountId(root_id);
+        let new_ui = p.feature_enabled(root, "login_registration_ui_identity");
+        let confetti = site_admin_id.is_some_and(|sa| p.feature_enabled(AccountId(sa), "confetti_branding"));
+        let disc = p.feature_enabled(root, "native_discovery_page");
+        (new_ui, confetti, disc)
+    })
+    .await?;
+
+    let all_aps = db::list_active_auth_providers(pool, root_id)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let aacs_with_buttons: Vec<&AuthProviderRow> = all_aps
+        .iter()
+        .filter(|ap| ap.auth_type.as_deref().is_some_and(|t| auth_type_svg(t).is_some()))
+        .collect();
+
+    let a = assets::get().map_err(Fallback)?;
+    let shard = canvas_db::default_shard_id(pool)
+        .await
+        .map_err(|_| Fallback("db error"))?;
+    let (masked_csrf, csrf_set_cookie) = ensure_csrf_token(&parts.headers);
+    let host = header_str(&parts.headers, "host").unwrap_or("localhost");
+    let scheme = header_str(&parts.headers, "x-forwarded-proto").unwrap_or("http");
+    let base_url = format!("{scheme}://{host}");
+    let default_host = header_str(&parts.headers, "x-canvas-test-host")
+        .filter(|s| !s.is_empty())
+        .unwrap_or(host);
+    let allow_robot_indexing =
+        account_setting_bool(root_row.settings.as_deref(), "enable_search_indexing", false)
+            && !account_setting_bool(root_row.settings.as_deref(), "disable_login_search_indexing", false);
+    let login_handle_name = account_setting_str(root_row.settings.as_deref(), "login_handle_name")
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "Email".to_string());
+    let enable_course_catalog =
+        account_setting_bool(root_row.settings.as_deref(), "enable_course_catalog", false);
+    let self_reg_type: Option<&str> = if canvas_ap.jit_provisioning {
+        match canvas_ap.auth_filter.as_deref() {
+            Some("all") => Some("all"),
+            Some("observer") => Some("observer"),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let notices = vec![json!({
+        "type": "error",
+        "content": { "html": message, "timeout": 15000 },
+        "icon": "warning",
+    })];
+
+    let html = if new_login_ui {
+        render_new_login_html(
+            pool,
+            a,
+            shard,
+            root_row,
+            &aacs_with_buttons,
+            params,
+            &base_url,
+            default_host,
+            allow_robot_indexing,
+            &login_handle_name,
+            enable_course_catalog,
+            false,
+            self_reg_type,
+            confetti_branding,
+            discovery_allowed,
+            &notices,
+        )
+        .await?
+    } else {
+        render_classic_login_html(
+            pool,
+            a,
+            shard,
+            root_row,
+            &aacs_with_buttons,
+            params,
+            &base_url,
+            default_host,
+            allow_robot_indexing,
+            &login_handle_name,
+            enable_course_catalog,
+            false,
+            self_reg_type,
+            false,
+            false,
+            &masked_csrf,
+            confetti_branding,
+            &notices,
+        )
+        .await?
+    };
+
+    let mut res = (StatusCode::BAD_REQUEST, html).into_response();
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache, no-store, max-age=0, must-revalidate"));
+    h.insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    if let Some(c) = csrf_set_cookie {
+        h.append(header::SET_COOKIE, c);
+    }
+    h.append(header::SET_COOKIE, sess.to_set_cookie(cookie_key, now_ts));
+    Ok(res)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_anon_env(
     a: &assets::Assets,
@@ -499,6 +794,7 @@ fn build_anon_env(
     default_host: &str,
     confetti_branding: bool,
     new_login_ui: bool,
+    notices: &[Value],
 ) -> Result<Value, Fallback> {
     let variant = "new_styles_normal_contrast";
     let hc_variant = "new_styles_high_contrast";
@@ -583,7 +879,7 @@ fn build_anon_env(
     env.insert("USE_CLASSIC_FONT".into(), json!(false));
     env.insert("LOCALE_TRANSLATION_FILE".into(), json!(translation));
     env.insert("ACCOUNT_ID".into(), json!(root.id.to_string()));
-    env.insert("notices".into(), json!([]));
+    env.insert("notices".into(), Value::Array(notices.to_vec()));
     env.insert("active_context_tab".into(), Value::Null);
     Ok(Value::Object(env))
 }
@@ -727,8 +1023,9 @@ async fn render_new_login_html(
     self_reg_type: Option<&str>,
     confetti_branding: bool,
     discovery_allowed: bool,
+    notices: &[Value],
 ) -> Result<String, Fallback> {
-    let env_val = build_anon_env(a, shard, root, base_url, default_host, confetti_branding, true)?;
+    let env_val = build_anon_env(a, shard, root, base_url, default_host, confetti_branding, true, notices)?;
 
     // Terms of service (`TermsOfService.ensure_terms_for_account`)
     let tos = db::find_terms_of_service(pool, root.id)
@@ -893,8 +1190,9 @@ async fn render_classic_login_html(
     logged_out_flash: bool,
     masked_csrf: &str,
     confetti_branding: bool,
+    notices: &[Value],
 ) -> Result<String, Fallback> {
-    let env_val = build_anon_env(a, shard, root, base_url, default_host, confetti_branding, false)?;
+    let env_val = build_anon_env(a, shard, root, base_url, default_host, confetti_branding, false, notices)?;
     let btn_type = if previewing { "button" } else { "submit" };
     let unique_id = params
         .get("login_hint")
@@ -1272,4 +1570,47 @@ async fn oauth2_confirm_page(
         res.headers_mut().append(header::SET_COOKIE, c);
     }
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::routes::auth::session_cookie::marshal_hash;
+
+    #[test]
+    fn extract_flash_notices_matches_rails_order_and_discard() {
+        let flash = marshal_hash(vec![
+            ("discard", SessionVal::Array(vec![SessionVal::str_utf8("warning")])),
+            (
+                "flashes",
+                marshal_hash(vec![
+                    ("notice", SessionVal::str_utf8("Signed in")),
+                    ("warning", SessionVal::str_utf8("Ignored")),
+                    (
+                        "error",
+                        marshal_hash(vec![
+                            ("html", SessionVal::str_utf8("Bad login")),
+                            ("timeout", SessionVal::Int(15_000)),
+                        ]),
+                    ),
+                    ("logged_out", SessionVal::Bool(true)),
+                ]),
+            ),
+        ]);
+        let (notices, logged_out) = extract_flash_notices(&flash).expect("supported");
+        assert!(logged_out);
+        assert_eq!(
+            notices,
+            vec![
+                json!({ "type": "error", "content": { "html": "Bad login", "timeout": 15000 }, "icon": "warning" }),
+                json!({ "type": "success", "content": "Signed in", "icon": "check" }),
+            ]
+        );
+
+        let unknown = marshal_hash(vec![(
+            "flashes",
+            marshal_hash(vec![("custom_key", SessionVal::str_utf8("x"))]),
+        )]);
+        assert!(extract_flash_notices(&unknown).is_none());
+    }
 }
