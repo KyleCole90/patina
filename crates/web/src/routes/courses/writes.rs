@@ -11,16 +11,18 @@ use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, RubyValue, Value as YamlVal};
 use canvas_db::assignments_store as astore;
-use canvas_db::courses_rows::{self as cdb, CourseAuditRecord, CourseUpdateFields};
+use canvas_db::courses_rows::{self as cdb, CourseAuditRecord, CourseUpdateFields, NewCourseRow};
 use canvas_db::feature_flags::ContextRef;
+use canvas_db::migrations_rows::{self as mdb, NewContentMigration};
 use canvas_jobs::progress;
+use canvas_jobs::queue::{Strand, priority};
 use canvas_jobs::ruby::{self as ruby_jobs, PerformableMethod, RubyJob, RubyOptions, shard_id_from_default};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::facts::Settings;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_serializers::course::CourseArgs;
 use canvas_serializers::{Need, Rows};
-use chrono::{DateTime, NaiveDateTime};
+use chrono::{DateTime, NaiveDate, NaiveDateTime};
 use serde_json::{Map, Value, json};
 
 use crate::AppState;
@@ -1060,42 +1062,1288 @@ async fn api_create_action(call: Call, raw_account: String, lang: Option<String>
     }
     let pool = call.ctx.app.db.default_pool();
     let chain = cdb::account_chain(pool, gid.0).await?;
-    if chain.first().is_none() {
+    let Some(acct) = chain.first() else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    if acct.workflow_state == "deleted" {
         return Ok(call.error(ApiError::NotFound));
     }
 
     let me = call.ctx.login.as_ref().unwrap().user.id;
+    let site_admin = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .ok_or(Fallback("no site admin"))?
+        .id;
+
     let scope = GroupScope {
         users: vec![UserId(me)],
         accounts: vec![AccountId(gid.0), AccountId(call.ctx.domain_root_account.id)],
         ..Default::default()
     };
     let mut perm = Perm::load(&call, &scope).await?;
-    let can_create = perm
+    let (can_create, can_manage_storage, can_manage_visibility, can_manage_sis) = perm
         .ask(|p| {
-            p.grants(
-                &p.facts.accounts[&AccountId(gid.0)],
-                Some(UserId(me)),
-                "create_courses",
+            let a = &p.facts.accounts[&AccountId(gid.0)];
+            (
+                p.grants(a, Some(UserId(me)), "create_courses"),
+                p.grants(a, Some(UserId(me)), "manage_storage_quotas"),
+                p.grants(a, Some(UserId(me)), "manage_course_visibility"),
+                p.grants(a, Some(UserId(me)), "manage_sis"),
             )
         })
         .await?;
     if !can_create {
-        // Check `mcc_specific_error_message` feature flag before returning 403
-        let site_admin = canvas_db::accounts::special(pool, "site_admin")
-            .await?
-            .ok_or(Fallback("no site admin"))?
-            .id;
         if flag_enabled(&call, ContextRef::Account(site_admin), "mcc_specific_error_message").await?
         {
-            return Err(Fallback("mcc_specific_error_message check"));
+            let dom_chain = cdb::account_chain(pool, call.ctx.domain_root_account.id).await?;
+            let dom_settings = Settings::parse(dom_chain.last().and_then(|a| a.settings.as_deref()));
+            if dom_settings.truthy("teachers_can_create_courses")
+                && !dom_settings.truthy("teachers_can_create_courses_anywhere")
+            {
+                return Err(Fallback("mcc_specific_error_message check"));
+            }
         }
         return Ok(unauthorized(&call));
     }
 
-    // Course creation runs callbacks (`copy_from_course_template`, `create_default_section`,
-    // `course_account_associations`, `require_assignment_group`, `set_default_post_policy`, etc.)
-    Err(Fallback("courses#create callbacks and template copy"))
+    let params = &call.params;
+    let empty_map: indexmap::IndexMap<String, Param> = indexmap::IndexMap::new();
+    let cm = match params.value("course") {
+        None => &empty_map,
+        Some(Param::Hash(m)) => m,
+        Some(_) => return Err(Fallback("course param not a map")),
+    };
+    let get_str = |k: &str| -> Option<String> {
+        cm.get(k).and_then(|p| match p {
+            Param::Str(s) => Some(s.clone()),
+            Param::Num(s) => Some(s.clone()),
+            Param::Bool(b) => Some(b.to_string()),
+            Param::Null => Some(String::new()),
+            _ => None,
+        })
+    };
+
+    // Incoming HTML in syllabus_body requires CanvasSanitize / Html::Content.
+    if get_str("syllabus_body").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("courses#create syllabus_body HTML processing"));
+    }
+    // Non-empty locale needs Rails locale list validation.
+    if get_str("locale").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("courses#create non-empty locale"));
+    }
+    for complex_key in [
+        "image_id",
+        "image_url",
+        "banner_image_id",
+        "banner_image_url",
+        "abstract_course",
+        "turnitin_comments",
+        "grading_standard",
+    ] {
+        if cm.contains_key(complex_key) {
+            return Err(Fallback("courses#create complex course param"));
+        }
+    }
+
+    // Sub-account (`course[account_id]`)
+    let target_chain = if let Some(sub_raw) = get_str("account_id").filter(|s| !s.is_empty()) {
+        let sub_id = sub_raw.parse::<i64>().unwrap_or(0);
+        if sub_id != 0 && sub_id != gid.0 {
+            let sc = cdb::account_chain(pool, sub_id).await?;
+            if sc.first().is_some_and(|a| a.workflow_state != "deleted")
+                && sc.iter().any(|a| a.id == gid.0)
+            {
+                sc
+            } else {
+                return Err(Fallback("courses#create sub_account lookup"));
+            }
+        } else {
+            chain.clone()
+        }
+    } else {
+        chain.clone()
+    };
+    let target_acct = target_chain.first().unwrap();
+    let target_root = target_chain.last().unwrap();
+    let target_account_id = target_acct.id;
+    let target_root_id = target_root.id;
+    let chain_ids: Vec<i64> = target_chain.iter().map(|a| a.id).collect();
+
+    // Load policy for target_account_id if different from gid.0 (for inherited_setting)
+    let target_scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![
+            AccountId(target_account_id),
+            AccountId(target_root_id),
+            AccountId(call.ctx.domain_root_account.id),
+        ],
+        ..Default::default()
+    };
+    let mut target_perm = Perm::load(&call, &target_scope).await?;
+    let (elementary_enabled, rqd_acct_val, rqd_acct_locked) = target_perm
+        .ask(|p| {
+            let el = p
+                .inherited_setting(AccountId(target_account_id), "enable_as_k5_account", false)
+                .0;
+            let (rqd_v, rqd_l) =
+                p.inherited_setting(AccountId(target_account_id), "restrict_quantitative_data", false);
+            (el, rqd_v, rqd_l)
+        })
+        .await?;
+
+    // Resolve enrollment_term_id (`term_id` takes precedence over `enrollment_term_id`)
+    let raw_term = get_str("term_id")
+        .filter(|s| !s.is_empty())
+        .or_else(|| get_str("enrollment_term_id").filter(|s| !s.is_empty()));
+    let explicit_term_id = if let Some(ts) = raw_term {
+        let Some(tgid) = GlobalId::parse(&ts) else {
+            return Err(Fallback("courses#create non-numeric term_id"));
+        };
+        if tgid.shard() != 0 {
+            return Err(Fallback("courses#create cross-shard term_id"));
+        }
+        if !cdb::enrollment_term_exists_in_root(pool, target_root_id, tgid.0).await? {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        Some(tgid.0)
+    } else {
+        None
+    };
+
+    let sis_course_id = if can_manage_sis {
+        cm.get("sis_course_id").and_then(|p| match p {
+            Param::Null => None,
+            Param::Str(s) => Some(s.clone()),
+            Param::Num(s) => Some(s.clone()),
+            Param::Bool(b) => Some(b.to_string()),
+            _ => None,
+        })
+    } else {
+        None
+    };
+
+    let apply_weights_present = cm.get("apply_assignment_group_weights").is_some_and(|p| {
+        !matches!(p, Param::Null | Param::Bool(false))
+    });
+    let apply_weights_bool = if apply_weights_present {
+        Some(param_to_bool(cm.get("apply_assignment_group_weights"))?)
+    } else {
+        None
+    };
+
+    let post_manually_opt = if cm.contains_key("post_manually") {
+        Some(param_to_bool(cm.get("post_manually"))?)
+    } else {
+        None
+    };
+
+    let has_end_at = get_str("end_at").is_some_and(|s| !s.trim().is_empty());
+    let course_end_include = if has_end_at { "end_at" } else { "conclude_at" };
+
+    let enable_sis_reactivation = can_manage_sis
+        && params.has("enable_sis_reactivation")
+        && param_to_bool(params.value("enable_sis_reactivation"))?;
+    let skip_course_template =
+        params.has("skip_course_template") && param_to_bool(params.value("skip_course_template"))?;
+    let enroll_me = params.get("enroll_me") == Some("true");
+    let do_offer = params.has("offer") && param_to_bool(params.value("offer"))?;
+
+    let mut errors: Map<String, Value> = Map::new();
+    let add_err = |errors: &mut Map<String, Value>, attr: &str, msg: &str| {
+        let entry = json!({ "attribute": attr, "message": msg, "type": msg });
+        match errors.get_mut(attr) {
+            Some(Value::Array(arr)) => arr.push(entry),
+            _ => {
+                errors.insert(attr.to_string(), Value::Array(vec![entry]));
+            }
+        }
+    };
+
+    if target_root_id == site_admin {
+        add_err(
+            &mut errors,
+            "root_account_id",
+            "Courses cannot be created on the site_admin account.",
+        );
+    }
+
+    let now = call.ctx.clock.now_naive();
+
+    // Check SIS reactivation path: finds deleted course in domain_root_account by sis_source_id.
+    let reactivated = if enable_sis_reactivation {
+        if let Some(ref sis) = sis_course_id {
+            if !sis.is_empty() {
+                cdb::find_deleted_course_by_sis(pool, call.ctx.domain_root_account.id, sis).await?
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut audit_changes: Map<String, Value> = Map::new();
+    let course_id: i64;
+    let course_name_for_section: String;
+    let mut course_wf_state: String;
+    let effective_homeroom_course: bool;
+    let effective_sync_homeroom: bool;
+    let effective_homeroom_id: Option<i64>;
+    let mut effective_horizon_course = false;
+    let mut effective_sis_batch_id: Option<i64> = None;
+    let mut created_new_course = false;
+
+    if let Some(existing) = reactivated {
+        // Reactivation updates only workflow_state='claimed', account_id (if sub_account),
+        // sis_source_id, apply_assignment_group_weights, grade_passback_setting — matching Rails.
+        let mut new_account_id = existing.account_id;
+        let mut new_root_account_id = existing.root_account_id;
+        if target_account_id != gid.0 {
+            new_account_id = target_account_id;
+            new_root_account_id = target_root_id;
+        }
+        let mut new_gws = existing.group_weighting_scheme.clone();
+        if let Some(aw) = apply_weights_bool {
+            new_gws = if aw { Some("percent".into()) } else { None };
+        }
+        let mut new_gps = existing.grade_passback_setting.clone();
+        if cm.contains_key("grade_passback_setting") {
+            let gps = get_str("grade_passback_setting").unwrap_or_default();
+            if !gps.is_empty() && gps != "nightly_sync" && gps != "disabled" {
+                add_err(&mut errors, "grade_passback_setting", "Invalid grade_passback_setting");
+            }
+            new_gps = if gps.is_empty() { None } else { Some(gps) };
+        }
+        if !errors.is_empty() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": errors }),
+            )));
+        }
+        audit_changes.insert("workflow_state".into(), json!([existing.workflow_state, "claimed"]));
+        if new_account_id != existing.account_id {
+            audit_changes.insert("account_id".into(), json!([existing.account_id, new_account_id]));
+        }
+
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let mut fields = CourseUpdateFields {
+            name: existing.name.clone(),
+            course_code: existing.course_code.clone(),
+            account_id: new_account_id,
+            root_account_id: new_root_account_id,
+            enrollment_term_id: existing.enrollment_term_id,
+            workflow_state: "claimed".into(),
+            grading_standard_id: existing.grading_standard_id,
+            grade_passback_setting: new_gps,
+            allow_student_forum_attachments: existing.allow_student_forum_attachments,
+            allow_student_organized_groups: existing.allow_student_organized_groups,
+            allow_student_wiki_edits: existing.allow_student_wiki_edits,
+            allow_wiki_comments: existing.allow_wiki_comments,
+            show_announcements_on_home_page: existing.show_announcements_on_home_page,
+            home_page_announcement_limit: existing.home_page_announcement_limit,
+            homeroom_course: existing.homeroom_course,
+            sync_enrollments_from_homeroom: existing.sync_enrollments_from_homeroom,
+            homeroom_course_id: existing.homeroom_course_id,
+            horizon_course: existing.horizon_course,
+            template: existing.template,
+            is_public: existing.is_public,
+            open_enrollment: existing.open_enrollment,
+            self_enrollment: existing.self_enrollment,
+            restrict_enrollments_to_course_dates: existing.restrict_enrollments_to_course_dates,
+            start_at: existing.start_at,
+            conclude_at: existing.conclude_at,
+            default_view: existing.default_view.clone(),
+            syllabus_body: existing.syllabus_body.clone(),
+            public_description: existing.public_description.clone(),
+            license: existing.license.clone(),
+            locale: existing.locale.clone(),
+            time_zone: existing.time_zone.clone(),
+            storage_quota: existing.storage_quota,
+            group_weighting_scheme: new_gws,
+            sis_source_id: sis_course_id.clone(),
+            integration_id: existing.integration_id.clone(),
+            indexed: existing.indexed,
+            default_wiki_editing_roles: existing.default_wiki_editing_roles.clone(),
+            show_public_context_messages: existing.show_public_context_messages,
+            settings_yaml: existing.settings.clone().unwrap_or_default(),
+            updated_at: now,
+        };
+        if fields.settings_yaml.is_empty() {
+            fields.settings_yaml = yaml::encode(&YamlVal::Hash(vec![]));
+        }
+        cdb::update_course_full(&mut tx, existing.id, &fields)
+            .await
+            .map_err(|_| Fallback("reactivate course update"))?;
+        if new_account_id != existing.account_id {
+            cdb::insert_course_account_associations(
+                &mut tx,
+                existing.id,
+                None,
+                new_root_account_id,
+                &chain_ids,
+                now,
+            )
+            .await
+            .map_err(|_| Fallback("reactivate course_account_associations"))?;
+        }
+        cdb::ensure_default_assignment_group(&mut tx, existing.id, new_root_account_id, now)
+            .await
+            .map_err(|_| Fallback("ensure_default_assignment_group"))?;
+        if let Some(pm) = post_manually_opt {
+            cdb::upsert_course_post_policy_with_root(&mut tx, existing.id, new_root_account_id, pm, now)
+                .await
+                .map_err(|_| Fallback("upsert_course_post_policy"))?;
+        }
+        if !audit_changes.is_empty() {
+            let audit_data = Value::Object(audit_changes).to_string();
+            let audit_uuid = random_uuid();
+            let req_id = random_uuid();
+            let inserted = cdb::insert_course_audit_record(
+                &mut tx,
+                &CourseAuditRecord {
+                    uuid: &audit_uuid,
+                    account_id: new_account_id,
+                    course_id: existing.id,
+                    data_json: &audit_data,
+                    event_source: "api",
+                    event_type: "created",
+                    request_id: &req_id,
+                    user_id: Some(me),
+                    created_at: now,
+                },
+            )
+            .await
+            .map_err(|_| Fallback("course audit insert"))?;
+            if !inserted {
+                let _ = tx.rollback().await;
+                return Err(Fallback("auditor_course_records partition missing"));
+            }
+        }
+        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        course_id = existing.id;
+        course_name_for_section = existing.name.unwrap_or_default();
+        course_wf_state = "claimed".into();
+        effective_homeroom_course = existing.homeroom_course;
+        effective_sync_homeroom = existing.sync_enrollments_from_homeroom;
+        effective_homeroom_id = existing.homeroom_course_id;
+        effective_sis_batch_id = existing.sis_batch_id;
+    } else {
+        // Brand-new course build + validate + callbacks
+        let raw_name = get_str("name").unwrap_or_default();
+        let name = if raw_name.trim().is_empty() {
+            "Unnamed Course".to_string()
+        } else {
+            raw_name.replace('\r', "")
+        };
+        if name.len() > 255 {
+            return Err(Fallback("course name length validation"));
+        }
+        let course_code = match get_str("course_code") {
+            Some(c) if !c.is_empty() => {
+                if c.len() > 255 {
+                    return Err(Fallback("course_code length validation"));
+                }
+                Some(c)
+            }
+            _ => Some(derive_course_code(&name)),
+        };
+
+        let default_view = match get_str("default_view").filter(|s| !s.is_empty()) {
+            Some(dv) => {
+                if !VALID_DEFAULT_VIEWS.contains(&dv.as_str()) {
+                    add_err(&mut errors, "default_view", "Home page is not valid");
+                } else if dv == "wiki" {
+                    add_err(&mut errors, "default_view", "A Front Page is required");
+                }
+                Some(dv)
+            }
+            None => Some("modules".to_string()),
+        };
+
+        let license = match cm.get("license") {
+            None | Some(Param::Null) => None,
+            Some(_) => {
+                let l = get_str("license").unwrap_or_default();
+                if VALID_LICENSES.contains(&l.as_str()) {
+                    Some(l)
+                } else {
+                    Some("private".to_string())
+                }
+            }
+        };
+
+        let grade_passback_setting = if cm.contains_key("grade_passback_setting") {
+            let gps = get_str("grade_passback_setting").unwrap_or_default();
+            if !gps.is_empty() && gps != "nightly_sync" && gps != "disabled" {
+                add_err(&mut errors, "grade_passback_setting", "Invalid grade_passback_setting");
+            }
+            if gps.is_empty() { None } else { Some(gps) }
+        } else {
+            None
+        };
+
+        // SIS ID & integration ID uniqueness
+        if let Some(ref sis) = sis_course_id {
+            if sis.is_empty() {
+                return Err(Fallback("courses#create blank sis_source_id validation"));
+            }
+            if sis.len() > 255 {
+                return Err(Fallback("courses#create sis_source_id length validation"));
+            }
+            if cdb::sis_course_id_exists_any_state(pool, target_root_id, sis, 0).await? {
+                add_err(
+                    &mut errors,
+                    "sis_source_id",
+                    &format!("SIS ID \"{sis}\" is already in use"),
+                );
+            }
+        }
+        let integration_id = get_str("integration_id").filter(|s| !s.is_empty());
+        if let Some(ref iid) = integration_id {
+            if cdb::integration_id_exists_any_state(pool, target_root_id, iid, 0).await? {
+                add_err(
+                    &mut errors,
+                    "integration_id",
+                    &format!("Integration ID \"{iid}\" is already in use"),
+                );
+            }
+        }
+
+        // Dates & restrict_enrollments_to_course_dates
+        let restrict_dates = if cm.contains_key("restrict_enrollments_to_course_dates") {
+            Some(param_to_bool(cm.get("restrict_enrollments_to_course_dates"))?)
+        } else {
+            None
+        };
+        let (start_at, conclude_at) = if restrict_dates == Some(true) {
+            let s = parse_course_timestamp(cm.get("start_at"))?;
+            let e = if has_end_at {
+                parse_course_timestamp(cm.get("end_at"))?
+            } else {
+                parse_course_timestamp(cm.get("conclude_at"))?
+            };
+            if let (Some(sv), Some(ev)) = (s, e) {
+                if ev < sv {
+                    add_err(&mut errors, "conclude_at", "End date cannot be before start date");
+                }
+            }
+            (s, e)
+        } else {
+            (None, None)
+        };
+
+        let mut yaml_entries: Vec<(YamlVal, YamlVal)> = Vec::new();
+        let mut set_yaml = |key: &str, val: Option<YamlVal>| {
+            if let Some(pos) = yaml_entries.iter().position(|(k, _)| match k {
+                YamlVal::Symbol(s) | YamlVal::Str(s) => s == key,
+                _ => false,
+            }) {
+                match val {
+                    Some(v) => yaml_entries[pos].1 = v,
+                    None => {
+                        yaml_entries.remove(pos);
+                    }
+                }
+            } else if let Some(v) = val {
+                yaml_entries.push((YamlVal::Symbol(key.to_string()), v));
+            }
+        };
+
+        // `apply_assignment_group_weights` / `group_weighting_scheme`
+        let mut group_weighting_scheme =
+            get_str("group_weighting_scheme").filter(|s| !s.is_empty());
+        if let Some(aw) = apply_weights_bool {
+            group_weighting_scheme = if aw { Some("percent".into()) } else { None };
+        }
+        if group_weighting_scheme.as_deref() == Some("percent") {
+            set_yaml("show_total_grade_as_points", Some(YamlVal::Bool(false)));
+        }
+
+        // `course_format` (invalid values cleared in `assert_defaults`)
+        if let Some(cf) = get_str("course_format").filter(|s| !s.is_empty()) {
+            if matches!(cf.as_str(), "on_campus" | "online" | "blended") {
+                set_yaml("course_format", Some(YamlVal::Str(cf)));
+            }
+        }
+
+        // `course_color`
+        if let Some(color) = get_str("course_color") {
+            if !color.trim().is_empty() && color.len() > 1 {
+                if let Some(norm) = normalize_hex_color(&color) {
+                    set_yaml("course_color", Some(YamlVal::Str(norm)));
+                } else {
+                    add_err(&mut errors, "course_color", "Invalid hexcode provided");
+                }
+            }
+        }
+
+        // `default_due_time`
+        if let Some(raw_dt) = get_str("default_due_time").filter(|s| !s.is_empty()) {
+            let norm = normalize_due_time(&raw_dt)?;
+            set_yaml("default_due_time", norm.map(YamlVal::Str));
+        }
+
+        // `friendly_name` -> `alt_name`
+        if let Some(fn_s) = get_str("friendly_name").filter(|s| !s.is_empty()) {
+            set_yaml("alt_name", Some(YamlVal::Str(fn_s)));
+        }
+
+        // `time_zone`
+        let time_zone = if cm.contains_key("time_zone") {
+            let next = get_str("time_zone").filter(|s| !s.is_empty());
+            if let Some(ref z) = next {
+                if z != "UTC" && !z.contains('/') {
+                    return Err(Fallback("courses#create Rails short time_zone name"));
+                }
+            }
+            next
+        } else {
+            None
+        };
+
+        // `storage_quota` / `storage_quota_mb` (only if `can_manage_storage`)
+        let storage_quota = if can_manage_storage {
+            if let Some(mb_s) = get_str("storage_quota_mb").filter(|s| !s.is_empty()) {
+                let mb: i64 = mb_s.parse().map_err(|_| Fallback("non-int storage_quota_mb"))?;
+                if mb < 0 {
+                    return Err(Fallback("negative storage_quota_mb"));
+                }
+                Some(mb.checked_mul(1_000_000).ok_or(Fallback("storage_quota overflow"))?)
+            } else if let Some(q_s) = get_str("storage_quota").filter(|s| !s.is_empty()) {
+                let q: i64 = q_s.parse().map_err(|_| Fallback("non-int storage_quota"))?;
+                Some(q)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Visibility settings (stripped unless `can_manage_visibility`)
+        let is_public = if !can_manage_visibility {
+            Some(false)
+        } else if cm.contains_key("is_public") {
+            Some(param_to_bool(cm.get("is_public"))?)
+        } else {
+            None
+        };
+        if can_manage_visibility {
+            for vis_key in ["public_syllabus", "is_public_to_auth_users", "public_syllabus_to_auth"]
+            {
+                if cm.contains_key(vis_key) {
+                    let b = param_to_bool(cm.get(vis_key))?;
+                    set_yaml(vis_key, Some(YamlVal::Bool(b)));
+                }
+            }
+        }
+
+        // Boolean YAML settings
+        for &(param_name, yaml_key) in &[
+            ("hide_final_grades", "hide_final_grade"),
+            ("hide_distribution_graphs", "hide_distribution_graphs"),
+            ("hide_sections_on_course_users_page", "hide_sections_on_course_users_page"),
+            ("allow_student_forum_attachments", "allow_student_forum_attachments"),
+            ("allow_student_discussion_topics", "allow_student_discussion_topics"),
+            ("allow_student_discussion_editing", "allow_student_discussion_editing"),
+            ("show_total_grade_as_points", "show_total_grade_as_points"),
+            ("lock_all_announcements", "lock_all_announcements"),
+            ("restrict_student_past_view", "restrict_student_past_view"),
+            ("restrict_student_future_view", "restrict_student_future_view"),
+            ("restrict_quantitative_data", "restrict_quantitative_data"),
+            ("syllabus_course_summary", "syllabus_course_summary"),
+            ("filter_speed_grader_by_student_group", "filter_speed_grader_by_student_group"),
+            ("default_student_gradebook_view", "default_student_gradebook_view"),
+            ("organize_epub_by_content_type", "organize_epub_by_content_type"),
+            ("enable_offline_web_export", "enable_offline_web_export"),
+            ("enable_course_paces", "enable_course_paces"),
+            ("conditional_release", "conditional_release"),
+        ] {
+            if cm.contains_key(param_name) {
+                let b = param_to_bool(cm.get(param_name))?;
+                set_yaml(yaml_key, Some(YamlVal::Bool(b)));
+            }
+        }
+        if let Some(afgo) = get_str("allow_final_grade_override").filter(|s| !s.is_empty()) {
+            set_yaml("allow_final_grade_override", Some(YamlVal::Str(afgo)));
+        }
+
+        // `set_restrict_quantitative_data_when_needed`
+        if flag_enabled(&call, ContextRef::Account(target_root_id), "restrict_quantitative_data")
+            .await?
+            && rqd_acct_val
+            && rqd_acct_locked
+        {
+            set_yaml("restrict_quantitative_data", Some(YamlVal::Bool(true)));
+        }
+
+        // `grading_standard_id`
+        let grading_standard_id = if let Some(raw_gs) = get_str("grading_standard_id").filter(|s| !s.is_empty()) {
+            raw_gs.parse::<i64>().ok()
+        } else {
+            None
+        };
+
+        let allow_wiki_comments = if cm.contains_key("allow_wiki_comments") {
+            Some(param_to_bool(cm.get("allow_wiki_comments"))?)
+        } else {
+            None
+        };
+        let open_enrollment = if cm.contains_key("open_enrollment") {
+            Some(param_to_bool(cm.get("open_enrollment"))?)
+        } else {
+            None
+        };
+        let self_enrollment = if cm.contains_key("self_enrollment") {
+            Some(param_to_bool(cm.get("self_enrollment"))?)
+        } else {
+            None
+        };
+        let allow_student_organized_groups = if cm.contains_key("allow_student_organized_groups") {
+            Some(param_to_bool(cm.get("allow_student_organized_groups"))?)
+        } else {
+            Some(true)
+        };
+        let indexed = if cm.contains_key("indexed") {
+            Some(param_to_bool(cm.get("indexed"))?)
+        } else {
+            None
+        };
+        let show_public_context_messages = if cm.contains_key("show_public_context_messages") {
+            Some(param_to_bool(cm.get("show_public_context_messages"))?)
+        } else {
+            None
+        };
+        let show_announcements_on_home_page = if cm.contains_key("show_announcements_on_home_page")
+        {
+            Some(param_to_bool(cm.get("show_announcements_on_home_page"))?)
+        } else {
+            None
+        };
+        let home_page_announcement_limit = if let Some(raw_lim) =
+            get_str("home_page_announcement_limit").filter(|s| !s.is_empty())
+        {
+            let n: i32 = raw_lim.parse().map_err(|_| Fallback("non-int announcement limit"))?;
+            if !(1..=15).contains(&n) {
+                return Err(Fallback("announcement limit range validation"));
+            }
+            Some(n)
+        } else {
+            None
+        };
+        let default_wiki_editing_roles =
+            get_str("default_wiki_editing_roles").filter(|s| !s.is_empty());
+        let allow_student_wiki_edits = Some(
+            default_wiki_editing_roles
+                .as_deref()
+                .unwrap_or("")
+                .split(',')
+                .any(|r| r == "students"),
+        );
+        let public_description = get_str("public_description");
+        let template = if cm.contains_key("template") {
+            param_to_bool(cm.get("template"))?
+        } else {
+            false
+        };
+        let homeroom_course = if cm.contains_key("homeroom_course") {
+            param_to_bool(cm.get("homeroom_course"))?
+        } else {
+            false
+        };
+        let sync_enrollments_from_homeroom = if cm.contains_key("sync_enrollments_from_homeroom") {
+            param_to_bool(cm.get("sync_enrollments_from_homeroom"))?
+        } else {
+            false
+        };
+        let homeroom_course_id = get_str("homeroom_course_id")
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<i64>().ok());
+
+        // `set_horizon_course` and `set_career_learning_library_only`
+        let target_acct_settings = Settings::parse(target_acct.settings.as_deref());
+        let horizon_acct_val = match target_acct_settings.get("horizon_account") {
+            Some(yaml_rust2::Yaml::Boolean(true)) => true,
+            Some(yaml_rust2::Yaml::Hash(h)) => h.iter().any(|(k, v)| {
+                matches!(k, yaml_rust2::Yaml::String(s) if s == "value" || s == ":value")
+                    && matches!(v, yaml_rust2::Yaml::Boolean(true))
+            }),
+            _ => false,
+        };
+        let is_horizon_account = horizon_acct_val
+            && flag_enabled(&call, ContextRef::Account(target_account_id), "horizon_course_setting")
+                .await?;
+        let horizon_course = is_horizon_account;
+        let param_cll = if cm.contains_key("career_learning_library_only") {
+            param_to_bool(cm.get("career_learning_library_only"))?
+        } else {
+            false
+        };
+        let career_learning_library_only = param_cll
+            && is_horizon_account
+            && flag_enabled(&call, ContextRef::Account(target_root_id), "horizon_learning_library_ms2")
+                .await?;
+
+        // `set_self_enrollment_code`
+        let self_enrollment_code = if self_enrollment == Some(true)
+            && account_chain_self_enrollment_allowed(&target_chain, sis_course_id.is_some())
+        {
+            generate_self_enrollment_code(pool).await?
+        } else {
+            None
+        };
+
+        // `snapshot_account_default_discussion_settings`
+        let template_id = target_chain
+            .iter()
+            .find_map(|a| a.course_template_id)
+            .filter(|&id| id != 0);
+        let template_course = if let Some(tid) = template_id {
+            cdb::course_by_id(pool, tid)
+                .await?
+                .filter(|c| c.workflow_state != "deleted")
+        } else {
+            None
+        };
+        if let Some(ref tpl) = template_course {
+            if flag_enabled(&call, ContextRef::Account(target_root_id), "default_discussion_options")
+                .await?
+            {
+                if let Some(raw_yaml) = tpl.settings.as_deref().filter(|s| !s.is_empty()) {
+                    if let Ok(YamlVal::Hash(entries))
+                    | Ok(YamlVal::HashWithIndifferentAccess(entries)) = yaml::decode(raw_yaml)
+                    {
+                        if let Some(v) = get_yaml_val(&entries, "use_default_discussion_settings") {
+                            set_yaml("use_default_discussion_settings", Some(v.clone()));
+                        }
+                        if let Some(v) = get_yaml_val(&entries, "default_discussion_settings") {
+                            set_yaml("default_discussion_settings", Some(v.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        if !errors.is_empty() {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::BAD_REQUEST,
+                json!({ "errors": errors }),
+            )));
+        }
+
+        let settings_yaml = if yaml_entries.is_empty() {
+            None
+        } else {
+            Some(yaml::encode(&YamlVal::Hash(yaml_entries)))
+        };
+        let course_uuid = random_uuid();
+
+        audit_changes.insert("name".into(), json!([Value::Null, name]));
+        audit_changes.insert("account_id".into(), json!([Value::Null, target_account_id]));
+        audit_changes.insert("workflow_state".into(), json!([Value::Null, "created"]));
+
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let term_id = match explicit_term_id {
+            Some(id) => id,
+            None => cdb::find_or_create_default_enrollment_term(&mut tx, target_root_id, now)
+                .await
+                .map_err(|_| Fallback("default enrollment term"))?,
+        };
+        let new_id = cdb::insert_course(
+            &mut tx,
+            &NewCourseRow {
+                name: name.clone(),
+                course_code,
+                account_id: target_account_id,
+                root_account_id: target_root_id,
+                enrollment_term_id: term_id,
+                workflow_state: "created".into(),
+                uuid: course_uuid,
+                grading_standard_id,
+                grade_passback_setting,
+                allow_student_forum_attachments: Some(false),
+                allow_student_organized_groups,
+                allow_student_wiki_edits,
+                allow_wiki_comments,
+                show_announcements_on_home_page,
+                home_page_announcement_limit,
+                homeroom_course,
+                sync_enrollments_from_homeroom,
+                homeroom_course_id,
+                horizon_course,
+                career_learning_library_only,
+                template,
+                is_public,
+                open_enrollment,
+                self_enrollment,
+                self_enrollment_code,
+                restrict_enrollments_to_course_dates: restrict_dates,
+                start_at,
+                conclude_at,
+                default_view,
+                syllabus_body: None,
+                public_description,
+                license,
+                locale: None,
+                time_zone,
+                storage_quota,
+                group_weighting_scheme,
+                sis_source_id: sis_course_id,
+                integration_id,
+                indexed,
+                default_wiki_editing_roles,
+                show_public_context_messages,
+                settings_yaml,
+                now,
+            },
+        )
+        .await
+        .map_err(|_| Fallback("insert_course"))?;
+
+        cdb::insert_course_account_associations(
+            &mut tx,
+            new_id,
+            None,
+            target_root_id,
+            &chain_ids,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("insert_course_account_associations"))?;
+
+        cdb::upsert_course_post_policy_with_root(
+            &mut tx,
+            new_id,
+            target_root_id,
+            post_manually_opt.unwrap_or(false),
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("insert default post_policy"))?;
+
+        cdb::ensure_default_assignment_group(&mut tx, new_id, target_root_id, now)
+            .await
+            .map_err(|_| Fallback("insert default assignment_group"))?;
+
+        let audit_data = Value::Object(audit_changes).to_string();
+        let audit_uuid = random_uuid();
+        let req_id = random_uuid();
+        let inserted = cdb::insert_course_audit_record(
+            &mut tx,
+            &CourseAuditRecord {
+                uuid: &audit_uuid,
+                account_id: target_account_id,
+                course_id: new_id,
+                data_json: &audit_data,
+                event_source: "api",
+                event_type: "created",
+                request_id: &req_id,
+                user_id: Some(me),
+                created_at: now,
+            },
+        )
+        .await
+        .map_err(|_| Fallback("course audit insert"))?;
+        if !inserted {
+            let _ = tx.rollback().await;
+            return Err(Fallback("auditor_course_records partition missing"));
+        }
+        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+
+        course_id = new_id;
+        course_name_for_section = name;
+        course_wf_state = "created".into();
+        effective_homeroom_course = homeroom_course;
+        effective_sync_homeroom = sync_enrollments_from_homeroom;
+        effective_homeroom_id = homeroom_course_id;
+        effective_horizon_course = horizon_course;
+        created_new_course = true;
+
+        // `after_create :copy_from_course_template`
+        if !skip_course_template {
+            if let Some(tpl) = template_course {
+                let ms_entries = vec![
+                    (RubyValue::Str("source_course_id".into()), RubyValue::Int(tpl.id)),
+                    (RubyValue::Str("import_immediately".into()), RubyValue::Bool(true)),
+                    (
+                        RubyValue::Str("copy_options".into()),
+                        RubyValue::Hash(vec![(
+                            RubyValue::Symbol("everything".into()),
+                            RubyValue::Bool(true),
+                        )]),
+                    ),
+                    (
+                        RubyValue::Str("migration_ids_to_import".into()),
+                        RubyValue::Hash(vec![(
+                            RubyValue::Symbol("copy".into()),
+                            RubyValue::Hash(vec![(
+                                RubyValue::Symbol("everything".into()),
+                                RubyValue::Bool(true),
+                            )]),
+                        )]),
+                    ),
+                    (
+                        RubyValue::Str("initiated_source".into()),
+                        RubyValue::Symbol("course_template".into()),
+                    ),
+                ];
+                let ms_yaml = crate::routes::migrations::encode_hwia(ms_entries);
+                let mut cm_row = mdb::insert_content_migration(
+                    pool,
+                    &NewContentMigration {
+                        context_type: "Course",
+                        context_id: course_id,
+                        user_id: None,
+                        workflow_state: "importing",
+                        migration_type: "course_copy_importer",
+                        migration_settings: Some(&ms_yaml),
+                        source_course_id: Some(tpl.id),
+                        root_account_id: target_root_id,
+                        started_at: None,
+                        finished_at: None,
+                        now,
+                    },
+                )
+                .await
+                .map_err(|_| Fallback("insert template content_migration"))?;
+                if let Some(plugin) =
+                    crate::routes::migrations::find_migration_plugin("course_copy_importer")
+                {
+                    crate::routes::migrations::queue_content_migration(
+                        &call,
+                        &mut cm_row,
+                        plugin,
+                        target_root.settings.as_deref(),
+                    )
+                    .await?;
+                }
+            }
+        }
+    }
+
+    // `after_save :handle_horizon_activation`
+    if created_new_course && effective_horizon_course {
+        let default_shard = canvas_db::default_shard_id(pool).await?;
+        let shard_id = shard_id_from_default(default_shard);
+        let root_gid = if default_shard == 0 {
+            target_root_id
+        } else {
+            default_shard * canvas_core::id::IDS_PER_SHARD + target_root_id
+        };
+        let course_gid = if default_shard == 0 {
+            course_id
+        } else {
+            default_shard * canvas_core::id::IDS_PER_SHARD + course_id
+        };
+        let job = RubyJob::PerformableMethod(PerformableMethod::on_record(
+            "Course",
+            course_id,
+            "ingest_horizon_content",
+        ));
+        let opts = RubyOptions {
+            strand: Strand::N(
+                "horizon_content_discovery".into(),
+                Some(root_gid.to_string()),
+            ),
+            singleton: Some(format!("horizon_content_discovery:{course_gid}")),
+            shard_id,
+            ..RubyOptions::default()
+        };
+        let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+        ruby_jobs::enqueue(&mut conn, &job, &opts, now)
+            .await
+            .map_err(|_| Fallback("horizon ingest job enqueue"))?;
+    }
+
+    // `enroll_me == "true"`
+    if enroll_me {
+        let role_id = cdb::built_in_role_id(pool, "TeacherEnrollment", target_root_id)
+            .await?
+            .ok_or(Fallback("TeacherEnrollment role missing"))?;
+        let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+        let sec_id = cdb::find_or_create_default_section(
+            &mut tx,
+            course_id,
+            target_root_id,
+            &course_name_for_section,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("create default section"))?;
+        cdb::insert_course_account_associations(
+            &mut tx,
+            course_id,
+            Some(sec_id),
+            target_root_id,
+            &chain_ids,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("section course_account_associations"))?;
+        let e_uuid = random_uuid();
+        cdb::enroll_teacher_in_new_course(
+            &mut tx,
+            me,
+            course_id,
+            sec_id,
+            target_root_id,
+            role_id,
+            &e_uuid,
+            &chain_ids,
+            now,
+        )
+        .await
+        .map_err(|_| Fallback("enroll_me teacher enrollment"))?;
+        if course_wf_state == "created" {
+            cdb::set_course_workflow_state(&mut tx, course_id, "claimed", now)
+                .await
+                .map_err(|_| Fallback("claim course on enroll_me"))?;
+            course_wf_state = "claimed".into();
+        }
+        cdb::touch_user(&mut tx, me, now)
+            .await
+            .map_err(|_| Fallback("touch user"))?;
+        tx.commit().await.map_err(|_| Fallback("db commit"))?;
+    }
+
+    // `offer` (`api_request? && value_to_boolean(params[:offer])`)
+    if do_offer {
+        let domain_chain = cdb::account_chain(pool, call.ctx.domain_root_account.id).await?;
+        let domain_root_settings =
+            Settings::parse(domain_chain.last().and_then(|a| a.settings.as_deref()));
+        if domain_root_settings.truthy("require_confirmed_email")
+            && !cdb::user_has_active_email(pool, me).await?
+        {
+            return Ok(call.error(ApiError::Json(
+                StatusCode::UNAUTHORIZED,
+                json!({
+                    "status": "unverified",
+                    "errors": [{
+                        "message": "user not authorized to perform that action until verifying email"
+                    }]
+                }),
+            )));
+        }
+        if matches!(course_wf_state.as_str(), "created" | "claimed") {
+            let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+            cdb::set_course_workflow_state(&mut tx, course_id, "available", now)
+                .await
+                .map_err(|_| Fallback("offer course update"))?;
+            let audit_uuid = random_uuid();
+            let req_id = random_uuid();
+            let inserted = cdb::insert_course_audit_record(
+                &mut tx,
+                &CourseAuditRecord {
+                    uuid: &audit_uuid,
+                    account_id: target_account_id,
+                    course_id,
+                    data_json: "{}",
+                    event_source: "api",
+                    event_type: "published",
+                    request_id: &req_id,
+                    user_id: Some(me),
+                    created_at: now,
+                },
+            )
+            .await
+            .map_err(|_| Fallback("course publish audit insert"))?;
+            if !inserted {
+                let _ = tx.rollback().await;
+                return Err(Fallback("auditor_course_records partition missing"));
+            }
+            tx.commit().await.map_err(|_| Fallback("db commit"))?;
+        }
+    }
+
+    // K5 homeroom sync (`sync_homeroom_enrollments` + `sync_homeroom_participation`)
+    if elementary_enabled
+        && effective_sync_homeroom
+        && effective_sis_batch_id.is_none()
+    {
+        if let Some(hcid) = effective_homeroom_id {
+            let default_shard = canvas_db::default_shard_id(pool).await?;
+            let shard_id = shard_id_from_default(default_shard);
+            let mut conn = pool.acquire().await.map_err(|_| Fallback("db conn"))?;
+            let prog = progress::create(
+                &mut conn,
+                "sync_homeroom_enrollments",
+                "Course",
+                course_id,
+                Some(me),
+                now,
+            )
+            .await
+            .map_err(|_| Fallback("homeroom progress create"))?;
+            let job = RubyJob::PerformableMethod(
+                PerformableMethod::on_record("Course", course_id, "sync_homeroom_enrollments")
+                    .arg(RubyValue::ActiveRecord {
+                        class: "Progress".into(),
+                        id: prog.id,
+                    }),
+            );
+            let opts = RubyOptions {
+                priority: priority::LOW,
+                shard_id,
+                ..RubyOptions::default()
+            };
+            let enqueued = ruby_jobs::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(|_| Fallback("sync_homeroom_enrollments enqueue"))?;
+            let job_id_str = enqueued.id().map(|id| id.to_string());
+            cdb::set_progress_user_and_job(&mut conn, prog.id, me, job_id_str.as_deref(), now)
+                .await
+                .map_err(|_| Fallback("homeroom progress update"))?;
+
+            if !effective_homeroom_course {
+                if let Some(linked) = cdb::course_by_id(pool, hcid).await? {
+                    if linked.workflow_state != "deleted" && linked.homeroom_course {
+                        let linked_scope = GroupScope {
+                            accounts: vec![AccountId(linked.account_id), AccountId(linked.root_account_id)],
+                            ..Default::default()
+                        };
+                        let mut linked_perm = Perm::load(&call, &linked_scope).await?;
+                        let linked_el = linked_perm
+                            .ask(|p| {
+                                p.inherited_setting(
+                                    AccountId(linked.account_id),
+                                    "enable_as_k5_account",
+                                    false,
+                                )
+                                .0
+                            })
+                            .await?;
+                        if linked_el {
+                            let (r, s, e, tid) =
+                                if linked.restrict_enrollments_to_course_dates == Some(true) {
+                                    (true, linked.start_at, linked.conclude_at, linked.enrollment_term_id)
+                                } else {
+                                    (false, None, None, linked.enrollment_term_id)
+                                };
+                            cdb::update_course_homeroom_sync_dates(
+                                &mut conn, course_id, r, s, e, tid, now,
+                            )
+                            .await
+                            .map_err(|_| Fallback("sync_homeroom_participation"))?;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    render_created_course_json(&call, course_id, me, course_end_include).await
+}
+
+async fn render_created_course_json(
+    call: &Call,
+    course_id: i64,
+    me: i64,
+    course_end_include: &str,
+) -> Outcome {
+    let pool = call.ctx.app.db.default_pool();
+    let includes: Vec<String> = [
+        "start_at",
+        course_end_include,
+        "license",
+        "is_public",
+        "is_public_to_auth_users",
+        "public_syllabus",
+        "public_syllabus_to_auth",
+        "allow_student_assignment_edits",
+        "allow_wiki_comments",
+        "allow_student_forum_attachments",
+        "open_enrollment",
+        "self_enrollment",
+        "root_account_id",
+        "account_id",
+        "public_description",
+        "restrict_enrollments_to_course_dates",
+        "hide_final_grades",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let need = Need {
+        course: Some(course_id),
+        course_json: vec![course_id],
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let mut rows = Rows::load(pool, &need, call.ctx.domain_root_account.id).await?;
+    crate::routes::courses::apply_test_mode_default_tz(call, &mut rows);
+    let mut perm = Perm::load(
+        call,
+        &rows.policy_scope(Some(me), call.ctx.domain_root_account.id),
+    )
+    .await?;
+    let body = perm
+        .ask(|p| {
+            let v = view(call, p, &rows);
+            v.course_json(&CourseArgs {
+                course: course_id,
+                includes: &includes,
+                enrollments: None,
+                prefer_friendly_name: false,
+            })
+        })
+        .await??;
+    Ok(call.json(Value::Object(body)))
+}
+
+fn derive_course_code(name: &str) -> String {
+    let parts: Vec<&str> = name
+        .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
+        .collect();
+    let mut res: Vec<&str> = Vec::new();
+    if let Some(&first) = parts.first() {
+        res.push(first);
+    }
+    if parts.len() > 1 {
+        if let Some(&with_digit) = parts[1..].iter().find(|s| s.bytes().any(|b| b.is_ascii_digit())) {
+            res.push(with_digit);
+        }
+    }
+    res.join(" ")
+}
+
+fn account_chain_self_enrollment_allowed(
+    chain: &[cdb::AccountChainRow],
+    has_sis_id: bool,
+) -> bool {
+    for acc in chain {
+        let s = Settings::parse(acc.settings.as_deref());
+        let blank = match s.get("self_enrollment") {
+            None | Some(yaml_rust2::Yaml::Null) | Some(yaml_rust2::Yaml::Boolean(false)) => true,
+            Some(yaml_rust2::Yaml::String(v)) => v.trim().is_empty(),
+            _ => false,
+        };
+        if blank {
+            continue;
+        }
+        return match s.word("self_enrollment") {
+            Some("any") => true,
+            Some("manually_created") => !has_sis_id,
+            _ => false,
+        };
+    }
+    false
+}
+
+async fn generate_self_enrollment_code(pool: &canvas_db::PgPool) -> Result<Option<String>, Fallback> {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPRTWXY346789";
+    for _ in 0..10 {
+        let mut buf = [0u8; 6];
+        getrandom::fill(&mut buf).map_err(|_| Fallback("self_enrollment_code rng"))?;
+        let code: String = buf
+            .iter()
+            .map(|&b| ALPHABET[(b as usize) % ALPHABET.len()] as char)
+            .collect();
+        if !cdb::self_enrollment_code_exists(pool, &code).await? {
+            return Ok(Some(code));
+        }
+    }
+    Ok(None)
 }
 
 // ============================================================================
@@ -1855,9 +3103,30 @@ fn parse_course_timestamp(p: Option<&Param>) -> Result<Option<NaiveDateTime>, Fa
             if trimmed.is_empty() {
                 return Ok(None);
             }
-            let dt = DateTime::parse_from_rfc3339(trimmed)
-                .map_err(|_| Fallback("course update non-rfc3339 timestamp"))?;
-            Ok(Some(dt.naive_utc()))
+            if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
+                return Ok(Some(dt.naive_utc()));
+            }
+            for fmt in [
+                "%Y-%m-%dT%H:%M:%S%z",
+                "%Y-%m-%dT%H:%M:%S%.f%z",
+                "%Y-%m-%d %H:%M:%S %z",
+                "%Y-%m-%d %H:%M:%S%.f %z",
+            ] {
+                if let Ok(dt) = DateTime::parse_from_str(trimmed, fmt) {
+                    return Ok(Some(dt.naive_utc()));
+                }
+            }
+            if let Some(utc_s) = trimmed.strip_suffix(" UTC") {
+                for fmt in ["%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S%.f"] {
+                    if let Ok(ndt) = NaiveDateTime::parse_from_str(utc_s, fmt) {
+                        return Ok(Some(ndt));
+                    }
+                }
+            }
+            if let Ok(d) = NaiveDate::parse_from_str(trimmed, "%Y-%m-%d") {
+                return Ok(d.and_hms_opt(0, 0, 0));
+            }
+            Err(Fallback("course update non-rfc3339 timestamp"))
         }
         _ => Err(Fallback("course update non-string timestamp")),
     }

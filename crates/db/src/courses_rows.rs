@@ -123,6 +123,7 @@ pub struct AccountChainRow {
     pub default_time_zone: Option<String>,
     pub default_locale: Option<String>,
     pub allow_sis_import: bool,
+    pub course_template_id: Option<i64>,
 }
 
 /// Account chain starting at `account_id`, walking `parent_account_id` up to root.
@@ -131,19 +132,19 @@ pub async fn account_chain(pool: &PgPool, account_id: i64) -> Result<Vec<Account
         "WITH RECURSIVE chain AS (
             SELECT id, parent_account_id, root_account_id, name, workflow_state,
                    settings, grading_standard_id, default_storage_quota,
-                   default_time_zone, default_locale, allow_sis_import, 0 AS depth
+                   default_time_zone, default_locale, allow_sis_import, course_template_id, 0 AS depth
             FROM public.accounts WHERE id = $1
             UNION ALL
             SELECT a.id, a.parent_account_id, a.root_account_id, a.name, a.workflow_state,
                    a.settings, a.grading_standard_id, a.default_storage_quota,
-                   a.default_time_zone, a.default_locale, a.allow_sis_import, c.depth + 1
+                   a.default_time_zone, a.default_locale, a.allow_sis_import, a.course_template_id, c.depth + 1
             FROM public.accounts a
             JOIN chain c ON a.id = c.parent_account_id
             WHERE c.depth < 32
         )
         SELECT id, parent_account_id, root_account_id, name, workflow_state,
                settings, grading_standard_id, default_storage_quota,
-               default_time_zone, default_locale, allow_sis_import
+               default_time_zone, default_locale, allow_sis_import, course_template_id
         FROM chain
         ORDER BY depth ASC",
     )
@@ -3849,4 +3850,479 @@ pub async fn roster_search_count(
     .bind(q.root_account_id)
     .fetch_one(pool)
     .await
+}
+
+// ============================================================================
+// Course creation (`courses#create`)
+// ============================================================================
+
+pub struct NewCourseRow {
+    pub name: String,
+    pub course_code: Option<String>,
+    pub account_id: i64,
+    pub root_account_id: i64,
+    pub enrollment_term_id: i64,
+    pub workflow_state: String,
+    pub uuid: String,
+    pub grading_standard_id: Option<i64>,
+    pub grade_passback_setting: Option<String>,
+    pub allow_student_forum_attachments: Option<bool>,
+    pub allow_student_organized_groups: Option<bool>,
+    pub allow_student_wiki_edits: Option<bool>,
+    pub allow_wiki_comments: Option<bool>,
+    pub show_announcements_on_home_page: Option<bool>,
+    pub home_page_announcement_limit: Option<i32>,
+    pub homeroom_course: bool,
+    pub sync_enrollments_from_homeroom: bool,
+    pub homeroom_course_id: Option<i64>,
+    pub horizon_course: bool,
+    pub career_learning_library_only: bool,
+    pub template: bool,
+    pub is_public: Option<bool>,
+    pub open_enrollment: Option<bool>,
+    pub self_enrollment: Option<bool>,
+    pub self_enrollment_code: Option<String>,
+    pub restrict_enrollments_to_course_dates: Option<bool>,
+    pub start_at: Option<NaiveDateTime>,
+    pub conclude_at: Option<NaiveDateTime>,
+    pub default_view: Option<String>,
+    pub syllabus_body: Option<String>,
+    pub public_description: Option<String>,
+    pub license: Option<String>,
+    pub locale: Option<String>,
+    pub time_zone: Option<String>,
+    pub storage_quota: Option<i64>,
+    pub group_weighting_scheme: Option<String>,
+    pub sis_source_id: Option<String>,
+    pub integration_id: Option<String>,
+    pub indexed: Option<bool>,
+    pub default_wiki_editing_roles: Option<String>,
+    pub show_public_context_messages: Option<bool>,
+    pub settings_yaml: Option<String>,
+    pub now: NaiveDateTime,
+}
+
+pub async fn insert_course(
+    conn: &mut PgConnection,
+    c: &NewCourseRow,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.courses (
+            name, course_code, account_id, root_account_id, enrollment_term_id,
+            workflow_state, uuid, grading_standard_id, grade_passback_setting,
+            allow_student_forum_attachments, allow_student_organized_groups,
+            allow_student_wiki_edits, allow_wiki_comments,
+            show_announcements_on_home_page, home_page_announcement_limit,
+            homeroom_course, sync_enrollments_from_homeroom, homeroom_course_id,
+            horizon_course, career_learning_library_only, template, is_public,
+            open_enrollment, self_enrollment, self_enrollment_code,
+            restrict_enrollments_to_course_dates, start_at, conclude_at,
+            default_view, syllabus_body, public_description, license, locale,
+            time_zone, storage_quota, group_weighting_scheme, sis_source_id,
+            integration_id, indexed, default_wiki_editing_roles,
+            show_public_context_messages, settings, created_at, updated_at
+        ) VALUES (
+            $1, $2, $3, $4, $5,
+            $6, $7, $8, $9,
+            $10, $11,
+            $12, $13,
+            $14, $15,
+            $16, $17, $18,
+            $19, $20, $21, $22,
+            $23, $24, $25,
+            $26, $27, $28,
+            $29, $30, $31, $32, $33,
+            $34, $35, $36, $37,
+            $38, $39, $40,
+            $41, $42, $43, $43
+        ) RETURNING id",
+    )
+    .bind(&c.name)
+    .bind(&c.course_code)
+    .bind(c.account_id)
+    .bind(c.root_account_id)
+    .bind(c.enrollment_term_id)
+    .bind(&c.workflow_state)
+    .bind(&c.uuid)
+    .bind(c.grading_standard_id)
+    .bind(&c.grade_passback_setting)
+    .bind(c.allow_student_forum_attachments)
+    .bind(c.allow_student_organized_groups)
+    .bind(c.allow_student_wiki_edits)
+    .bind(c.allow_wiki_comments)
+    .bind(c.show_announcements_on_home_page)
+    .bind(c.home_page_announcement_limit)
+    .bind(c.homeroom_course)
+    .bind(c.sync_enrollments_from_homeroom)
+    .bind(c.homeroom_course_id)
+    .bind(c.horizon_course)
+    .bind(c.career_learning_library_only)
+    .bind(c.template)
+    .bind(c.is_public)
+    .bind(c.open_enrollment)
+    .bind(c.self_enrollment)
+    .bind(&c.self_enrollment_code)
+    .bind(c.restrict_enrollments_to_course_dates)
+    .bind(c.start_at)
+    .bind(c.conclude_at)
+    .bind(&c.default_view)
+    .bind(&c.syllabus_body)
+    .bind(&c.public_description)
+    .bind(&c.license)
+    .bind(&c.locale)
+    .bind(&c.time_zone)
+    .bind(c.storage_quota)
+    .bind(&c.group_weighting_scheme)
+    .bind(&c.sis_source_id)
+    .bind(&c.integration_id)
+    .bind(c.indexed)
+    .bind(&c.default_wiki_editing_roles)
+    .bind(c.show_public_context_messages)
+    .bind(&c.settings_yaml)
+    .bind(c.now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn find_deleted_course_by_sis(
+    pool: &PgPool,
+    root_account_id: i64,
+    sis_source_id: &str,
+) -> Result<Option<CourseFull>, sqlx::Error> {
+    sqlx::query_as(&format!(
+        "SELECT {COURSE_FULL_COLS} FROM public.courses
+         WHERE root_account_id = $1 AND sis_source_id = $2 AND workflow_state = 'deleted'
+         ORDER BY id ASC LIMIT 1"
+    ))
+    .bind(root_account_id)
+    .bind(sis_source_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn sis_course_id_exists_any_state(
+    pool: &PgPool,
+    root_account_id: i64,
+    sis_source_id: &str,
+    exclude_course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.courses
+           WHERE root_account_id = $1 AND sis_source_id = $2 AND id <> $3
+         )",
+    )
+    .bind(root_account_id)
+    .bind(sis_source_id)
+    .bind(exclude_course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn integration_id_exists_any_state(
+    pool: &PgPool,
+    root_account_id: i64,
+    integration_id: &str,
+    exclude_course_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM public.courses
+           WHERE root_account_id = $1 AND integration_id = $2 AND id <> $3
+         )",
+    )
+    .bind(root_account_id)
+    .bind(integration_id)
+    .bind(exclude_course_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn self_enrollment_code_exists(pool: &PgPool, code: &str) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM public.courses WHERE self_enrollment_code = $1)",
+    )
+    .bind(code)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn find_or_create_default_enrollment_term(
+    conn: &mut PgConnection,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.enrollment_terms
+         WHERE root_account_id = $1 AND workflow_state = 'active' AND name = 'Default Term'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(root_account_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        return Ok(id);
+    }
+    sqlx::query_scalar(
+        "INSERT INTO public.enrollment_terms
+           (root_account_id, name, workflow_state, created_at, updated_at)
+         VALUES ($1, 'Default Term', 'active', $2, $2)
+         RETURNING id",
+    )
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+/// Inserts `course_account_associations` for `chain_ids` (ordered `[account, ..., root]`).
+pub async fn insert_course_account_associations(
+    conn: &mut PgConnection,
+    course_id: i64,
+    course_section_id: Option<i64>,
+    root_account_id: i64,
+    chain_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if course_section_id.is_none() {
+        sqlx::query(
+            "DELETE FROM public.course_account_associations
+             WHERE course_id = $1 AND course_section_id IS NULL",
+        )
+        .bind(course_id)
+        .execute(&mut *conn)
+        .await?;
+    }
+    for (idx, &account_id) in chain_ids.iter().enumerate() {
+        let depth = idx as i32;
+        sqlx::query(
+            "INSERT INTO public.course_account_associations
+               (course_id, account_id, depth, course_section_id, root_account_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $6)
+             ON CONFLICT (course_id, course_section_id, account_id) DO UPDATE
+               SET depth = EXCLUDED.depth, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(course_id)
+        .bind(account_id)
+        .bind(depth)
+        .bind(course_section_id)
+        .bind(root_account_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn ensure_default_assignment_group(
+    conn: &mut PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.assignment_groups
+            WHERE context_type = 'Course' AND context_id = $1 AND workflow_state = 'available'
+        )",
+    )
+    .bind(course_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !exists {
+        sqlx::query(
+            "INSERT INTO public.assignment_groups
+               (name, context_id, context_type, workflow_state, position, root_account_id, created_at, updated_at)
+             VALUES ('Assignments', $1, 'Course', 'available', 1, $2, $3, $3)",
+        )
+        .bind(course_id)
+        .bind(root_account_id)
+        .bind(now)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn upsert_course_post_policy_with_root(
+    conn: &mut PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    post_manually: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM public.post_policies
+         WHERE course_id = $1 AND assignment_id IS NULL
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(id) = existing {
+        sqlx::query("UPDATE public.post_policies SET post_manually = $2, updated_at = $3 WHERE id = $1")
+            .bind(id)
+            .bind(post_manually)
+            .bind(now)
+            .execute(conn)
+            .await
+            .map(drop)
+    } else {
+        sqlx::query(
+            "INSERT INTO public.post_policies (course_id, assignment_id, post_manually, root_account_id, created_at, updated_at)
+             VALUES ($1, NULL, $2, $3, $4, $4)",
+        )
+        .bind(course_id)
+        .bind(post_manually)
+        .bind(root_account_id)
+        .bind(now)
+        .execute(conn)
+        .await
+        .map(drop)
+    }
+}
+
+pub async fn find_or_create_default_section(
+    conn: &mut PgConnection,
+    course_id: i64,
+    root_account_id: i64,
+    name: &str,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.course_sections
+         WHERE course_id = $1 AND default_section = TRUE AND workflow_state <> 'deleted'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(course_id)
+    .fetch_optional(&mut *conn)
+    .await?
+    {
+        return Ok(id);
+    }
+    sqlx::query_scalar(
+        "INSERT INTO public.course_sections
+           (course_id, root_account_id, name, default_section, workflow_state, created_at, updated_at)
+         VALUES ($1, $2, $3, TRUE, 'active', $4, $4)
+         RETURNING id",
+    )
+    .bind(course_id)
+    .bind(root_account_id)
+    .bind(name)
+    .bind(now)
+    .fetch_one(conn)
+    .await
+}
+
+pub async fn built_in_role_id(
+    pool: &PgPool,
+    base_role_type: &str,
+    root_account_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.roles
+         WHERE base_role_type = $1 AND name = $1
+           AND workflow_state = 'built_in'
+           AND (root_account_id = $2 OR root_account_id = 0)
+         ORDER BY CASE WHEN root_account_id = $2 THEN 0 ELSE 1 END, id ASC
+         LIMIT 1",
+    )
+    .bind(base_role_type)
+    .bind(root_account_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn enroll_teacher_in_new_course(
+    conn: &mut PgConnection,
+    user_id: i64,
+    course_id: i64,
+    section_id: i64,
+    root_account_id: i64,
+    role_id: i64,
+    uuid: &str,
+    chain_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    let eid: i64 = sqlx::query_scalar(
+        "INSERT INTO public.enrollments
+           (user_id, course_id, type, uuid, workflow_state, course_section_id, root_account_id,
+            role_id, limit_privileges_to_course_section, created_at, updated_at)
+         VALUES ($1, $2, 'TeacherEnrollment', $3, 'active', $4, $5, $6, FALSE, $7, $7)
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(course_id)
+    .bind(uuid)
+    .bind(section_id)
+    .bind(root_account_id)
+    .bind(role_id)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    sqlx::query(
+        "INSERT INTO public.enrollment_states
+           (enrollment_id, state, state_is_current, state_started_at, state_valid_until,
+            restricted_access, access_is_current, lock_version, updated_at, root_account_id)
+         VALUES ($1, 'active', TRUE, NULL, NULL, FALSE, TRUE, 0, $2, $3)
+         ON CONFLICT (enrollment_id) DO UPDATE
+           SET state = 'active', state_is_current = TRUE, restricted_access = FALSE,
+               access_is_current = TRUE, lock_version = public.enrollment_states.lock_version + 1,
+               updated_at = EXCLUDED.updated_at",
+    )
+    .bind(eid)
+    .bind(now)
+    .bind(root_account_id)
+    .execute(&mut *conn)
+    .await?;
+
+    for (idx, &account_id) in chain_ids.iter().enumerate() {
+        let depth = idx as i32;
+        sqlx::query(
+            "INSERT INTO public.user_account_associations
+               (user_id, account_id, depth, root_account_id, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $5)
+             ON CONFLICT (user_id, account_id) DO UPDATE
+               SET depth = LEAST(public.user_account_associations.depth, EXCLUDED.depth),
+                   updated_at = EXCLUDED.updated_at",
+        )
+        .bind(user_id)
+        .bind(account_id)
+        .bind(depth)
+        .bind(root_account_id)
+        .bind(now)
+        .execute(&mut *conn)
+        .await?;
+    }
+    Ok(eid)
+}
+
+pub async fn update_course_homeroom_sync_dates(
+    conn: &mut PgConnection,
+    course_id: i64,
+    restrict: bool,
+    start_at: Option<NaiveDateTime>,
+    conclude_at: Option<NaiveDateTime>,
+    enrollment_term_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.courses
+         SET restrict_enrollments_to_course_dates = $2,
+             start_at = $3,
+             conclude_at = $4,
+             enrollment_term_id = $5,
+             updated_at = $6
+         WHERE id = $1",
+    )
+    .bind(course_id)
+    .bind(restrict)
+    .bind(start_at)
+    .bind(conclude_at)
+    .bind(enrollment_term_id)
+    .bind(now)
+    .execute(conn)
+    .await
+    .map(drop)
 }
