@@ -1,6 +1,6 @@
 # Wave 9: submissions-reads (slot 6)
 
-Start about 10:15 UTC, last commit about 12:00 UTC. Base 0c31cb3f203.
+Start about 15:50 UTC, last commit about 16:58 UTC. Base 0c31cb3f203.
 Rust lines: +28 -2 (plus one gate script set). Moved 23 cp8 requests to Rust.
 
 ## Done
