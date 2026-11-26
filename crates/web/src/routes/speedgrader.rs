@@ -7,9 +7,9 @@
 //! - `rubric_assessments#create`
 
 pub(crate) mod common;
-mod json;
+pub(crate) mod json;
 mod moderation;
-mod page;
+pub(crate) mod page;
 mod rubric_assessments;
 mod settings;
 

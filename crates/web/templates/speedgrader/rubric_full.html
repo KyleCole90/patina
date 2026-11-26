@@ -82,7 +82,11 @@
           <div class="hide_outcome_results">{% if hide_outcome_results %}true{% else %}&nbsp;{% endif %}</div>
           <div class="hide_points">{% if hide_points %}true{% else %}&nbsp;{% endif %}</div>
           <div class="rubric_association_id">{{ association_id }}</div>
+{%- if anonymize_student %}
+            <div class="anonymous_id">&nbsp;</div>
+{%- else %}
             <div class="user_id">&nbsp;</div>
+{%- endif %}
           <div class="assessment_type"></div>
           <a href="/courses/{{ course_id }}/rubric_associations/{{ association_id }}/assessments/%7B%7B%20assessment_id%20%7D%7D" rel="nofollow" class="edit_assessment_link">&nbsp;</a>
           <a href="/courses/{{ course_id }}/rubrics/%7B%7B%20rubric_id%20%7D%7D" class="edit_rubric_url">&nbsp;</a>

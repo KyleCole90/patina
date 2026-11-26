@@ -857,7 +857,7 @@ fn truncate_text(s: &str, max_len: usize) -> String {
     }
 }
 
-fn build_rubric_full_json(r: &db::SgRubric) -> Value {
+pub(crate) fn build_rubric_full_json(r: &db::SgRubric) -> Value {
     let data = r
         .data
         .as_deref()
@@ -894,6 +894,7 @@ struct ParsedRating {
     description: String,
     long_description: String,
     points: f64,
+    points_is_int: bool,
 }
 
 #[derive(Clone)]
@@ -902,6 +903,7 @@ struct ParsedCriterion {
     description: String,
     long_description: String,
     points: f64,
+    points_is_int: bool,
     mastery_points: Option<f64>,
     learning_outcome_id: Option<i64>,
     ignore_for_scoring: bool,
@@ -945,7 +947,9 @@ fn parse_rubric_criteria_for_view(raw: Option<&str>) -> Vec<ParsedCriterion> {
                 .map(as_str)
                 .unwrap_or_else(|| "Description of criterion".into());
             let long_description = get("long_description").map(as_str).unwrap_or_default();
-            let points = get("points").and_then(as_f64).unwrap_or(0.0);
+            let raw_c_pts = get("points");
+            let points = raw_c_pts.and_then(as_f64).unwrap_or(0.0);
+            let points_is_int = matches!(raw_c_pts, Some(Yaml::Int(_)));
             let mastery_points = get("mastery_points").and_then(as_f64);
             let learning_outcome_id = get("learning_outcome_id").and_then(|v| match v {
                 Yaml::Int(n) => Some(*n),
@@ -968,13 +972,15 @@ fn parse_rubric_criteria_for_view(raw: Option<&str>) -> Vec<ParsedCriterion> {
                                 _ => None,
                             })
                         };
+                        let raw_pts = rget("points");
                         Some(ParsedRating {
                             id: rget("id").map(as_str).unwrap_or_default(),
                             description: rget("description").map(as_str).unwrap_or_default(),
                             long_description: rget("long_description")
                                 .map(as_str)
                                 .unwrap_or_default(),
-                            points: rget("points").and_then(as_f64).unwrap_or(0.0),
+                            points: raw_pts.and_then(as_f64).unwrap_or(0.0),
+                            points_is_int: matches!(raw_pts, Some(Yaml::Int(_))),
                         })
                     })
                     .collect(),
@@ -985,6 +991,7 @@ fn parse_rubric_criteria_for_view(raw: Option<&str>) -> Vec<ParsedCriterion> {
                 description,
                 long_description,
                 points,
+                points_is_int,
                 mastery_points,
                 learning_outcome_id,
                 ignore_for_scoring,
@@ -1052,6 +1059,83 @@ fn render_rubric_full(
     show_grading_checkbox: bool,
     assessments_count: i64,
 ) -> Result<String, Fallback> {
+    render_rubric_full_inner(
+        course.id,
+        assoc,
+        rubric,
+        base_url,
+        find_png,
+        rubric_comment_png,
+        assessing,
+        can_manage_rubrics,
+        non_scoring_rubrics,
+        range_rating_enabled,
+        show_grading_checkbox,
+        assessments_count,
+        false,
+        assoc.hide_points.unwrap_or(false),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_rubric_full_for_show(
+    course_id: i64,
+    assoc: &db::SgRubricAssociation,
+    rubric: &db::SgRubric,
+    base_url: &str,
+    find_png: &str,
+    rubric_comment_png: &str,
+    assessing: bool,
+    can_manage_rubrics: bool,
+    non_scoring_rubrics: bool,
+    range_rating_enabled: bool,
+    show_grading_checkbox: bool,
+    assessments_count: i64,
+    anonymize_student: bool,
+    hide_points: bool,
+) -> Result<String, Fallback> {
+    render_rubric_full_inner(
+        course_id,
+        assoc,
+        rubric,
+        base_url,
+        find_png,
+        rubric_comment_png,
+        assessing,
+        can_manage_rubrics,
+        non_scoring_rubrics,
+        range_rating_enabled,
+        show_grading_checkbox,
+        assessments_count,
+        anonymize_student,
+        hide_points,
+    )
+}
+
+pub(crate) fn render_rubric_dialog() -> Result<String, Fallback> {
+    templates()
+        .get_template("rubric_dialog.html")
+        .and_then(|t| t.render(context! {}))
+        .map_err(|_| Fallback("rubric_dialog template error"))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_rubric_full_inner(
+    course_id: i64,
+    assoc: &db::SgRubricAssociation,
+    rubric: &db::SgRubric,
+    base_url: &str,
+    find_png: &str,
+    rubric_comment_png: &str,
+    assessing: bool,
+    can_manage_rubrics: bool,
+    non_scoring_rubrics: bool,
+    range_rating_enabled: bool,
+    show_grading_checkbox: bool,
+    assessments_count: i64,
+    anonymize_student: bool,
+    hide_points: bool,
+) -> Result<String, Fallback> {
     let saved_comments_map = parse_saved_comments(assoc.summary_data.as_deref());
     let raw_criteria = parse_rubric_criteria_for_view(rubric.data.as_deref());
     let criteria_tpl: Vec<Tpl> = raw_criteria
@@ -1064,12 +1148,14 @@ fn render_rubric_full(
                         description: "Full Marks".into(),
                         long_description: String::new(),
                         points: 5.0,
+                        points_is_int: true,
                     },
                     ParsedRating {
                         id: "blank_2".into(),
                         description: "No Marks".into(),
                         long_description: String::new(),
                         points: 0.0,
+                        points_is_int: true,
                     },
                 ]
             } else {
@@ -1082,11 +1168,13 @@ fn render_rubric_full(
                 .map(|(idx, r)| {
                     let last = idx == len - 1;
                     let edge = idx == 0 || last;
-                    let next_pts_opt = ratings_src.get(idx + 1).map(|nr| nr.points);
-                    let min_pts = next_pts_opt.unwrap_or(0.0);
-                    let min_pts_str = next_pts_opt
-                        .map(format_float_one_dec)
-                        .unwrap_or_else(|| "0".to_string());
+                    let next_r = ratings_src.get(idx + 1);
+                    let min_pts = next_r.map(|nr| nr.points).unwrap_or(0.0);
+                    let min_pts_str = match next_r {
+                        Some(nr) if nr.points_is_int => format!("{}", nr.points.round() as i64),
+                        Some(nr) => format_float_one_dec(nr.points),
+                        None => "0".to_string(),
+                    };
                     let infinitesimal = (min_pts - r.points).abs() < 1e-9;
                     let use_range =
                         c.criterion_use_range && !infinitesimal && range_rating_enabled;
@@ -1126,7 +1214,11 @@ fn render_rubric_full(
                 mastery_points_str => c.mastery_points.map(format_round_if_whole).unwrap_or_default(),
                 range_visible => range_rating_enabled && c.learning_outcome_id.is_none(),
                 use_range_checked => c.criterion_use_range && range_rating_enabled,
-                points_str => format_float_one_dec(c.points),
+                points_str => if c.points_is_int {
+                    format!("{}", c.points.round() as i64)
+                } else {
+                    format_float_one_dec(c.points)
+                },
                 points_rounded => format_round_if_whole(c.points),
                 has_saved_comments => !sc_list.is_empty(),
                 saved_comments => sc_list,
@@ -1140,7 +1232,7 @@ fn render_rubric_full(
         .get_template("rubric_full.html")
         .and_then(|t| {
             t.render(context! {
-                course_id => course.id,
+                course_id,
                 association_id => assoc.id,
                 rubric_id => rubric.id,
                 rubric_title => rubric.title.as_deref().unwrap_or("Some Rubric"),
@@ -1153,8 +1245,9 @@ fn render_rubric_full(
                 rubric_hide_score_total => rubric.hide_score_total.unwrap_or(false),
                 assoc_hide_score_total => assoc.hide_score_total.unwrap_or(false),
                 hide_outcome_results => assoc.hide_outcome_results.unwrap_or(false),
-                hide_points => assoc_hide_points,
+                hide_points,
                 assoc_hide_points,
+                anonymize_student,
                 can_update_association => can_manage_rubrics,
                 can_delete_association => can_manage_rubrics,
                 can_update_rubric => can_manage_rubrics && !rubric.read_only.unwrap_or(false),
@@ -1184,12 +1277,14 @@ fn render_rubric_summary(rubric: &db::SgRubric, checkpointed: bool) -> Result<St
                         description: "Full Marks".into(),
                         long_description: String::new(),
                         points: 5.0,
+                        points_is_int: true,
                     },
                     ParsedRating {
                         id: "blank_2".into(),
                         description: "No Marks".into(),
                         long_description: String::new(),
                         points: 0.0,
+                        points_is_int: true,
                     },
                 ]
             } else {
@@ -1214,7 +1309,11 @@ fn render_rubric_summary(rubric: &db::SgRubric, checkpointed: bool) -> Result<St
                 learning_outcome_id => c.learning_outcome_id.is_some(),
                 learning_outcome_id_str => c.learning_outcome_id.map(|n| n.to_string()).unwrap_or_default(),
                 ignore_for_scoring => c.ignore_for_scoring,
-                points_str => format_float_one_dec(c.points),
+                points_str => if c.points_is_int {
+                    format!("{}", c.points.round() as i64)
+                } else {
+                    format_float_one_dec(c.points)
+                },
                 ratings => ratings_tpl,
             }
         })

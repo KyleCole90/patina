@@ -3,6 +3,9 @@
 //! and `GET /courses/:course_id/assignments/:assignment_id/anonymous_submissions/:anonymous_id?preview=...`
 //! (`Submissions::AnonymousPreviewsController#show`).
 
+#[path = "show.rs"]
+mod show;
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
@@ -69,11 +72,12 @@ fn escape_html(s: &str) -> String {
     out
 }
 
-/// Rails routes these GETs to the preview controllers only when the query has
-/// a `preview` key AND format is HTML; otherwise they go to `submissions#show`
-/// (or `submissions/downloads#show` when `?download` is present).
-fn has_preview_param(req: &Request) -> bool {
-    form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).any(|(k, _)| k == "preview")
+/// Rails routes these GETs to:
+/// - `submissions/previews#show` when `?preview` is present (HTML)
+/// - `submissions/downloads#show` when `?download` is present
+/// - `submissions#show` / `anonymous_submissions#show` otherwise.
+fn has_query_key(req: &Request, key: &str) -> bool {
+    form_urlencoded::parse(req.uri().query().unwrap_or("").as_bytes()).any(|(k, _)| k == key)
 }
 
 pub(super) async fn preview_show(
@@ -81,15 +85,16 @@ pub(super) async fn preview_show(
     Path((course_id, assignment_id, user_id)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
-    if !has_preview_param(&req) {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(&app, parts, body, "submissions#show without ?preview")
-            .await;
+    if has_query_key(&req, "preview") {
+        page::serve(app, req, move |r| {
+            preview_show_action(r, course_id, assignment_id, Some(user_id), None)
+        })
+        .await
+    } else if has_query_key(&req, "download") {
+        show::download_show(app, course_id, assignment_id, Some(user_id), None, req).await
+    } else {
+        show::submission_show(app, course_id, assignment_id, Some(user_id), None, req).await
     }
-    page::serve(app, req, move |r| {
-        preview_show_action(r, course_id, assignment_id, Some(user_id), None)
-    })
-    .await
 }
 
 pub(super) async fn anonymous_preview_show(
@@ -97,20 +102,16 @@ pub(super) async fn anonymous_preview_show(
     Path((course_id, assignment_id, anonymous_id)): Path<(String, String, String)>,
     req: Request,
 ) -> Response {
-    if !has_preview_param(&req) {
-        let (parts, body) = req.into_parts();
-        return crate::proxy::forward_parts(
-            &app,
-            parts,
-            body,
-            "anonymous_submissions#show without ?preview",
-        )
-        .await;
+    if has_query_key(&req, "preview") {
+        page::serve(app, req, move |r| {
+            preview_show_action(r, course_id, assignment_id, None, Some(anonymous_id))
+        })
+        .await
+    } else if has_query_key(&req, "download") {
+        show::download_show(app, course_id, assignment_id, None, Some(anonymous_id), req).await
+    } else {
+        show::submission_show(app, course_id, assignment_id, None, Some(anonymous_id), req).await
     }
-    page::serve(app, req, move |r| {
-        preview_show_action(r, course_id, assignment_id, None, Some(anonymous_id))
-    })
-    .await
 }
 
 async fn preview_show_action(

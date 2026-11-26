@@ -2432,3 +2432,177 @@ pub async fn insert_grade_change_record(
     .await?;
     Ok(())
 }
+
+// ============================================================================
+// Submissions#show & Submissions::Downloads#show helpers
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ShowAssessmentRequestRow {
+    pub id: i64,
+    pub assessor_id: i64,
+    pub user_id: i64,
+    pub workflow_state: String,
+    pub rubric_association_id: Option<i64>,
+    pub asset_id: i64,
+}
+
+pub async fn assessment_requests_for_submission(
+    pool: &PgPool,
+    submission_id: i64,
+) -> Result<Vec<ShowAssessmentRequestRow>, sqlx::Error> {
+    sqlx::query_as::<_, ShowAssessmentRequestRow>(
+        "SELECT id, assessor_id, user_id, workflow_state, rubric_association_id, asset_id
+         FROM public.assessment_requests
+         WHERE asset_type = 'Submission' AND asset_id = $1
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(submission_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn assessment_requests_for_rubric_assoc_and_user(
+    pool: &PgPool,
+    rubric_association_id: i64,
+    user_id: i64,
+) -> Result<Vec<ShowAssessmentRequestRow>, sqlx::Error> {
+    sqlx::query_as::<_, ShowAssessmentRequestRow>(
+        "SELECT id, assessor_id, user_id, workflow_state, rubric_association_id, asset_id
+         FROM public.assessment_requests
+         WHERE rubric_association_id = $1 AND user_id = $2
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC",
+    )
+    .bind(rubric_association_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct FullUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub workflow_state: String,
+    pub time_zone: Option<String>,
+    pub uuid: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+    pub avatar_image_updated_at: Option<NaiveDateTime>,
+    pub phone: Option<String>,
+    pub school_name: Option<String>,
+    pub school_position: Option<String>,
+    pub short_name: Option<String>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub show_user_services: Option<bool>,
+    pub reminder_time_for_due_dates: Option<i32>,
+    pub reminder_time_for_grading: Option<i32>,
+    pub storage_quota: Option<i64>,
+    pub visible_inbox_types: Option<String>,
+    pub subscribe_to_emails: Option<bool>,
+    pub features_used: Option<String>,
+    pub preferences: Option<String>,
+    pub avatar_state: Option<String>,
+    pub locale: Option<String>,
+    pub browser_locale: Option<String>,
+    pub unread_conversations_count: Option<i32>,
+    pub stuck_sis_fields: Option<String>,
+    pub public: Option<bool>,
+    pub otp_secret_key_enc: Option<String>,
+    pub otp_secret_key_salt: Option<String>,
+    pub otp_communication_channel_id: Option<i64>,
+    pub initial_enrollment_type: Option<String>,
+    pub crocodoc_id: Option<i32>,
+    pub last_logged_out: Option<NaiveDateTime>,
+    pub lti_context_id: Option<String>,
+    pub turnitin_id: Option<i64>,
+    pub lti_id: Option<String>,
+    pub pronouns: Option<String>,
+    pub root_account_ids: Vec<i64>,
+    pub merged_into_user_id: Option<i64>,
+    pub instructure_identity_id: Option<String>,
+}
+
+pub async fn full_users_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<FullUserRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as::<_, FullUserRow>(
+        "SELECT id, name, sortable_name, workflow_state, time_zone, uuid, created_at, updated_at,
+                avatar_image_url, avatar_image_source, avatar_image_updated_at, phone, school_name,
+                school_position, short_name, deleted_at, show_user_services,
+                reminder_time_for_due_dates, reminder_time_for_grading, storage_quota,
+                visible_inbox_types, subscribe_to_emails, features_used, preferences, avatar_state,
+                locale, browser_locale, unread_conversations_count, stuck_sis_fields, public,
+                otp_secret_key_enc, otp_secret_key_salt, otp_communication_channel_id,
+                initial_enrollment_type, crocodoc_id, last_logged_out, lti_context_id, turnitin_id,
+                lti_id, pronouns, root_account_ids, merged_into_user_id, instructure_identity_id
+         FROM public.users
+         WHERE id = ANY($1)",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct DownloadAttachmentRow {
+    pub id: i64,
+    pub context_type: String,
+    pub context_id: i64,
+    pub uuid: Option<String>,
+    pub root_account_id: Option<i64>,
+    pub display_name: Option<String>,
+    pub filename: Option<String>,
+    pub content_type: Option<String>,
+    pub workflow_state: String,
+}
+
+pub async fn attachments_for_download_by_ids(
+    pool: &PgPool,
+    ids: &[i64],
+) -> Result<Vec<DownloadAttachmentRow>, sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as::<_, DownloadAttachmentRow>(
+        "SELECT id, context_type, context_id, uuid, root_account_id,
+                display_name, filename, content_type, workflow_state
+         FROM public.attachments
+         WHERE id = ANY($1)
+           AND workflow_state <> 'deleted'",
+    )
+    .bind(ids)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn submission_comment_by_id_for_submission(
+    pool: &PgPool,
+    submission_id: i64,
+    comment_id: i64,
+) -> Result<Option<SgCommentRow>, sqlx::Error> {
+    sqlx::query_as::<_, SgCommentRow>(
+        "SELECT id, submission_id, author_id, author_name, comment, created_at, updated_at,
+                edited_at, attachment_ids, cached_attachments, group_comment_id,
+                assessment_request_id, media_comment_id, media_comment_type, anonymous,
+                COALESCE(hidden, false) AS hidden, provisional_grade_id,
+                COALESCE(draft, false) AS draft, attempt, root_account_id
+         FROM public.submission_comments
+         WHERE submission_id = $1 AND id = $2
+           AND (workflow_state IS NULL OR workflow_state <> 'deleted')
+         LIMIT 1",
+    )
+    .bind(submission_id)
+    .bind(comment_id)
+    .fetch_optional(pool)
+    .await
+}

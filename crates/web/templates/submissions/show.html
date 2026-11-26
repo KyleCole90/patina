@@ -1,0 +1,385 @@
+  <style>
+    .rubric {
+      max-width: 600px;
+    }
+  </style>
+
+{% if omit_from_final_grade %}
+  <div class="alert alert-info omit-from-final-warning">
+    This assignment does not count towards the final grade.
+  </div>
+{% endif %}
+  <div class="submission-details-header submission_details">
+    <div class="submission-details-header__heading-and-grades">
+      <h1 class="submission-details-header__heading submission_header">
+        {% if has_assessment_request %}Peer Review{% else %}Submission Details{% endif %}
+      </h1>
+      <div class="submission-details-header__grade-summary">
+        {% if user_can_read_grade %}
+          {% if can_grade_assignment %}
+<table class="grade-values">
+  <tbody>
+    {% if checkpoints_parent %}
+      <div id="checkpoints-grade-inputs-mount-point"></div>
+    {% else %}
+      <tr>
+        <th><label for="student_grading_{{ assignment_id }}">Grade:</label></th>
+        <td class="bold">
+{% if grading_type == "points" %}
+  <input
+    type="text" size="3"
+    value="{{ grading_box_value }}"
+    placeholder="-"
+    class="grading_value grading_box" id="student_grading_{{ assignment_id }}"
+    style=" text-align: center;"/>
+{% elif grading_type == "percent" %}
+  <span class="grading_box" id="student_grading_{{ assignment_id }}" style="">
+    <input
+      type="text" size="3" class="grading_value" style="text-align: center;"
+      value="{{ grading_box_value }}"
+      placeholder="-"
+    />
+    <span style="display: none;">%</span>
+  </span>
+{% elif grading_type == "letter_grade" %}
+  <input
+    type="text" size="3" class="grading_value grading_box score_value"
+    value="{{ grading_box_value }}"
+    placeholder="-"
+    id="student_grading_{{ assignment_id }}"
+    style=" text-align: center;"
+  />
+{% elif grading_type == "gpa_scale" %}
+  <input
+    type="text" size="3" class="grading_value grading_box score_value gpa_scale_cell"
+    value="{{ grading_box_value }}"
+    placeholder="-"
+    id="student_grading_{{ assignment_id }}"
+    style=" text-align: center;"/>
+{% elif grading_type == "pass_fail" %}
+  <select
+    class="grading_value grading_box pass_fail"
+    id="student_grading_{{ assignment_id }}"
+    style=" text-align: left;"
+  >
+    <option value="" style="padding-left: 5px;">---</option>
+    <option value="complete" style="padding-left: 5px;" {% if pass_fail_complete %}selected{% endif %}>
+      Complete
+    </option>
+    <option value="incomplete" style="padding-left: 5px;" {% if pass_fail_incomplete %}selected{% endif %}>
+      Incomplete
+    </option>
+  </select>
+{% endif %}
+          {% if show_points_possible_suffix %}
+            / {{ points_possible_display }}
+          {% endif %}
+        </td>
+      </tr>
+    {% endif %}
+    <tr class="error late-penalty-display" style="{{ grade_breakdown_style }}">
+      <th>Late penalty:</th>
+      <td class="late_penalty bold">{{ points_deducted_display }}</td>
+    </tr>
+    <tr class="late-penalty-display" style="{{ grade_breakdown_style }}">
+      <th>Final grade:</th>
+      <td class="bold">
+        <span class="published_grade">{{ final_grade_can_grade }}</span>
+        {% if grading_type == "points" %}
+          / {{ points_possible_display }}
+        {% endif %}
+      </td>
+    </tr>
+  </tbody>
+</table>
+          {% else %}
+<table class="grade-values">
+  <tbody>
+  {% if checkpoints_parent %}
+    <div id="checkpoints-grade-inputs-mount-point"></div>
+  {% else %}
+    <tr role="text">
+      <th><label for="student_grading_{{ assignment_id }}">Grade:</label></th>
+      <td class="bold">
+        <span class="entered_grade">
+          {% if is_excused %}
+            Excused
+          {% else %}
+            {{ entered_grade_display }}
+          {% endif %}
+        </span>
+        {% if show_points_possible_suffix %}
+          / {{ points_possible_display }}
+        {% endif %}
+      </td>
+    </tr>
+  {% endif %}
+    <tr role="text" class="error late-penalty-display" style="{{ grade_breakdown_style }}">
+      <th>Late penalty:</th>
+      <td class="late_penalty bold">{{ points_deducted_display }}</td>
+    </tr>
+    <tr role="text" class="late-penalty-display" style="{{ grade_breakdown_style }}">
+      <th>Final grade:</th>
+      <td class="bold">
+        <span class="grade">{{ final_grade_can_read }}</span>
+
+        {% if grading_type == "points" %}
+          / {{ points_possible_display }}
+        {% endif %}
+      </td>
+    </tr>
+  </tbody>
+</table>
+          {% endif %}
+        {% elif hide_grade_from_student %}
+          <p style="width: 200px">Grades are unavailable because the instructor is working on them.</p>
+        {% endif %}
+        {% if show_rubric_button %}
+          <div class="submission-details-header__rubric {% if can_grade_assignment %}submission-details-header__rubric--can-grade{% endif %}">
+            <a href="#" class="assess_submission_link Button Button--small Button--link" tabindex='0' title="{% if unread_rubric_comments %}There are unread rubric comments.{% endif %}">
+              <i class="icon-rubric" aria-hidden="true"></i>Show Rubric
+            </a>
+            {% if unread_rubric_comments %}
+              <span class="rubric_comment unread_indicator" aria-hidden="true"></span>
+            {% endif %}
+          </div>
+        {% endif %}
+      </div>
+    </div>
+    <div class="ic-Action-header">
+      <div class="ic-Action-header__Primary">
+        <h2 class="submission-details-header__heading h3">{{ assignment_title }}</h2>
+        <div class="submission-details-header__info">
+        <div>
+          <span class="submission-details-header__time {% if is_late %}late{% endif %} {% if not has_submitted_at %}hidden{% endif %}">
+            {{ submission_author_name }} submitted {{ submitted_at_display }}
+          </span>
+          {% if proxy_submitter_name %}
+            <br/>
+            <span>Submitted by: {{ proxy_submitter_name }}</span>
+          {% endif %}
+          </div>
+          {% if custom_grade_status_id %}
+            <span class="submission-custom-grade-status-pill-{{ custom_grade_status_id }}" %>
+          {% elif is_late %}
+            <span class="submission-late-pill"></span>
+          {% elif is_missing %}
+            <span class="submission-missing-pill"></span>
+          {% elif is_extended %}
+            <span class="submission-extended-pill"></span>
+          {% endif %}
+          {% if show_attempts_info %}
+            <div class="submission-details-header__attempts_info">
+              <span class="bold">Attempts</span>
+              <span>{{ attempts_count }}</span>
+            </div>
+            <div class="submission-details-header__attempts_info">
+              <span class="bold">Allowed Attempts</span>
+              <span>{{ allowed_attempts_total }}</span>
+            </div>
+          {% endif %}
+        </div>
+      </div>
+      <div class="ic-Action-header__Secondary ic-Action-header__Secondary--auto">
+        {% if show_speedgrader_link %}
+          <a class="Button" href="/courses/{{ course_id }}/gradebook/speed_grader?assignment_id={{ assignment_id }}&amp;student_id={{ submission_user_id }}" target="_blank" rel="noopener">
+            <i class="icon-speed-grader" aria-hidden="true"></i>
+            SpeedGrader
+          </a>
+        {% endif %}
+        {% if show_submit_button %}
+          <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}#submit" class="Button Button--primary" {% if submit_button_disabled %}disabled{% endif %}>
+            {% if has_submission %}Re-submit Assignment{% else %}Submit Assignment{% endif %}
+          </a>
+        {% endif %}
+      </div>
+    </div>
+    {% if show_asset_report_status %}
+      <div
+        id="asset_report_status_container"
+        data-attempt="{{ asset_report_attempt }}"
+        data-submission-id="{{ submission_id }}"
+        data-submission-type="{{ asset_report_submission_type }}"
+      ></div>
+    {% endif %}
+    {% if has_assessment_request %}
+      <div class="assessment_request_completed_message" style="{% if not ar_completed %}display: none;{% endif %}">
+        You have finished the required steps for this peer review.
+      </div>
+      <div class="assessment_request_incomplete_message" style="{% if ar_hide_incomplete %}display: none;{% endif %}">
+        <strong>This peer review is not finished yet.</strong>  For it to be considered finished, you need to leave at least one comment.
+      </div>
+    <div>
+    </div>
+    {% endif %}
+  </div>
+
+  {% if has_active_rubric_association %}
+  <div id="rubric_holder" style="position: absolute; right: 0px; padding: 5px; background-color: #fff; border: 1px solid #aaa; border-right-width: 0; display: none;">
+    <a
+      class="hide_rubric_link"
+      style="float: right; margin-right:0 !important;"
+      title="Hide Rubric"
+      role="button"
+      aria-label="Hide Rubric"
+      tabindex='0'
+    ><i class="icon-x standalone-icon"></i></a>
+    <div id="rubric_assessments_list" style="text-align: right; margin-bottom: 5px; {% if hide_rubric_assessments_list %}display: none;{% endif %}">
+      Show Assessment By:
+      <select id="rubric_assessments_select">
+        {% for ra in visible_rubric_assessments %}
+          <option id="rubric_assessment_option_{{ ra.id }}" value="{{ ra.id }}">
+              {{ ra.label }}
+          </option>
+        {% endfor %}
+        {% if show_new_rubric_assessment_option %}
+          <option value="new" id="new_rubric_assessment_option">[New Assessment]</option>
+        {% endif %}
+      </select>
+    </div>
+    {% if has_rubric %}
+      {{ rubric_full_html }}
+    {% endif %}
+    {{ rubric_dialog_html }}
+    <div class="button-container">
+      {% if user_can_assess_for %}
+        <button type="button" class="save_rubric_button btn btn-small">Save Comment</button>
+      {% endif %}
+    </div>
+    <a href="/courses/{{ course_id }}/rubric_associations/{{ rubric_association_id }}/assessments" class="update_rubric_assessment_url" style="display: none;">&nbsp;</a>
+  </div>
+  {% endif %}
+
+  <div style="display: none;">
+    <a style="display: none;" title="{{ add_comment_method }}" href="{{ add_comment_url }}" class="update_submission_url">&nbsp;</a>
+    <a style="display: none;" href="{{ submission_data_url }}" class="submission_data_url">&nbsp;</a>
+  </div>
+  <div class="submission-details-container">
+    <div class="submission-details-frame">
+      <div id="asset_report_modal"></div>
+      <iframe id="preview_frame" src="{{ preview_frame_url }}" allowfullscreen="true" allow="geolocation *; microphone *; camera *; midi *; encrypted-media *; autoplay *; clipboard-write *; display-capture *; fullscreen *" frameborder="0" style="border: 0; width: 100%; height: 300px; display: block;" title="Preview"></iframe>
+    </div>
+    <div class="submission-details-comments" style="word-wrap: break-word; min-width: 1%;">
+      <div style="background-color: #fff; height: 100%">
+        <a href="#" class="comments_link" style="display: none; {% if comments_count > 0 %}font-weight: bold;{% endif %}">Comments {% if comments_count > 0 %}({{ comments_count }}){% endif %}</a>
+        <div class="comments" style="height: 100%">
+          <button type="button" class="btn button-secondary cancel_comment_button" style="display: none; float: right; margin-right:0 !important;"><img alt="Delete" src="{{ delete_circle_png }}" /></button>
+          <div class="comment_list" aria-live="polite" style="padding: 10px; clear:right;">
+            {% if not user_can_read_grade %}
+              {% if hide_grade_from_student %}
+                <i>You may not see all comments right now because the assignment is currently being graded</i>
+              {% elif is_peer_reviewer %}
+                  <i>As a peer reviewing student, you will only see comments written by you.</i>
+              {% endif %}
+              <br/><br/>
+            {% endif %}
+            {% for c in comments %}
+              <div class="comment {% if c.draft %}draft{% endif %}" id="submission_comment_{{ c.id }}" style="margin-bottom: 10px;">
+                <div class="comment" style="color: #444;">
+                  <span class="comment_content" data-content="{{ c.comment }}" style="white-space: pre-wrap;"></span>
+                  {% if c.media_comment_id %}
+                    <div class="comment_media">
+                      This is a media comment, <br/><a data-author='{{ c.author_name_stripped }}' data-created_at='{{ c.created_at }}' href='#' class='play_comment_link media-comment'>click here to view</a>..
+                      <span class="media_comment_id" style="display: none;">{{ c.media_comment_id }}</span>
+                      <div class="media_comment_content">
+                      </div>
+                    </div>
+                  {% endif %}
+                </div>
+                <div class="comment_attachments" style="text-align: right; margin-right: 10px;">
+                  {% for att in c.attachments %}
+                    <div class="comment_attachment">
+                      <a href="{{ att.download_url }}" class="comment_attachment_link {{ att.mime_class }}">{{ att.display_name }}</a>
+                    </div>
+                  {% endfor %}
+                </div>
+                <div class="comment_author_and_date" style="text-align: right; font-size: 0.8em;">
+                  <span class="author_name">
+                    {{ c.author_name }}
+                  </span>,
+                  <span class="posted_at">{{ c.created_at }}</span>
+                </div>
+              </div>
+            {% endfor %}
+          </div>
+          <div class="comment_media" id="comment_media_blank" style="display: none; white-space: normal;">
+            This is a media comment, <br/><a href="#" class="play_comment_link media-comment">click here to view</a>..
+            <span class="media_comment_id" style="display: none;">&nbsp;</span>
+            <div class="media_comment_content">
+            </div>
+          </div>
+          <div class="comment_attachment" id="comment_attachment_blank" style="display: none;">
+            <a class="comment_attachment_link" href="{{ comment_attachment_template_url }}"><span class="display_name">&nbsp;</span></a>
+          </div>
+          <div class="comment" id="comment_blank" style="display: none; margin-bottom: 10px;">
+            <span class="comment" style="color: #444; white-space: pre-wrap;"></span>
+            <div class="comment_attachments" style="text-align: right; margin-right: 10px;"></div>
+            <div style="text-align: right; font-size: 0.8em; color: #888;">
+              <span class="author_name">&nbsp;</span>,
+              <span class="posted_at">&nbsp;</span>
+            </div>
+          </div>
+          <div class="comment_attachment_input nobr" id="comment_attachment_input_blank" style="display: none;">
+            <input type="file" name="attachments[-1][uploaded_data]"/>
+            <a href="#" class="delete_comment_attachment_link no-hover"><i class="icon-end" role="presentation"></i><span class="screenreader-only"> t('Delete') </span></a>
+          </div>
+          <div id="media_media_recording" style="display: none;">
+            <div class="media_recording">
+            </div>
+          </div>
+          {% if show_add_comment_form %}
+            <div style="padding: 10px; {% if not can_comment %}display: none;{% endif %}" id="add_comment_form">
+              <label class="add_a_comment">
+                <strong>Add a Comment:</strong>
+                <div id="textarea-container">
+                  <textarea class="ic-Input grading_comment"></textarea>
+                  <span id="emoji-picker-container"></span>
+                </div>
+                <div id="textarea-error-container"></div>
+                <div id="emoji-quick-picker-container"></div>
+              </label>
+              <div class="comment_attachments">
+              </div>
+              <div class="clearfix" style="text-align: right;">
+                {% if kaltura_enabled %}
+                  <a href="#" class="media_comment_link media-comment pull-left">Media Comment</a>
+                {% endif %}
+                <a href="#" style="float: right;" class="attach_comment_file_link">Attach File</a>
+                <div class="clear"></div>
+              </div>
+              {% if show_group_comment_options %}
+                {% if grade_as_group %}
+                  <span>All comments are sent to the whole group.</span>
+                  <input type="checkbox" name="submission[group_comment]" id="submission_group_comment" style="display:none" checked />
+                {% else %}
+                  <fieldset class="ic-Fieldset ic-Fieldset--radio-checkbox">
+                    <div class="ic-Form-control ic-Form-control--radio">
+                      <div class="ic-Radio">
+                        <input type="radio" name="submission[group_comment]" id="not_submission_group_comment" value="0" checked />
+                        <label class="ic-Label" for="not_submission_group_comment">
+                          {% if can_grade_submission %}
+                            Send comment to this student only
+                          {% else %}
+                            Send comment to instructor only
+                          {% endif %}
+                        </label>
+                      </div>
+                      <div class="ic-Radio">
+                        <input type="radio" name="submission[group_comment]" id="submission_group_comment" value="1" />
+                        <label class="ic-Label" for="submission_group_comment">
+                          Send comment to the whole group
+                        </label>
+                      </div>
+                    </div>
+                  </fieldset>
+                {% endif %}
+              {% endif %}
+              <div class="button-container">
+                <button type="button" class="Button Button--primary save_comment_button">Save</button>
+              </div>
+            </div>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+  </div>
