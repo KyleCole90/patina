@@ -20,7 +20,7 @@ use chrono::{Datelike, NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::common::{
-    BaseDates, CoursePerms, QuizJsonOpts, ResolvedDate, eval_quiz_rights, parse_id,
+    BaseDates, CoursePerms, QuizJsonOpts, ResolvedDate, eval_quiz_rights, fmt_time, parse_id,
     quiz_visible_to_user, resolve_dates_visible_to, serialize_quiz_json_parts,
 };
 use crate::AppState;
@@ -76,6 +76,57 @@ pub fn html_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// `AssignmentOverrideApplicator.collapsed_overrides` for an admin, whose
+/// overrides are every visible one and never include the quiz itself.
+fn admin_overridden_dates(
+    quiz: &QuizRow,
+    ovs: &[&QuizOverrideRow],
+    now: NaiveDateTime,
+) -> (Option<NaiveDateTime>, Option<NaiveDateTime>, Option<NaiveDateTime>) {
+    // `select_override`: adhoc first, then any nil value, then min/max.
+    fn pick<'a>(
+        cands: Vec<&'a QuizOverrideRow>,
+        get: fn(&QuizOverrideRow) -> Option<NaiveDateTime>,
+        max: bool,
+        adhoc_first: bool,
+    ) -> Option<&'a QuizOverrideRow> {
+        if adhoc_first && let Some(o) = cands.iter().find(|o| o.set_type == "ADHOC") {
+            return Some(o);
+        }
+        if let Some(o) = cands.iter().find(|o| get(o).is_none()) {
+            return Some(o);
+        }
+        // `max_by`/`min_by` keep the first of equal values
+        let mut best: Option<&QuizOverrideRow> = None;
+        for o in cands {
+            let better = best.is_none_or(|b| if max { get(o) > get(b) } else { get(o) < get(b) });
+            if better {
+                best = Some(o);
+            }
+        }
+        best
+    }
+    fn chosen(o: Option<&QuizOverrideRow>) -> Option<&QuizOverrideRow> {
+        o.filter(|o| !o.unassign_item)
+    }
+    let due = chosen(pick(ovs.iter().copied().filter(|o| o.due_at_overridden).collect(), |o| o.due_at, true, true))
+        .map_or(quiz.due_at, |o| o.due_at);
+    let unlock = chosen(pick(
+        ovs.iter()
+            .copied()
+            .filter(|o| o.unlock_at_overridden)
+            .filter(|o| o.set_type == "ADHOC" || !(o.lock_at_overridden && o.lock_at.is_some_and(|l| l <= now)))
+            .collect(),
+        |o| o.unlock_at,
+        false,
+        true,
+    ))
+    .map_or(quiz.unlock_at, |o| o.unlock_at);
+    let lock = chosen(pick(ovs.iter().copied().filter(|o| o.lock_at_overridden).collect(), |o| o.lock_at, true, false))
+        .map_or(quiz.lock_at, |o| o.lock_at);
+    (due, unlock, lock)
 }
 
 pub fn masked_csrf_token(req: &Req) -> String {
@@ -853,6 +904,33 @@ async fn quizzes_show_inner(
         "CAN_MANAGE_DIFFERENTIATION_TAGS".into(),
         json!(can_manage_tags),
     );
+    let mut quiz_json_val = quiz_json_val;
+    // `@quiz.overridden_for(@current_user)`: an admin gets the dates of every
+    // override they can see, not the quiz's own dates.
+    if (cp.user_has_been_admin || (!cp.user_has_been_student && !cp.user_is_observer))
+        && cp.read_as_admin
+        && !q_ovs.is_empty()
+    {
+        if cp.has_limited_section_visibility && q_ovs.iter().any(|o| o.set_type == "ADHOC") {
+            return Err(Fallback("quizzes#show admin adhoc overrides, limited visibility"));
+        }
+        if q_ovs.iter().any(|o| o.set_type == "Noop" || o.context_module_id.is_some()) {
+            return Err(Fallback("quizzes#show admin noop/module override dates"));
+        }
+        let adhoc_ids: Vec<i64> = q_ovs.iter().filter(|o| o.set_type == "ADHOC").map(|o| o.id).collect();
+        let counts = qdb::override_current_student_counts(pool, course_id, &adhoc_ids).await?;
+        let ovs: Vec<&QuizOverrideRow> = q_ovs
+            .iter()
+            .copied()
+            .filter(|o| o.set_type != "ADHOC" || counts.get(&o.id).is_some_and(|n| *n > 0))
+            .collect();
+        let (due, unlock, lock) = admin_overridden_dates(&quiz, &ovs, now);
+        if let Value::Object(m) = &mut quiz_json_val {
+            m.insert("due_at".into(), fmt_time(due));
+            m.insert("unlock_at".into(), fmt_time(unlock));
+            m.insert("lock_at".into(), fmt_time(lock));
+        }
+    }
     env.insert("QUIZ".into(), quiz_json_val);
     env.insert(
         "QUIZ_DETAILS_URL".into(),
@@ -911,10 +989,7 @@ async fn quizzes_show_inner(
     // `show.html.erb:19`
     env.insert(
         "context_rubric_associations_url".into(),
-        json!(format!(
-            "{}/courses/{course_id}/rubric_associations",
-            shell.base_url
-        )),
+        json!(format!("/courses/{course_id}/rubric_associations")),
     );
 
     // Log asset access (`log_asset_access(@quiz, "quizzes", "quizzes")`).

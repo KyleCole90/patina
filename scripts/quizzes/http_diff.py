@@ -59,6 +59,39 @@ def norm_json(val, strip_ids=False):
     return val
 
 
+def env_leaves(val, path="", out=None):
+    out = {} if out is None else out
+    if isinstance(val, dict):
+        for k, v in val.items():
+            env_leaves(v, f"{path}.{k}" if path else k, out)
+    elif isinstance(val, list) and val:
+        for i, v in enumerate(val):
+            env_leaves(v, f"{path}[{i}]", out)
+    else:
+        out[path] = val
+    return out
+
+
+ENV_VOLATILE = ("csrf", "current_user_usage_metrics", "DEEP_LINKING_POST_MESSAGE_ORIGIN")
+
+
+def env_diffs(body_a, body_b):
+    """Every ENV leaf that differs between two pages (per-request keys dropped)."""
+    envs = []
+    for body in (body_a, body_b):
+        m = re.search(r"ENV = (\{.*?\});\n", body.decode("utf-8", "replace"), re.S)
+        if not m:
+            return ["ENV missing"]
+        env = json.loads(m.group(1))
+        for k in ENV_VOLATILE:
+            env.pop(k, None)
+        envs.append(env_leaves(env))
+    a, b = envs
+    d = [f"ENV {k}: rails={a.get(k, '<absent>')!r} rust={b.get(k, '<absent>')!r}"
+         for k in sorted(set(a) | set(b)) if a.get(k, "<absent>") != b.get(k, "<absent>")]
+    return d[:40] + ([f"... {len(d) - 40} more ENV diffs"] if len(d) > 40 else [])
+
+
 def compare_resp(label, a, b, strip_ids=False, html=False, html_markers=None):
     problems = []
     if a[0] != b[0]:
@@ -267,6 +300,8 @@ for label, who, path, markers in html_specs:
     ra = send(rails, "GET", path, pseudonym=who, accept="text/html")
     rb = send(rust, "GET", path, pseudonym=who, accept="text/html")
     probs = compare_resp(label, ra, rb, html=True, html_markers=markers)
+    if label.startswith(("html_quizzes_index", "html_quizzes_show")) and ra[0] == 200 and rb[0] == 200:
+        probs += env_diffs(ra[2], rb[2])
     if probs:
         failed.append((label, probs))
     else:

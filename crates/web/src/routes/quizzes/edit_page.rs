@@ -564,10 +564,7 @@ async fn quizzes_edit_inner(
     env.insert("IS_MODULE_ITEM".into(), json!(is_module_item));
     env.insert(
         "context_rubric_associations_url".into(),
-        json!(format!(
-            "{}/courses/{course_id}/rubric_associations",
-            shell.base_url
-        )),
+        json!(format!("/courses/{course_id}/rubric_associations")),
     );
     env.insert("SECTION_LIST".into(), section_list_json(&sections, true));
     if ctx.can("read") {

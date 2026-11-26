@@ -303,9 +303,8 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
     }
 
     // Feature flags & account settings for `ENV`
-    let question_banks_flag = fenv
-        .feature_enabled(&course_target, "question_banks")
-        .await?;
+    // ApplicationController#feature_enabled?(:question_banks) is unconditionally true.
+    let question_banks_flag = true;
     let post_grades_flag = fenv.feature_enabled(&course_target, "post_grades").await?;
     let post_to_sis_enabled = post_grades_flag
         || qdb::has_post_grades_lti_tool(pool, course_id, &account_ids).await?;
@@ -417,9 +416,9 @@ async fn quizzes_index_inner(req: Req, raw_course: String) -> Result<Response, F
         "URLS".into(),
         json!({
             "new_assignment_url": format!("{}/courses/{course_id}/assignments/new", shell.base_url),
-            "new_quiz_url": format!("{}/courses/{course_id}/quizzes/new?fresh=1", shell.base_url),
+            "new_quiz_url": format!("/courses/{course_id}/quizzes/new?fresh=1"),
             "new_quizzes_selection": format!("{}/api/v1/courses/{course_id}/quizzes", shell.base_url),
-            "question_banks_url": format!("{}/courses/{course_id}/question_banks", shell.base_url),
+            "question_banks_url": format!("/courses/{course_id}/question_banks"),
             "assignment_overrides": format!("{}/api/v1/courses/{course_id}/quizzes/assignment_overrides", shell.base_url),
             "new_quizzes_assignment_overrides": format!("{}/api/v1/courses/{course_id}/new_quizzes/assignment_overrides", shell.base_url),
         }),
