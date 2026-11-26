@@ -375,10 +375,10 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
                 "can_create_assignments": false,
                 "assignment_groups": [],
                 "can_create_appointment_groups": false,
-                "user_is_student": p.grants(pu, u, "participate_as_student"),
+                "user_is_student": false,
                 "can_update_todo_date": p.grants(pu, u, "manage_course_content_edit"),
-                "can_update_discussion_topic": p.grants(pu, u, "moderate_forum"),
-                "can_update_wiki_page": p.grants(pu, u, "update"),
+                "can_update_discussion_topic": false,
+                "can_update_wiki_page": false,
                 "concluded": false,
                 "k5_course": false,
                 "k5_account": false,
@@ -710,7 +710,7 @@ async fn calendars_show_page(req: Req) -> Result<Response, Fallback> {
                     "can_create_assignments": false,
                     "assignment_groups": [],
                     "can_create_appointment_groups": false,
-                    "user_is_student": p.grants(pa, u, "participate_as_student"),
+                    "user_is_student": false,
                     "can_update_todo_date": p.grants(pa, u, "manage_course_content_edit"),
                     "can_update_discussion_topic": p.grants(pa, u, "moderate_forum"),
                     "can_update_wiki_page": p.grants(pa, u, "update"),
@@ -1072,24 +1072,34 @@ fn calendar_return_to(raw: &str, base: &str) -> Result<Option<String>, Fallback>
     Ok(Some(format!("{base}{rest}")))
 }
 
+/// True when `web_conference` query/body param carries non-empty conference params.
+fn has_nonempty_form_web_conference(params: &crate::api::Params) -> bool {
+    match params.value("web_conference") {
+        None | Some(crate::api::Param::Null) => false,
+        Some(crate::api::Param::Str(s)) if s.trim().is_empty() => false,
+        Some(crate::api::Param::Hash(h)) => h.iter().any(|(_, v)| match v {
+            crate::api::Param::Null => false,
+            crate::api::Param::Str(s) => !s.trim().is_empty(),
+            _ => true,
+        }),
+        Some(_) => true,
+    }
+}
+
 /// `calendar_events#new` and `#edit` (both render `new.html.erb`) for a
-/// course context. Other contexts, conferences and unauthorized users go
+/// course or user context. Other contexts, conferences and unauthorized users go
 /// to Rails.
 async fn calendar_event_form_page(
     req: Req,
     path: HashMap<String, String>,
     edit: bool,
 ) -> Result<Response, Fallback> {
-    let raw_course = path
-        .get("course_id")
-        .ok_or(Fallback("calendar_events form non-course context"))?;
-    let cid = parse_id(raw_course)?;
     let event_id = match path.get("id") {
         Some(raw) if edit => Some(parse_id(raw)?),
         _ => None,
     };
-    if req.params.has("web_conference") {
-        return Err(Fallback("calendar_events form return_to or web_conference"));
+    if has_nonempty_form_web_conference(&req.params) {
+        return Err(Fallback("calendar_events form web_conference"));
     }
     let return_to = match req.params.get("return_to") {
         Some(raw) => calendar_return_to(raw, &req.base_url())?,
@@ -1103,6 +1113,159 @@ async fn calendar_event_form_page(
     if !shell.tools.is_empty() || cdb::any_enabled_web_conference_plugin(pool).await? {
         return Err(Fallback("calendar_events form conference types"));
     }
+
+    if let Some(raw_user) = path.get("user_id") {
+        let uid = if raw_user == "self" {
+            shell.user.id
+        } else {
+            parse_id(raw_user)?
+        };
+        let target_user = cdb::users_by_ids(pool, &[uid])
+            .await?
+            .pop()
+            .filter(|u| u.workflow_state != "deleted")
+            .ok_or(Fallback("calendar_events form user not found"))?;
+        let mut user_ids = vec![UserId(shell.user.id)];
+        if uid != shell.user.id {
+            user_ids.push(UserId(uid));
+        }
+        let scope = GroupScope {
+            users: user_ids,
+            accounts: vec![AccountId(shell.site_admin), AccountId(shell.root.id)],
+            ..GroupScope::default()
+        };
+        let facts = canvas_policy::enrollment_facts::load_groups(pool, &scope).await?;
+        let flag_env = canvas_flags::Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+        let now = req.ctx.clock.now_naive();
+        let (can_manage_cal, can_read_user, can_upload_files, can_edit_files) = flags
+            .settle(&flag_env, |features| {
+                let p = Policy::new(&facts, features, now);
+                let pu = &p.facts.users[&UserId(uid)];
+                let me = Some(UserId(shell.user.id));
+                (
+                    p.grants(pu, me, "manage_calendar"),
+                    p.grants(pu, me, "read"),
+                    p.grants(pu, me, "manage_files_add"),
+                    p.grants(pu, me, "manage_files_edit"),
+                )
+            })
+            .await?;
+        let title = match event_id {
+            None => {
+                if !can_manage_cal {
+                    return Err(Fallback("calendar_events#new not authorized"));
+                }
+                req.params.get("title").map(str::to_string)
+            }
+            Some(id) => {
+                let ev = cdb::calendar_event_by_id(pool, id)
+                    .await?
+                    .ok_or(Fallback("calendar event not found"))?;
+                if ev.context_type != "User"
+                    || ev.context_id != uid
+                    || ev.workflow_state != "active"
+                    || ev.parent_calendar_event_id.is_some()
+                    || ev.web_conference_id.is_some()
+                    || !can_manage_cal
+                {
+                    return Err(Fallback("calendar_events#edit event or rights"));
+                }
+                ev.title
+            }
+        };
+        let mut env = Map::new();
+        page::rce::insert_rce_js_env(
+            &mut env,
+            &page::rce::RceInputs {
+                pool,
+                test_mode: req.ctx.app.test_mode,
+                domain: &shell.host,
+                has_user: true,
+                context: page::rce::RceContext::User,
+                account_chain: None,
+            },
+        )
+        .await?;
+        env.insert("RICH_CONTENT_CAN_UPLOAD_FILES".into(), json!(can_upload_files));
+        env.insert("RICH_CONTENT_CAN_EDIT_FILES".into(), json!(can_edit_files));
+        env.insert("conferences".into(), json!({ "conference_types": [] }));
+        let base = &shell.base_url;
+        let asset = format!("user_{uid}");
+        env.insert(
+            "CALENDAR_EVENT".into(),
+            json!({
+                "id": event_id,
+                "context_code": asset,
+                "return_to_url": return_to
+                    .unwrap_or_else(|| format!("{base}/calendar?include_contexts=user_{uid}")),
+            }),
+        );
+        env.insert("CALENDAR".into(), json!({}));
+        env.insert("K5_ACCOUNT".into(), json!(false));
+        let short_name = target_user
+            .short_name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .or(target_user.name.as_deref())
+            .unwrap_or("")
+            .to_string();
+        let user_crumb = if can_read_user {
+            page::nav::Crumb::link(short_name, format!("{base}/about/{uid}"))
+        } else {
+            page::nav::Crumb::text(short_name)
+        };
+        let mut crumbs = vec![
+            user_crumb,
+            page::nav::Crumb::link(
+                "Calendar Events",
+                format!("{base}/calendar?include_contexts=user_{uid}"),
+            ),
+        ];
+        if event_id.is_none() {
+            crumbs.push(page::nav::Crumb::link(
+                "New Calendar Event",
+                format!("/users/{uid}/calendar_events/new"),
+            ));
+        }
+        if can_read_user {
+            env.insert(
+                "current_context".into(),
+                json!({
+                    "id": uid,
+                    "name": target_user.name,
+                    "type": "User",
+                    "url": format!("{base}/about/{uid}"),
+                }),
+            );
+        }
+        let page = Page {
+            title: Some(title.unwrap_or_else(|| "New Calendar Event".into())),
+            js_bundles: vec!["edit_calendar_event"],
+            css_bundles: vec!["tinymce", "edit_calendar_event_full"],
+            env,
+            extra_features: vec![
+                ("canvas_k6_theme", json!(false)),
+                ("lti_asset_processor_course", json!(false)),
+            ],
+            crumbs,
+            context_asset: Some(format!("user_{uid}")),
+            context_in_env: true,
+            ..Page::default()
+        };
+        return page::render(&req, &shell, page).await;
+    }
+
+    let raw_course = path
+        .get("course_id")
+        .ok_or(Fallback("calendar_events form non-course context"))?;
+    let cid = parse_id(raw_course)?;
     let ctx = page::CourseShell::load(
         &req,
         &shell,
@@ -1128,6 +1291,7 @@ async fn calendar_event_form_page(
                 || ev.context_id != cid
                 || ev.workflow_state != "active"
                 || ev.parent_calendar_event_id.is_some()
+                || ev.web_conference_id.is_some()
                 || !ctx.can("manage_calendar")
             {
                 return Err(Fallback("calendar_events#edit event or rights"));

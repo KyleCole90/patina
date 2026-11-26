@@ -69,11 +69,20 @@ def extract_env(html_text):
 CASES = [(f"dashboard_{w}", "GET", "/", w, True, "html_env") for w in U]
 CASES += [(f"course_{w}", "GET", f"/courses/{C}", w, True, "html_env") for w in U]
 CASES += [("dashboard_anon", "GET", "/", None, True, "status")]
-E, OE = s["event"], s["other_event"]
+E, OE, UE = s["event"], s["other_event"], s["user_event"]
+TID = U["teacher"]["id"]
 for w in ("teacher", "admin", "opted_in", "done_teacher"):
     CASES += [(f"cal_new_{w}", "GET", f"/courses/{C}/calendar_events/new", w, True, "html_env"),
               (f"cal_edit_{w}", "GET", f"/courses/{C}/calendar_events/{E}/edit", w, True, "html_env")]
 CASES += [("cal_new_title", "GET", f"/courses/{C}/calendar_events/new?title=Hi%3Cx%3E&start_at=2026-12-01", "teacher", True, "html_env"),
+          ("cal_new_web_conf_empty", "GET", f"/courses/{C}/calendar_events/new?web_conference=", "teacher", True, "html_env"),
+          ("cal_edit_web_conf_empty", "GET", f"/courses/{C}/calendar_events/{E}/edit?web_conference=", "teacher", True, "html_env"),
+          ("cal_user_new_self", "GET", f"/users/{TID}/calendar_events/new", "teacher", True, "html_env"),
+          ("cal_user_new_web_conf_empty", "GET", f"/users/{TID}/calendar_events/new?web_conference=&return_to=/calendar", "teacher", True, "html_env"),
+          ("cal_user_edit_self", "GET", f"/users/{TID}/calendar_events/{UE}/edit", "teacher", True, "html_env"),
+          ("cal_user_new_refused", "GET", f"/users/{TID}/calendar_events/new", "opted_in", True, "status"),
+          ("cal_user_edit_refused", "GET", f"/users/{TID}/calendar_events/{UE}/edit", "opted_in", True, "status"),
+          ("cal_user_new_anon", "GET", f"/users/{TID}/calendar_events/new", None, True, "status"),
           ("cal_new_return_to", "GET", f"/courses/{C}/calendar_events/new?return_to=/calendar", "teacher", True, "html_env"),
           ("cal_new_return_to_full", "GET", f"/courses/{C}/calendar_events/new?return_to=" + urllib.parse.quote("http://www.example.com/calendar#view_name=month&view_start=2026-12-01", safe=""), "teacher", True, "html_env"),
           ("cal_new_return_to_query", "GET", f"/courses/{C}/calendar_events/new?return_to=" + urllib.parse.quote("/calendar?include_contexts=course_1&x=%20y", safe=""), "teacher", True, "html_env"),
@@ -82,7 +91,11 @@ CASES += [("cal_new_title", "GET", f"/courses/{C}/calendar_events/new?title=Hi%3
           ("cal_edit_return_to", "GET", f"/courses/{C}/calendar_events/{E}/edit?return_to=" + urllib.parse.quote("http://www.example.com/calendar#view_name=week", safe=""), "teacher", True, "html_env"),
           ("cal_new_return_to_student", "GET", f"/courses/{C}/calendar_events/new?return_to=/calendar", "opted_in", True, "html_env"),
           ("cal_edit_other_course", "GET", f"/courses/{C}/calendar_events/{OE}/edit", "admin", True, "html_env"),
-          ("cal_new_anon", "GET", f"/courses/{C}/calendar_events/new", None, True, "status")]
+          ("cal_new_anon", "GET", f"/courses/{C}/calendar_events/new", None, True, "status"),
+          ("planner_feedback_text", "GET", "/api/v1/planner/items?start_date=2026-12-01&end_date=2026-12-20", "opted_in", False, "json"),
+          ("planner_feedback_html", "GET", "/api/v1/planner/items?start_date=2026-12-01&end_date=2026-12-20&use_html_comment=true", "opted_in", False, "json"),
+          ("planner_feedback_admin", "GET", "/api/v1/planner/items?start_date=2026-12-01&end_date=2026-12-20", "admin", False, "json"),
+          ("planner_feedback_anon", "GET", "/api/v1/planner/items?start_date=2026-12-01&end_date=2026-12-20", None, False, "json")]
 N = s["note"]
 BODIES = {}
 for label, method, path, body in [
@@ -91,6 +104,7 @@ for label, method, path, body in [
     ("note_create_blank_title", "POST", "/api/v1/planner_notes", {"title": "  ", "todo_date": "2026-12-09T10:00:00Z"}),
     ("note_create_no_date", "POST", "/api/v1/planner_notes", {"title": "x"}),
     ("note_create_bad_date", "POST", "/api/v1/planner_notes", {"title": "x", "todo_date": "garbage"}),
+    ("note_update_js_date", "PUT", f"/api/v1/planner_notes/{N}", {"title": "JS Date Note", "todo_date": "Tue Dec 08 2026 23:59:00 GMT+0000 (Coordinated Universal Time)"}),
     ("note_create_course_refused", "POST", "/api/v1/planner_notes", {"title": "", "course_id": s["course"] + 1}),
     ("note_update_blank_title", "PUT", f"/api/v1/planner_notes/{N}", {"title": ""}),
     ("note_update_blank_date", "PUT", f"/api/v1/planner_notes/{N}", {"todo_date": ""}),
@@ -100,10 +114,12 @@ for label, method, path, body in [
     BODIES[label] = body
 CASES.append(("note_update_other_user", "PUT", f"/api/v1/planner_notes/{N}", "teacher", False, "json"))
 BODIES["note_update_other_user"] = {"title": ""}
-if __import__("os").environ.get("TOURS") == "1":
+if __import__("os").environ.get("TOURS") == "1" or __import__("os").environ.get("TUTORIAL") == "1" or __import__("os").environ.get("CLASSIC") == "1":
     CASES = [c for c in CASES if c[0].startswith(("dashboard_", "course_"))]
 if __import__("os").environ.get("ONLY_CAL"):
-    CASES = [c for c in CASES if c[0].startswith(("cal_", "note_"))]
+    CASES = [c for c in CASES if c[0].startswith(("cal_", "note_", "planner_"))]
+if __import__("os").environ.get("RQD") == "1":
+    CASES = [c for c in CASES if c[0].startswith("planner_")]
 
 passed = 0
 failed = 0
