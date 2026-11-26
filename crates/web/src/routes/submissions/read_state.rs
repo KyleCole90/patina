@@ -100,6 +100,20 @@ pub(super) async fn section_mark_unread(
     .await
 }
 
+/// `POST` with `_method=PUT` (Rack::MethodOverride), as jQuery sends it.
+pub(super) async fn course_mark_item_read_override(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, user_id, item)): Path<(String, String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        super::require_put_override(&call)?;
+        mark_item_read_action(call, Some(course_id), None, assignment_id, user_id, item, lang).await
+    })
+    .await
+}
+
 pub(super) async fn course_mark_item_read(
     State(app): State<AppState>,
     Path((course_id, assignment_id, user_id, item)): Path<(String, String, String, String)>,
@@ -108,6 +122,20 @@ pub(super) async fn course_mark_item_read(
     let lang = accept_language(&req);
     api::serve(app, req, move |call| {
         mark_item_read_action(call, Some(course_id), None, assignment_id, user_id, item, lang)
+    })
+    .await
+}
+
+/// `POST` with `_method=PUT` (Rack::MethodOverride), as jQuery sends it.
+pub(super) async fn section_mark_item_read_override(
+    State(app): State<AppState>,
+    Path((section_id, assignment_id, user_id, item)): Path<(String, String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve(app, req, move |call| async move {
+        super::require_put_override(&call)?;
+        mark_item_read_action(call, None, Some(section_id), assignment_id, user_id, item, lang).await
     })
     .await
 }

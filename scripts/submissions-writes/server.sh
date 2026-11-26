@@ -7,16 +7,16 @@ SLOT=${SLOT:-5}
 target=x86_64-unknown-linux-musl
 manifest=rust/Cargo.toml
 if [[ "${1:-}" == "--worktree" ]]; then
-  manifest=/scratch/wt/w7-sw/rust/Cargo.toml
+  manifest=/scratch/wt/w8-sw/rust/Cargo.toml
 fi
 
-CARGO_TARGET_DIR=/scratch/cargo/w7-submissions-writes \
+CARGO_TARGET_DIR=/scratch/cargo/w8-submissions-writes \
   CC_x86_64_unknown_linux_musl=gcc LIBZ_SYS_STATIC=1 \
   mise exec rust@stable -- cargo build --manifest-path "$manifest" --release --target "$target" -p canvas-server
 
-mkdir -p rust/target/w7-sw-bin
-cp "/scratch/cargo/w7-submissions-writes/$target/release/canvas-server" rust/target/w7-sw-bin/canvas-server.tmp
-mv -f rust/target/w7-sw-bin/canvas-server.tmp rust/target/w7-sw-bin/canvas-server
+mkdir -p rust/target/w8-sw-bin
+cp "/scratch/cargo/w8-submissions-writes/$target/release/canvas-server" rust/target/w8-sw-bin/canvas-server.tmp
+mv -f rust/target/w8-sw-bin/canvas-server.tmp rust/target/w8-sw-bin/canvas-server
 
 slot_env="-e PARALLEL_INDEX=$((SLOT + 1)) -e CANVAS_DATABASE_TEST=canvas_test_$SLOT"
 mounts="-v $PWD/rust/config/file_store.yml:/usr/src/app/config/file_store.yml:ro -v /usr/src/app/log"
@@ -25,7 +25,7 @@ export CANVAS_TEST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true $mounts"
 export CANVAS_RUST_SERVER_NAME="canvas-rust-test-server-$SLOT"
 export CANVAS_RUST_UPSTREAM="http://canvas-test-server-$SLOT:3000"
 export CANVAS_RUST_SERVER_ARGS="$slot_env -e USE_OPTIMIZED_JS=true $mounts"
-export CANVAS_RUST_BIN="rust/target/w7-sw-bin/canvas-server"
+export CANVAS_RUST_BIN="rust/target/w8-sw-bin/canvas-server"
 
 rust/scripts/rails-test-server.sh
 rust/scripts/rust-test-server.sh

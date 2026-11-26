@@ -188,6 +188,20 @@ pub(super) async fn web_submissions_index(
     .await
 }
 
+/// `POST` with `_method=PUT` (Rack::MethodOverride), as jQuery sends it.
+pub(super) async fn web_redo_submission_override(
+    State(app): State<AppState>,
+    Path((course_id, assignment_id, submission_id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        super::require_put_override(&call)?;
+        web_redo_submission_action(call, course_id, assignment_id, submission_id, lang).await
+    })
+    .await
+}
+
 pub(super) async fn web_redo_submission(
     State(app): State<AppState>,
     Path((course_id, assignment_id, submission_id)): Path<(String, String, String)>,

@@ -43,6 +43,15 @@ use crate::AppState;
 use crate::api::{ApiError, Call, Fallback, Params};
 use crate::policy_flags::PolicyFlags;
 
+/// Rails routes a `POST` here only through Rack::MethodOverride; anything
+/// else is Rails' routing 404, which Rails keeps answering.
+fn require_put_override(call: &Call) -> Result<(), Fallback> {
+    match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
+        Some("put") => Ok(()),
+        _ => Err(Fallback("POST without _method=put")),
+    }
+}
+
 /// Notice parameter naming:
 /// - `/api/v1/sections/{id}/...` matches `enrollments.rs` (`{id}`).
 /// - `/submissions/{user_id}/...` is shared across `show`, `update`, `files`,
@@ -205,11 +214,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/assignments/{assignment_id}/submissions/{user_id}/read/{item}",
-            ported(put(read_state::course_mark_item_read)),
+            ported(put(read_state::course_mark_item_read).post(read_state::course_mark_item_read_override)),
         )
         .route(
             "/api/v1/sections/{id}/assignments/{assignment_id}/submissions/{user_id}/read/{item}",
-            ported(put(read_state::section_mark_item_read)),
+            ported(put(read_state::section_mark_item_read).post(read_state::section_mark_item_read_override)),
         )
         .route(
             "/api/v1/courses/{course_id}/submissions/bulk_mark_read",
@@ -380,7 +389,7 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/reassign",
-            ported(put(files_and_comments::web_redo_submission)),
+            ported(put(files_and_comments::web_redo_submission).post(files_and_comments::web_redo_submission_override)),
         )
         .route(
             "/courses/{course_id}/assignments/{assignment_id}/submissions/{submission_id}/turnitin/resubmit",
@@ -857,14 +866,35 @@ pub(crate) async fn get_user_considering_section(
         ..GroupScope::default()
     };
     let mut perm = SubPerm::load(call, &gscope, &CourseworkScope::default(), None).await?;
-    let is_acct_admin = perm
+    let (is_acct_admin, restricted) = perm
         .ask(|p| {
             let c = &p.facts.courses[&CourseId(ctx.course.id)];
             let acct = p.account(c.account);
             let me = Some(UserId(viewer));
-            p.grants(acct, me, "read_as_admin") || p.grants(acct, me, "manage_admin_users")
+            // `enrollment_visibility_level_for`: `:restricted` (no students)
+            // without `read_roster` or an admin right on the course.
+            let restricted = ![
+                "read_roster",
+                "read_as_admin",
+                "view_all_grades",
+                "manage_grades",
+                "manage_students",
+                "allow_course_admin_actions",
+            ]
+            .iter()
+            .any(|r| p.grants(c, me, r));
+            (p.grants(acct, me, "read_as_admin") || p.grants(acct, me, "manage_admin_users"), restricted)
         })
         .await?;
+    // `:restricted` still sees the viewer and the users they observe.
+    let observes = |e: &&CourseEnrollmentRow| {
+        e.user_id == viewer
+            && e.associated_user_id == Some(uid)
+            && !matches!(e.workflow_state.as_str(), "deleted" | "rejected" | "inactive")
+    };
+    if restricted && uid != viewer && !all.iter().any(|e| observes(&e)) {
+        return Ok(Err(call.error(ApiError::NotFound)));
+    }
     let vis = visible_student_enrollments(
         &all,
         viewer,
