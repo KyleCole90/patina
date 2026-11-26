@@ -197,10 +197,6 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
     }
     let roles = shell.roles();
     let is_observer = roles.contains(&"observer");
-    // Classic observer dashboard: the To Do sidebar for observed students' overrides diverges.
-    if is_observer {
-        return Err(Fallback("observer dashboard"));
-    }
 
     // Check athena_learning_agent_button flag on root account.
     if flag_env.feature_allowed(&root_target, "athena_learning_agent_button").await? {
@@ -237,7 +233,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         _ => return Err(Fallback("non-bool hide_dashcard_color_overlays")),
     };
 
-    let planner_enabled = facts.has_student_enrollment;
+    let planner_enabled = facts.has_student_enrollment || is_observer;
     let show_planner = effective_view == "planner" || k5;
     let show_recent_activity = effective_view == "activity";
     let show_cards = effective_view == "cards";
@@ -504,42 +500,48 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
         let six_months_ago = subtract_months_utc(today, 6);
         let six_mo_esc = url_escape_iso(six_months_ago);
         let bod_esc = url_escape_iso(today);
-        if k5 && !is_observer {
-            // `Time.zone` is UTC (the shell refuses other zones)
+        let push_k5_dates = || -> Result<(String, String, String, String), Fallback> {
             use chrono::Datelike;
-            let iso = |dt: chrono::NaiveDateTime| dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string().replace(':', "%3A");
+            let iso = |dt: chrono::NaiveDateTime| {
+                dt.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string().replace(':', "%3A")
+            };
             let last_year = iso(today.checked_sub_months(chrono::Months::new(12)).ok_or(Fallback("date"))?);
             let next_year = iso(today.checked_add_months(chrono::Months::new(12)).ok_or(Fallback("date"))?);
             let bow = today - chrono::Duration::days(i64::from(today.weekday().num_days_from_sunday()));
             let eow = bow + chrono::Duration::days(7) - chrono::Duration::microseconds(1);
-            let (bow, eow) = (iso(bow), iso(eow));
-            if !graphql_dash {
-                content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+            Ok((last_year, next_year, iso(bow), iso(eow)))
+        };
+        if !is_observer || cards_prefetch_obs == Some(me) {
+            if k5 {
+                let (last_year, next_year, bow, eow) = push_k5_dates()?;
+                if !graphql_dash {
+                    content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+                }
+                for url in [
+                    format!("/api/v1/planner/items?start_date={last_year}&order=asc&per_page=1"),
+                    format!("/api/v1/planner/items?end_date={next_year}&order=desc&per_page=1"),
+                    format!("/api/v1/planner/items?start_date={bow}&end_date={eow}&per_page=100"),
+                    "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable&per_page=100".into(),
+                ] {
+                    content.push_str(&prefetch_xhr_tag(&url));
+                }
+            } else {
+                if !graphql_dash {
+                    content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
+                }
+                content.push_str(&prefetch_xhr_tag(&format!(
+                    "/api/v1/planner/items?start_date={six_mo_esc}&filter=new_activity&order=asc"
+                )));
+                content.push_str(&prefetch_xhr_tag(&format!(
+                    "/api/v1/planner/items?end_date={bod_esc}&order=desc&per_page=1"
+                )));
+                content.push_str(&prefetch_xhr_tag(&format!(
+                    "/api/v1/planner/items?start_date={bod_esc}"
+                )));
+                content.push_str(&prefetch_xhr_tag(
+                    "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable",
+                ));
             }
-            for url in [
-                format!("/api/v1/planner/items?start_date={last_year}&order=asc&per_page=1"),
-                format!("/api/v1/planner/items?end_date={next_year}&order=desc&per_page=1"),
-                format!("/api/v1/planner/items?start_date={bow}&end_date={eow}&per_page=100"),
-                "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable&per_page=100".into(),
-            ] {
-                content.push_str(&prefetch_xhr_tag(&url));
-            }
-        } else if !is_observer || cards_prefetch_obs == Some(me) {
-            if !graphql_dash {
-                content.push_str(&prefetch_xhr_tag("/api/v1/dashboard/dashboard_cards"));
-            }
-            content.push_str(&prefetch_xhr_tag(&format!(
-                "/api/v1/planner/items?start_date={six_mo_esc}&filter=new_activity&order=asc"
-            )));
-            content.push_str(&prefetch_xhr_tag(&format!(
-                "/api/v1/planner/items?end_date={bod_esc}&order=desc&per_page=1"
-            )));
-            content.push_str(&prefetch_xhr_tag(&format!(
-                "/api/v1/planner/items?start_date={bod_esc}"
-            )));
-            content.push_str(&prefetch_xhr_tag(
-                "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable",
-            ));
         } else {
             let obs_param = cards_prefetch_obs.map(|id| id.to_string()).unwrap_or_default();
             let mut obs_cids = if let Some(oid) = obs.selected_id {
@@ -558,18 +560,30 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
                     "/api/v1/dashboard/dashboard_cards?observed_user_id={obs_param}"
                 )));
             }
-            content.push_str(&prefetch_xhr_tag(&format!(
-                "/api/v1/planner/items?start_date={six_mo_esc}&include%5B%5D=account_calendars&include%5B%5D=all_courses&filter=new_activity&order=asc&observed_user_id={obs_param}"
-            )));
-            content.push_str(&prefetch_xhr_tag(&format!(
-                "/api/v1/planner/items?end_date={bod_esc}&include%5B%5D=account_calendars&include%5B%5D=all_courses&order=desc&per_page=1&observed_user_id={obs_param}"
-            )));
-            content.push_str(&prefetch_xhr_tag(&format!(
-                "/api/v1/planner/items?start_date={bod_esc}&include%5B%5D=account_calendars&include%5B%5D=all_courses&observed_user_id={obs_param}"
-            )));
-            content.push_str(&prefetch_xhr_tag(&format!(
-                "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable&observed_user_id={obs_param}&{obs_cids_qs}"
-            )));
+            if k5 {
+                let (last_year, next_year, bow, eow) = push_k5_dates()?;
+                for url in [
+                    format!("/api/v1/planner/items?start_date={last_year}&include%5B%5D=account_calendars&include%5B%5D=all_courses&order=asc&per_page=1&observed_user_id={obs_param}"),
+                    format!("/api/v1/planner/items?end_date={next_year}&include%5B%5D=account_calendars&include%5B%5D=all_courses&order=desc&per_page=1&observed_user_id={obs_param}"),
+                    format!("/api/v1/planner/items?start_date={bow}&end_date={eow}&include%5B%5D=account_calendars&include%5B%5D=all_courses&per_page=100&observed_user_id={obs_param}"),
+                    format!("/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable&per_page=100&observed_user_id={obs_param}&{obs_cids_qs}"),
+                ] {
+                    content.push_str(&prefetch_xhr_tag(&url));
+                }
+            } else {
+                content.push_str(&prefetch_xhr_tag(&format!(
+                    "/api/v1/planner/items?start_date={six_mo_esc}&include%5B%5D=account_calendars&include%5B%5D=all_courses&filter=new_activity&order=asc&observed_user_id={obs_param}"
+                )));
+                content.push_str(&prefetch_xhr_tag(&format!(
+                    "/api/v1/planner/items?end_date={bod_esc}&include%5B%5D=account_calendars&include%5B%5D=all_courses&order=desc&per_page=1&observed_user_id={obs_param}"
+                )));
+                content.push_str(&prefetch_xhr_tag(&format!(
+                    "/api/v1/planner/items?start_date={bod_esc}&include%5B%5D=account_calendars&include%5B%5D=all_courses&observed_user_id={obs_param}"
+                )));
+                content.push_str(&prefetch_xhr_tag(&format!(
+                    "/api/v1/users/self/missing_submissions?include%5B%5D=planner_overrides&filter%5B%5D=current_grading_period&filter%5B%5D=submittable&observed_user_id={obs_param}&{obs_cids_qs}"
+                )));
+            }
         }
     }
 
