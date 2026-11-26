@@ -3,14 +3,18 @@
 //! - `GET /users/{user_id}/admin_merge` (`users#admin_merge`)
 //! (Plus `GET /profile/communication` already in `routes/profile.rs`.)
 
+use std::collections::HashMap;
+use std::fmt::Write as _;
+
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
+use canvas_db::grading_config_rows as gdb;
 use canvas_db::users_rows as db;
 use canvas_policy::enrollment_facts::{GroupScope, load_groups};
 use canvas_policy::facts::{EnrollmentType, Settings};
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use canvas_policy::Policy;
-use chrono::NaiveDateTime;
+use chrono::{NaiveDateTime, Timelike};
 use serde_json::{Map, Value, json};
 
 use super::parse_local_id;
@@ -253,14 +257,39 @@ fn format_grade_percent(score: f64) -> String {
     }
 }
 
+fn trunc_minute(dt: NaiveDateTime) -> NaiveDateTime {
+    dt.with_second(0)
+        .and_then(|d| d.with_nanosecond(0))
+        .unwrap_or(dt)
+}
+
+fn period_is_current(p: &gdb::Period, now: NaiveDateTime) -> bool {
+    let cmp = trunc_minute(now);
+    trunc_minute(p.start_date) < cmp && cmp <= trunc_minute(p.end_date)
+}
+
+struct CourseGradingPeriods {
+    periods: Vec<gdb::Period>,
+    selected_period_id: i64,
+    display_all: bool,
+}
+
 /// `GET /grades` (`users#grades`, 38 check-suite reqs).
 async fn grades_page(req: Req) -> Result<Response, Fallback> {
-    if req.params.get("user_id").is_some_and(|s| !s.is_empty())
-        || req.params.get("course_id").is_some_and(|s| !s.is_empty())
-        || req.params.get("grading_period_id").is_some_and(|s| !s.is_empty())
-    {
-        return Err(Fallback("grades query params"));
+    if req.params.get("user_id").is_some_and(|s| !s.is_empty()) {
+        return Err(Fallback("grades query user_id"));
     }
+    let query_course_id: Option<i64> = req
+        .params
+        .get("course_id")
+        .filter(|s| !s.is_empty())
+        .map(crate::api::paginate::ruby_to_i);
+    let query_gp_id: Option<i64> = req
+        .params
+        .get("grading_period_id")
+        .filter(|s| !s.is_empty())
+        .map(crate::api::paginate::ruby_to_i);
+
     let shell = Shell::load(&req).await?;
     let pool = req.ctx.app.db.default_pool();
     let me = shell.user.id;
@@ -271,13 +300,6 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
         .iter()
         .filter(|e| enrollment_active_by_date(e, now))
         .collect();
-
-    // Check grading periods on any active course
-    let course_ids: Vec<i64> = active_enrolls.iter().map(|e| e.course_id).collect();
-    let term_ids: Vec<i64> = active_enrolls.iter().map(|e| e.term_id).collect();
-    if db::courses_with_active_grading_periods(pool, &course_ids, &term_ids).await? {
-        return Err(Fallback("grades with grading periods"));
-    }
 
     // Group student, observer, and teacher enrollments matching GradesPresenter
     let mut student_by_course: Vec<&db::GlobalGradeEnrollmentRow> = Vec::new();
@@ -327,6 +349,39 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
         )));
     }
 
+    // Collect grading periods for student courses (`collected_grading_periods_for_presenter`)
+    let mut course_gps: HashMap<i64, CourseGradingPeriods> = HashMap::new();
+    for e in &student_by_course {
+        let mut periods = gdb::active_periods(pool, gdb::PeriodsOf::Course(e.course_id), false).await?;
+        let display_all = if !periods.is_empty() {
+            gdb::group(pool, periods[0].grading_period_group_id)
+                .await?
+                .is_some_and(|g| g.display_totals_for_all_grading_periods)
+        } else if let Some(grp) = gdb::term_active_group(pool, e.term_id).await? {
+            periods = gdb::active_periods(pool, gdb::PeriodsOf::Group(grp.id), false).await?;
+            grp.display_totals_for_all_grading_periods
+        } else {
+            false
+        };
+        if !periods.is_empty() {
+            let selected_period_id = match (query_course_id, query_gp_id) {
+                (Some(qcid), Some(qgpid)) if qcid == e.course_id => qgpid,
+                _ => periods
+                    .iter()
+                    .find(|p| period_is_current(p, now))
+                    .map_or(0, |p| p.id),
+            };
+            course_gps.insert(
+                e.course_id,
+                CourseGradingPeriods {
+                    periods,
+                    selected_period_id,
+                    display_all,
+                },
+            );
+        }
+    }
+
     // Check restrict_quantitative_data on courses with scores
     let fenv = canvas_flags::Env {
         pool,
@@ -346,6 +401,32 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
         }
     }
 
+    // Check view_statistics right for user crumb link + grader rights for student courses
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
+        courses: student_by_course.iter().map(|e| CourseId(e.course_id)).collect(),
+        ..GroupScope::default()
+    };
+    let facts = load_groups(pool, &scope).await?;
+    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
+    let (can_view_stats, grader_courses) = flags
+        .settle(&fenv, |f| {
+            let p = Policy::new(&facts, f, now);
+            let vs = p.grants(&p.facts.users[&UserId(me)], Some(UserId(me)), "view_statistics");
+            let gc: HashMap<i64, bool> = student_by_course
+                .iter()
+                .map(|e| {
+                    let c = &p.facts.courses[&CourseId(e.course_id)];
+                    let is_g = p.grants(c, Some(UserId(me)), "manage_grades")
+                        || p.grants(c, Some(UserId(me)), "view_all_grades");
+                    (e.course_id, is_g)
+                })
+                .collect();
+            (vs, gc)
+        })
+        .await?;
+
     let email_img = assets::get()
         .map_err(Fallback)?
         .url_for("images/email.png")
@@ -357,8 +438,26 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
         for e in &student_by_course {
             let cset = Settings::parse(e.course_settings.as_deref());
             let hide_final = cset.truthy("hide_final_grade");
-            let score = e.override_score.or(e.current_score);
-            let grade_str = if hide_final {
+            let gp_opt = course_gps.get(&e.course_id);
+            let hide_all_gp = gp_opt.is_some_and(|gp| gp.selected_period_id == 0 && !gp.display_all);
+            let is_grader = grader_courses.get(&e.course_id).copied().unwrap_or(false);
+            let score = if hide_final || hide_all_gp {
+                None
+            } else if let Some(gp) = gp_opt.filter(|gp| gp.selected_period_id != 0) {
+                let sr = db::find_score_for_enrollment(pool, e.id, Some(gp.selected_period_id)).await?;
+                sr.and_then(|s| {
+                    if is_grader {
+                        s.current_score
+                    } else {
+                        s.override_score.or(s.current_score)
+                    }
+                })
+            } else if is_grader {
+                e.current_score
+            } else {
+                e.override_score.or(e.current_score)
+            };
+            let grade_str = if hide_final || hide_all_gp {
                 "--".to_string()
             } else if let Some(s) = score {
                 format_grade_percent(s)
@@ -366,8 +465,33 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
                 "no grade".to_string()
             };
             let cname = html_escape(e.course_name.as_deref().unwrap_or(""));
+            let mut dropdown_html = String::new();
+            if let Some(gp) = gp_opt {
+                let enrollment_gid = shell.shard * 10_000_000_000_000 + e.id;
+                let _ = write!(
+                    dropdown_html,
+                    "\n          <select class=\"grading_periods_selector content-box\"\n  data-enrollment-id=\"{enrollment_gid}\">\n  <option\n    value=\"0\"\n    {}\n    {} >\n    {}\n  </option>\n",
+                    if gp.selected_period_id == 0 { "selected=selected" } else { "" },
+                    if gp.display_all { "" } else { "disabled=true" },
+                    if gp.display_all { "All Grading Periods" } else { "Select a Grading Period..." },
+                );
+                for period in &gp.periods {
+                    let sel = if gp.selected_period_id == period.id {
+                        "selected=selected"
+                    } else {
+                        ""
+                    };
+                    let title = html_escape(period.title.as_deref().unwrap_or(""));
+                    let _ = write!(
+                        dropdown_html,
+                        "    <option\n      value=\"{}\"\n      {sel} >\n      {title}\n    </option>\n",
+                        period.id
+                    );
+                }
+                dropdown_html.push_str("</select>\n");
+            }
             content.push_str(&format!(
-                "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{cname}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"Send a Message to the Teacher\" class=\"no-hover\"><img alt=\"Send a Message to the Teacher\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">\n    </td>\n  </tr>\n",
+                "  <tr>\n    <td class=\"course\"><a href=\"/courses/{}/grades/{}\">{cname}</a></td>\n    <td class=\"percent\">\n      {grade_str}\n    </td>\n    <td style=\"display: none;\"><a href=\"#\" title=\"Send a Message to the Teacher\" class=\"no-hover\"><img alt=\"Send a Message to the Teacher\" src=\"{email_img}\" /></a></td>\n    <td class=\"grading_period_dropdown\">{dropdown_html}    </td>\n  </tr>\n",
                 e.course_id, e.user_id
             ));
         }
@@ -414,29 +538,6 @@ async fn grades_page(req: Req) -> Result<Response, Fallback> {
         }
         content.push_str("</table>\n");
     }
-
-    // Check view_statistics right for user crumb link
-    let scope = GroupScope {
-        users: vec![UserId(me)],
-        accounts: vec![AccountId(shell.root.id), AccountId(shell.site_admin)],
-        courses: vec![],
-        ..GroupScope::default()
-    };
-    let facts = load_groups(pool, &scope).await?;
-    let mut flags = PolicyFlags::new(&req.ctx.app.flags);
-    let fenv = canvas_flags::Env {
-        pool,
-        registry: &req.ctx.app.flags,
-        site_admin_id: Some(shell.site_admin),
-        domain_root_account_id: Some(shell.root.id),
-        local: req.ctx.app.test_mode,
-    };
-    let can_view_stats = flags
-        .settle(&fenv, |f| {
-            let p = Policy::new(&facts, f, now);
-            p.grants(&p.facts.users[&UserId(me)], Some(UserId(me)), "view_statistics")
-        })
-        .await?;
 
     let short_name = shell.user.short_name().to_string();
     let user_crumb = if can_view_stats {
