@@ -609,18 +609,21 @@ pub(crate) fn account_help_links(
     ada: bool,
     feedback: bool,
 ) -> Result<Vec<Map<String, Value>>, Fallback> {
-    let raw = raw_settings.ok_or(Fallback("custom help links yaml"))?;
-    let doc = yaml::decode(raw).map_err(|_| Fallback("custom help links yaml"))?;
-    let pairs = match &doc {
-        YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
-        _ => return Err(Fallback("custom help links yaml")),
+    let pairs: Vec<(YamlVal, YamlVal)> = match raw_settings.filter(|s| !s.trim().is_empty()) {
+        None => Vec::new(),
+        Some(raw) => match yaml::decode(raw).map_err(|_| Fallback("custom help links yaml"))? {
+            YamlVal::Nil => Vec::new(),
+            YamlVal::Hash(p) | YamlVal::HashWithIndifferentAccess(p) => p,
+            _ => return Err(Fallback("custom help links yaml")),
+        },
     };
     let get = |name: &str| pairs.iter().find(|(k, _)| yaml_key(k) == Some(name)).map(|(_, v)| v);
-    let new_custom = matches!(get("new_custom_help_links"), Some(YamlVal::Bool(true)));
+    let new_custom = get("new_custom_help_links")
+        .is_some_and(|v| !matches!(v, YamlVal::Nil | YamlVal::Bool(false)));
     let defaults = default_help_links(ada, feedback);
     let custom_links: Option<Vec<Map<String, Value>>> = match get("custom_help_links") {
-        None | Some(YamlVal::Nil) => None,
-        Some(YamlVal::Array(arr)) if arr.is_empty() => None,
+        None | Some(YamlVal::Nil) | Some(YamlVal::Bool(false)) => None,
+        Some(YamlVal::Array(arr)) if arr.is_empty() => Some(Vec::new()),
         Some(YamlVal::Array(arr)) => {
             let mut mapped = Vec::new();
             for item in arr {
@@ -991,5 +994,66 @@ mod tests {
         assert!(decode_parent_domain(&token, "other").is_err());
         assert!(decode_parent_domain(&format!("{token}x"), "k").is_err());
         assert!(decode_parent_domain("garbage", "k").is_err());
+    }
+
+    #[test]
+    fn account_help_links_handles_nil_and_indifferent_access_yaml() {
+        let none = account_help_links(None, false, false).unwrap();
+        assert_eq!(none.len(), 1);
+        assert_eq!(none[0]["id"], "search_the_canvas_guides");
+
+        let nil_yaml = account_help_links(Some("---\n"), false, true).unwrap();
+        assert_eq!(nil_yaml.len(), 3);
+        assert_eq!(nil_yaml[0]["id"], "search_the_canvas_guides");
+
+        let empty_new = account_help_links(
+            Some("---\n:custom_help_links: []\n:new_custom_help_links: true\n"),
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(empty_new.is_empty());
+
+        let saved = "\
+---
+:custom_help_links:
+- !ruby/hash:ActiveSupport::HashWithIndifferentAccess
+  text: FEATURED LINK
+  subtext: FEATURED subtext
+  url: https://featuredurl.example.com
+  available_to:
+  - user
+  - student
+  - teacher
+  - admin
+  - observer
+  - unenrolled
+  type: custom
+  id: ''
+  is_featured: true
+  is_new: false
+  feature_headline: ''
+- !ruby/hash:ActiveSupport::HashWithIndifferentAccess
+  available_to:
+  - user
+  - student
+  - teacher
+  - admin
+  - observer
+  - unenrolled
+  type: default
+  id: search_the_canvas_guides
+  is_featured: false
+:new_custom_help_links: true
+";
+        let links = account_help_links(Some(saved), false, false).unwrap();
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0]["text"], "FEATURED LINK");
+        assert_eq!(links[0]["is_featured"], true);
+        assert_eq!(links[1]["id"], "search_the_canvas_guides");
+        assert_eq!(links[1]["text"], "Search the Canvas Guides");
+        assert_eq!(links[1]["is_featured"], false);
+        assert_eq!(links[1]["is_new"], false);
+        assert_eq!(links[1]["no_new_window"], Value::Null);
     }
 }
