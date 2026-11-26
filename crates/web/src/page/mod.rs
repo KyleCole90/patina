@@ -142,6 +142,9 @@ pub struct Page {
     pub no_headers: bool,
     /// `remote_env(...)`: printed as `REMOTES = ...;` in `<head>` (defaults to `{}`).
     pub remotes: Option<Value>,
+    /// K-5 subject course subpage header: replaces `#breadcrumbs` with
+    /// `#back_to_subject` and `.k5-heading-course-name`.
+    pub k5_subject_header: Option<(i64, String)>,
 }
 
 /// Runs a page handler. A [`Fallback`] from it, or a context the port can't

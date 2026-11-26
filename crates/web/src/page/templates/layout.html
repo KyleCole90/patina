@@ -82,9 +82,18 @@
 {%- endif %}
 
           <div class="ic-app-crumbs {% if enhanced_rubrics %}ic-app-crumbs-enhanced-rubrics{% endif %}">
+{%- if k5_subject_id %}
+            <a class="btn k5-back-to-subject" id="back_to_subject" href="/courses/{{ k5_subject_id }}">
+              <i class="icon-arrow-open-left"></i> Back to Subject
+</a>
+{%- else %}
               <nav id="breadcrumbs" role="navigation" aria-label="breadcrumbs"><ol><li class="home"><a href="/"><span class="ellipsible"><i class="icon-home" title="My Dashboard"><span class="screenreader-only">My Dashboard</span></i></span></a></li>
               {%- for c in crumbs %}<li{% if c.id %} id="{{ c.id }}"{% endif %}{% if loop.last %} aria-current="page"{% endif %}>{% if c.url %}<a href="{{ c.url }}"><span class="ellipsible">{{ c.name }}</span></a>{% else %}<span class="ellipsible">{{ c.name }}</span>{% endif %}</li>{% endfor %}</ol></nav>
+{%- endif %}
           </div>
+{%- if k5_subject_name %}
+          <span class="k5-heading-course-name">{{ k5_subject_name }}</span>
+{%- endif %}
 
           <div id="nutrition_facts_container"></div>
           <div class="right-of-crumbs right-of-crumbs-no-reverse">

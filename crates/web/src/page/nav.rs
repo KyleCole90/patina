@@ -24,7 +24,7 @@ impl Crumb {
 }
 
 /// A tab's `id`: a `TAB_*` constant, or an LTI tool's asset string.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TabId {
     Builtin(i64),
     Tool(i64),
@@ -325,6 +325,7 @@ pub const TAB_ASSIGNMENTS: i64 = 3;
 pub const TAB_QUIZZES: i64 = 4;
 pub const TAB_GRADES: i64 = 5;
 pub const TAB_PEOPLE: i64 = 6;
+pub const TAB_GROUPS: i64 = 7;
 pub const TAB_DISCUSSIONS: i64 = 8;
 pub const TAB_MODULES: i64 = 10;
 pub const TAB_FILES: i64 = 11;
@@ -335,6 +336,7 @@ pub const TAB_OUTCOMES: i64 = 15;
 pub const TAB_COLLABORATIONS: i64 = 16;
 pub const TAB_COLLABORATIONS_NEW: i64 = 17;
 pub const TAB_RUBRICS: i64 = 18;
+pub const TAB_SCHEDULE: i64 = 19;
 pub const TAB_COURSE_PACES: i64 = 20;
 pub const TAB_ACCESSIBILITY: i64 = 22;
 pub const TAB_AI_EXPERIENCES: i64 = 25;
@@ -523,6 +525,343 @@ pub fn course_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
     tabs
 }
 
+/// `Course#tabs_available(user, include_external: true, include_hidden_unused: true)`
+/// for a K-5 subject course's left-hand course nav (`elementary_course_nav_tabs`),
+/// then `AvailableSectionTabs`' filter.
+pub fn elementary_course_nav_tabs(c: &CourseFacts, can: &dyn Fn(&str) -> bool) -> Vec<Tab> {
+    use rights::*;
+    let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
+    let p = |s: &str| format!("/courses/{}{s}", c.id);
+    let mut defaults: Vec<Tab> = course_defaults(c.id)
+        .into_iter()
+        .filter(|t| !t.is(TAB_HOME))
+        .map(|mut t| {
+            if t.is(TAB_SYLLABUS) {
+                t.label = "Important Info".into();
+            }
+            t
+        })
+        .collect();
+    if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        let at = defaults.iter().position(|t| t.is(TAB_MODULES)).expect("modules tab") + 1;
+        defaults.insert(at, Tab::link(TAB_COURSE_PACES, "Course Pacing", "course_paces", p("/course_pacing")));
+    }
+    if c.a11y_checker && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        defaults.push(Tab::link(TAB_ACCESSIBILITY, "Accessibility", "accessibility", p("/accessibility")));
+    }
+    if c.ai_experiences {
+        let at = defaults.iter().position(|t| t.is(TAB_SETTINGS)).unwrap_or(defaults.len());
+        defaults.insert(at, Tab::link(TAB_AI_EXPERIENCES, "AI Experiences", "ai_experiences", p("/ai_experiences")));
+    }
+    if c.notebook {
+        let mut t = Tab::link(TAB_NOTEBOOK, "Notebook", "notebook", p("/notebook"));
+        t.visibility = Some("members".into());
+        defaults.push(t);
+    }
+    let settings = defaults.iter().find(|t| t.is(TAB_SETTINGS)).cloned();
+    let hidden_in_config: std::collections::HashSet<&TabId> = c
+        .config
+        .iter()
+        .filter_map(|(id, hidden)| hidden.then_some(id))
+        .collect();
+    let mut external: Vec<Tab> = c
+        .tools
+        .iter()
+        .map(|t| {
+            let mut tab = t.tab("courses", c.id);
+            if hidden_in_config.contains(&tab.id) {
+                tab.hidden = true;
+            }
+            tab
+        })
+        .collect();
+
+    // `start_from_tab_config` is false for K-5 subject course left-nav.
+    let mut tabs = defaults;
+    tabs.append(&mut external);
+    tabs.retain(|t| !t.is(TAB_SETTINGS));
+    tabs.extend(settings);
+
+    let content = &c.content;
+    let unused = [
+        (TAB_MODULES, content.modules),
+        (TAB_FILES, content.files),
+        (TAB_QUIZZES, content.quizzes),
+        (TAB_ASSIGNMENTS, content.assignments),
+        (TAB_ANNOUNCEMENTS, content.announcements),
+        (TAB_OUTCOMES, content.outcomes),
+        (TAB_PAGES, content.pages),
+        (TAB_CONFERENCES, can("create_conferences")),
+        (TAB_DISCUSSIONS, content.discussions || c.allow_student_discussion_topics),
+    ];
+    for (id, has) in unused {
+        if !has && let Some(t) = tabs.iter_mut().find(|t| t.is(id)) {
+            t.unused = true;
+        }
+    }
+
+    let delete_unless = |tabs: &mut Vec<Tab>, ids: &[i64], rights: &[&[&str]]| {
+        if tabs.iter().any(|t| ids.iter().any(|&i| t.is(i))) && !any(rights) {
+            tabs.retain(|t| !ids.iter().any(|&i| t.is(i)));
+        }
+    };
+    let read = &["read"][..];
+    delete_unless(
+        &mut tabs,
+        &[TAB_HOME, TAB_ANNOUNCEMENTS, TAB_PAGES, TAB_OUTCOMES, TAB_CONFERENCES, TAB_COLLABORATIONS, TAB_MODULES],
+        &[read, GRANULAR_MANAGE_COURSE_CONTENT],
+    );
+    if !any(&[&["participate_as_student", "read_as_admin"]]) {
+        tabs.retain(|t| t.visibility.as_deref() != Some("members"));
+    }
+    delete_unless(&mut tabs, &[TAB_ASSIGNMENTS, TAB_QUIZZES], &[read, GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_MANAGE_ASSIGNMENT]);
+    delete_unless(
+        &mut tabs,
+        &[TAB_SYLLABUS],
+        &[&["read", "read_syllabus"], GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_MANAGE_ASSIGNMENT],
+    );
+    if !can("read_as_admin") {
+        tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
+    }
+    tabs.retain(|t| !(t.external && t.hidden));
+    delete_unless(&mut tabs, &[TAB_GRADES], &[&["read_grades", "view_all_grades", "manage_grades"]]);
+    delete_unless(&mut tabs, &[TAB_PEOPLE], &[&["read_roster"]]);
+    delete_unless(&mut tabs, &[TAB_DISCUSSIONS], &[&["read_forum", "post_to_forum", "create_forum", "moderate_forum"]]);
+    delete_unless(&mut tabs, &[TAB_NOTEBOOK], &[&["participate_as_student"]]);
+    delete_unless(&mut tabs, &[TAB_SETTINGS], &[&["read_as_admin"]]);
+    delete_unless(&mut tabs, &[TAB_ANNOUNCEMENTS], &[&["read_announcements"]]);
+    delete_unless(&mut tabs, &[TAB_RUBRICS], &[&["read_rubrics", "manage_rubrics"]]);
+    delete_unless(&mut tabs, &[TAB_FILES], &[&["read_files"], GRANULAR_FILE]);
+    if !any(&[GRANULAR_MANAGE_COURSE_CONTENT, &["participate_as_student", "read_as_admin"]]) {
+        tabs.retain(|t| !t.is(TAB_OUTCOMES));
+    }
+    let staff = any(&[GRANULAR_MANAGE_COURSE_CONTENT, &["read_as_admin"]]);
+    tabs.retain(|t| {
+        let extra: &[&[&str]] = match t.id {
+            TabId::Builtin(TAB_ASSIGNMENTS | TAB_SYLLABUS | TAB_QUIZZES) => {
+                &[GRANULAR_MANAGE_COURSE_CONTENT, GRANULAR_MANAGE_ASSIGNMENT]
+            }
+            TabId::Builtin(TAB_GRADES) => &[&["view_all_grades", "manage_grades"]],
+            TabId::Builtin(TAB_FILES) => &[GRANULAR_FILE],
+            TabId::Builtin(TAB_DISCUSSIONS) => &[&["moderate_forum"]],
+            TabId::Builtin(TAB_PEOPLE) => &[GRANULAR_MANAGE_USER],
+            _ => &[],
+        };
+        !((t.hidden || t.unused) && !staff && (extra.is_empty() || !any(extra)))
+    });
+    tabs.retain(|t| match t.id {
+        TabId::Builtin(TAB_COLLABORATIONS | TAB_CONFERENCES) => false,
+        TabId::Builtin(TAB_COLLABORATIONS_NEW) => c.new_collaborations,
+        TabId::Builtin(TAB_PEOPLE) => !c.template,
+        _ => true,
+    });
+    tabs
+}
+
+/// `Course#tabs_available(user, course_subject_tabs: true)` serialized as
+/// Rails passes it to `js_env({ TABS: ... })` on `courses#show` for K-5
+/// subject courses.
+pub fn course_subject_tabs_json(
+    c: &CourseFacts,
+    config_opt: &[(TabId, Option<bool>)],
+    has_active_groups: bool,
+    can: &dyn Fn(&str) -> bool,
+) -> Vec<serde_json::Value> {
+    use rights::*;
+    use serde_json::{Map, Value, json};
+
+    #[derive(Clone)]
+    struct SubjectTab {
+        id: TabId,
+        label: String,
+        css_class: String,
+        href_sym: &'static str,
+        visibility: Option<String>,
+        external: Option<bool>,
+        hidden: Option<bool>,
+        target: Option<String>,
+        args: Option<Value>,
+        from_config: bool,
+    }
+
+    let any = |rights: &[&[&str]]| rights.iter().flat_map(|r| r.iter()).any(|r| can(r));
+    let builtin = |id: i64, label: &str, css_class: &str, href_sym: &'static str| SubjectTab {
+        id: TabId::Builtin(id),
+        label: label.into(),
+        css_class: css_class.into(),
+        href_sym,
+        visibility: None,
+        external: None,
+        hidden: None,
+        target: None,
+        args: None,
+        from_config: false,
+    };
+
+    // `Course.course_subject_tabs` order: HOME(0), SCHEDULE(19), MODULES(10), GRADES(5), GROUPS(7)
+    let mut defaults = vec![
+        builtin(TAB_HOME, "Home", "home", "course_path"),
+        builtin(TAB_SCHEDULE, "Schedule", "schedule", "course_path"),
+        builtin(TAB_MODULES, "Modules", "modules", "course_context_modules_path"),
+        builtin(TAB_GRADES, "Grades", "grades", "course_grades_path"),
+        builtin(TAB_GROUPS, "Groups", "groups", "course_groups_path"),
+    ];
+    if c.course_paces && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        let at = defaults.iter().position(|t| t.id == TabId::Builtin(TAB_MODULES)).expect("modules") + 1;
+        defaults.insert(at, builtin(TAB_COURSE_PACES, "Course Pacing", "course_paces", "course_course_pacing_path"));
+    }
+    if c.a11y_checker && any(&[GRANULAR_MANAGE_COURSE_CONTENT]) {
+        defaults.push(builtin(TAB_ACCESSIBILITY, "Accessibility", "accessibility", "course_accessibility_index_path"));
+    }
+    if c.notebook {
+        let mut t = builtin(TAB_NOTEBOOK, "Notebook", "notebook", "course_notebook_path");
+        t.visibility = Some("members".into());
+        defaults.push(t);
+    }
+
+    let mut external: Vec<SubjectTab> = c
+        .tools
+        .iter()
+        .map(|t| {
+            let asset = format!("context_external_tool_{}", t.tool_id);
+            let mut args = vec![json!(c.id), json!(t.tool_id)];
+            if t.blank {
+                args.push(json!({ "display": "borderless" }));
+            }
+            SubjectTab {
+                id: TabId::Tool(t.tool_id),
+                label: t.label.clone(),
+                css_class: asset,
+                href_sym: "course_external_tool_path",
+                visibility: t.visibility.clone(),
+                external: Some(true),
+                hidden: Some(t.hidden),
+                target: t.blank.then(|| "_blank".into()),
+                args: Some(Value::Array(args)),
+                from_config: false,
+            }
+        })
+        .collect();
+
+    let mut tabs: Vec<SubjectTab> = vec![];
+    for (id, hidden_opt) in config_opt {
+        let found = defaults
+            .iter()
+            .chain(external.iter())
+            .find(|t| &t.id == id)
+            .cloned();
+        let Some(mut tab) = found else { continue };
+        tab.hidden = *hidden_opt;
+        tab.from_config = true;
+        defaults.retain(|t| &t.id != id);
+        external.retain(|t| &t.id != id);
+        tabs.push(tab);
+    }
+
+    if let Some(pos) = defaults.iter().position(|t| t.id == TabId::Builtin(TAB_SCHEDULE))
+        && !tabs.is_empty()
+    {
+        let sched = defaults.remove(pos);
+        tabs.insert(1, sched);
+    }
+
+    tabs.append(&mut defaults);
+    tabs.append(&mut external);
+    tabs.retain(|t| t.id != TabId::Builtin(TAB_SETTINGS) && t.id != TabId::Builtin(TAB_AI_EXPERIENCES));
+
+    let ext_tabs: Vec<SubjectTab> = tabs.iter().filter(|t| t.external == Some(true)).cloned().collect();
+    tabs.retain(|t| t.external != Some(true));
+    let groups_tab = if tabs.last().is_some_and(|t| t.id == TabId::Builtin(TAB_GROUPS)) {
+        tabs.pop()
+    } else {
+        None
+    };
+    tabs.extend(ext_tabs);
+    if let Some(g) = groups_tab {
+        tabs.push(g);
+    }
+
+    // Hide Groups tab for students if there are no active groups
+    if !can("read_as_admin") && !has_active_groups {
+        tabs.retain(|t| t.id != TabId::Builtin(TAB_GROUPS));
+    }
+
+    let delete_unless = |tabs: &mut Vec<SubjectTab>, ids: &[i64], rights: &[&[&str]]| {
+        if tabs.iter().any(|t| matches!(t.id, TabId::Builtin(b) if ids.contains(&b))) && !any(rights) {
+            tabs.retain(|t| !matches!(t.id, TabId::Builtin(b) if ids.contains(&b)));
+        }
+    };
+    let read = &["read"][..];
+    delete_unless(&mut tabs, &[TAB_HOME, TAB_MODULES], &[read, GRANULAR_MANAGE_COURSE_CONTENT]);
+    if !any(&[&["participate_as_student", "read_as_admin"]]) {
+        tabs.retain(|t| t.visibility.as_deref() != Some("members"));
+    }
+    if !can("read_as_admin") {
+        tabs.retain(|t| t.visibility.as_deref() != Some("admins"));
+    }
+    tabs.retain(|t| !(t.external == Some(true) && t.hidden == Some(true)));
+    delete_unless(&mut tabs, &[TAB_GRADES], &[&["read_grades", "view_all_grades", "manage_grades"]]);
+    delete_unless(&mut tabs, &[TAB_GROUPS], &[&["read_roster"]]);
+    delete_unless(&mut tabs, &[TAB_NOTEBOOK], &[&["participate_as_student"]]);
+
+    let staff = any(&[GRANULAR_MANAGE_COURSE_CONTENT, &["read_as_admin"]]);
+    tabs.retain(|t| {
+        let is_hidden = t.hidden == Some(true);
+        let extra: &[&[&str]] = match t.id {
+            TabId::Builtin(TAB_GRADES) => &[&["view_all_grades", "manage_grades"]],
+            _ => &[],
+        };
+        !(is_hidden && !staff && (extra.is_empty() || !any(extra)))
+    });
+
+    tabs.into_iter()
+        .map(|t| {
+            let mut m = Map::new();
+            let id_val = match t.id {
+                TabId::Builtin(i) => json!(i),
+                TabId::Tool(i) => json!(format!("context_external_tool_{i}")),
+            };
+            if t.from_config {
+                m.insert("id".into(), id_val);
+                if let Some(h) = t.hidden {
+                    m.insert("hidden".into(), json!(h));
+                }
+                m.insert("label".into(), json!(t.label));
+                m.insert("href".into(), json!(t.href_sym));
+                m.insert("css_class".into(), json!(t.css_class));
+                m.insert("args".into(), t.args.unwrap_or(Value::Null));
+                m.insert("visibility".into(), t.visibility.map_or(Value::Null, Value::String));
+                m.insert("external".into(), t.external.map_or(Value::Null, Value::Bool));
+                m.insert("icon".into(), Value::Null);
+                if let Some(target) = t.target {
+                    m.insert("target".into(), json!(target));
+                }
+            } else if t.external == Some(true) {
+                m.insert("id".into(), id_val);
+                m.insert("label".into(), json!(t.label));
+                m.insert("css_class".into(), json!(t.css_class));
+                m.insert("visibility".into(), t.visibility.map_or(Value::Null, Value::String));
+                m.insert("href".into(), json!(t.href_sym));
+                m.insert("external".into(), json!(true));
+                m.insert("hidden".into(), json!(t.hidden.unwrap_or(false)));
+                m.insert("args".into(), t.args.unwrap_or(Value::Null));
+                if let Some(target) = t.target {
+                    m.insert("target".into(), json!(target));
+                }
+            } else {
+                m.insert("id".into(), id_val);
+                m.insert("label".into(), json!(t.label));
+                m.insert("css_class".into(), json!(t.css_class));
+                m.insert("href".into(), json!(t.href_sym));
+                if let Some(vis) = t.visibility {
+                    m.insert("visibility".into(), json!(vis));
+                }
+            }
+            Value::Object(m)
+        })
+        .collect()
+}
+
 /// `nav_name`: the left side's `aria-label`, from the path.
 pub fn nav_name(fullpath: &str) -> &'static str {
     match () {
@@ -604,5 +943,35 @@ mod tests {
             tool.html(Some("x")),
             r#"<li class="section"><a id="context_external_tool_5-link" href="/courses/7/external_tools/5?display=borderless" class="context_external_tool_5" rel="opener" target="_blank">T</a></li>"#
         );
+    }
+
+    #[test]
+    fn k5_subject_tabs_match_rails_order_and_filtering() {
+        let c = course(vec![]);
+        let teacher = |r: &str| r != "manage_rubrics";
+        let student = |r: &str| matches!(r, "read" | "participate_as_student" | "read_grades" | "read_roster");
+        let t_tabs = course_subject_tabs_json(&c, &[], false, &teacher);
+        let t_labels: Vec<&str> = t_tabs.iter().map(|v| v["label"].as_str().unwrap()).collect();
+        // External tools sit before Groups when Groups wasn't reordered
+        assert_eq!(t_labels, ["Home", "Schedule", "Modules", "Grades", "Tool", "Groups"]);
+
+        let s_no_groups = course_subject_tabs_json(&c, &[], false, &student);
+        let s_labels: Vec<&str> = s_no_groups.iter().map(|v| v["label"].as_str().unwrap()).collect();
+        assert_eq!(s_labels, ["Home", "Schedule", "Modules", "Grades", "Tool"]);
+
+        let s_with_groups = course_subject_tabs_json(&c, &[], true, &student);
+        let s_labels_g: Vec<&str> = s_with_groups.iter().map(|v| v["label"].as_str().unwrap()).collect();
+        assert_eq!(s_labels_g, ["Home", "Schedule", "Modules", "Grades", "Tool", "Groups"]);
+
+        // Hidden Grades in tab_configuration inserts Schedule at index 1 (before Home)
+        let cfg = vec![(TabId::Builtin(TAB_GRADES), Some(true))];
+        let s_hidden = course_subject_tabs_json(&c, &cfg, false, &student);
+        let sh_labels: Vec<&str> = s_hidden.iter().map(|v| v["label"].as_str().unwrap()).collect();
+        assert_eq!(sh_labels, ["Schedule", "Home", "Modules", "Tool"]);
+
+        // Elementary left-nav drops Home and renames Syllabus to Important Info
+        let nav_tabs = elementary_course_nav_tabs(&c, &teacher);
+        assert!(nav_tabs.iter().all(|t| !t.is(TAB_HOME)));
+        assert_eq!(nav_tabs.iter().find(|t| t.is(TAB_SYLLABUS)).unwrap().label, "Important Info");
     }
 }

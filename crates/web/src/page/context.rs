@@ -32,6 +32,11 @@ pub struct CourseShell {
     env: ContextEnv,
     editor_buttons: Vec<serde_json::Value>,
     hidden_tabs: Vec<TabId>,
+    k5_enabled: bool,
+    k5_subject: bool,
+    use_classic_font_in_k5: bool,
+    course_facts: CourseFacts,
+    config_opt: Vec<(TabId, Option<bool>)>,
 }
 
 /// An account page's `@context`.
@@ -72,6 +77,39 @@ impl CourseShell {
         self.hidden_tabs.iter().any(|t| *t == TabId::Builtin(id))
     }
 
+    /// `course.elementary_enabled?`.
+    pub fn elementary_enabled(&self) -> bool {
+        self.k5_enabled
+    }
+
+    /// `course.elementary_subject_course?`.
+    pub fn elementary_subject(&self) -> bool {
+        self.k5_subject
+    }
+
+    /// `course.account.use_classic_font_in_k5?`.
+    pub fn use_classic_font_in_k5(&self) -> bool {
+        self.use_classic_font_in_k5
+    }
+
+    /// CSS bundles added by `K5Mode#set_k5_mode` for a course context.
+    pub fn k5_css_bundles(&self, shell: &Shell) -> Vec<&'static str> {
+        if !self.k5_enabled {
+            return vec![];
+        }
+        let mut out = vec!["k5_theme"];
+        if !shell.flag(Owner::User, "use_dyslexic_font") && !self.use_classic_font_in_k5 {
+            out.push("k5_font");
+        }
+        out
+    }
+
+    /// `Course#tabs_available(user, course_subject_tabs: true)` for `ENV.TABS`.
+    pub fn subject_tabs_json(&self, has_active_groups: bool) -> Vec<serde_json::Value> {
+        let can = |r: &str| self.rights.get(r).copied().unwrap_or(false);
+        nav::course_subject_tabs_json(&self.course_facts, &self.config_opt, has_active_groups, &can)
+    }
+
     /// `page` with the course's tabs, its crumb first, its `INST.editorButtons`, and its `ENV`.
     pub fn page(self, mut page: Page) -> Page {
         page.crumbs.insert(0, self.crumb);
@@ -88,18 +126,67 @@ impl CourseShell {
         page
     }
 
+    /// Like [`CourseShell::page`] for a K-5 subject course's home page (`courses#show`):
+    /// omits the course crumb and left-side section tabs (`@show_left_side = false`).
+    pub fn page_k5_subject_home(self, mut page: Page) -> Page {
+        page.tabs = None;
+        page.term_subtitle = None;
+        page.context_asset = Some(self.env.asset_string.clone());
+        page.context = Some(self.env);
+        if page.editor_buttons.is_empty() {
+            page.editor_buttons = self.editor_buttons;
+        }
+        page
+    }
+
+    /// Like [`CourseShell::page`] with `K5Mode#set_k5_mode` applied for K-5 subject
+    /// subpages: prepends K-5 CSS bundles, hides left nav for non-admins
+    /// (`@k5_details_view`), and sets `#back_to_subject` / `.k5-heading-course-name`.
+    pub fn page_with_k5_mode(self, shell: &Shell, mut page: Page, nickname: String) -> Page {
+        let k5_css = self.k5_css_bundles(shell);
+        if !k5_css.is_empty() {
+            let mut css = k5_css;
+            css.extend(page.css_bundles);
+            page.css_bundles = css;
+        }
+        let k5_subject = self.k5_subject;
+        let cid = self.course.id;
+        let show_left = !k5_subject || self.can("read_as_admin");
+        let mut page = self.page(page);
+        if k5_subject {
+            page.k5_subject_header = Some((cid, nickname));
+            if !show_left {
+                page.tabs = None;
+            }
+        }
+        page
+    }
+
     pub async fn load(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
-        Self::load_with(req, shell, id, extra, false).await
+        Self::load_with(req, shell, id, extra, false, false).await
+    }
+
+    /// Like [`CourseShell::load`], allowing K-5 subject courses (not homerooms).
+    /// Callers must apply `K5Mode` (via `page_k5_subject_home` or `page_with_k5_mode`).
+    pub async fn load_k5(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
+        Self::load_with(req, shell, id, extra, false, true).await
     }
 
     /// [`CourseShell::load`] for a course under another root account, the way
     /// Rails' `get_context` finds it. Only for handlers that read the course's
     /// own root account (not `shell.root`) wherever Rails reads `@context.root_account`.
     pub async fn load_any_root(req: &Req, shell: &Shell, id: i64, extra: &[&'static str]) -> Result<CourseShell, Fallback> {
-        Self::load_with(req, shell, id, extra, true).await
+        Self::load_with(req, shell, id, extra, true, false).await
     }
 
-    async fn load_with(req: &Req, shell: &Shell, id: i64, extra: &[&'static str], any_root: bool) -> Result<CourseShell, Fallback> {
+    async fn load_with(
+        req: &Req,
+        shell: &Shell,
+        id: i64,
+        extra: &[&'static str],
+        any_root: bool,
+        allow_k5: bool,
+    ) -> Result<CourseShell, Fallback> {
         let pool = req.ctx.app.db.default_pool();
         let me = shell.user.id;
         let course = db::course(pool, id).await?.ok_or(Fallback("course row"))?;
@@ -107,7 +194,7 @@ impl CourseShell {
         if course.workflow_state == "deleted" || (!any_root && course.root_account_id != shell.root.id) {
             return Err(Fallback("course state or root"));
         }
-        if canvas_db::unported::k5_course(pool, id).await? {
+        if !allow_k5 && canvas_db::unported::k5_course(pool, id).await? {
             return Err(Fallback("k5 course"));
         }
         if course.horizon_course || course.homeroom_course {
@@ -119,7 +206,8 @@ impl CourseShell {
         if db::unported_tab_sources(pool).await? {
             return Err(Fallback("LTI 2 apps or plugin settings"));
         }
-        let config = tab_configuration(course.tab_configuration.as_deref())?;
+        let config_opt = tab_configuration_opt(course.tab_configuration.as_deref())?;
+        let config: Vec<(TabId, bool)> = config_opt.iter().map(|(id, h)| (id.clone(), h.unwrap_or(false))).collect();
         let hidden_tabs: Vec<TabId> = config.iter().filter(|(_, h)| *h).map(|(id, _)| id.clone()).collect();
 
         let facts = load(
@@ -175,7 +263,25 @@ impl CourseShell {
             content,
             tools,
         };
-        let tabs = nav::course_tabs(&cf, &can);
+        let (k5_enabled, use_classic_font_in_k5) = if allow_k5 {
+            let k5_policy = Policy::new(&facts, &flags.policy, req.ctx.clock.now_naive());
+            (
+                k5_policy
+                    .inherited_setting(AccountId(course.account_id), "enable_as_k5_account", false)
+                    .0,
+                k5_policy
+                    .inherited_setting(AccountId(course.account_id), "use_classic_font_in_k5", false)
+                    .0,
+            )
+        } else {
+            (false, false)
+        };
+        let k5_subject = k5_enabled && !course.homeroom_course;
+        let tabs = if k5_subject {
+            nav::elementary_course_nav_tabs(&cf, &can)
+        } else {
+            nav::course_tabs(&cf, &can)
+        };
 
         let is_student = c.state == canvas_policy::facts::CourseState::Available
             && facts.enrollments.iter().any(|e| {
@@ -264,6 +370,9 @@ impl CourseShell {
                 observer_picker: is_observer,
                 master_course: is_master,
                 blueprint,
+                k5_homeroom: false,
+                k5_subject,
+                use_classic_font_in_k5,
             }),
             account: None,
             current_context: (can("read") || can("read_as_admin")).then(|| {
@@ -291,7 +400,21 @@ impl CourseShell {
         } else {
             vec![]
         };
-        Ok(CourseShell { course, rights, tabs, crumb, term_subtitle, env, editor_buttons, hidden_tabs })
+        Ok(CourseShell {
+            course,
+            rights,
+            tabs,
+            crumb,
+            term_subtitle,
+            env,
+            editor_buttons,
+            hidden_tabs,
+            k5_enabled,
+            k5_subject,
+            use_classic_font_in_k5,
+            course_facts: cf,
+            config_opt,
+        })
     }
 }
 
@@ -515,6 +638,12 @@ fn manageable(facts: &Facts, flags: &Flags, id: i64, root: bool, name: &str) -> 
 
 /// `tab_configuration`: each entry's id and `hidden`.
 pub(crate) fn tab_configuration(text: Option<&str>) -> Result<Vec<(TabId, bool)>, Fallback> {
+    Ok(tab_configuration_opt(text)?.into_iter().map(|(id, h)| (id, h.unwrap_or(false))).collect())
+}
+
+/// `tab_configuration`: each entry's id and optional `hidden` flag (preserving
+/// absence of the `:hidden` key in the YAML hash for `ENV.TABS`).
+pub(crate) fn tab_configuration_opt(text: Option<&str>) -> Result<Vec<(TabId, Option<bool>)>, Fallback> {
     let Some(text) = text.filter(|t| !t.trim().is_empty()) else { return Ok(vec![]) };
     let doc = yaml_rust2::YamlLoader::load_from_str(text).map_err(|_| Fallback("tab_configuration yaml"))?;
     let Some(Yaml::Array(items)) = doc.into_iter().next() else {
@@ -540,7 +669,11 @@ pub(crate) fn tab_configuration(text: Option<&str>) -> Result<Vec<(TabId, bool)>
             },
             _ => return Err(Fallback("tab_configuration id")),
         };
-        let hidden = !matches!(key(&h, "hidden"), None | Some(Yaml::Null) | Some(Yaml::Boolean(false)));
+        let hidden = match key(&h, "hidden") {
+            None | Some(Yaml::Null) => None,
+            Some(Yaml::Boolean(b)) => Some(b),
+            Some(_) => Some(true),
+        };
         out.push((id, hidden));
     }
     Ok(out)

@@ -55,6 +55,12 @@ pub struct CourseEnv {
     pub master_course: bool,
     /// `load_blueprint_courses_ui`, which the layout runs for every course page.
     pub blueprint: Option<BlueprintUi>,
+    /// `@context.elementary_homeroom_course?`.
+    pub k5_homeroom: bool,
+    /// `@context.elementary_subject_course?`.
+    pub k5_subject: bool,
+    /// `@context.account.use_classic_font_in_k5?`.
+    pub use_classic_font_in_k5: bool,
 }
 
 /// A blueprint master or child course, for a user who can manage it.
@@ -206,11 +212,10 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
     put("FULLCALENDAR_LOCALE", json!("en"));
     put("MOMENT_LOCALE", json!("en"));
     put("rce_auto_save_max_age_ms", json!(i.rce_auto_save_max_age_ms));
-    // `load_k5` pages have no course context: `USE_CLASSIC_FONT` is `use_classic_font?`
     put("K5_USER", json!(s.k5_user));
-    put("USE_CLASSIC_FONT", json!(s.k5_classic_font));
-    put("K5_HOMEROOM_COURSE", json!(false));
-    put("K5_SUBJECT_COURSE", json!(false));
+    put("USE_CLASSIC_FONT", json!(course.map_or(s.k5_classic_font, |c| c.use_classic_font_in_k5)));
+    put("K5_HOMEROOM_COURSE", json!(course.is_some_and(|c| c.k5_homeroom)));
+    put("K5_SUBJECT_COURSE", json!(course.is_some_and(|c| c.k5_subject)));
     put(
         "LOCALE_TRANSLATION_FILE",
         json!(a.url_for("javascripts/translations/en.json").ok_or("no translation file")?),

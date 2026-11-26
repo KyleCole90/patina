@@ -356,6 +356,8 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 top_nav,
                 instui_topnav,
                 crumbs,
+                k5_subject_id => page.k5_subject_header.as_ref().map(|(id, _)| *id),
+                k5_subject_name => page.k5_subject_header.as_ref().map(|(_, n)| Tpl::from_safe_string(super::nav::esc(n))),
                 enhanced_rubrics,
                 observer_picker => course.is_some_and(|c| c.observer_picker),
                 student_view_href => page.student_view_button,
