@@ -4613,6 +4613,166 @@ async fn get_discussion_subentries_query(req: &GqlRequest, with_typename: bool) 
     Ok(req.call.json(data_response(data)))
 }
 
+/// Loads `topic`'s context and serializes `entries` with the `DiscussionEntry`
+/// fragment for the requesting user, as the entry mutations return them.
+/// Returns `Ok(None)` when the user lacks `right` on any entry. With
+/// `serialize == false` it only runs that check and returns an empty list.
+pub(super) async fn view_entries(
+    req: &GqlRequest,
+    topic: &ddb::DiscussionTopicFullRow,
+    entries: &[&ddb::DiscussionEntryFullRow],
+    right: &str,
+    serialize: bool,
+    include_anonymous_author_field: bool,
+    with_typename: bool,
+) -> Result<Option<Vec<Value>>, Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let ctx = resolve_topic_context(pool, topic).await?;
+    check_utc_timezones(pool, req.user_id, &ctx).await?;
+
+    let scope = GroupScope {
+        users: vec![UserId(req.user_id)],
+        courses: ctx.course.iter().map(|c| CourseId(c.id)).collect(),
+        groups: ctx.group.iter().map(|g| g.id).collect(),
+        accounts: vec![AccountId(ctx.root_account_id)],
+        ..Default::default()
+    };
+    let mut facts = load_groups(pool, &scope)
+        .await
+        .map_err(|_| Fallback("graphql: policy load error"))?;
+    let cw_scope = CourseworkScope {
+        discussion_topics: vec![topic.id],
+        discussion_entries: entries.iter().map(|e| e.id).collect(),
+        ..Default::default()
+    };
+    coursework_facts::load(pool, &mut facts, &cw_scope)
+        .await
+        .map_err(|_| Fallback("graphql: coursework policy load error"))?;
+
+    let env = flag_env(&req.call).await?;
+    let mut flags = PolicyFlags::new(&req.call.ctx.app.flags);
+    let now = req.call.ctx.clock.now_naive();
+
+    let (can_read_all, viewer_is_ctx_admin, disable_uuid_verifier, file_assoc_access, course_files_admin, group_files_admin) =
+        flags
+            .settle(&env, |f| {
+                let p = Policy::new(&facts, f, now);
+                let uid = UserId(req.user_id);
+                let can_r = entries.iter().all(|e| {
+                    facts
+                        .coursework
+                        .discussion_entries
+                        .get(&e.id)
+                        .is_some_and(|ef| p.grants(ef, Some(uid), right))
+                });
+                let dt = &facts.coursework.discussion_topics[&topic.id];
+                let ctx_admin = match dt.context {
+                    TopicContext::Course(cid) => {
+                        p.grants(&facts.courses[&cid], Some(uid), "read_as_admin")
+                    }
+                    TopicContext::Group(gid) => facts
+                        .group_facts
+                        .groups
+                        .get(&gid)
+                        .is_some_and(|g| p.grants(g, Some(uid), "read_as_admin")),
+                    TopicContext::Other => false,
+                };
+                let domain_aid = AccountId(req.call.ctx.domain_root_account.id);
+                let disable_ver =
+                    p.feature_enabled(domain_aid, "disable_adding_uuid_verifier_in_api");
+                let file_assoc = p.feature_enabled(domain_aid, "file_association_access_conversation")
+                    || p.feature_enabled(domain_aid, "file_association_access");
+                let c_fadmin = ctx.course.as_ref().is_some_and(|c| {
+                    let cf = &facts.courses[&CourseId(c.id)];
+                    p.grants(cf, Some(uid), "read_as_admin")
+                        || p.grants(cf, Some(uid), "manage_files_add")
+                });
+                let g_fadmin = ctx.group.as_ref().is_some_and(|g| {
+                    facts.group_facts.groups.get(&g.id).is_some_and(|gf| {
+                        p.grants(gf, Some(uid), "read_as_admin")
+                            || p.grants(gf, Some(uid), "manage_files_add")
+                    })
+                });
+                (can_r, ctx_admin, disable_ver, file_assoc, c_fadmin, g_fadmin)
+            })
+            .await
+            .map_err(|_| Fallback("graphql: policy eval error"))?;
+
+    if !can_read_all {
+        return Ok(None);
+    }
+    if !serialize {
+        return Ok(Some(Vec::new()));
+    }
+
+    let viewer_roles = if let Some(c) = &ctx.course {
+        ddb::course_roles_for_users(pool, c.id, &[req.user_id], false)
+            .await
+            .map_err(|_| Fallback("graphql: db error"))?
+    } else {
+        HashMap::new()
+    };
+    let viewer_is_instructor_or_admin =
+        is_instructor_role(viewer_roles.get(&req.user_id)) || viewer_is_ctx_admin;
+    let att_rights = AttachmentAdminRights {
+        course_admin: course_files_admin,
+        group_admin: group_files_admin,
+        user_id: req.user_id,
+    };
+    let ec = load_entry_serializer_context(
+        pool,
+        topic,
+        &ctx,
+        entries,
+        &[],
+        &[],
+        req.user_id,
+        viewer_is_instructor_or_admin,
+        &att_rights,
+        now,
+    )
+    .await?;
+
+    let mut nodes = Vec::with_capacity(entries.len());
+    let mut ser_err: Option<Fallback> = None;
+    flags
+        .settle(&env, |f| {
+            let p = Policy::new(&facts, f, now);
+            let uid = UserId(req.user_id);
+            ser_err = None;
+            nodes.clear();
+            for e in entries {
+                match serialize_discussion_entry(
+                    e,
+                    topic,
+                    &ctx,
+                    &ec,
+                    &p,
+                    &facts,
+                    uid,
+                    &req.call.origin,
+                    !disable_uuid_verifier,
+                    file_assoc_access,
+                    viewer_is_instructor_or_admin,
+                    include_anonymous_author_field,
+                    with_typename,
+                ) {
+                    Ok(v) => nodes.push(v),
+                    Err(fb) => {
+                        ser_err = Some(fb);
+                        return;
+                    }
+                }
+            }
+        })
+        .await
+        .map_err(|_| Fallback("graphql: policy eval error"))?;
+    if let Some(fb) = ser_err {
+        return Err(fb);
+    }
+    Ok(Some(nodes))
+}
+
 // ============================================================================
 // 4. GetDiscussionEntryAllRootEntriesQuery (28 cp4 reqs)
 // ============================================================================

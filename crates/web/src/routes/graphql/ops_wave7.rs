@@ -2,6 +2,8 @@
 //!
 //! 1. `UpdateUserDiscussionsSplitscreenView`
 //! 2. `UpdateDiscussionTopicParticipant`
+//! 3. `UpdateDiscussionEntriesReadState` (one entry)
+//! 4. `UpdateDiscussionEntryParticipant` (read state and rating)
 
 use std::sync::OnceLock;
 
@@ -20,7 +22,8 @@ use crate::policy_flags::PolicyFlags;
 
 use super::doc::doc_hash;
 use super::helpers::{data_response, encode_relay_id};
-use super::ops_discussions::{PREFERRED_LANGUAGES, resolve_topic_context};
+use super::ops_discussions::{PREFERRED_LANGUAGES, resolve_topic_context, view_entries};
+use canvas_db::discussions_store::{self as dstore, TopicParticipantUpsert};
 use super::{GqlRequest, Outcome, flag_env};
 
 const DOC_SPLITSCREEN_PLAIN: &str = r#"
@@ -104,7 +107,557 @@ const DOC_TOPIC_PARTICIPANT_APOLLO: &str = r#"
   }
 "#;
 
+const DOC_READ_STATE_PLAIN: &str = r#"
+mutation UpdateDiscussionEntriesReadState($discussionEntryIds: [ID!]!, $read: Boolean!) {
+  updateDiscussionEntriesReadState(
+    input: {discussionEntryIds: $discussionEntryIds, read: $read}
+  ) {
+    discussionEntries {
+      ...DiscussionEntry
+    }
+  }
+}
+
+fragment DiscussionEntry on DiscussionEntry {
+  id
+  _id
+  createdAt
+  updatedAt
+  editedAt
+  deleted
+  message
+  ratingCount
+  ratingSum
+  subentriesCount
+  pinType
+  pinnedBy {
+    shortName
+  }
+  editor {
+    ...DiscussionPostUser
+  }
+  author {
+    ...DiscussionPostUser
+  }
+  attachment {
+    ...DiscussionPostAttachment
+  }
+  entryParticipant {
+    rating
+    read
+    forcedReadState
+    reportType
+  }
+  rootEntryParticipantCounts {
+    unreadCount
+    repliesCount
+  }
+  lastReply {
+    createdAt
+  }
+  permissions {
+    ...DiscussionEntryPermissions
+  }
+  rootEntryId
+  parentId
+  quotedEntry {
+    _id
+    createdAt
+    message
+    author {
+      shortName
+      id
+    }
+    anonymousAuthor {
+      shortName
+      id
+    }
+    editor {
+      shortName
+      id
+    }
+    deleted
+  }
+  discussionEntryVersions {
+    ...DiscussionEntryVersion
+  }
+  reportTypeCounts {
+    inappropriateCount
+    offensiveCount
+    otherCount
+    total
+  }
+  depth
+}
+
+fragment DiscussionPostUser on User {
+  id
+  _id
+  avatarUrl
+  displayName: shortName
+  htmlUrl
+  courseRoles
+  pronouns
+}
+
+fragment DiscussionPostAttachment on File {
+  id
+  _id
+  displayName
+  url
+}
+
+fragment DiscussionEntryPermissions on DiscussionEntryPermissions {
+  attach
+  create
+  delete
+  rate
+  read
+  reply
+  update
+  viewRating
+}
+
+fragment DiscussionEntryVersion on DiscussionEntryVersion {
+  _id
+  id
+  version
+  message
+  updatedAt
+  createdAt
+}
+"#;
+
+const DOC_READ_STATE_APOLLO: &str = r#"
+mutation UpdateDiscussionEntriesReadState($discussionEntryIds: [ID!]!, $read: Boolean!) {
+  updateDiscussionEntriesReadState(
+    input: {discussionEntryIds: $discussionEntryIds, read: $read}
+  ) {
+    discussionEntries {
+      ...DiscussionEntry
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment DiscussionEntry on DiscussionEntry {
+  id
+  _id
+  createdAt
+  updatedAt
+  editedAt
+  deleted
+  message
+  ratingCount
+  ratingSum
+  subentriesCount
+  pinType
+  pinnedBy {
+    shortName
+    __typename
+  }
+  editor {
+    ...DiscussionPostUser
+    __typename
+  }
+  author {
+    ...DiscussionPostUser
+    __typename
+  }
+  attachment {
+    ...DiscussionPostAttachment
+    __typename
+  }
+  entryParticipant {
+    rating
+    read
+    forcedReadState
+    reportType
+    __typename
+  }
+  rootEntryParticipantCounts {
+    unreadCount
+    repliesCount
+    __typename
+  }
+  lastReply {
+    createdAt
+    __typename
+  }
+  permissions {
+    ...DiscussionEntryPermissions
+    __typename
+  }
+  rootEntryId
+  parentId
+  quotedEntry {
+    _id
+    createdAt
+    message
+    author {
+      shortName
+      id
+      __typename
+    }
+    anonymousAuthor {
+      shortName
+      id
+      __typename
+    }
+    editor {
+      shortName
+      id
+      __typename
+    }
+    deleted
+    __typename
+  }
+  discussionEntryVersions {
+    ...DiscussionEntryVersion
+    __typename
+  }
+  reportTypeCounts {
+    inappropriateCount
+    offensiveCount
+    otherCount
+    total
+    __typename
+  }
+  depth
+  __typename
+}
+
+fragment DiscussionPostUser on User {
+  id
+  _id
+  avatarUrl
+  displayName: shortName
+  htmlUrl
+  courseRoles
+  pronouns
+  __typename
+}
+
+fragment DiscussionPostAttachment on File {
+  id
+  _id
+  displayName
+  url
+  __typename
+}
+
+fragment DiscussionEntryPermissions on DiscussionEntryPermissions {
+  attach
+  create
+  delete
+  rate
+  read
+  reply
+  update
+  viewRating
+  __typename
+}
+
+fragment DiscussionEntryVersion on DiscussionEntryVersion {
+  _id
+  id
+  version
+  message
+  updatedAt
+  createdAt
+  __typename
+}
+"#;
+
+const DOC_ENTRY_PARTICIPANT_PLAIN: &str = r#"
+mutation UpdateDiscussionEntryParticipant($discussionEntryId: ID!, $read: Boolean, $rating: RatingInputType, $forcedReadState: Boolean, $reportType: ReportType) {
+  updateDiscussionEntryParticipant(
+    input: {discussionEntryId: $discussionEntryId, read: $read, rating: $rating, forcedReadState: $forcedReadState, reportType: $reportType}
+  ) {
+    discussionEntry {
+      ...DiscussionEntry
+      anonymousAuthor {
+        ...AnonymousUser
+      }
+    }
+  }
+}
+
+fragment AnonymousUser on AnonymousUser {
+  id
+  avatarUrl
+  shortName
+}
+
+fragment DiscussionEntry on DiscussionEntry {
+  id
+  _id
+  createdAt
+  updatedAt
+  editedAt
+  deleted
+  message
+  ratingCount
+  ratingSum
+  subentriesCount
+  pinType
+  pinnedBy {
+    shortName
+  }
+  editor {
+    ...DiscussionPostUser
+  }
+  author {
+    ...DiscussionPostUser
+  }
+  attachment {
+    ...DiscussionPostAttachment
+  }
+  entryParticipant {
+    rating
+    read
+    forcedReadState
+    reportType
+  }
+  rootEntryParticipantCounts {
+    unreadCount
+    repliesCount
+  }
+  lastReply {
+    createdAt
+  }
+  permissions {
+    ...DiscussionEntryPermissions
+  }
+  rootEntryId
+  parentId
+  quotedEntry {
+    _id
+    createdAt
+    message
+    author {
+      shortName
+      id
+    }
+    anonymousAuthor {
+      shortName
+      id
+    }
+    editor {
+      shortName
+      id
+    }
+    deleted
+  }
+  discussionEntryVersions {
+    ...DiscussionEntryVersion
+  }
+  reportTypeCounts {
+    inappropriateCount
+    offensiveCount
+    otherCount
+    total
+  }
+  depth
+}
+
+fragment DiscussionPostUser on User {
+  id
+  _id
+  avatarUrl
+  displayName: shortName
+  htmlUrl
+  courseRoles
+  pronouns
+}
+
+fragment DiscussionPostAttachment on File {
+  id
+  _id
+  displayName
+  url
+}
+
+fragment DiscussionEntryPermissions on DiscussionEntryPermissions {
+  attach
+  create
+  delete
+  rate
+  read
+  reply
+  update
+  viewRating
+}
+
+fragment DiscussionEntryVersion on DiscussionEntryVersion {
+  _id
+  id
+  version
+  message
+  updatedAt
+  createdAt
+}
+"#;
+
+const DOC_ENTRY_PARTICIPANT_APOLLO: &str = r#"
+mutation UpdateDiscussionEntryParticipant($discussionEntryId: ID!, $read: Boolean, $rating: RatingInputType, $forcedReadState: Boolean, $reportType: ReportType) {
+  updateDiscussionEntryParticipant(
+    input: {discussionEntryId: $discussionEntryId, read: $read, rating: $rating, forcedReadState: $forcedReadState, reportType: $reportType}
+  ) {
+    discussionEntry {
+      ...DiscussionEntry
+      anonymousAuthor {
+        ...AnonymousUser
+        __typename
+      }
+      __typename
+    }
+    __typename
+  }
+}
+
+fragment AnonymousUser on AnonymousUser {
+  id
+  avatarUrl
+  shortName
+  __typename
+}
+
+fragment DiscussionEntry on DiscussionEntry {
+  id
+  _id
+  createdAt
+  updatedAt
+  editedAt
+  deleted
+  message
+  ratingCount
+  ratingSum
+  subentriesCount
+  pinType
+  pinnedBy {
+    shortName
+    __typename
+  }
+  editor {
+    ...DiscussionPostUser
+    __typename
+  }
+  author {
+    ...DiscussionPostUser
+    __typename
+  }
+  attachment {
+    ...DiscussionPostAttachment
+    __typename
+  }
+  entryParticipant {
+    rating
+    read
+    forcedReadState
+    reportType
+    __typename
+  }
+  rootEntryParticipantCounts {
+    unreadCount
+    repliesCount
+    __typename
+  }
+  lastReply {
+    createdAt
+    __typename
+  }
+  permissions {
+    ...DiscussionEntryPermissions
+    __typename
+  }
+  rootEntryId
+  parentId
+  quotedEntry {
+    _id
+    createdAt
+    message
+    author {
+      shortName
+      id
+      __typename
+    }
+    anonymousAuthor {
+      shortName
+      id
+      __typename
+    }
+    editor {
+      shortName
+      id
+      __typename
+    }
+    deleted
+    __typename
+  }
+  discussionEntryVersions {
+    ...DiscussionEntryVersion
+    __typename
+  }
+  reportTypeCounts {
+    inappropriateCount
+    offensiveCount
+    otherCount
+    total
+    __typename
+  }
+  depth
+  __typename
+}
+
+fragment DiscussionPostUser on User {
+  id
+  _id
+  avatarUrl
+  displayName: shortName
+  htmlUrl
+  courseRoles
+  pronouns
+  __typename
+}
+
+fragment DiscussionPostAttachment on File {
+  id
+  _id
+  displayName
+  url
+  __typename
+}
+
+fragment DiscussionEntryPermissions on DiscussionEntryPermissions {
+  attach
+  create
+  delete
+  rate
+  read
+  reply
+  update
+  viewRating
+  __typename
+}
+
+fragment DiscussionEntryVersion on DiscussionEntryVersion {
+  _id
+  id
+  version
+  message
+  updatedAt
+  createdAt
+  __typename
+}
+"#;
+
 struct Hashes {
+    read_state_plain: String,
+    read_state_apollo: String,
+    entry_participant_plain: String,
+    entry_participant_apollo: String,
     splitscreen_plain: String,
     splitscreen_apollo: String,
     topic_participant_plain: String,
@@ -114,6 +667,10 @@ struct Hashes {
 fn hashes() -> &'static Hashes {
     static H: OnceLock<Hashes> = OnceLock::new();
     H.get_or_init(|| Hashes {
+        read_state_plain: doc_hash(DOC_READ_STATE_PLAIN),
+        read_state_apollo: doc_hash(DOC_READ_STATE_APOLLO),
+        entry_participant_plain: doc_hash(DOC_ENTRY_PARTICIPANT_PLAIN),
+        entry_participant_apollo: doc_hash(DOC_ENTRY_PARTICIPANT_APOLLO),
         splitscreen_plain: doc_hash(DOC_SPLITSCREEN_PLAIN),
         splitscreen_apollo: doc_hash(DOC_SPLITSCREEN_APOLLO),
         topic_participant_plain: doc_hash(DOC_TOPIC_PARTICIPANT_PLAIN),
@@ -144,6 +701,26 @@ pub async fn dispatch(req: &GqlRequest) -> Option<Outcome> {
                 return None;
             };
             Some(update_topic_participant(req, apollo).await)
+        }
+        "UpdateDiscussionEntriesReadState" => {
+            let apollo = if dh == h.read_state_plain {
+                false
+            } else if dh == h.read_state_apollo {
+                true
+            } else {
+                return None;
+            };
+            Some(update_entries_read_state(req, apollo).await)
+        }
+        "UpdateDiscussionEntryParticipant" => {
+            let apollo = if dh == h.entry_participant_plain {
+                false
+            } else if dh == h.entry_participant_apollo {
+                true
+            } else {
+                return None;
+            };
+            Some(update_entry_participant(req, apollo).await)
         }
         _ => None,
     }
@@ -378,5 +955,244 @@ async fn update_topic_participant(req: &GqlRequest, apollo: bool) -> Outcome {
     typename(&mut payload, apollo, "UpdateDiscussionTopicParticipantPayload");
     let mut data = Map::new();
     data.insert("updateDiscussionTopicParticipant".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `relay_or_legacy_id_prepare_func("DiscussionEntry")` for the ids we serve:
+/// a legacy integer id. Anything else goes to Rails.
+fn legacy_entry_id(v: &Value) -> Option<i64> {
+    match v {
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => s.parse().ok(),
+        Value::Number(n) => n.as_i64(),
+        _ => None,
+    }
+}
+
+/// Optional Boolean variable: absent or null is `None`; any other type is a
+/// coercion error Rails reports, so it falls back.
+fn opt_bool(req: &GqlRequest, key: &str) -> Result<Option<bool>, Fallback> {
+    match req.variables.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(Fallback("graphql: entry participant non-boolean variable")),
+    }
+}
+
+/// `DiscussionTopic#update_or_create_participant(current_user:, offset:)`
+/// when it would create the row: Rails subscribes the author unless
+/// `subscription_hold`, which this port doesn't model.
+async fn topic_participant_plan(
+    pool: &canvas_db::PgPool,
+    topic: &gdisc::DiscussionTopicFullRow,
+    user_id: i64,
+) -> Result<bool, Fallback> {
+    let exists = gdisc::find_topic_participant(pool, topic.id, user_id)
+        .await
+        .map_err(db_err)?
+        .is_some();
+    if !exists && topic.user_id == Some(user_id) {
+        return Err(Fallback("graphql: entry read state creates author participant"));
+    }
+    Ok(exists)
+}
+
+async fn apply_topic_offset(
+    req: &GqlRequest,
+    topic: &gdisc::DiscussionTopicFullRow,
+    exists: bool,
+    offset: i32,
+) -> Result<(), Fallback> {
+    // An existing row with no change is not saved.
+    if exists && offset == 0 {
+        return Ok(());
+    }
+    let pool = req.call.ctx.app.db.default_pool();
+    let default_unread = dstore::subentry_counts_by_topic(pool, &[topic.id])
+        .await
+        .map_err(db_err)?
+        .into_iter()
+        .next()
+        .map_or(0, |(_, c)| c as i32);
+    dstore::upsert_topic_participant(
+        pool,
+        &TopicParticipantUpsert {
+            topic_id: topic.id,
+            user_id: req.user_id,
+            root_account_id: topic.root_account_id,
+            default_unread_count: default_unread,
+            default_subscribed: false,
+            summary_enabled: topic.summary_enabled,
+            new_state: None,
+            offset,
+            new_count: None,
+            subscribed: None,
+            now: req.call.ctx.clock.now_naive(),
+        },
+    )
+    .await
+    .map_err(db_err)
+}
+
+/// Loads one entry and its live topic; `None` sends the request to Rails.
+async fn load_entry_and_topic(
+    req: &GqlRequest,
+    entry_id: i64,
+) -> Result<(gdisc::DiscussionEntryFullRow, gdisc::DiscussionTopicFullRow), Fallback> {
+    let pool = req.call.ctx.app.db.default_pool();
+    let Some(entry) = gdisc::find_entry(pool, entry_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: entry participant entry not found"));
+    };
+    let Some(topic_id) = entry.discussion_topic_id else {
+        return Err(Fallback("graphql: entry participant entry without topic"));
+    };
+    let Some(topic) = gdisc::find_topic(pool, topic_id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: entry participant topic not found"));
+    };
+    if topic.workflow_state == "deleted" {
+        return Err(Fallback("graphql: entry participant deleted topic"));
+    }
+    Ok((entry, topic))
+}
+
+/// `Mutations::UpdateDiscussionEntriesReadState` for a single entry. With
+/// several ids Rails returns (and offsets from) an unordered relation.
+async fn update_entries_read_state(req: &GqlRequest, apollo: bool) -> Outcome {
+    let Some(Value::Array(raw_ids)) = req.variables.get("discussionEntryIds") else {
+        return Err(Fallback("graphql: entries read state ids not a list"));
+    };
+    let [raw] = raw_ids.as_slice() else {
+        return Err(Fallback("graphql: entries read state not exactly one id"));
+    };
+    let Some(entry_id) = legacy_entry_id(raw) else {
+        return Err(Fallback("graphql: entries read state non-legacy id"));
+    };
+    let Some(Value::Bool(read)) = req.variables.get("read") else {
+        return Err(Fallback("graphql: entries read state non-boolean read"));
+    };
+    let pool = req.call.ctx.app.db.default_pool();
+    if gw7::active_entry_ids(pool, &[entry_id]).await.map_err(db_err)?.is_empty() {
+        return Err(Fallback("graphql: entries read state no active entry"));
+    }
+    let (entry, topic) = load_entry_and_topic(req, entry_id).await?;
+    if view_entries(req, &topic, &[&entry], "read", false, false, apollo).await?.is_none() {
+        // GraphQL::ExecutionError "not found" carries locations from the sent text
+        return Err(Fallback("graphql: entries read state not found"));
+    }
+    let exists = topic_participant_plan(pool, &topic, req.user_id).await?;
+
+    let state = if *read { "read" } else { "unread" };
+    let now = req.call.ctx.clock.now_naive();
+    let changed = gw7::upsert_entry_state(
+        pool,
+        entry.id,
+        req.user_id,
+        entry.root_account_id,
+        state,
+        Some(true),
+        now,
+    )
+    .await
+    .map_err(db_err)?;
+    let n = i32::from(changed);
+    apply_topic_offset(req, &topic, exists, if *read { -n } else { n }).await?;
+
+    let Some(nodes) = view_entries(req, &topic, &[&entry], "read", true, false, apollo).await? else {
+        return Err(Fallback("graphql: entries read state lost read"));
+    };
+    let mut payload = Map::new();
+    payload.insert("discussionEntries".into(), Value::Array(nodes));
+    typename(&mut payload, apollo, "UpdateDiscussionEntriesReadStatePayload");
+    let mut data = Map::new();
+    data.insert("updateDiscussionEntriesReadState".into(), Value::Object(payload));
+    Ok(req.call.json(data_response(data)))
+}
+
+/// `Mutations::UpdateDiscussionEntryParticipant`: `read` / `forcedReadState`.
+/// Report writes stay with Rails (they enqueue a notification).
+async fn update_entry_participant(req: &GqlRequest, apollo: bool) -> Outcome {
+    let Some(entry_id) = req.variables.get("discussionEntryId").and_then(legacy_entry_id) else {
+        return Err(Fallback("graphql: entry participant non-legacy id"));
+    };
+    let read = opt_bool(req, "read")?;
+    let forced = opt_bool(req, "forcedReadState")?;
+    if !matches!(req.variables.get("reportType"), None | Some(Value::Null)) {
+        // `change_report_type` enqueues a report notification
+        return Err(Fallback("graphql: entry participant report"));
+    }
+    let rating = match req.variables.get("rating") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "liked" => Some(1),
+        Some(Value::String(s)) if s == "not_liked" => Some(0),
+        Some(_) => return Err(Fallback("graphql: entry participant bad rating")),
+    };
+    let pool = req.call.ctx.app.db.default_pool();
+    let (entry, topic) = load_entry_and_topic(req, entry_id).await?;
+    if view_entries(req, &topic, &[&entry], "read", false, true, apollo).await?.is_none() {
+        return Err(Fallback("graphql: entry participant not found"));
+    }
+    // Rails raises "insufficient permissions" after the read write; refuse
+    // before writing anything so Rails does both.
+    if rating.is_some() {
+        if view_entries(req, &topic, &[&entry], "rate", false, true, apollo).await?.is_none() {
+            return Err(Fallback("graphql: entry participant cannot rate"));
+        }
+        // `MaterializedView.for` creates a missing view row before enqueueing
+        if dstore::find_materialized_view(pool, topic.id).await.map_err(db_err)?.is_none() {
+            return Err(Fallback("graphql: entry participant rating without view"));
+        }
+    }
+
+    if let Some(read) = read {
+        let state = if read { "read" } else { "unread" };
+        let current = gdisc::entry_participants_for_user(pool, &[entry.id], req.user_id)
+            .await
+            .map_err(db_err)?
+            .remove(&entry.id)
+            .map_or_else(|| "unread".to_string(), |p| p.workflow_state);
+        if current != state {
+            let exists = topic_participant_plan(pool, &topic, req.user_id).await?;
+            let now = req.call.ctx.clock.now_naive();
+            let changed = gw7::upsert_entry_state(
+                pool,
+                entry.id,
+                req.user_id,
+                entry.root_account_id,
+                state,
+                forced,
+                now,
+            )
+            .await
+            .map_err(db_err)?;
+            dstore::update_stream_item_read_state(pool, "DiscussionEntry", entry.id, req.user_id, state)
+                .await
+                .map_err(db_err)?;
+            if changed {
+                apply_topic_offset(req, &topic, exists, if read { -1 } else { 1 }).await?;
+            }
+        }
+    }
+
+    if let Some(r) = rating {
+        if gw7::change_rating(pool, entry.id, req.user_id, entry.root_account_id, r)
+            .await
+            .map_err(db_err)?
+        {
+            let now = req.call.ctx.clock.now_naive();
+            crate::routes::discussions::entries::enqueue_materialized_view_update(pool, topic.id, now)
+                .await?;
+        }
+    }
+
+    let Some(entry) = gdisc::find_entry(pool, entry.id).await.map_err(db_err)? else {
+        return Err(Fallback("graphql: entry participant entry vanished"));
+    };
+    let Some(mut nodes) = view_entries(req, &topic, &[&entry], "read", true, true, apollo).await? else {
+        return Err(Fallback("graphql: entry participant lost read"));
+    };
+    let mut payload = Map::new();
+    payload.insert("discussionEntry".into(), nodes.remove(0));
+    typename(&mut payload, apollo, "UpdateDiscussionEntryParticipantPayload");
+    let mut data = Map::new();
+    data.insert("updateDiscussionEntryParticipant".into(), Value::Object(payload));
     Ok(req.call.json(data_response(data)))
 }
