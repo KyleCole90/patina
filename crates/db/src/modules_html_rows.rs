@@ -337,7 +337,7 @@ pub async fn dialog_combined_active_quizzes(
              JOIN public.context_external_tools cet ON cet.id = ct.content_id
              WHERE ct.context_type = 'Assignment'
                AND ct.context_id = a.id
-               AND ct.tag_type = 'external_tool'
+               AND ct.content_type = 'ContextExternalTool'
                AND ct.workflow_state <> 'deleted'
                AND cet.tool_id = 'Quizzes 2'
            )
@@ -400,7 +400,7 @@ pub async fn dialog_assignments(
                JOIN public.context_external_tools cet ON cet.id = ct.content_id
                WHERE ct.context_type = 'Assignment'
                  AND ct.context_id = a.id
-                 AND ct.tag_type = 'external_tool'
+                 AND ct.content_type = 'ContextExternalTool'
                  AND ct.workflow_state <> 'deleted'
                  AND cet.tool_id = 'Quizzes 2'
              )
@@ -445,7 +445,6 @@ pub async fn assignment_ids_with_external_tool_tag(
          FROM public.content_tags
          WHERE context_type = 'Assignment'
            AND context_id = ANY($1)
-           AND tag_type = 'external_tool'
            AND workflow_state <> 'deleted'",
     )
     .bind(assignment_ids)

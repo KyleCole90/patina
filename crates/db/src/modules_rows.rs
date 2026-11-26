@@ -1826,7 +1826,7 @@ pub async fn assignments_basic_meta(
                     SELECT 1 FROM public.content_tags ct
                     JOIN public.context_external_tools cet ON cet.id = ct.content_id
                     WHERE ct.context_type = 'Assignment' AND ct.context_id = a.id
-                      AND ct.tag_type = 'external_tool' AND ct.workflow_state <> 'deleted'
+                      AND ct.content_type = 'ContextExternalTool' AND ct.workflow_state <> 'deleted'
                       AND cet.tool_id = 'Quizzes 2'
                   )
                 ) AS quiz_lti
@@ -2078,7 +2078,7 @@ pub async fn assignment_external_data(
         "SELECT context_id, external_data::text
          FROM public.content_tags
          WHERE context_type = 'Assignment' AND context_id = ANY($1)
-           AND tag_type = 'external_tool' AND workflow_state <> 'deleted'
+           AND workflow_state <> 'deleted'
            AND external_data IS NOT NULL",
     )
     .bind(assignment_ids)
