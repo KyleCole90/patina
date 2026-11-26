@@ -37,9 +37,12 @@ pub struct Shell {
     /// `HostUrl.default_host` (also `file_host` and `context_host`):
     /// `X-Canvas-Test-Host`, else `config/domain.yml`'s test domain.
     pub default_host: String,
-    /// `User.avatar_fallback_url` for the default avatar: on the CDN host
-    /// when there is one, else on the request's.
+    /// `AvatarHelper#avatar_url_for_user` (or `User.avatar_fallback_url` when avatars are off).
     pub avatar_url: String,
+    /// `AvatarHelper.avatars_enabled_for_user?` (`root.service_enabled?(:avatars)`).
+    pub avatars_enabled: bool,
+    /// `user.avatar_image_url.nil?`, emitted in `ENV.current_user` when `avatars_enabled`.
+    pub avatar_is_fallback: bool,
     flags: HashMap<(Owner, &'static str), bool>,
     /// `Account.site_admin.lookup_feature_flag("use_dyslexic_font")` on the
     /// user, as `can_see_dyslexic_font_feature_flag?` reads it.
@@ -212,7 +215,7 @@ impl Shell {
                 .default_time_zone
                 .as_deref()
                 .is_some_and(|z| !z.is_empty() && z != "UTC" && z != "Etc/UTC")
-            || !root_services_match_default(root.allowed_services.as_deref())
+            || !root_services_supported(root.allowed_services.as_deref())
         {
             return Err(Fallback("root locale, time zone or services"));
         }
@@ -236,10 +239,7 @@ impl Shell {
             prefs = replace_external_pref(user.preferences.as_deref(), "files_ui_version", ext.as_deref())
                 .ok_or(Fallback("external files_ui_version yaml"))?;
         }
-        for key in [
-            "dashboard_url", "horizon_account_ids",
-            "kill_joy", "avatars",
-        ] {
+        for key in ["dashboard_url", "horizon_account_ids", "kill_joy"] {
             if root_settings.truthy(key) {
                 return Err(Fallback("root account setting"));
             }
@@ -363,6 +363,53 @@ impl Shell {
         let can_see_dyslexic = dyslexic.is_some_and(|f| !(f.enabled() && f.locked(ContextRef::User(me))));
 
         let email = users::email(pool, me).await?;
+        let avatars_enabled = root_service_enabled(root.allowed_services.as_deref(), "avatars");
+        let avatar_is_fallback = user.avatar_image_url.is_none();
+        let default_avatar = match &req.cdn_host {
+            Some(cdn) => format!("{}://{cdn}/images/messages/avatar-50.png", req.scheme),
+            None => format!("{}/images/messages/avatar-50.png", req.base_url()),
+        };
+        let avatar_url = if !avatars_enabled {
+            default_avatar
+        } else {
+            let avatar_setting = match root_settings.get("avatars") {
+                None => "enabled",
+                Some(v) => v.as_str().ok_or(Fallback("root account setting"))?,
+            };
+            if !matches!(avatar_setting, "enabled" | "enabled_pending" | "sis_only" | "disabled") {
+                return Err(Fallback("root account setting"));
+            }
+            if avatar_setting == "disabled" {
+                default_avatar
+            } else {
+                let info = users::avatar_info(pool, me).await?.ok_or(Fallback("user row"))?;
+                let approved = info.avatar_state.as_deref() == Some("approved");
+                let use_stored = avatar_setting == "enabled"
+                    || (avatar_setting == "enabled_pending" && approved)
+                    || avatar_setting == "sis_only";
+                let stored = use_stored
+                    .then(|| user.avatar_image_url.as_deref().filter(|s| !s.is_empty()))
+                    .flatten();
+                if let Some(img) = stored {
+                    if matches!(info.avatar_image_source.as_deref(), Some("attachment" | "external"))
+                        && (img.contains("/images/thumbnails/") || img.contains("/files/"))
+                    {
+                        return Err(Fallback("avatar attachment url"));
+                    }
+                    if img.starts_with("http://") || img.starts_with("https://") {
+                        img.to_string()
+                    } else {
+                        format!("{}{img}", req.base_url())
+                    }
+                } else if avatar_setting == "enabled"
+                    && info.avatar_image_source.as_deref() == Some("gravatar")
+                {
+                    return Err(Fallback("gravatar avatar"));
+                } else {
+                    default_avatar
+                }
+            }
+        };
         let mut shell = Shell {
             user,
             email,
@@ -374,10 +421,9 @@ impl Shell {
             base_url: req.base_url(),
             fullpath: req.fullpath.clone(),
             default_host: req.test_host.clone().unwrap_or_else(|| "localhost".into()),
-            avatar_url: match &req.cdn_host {
-                Some(cdn) => format!("{}://{cdn}/images/messages/avatar-50.png", req.scheme),
-                None => format!("{}/images/messages/avatar-50.png", req.base_url()),
-            },
+            avatar_url,
+            avatars_enabled,
+            avatar_is_fallback,
             host: req.host.clone(),
             root,
             flags,
@@ -670,29 +716,28 @@ pub(crate) fn root_service_enabled(allowed_services: Option<&str>, service: &str
 }
 
 /// Whether `allowed_services` leaves every built-in Canvas service that affects
-/// the page shell at its default value (e.g. `None`, `""`, `"+analytics"`, `"-avatars"`).
-fn root_services_match_default(allowed_services: Option<&str>) -> bool {
+/// the page shell (other than `avatars`, which the shell renders) at its default.
+fn root_services_supported(allowed_services: Option<&str>) -> bool {
     root_service_enabled(allowed_services, "google_drive")
         && root_service_enabled(allowed_services, "google_docs_previews")
         && root_service_enabled(allowed_services, "diigo")
-        && !root_service_enabled(allowed_services, "avatars")
         && !root_service_enabled(allowed_services, "account_survey_notifications")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{english_only, replace_external_pref, root_service_enabled, root_services_match_default};
+    use super::{english_only, replace_external_pref, root_service_enabled, root_services_supported};
 
     #[test]
     fn root_services_match_rails_allowed_services_hash() {
-        assert!(root_services_match_default(None));
-        assert!(root_services_match_default(Some("")));
-        assert!(root_services_match_default(Some("+analytics")));
-        assert!(root_services_match_default(Some("-avatars")));
-        assert!(!root_services_match_default(Some("+avatars")));
-        assert!(!root_services_match_default(Some("+account_survey_notifications")));
-        assert!(!root_services_match_default(Some("-google_docs_previews")));
-        assert!(!root_services_match_default(Some("avatars")));
+        assert!(root_services_supported(None));
+        assert!(root_services_supported(Some("")));
+        assert!(root_services_supported(Some("+analytics")));
+        assert!(root_services_supported(Some("-avatars")));
+        assert!(root_services_supported(Some("+avatars")));
+        assert!(!root_services_supported(Some("+account_survey_notifications")));
+        assert!(!root_services_supported(Some("-google_docs_previews")));
+        assert!(!root_services_supported(Some("avatars")));
         assert!(root_service_enabled(Some("+avatars"), "avatars"));
         assert!(root_service_enabled(Some("+avatars"), "google_docs_previews"));
         assert!(!root_service_enabled(Some("avatars"), "google_docs_previews"));

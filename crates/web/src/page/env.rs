@@ -121,6 +121,9 @@ pub fn base(i: &Inputs) -> Result<Map<String, Value>, &'static str> {
         "html_url": format!("{}/about/{}", s.base_url, s.user.id),
         "pronouns": null,
     });
+    if s.avatars_enabled {
+        current_user["avatar_is_fallback"] = json!(s.avatar_is_fallback);
+    }
     if let Some(email) = &s.email {
         current_user["email"] = json!(email);
     }
