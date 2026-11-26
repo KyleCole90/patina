@@ -3944,3 +3944,313 @@ pub async fn user_preferences_raw(pool: &PgPool, user_id: i64) -> Result<Option<
             .await?;
     Ok(raw.flatten())
 }
+
+/// Reads a scalar (`sub_key IS NULL`) `user_preference_values` row's raw YAML value.
+pub async fn get_user_preference_value(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let raw: Option<Option<String>> = sqlx::query_scalar(
+        "SELECT value FROM public.user_preference_values \
+         WHERE user_id = $1 AND key = $2 AND sub_key IS NULL LIMIT 1",
+    )
+    .bind(user_id)
+    .bind(key)
+    .fetch_optional(pool)
+    .await?;
+    Ok(raw.flatten())
+}
+
+/// Upserts a scalar (`sub_key IS NULL`) `user_preference_values` row.
+pub async fn upsert_user_preference_value(
+    pool: &PgPool,
+    user_id: i64,
+    key: &str,
+    yaml_value: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO public.user_preference_values (user_id, key, sub_key, value) \
+         VALUES ($1, $2, NULL, $3) \
+         ON CONFLICT (user_id, key) WHERE sub_key IS NULL \
+         DO UPDATE SET value = EXCLUDED.value",
+    )
+    .bind(user_id)
+    .bind(key)
+    .bind(yaml_value)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// Writes `users.preferences` YAML and bumps `updated_at`.
+pub async fn update_user_preferences_yaml(
+    pool: &PgPool,
+    user_id: i64,
+    preferences_yaml: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.users SET preferences = $2, updated_at = $3 WHERE id = $1")
+        .bind(user_id)
+        .bind(preferences_yaml)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+/// Updates editable columns on a module `content_tags` row and returns the updated row.
+pub async fn update_content_tag_fields(
+    pool: &PgPool,
+    tag_id: i64,
+    title: Option<&str>,
+    url: Option<&str>,
+    indent: Option<i32>,
+    new_tab: Option<bool>,
+    now: NaiveDateTime,
+) -> Result<ContentTagRow, sqlx::Error> {
+    sqlx::query_as(
+        "UPDATE public.content_tags \
+         SET title = $2, url = $3, indent = $4, new_tab = $5, updated_at = $6 \
+         WHERE id = $1 \
+         RETURNING id, content_id, content_type, context_id, context_type, title, tag, url, \
+                   created_at, updated_at, comments, tag_type, context_module_id, position, indent, \
+                   learning_outcome_id, context_code, workflow_state, associated_asset_id, \
+                   associated_asset_type, new_tab, link_settings::text AS link_settings, \
+                   root_account_id, external_data::text AS external_data",
+    )
+    .bind(tag_id)
+    .bind(title)
+    .bind(url)
+    .bind(indent)
+    .bind(new_tab)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+fn estimated_duration_col(col: &str) -> Option<&'static str> {
+    match col {
+        "assignment_id" => Some("assignment_id"),
+        "attachment_id" => Some("attachment_id"),
+        "wiki_page_id" => Some("wiki_page_id"),
+        "quiz_id" => Some("quiz_id"),
+        "discussion_topic_id" => Some("discussion_topic_id"),
+        "content_tag_id" => Some("content_tag_id"),
+        _ => None,
+    }
+}
+
+pub async fn find_estimated_duration_id(
+    pool: &PgPool,
+    col: &str,
+    ref_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    let Some(col) = estimated_duration_col(col) else {
+        return Ok(None);
+    };
+    sqlx::query_scalar(&format!(
+        "SELECT id FROM public.estimated_durations WHERE {col} = $1 LIMIT 1"
+    ))
+    .bind(ref_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn delete_estimated_duration(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM public.estimated_durations WHERE id = $1")
+        .bind(id)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+pub async fn update_estimated_duration(
+    pool: &PgPool,
+    id: i64,
+    duration_iso: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.estimated_durations SET duration = $2::interval, updated_at = $3 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(duration_iso)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+pub async fn insert_estimated_duration(
+    pool: &PgPool,
+    col: &str,
+    ref_id: i64,
+    root_account_id: i64,
+    duration_iso: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let Some(col) = estimated_duration_col(col) else {
+        return Ok(());
+    };
+    sqlx::query(&format!(
+        "INSERT INTO public.estimated_durations ({col}, duration, root_account_id, created_at, updated_at) \
+         VALUES ($1, $2::interval, $3, $4, $4)"
+    ))
+    .bind(ref_id)
+    .bind(duration_iso)
+    .bind(root_account_id)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssetForRename {
+    pub id: i64,
+    pub title: Option<String>,
+    pub assignment_id: Option<i64>,
+    pub submission_types: Option<String>,
+    pub has_sub_assignments: bool,
+    pub group_category_id: Option<i64>,
+    pub root_topic_id: Option<i64>,
+    pub is_announcement: bool,
+    pub wiki_id: Option<i64>,
+    pub quiz_type: Option<String>,
+}
+
+/// Loads the asset backing a module item when it belongs to `course_id` (`asset_context_matches?`).
+pub async fn load_asset_for_rename(
+    pool: &PgPool,
+    course_id: i64,
+    content_type: &str,
+    content_id: i64,
+) -> Result<Option<AssetForRename>, sqlx::Error> {
+    let sql = match content_type {
+        "Assignment" => {
+            "SELECT id, title, NULL::bigint AS assignment_id, submission_types, \
+                    COALESCE(has_sub_assignments, FALSE) AS has_sub_assignments, \
+                    NULL::bigint AS group_category_id, NULL::bigint AS root_topic_id, \
+                    FALSE AS is_announcement, NULL::bigint AS wiki_id, NULL::text AS quiz_type \
+             FROM public.assignments \
+             WHERE context_type = 'Course' AND context_id = $1 AND id = $2 LIMIT 1"
+        }
+        "Quizzes::Quiz" => {
+            "SELECT id, title, assignment_id, NULL::text AS submission_types, \
+                    FALSE AS has_sub_assignments, NULL::bigint AS group_category_id, \
+                    NULL::bigint AS root_topic_id, FALSE AS is_announcement, \
+                    NULL::bigint AS wiki_id, quiz_type \
+             FROM public.quizzes \
+             WHERE context_type = 'Course' AND context_id = $1 AND id = $2 LIMIT 1"
+        }
+        "DiscussionTopic" => {
+            "SELECT id, title, assignment_id, NULL::text AS submission_types, \
+                    FALSE AS has_sub_assignments, group_category_id, root_topic_id, \
+                    COALESCE(type = 'Announcement', FALSE) AS is_announcement, NULL::bigint AS wiki_id, \
+                    NULL::text AS quiz_type \
+             FROM public.discussion_topics \
+             WHERE context_type = 'Course' AND context_id = $1 AND id = $2 LIMIT 1"
+        }
+        "WikiPage" => {
+            "SELECT id, title, assignment_id, NULL::text AS submission_types, \
+                    FALSE AS has_sub_assignments, NULL::bigint AS group_category_id, \
+                    NULL::bigint AS root_topic_id, FALSE AS is_announcement, \
+                    wiki_id, NULL::text AS quiz_type \
+             FROM public.wiki_pages \
+             WHERE context_type = 'Course' AND context_id = $1 AND id = $2 LIMIT 1"
+        }
+        _ => return Ok(None),
+    };
+    sqlx::query_as(sql)
+        .bind(course_id)
+        .bind(content_id)
+        .fetch_optional(pool)
+        .await
+}
+
+pub async fn update_assignment_title(
+    pool: &PgPool,
+    id: i64,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.assignments SET title = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(title)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+pub async fn update_quiz_title(
+    pool: &PgPool,
+    id: i64,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.quizzes SET title = $2, updated_at = $3 WHERE id = $1")
+        .bind(id)
+        .bind(title)
+        .bind(now)
+        .execute(pool)
+        .await
+        .map(drop)
+}
+
+pub async fn update_discussion_topic_title(
+    pool: &PgPool,
+    id: i64,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.discussion_topics SET title = $2, edited_at = $3, updated_at = $3 WHERE id = $1",
+    )
+    .bind(id)
+    .bind(title)
+    .bind(now)
+    .execute(pool)
+    .await
+    .map(drop)
+}
+
+/// `ContentTag.update_for(asset)` title sync: updates all non-deleted tags pointing to
+/// `(content_type, content_id)` (excluding learning outcome links) and returns their
+/// `context_module_id`s so the caller can touch those modules.
+pub async fn sync_content_tags_title(
+    pool: &PgPool,
+    content_type: &str,
+    content_id: i64,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<Vec<i64>, sqlx::Error> {
+    let ids: Vec<Option<i64>> = sqlx::query_scalar(
+        "UPDATE public.content_tags \
+         SET title = $3, updated_at = $4 \
+         WHERE content_type = $1 AND content_id = $2 \
+           AND workflow_state <> 'deleted' \
+           AND COALESCE(tag_type, '') <> 'learning_outcome_association' \
+         RETURNING context_module_id",
+    )
+    .bind(content_type)
+    .bind(content_id)
+    .bind(title)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    Ok(uniq_i64(ids.into_iter().flatten()))
+}
+
+pub async fn wiki_front_page_url(
+    pool: &PgPool,
+    wiki_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let raw: Option<Option<String>> =
+        sqlx::query_scalar("SELECT front_page_url FROM public.wikis WHERE id = $1")
+            .bind(wiki_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(raw.flatten())
+}

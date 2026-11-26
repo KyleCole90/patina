@@ -13,6 +13,7 @@ mod html_fragments;
 mod html_views;
 mod overrides_and_rules;
 pub(crate) mod progression;
+mod update_item;
 mod web_actions;
 mod web_writes;
 

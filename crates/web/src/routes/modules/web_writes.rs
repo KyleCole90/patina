@@ -40,10 +40,13 @@ pub(crate) async fn item_method_override_action(
     raw_course: String,
     raw_id: String,
     lang: Option<String>,
+    accept: Option<String>,
 ) -> Outcome {
     match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
         Some("delete") => remove_item_action(call, raw_course, raw_id, lang).await,
-        Some("put" | "patch") => Err(Fallback("context_modules#update_item web write")),
+        Some("put" | "patch") => {
+            super::update_item::update_item_action(call, raw_course, raw_id, lang, accept).await
+        }
         _ => Err(Fallback("POST /modules/items/:id without _method override")),
     }
 }

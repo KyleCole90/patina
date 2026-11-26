@@ -114,8 +114,9 @@ pub(crate) async fn item_post(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
+    let accept = accept_header(&req);
     api::serve_json(app, req, move |call| {
-        web_writes::item_method_override_action(call, course, id, lang)
+        web_writes::item_method_override_action(call, course, id, lang, accept)
     })
     .await
 }
@@ -209,11 +210,13 @@ pub(crate) async fn add_item(
 
 pub(crate) async fn update_item(
     State(app): State<AppState>,
-    Path((_course, _id)): Path<(String, String)>,
+    Path((course, id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("context_modules#update_item web write"))
+    let lang = accept_language(&req);
+    let accept = accept_header(&req);
+    api::serve_json(app, req, move |call| {
+        super::update_item::update_item_action(call, course, id, lang, accept)
     })
     .await
 }
