@@ -1,0 +1,676 @@
+    414 graphql: unported operation
+    259 submissions_api#update grading/complex write
+    199 k5 user
+     81 user locale, time zone or pronouns
+     75 LTI tools
+     70 assignments#show classic student view
+     67 observer links
+     67 page views
+     63 api_user_content
+     62 root locale, time zone or services
+     60 context_modules#update_item web write
+     60 custom help links yaml
+     54 assignment_json discussion_topic sub_assignment
+     53 assignment complex param
+     53 submissions#show without ?preview
+     52 context_modules#index V2 student view
+     51 accounts#settings site_admin impact settings
+     45 collaborations HTML page / LTI redirect
+     44 conferences HTML page / BBB plugin
+     37 upload via url
+     36 courses#create callbacks and template copy
+     34 update_api specialized settings service
+     33 html_message needs CanvasSanitize
+     33 module_items_api update write
+     32 grades with grading periods
+     32 discussion_topics#index unauthorized HTML
+     31 module_items_api create write
+     31 quizzes#show completed submission results
+     29 api_user_content url/media rewrite
+     28 content_migrations#index legacy page
+     28 course state or root
+     26 course update complex field
+     26 eportfolio HTML page (show + rce_js_env)
+     25 context_modules_api update side effects
+     25 courses#show dynamic stream/events/todos/tools
+     25 DA filter for quiz/discussion module item
+     25 announcements#index group HTML
+     25 discussion_topics#show mobile_embed
+     25 assignments#create web active_model as_json
+     24 assignments#show active rubric association
+     23 locked_for module prerequisites or sequential progress
+     23 group page shell not ported
+     23 Account.default creation
+     23 lti non-application display_type
+     22 discussion_topics#show group HTML
+     22 submissions#update web comment would post submission
+     22 page without a login
+     22 masquerading
+     21 courses_api unported include
+     21 LTI 2 apps or plugin settings
+     21 DeveloperKey.default creation
+     21 groups/show HTML page (Group nav shell)
+     21 blueprint course UI
+     20 discussion_topics#index group HTML
+     20 item_sequence mastery_paths
+     19 courses#update web form submission
+     19 complex calendar_event update
+     19 CanvasSanitize HTML sanitization
+     19 context_modules#progressions HTML view
+     19 submissions#create API submit_homework
+     18 async conversation batch delayed job
+     18 wiki_page assignment_json overrides
+     17 gradebooks#grade_summary rubrics or originality
+     17 gradebooks#show with post_grades LTI tools
+     17 layout feature flag
+     17 submissions_api#update peer_review sub_assignment
+     17 public calendar iCal/Atom feed
+     17 courses#show non-feed home view
+     17 module_assignment_overrides bulk_update test_mode sync SLM
+     17 conferences web write / BBB plugin
+     16 courses#copy HTML form
+     16 selective_data from overview_attachment
+     16 assignments#edit module overrides
+     15 account outside the domain root
+     15 CSRF token
+     15 non-HTML format
+     14 quizzes#take special query param
+     14 discussion_topics#show student module progression
+     14 provisional_grades#publish score recomputation
+     14 accounts#settings non-empty announcements
+     14 discussion_topic#update assignment params
+     14 database error
+     13 create_success context callback
+     13 create_pending non-upload intent
+     13 jobs#index HTML page (site_admin layout)
+     13 non-numeric id
+     13 activity_stream api_user_content
+     13 users#update complex field
+     13 graphql: CreateStudentSubmissionComment peer review
+     13 assignments#show a2 peer_review or module_item
+     13 profile#show HTML page
+     13 course locale
+     13 graphql: discussion locked attachment
+     12 submissions#index zip download
+     12 wiki_page linked assignment
+     12 HTML login error page
+     12 submissions#create_file url upload
+     12 assignments#peer_reviews classic html
+     12 masquerade permission check
+     12 k5 account with course creation settings
+     12 content_details for quiz/discussion
+     12 context#roster group HTML view
+     12 rubric_assessments#create learning_outcome_results
+     11 quizzes#take restricted quiz
+     11 submissions/previews#show originality_score
+     11 discussion_topics#new group HTML
+     11 account_report with attachment serializer
+     11 horizon or homeroom course
+     11 context_module_items_api duplicate deep copy
+     11 content_tag_assignment_data peer_review
+     11 api_user_content html rewrite
+     11 assignments#show external_tool or wiki_page
+     11 add_item quiz content_details
+     11 context_modules#create complex params
+     11 series event context_code move
+     11 users#create web form
+     10 context_modules_api duplicate deep copy
+     10 users#create advanced registration mode
+     10 modules peer review sub_assignment info
+     10 courses#student_view _method override
+     10 POST without _method override
+     10 discussion_entry#add_entry broadcasts/streams/submissions
+     10 assignments#show locked
+     10 quiz_statistics aggregate calculation
+     10 membership create triggers SubmissionLifecycleManager
+     10 assignments#edit/new query prefill params
+     10 assignments#edit peer_review child override dates
+     10 courses#show special query param
+     10 courses#show modules quizzes_next
+     10 courses#settings enable_alerts
+      9 k5 course
+      9 courses#show modules student progression
+      9 group_category auto_create_groups with assign_unassigned_members
+      9 planner submission feedback_data
+      9 scoped access tokens
+      9 courses#unenroll_user destroy callbacks
+      9 submissions#create web submit_homework
+      9 master course restrictions
+      9 discussion_entry#add_reply broadcasts/streams/submissions
+      9 user preferences
+      9 api_find with a non-numeric id
+      9 graphql: student comment with media or attachments
+      9 discussion_topics#edit sis_settings
+      9 rubric_assessments#create peer_review or self_assessment
+      9 date_details blueprint child course
+      9 assignments#edit blueprint course
+      9 quizzes#show special query param
+      9 calendar_events form non-course context
+      9 messages#index non-empty message list
+      8 submission discussion_entries
+      8 users#masquerade GET bare layout
+      8 api_user_content file link
+      8 calendar_events form return_to or web_conference
+      8 accounts#settings non-empty alerts
+      8 submission turnitin_data
+      8 context#roster_user HTML view
+      8 observer dashboard
+      8 courses#copy_course migration creation
+      8 graphql: GetCourseModulesForPeerReviews student module overrides
+      8 manageable_courses verbose datetime formatting
+      8 users#new anonymous registration form
+      8 grade_change override custom grading_standard
+      8 enroll_users custom role_id
+      8 api_user_content HTML rewrite
+      8 safer files domain redirect
+      8 web_conference create
+      8 quizzes#take no submission
+      8 external/specialized login provider
+      8 quizzes#take POST preview or special param
+      8 submission_json quiz submission_history
+      7 courses#show observer enrollment
+      7 planner horizon or restrict_quantitative_data course
+      7 course_json syllabus_versions
+      7 CanvasSanitize html sanitization
+      7 login/canvas incoming session flash
+      7 assignments#index course has grading periods
+      7 observees create via credentials or access_token
+      7 discussion_topic#update attachment publish sync
+      7 update_api parent_account_id reparenting
+      7 submission_json peer_review_submissions
+      7 quizzes#edit master course
+      7 quizzes#show not visible to user
+      7 gradebook_history_api#feed non-empty versioned submission_attempt_json
+      7 assignments#rubric html partial
+      7 assignments#show module progression
+      7 conditional_release rules create nested attributes
+      7 assignment update linked submittable or module tag
+      6 assignments#show legacy rubric read-only
+      6 group_category create_group_count singularization
+      6 context_modules#reorder web write
+      6 context_modules#add_item launch dimensions
+      6 speed_grader.json turnitin_data
+      6 users#create pseudonym password/confirmation/auth_provider
+      6 account users unsupported sort
+      6 originality_report version without submitted_at
+      6 blueprint child course folder lock
+      6 planner_note todo_date cast
+      6 quizzes#index master course
+      6 quizzes#take POST restricted quiz
+      6 quizzes#edit has student submissions
+      6 quizzes#show master course
+      6 conditional_release rules update nested attributes
+      6 assignments#show complex override table
+      6 non-form request body
+      6 dashboard_sidebar moderated grading
+      6 graphql: GetCourseModulesForPeerReviews student DA item overrides
+      6 gradebook_csvs#create runs GradebookExporter
+      6 planner peer_reviews in range
+      6 submission preview_url with quiz_submission_version
+      6 quizzes#show concluded course student
+      6 todo_items ungraded_quizzes quiz_json
+      6 sessionless launch session_token
+      6 borderless_lti layout
+      5 assignment_groups grading_period_id
+      5 assignments#edit non_collaborative group override
+      5 discussion_topic#duplicate model duplication
+      5 submissions/previews#show historical version
+      5 assignments#show flash or confetti param
+      5 speed_grader assignment overrides
+      5 assignments#show blueprint course
+      5 section date change with enrollments (invalidate_states)
+      5 assignments#show module overrides
+      5 module_items_api mastery_paths
+      5 discussion_topic#create complex params
+      5 assignments#show conditional_release rule
+      5 speed_grader.json assignment overrides
+      5 horizon course wiki page
+      5 assignment update complex existing assignment
+      5 roster custom links from an admin analytics tool
+      5 wiki_pages#index not authorized or tab disabled
+      5 CourseSection override section not loaded
+      5 users#create unauthenticated self_registration
+      5 account users bookmarked id sort
+      5 account users temporary_enrollment filters
+      5 context_modules_api create complex params
+      5 batch_update_context_modules content item sync
+      5 calendar broadcast notifications
+      5 assignments#show download reupload form
+      5 appointment group groups without ORDER BY
+      5 attachment blueprint course restrictions
+      5 login/canvas custom brand_config
+      5 quiz_submissions backup preview or leaving
+      5 rubric_assessments#create use_for_grading score recalculation
+      5 add_item discussion stream items
+      5 assignments#show not visible flash redirect
+      5 learning_object_dates update assignment complex
+      5 context_modules#reorder_items with course_paces
+      5 item_redirect progression evaluation
+      5 session state
+      5 lti_registrations_next context controls
+      5 crosslist with enrollments/assignments/associations
+      4 migration_selection external tools
+      4 user_lists v1 parser
+      4 assignment destroy cascading submissions or linked items
+      4 assignment_group update closed grading period check
+      4 gradebooks#show with exported CSV attachment
+      4 TimetableEventBuilder delayed job
+      4 module_item student checkpoint due_at override
+      4 unsupported alignment content_type
+      4 assignments#show filter_speed_grader_by_student_group
+      4 submissions#show missing submission row
+      4 MFA login
+      4 dashboard_sidebar peer review sub assignments
+      4 anonymous_submissions#show without ?preview
+      4 item_redirect progression update
+      4 all_dates for observer with observed students
+      4 discussion_topic lock_info with assignment overrides
+      4 group_weighting_scheme recompute student scores
+      4 account_notification html sanitization
+      4 MessageableUser::Calculator
+      4 graphql: GetDiscussionQuery student lock override
+      4 activity_stream submission item
+      4 submissions/previews#show flash notice
+      4 course_json grading_periods with a grading period group
+      4 discussion_topic#update message sanitize
+      4 group create with invitees
+      4 assignment_overrides batch_update write
+      4 speed_grader.json originality reports
+      4 submissions_api#update unpublished assignment visibility
+      4 microfrontend release tag override
+      4 wiki_pages#show non-existent page redirect
+      4 users#teacher_activity HTML report
+      4 assignments#toggle_mute active_record as_json and notifications
+      4 rubric clone on read-only/cross-context update
+      4 logout_service Rails.cache callback store
+      4 deleted user api_show
+      3 assignments#edit complex assignment settings
+      3 assignments#edit deleted group_category with submissions
+      3 assignments#show plagiarism or annotation or asset_processor
+      3 Account.site_admin creation
+      3 assignment description HTML sanitization
+      3 users#merge_into UserMerge
+      3 submissions_api#update_anonymous grading/complex write
+      3 membership destroy triggers SubmissionLifecycleManager
+      3 assignments#show_moderate unauthorized HTML
+      3 speed_grader.json multiple_grading_periods
+      3 quizzes#show student module item
+      3 speed_grader multiple_grading_periods
+      3 SNS push notification endpoint creation
+      3 courses#show differentiation tag converter
+      3 submission media_comment
+      3 admins#destroy role not in policy facts
+      3 conference recording_ready plugin JWT
+      3 points-based scheme data
+      3 no site admin
+      3 discussion_topic lock_info with ungraded overrides
+      3 context_modules#index unauthorized
+      3 UserList email invite and notifications
+      3 report_avatar_image session mutation
+      3 mark_item_read progression write
+      3 announcements#index tab disabled
+      3 pandata_events_token credential signing
+      3 uncrosslist with enrollments/assignments/associations
+      3 web_conference serializer
+      3 quizzes#edit return_to
+      3 groups#users admin/pseudonym context differs from course
+      3 quizzes_api update unparseable datetime
+      3 non-numeric as_user_id
+      3 assignments#new quiz_lti
+      3 discussion_topics#edit conditional release assignment
+      3 non-numeric student_id (e.g. sis_user_id)
+      3 crosslist_check allowed=true (full Course/Account as_json)
+      3 discussion_topics#show section/override visibility
+      3 courses_for_user unported include
+      3 CourseProgress missing progression evaluation
+      3 dashboard_sidebar discussion checkpoints
+      3 courses#destroy conclude with enrollments
+      3 batch_update sis or cross-shard course_id
+      3 assignment_json all_dates with sub_assignments
+      3 add_item url normalization or validation
+      3 legacy rubric outcome long_description sanitize
+      3 brand account below the root
+      3 dashboard announcements
+      3 limited access for students
+      3 discussion_topic#find_or_create_summary LLM call
+      3 concluded or date-restricted course roster
+      3 courses_api non-numeric by_subaccounts
+      3 courses#show wiki complex body/flags
+      3 todo_items educator_dashboard grading_counts
+      3 not authorized
+      3 add_item module_links_default_new_tab preference
+      3 user_outcome_results admin account chain
+      3 courses#show modules selective release
+      3 quizzes#show module overrides
+      3 group appointment reservation
+      3 discussion_topic#create announcement broadcasts
+      3 quiz question html user_content rewrite
+      3 calendars#show groups
+      3 CanvasSanitize outcome group description
+      3 root account locale
+      3 quiz answer html user_content rewrite
+      3 conditional_release stats_students_per_range
+      3 learning_object_dates update page mastery paths noop
+      3 user_preference_values
+      2 restore_version creates new version row
+      2 create test student
+      2 ungraded_discussion_overrides non-empty
+      2 peer_reviews#allocate assignment locked date formatting
+      2 external_content#success html view
+      2 term enrollment date overrides
+      2 assignment create non-simple submission_types
+      2 _method override
+      2 group activity_stream non-empty stream_item_json
+      2 complex rrule parameter
+      2 sis or special id lookup
+      2 courses#destroy delete with enrollments
+      2 context#roster_user_services group HTML view
+      2 uncrosslist restoring deleted course (Auditors::Course)
+      2 file_preview rendered template
+      2 CanvasSanitize + api_user_content in preview_html
+      2 create_file limited access for students
+      2 User#remove_from_root_account full cascade
+      2 graphql: Selective_Release_GetStudentsQuery section-limited
+      2 submissions/show_preview HTML template
+      2 graphql: section-limited course users
+      2 grading period routing 404
+      2 assignments#show teacher can_submit
+      2 todo_items bookmark pagination page
+      2 quizzes#show file_upload_question
+      2 submissions index grouped representatives
+      2 gradebooks#show unauthorized HTML
+      2 gradebook_history_api#submissions versioned submission_attempt_json
+      2 todo_items multi-page bookmark
+      2 observer assignment overrides in calendar
+      2 unsupported yaml object
+      2 group update with members or sis stickiness
+      2 rubric_assessment_json style=full with rubric_association
+      2 OverrideConverterService
+      2 assignment create grading_standard
+      2 calendar_events#show HTML
+      2 courses#enrollment_invitation accept/reject
+      2 graphql: GetStudentEntriesDiscussionQuery student unlock override
+      2 session enrollment_uuid
+      2 pagination_override_key_list
+      2 logout_confirm HTML page
+      2 non-HTML format on login/canvas
+      2 grading periods
+      2 admins#create role not in policy facts
+      2 courses#index invited or k5/horizon enrollment
+      2 LiveAssessments::Assessment outcome align
+      2 outstanding_quiz_submissions grade_by_ids write
+      2 deleted course with a token
+      2 speed_grader.json group grading
+      2 speed_grader.json proxy_submitter
+      2 dashboard invitations or conferences
+      2 courses#unconclude_user callbacks
+      2 non-admin course roster counts
+      2 wiki_pages#show missing wiki
+      2 quizzes#take POST retake submission
+      2 discussion_topic#update group params
+      2 context_module_action contributed
+      2 assignment create broadcast notifications
+      2 mark_topic_read context_module_action
+      2 login unknown authentication_provider 404
+      2 external_tool estimated_duration or message_settings
+      2 external_tool update XML/URL/estimated_duration
+      2 observees destroy linked enrollments
+      2 quizzes2_build_assignment synchronous flow
+      2 anonymous request
+      2 create_success preview_url (canvadoc)
+      2 graphql: entries read state not exactly one id
+      2 graphql: unauthenticated non-json accept
+      2 oauth2 confirm commons special message
+      2 quizzes#edit query override params
+      2 file destroy with replace=true (user context)
+      2 course nav_menu_links
+      2 graphql: moderated submission comments
+      2 courses#settings self_enrollment
+      2 discussion_topic#update clear stream items
+      2 temporary enrollment destroy
+      2 submission_json provisional_grades
+      2 sis_user_id in outcome_results user_ids
+      2 discussion_topic#create message sanitize
+      2 graphql: gradebook assignments with grading periods
+      2 graphql: gradebook student with grading periods
+      2 discussion_topic#view mobile brand overrides
+      2 discussion_topic#create active broadcasts/streams
+      2 item_redirect html/external content type
+      2 context_module_action must_view
+      2 quizzes#take POST module item
+      2 quizzes#take module item
+      2 turnitin_outcomes_placement sourcedid + processor
+      2 eportfolio HTML page (user_index + rce_js_env)
+      2 submission_comments#destroy web json response
+      2 assignment_group destroy cascading active assignments
+      2 quiz locked_for module check
+      2 quizzes_api index jsonapi
+      2 quizzes#index new quizzes present
+      2 quiz_submissions create module lock check
+      2 assignment_groups_api show grading_period_id
+      2 submission_comments#update draft/notification callbacks
+      2 users#update name without sortable_name
+      2 duplicate account_report with attachment
+      2 show_settings password_policy
+      2 courses_api non-numeric by_teachers
+      2 calendars#show extra include_contexts
+      2 remove_account_user format dispatch
+      2 oauth2 oob HTML page
+      2 ai_experiences unauthorized html
+      2 account context_code in planner
+      2 submissions#update web comment params
+      2 user_profile k5 account
+      2 public horizon modules index
+      2 dashboard_stream_items special topic visibility
+      2 discussion_topics#edit group HTML
+      2 course nicknames
+      2 file destroy with replace=true
+      2 mark_as_done progression write
+      2 mark_as_not_done progression write
+      2 lti_apps master course restrictions
+      2 assignment update grading_standard or group_category
+      2 quiz_submission_events nil started_at
+      2 assignments_api order_by
+      1 courses#settings custom course roles
+      1 course time zone
+      1 discussion_entry#update attachment or plaintext
+      1 ims/authorize reg_key cache lookup
+      1 courses#index visible groups table
+      1 section restricted course roster
+      1 courses#show public license banner
+      1 offer with invited enrollments notification
+      1 attachment access via location
+      1 files api_show view=true
+      1 discussion_topic#insight PromptPresenter
+      1 estimated_duration_attributes
+      1 empty string integration_data
+      1 layout param
+      1 lti html show complex param
+      1 graphql: GetTotalRecipients differentiation tag
+      1 course_subject_tabs
+      1 canvas for elementary tabs
+      1 course tabs with hidden external tool
+      1 plagiarism assignment overrides
+      1 role not found (BadRequest)
+      1 child_event_data create
+      1 enroll_user with notify=true
+      1 assignment due_at update via calendar
+      1 unsupported yaml value in timetable_data
+      1 root account setting
+      1 accounts#settings encrypted_slack_key
+      1 effective_due_dates with assignment overrides
+      1 assignments HTML 404 error page
+      1 quiz_submissions create lockdown browser
+      1 assignment_groups#create web active_model as_json
+      1 assignment create account SIS/name/due_date setting
+      1 assignment update grading_type
+      1 quiz_submissions create retry attempt
+      1 assignments#edit default_assignment_tool
+      1 quiz_submissions create preview
+      1 assignment create non-UTC course time zone
+      1 assignments#edit custom grading standard
+      1 dashboard_sidebar overridden assignment
+      1 accounts#settings provisioned services
+      1 accounts#settings external_integration_keys
+      1 conversations#unread_count (owned by chrome)
+      1 visible account calendars
+      1 quizzes#edit over detail limit
+      1 quizzes#edit complex question type
+      1 graphql: AcceptEnrollmentInvitation student score recompute
+      1 remember_me SessionPersistenceToken
+      1 enroll_user with assignments/observers/conferences/favorites/scores
+      1 add_item external tool
+      1 grades observer enrollments
+      1 graphql: gradebook unpublished moderated submission
+      1 graphql: gradebook student moderated submission
+      1 convert_tag_overrides checkpointed discussion
+      1 javascript_csp
+      1 conditional_release stats_student_details
+      1 course csp_settings with external tools
+      1 csp_settings with external tools
+      1 assignments#assign_peer_reviews creates assessment requests and reminders
+      1 delete_peer_review json active_model serialization
+      1 rubric criterion HTML format_message
+      1 gradebook_history_api#days non-empty assignment_json
+      1 gradebook_history_api#day_details non-empty assignment_json
+      1 quiz_report abort destroys csv attachment
+      1 duplicate wiki page with assignment
+      1 api_user_content file_association_access
+      1 users#invite_users user creation
+      1 LTI developer key
+      1 update_course_activity on ping
+      1 mcc_specific_error_message check
+      1 users invalid page
+      1 Course#reset_content cloning and enrollment migration
+      1 course update invalidate enrollment states
+      1 courses#user non-numeric user id
+      1 quiz complete lockdown browser check
+      1 courses_for_user non-numeric root_account_id
+      1 course_json tabs
+      1 course_json global_id
+      1 update_settings complex param
+      1 quiz_submissions complete full callbacks
+      1 quizzes_api create jsonapi
+      1 quizzes_api update html description
+      1 quizzes_api update publish with questions
+      1 update_api account[services]
+      1 eportfolio HTML form
+      1 session eportfolio_ids
+      1 ContentZipper delayed job
+      1 submission_json serializer
+      1 unmapped IANA time zone
+      1 masquerade deleted target
+      1 submissions#resubmit_to_turnitin external turnitin job
+      1 initiate_session_from_token
+      1 groups/index HTML view
+      1 assignments#show unauthorized HTML
+      1 group update cannot change public to private
+      1 group_json tabs
+      1 group sis_source_id uniqueness error format
+      1 bulk diff tag create with active assignment_overrides
+      1 tool_proxy navigation cache invalidation
+      1 calendars#show web conference plugin
+      1 non-hash entry in column_data
+      1 login/canvas non-en locale
+      1 assignments#edit unauthorized HTML
+      1 ai_experiences feature disabled html 404
+      1 courses#show claim created course
+      1 activity_stream submission asset_type filter
+      1 user_json uuid
+      1 immersive_reader_wiki_pages
+      1 dashboard_stream_items conversation
+      1 observees create linked enrollments
+      1 prior_users not authorized
+      1 discussion_entry#update html sanitize or mentions
+      1 discussion_topic non-rfc3339 date
+      1 discussion_topic#update attachment associations
+      1 non-UTC user time zone
+      1 discussion_topic#update active content stream
+      1 discussion_topic#destroy with attachment
+      1 graphql: entry participant report
+      1 mark_all_read context_module_action
+      1 CanvasSanitize outcome description
+      1 wiki_pages#show non-canonical fallback
+      1 unrecognized account_notification datetime
+      1 require_registered_user non-registered
+      1 group_category validation error (account self_signup)
+      1 group_category update with sis_group_category_id
+      1 dashboard_sidebar unauthorized HTML
+      1 group_category update restricted self_signup heterogeneity check
+      1 assign_unassigned_members sync distribution notifications
+      1 quizzes#new with due_at or assignment_group_id
+      1 user_profile non-default locale
+      1 user_profile include user_services
+      1 dates_hash_visible_to with group/noop overrides
+      1 module_redirect empty module flash
+      1 external_url redirect progression write
+      1 assignments#syllabus html view
+      1 non-numeric student_id
+      1 module_item show DA visibility check
+      1 horizon show context_module_action read
+      1 replace existing grading rubric_association
+      1 legacy rubrics#index cross-context rubric
+      1 quizzes#edit question bank group
+      1 quizzes_api create html description
+      1 for_students grading_period_id
+      1 mark_submission_item_read invalid item
+      1 non-ASCII course name ICU sort
+      1 submissions_api#update peer/group comment policy
+      1 non-ASCII planner course sort
+      1 discussion_topics#edit mobile_embed
+      1 bulk_manage tag limit validation error
+      1 users#create_file other user
+      1 accounts#remove_user non-numeric user id
+      1 users#create missing pseudonym unique_id
+      1 accounts#settings paginated announcements
+      1 accounts#settings >10 announcements
+      1 override create duplicate set validation
+      1 override create duplicate adhoc student validation
+      1 override update duplicate adhoc student validation
+      1 account users include_deleted_users
+      1 account users search_term length validation
+      1 override update graded submissions score recomputation
+      1 users#update session state
+      1 override update module progression relock
+      1 site_admin read_messages on admin_tools
+      1 public horizon modules show
+      1 content_details attachment usage_rights
+      1 attachment locked by module prerequisites
+      1 content_details wiki_page locked_for non-admin
+      1 notify_of_update broadcast
+      1 process_incoming_html_content rewrite
+      1 context_module_action read
+      1 unported attachment context_type
+      1 quizzes#take quiz not available
+      1 quizzes#edit unauthorized HTML
+      1 confirm_action not authorized
+      1 quiz_submissions backup anonymous
+      1 gradebooks#grade_summary discussion checkpoints
+      1 assignments#syllabus immersive reader
+      1 graphql: assignment has active lti asset processors
+      1 graphql: submission has active lti asset processors
+      1 lti_apps index multi-page bookmarked Link
+      1 lti_apps index bookmarked pagination page
+      1 groups HTML unauthorized
+      1 lti_apps multi-page bookmarked Link
+      1 lti_apps bookmarked pagination page
+      1 blueprint course roster
+      1 restrict_quantitative_data on
+      1 graphql: discussion message user_content
+      1 conferences#for_user bookmarked Link header
+      1 bookmarked pagination on conferences#for_user
+      1 formatted_answer non-standard numerical format
+      1 quiz answer lockdown browser check
+      1 available_reports html partials
+      1 global announcements to render
+      1 lti custom variable expansion
+      1 safe files verifier
+      1 submission_comment media_comment
+      1 users#media_download Kaltura client
+      1 submissions_clear_unread site-admin error capture
+      1 submission_summary grouped representatives
+      1 submission_json webhook_info
+      1 graphql: GetDiscussionQuery student assignment overrides
+      1 appointment_group users normalize_recipients with context_code
+      1 appointment_group context update
+      1 submissions#create_file limited_access_for_students
