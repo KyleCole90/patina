@@ -1005,16 +1005,16 @@ pub(crate) async fn update(
     }
 
     // Complex features stay on Rails
-    if topic.assignment_id.is_some()
-        || call.params.has("assignment")
-        || topic.attachment_id.is_some()
-        || call.params.has("attachment")
-        || call.params.has("remove_attachment")
-        || topic.group_category_id.is_some()
-        || topic.root_topic_id.is_some()
-        || call.params.has("group_category_id")
-    {
-        return Err(Fallback("discussion_topic#update complex params"));
+    if topic.assignment_id.is_some() || call.params.has("assignment") {
+        return Err(Fallback("discussion_topic#update assignment params"));
+    }
+    // `apply_attachment_parameters` only acts on these params; an existing
+    // attachment is otherwise left alone (see the publish sync check below).
+    if call.params.has("attachment") || call.params.has("remove_attachment") {
+        return Err(Fallback("discussion_topic#update attachment params"));
+    }
+    if topic.group_category_id.is_some() || topic.root_topic_id.is_some() || call.params.has("group_category_id") {
+        return Err(Fallback("discussion_topic#update group params"));
     }
     if !can_update {
         return Ok(unauthorized(&call));
@@ -1468,6 +1468,12 @@ pub(crate) async fn update(
         return Ok(call
             .enc
             .render(StatusCode::BAD_REQUEST, json!({ "errors": model_errors })));
+    }
+
+    // `sync_attachment_with_publish_state` rewrites the attachment's `locked`
+    // when `workflow_state` or `locked` changes.
+    if topic.attachment_id.is_some() && (new_ws != topic.workflow_state || new_locked != topic.locked) {
+        return Err(Fallback("discussion_topic#update attachment publish sync"));
     }
 
     // Check broadcast & stream triggers before writing!
