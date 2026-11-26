@@ -2165,15 +2165,18 @@ pub async fn insert_submission_comment(
     author_name: Option<&str>,
     comment: &str,
     hidden: bool,
+    anonymous: bool,
     now: NaiveDateTime,
 ) -> Result<i64, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // `infer_details`: `anonymous` from the assignment's anonymous peer
+    // reviews, `cached_attachments` as the YAML of no attachments.
     let (id,): (i64,) = sqlx::query_as(
         "INSERT INTO public.submission_comments ( \
            submission_id, context_id, context_type, root_account_id, \
            author_id, author_name, comment, hidden, draft, \
-           created_at, updated_at \
-         ) VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, false, $8, $8) \
+           created_at, updated_at, anonymous, cached_attachments \
+         ) VALUES ($1, $2, 'Course', $3, $4, $5, $6, $7, false, $8, $8, $9, E'--- []\\n') \
          RETURNING id",
     )
     .bind(submission_id)
@@ -2184,6 +2187,7 @@ pub async fn insert_submission_comment(
     .bind(comment)
     .bind(hidden)
     .bind(now)
+    .bind(anonymous)
     .fetch_one(&mut *tx)
     .await?;
 
@@ -2195,6 +2199,46 @@ pub async fn insert_submission_comment(
 
     tx.commit().await?;
     Ok(id)
+}
+
+/// `submission_comments.attempt`, which `Submission#add_comment` copies from
+/// a submitted submission.
+pub async fn set_submission_comment_attempt(
+    pool: &PgPool,
+    comment_id: i64,
+    attempt: Option<i32>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.submission_comments SET attempt = $2 WHERE id = $1")
+        .bind(comment_id)
+        .bind(attempt)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `submission[draft_comment]`: the comment stays a draft.
+pub async fn set_submission_comment_draft(pool: &PgPool, comment_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE public.submission_comments SET draft = true WHERE id = $1")
+        .bind(comment_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// `SubmissionComment#update_submission` (after_commit, skipped for hidden
+/// or provisional comments): recount published, visible, final comments.
+pub async fn refresh_submission_comments_count(pool: &PgPool, submission_id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.submissions SET submission_comments_count = ( \
+           SELECT COUNT(*) FROM public.submission_comments \
+           WHERE submission_id = $1 AND draft = false AND hidden = false \
+             AND provisional_grade_id IS NULL) \
+         WHERE id = $1",
+    )
+    .bind(submission_id)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Update `submissions.sticker` and `updated_at`.
