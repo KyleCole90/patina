@@ -1063,7 +1063,7 @@ async fn course_show_page(req: Req, raw_id: String) -> Result<Response, Fallback
                     (vec![], vec![], vec![], vec![], vec![], vec![], false)
                 };
             let abs_ctx_url = format!("/courses/{cid}");
-            let csrf_token = if req.ctx.csrf.checked {
+            let csrf_token = if req.ctx.csrf.protect {
                 let mut pad = [0u8; canvas_core::csrf::TOKEN_LEN];
                 getrandom::fill(&mut pad).expect("OS randomness");
                 Some(canvas_core::csrf::mask(&req.ctx.csrf.token, pad))

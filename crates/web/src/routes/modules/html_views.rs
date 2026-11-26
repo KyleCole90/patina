@@ -1419,7 +1419,7 @@ async fn index_page(
         let html = render_classic_content_next(&ClassicContentArgs {
             fc: &fc,
             origin: &base_url,
-            include_csrf: !req.ctx.app.test_mode,
+            include_csrf: req.ctx.csrf.protect,
             modules_all: &modules,
             modules_to_show: &modules_to_show,
             items_by_mod: &items_by_mod,

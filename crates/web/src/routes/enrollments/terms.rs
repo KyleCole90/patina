@@ -1107,7 +1107,7 @@ pub async fn web_index_html(req: Req, raw_account: String) -> Result<Response, F
     let account_name = ctx.account.name.clone().unwrap_or_default();
     let read_sis = ctx.can("read_sis");
     let manage_sis = ctx.can("manage_sis");
-    let csrf = if req.ctx.csrf.checked {
+    let csrf = if req.ctx.csrf.protect {
         masked_csrf(&req.ctx.csrf.token)
     } else {
         String::new()

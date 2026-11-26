@@ -1239,7 +1239,7 @@ pub async fn web_show_html(req: Req, raw_course: String, raw_id: String) -> Resu
     ));
 
     // Build main content (`app/views/sections/show.html.erb`)
-    let csrf_input = if req.ctx.csrf.checked {
+    let csrf_input = if req.ctx.csrf.protect {
         format!(
             "<input type=\"hidden\" name=\"authenticity_token\" value=\"{}\" autocomplete=\"off\" />",
             html_escape(&masked_csrf(&req.ctx.csrf.token))

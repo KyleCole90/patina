@@ -924,7 +924,7 @@ async fn preview_show_action(
                 use_discussion_toggle_link,
                 hide_student_names => hide_student_name,
                 delete_png_url,
-                include_authenticity_token => !req.ctx.app.test_mode,
+                include_authenticity_token => req.ctx.csrf.protect,
                 authenticity_token,
                 show_entire_discussion_url,
                 submission_url,
