@@ -473,16 +473,12 @@ async fn show_settings_action(call: Call, raw_account: String, lang: Option<Stri
     }
 
     let site_admin_id = perm.facts.site_admin.0;
-    let password_complexity = if account.id != site_admin_id {
-        let root_id = account.resolved_root_account_id();
-        perm.feature_enabled_account(root_id, "password_complexity")
+    let password_complexity = if account.is_root() && account.id != site_admin_id {
+        perm.feature_enabled_account(account.id, "password_complexity")
             .await?
     } else {
         false
     };
-    if password_complexity {
-        return Err(Fallback("show_settings password_policy"));
-    }
 
     const PUBLIC_ATTRS: &[&str] = &[
         "microsoft_sync_enabled",
@@ -508,6 +504,21 @@ async fn show_settings_action(call: Call, raw_account: String, lang: Option<Stri
                 out.insert(key.into(), yaml_to_json(val)?);
             }
         }
+    }
+    if password_complexity {
+        let mut policy = Map::new();
+        policy.insert("minimum_character_length".into(), json!("8"));
+        policy.insert("maximum_login_attempts".into(), json!("10"));
+        if let Some(Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries)) =
+            parsed.get("password_policy")
+        {
+            for (k, v) in entries {
+                if let Yaml::Str(ks) | Yaml::Symbol(ks) = k {
+                    policy.insert(ks.clone(), yaml_to_json(v)?);
+                }
+            }
+        }
+        out.insert("password_policy".into(), Value::Object(policy));
     }
 
     Ok(call.json(Value::Object(out)))
@@ -885,19 +896,13 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
             return Err(Fallback("update_api parent_account_id reparenting"));
         }
         if let Some(Param::Hash(sm)) = m.get("settings") {
-            if sm.contains_key("password_policy")
-                || sm.contains_key("enable_as_k5_account")
-                || sm.contains_key("use_classic_font_in_k5")
-                || sm.contains_key("horizon_account")
-                || sm.contains_key("default_dashboard_view")
-                || sm.contains_key("force_default_dashboard_view")
-                || sm.contains_key("microsoft_sync_enabled")
-                || sm.contains_key("microsoft_sync_tenant")
-                || sm.contains_key("microsoft_sync_login_attribute")
-                || sm.contains_key("microsoft_sync_login_attribute_suffix")
-                || sm.contains_key("microsoft_sync_remote_attribute")
-            {
-                return Err(Fallback("update_api specialized settings service"));
+            if sm.contains_key("horizon_account") {
+                return Err(Fallback("update_api horizon_account delayed jobs"));
+            }
+            if sm.get("force_default_dashboard_view").is_some_and(|v| {
+                param_to_bool(Some(v)).unwrap_or(true)
+            }) {
+                return Err(Fallback("update_api force_default_dashboard_view"));
             }
         }
     }
@@ -911,18 +916,12 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         account
             .stuck_sis_fields
             .as_deref()
-            .and_then(|s| yaml::decode(s).ok())
-            .and_then(|v| {
-                v.as_array().map(|arr| {
-                    arr.iter()
-                        .filter_map(|x| match x {
-                            Yaml::Str(s) | Yaml::Symbol(s) => Some(s.clone()),
-                            _ => None,
-                        })
-                        .collect()
-                })
-            })
-            .unwrap_or_default()
+            .unwrap_or("")
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect()
     } else {
         vec![]
     };
@@ -948,8 +947,34 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
     let mut new_template_id = account.course_template_id;
     let mut settings_entries = parse_settings_entries(account.settings.as_deref())?;
     let mut settings_changed = false;
+    let mut k5_changed: Option<(bool, bool)> = None;
 
     if let Some(m) = account_map {
+        // 0. `set_default_dashboard_view` (runs before `account_settings`)
+        if let Some(Param::Hash(sm)) = m.get("settings") {
+            if let Some(ddv_param) = sm.get("default_dashboard_view") {
+                let new_view = param_to_opt_str(ddv_param);
+                let cur_view = find_setting(&settings_entries, "default_dashboard_view")
+                    .and_then(Yaml::as_str)
+                    .map(str::to_string);
+                if new_view != cur_view {
+                    if !can_manage_settings {
+                        return Ok(unauthorized(&call));
+                    }
+                    if let Some(v) = new_view.as_deref() {
+                        if matches!(v, "activity" | "cards" | "planner") {
+                            set_setting(
+                                &mut settings_entries,
+                                "default_dashboard_view",
+                                Yaml::Str(v.to_string()),
+                            );
+                            settings_changed = true;
+                        }
+                    }
+                }
+            }
+        }
+
         // 1. `sis_account_id`
         if let Some(sis_param) = m.get("sis_account_id") {
             if can_manage_sis && !account.is_root() {
@@ -1035,7 +1060,14 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         // 3. `account_settings` (`name`, `default_time_zone`, `settings`)
         let has_name = m.contains_key("name") && !is_stuck("name");
         let has_tz = m.contains_key("default_time_zone") && !is_stuck("default_time_zone");
-        let has_settings = m.contains_key("settings") && !is_stuck("settings");
+        // Check if `settings` has anything besides `default_dashboard_view` (which was deleted before slice)
+        let has_settings = match m.get("settings") {
+            Some(Param::Hash(sm)) if !is_stuck("settings") => {
+                sm.keys().any(|k| k != "default_dashboard_view")
+            }
+            Some(_) if !is_stuck("settings") => true,
+            _ => false,
+        };
         if has_name || has_tz || has_settings {
             if can_manage_settings {
                 if has_name {
@@ -1061,6 +1093,142 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
                 }
                 if let Some(Param::Hash(sm)) = m.get("settings") {
                     if !is_stuck("settings") {
+                        // `password_policy` (when root account has `password_complexity` enabled)
+                        if let Some(Param::Hash(pp_map)) = sm.get("password_policy") {
+                            let pw_enabled = account.is_root()
+                                && perm
+                                    .feature_enabled_account(account.id, "password_complexity")
+                                    .await?;
+                            if pw_enabled {
+                                const PERMITTED_PP: &[&str] = &[
+                                    "allow_login_suspension",
+                                    "minimum_character_length",
+                                    "maximum_login_attempts",
+                                    "require_number_characters",
+                                    "require_symbol_characters",
+                                    "common_passwords_attachment_id",
+                                    "common_passwords_folder_id",
+                                ];
+                                for &(key, min_v, max_v) in &[
+                                    ("minimum_character_length", 8_i64, 255_i64),
+                                    ("maximum_login_attempts", 3_i64, 20_i64),
+                                ] {
+                                    if let Some(val_p) = pp_map.get(key) {
+                                        let s = param_to_ruby_str(val_p);
+                                        if is_signed_int(&s) {
+                                            match s.parse::<i64>() {
+                                                Ok(n) => {
+                                                    if n < 0 {
+                                                        add_err(key, "Value must be positive");
+                                                    }
+                                                    if n < min_v {
+                                                        add_err(
+                                                            key,
+                                                            &format!("Must be at least {min_v} or greater"),
+                                                        );
+                                                    } else if n > max_v {
+                                                        add_err(
+                                                            key,
+                                                            &format!("Must not exceed {max_v}"),
+                                                        );
+                                                    }
+                                                }
+                                                Err(_) => {
+                                                    add_err(key, &format!("Must not exceed {max_v}"));
+                                                }
+                                            }
+                                        } else {
+                                            add_err(key, "An integer value is required");
+                                        }
+                                    }
+                                }
+                                let mut pp_entries: Vec<(Yaml, Yaml)> = Vec::new();
+                                for (k, v) in pp_map {
+                                    if !PERMITTED_PP.contains(&k.as_str()) {
+                                        continue;
+                                    }
+                                    let s = param_to_ruby_str(v);
+                                    let yv = if s.trim().is_empty() {
+                                        Yaml::Nil
+                                    } else {
+                                        Yaml::Str(s)
+                                    };
+                                    pp_entries.push((Yaml::Symbol(k.clone()), yv));
+                                }
+                                if pp_entries.is_empty() {
+                                    remove_setting(&mut settings_entries, "password_policy");
+                                } else {
+                                    set_setting(
+                                        &mut settings_entries,
+                                        "password_policy",
+                                        Yaml::Hash(pp_entries),
+                                    );
+                                }
+                                settings_changed = true;
+                            }
+                        }
+
+                        // `K5::EnablementService` (`enable_as_k5_account`, `use_classic_font_in_k5`)
+                        let k5_val_param = sm.get("enable_as_k5_account").and_then(|p| match p {
+                            Param::Hash(h) => h.get("value"),
+                            _ => None,
+                        });
+                        let font_val_param = sm.get("use_classic_font_in_k5").and_then(|p| match p {
+                            Param::Hash(h) => h.get("value"),
+                            _ => None,
+                        });
+                        if k5_val_param.is_some() || font_val_param.is_some() {
+                            let chain = adb::account_chain(pool, account.id).await?;
+                            let chain_settings: Vec<Vec<(Yaml, Yaml)>> = chain
+                                .iter()
+                                .map(|a| parse_settings_entries(a.settings.as_deref()))
+                                .collect::<Result<Vec<_>, _>>()?;
+                            let cur_k5 = resolve_inherited_bool(&chain_settings, "enable_as_k5_account", false);
+                            let cur_font = resolve_inherited_bool(&chain_settings, "use_classic_font_in_k5", false);
+                            // Match Ruby `param || current`: JSON `false` falls through to `current`, `"false"` is truthy and parses to false
+                            let enable_k5 = match k5_val_param {
+                                Some(Param::Null | Param::Bool(false)) | None => cur_k5,
+                                Some(other) => param_to_bool(Some(other))?,
+                            };
+                            let use_classic = match font_val_param {
+                                Some(Param::Null | Param::Bool(false)) | None => cur_font,
+                                Some(other) => param_to_bool(Some(other))?,
+                            };
+                            if enable_k5 != cur_k5 || use_classic != cur_font {
+                                set_setting(
+                                    &mut settings_entries,
+                                    "enable_as_k5_account",
+                                    Yaml::Hash(vec![
+                                        (Yaml::Symbol("locked".into()), Yaml::Bool(enable_k5)),
+                                        (Yaml::Symbol("value".into()), Yaml::Bool(enable_k5)),
+                                    ]),
+                                );
+                                if enable_k5 {
+                                    set_setting(
+                                        &mut settings_entries,
+                                        "use_classic_font_in_k5",
+                                        Yaml::Hash(vec![
+                                            (Yaml::Symbol("locked".into()), Yaml::Bool(true)),
+                                            (Yaml::Symbol("value".into()), Yaml::Bool(use_classic)),
+                                        ]),
+                                    );
+                                } else {
+                                    remove_setting(&mut settings_entries, "use_classic_font_in_k5");
+                                }
+                                if account.is_root() {
+                                    update_id_set_setting(&mut settings_entries, "k5_accounts", account.id, enable_k5);
+                                    update_id_set_setting(
+                                        &mut settings_entries,
+                                        "k5_classic_font_accounts",
+                                        account.id,
+                                        enable_k5 && use_classic,
+                                    );
+                                }
+                                k5_changed = Some((enable_k5, use_classic));
+                                settings_changed = true;
+                            }
+                        }
+
                         // `suppress_notifications`
                         if let Some(sn) = sm.get("suppress_notifications") {
                             if !matches!(sn, Param::Null) {
@@ -1165,6 +1333,113 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
                     add_err("settings", "You are not allowed to manage account settings");
                 }
                 unauthorized_flag = true;
+            }
+        }
+
+        // 3b. `MicrosoftSync::SettingsValidator`
+        if let Some(Param::Hash(sm)) = m.get("settings") {
+            const SYNC_KEYS: &[&str] = &[
+                "microsoft_sync_enabled",
+                "microsoft_sync_tenant",
+                "microsoft_sync_login_attribute",
+                "microsoft_sync_login_attribute_suffix",
+                "microsoft_sync_remote_attribute",
+            ];
+            let mut sync_map: indexmap::IndexMap<&str, String> = indexmap::IndexMap::new();
+            let mut sync_enabled: Option<bool> = None;
+            for &k in SYNC_KEYS {
+                if let Some(v) = sm.get(k) {
+                    if k == "microsoft_sync_enabled" {
+                        sync_enabled = match v {
+                            Param::Null => None,
+                            Param::Str(s) if s.is_empty() => None,
+                            other => Some(param_to_bool(Some(other))?),
+                        };
+                        if let Some(b) = sync_enabled {
+                            sync_map.insert(k, b.to_string());
+                        }
+                    } else {
+                        sync_map.insert(k, param_to_ruby_str(v));
+                    }
+                }
+            }
+            if !sync_map.is_empty() || sm.contains_key("microsoft_sync_enabled") {
+                let ms_ff = perm
+                    .feature_enabled_account(root_id, "microsoft_group_enrollments_syncing")
+                    .await?;
+                let mut ms_valid = true;
+                if !ms_ff {
+                    add_err(
+                        "bad_request",
+                        "This account does not allow for Microsoft Teams sync to be enabled. Please enable the \"Microsoft Group enrollment syncing\" feature flag before editing any settings.",
+                    );
+                    ms_valid = false;
+                } else {
+                    let tenant = sync_map.get("microsoft_sync_tenant").map(String::as_str);
+                    let login_attr = sync_map.get("microsoft_sync_login_attribute").map(String::as_str);
+                    let suffix = sync_map.get("microsoft_sync_login_attribute_suffix").map(String::as_str);
+                    let remote_attr = sync_map.get("microsoft_sync_remote_attribute").map(String::as_str);
+                    if sync_enabled.is_none() {
+                        add_err(
+                            "bad_request",
+                            "Please specify whether to enable or disable Microsoft Teams sync.",
+                        );
+                        ms_valid = false;
+                    } else if sync_enabled == Some(true) && sync_map.len() == 1 {
+                        add_err(
+                            "bad_request",
+                            "To enable Microsoft Teams Sync, please provide a tenant, login attribute, and remote attribute.",
+                        );
+                        ms_valid = false;
+                    } else if sync_enabled == Some(true) && !is_valid_ms_tenant(tenant) {
+                        add_err(
+                            "bad_request",
+                            "Invalid Microsoft Sync tenant given. Please validate your tenant.",
+                        );
+                        ms_valid = false;
+                    } else if sync_enabled == Some(true)
+                        && !matches!(
+                            login_attr,
+                            Some("email" | "preferred_username" | "sis_user_id" | "integration_id")
+                        )
+                    {
+                        add_err(
+                            "bad_request",
+                            "Invalid Microsoft Teams Sync login attribute. Valid login attributes: email, preferred_username, sis_user_id, or integration_id",
+                        );
+                        ms_valid = false;
+                    } else if sync_enabled == Some(true)
+                        && suffix.is_some_and(|s| s.chars().count() >= 255 || s.chars().any(char::is_whitespace))
+                    {
+                        add_err(
+                            "bad_request",
+                            "Invalid Microsoft Teams Sync login attribute suffix. A suffix must be less than 255 characters and cannot have any whitespace.",
+                        );
+                        ms_valid = false;
+                    } else if sync_enabled == Some(true)
+                        && !matches!(
+                            remote_attr,
+                            Some("userPrincipalName" | "mail" | "mailNickname")
+                        )
+                    {
+                        add_err(
+                            "bad_request",
+                            "Invalid Microsoft Team Sync remote attribute. Valid remote attributes: userPrincipalName, mail, or mailNickname",
+                        );
+                        ms_valid = false;
+                    }
+                }
+                if ms_valid {
+                    if let Some(b) = sync_enabled {
+                        set_setting(&mut settings_entries, "microsoft_sync_enabled", Yaml::Bool(b));
+                    }
+                    for (k, v) in sync_map {
+                        if k != "microsoft_sync_enabled" {
+                            set_setting(&mut settings_entries, k, Yaml::Str(v));
+                        }
+                    }
+                    settings_changed = true;
+                }
             }
         }
 
@@ -1278,6 +1553,28 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         }
     }
 
+    let now = call.ctx.clock.now_naive();
+    if let Some((enable_k5, use_classic)) = k5_changed {
+        let desc_ids = adb::all_sub_accounts_recursive_ids(pool, account.id).await?;
+        if !account.is_root() {
+            if let Some(root_row) = adb::find_account(pool, root_id).await? {
+                let mut root_s = parse_settings_entries(root_row.settings.as_deref())?;
+                update_id_set_setting(&mut root_s, "k5_accounts", account.id, enable_k5);
+                update_id_set_setting(
+                    &mut root_s,
+                    "k5_classic_font_accounts",
+                    account.id,
+                    enable_k5 && use_classic,
+                );
+                unset_k5_font_in_descendants(pool, &desc_ids, &mut root_s, now).await?;
+                let enc = yaml::encode(&Yaml::Hash(root_s));
+                adb::update_account_settings(pool, root_id, &enc, now).await?;
+            }
+        } else {
+            unset_k5_font_in_descendants(pool, &desc_ids, &mut settings_entries, now).await?;
+        }
+    }
+
     let encoded_settings = if settings_changed {
         Some(yaml::encode(&Yaml::Hash(settings_entries)))
     } else {
@@ -1296,7 +1593,7 @@ async fn update_api_action(call: Call, raw_id: String, lang: Option<String>) -> 
         account.allowed_services.as_deref(),
         encoded_settings.as_deref(),
         new_template_id,
-        call.ctx.clock.now_naive(),
+        now,
     )
     .await?;
 
@@ -1610,6 +1907,111 @@ fn yaml_to_json(v: &Yaml) -> Result<Value, Fallback> {
 
 fn param_to_opt_str(p: &Param) -> Option<String> {
     p.text().map(str::to_string)
+}
+
+fn remove_setting(entries: &mut Vec<(Yaml, Yaml)>, key: &str) {
+    entries.retain(|(k, _)| !matches!(k, Yaml::Symbol(s) | Yaml::Str(s) if s == key));
+}
+
+fn param_to_ruby_str(p: &Param) -> String {
+    match p {
+        Param::Null => String::new(),
+        Param::Bool(b) => b.to_string(),
+        Param::Str(s) => s.clone(),
+        _ => p.text().unwrap_or("").to_string(),
+    }
+}
+
+fn is_valid_ms_tenant(tenant: Option<&str>) -> bool {
+    let Some(t) = tenant else {
+        return false;
+    };
+    let parts: Vec<&str> = t.split('.').collect();
+    if parts.len() < 2 {
+        return false;
+    }
+    parts.iter().all(|part| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && !part.ends_with('-')
+            && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    })
+}
+
+fn ybool_val(v: Option<&Yaml>, default: bool) -> bool {
+    match v {
+        None | Some(Yaml::Nil) => default,
+        Some(Yaml::Bool(b)) => *b,
+        Some(Yaml::Str(s)) => !matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "f" | "false" | "off" | "no" | "n"
+        ),
+        Some(Yaml::Int(n)) => *n != 0,
+        _ => true,
+    }
+}
+
+fn resolve_inherited_bool(chain_settings: &[Vec<(Yaml, Yaml)>], key: &str, default: bool) -> bool {
+    let mut cur = default;
+    let len = chain_settings.len();
+    for (rev_idx, entries) in chain_settings.iter().rev().enumerate() {
+        let is_self = rev_idx + 1 == len;
+        if let Some(Yaml::Hash(h) | Yaml::HashWithIndifferentAccess(h)) = find_setting(entries, key) {
+            let v = find_setting(h, "value").map(|val| ybool_val(Some(val), default));
+            let l = ybool_val(find_setting(h, "locked"), false);
+            if let Some(bv) = v {
+                cur = bv;
+                if is_self || l {
+                    return bv;
+                }
+            }
+        } else if let Some(raw) = find_setting(entries, key).filter(|v| !matches!(v, Yaml::Nil)) {
+            let bv = ybool_val(Some(raw), default);
+            cur = bv;
+            if is_self {
+                return bv;
+            }
+        }
+    }
+    cur
+}
+
+fn update_id_set_setting(entries: &mut Vec<(Yaml, Yaml)>, key: &str, id: i64, add: bool) {
+    let mut ids: BTreeSet<i64> = match find_setting(entries, key) {
+        Some(Yaml::Array(arr)) => arr.iter().filter_map(Yaml::as_i64).collect(),
+        _ => BTreeSet::new(),
+    };
+    if add {
+        ids.insert(id);
+    } else {
+        ids.remove(&id);
+    }
+    set_setting(entries, key, Yaml::Array(ids.into_iter().map(Yaml::Int).collect()));
+}
+
+async fn unset_k5_font_in_descendants(
+    pool: &canvas_db::PgPool,
+    desc_ids: &[i64],
+    root_settings: &mut Vec<(Yaml, Yaml)>,
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let font_ids: HashSet<i64> = match find_setting(root_settings, "k5_classic_font_accounts") {
+        Some(Yaml::Array(arr)) => arr.iter().filter_map(Yaml::as_i64).collect(),
+        _ => return Ok(()),
+    };
+    for &id in desc_ids {
+        if !font_ids.contains(&id) {
+            continue;
+        }
+        if let Some(sub) = adb::find_account(pool, id).await? {
+            let mut sub_s = parse_settings_entries(sub.settings.as_deref())?;
+            remove_setting(&mut sub_s, "use_classic_font_in_k5");
+            let enc = yaml::encode(&Yaml::Hash(sub_s));
+            adb::update_account_settings(pool, id, &enc, now).await?;
+            update_id_set_setting(root_settings, "k5_classic_font_accounts", id, false);
+        }
+    }
+    Ok(())
 }
 
 fn is_signed_int(s: &str) -> bool {
