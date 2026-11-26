@@ -37,6 +37,7 @@ pub mod graphql_wave6;
 pub mod graphql_wave7;
 pub mod groups_collab_store;
 pub mod inbox_store;
+pub mod k5_rows;
 pub mod modules_rows;
 pub mod modules_html_rows;
 pub mod nav_tabs;
