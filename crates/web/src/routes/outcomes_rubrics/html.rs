@@ -2014,18 +2014,67 @@ async fn course_user_outcome_results_page(
     if !ctx.can("manage") {
         return Err(Fallback("outcomes#user_outcome_results unauthorized"));
     }
-    if ctx.can("read_as_admin") {
-        // Admins may have account-chain links in right_side; hand off to Rails.
-        return Err(Fallback("user_outcome_results admin account chain"));
-    }
-
     let pool = req.ctx.app.db.default_pool();
-    let Some((_, name_opt, _short_opt)) =
+    let Some((_, name_opt, short_opt)) =
         writes::course_user_for_outcome_results(pool, course_id, user_id).await?
     else {
         return Err(Fallback("outcomes#user_outcome_results user not found"));
     };
     let user_name = name_opt.unwrap_or_default();
+    let user_short_name = short_opt
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&user_name);
+
+    // `app/views/outcomes/user_outcome_results.html.erb:20`:
+    // `chain = (@context.account_chain rescue [@domain_root_account]).select { |a| can_do(a, @current_user, :manage) }`
+    let managed_chain = if ctx.can("read_as_admin") {
+        let chain = canvas_db::lti_rows::account_chain(pool, ctx.course.account_id).await?;
+        if chain.is_empty() {
+            vec![]
+        } else {
+            let mut scope = canvas_policy::load::Scope::default();
+            scope.users.push(canvas_policy::ids::UserId(shell.user.id));
+            scope.accounts.push(canvas_policy::ids::AccountId(shell.site_admin));
+            scope.accounts.push(canvas_policy::ids::AccountId(shell.root.id));
+            for a in &chain {
+                scope.accounts.push(canvas_policy::ids::AccountId(a.id));
+            }
+            let facts = canvas_policy::load::load(pool, &scope).await?;
+            let fenv = FlagEnv {
+                pool,
+                registry: &req.ctx.app.flags,
+                site_admin_id: Some(shell.site_admin),
+                domain_root_account_id: Some(shell.root.id),
+                local: req.ctx.app.test_mode,
+            };
+            let mut pflags = crate::policy_flags::PolicyFlags::new(&req.ctx.app.flags);
+            let now = req.ctx.clock.now_naive();
+            let me_id = canvas_policy::ids::UserId(shell.user.id);
+            let ids: Vec<i64> = chain.iter().map(|a| a.id).collect();
+            let grants: Vec<bool> = pflags
+                .settle(&fenv, |features| {
+                    let pol = canvas_policy::Policy::new(&facts, features, now);
+                    ids.iter()
+                        .map(|&aid| {
+                            facts
+                                .accounts
+                                .get(&canvas_policy::ids::AccountId(aid))
+                                .is_some_and(|acc| pol.grants(acc, Some(me_id), "manage"))
+                        })
+                        .collect()
+                })
+                .await?;
+            chain
+                .into_iter()
+                .zip(grants)
+                .filter_map(|(a, ok)| ok.then_some(a))
+                .collect()
+        }
+    } else {
+        vec![]
+    };
+
     let outcomes = writes::course_associated_outcomes(pool, course_id).await?;
     let outcome_ids: Vec<i64> = outcomes.iter().map(|o| o.id).collect();
     let results = writes::user_outcome_results_for_outcomes(pool, user_id, &outcome_ids).await?;
@@ -2037,7 +2086,26 @@ async fn course_user_outcome_results_page(
         }
     }
 
-    let right_side = "<div class=\"rs-margin-bottom\">\n  </div>\n  <div class=\"show_all_artificts\">\n    <a href=\"#\" class=\"btn button-sidebar-wide\" id=\"show_all_artifacts_link\">Show All Artifacts</a>\n    <a href=\"#\" class=\"btn button-sidebar-wide\" id=\"hide_unassessed_outcomes_link\">Hide Unassessed Outcomes</a>\n  </div>\n".to_string();
+    let mut right_side = String::from("<div class=\"rs-margin-bottom\">\n");
+    if !managed_chain.is_empty() {
+        let _ = writeln!(
+            right_side,
+            "    See {}&#39;s results for:\n    <ul>",
+            escape_html(user_short_name)
+        );
+        for acc in &managed_chain {
+            let _ = writeln!(
+                right_side,
+                "      <li><a href=\"/accounts/{}/outcomes/users/{user_id}\">{}</a></li>",
+                acc.id,
+                escape_html(&acc.name)
+            );
+        }
+        right_side.push_str("    </ul>\n");
+    }
+    right_side.push_str(
+        "  </div>\n  <div class=\"show_all_artificts\">\n    <a href=\"#\" class=\"btn button-sidebar-wide\" id=\"show_all_artifacts_link\">Show All Artifacts</a>\n    <a href=\"#\" class=\"btn button-sidebar-wide\" id=\"hide_unassessed_outcomes_link\">Hide Unassessed Outcomes</a>\n  </div>\n",
+    );
 
     let mut content = String::new();
     content.push_str(
