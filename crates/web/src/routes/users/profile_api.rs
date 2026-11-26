@@ -2340,7 +2340,11 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
     let pool = call.ctx.app.db.default_pool();
     let root_id = call.ctx.domain_root_account.id;
 
-    let (ctx_root_id, allowed, can_read_sis) = match ctx_kind {
+    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
+        .await?
+        .map(|a| a.id);
+
+    let (ctx_root_id, allowed, can_read_sis, has_sa_pseudonym) = match ctx_kind {
         UserListContext::Course(raw) => {
             let cid = parse_local_id(raw.trim_end_matches(".json"))?;
             let Some((acct_id, c_root_id)) = db::course_root_account_id(pool, cid).await? else {
@@ -2353,7 +2357,7 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
                 ..GroupScope::default()
             };
             let mut perm = Perm::load(&call, &scope).await?;
-            let (ok, sis) = perm
+            let (ok, sis, sa_ps) = perm
                 .ask(|p| {
                     let c = &p.facts.courses[&CourseId(cid)];
                     let r = p.account(AccountId(c_root_id));
@@ -2362,10 +2366,14 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
                         .any(|right| p.grants(c, Some(UserId(me)), right));
                     let sis = p.grants(c, Some(UserId(me)), "read_sis")
                         || p.grants(r, Some(UserId(me)), "manage_sis");
-                    (ok, sis)
+                    let sa_ps = site_admin_id.is_some_and(|sa| {
+                        p.pseudonyms_of(UserId(me))
+                            .any(|ps| ps.active && ps.account == AccountId(sa))
+                    });
+                    (ok, sis, sa_ps)
                 })
                 .await?;
-            (c_root_id, ok, sis)
+            (c_root_id, ok, sis, sa_ps)
         }
         UserListContext::Account(raw) => {
             let aid = match raw.trim_end_matches(".json") {
@@ -2375,24 +2383,28 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
             let Some(acc) = canvas_db::accounts::find(pool, aid).await? else {
                 return Ok(call.error(ApiError::NotFound));
             };
-            let a_root_id = acc.root_account_id.unwrap_or(acc.id);
+            let a_root_id = acc.root_account_id.filter(|&id| id > 0).unwrap_or(acc.id);
             let scope = GroupScope {
                 users: vec![UserId(me)],
                 accounts: vec![AccountId(aid), AccountId(a_root_id), AccountId(root_id)],
                 ..GroupScope::default()
             };
             let mut perm = Perm::load(&call, &scope).await?;
-            let (ok, sis) = perm
+            let (ok, sis, sa_ps) = perm
                 .ask(|p| {
                     let a = p.account(AccountId(aid));
                     let r = p.account(AccountId(a_root_id));
                     let ok = p.grants(a, Some(UserId(me)), "manage_account_memberships");
                     let sis = p.grants(a, Some(UserId(me)), "read_sis")
                         || p.grants(r, Some(UserId(me)), "manage_sis");
-                    (ok, sis)
+                    let sa_ps = site_admin_id.is_some_and(|sa| {
+                        p.pseudonyms_of(UserId(me))
+                            .any(|ps| ps.active && ps.account == AccountId(sa))
+                    });
+                    (ok, sis, sa_ps)
                 })
                 .await?;
-            (a_root_id, ok, sis)
+            (a_root_id, ok, sis, sa_ps)
         }
     };
     if !allowed {
@@ -2410,23 +2422,36 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
         return Ok(unauthorized(&call));
     }
 
-    let raw_list = call.params.get("user_list").unwrap_or("");
-    let addresses = parse_simple_user_list(raw_list)?;
+    let addresses = match call.params.value("user_list") {
+        Some(Param::List(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                let Some(s) = item.text() else {
+                    return Err(Fallback("user_list non-text array item"));
+                };
+                for a in parse_simple_user_list(s)? {
+                    if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&a)) {
+                        out.push(a);
+                    }
+                }
+            }
+            out
+        }
+        Some(Param::Str(s)) => parse_simple_user_list(s)?,
+        None | Some(Param::Null) => Vec::new(),
+        Some(_) => return Err(Fallback("user_list non-string/array param")),
+    };
     if search_type == "cc_path" && addresses.iter().any(|a| !a.contains('@')) {
         return Err(Fallback("user_list cc_path non-email/sms"));
     }
 
+    // `UserListV2#all_account_ids`: `[root_account.id] + trusted_account_ids`,
+    // where `Account#trusted_account_ids` is `[site_admin.id]` (unless root is site_admin),
+    // kept only when `@current_user` has an active pseudonym in `site_admin`.
     let mut account_ids = vec![ctx_root_id];
-    let trusted = db::account_trusted_ids(pool, ctx_root_id).await?;
-    let site_admin_id = canvas_db::accounts::special(pool, "site_admin")
-        .await?
-        .map(|a| a.id);
-    for tid in trusted {
-        if Some(tid) == site_admin_id {
-            continue;
-        }
-        if !account_ids.contains(&tid) {
-            account_ids.push(tid);
+    if let Some(sa_id) = site_admin_id {
+        if sa_id != ctx_root_id && has_sa_pseudonym {
+            account_ids.push(sa_id);
         }
     }
 
@@ -2477,9 +2502,18 @@ async fn user_lists_create_action(call: Call, ctx_kind: UserListContext) -> Outc
         if !grouped.contains_key(&key) {
             let mut m = Map::new();
             m.insert("address".into(), json!(addr));
-            if search_type == "cc_path" {
-                m.insert("type".into(), json!("email"));
-            }
+            let addr_type = if addr.chars().filter(|c| c.is_ascii_digit()).count() == 10
+                && addr
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || (!c.is_ascii_alphanumeric() && c != '_'))
+            {
+                "sms"
+            } else if addr.contains('@') {
+                "email"
+            } else {
+                "pseudonym"
+            };
+            m.insert("type".into(), json!(addr_type));
             missing.push(Value::Object(m));
         }
     }
