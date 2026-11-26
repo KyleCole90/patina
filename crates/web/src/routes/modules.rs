@@ -7,6 +7,7 @@
 
 mod add_item;
 mod api_items;
+mod api_items_writes;
 mod api_modules;
 mod api_modules_writes;
 mod assignment_info;
@@ -214,7 +215,11 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/api/v1/courses/{course_id}/modules/{module_id}/items/{id}/done",
-            ported(put(api_items::mark_as_done).delete(api_items::mark_as_not_done)),
+            ported(
+                put(api_items::mark_as_done)
+                    .delete(api_items::mark_as_not_done)
+                    .post(api_items::done_method_override),
+            ),
         )
         .route(
             "/api/v1/courses/{course_id}/modules/{module_id}/items/{id}/mark_read",

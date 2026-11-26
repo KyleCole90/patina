@@ -1,0 +1,1151 @@
+//! `ContextModuleItemsApiController#create` and `#update`:
+//! - `POST /api/v1/courses/:course_id/modules/:module_id/items`
+//! - `PUT  /api/v1/courses/:course_id/modules/:module_id/items/:id`
+
+use std::collections::{HashMap, HashSet};
+
+use canvas_db::modules_rows::{
+    self as mdb, CompletionRequirement, ContentTagRow, CourseRow, NewModuleTag, uniq_i64,
+};
+use canvas_db::pages_store::{self as pdb, UpdateWikiPage, WikiPageRow};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{CourseId, UserId};
+use canvas_serializers::context_module::{ModuleItemArgs, ModuleNeed, ModuleRows, ModuleView};
+use chrono::NaiveDateTime;
+use serde_json::{Map, Value, json};
+
+use super::update_item::{apply_asset_rename, encode_wiki_version_yaml, plan_asset_rename};
+use super::{
+    ModPerm, Outcome, bad_request_msg, check_english, course_has_course_paces_setting, find_course,
+    map_unported, parse_id, require_user, unauthorized,
+};
+use crate::api::params::Param;
+use crate::api::{ApiError, Call, Fallback};
+
+const VALID_REQ_TYPES: &[&str] = &[
+    "must_view",
+    "must_submit",
+    "must_contribute",
+    "min_score",
+    "min_percentage",
+    "must_mark_done",
+];
+
+fn underscore(s: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = s.replace("::", "/").chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_ascii_uppercase() {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            if prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit()) {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(if *c == '-' { '_' } else { *c });
+        }
+    }
+    out
+}
+
+fn ruby_to_i(s: &str) -> i64 {
+    let t = s.trim_start();
+    let (sign, rest) = match t.strip_prefix('-') {
+        Some(r) => (-1, r),
+        None => (1, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().map(|n| n * sign).unwrap_or(0)
+}
+
+fn ruby_to_f(v: &Param) -> Result<f64, Fallback> {
+    let s = v
+        .text()
+        .ok_or(Fallback("module_items_api min_score shape"))?;
+    let s = s.trim_start();
+    let end = s
+        .char_indices()
+        .take_while(|(i, c)| {
+            c.is_ascii_digit() || *c == '.' || (*i == 0 && (*c == '-' || *c == '+'))
+        })
+        .map(|(i, c)| i + c.len_utf8())
+        .last()
+        .unwrap_or(0);
+    let head = &s[..end];
+    if head.matches('.').count() > 1 || head.ends_with('.') {
+        return Err(Fallback("module_items_api min_score format"));
+    }
+    if head.is_empty() || head == "-" || head == "+" {
+        return Ok(0.0);
+    }
+    head.parse()
+        .map_err(|_| Fallback("module_items_api min_score format"))
+}
+
+fn plain_http_url(u: &str) -> bool {
+    let rest = u
+        .strip_prefix("http://")
+        .or_else(|| u.strip_prefix("https://"));
+    let Some(rest) = rest else { return false };
+    let host_end = rest.find(['/', '?', '#', ':']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    !host.is_empty()
+        && host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && u.chars()
+            .all(|c| c.is_ascii_graphic() && !"<>\"{}|\\^`".contains(c))
+}
+
+fn value_to_bool(v: &Param) -> bool {
+    match v {
+        Param::Bool(b) => *b,
+        Param::Null => false,
+        Param::Str(s) | Param::Num(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "yes" | "y" | "true" | "t" | "on" | "1"
+        ),
+        _ => false,
+    }
+}
+
+fn ar_bool_opt(v: &Param) -> Result<Option<bool>, Fallback> {
+    match v {
+        Param::Null => Ok(None),
+        Param::Bool(b) => Ok(Some(*b)),
+        Param::Str(s) | Param::Num(s) => Ok(match s.as_str() {
+            "" => None,
+            "0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF" => Some(false),
+            _ => Some(true),
+        }),
+        _ => Err(Fallback("module_items_api non-scalar boolean")),
+    }
+}
+
+fn param_blank(v: &Param) -> bool {
+    match v {
+        Param::Null | Param::Bool(false) => true,
+        Param::Str(s) => s.trim().is_empty(),
+        Param::List(l) => l.is_empty(),
+        Param::Hash(h) => h.is_empty(),
+        _ => false,
+    }
+}
+
+#[derive(Clone, Debug)]
+enum CompReqOp {
+    None,
+    Clear,
+    Set {
+        kind: String,
+        min_score: Option<f64>,
+        min_percentage: Option<f64>,
+    },
+}
+
+fn parse_comp_req(v: Option<&Param>) -> Result<CompReqOp, Fallback> {
+    let Some(v) = v else {
+        return Ok(CompReqOp::None);
+    };
+    if param_blank(v) {
+        return Ok(CompReqOp::Clear);
+    }
+    let Param::Hash(h) = v else {
+        return Err(Fallback("module_items_api invalid completion_requirement"));
+    };
+    let kind = h.get("type").and_then(Param::text).unwrap_or("");
+    if !VALID_REQ_TYPES.contains(&kind) {
+        return Err(Fallback("module_items_api invalid completion_requirement"));
+    }
+    let min_score = if kind == "min_score" {
+        match h.get("min_score") {
+            Some(ms) if !matches!(ms, Param::Null) => Some(ruby_to_f(ms)?),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let min_percentage = if kind == "min_percentage" {
+        match h.get("min_percentage") {
+            Some(mp) if !matches!(mp, Param::Null) => Some(ruby_to_f(mp)?),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    Ok(CompReqOp::Set {
+        kind: kind.to_string(),
+        min_score,
+        min_percentage,
+    })
+}
+
+fn asset_table(ct: &str) -> Option<&'static str> {
+    match ct {
+        "Assignment" => Some("assignments"),
+        "Attachment" => Some("attachments"),
+        "WikiPage" => Some("wiki_pages"),
+        "Quizzes::Quiz" => Some("quizzes"),
+        "DiscussionTopic" => Some("discussion_topics"),
+        _ => None,
+    }
+}
+
+enum CreatePlan {
+    Err {
+        index: usize,
+        message: &'static str,
+    },
+    Insert {
+        content_type: &'static str,
+        asset_table: Option<&'static str>,
+        content_id: i64,
+        title: String,
+        url: Option<String>,
+        new_tab: Option<bool>,
+        indent: Option<i32>,
+        workflow_state: &'static str,
+        explicit_position: Option<i32>,
+        comp_req: CompReqOp,
+    },
+}
+
+pub(super) async fn create_action(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let mods = mdb::context_modules_by_ids(pool, &[module_id]).await?;
+    let Some(cm) = mods
+        .into_iter()
+        .find(|m| m.context_id == course.id && m.context_type == "Course" && !m.deleted())
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[]).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "update"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+
+    if !call.params.has("module_item") && !call.params.has("module_items") {
+        return Ok(bad_request_msg(&call, "missing module item parameter"));
+    }
+    if course_has_course_paces_setting(&course) {
+        return Err(Fallback("module_items_api create with course_paces"));
+    }
+
+    let is_bulk = call.params.has("module_items");
+    let raw_items = if is_bulk {
+        match call.params.value("module_items") {
+            Some(Param::List(list)) => {
+                let mut out = Vec::with_capacity(list.len());
+                for item in list {
+                    let Param::Hash(h) = item else {
+                        return Err(Fallback("module_items_api bulk non-hash item"));
+                    };
+                    out.push(h);
+                }
+                out
+            }
+            _ => return Err(Fallback("module_items_api module_items shape")),
+        }
+    } else {
+        match call.params.value("module_item") {
+            Some(Param::Hash(h)) => vec![h],
+            _ => return Err(Fallback("module_items_api module_item shape")),
+        }
+    };
+
+    let has_overrides = mdb::module_has_active_overrides(pool, cm.id).await?;
+    let mut plans = Vec::with_capacity(raw_items.len());
+
+    for (index, item) in raw_items.iter().enumerate() {
+        let raw_type = item.get("type").and_then(Param::text).unwrap_or("");
+        let is_page_api_type = matches!(raw_type, "Page" | "WikiPage");
+        let kind = match underscore(raw_type).as_str() {
+            "page" => "wiki_page".to_string(),
+            "file" => "attachment".to_string(),
+            "discussion" => "discussion_topic".to_string(),
+            "sub_header" => "context_module_sub_header".to_string(),
+            other => other.to_string(),
+        };
+        if matches!(
+            kind.as_str(),
+            "context_external_tool" | "external_tool" | "lti/message_handler"
+        ) {
+            return Err(Fallback("module_items_api create external tool"));
+        }
+        if kind == "discussion_topic" {
+            return Err(Fallback("module_items_api create discussion"));
+        }
+
+        let resolved_asset = if is_page_api_type {
+            match item.get("page_url").and_then(Param::text).filter(|s| !s.is_empty()) {
+                None => {
+                    plans.push(CreatePlan::Err {
+                        index,
+                        message: "missing page_url parameter",
+                    });
+                    continue;
+                }
+                Some(url) => {
+                    match mdb::find_wiki_page_for_add_by_url(pool, course.id, url).await? {
+                        Some(a) => Some(a),
+                        None => {
+                            plans.push(CreatePlan::Err {
+                                index,
+                                message: "invalid page_url parameter",
+                            });
+                            continue;
+                        }
+                    }
+                }
+            }
+        } else if matches!(kind.as_str(), "wiki_page" | "attachment" | "assignment" | "quiz") {
+            match item.get("content_id").and_then(Param::text) {
+                None | Some("") => None,
+                Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) => {
+                    let id: i64 = raw
+                        .parse()
+                        .map_err(|_| Fallback("module_items_api content_id overflow"))?;
+                    mdb::add_item_asset(pool, course.id, &kind, id).await?
+                }
+                Some(_) => {
+                    return Err(Fallback("module_items_api non-numeric content_id"));
+                }
+            }
+        } else {
+            None
+        };
+
+        let tableless = matches!(kind.as_str(), "external_url" | "context_module_sub_header");
+        if !tableless && resolved_asset.is_none() {
+            plans.push(CreatePlan::Err {
+                index,
+                message: "Could not find content",
+            });
+            continue;
+        }
+        if let Some(a) = &resolved_asset {
+            if kind == "assignment"
+                && a.submission_types.as_deref().is_some_and(|s| {
+                    s.contains("online_quiz")
+                        || s.contains("discussion_topic")
+                        || s.contains("wiki_page")
+                })
+            {
+                return Err(Fallback("module_items_api create submittable_object"));
+            }
+            if a.workflow_state == "deleted" {
+                return Err(Fallback("module_items_api create deleted content"));
+            }
+            if matches!(kind.as_str(), "assignment" | "quiz") && has_overrides {
+                return Err(Fallback("module_items_api create SLM with overrides"));
+            }
+        }
+
+        let (content_type, table) = match kind.as_str() {
+            "wiki_page" => ("WikiPage", Some("wiki_pages")),
+            "attachment" => ("Attachment", Some("attachments")),
+            "assignment" => ("Assignment", Some("assignments")),
+            "quiz" => ("Quizzes::Quiz", Some("quizzes")),
+            "external_url" => ("ExternalUrl", None),
+            "context_module_sub_header" => ("ContextModuleSubHeader", None),
+            _ => return Err(Fallback("module_items_api unknown item type")),
+        };
+
+        let (url, new_tab) = if kind == "external_url" {
+            let u = match item.get("external_url") {
+                None | Some(Param::Null) => {
+                    return Err(Fallback("module_items_api external_url missing"));
+                }
+                Some(Param::Str(s)) if plain_http_url(s.as_str()) => Some(s.clone()),
+                Some(_) => return Err(Fallback("module_items_api external_url validation")),
+            };
+            let nt = match item.get("new_tab") {
+                None => None,
+                Some(v) => ar_bool_opt(v)?,
+            };
+            (u, nt)
+        } else {
+            (None, None)
+        };
+
+        let workflow_state = match (&resolved_asset, kind.as_str()) {
+            (None, _) => "unpublished",
+            (Some(a), "assignment") => {
+                if a.workflow_state == "published" {
+                    "active"
+                } else {
+                    "unpublished"
+                }
+            }
+            (Some(a), "quiz") => {
+                if a.workflow_state == "available" {
+                    "active"
+                } else {
+                    "unpublished"
+                }
+            }
+            (Some(a), _) => {
+                if a.workflow_state == "active" {
+                    "active"
+                } else {
+                    "unpublished"
+                }
+            }
+        };
+
+        let title = match item.get("title") {
+            Some(Param::Str(s)) => s.clone(),
+            Some(Param::Num(s)) => s.clone(),
+            Some(Param::Null) | None => resolved_asset
+                .as_ref()
+                .and_then(|a| a.title.clone())
+                .unwrap_or_else(|| "No title".to_string()),
+            Some(_) => return Err(Fallback("module_items_api title shape")),
+        };
+
+        let indent = match item.get("indent") {
+            None | Some(Param::Null) => Some(0),
+            Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
+            Some(Param::Str(s) | Param::Num(s)) => Some(
+                i32::try_from(ruby_to_i(s.as_str()))
+                    .map_err(|_| Fallback("module_items_api indent range"))?,
+            ),
+            Some(_) => return Err(Fallback("module_items_api indent shape")),
+        };
+
+        let explicit_position = match item.get("position") {
+            None | Some(Param::Null) => None,
+            Some(Param::Str(s) | Param::Num(s)) => Some(
+                i32::try_from(ruby_to_i(s.as_str()))
+                    .map_err(|_| Fallback("module_items_api position range"))?,
+            ),
+            Some(_) => return Err(Fallback("module_items_api position shape")),
+        };
+
+        let comp_req = parse_comp_req(item.get("completion_requirement"))?;
+        plans.push(CreatePlan::Insert {
+            content_type,
+            asset_table: table,
+            content_id: resolved_asset.as_ref().map_or(0, |a| a.id),
+            title,
+            url,
+            new_tab,
+            indent,
+            workflow_state,
+            explicit_position,
+            comp_req,
+        });
+    }
+
+    let now = call.ctx.clock.now_naive();
+    let mut created_tag_ids: Vec<i64> = Vec::new();
+    let mut errors: Vec<Value> = Vec::new();
+    let mut need_reval = false;
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    for plan in plans {
+        match plan {
+            CreatePlan::Err { index, message } => {
+                errors.push(json!({ "index": index, "message": message }));
+            }
+            CreatePlan::Insert {
+                content_type,
+                asset_table: tbl,
+                content_id,
+                title,
+                url,
+                new_tab,
+                indent,
+                workflow_state,
+                explicit_position,
+                comp_req,
+            } => {
+                let init_pos = match explicit_position.filter(|&p| p > 0) {
+                    Some(pos) => {
+                        mdb::resolve_tag_position_conflicts(&mut tx, cm.id, pos).await?;
+                        pos
+                    }
+                    None => mdb::max_tag_position_conn(&mut tx, cm.id).await? + 1,
+                };
+                let tag_id = mdb::insert_module_tag_conn(
+                    &mut tx,
+                    &NewModuleTag {
+                        course_id: course.id,
+                        root_account_id: course.root_account_id,
+                        module_id: cm.id,
+                        content_id,
+                        content_type,
+                        title: &title,
+                        url: url.as_deref(),
+                        new_tab,
+                        position: init_pos,
+                        indent,
+                        workflow_state,
+                    },
+                    now,
+                )
+                .await?;
+                if let Some(t) = tbl {
+                    mdb::mark_could_be_locked_conn(&mut tx, t, &[content_id]).await?;
+                }
+                if let Some(pos) = explicit_position {
+                    if pos != init_pos {
+                        mdb::tag_insert_at(&mut tx, cm.id, tag_id, Some(init_pos), pos, now)
+                            .await?;
+                    }
+                    mdb::touch_context_modules_conn(&mut tx, &[cm.id], now).await?;
+                    mdb::touch_course_conn(&mut tx, course.id, now).await?;
+                }
+                if !matches!(comp_req, CompReqOp::None) {
+                    apply_comp_req_conn(&mut tx, cm.id, tag_id, &comp_req, now).await?;
+                    need_reval = true;
+                }
+                created_tag_ids.push(tag_id);
+            }
+        }
+    }
+    if !created_tag_ids.is_empty() {
+        mdb::touch_context_modules_conn(&mut tx, &[cm.id], now).await?;
+    }
+    tx.commit().await?;
+
+    if need_reval {
+        reevaluate_stale_progressions(pool, &mut perm, &course, cm.id, now).await?;
+    }
+
+    let created_items = if created_tag_ids.is_empty() {
+        vec![]
+    } else {
+        render_module_items_json(&call, &course, cm.id, &created_tag_ids, me, now).await?
+    };
+
+    if is_bulk {
+        let mut resp = Map::new();
+        resp.insert("created".into(), Value::Array(created_items));
+        if !errors.is_empty() {
+            resp.insert("errors".into(), Value::Array(errors));
+        }
+        Ok(call.json(Value::Object(resp)))
+    } else if let Some(first) = created_items.into_iter().next() {
+        Ok(call.json(first))
+    } else {
+        let msg = errors
+            .first()
+            .and_then(|e| e.get("message"))
+            .and_then(Value::as_str)
+            .unwrap_or("Could not find content");
+        Ok(bad_request_msg(&call, msg))
+    }
+}
+
+enum PublishPlan {
+    None,
+    TagOnly { target_state: &'static str },
+    Assignment {
+        target_state: &'static str,
+        asg_id: i64,
+        asg_state: &'static str,
+    },
+    WikiPage {
+        target_state: &'static str,
+        page: WikiPageRow,
+    },
+}
+
+pub(super) async fn update_action(
+    call: Call,
+    raw_course: String,
+    _raw_module: String,
+    raw_id: String,
+    lang: Option<String>,
+) -> Outcome {
+    if let Some(res) = require_user(&call)? {
+        return Ok(res);
+    }
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
+
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
+    let Some(tag) = tags.into_iter().find(|t| {
+        t.context_id == course.id
+            && t.context_type == "Course"
+            && t.tag_type.as_deref() == Some("context_module")
+            && !t.deleted()
+    }) else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let Some(old_cm_id) = tag.context_module_id else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[old_cm_id], &[tag.id]).await?;
+    let allowed = perm
+        .ask(|p| p.grants(p.context_module(old_cm_id), me.map(UserId), "update"))
+        .await?;
+    if !allowed {
+        return Ok(unauthorized(&call));
+    }
+    let me_id = me.ok_or(Fallback("module_items_api update no user"))?;
+
+    let Some(raw_mi) = call.params.value("module_item") else {
+        return Ok(bad_request_msg(&call, "missing module item parameter"));
+    };
+    let Param::Hash(mi) = raw_mi else {
+        return Err(Fallback("module_items_api update module_item shape"));
+    };
+    if course_has_course_paces_setting(&course) {
+        return Err(Fallback("module_items_api update with course_paces"));
+    }
+    if mdb::is_child_course(pool, course.id).await? {
+        return Err(Fallback("module_items_api update blueprint child"));
+    }
+
+    let ct = tag.content_type_str();
+    let title_param: Option<&str> = match mi.get("title") {
+        None | Some(Param::Null) | Some(Param::Bool(false)) => None,
+        Some(Param::Str(s) | Param::Num(s)) => Some(s.as_str()),
+        Some(_) => return Err(Fallback("module_items_api update title shape")),
+    };
+    let new_title = match title_param {
+        Some(s) => Some(s.to_string()),
+        None => tag.title.clone(),
+    };
+
+    let new_url = if matches!(ct, "ExternalUrl" | "ContextExternalTool") {
+        match mi.get("external_url") {
+            None | Some(Param::Null) | Some(Param::Bool(false)) => tag.url.clone(),
+            Some(Param::Str(u)) => {
+                if ct == "ContextExternalTool" {
+                    return Err(Fallback("module_items_api update external_tool url"));
+                }
+                if !plain_http_url(u) {
+                    return Err(Fallback("module_items_api update url validation"));
+                }
+                Some(u.clone())
+            }
+            Some(_) => return Err(Fallback("module_items_api update external_url shape")),
+        }
+    } else {
+        tag.url.clone()
+    };
+
+    let new_indent = match mi.get("indent") {
+        None | Some(Param::Null) | Some(Param::Bool(false)) => tag.indent,
+        Some(Param::Str(s) | Param::Num(s)) if s.is_empty() => None,
+        Some(Param::Str(s) | Param::Num(s)) => Some(
+            i32::try_from(ruby_to_i(s))
+                .map_err(|_| Fallback("module_items_api update indent range"))?,
+        ),
+        Some(_) => return Err(Fallback("module_items_api update indent shape")),
+    };
+
+    let new_tab = match mi.get("new_tab") {
+        None | Some(Param::Null) | Some(Param::Bool(false)) => tag.new_tab,
+        Some(v) => Some(value_to_bool(v)),
+    };
+
+    // Target module move check
+    let target_cm_id = match mi.get("module_id") {
+        None | Some(Param::Null) | Some(Param::Bool(false)) => old_cm_id,
+        Some(v) => {
+            let raw = v
+                .text()
+                .ok_or(Fallback("module_items_api update module_id shape"))?;
+            let parsed = ruby_to_i(raw);
+            if parsed == old_cm_id {
+                old_cm_id
+            } else {
+                let found = mdb::context_modules_by_ids(pool, &[parsed]).await?;
+                if !found
+                    .iter()
+                    .any(|m| m.context_id == course.id && m.context_type == "Course")
+                {
+                    return Ok(bad_request_msg(&call, "invalid module_id"));
+                }
+                if matches!(ct, "Assignment" | "Quizzes::Quiz" | "DiscussionTopic")
+                    && mdb::modules_have_active_overrides(pool, &[old_cm_id, parsed]).await?
+                {
+                    return Err(Fallback("module_items_api update move SLM with overrides"));
+                }
+                parsed
+            }
+        }
+    };
+    let moving_module = target_cm_id != old_cm_id;
+
+    // Published plan check (before any DB writes)
+    let pub_plan = if let Some(pub_val) = mi.get("published") {
+        let want_pub = value_to_bool(pub_val);
+        plan_publish(pool, &course, &tag, want_pub).await?
+    } else {
+        Ok(PublishPlan::None)
+    };
+    let pub_plan = match pub_plan {
+        Ok(plan) => plan,
+        Err((status, msg)) => {
+            return Ok(call.enc.render(status, json!({ "message": msg })));
+        }
+    };
+
+    let explicit_position = match mi.get("position") {
+        None | Some(Param::Null) | Some(Param::Bool(false)) => None,
+        Some(v) => {
+            let raw = v
+                .text()
+                .ok_or(Fallback("module_items_api update position shape"))?;
+            Some(
+                i32::try_from(ruby_to_i(raw))
+                    .map_err(|_| Fallback("module_items_api update position range"))?,
+            )
+        }
+    };
+
+    let mut comp_req = parse_comp_req(mi.get("completion_requirement"))?;
+    if matches!(&comp_req, CompReqOp::Set { kind, .. } if kind == "must_contribute" && ct == "DiscussionTopic")
+    {
+        return Err(Fallback("module_items_api update discussion must_contribute"));
+    }
+
+    if title_param.is_some() && mi.contains_key("published") && ct == "WikiPage" {
+        return Err(Fallback("module_items_api update wiki_page title and published"));
+    }
+    let rename_plan = plan_asset_rename(
+        pool,
+        &perm,
+        &course,
+        &tag,
+        title_param,
+        new_title.as_deref(),
+    )
+    .await?;
+
+    let now = call.ctx.clock.now_naive();
+    let mut cur_position = tag.position;
+    let mut need_reval_mods: Vec<i64> = Vec::new();
+    let new_wf_state = match &pub_plan {
+        PublishPlan::None => tag.workflow_state.clone(),
+        PublishPlan::TagOnly { target_state }
+        | PublishPlan::Assignment { target_state, .. }
+        | PublishPlan::WikiPage { target_state, .. } => (*target_state).to_string(),
+    };
+
+    let mut tx = pool.begin().await.map_err(|_| Fallback("db tx"))?;
+    if moving_module {
+        mdb::tag_remove_from_list(&mut tx, old_cm_id, tag.id, cur_position, now).await?;
+        cur_position = None;
+
+        // Move completion requirement from old_module if present
+        let old_mods = mdb::context_modules_by_ids_conn(&mut tx, &[old_cm_id]).await?;
+        let old_cm = old_mods
+            .into_iter()
+            .next()
+            .ok_or(Fallback("old module missing"))?;
+        let mut old_reqs = mdb::parse_completion_requirements(old_cm.completion_requirements.as_deref())
+            .map_err(|_| Fallback("completion_requirements yaml"))?;
+        if let Some(pos) = old_reqs.iter().position(|r| r.id == tag.id) {
+            let moved = old_reqs.remove(pos);
+            let dumped = mdb::dump_completion_requirements(&old_reqs);
+            mdb::update_module_completion_requirements(&mut tx, old_cm_id, Some(&dumped), now)
+                .await?;
+            need_reval_mods.push(old_cm_id);
+            comp_req = CompReqOp::Set {
+                kind: moved.kind,
+                min_score: moved.min_score,
+                min_percentage: moved.min_percentage,
+            };
+        } else {
+            mdb::touch_context_modules_conn(&mut tx, &[old_cm_id, target_cm_id], now).await?;
+        }
+    }
+
+    let tag_changed = new_title != tag.title
+        || new_url != tag.url
+        || new_indent != tag.indent
+        || new_tab != tag.new_tab
+        || target_cm_id != old_cm_id
+        || new_wf_state != tag.workflow_state;
+    if tag_changed {
+        mdb::update_content_tag_full(
+            &mut tx,
+            tag.id,
+            new_title.as_deref(),
+            new_url.as_deref(),
+            new_indent,
+            new_tab,
+            target_cm_id,
+            &new_wf_state,
+            now,
+        )
+        .await?;
+    }
+    if let (Some(tbl), Some(cid)) = (asset_table(ct), tag.content_id) {
+        mdb::mark_could_be_locked_conn(&mut tx, tbl, &[cid]).await?;
+    }
+    mdb::touch_context_modules_conn(&mut tx, &[target_cm_id], now).await?;
+
+    // Sync published/unpublished state to asset & sibling tags
+    match pub_plan {
+        PublishPlan::None | PublishPlan::TagOnly { .. } => {}
+        PublishPlan::Assignment {
+            target_state,
+            asg_id,
+            asg_state,
+        } => {
+            mdb::update_assignment_workflow_state_conn(&mut tx, asg_id, asg_state, now).await?;
+            let touched = mdb::sync_content_tags_workflow_state_conn(
+                &mut tx,
+                "Assignment",
+                asg_id,
+                tag.id,
+                target_state,
+                now,
+            )
+            .await?;
+            mdb::touch_context_modules_conn(&mut tx, &touched, now).await?;
+            need_reval_mods.push(target_cm_id);
+        }
+        PublishPlan::WikiPage {
+            target_state,
+            page,
+        } => {
+            if page.workflow_state != target_state {
+                let saved = pdb::update_wiki_page(
+                    &mut tx,
+                    &UpdateWikiPage {
+                        id: page.id,
+                        title: page.title.as_deref().unwrap_or(""),
+                        url: page.url.as_deref().unwrap_or(""),
+                        body: page.body.as_deref(),
+                        workflow_state: target_state,
+                        user_id: Some(me_id),
+                        editing_roles: page.editing_roles.as_deref(),
+                        revised_at: Some(now),
+                        todo_date: page.todo_date,
+                        publish_at: page.publish_at,
+                        now,
+                    },
+                )
+                .await?;
+                let yaml = encode_wiki_version_yaml(&saved);
+                pdb::insert_version(&mut tx, saved.id, &yaml, now).await?;
+                pdb::touch_wiki_and_context(&mut tx, saved.wiki_id, "Course", course.id, now)
+                    .await?;
+                let touched = mdb::sync_content_tags_workflow_state_conn(
+                    &mut tx,
+                    "WikiPage",
+                    page.id,
+                    tag.id,
+                    target_state,
+                    now,
+                )
+                .await?;
+                mdb::touch_context_modules_conn(&mut tx, &touched, now).await?;
+            }
+            need_reval_mods.push(target_cm_id);
+        }
+    }
+
+    if let Some(pos) = explicit_position {
+        mdb::tag_insert_at(&mut tx, target_cm_id, tag.id, cur_position, pos, now).await?;
+        mdb::touch_context_modules_conn(&mut tx, &[target_cm_id], now).await?;
+        mdb::touch_course_conn(&mut tx, course.id, now).await?;
+    }
+
+    if !matches!(comp_req, CompReqOp::None) {
+        apply_comp_req_conn(&mut tx, target_cm_id, tag.id, &comp_req, now).await?;
+        need_reval_mods.push(target_cm_id);
+    }
+
+    tx.commit().await?;
+
+    // Apply asset rename after commit (matches Rails `@tag.update_asset_name!(@current_user)`).
+    if title_param.is_some() {
+        apply_asset_rename(pool, &course, me_id, rename_plan, now).await?;
+    }
+
+    for mid in uniq_i64(need_reval_mods) {
+        reevaluate_stale_progressions(pool, &mut perm, &course, mid, now).await?;
+    }
+
+    let mut items =
+        render_module_items_json(&call, &course, target_cm_id, &[tag.id], me, now).await?;
+    let obj = items
+        .pop()
+        .ok_or(Fallback("module_items_api update render missing"))?;
+    Ok(call.json(obj))
+}
+
+async fn plan_publish(
+    pool: &canvas_db::PgPool,
+    course: &CourseRow,
+    tag: &ContentTagRow,
+    want_pub: bool,
+) -> Result<Result<PublishPlan, (axum::http::StatusCode, &'static str)>, Fallback> {
+    let ct = tag.content_type_str();
+    let target_state = if want_pub { "active" } else { "unpublished" };
+    match ct {
+        "ContextModuleSubHeader" | "ExternalUrl" | "ContextExternalTool" => {
+            Ok(Ok(PublishPlan::TagOnly { target_state }))
+        }
+        "Assignment" => {
+            let Some(aid) = tag.content_id else {
+                return Ok(Ok(PublishPlan::TagOnly { target_state }));
+            };
+            let meta = mdb::assignments_basic_meta(pool, &[aid]).await?;
+            let Some(a) = meta.get(&aid) else {
+                return Ok(Ok(PublishPlan::TagOnly { target_state }));
+            };
+            if a.has_sub_assignments
+                || a.submission_types.as_deref().is_some_and(|s| {
+                    s.contains("online_quiz")
+                        || s.contains("discussion_topic")
+                        || s.contains("wiki_page")
+                })
+            {
+                return Err(Fallback("module_items_api update publish complex assignment"));
+            }
+            if want_pub {
+                if !matches!(a.workflow_state.as_str(), "unpublished" | "published") {
+                    return Ok(Err((
+                        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+                        "item can't be published",
+                    )));
+                }
+                Ok(Ok(PublishPlan::Assignment {
+                    target_state: "active",
+                    asg_id: aid,
+                    asg_state: "published",
+                }))
+            } else {
+                let subs = mdb::assignment_ids_with_submissions(pool, &[aid]).await?;
+                if subs.contains(&aid) {
+                    return Ok(Err((
+                        axum::http::StatusCode::FORBIDDEN,
+                        "item can't be unpublished",
+                    )));
+                }
+                Ok(Ok(PublishPlan::Assignment {
+                    target_state: "unpublished",
+                    asg_id: aid,
+                    asg_state: "unpublished",
+                }))
+            }
+        }
+        "WikiPage" => {
+            let Some(wid) = course.wiki_id else {
+                return Err(Fallback("module_items_api update publish wiki missing"));
+            };
+            let Some(pid) = tag.content_id else {
+                return Ok(Ok(PublishPlan::TagOnly { target_state }));
+            };
+            let Some(page) = pdb::find_page_by_id(pool, wid, pid, true).await? else {
+                return Ok(Ok(PublishPlan::TagOnly { target_state }));
+            };
+            if page.publish_at.is_some() || page.assignment_id.is_some() {
+                return Err(Fallback("module_items_api update publish complex wiki_page"));
+            }
+            if !want_pub {
+                let front = mdb::wiki_front_page_url(pool, wid).await?;
+                if front.is_some() && front == page.url {
+                    return Ok(Err((
+                        axum::http::StatusCode::FORBIDDEN,
+                        "item can't be unpublished",
+                    )));
+                }
+            }
+            Ok(Ok(PublishPlan::WikiPage { target_state, page }))
+        }
+        _ => Err(Fallback("module_items_api update publish asset")),
+    }
+}
+
+async fn apply_comp_req_conn(
+    tx: &mut canvas_db::PgConnection,
+    cm_id: i64,
+    tag_id: i64,
+    op: &CompReqOp,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let mods = mdb::context_modules_by_ids_conn(tx, &[cm_id]).await?;
+    let cm = mods
+        .into_iter()
+        .next()
+        .ok_or(Fallback("module missing for comp_req"))?;
+    let mut reqs = mdb::parse_completion_requirements(cm.completion_requirements.as_deref())
+        .map_err(|_| Fallback("completion_requirements yaml"))?;
+    reqs.retain(|r| r.id != tag_id);
+    if let CompReqOp::Set {
+        kind,
+        min_score,
+        min_percentage,
+    } = op
+    {
+        reqs.push(CompletionRequirement {
+            id: tag_id,
+            kind: kind.clone(),
+            min_score: *min_score,
+            min_percentage: *min_percentage,
+        });
+    }
+
+    // Validate against non-deleted tags in module (`ContextModule#validate_completion_requirements`)
+    let tags: HashMap<i64, ContentTagRow> = mdb::module_non_deleted_tags_conn(tx, cm_id)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+    let disc_ids: Vec<i64> = tags
+        .values()
+        .filter(|t| t.content_type_str() == "DiscussionTopic")
+        .filter_map(|t| t.content_id)
+        .collect();
+    let graded_discs: HashSet<i64> = if disc_ids.is_empty() {
+        HashSet::new()
+    } else {
+        mdb::graded_discussion_ids_conn(tx, &disc_ids).await?
+    };
+    reqs.retain(|r| match tags.get(&r.id) {
+        Some(t) => match r.kind.as_str() {
+            "must_view" | "must_mark_done" | "must_contribute" => true,
+            "must_submit" | "min_score" | "min_percentage" => match t.content_type_str() {
+                "Assignment" | "Quizzes::Quiz" => true,
+                "DiscussionTopic" => t.content_id.is_some_and(|id| graded_discs.contains(&id)),
+                _ => false,
+            },
+            _ => false,
+        },
+        None => false,
+    });
+    let dumped = mdb::dump_completion_requirements(&reqs);
+    mdb::update_module_completion_requirements(tx, cm_id, Some(&dumped), now).await?;
+    Ok(())
+}
+
+async fn reevaluate_stale_progressions(
+    pool: &canvas_db::PgPool,
+    perm: &mut ModPerm<'_>,
+    course: &CourseRow,
+    cm_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    if mdb::invalidate_module_progressions(pool, cm_id).await? > 0 {
+        let Some(saved) = mdb::context_modules_by_ids(pool, &[cm_id])
+            .await?
+            .into_iter()
+            .next()
+        else {
+            return Ok(());
+        };
+        for prog in mdb::stale_module_progressions(pool, cm_id).await? {
+            let uid = prog.user_id.ok_or(Fallback("progression without user"))?;
+            if mdb::concluded_enrollment_user(pool, course.id, uid).await? {
+                if prog.current != Some(true) {
+                    mdb::mark_progression_current(pool, prog.id).await?;
+                }
+                continue;
+            }
+            super::progression::evaluate_existing(pool, perm, course, &saved, prog, now).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn render_module_items_json(
+    call: &Call,
+    course: &CourseRow,
+    cm_id: i64,
+    tag_ids: &[i64],
+    viewer: Option<i64>,
+    now: NaiveDateTime,
+) -> Result<Vec<Value>, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let need = ModuleNeed {
+        course_id: course.id,
+        modules: vec![cm_id],
+        tags: tag_ids.to_vec(),
+        viewer,
+        include_content_details: false,
+        include_estimated_durations: false,
+        load_module_tags: false,
+        include_unpublished_tags: true,
+        filter_da: false,
+        da_user_ids: vec![],
+    };
+    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let scope = GroupScope {
+        users: viewer.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut ser_perm = ModPerm::load(call, scope, None, &[cm_id], tag_ids).await?;
+    let origin = call.origin.clone();
+    let list: Result<Vec<Value>, Fallback> = ser_perm
+        .ask(|p| {
+            let mv = ModuleView {
+                p,
+                rows: &mrows,
+                assignment_view: None,
+                viewer,
+                domain_root,
+                origin: &origin,
+                now,
+            };
+            let mut out = Vec::with_capacity(tag_ids.len());
+            for &tid in tag_ids {
+                let obj = mv
+                    .module_item_json(&ModuleItemArgs {
+                        tag_id: tid,
+                        module_id: Some(cm_id),
+                        progression: None,
+                        includes: &[],
+                        can_view_published: None,
+                        can_have_estimated_time: false,
+                        frame_external_urls: false,
+                        only: None,
+                        for_admin: false,
+                    })
+                    .map_err(map_unported)?;
+                out.push(Value::Object(obj));
+            }
+            Ok(out)
+        })
+        .await?;
+    list
+}

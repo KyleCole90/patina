@@ -68,7 +68,10 @@ pub(crate) async fn create(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| create_action(call, course, module_id, lang)).await
+    api::serve_json(app, req, move |call| {
+        super::api_items_writes::create_action(call, course, module_id, lang)
+    })
+    .await
 }
 
 pub(crate) async fn update(
@@ -77,7 +80,10 @@ pub(crate) async fn update(
     req: Request,
 ) -> Response {
     let lang = accept_language(&req);
-    api::serve_json(app, req, move |call| update_action(call, course, module_id, id, lang)).await
+    api::serve_json(app, req, move |call| {
+        super::api_items_writes::update_action(call, course, module_id, id, lang)
+    })
+    .await
 }
 
 pub(crate) async fn destroy(
@@ -125,6 +131,42 @@ pub(crate) async fn mark_as_not_done(
             lang,
             "mark_as_not_done progression write",
         )
+    })
+    .await
+}
+
+pub(crate) async fn done_method_override(
+    State(app): State<AppState>,
+    Path((course, module_id, id)): Path<(String, String, String)>,
+    req: Request,
+) -> Response {
+    let lang = accept_language(&req);
+    api::serve_json(app, req, move |call| async move {
+        match call.params.get("_method").map(str::to_ascii_lowercase).as_deref() {
+            Some("put") => {
+                progression_action_guard(
+                    call,
+                    course,
+                    module_id,
+                    id,
+                    lang,
+                    "mark_as_done progression write",
+                )
+                .await
+            }
+            Some("delete") => {
+                progression_action_guard(
+                    call,
+                    course,
+                    module_id,
+                    id,
+                    lang,
+                    "mark_as_not_done progression write",
+                )
+                .await
+            }
+            _ => Err(Fallback("POST .../done without _method override")),
+        }
     })
     .await
 }
@@ -825,104 +867,6 @@ async fn show_action(
         .await?;
 
     Ok(call.json(Value::Object(obj?)))
-}
-
-async fn create_action(
-    call: Call,
-    raw_course: String,
-    raw_module: String,
-    lang: Option<String>,
-) -> Outcome {
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
-    let course = match find_course(&call, &raw_course).await? {
-        Ok(c) => c,
-        Err(res) => return Ok(res),
-    };
-    check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let module_id = parse_id(&raw_module, "non-numeric module_id")?;
-
-    let pool = call.ctx.app.db.default_pool();
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let mods = mdb::context_modules_by_ids(pool, &[module_id]).await?;
-    let Some(cm) = mods
-        .into_iter()
-        .find(|m| m.context_id == course.id && m.context_type == "Course" && !m.deleted())
-    else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-
-    let scope = GroupScope {
-        users: me.into_iter().map(UserId).collect(),
-        courses: vec![CourseId(course.id)],
-        ..Default::default()
-    };
-    let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[]).await?;
-    let allowed = perm
-        .ask(|p| p.grants(p.context_module(cm.id), me.map(UserId), "update"))
-        .await?;
-    if !allowed {
-        return Ok(unauthorized(&call));
-    }
-
-    if !call.params.has("module_item") && !call.params.has("module_items") {
-        return Ok(bad_request_msg(&call, "missing module item parameter"));
-    }
-
-    Err(Fallback("module_items_api create write"))
-}
-
-async fn update_action(
-    call: Call,
-    raw_course: String,
-    _raw_module: String,
-    raw_id: String,
-    lang: Option<String>,
-) -> Outcome {
-    if let Some(res) = require_user(&call)? {
-        return Ok(res);
-    }
-    let course = match find_course(&call, &raw_course).await? {
-        Ok(c) => c,
-        Err(res) => return Ok(res),
-    };
-    check_english(&call, lang.as_deref(), Some(&course)).await?;
-    let tag_id = parse_id(&raw_id, "non-numeric item id")?;
-
-    let pool = call.ctx.app.db.default_pool();
-    let me = call.ctx.login.as_ref().map(|l| l.user.id);
-    let tags = mdb::content_tags_by_ids(pool, &[tag_id]).await?;
-    let Some(tag) = tags.into_iter().find(|t| {
-        t.context_id == course.id
-            && t.context_type == "Course"
-            && t.tag_type.as_deref() == Some("context_module")
-            && !t.deleted()
-    }) else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-    let Some(cm_id) = tag.context_module_id else {
-        return Ok(call.error(ApiError::NotFound));
-    };
-
-    let scope = GroupScope {
-        users: me.into_iter().map(UserId).collect(),
-        courses: vec![CourseId(course.id)],
-        ..Default::default()
-    };
-    let mut perm = ModPerm::load(&call, scope, None, &[cm_id], &[tag.id]).await?;
-    let allowed = perm
-        .ask(|p| p.grants(p.context_module(cm_id), me.map(UserId), "update"))
-        .await?;
-    if !allowed {
-        return Ok(unauthorized(&call));
-    }
-
-    if !call.params.has("module_item") {
-        return Ok(bad_request_msg(&call, "missing module item parameter"));
-    }
-
-    Err(Fallback("module_items_api update write"))
 }
 
 async fn destroy_action(
