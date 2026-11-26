@@ -3307,3 +3307,468 @@ pub async fn update_quiz_question(
         .fetch_one(pool)
         .await
 }
+
+
+// ============================================================================
+// Question Banks & Assessment Questions CRUD helpers
+// ============================================================================
+
+/// Row from `public.assessment_question_banks`.
+#[derive(Debug, Clone, FromRow)]
+pub struct AssessmentQuestionBankRow {
+    pub id: i64,
+    pub context_id: Option<i64>,
+    pub context_type: Option<String>,
+    pub title: Option<String>,
+    pub workflow_state: String,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub migration_id: Option<String>,
+    pub root_account_id: Option<i64>,
+}
+
+/// Row from `public.assessment_question_bank_users`.
+#[derive(Debug, Clone, FromRow)]
+pub struct AssessmentQuestionBankUserRow {
+    pub id: i64,
+    pub assessment_question_bank_id: i64,
+    pub user_id: i64,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+}
+
+const AQB_COLS: &str = "\
+    id, context_id, context_type, title, workflow_state, deleted_at, \
+    created_at, updated_at, migration_id, root_account_id";
+
+pub async fn find_assessment_question_bank(
+    pool: &PgPool,
+    bank_id: i64,
+) -> Result<Option<AssessmentQuestionBankRow>, sqlx::Error> {
+    let sql = format!("SELECT {AQB_COLS} FROM public.assessment_question_banks WHERE id = $1");
+    sqlx::query_as(&sql).bind(bank_id).fetch_optional(pool).await
+}
+
+pub async fn list_active_banks_for_context(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<AssessmentQuestionBankRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {AQB_COLS} FROM public.assessment_question_banks \
+         WHERE context_type = $1 AND context_id = $2 AND workflow_state <> 'deleted'"
+    );
+    sqlx::query_as(&sql)
+        .bind(context_type)
+        .bind(context_id)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn list_active_banks_for_accounts(
+    pool: &PgPool,
+    account_ids: &[i64],
+) -> Result<Vec<AssessmentQuestionBankRow>, sqlx::Error> {
+    if account_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let sql = format!(
+        "SELECT {AQB_COLS} FROM public.assessment_question_banks \
+         WHERE context_type = 'Account' AND context_id = ANY($1) AND workflow_state <> 'deleted'"
+    );
+    sqlx::query_as(&sql)
+        .bind(account_ids)
+        .fetch_all(pool)
+        .await
+}
+
+pub async fn list_bookmarked_banks_for_user(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<AssessmentQuestionBankRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT b.id, b.context_id, b.context_type, b.title, b.workflow_state, \
+                b.deleted_at, b.created_at, b.updated_at, b.migration_id, b.root_account_id \
+         FROM public.assessment_question_banks b \
+         JOIN public.assessment_question_bank_users u ON u.assessment_question_bank_id = b.id \
+         WHERE u.user_id = $1 AND b.workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_bookmarked_bank_ids(
+    pool: &PgPool,
+    user_id: i64,
+    bank_ids: &[i64],
+) -> Result<HashSet<i64>, sqlx::Error> {
+    if bank_ids.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT assessment_question_bank_id FROM public.assessment_question_bank_users \
+         WHERE user_id = $1 AND assessment_question_bank_id = ANY($2)",
+    )
+    .bind(user_id)
+    .bind(bank_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(ids.into_iter().collect())
+}
+
+pub async fn count_active_questions_by_bank_ids(
+    pool: &PgPool,
+    bank_ids: &[i64],
+) -> Result<HashMap<i64, i64>, sqlx::Error> {
+    if bank_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT assessment_question_bank_id, COUNT(*) \
+         FROM public.assessment_questions \
+         WHERE assessment_question_bank_id = ANY($1) \
+           AND (workflow_state IS NULL OR workflow_state <> 'deleted') \
+         GROUP BY assessment_question_bank_id",
+    )
+    .bind(bank_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn course_short_names(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, COALESCE(course_code, '') \
+         FROM public.courses WHERE id = ANY($1)",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn account_short_names(
+    pool: &PgPool,
+    account_ids: &[i64],
+) -> Result<HashMap<i64, String>, sqlx::Error> {
+    if account_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, String)> = sqlx::query_as(
+        "SELECT id, COALESCE(name, '') \
+         FROM public.accounts WHERE id = ANY($1)",
+    )
+    .bind(account_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn list_active_assessment_questions(
+    pool: &PgPool,
+    bank_id: i64,
+) -> Result<Vec<AssessmentQuestionRow>, sqlx::Error> {
+    let sql = format!(
+        "SELECT {AQ_COLS} FROM public.assessment_questions \
+         WHERE assessment_question_bank_id = $1 \
+           AND (workflow_state IS NULL OR workflow_state <> 'deleted') \
+         ORDER BY name, position, created_at"
+    );
+    sqlx::query_as(&sql).bind(bank_id).fetch_all(pool).await
+}
+
+pub async fn insert_assessment_question_bank(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    title: &str,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<AssessmentQuestionBankRow, sqlx::Error> {
+    let sql = format!(
+        "INSERT INTO public.assessment_question_banks \
+           (context_type, context_id, title, workflow_state, root_account_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, 'active', $4, $5, $5) \
+         RETURNING {AQB_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(context_type)
+        .bind(context_id)
+        .bind(title)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn update_assessment_question_bank_title(
+    pool: &PgPool,
+    bank_id: i64,
+    title: &str,
+    now: NaiveDateTime,
+) -> Result<AssessmentQuestionBankRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.assessment_question_banks \
+         SET title = $2, updated_at = $3 \
+         WHERE id = $1 \
+         RETURNING {AQB_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(bank_id)
+        .bind(title)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn soft_delete_assessment_question_bank(
+    pool: &PgPool,
+    bank_id: i64,
+    now: NaiveDateTime,
+) -> Result<AssessmentQuestionBankRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.assessment_question_banks \
+         SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
+         WHERE id = $1 \
+         RETURNING {AQB_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(bank_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn bookmark_bank_for_user(
+    pool: &PgPool,
+    bank_id: i64,
+    user_id: i64,
+    now: NaiveDateTime,
+) -> Result<AssessmentQuestionBankUserRow, sqlx::Error> {
+    if let Some(existing) = sqlx::query_as::<_, AssessmentQuestionBankUserRow>(
+        "SELECT id, assessment_question_bank_id, user_id, created_at, updated_at \
+         FROM public.assessment_question_bank_users \
+         WHERE assessment_question_bank_id = $1 AND user_id = $2 \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(bank_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(existing);
+    }
+    sqlx::query_as(
+        "INSERT INTO public.assessment_question_bank_users \
+           (assessment_question_bank_id, user_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $3) \
+         RETURNING id, assessment_question_bank_id, user_id, created_at, updated_at",
+    )
+    .bind(bank_id)
+    .bind(user_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn unbookmark_bank_for_user(
+    pool: &PgPool,
+    bank_id: i64,
+    user_id: i64,
+) -> Result<i64, sqlx::Error> {
+    let res = sqlx::query(
+        "DELETE FROM public.assessment_question_bank_users \
+         WHERE assessment_question_bank_id = $1 AND user_id = $2",
+    )
+    .bind(bank_id)
+    .bind(user_id)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected() as i64)
+}
+
+pub async fn bank_has_learning_outcome_alignments(
+    pool: &PgPool,
+    bank_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.content_tags \
+           WHERE content_type = 'AssessmentQuestionBank' AND content_id = $1 \
+             AND tag_type = 'learning_outcome' AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(bank_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn move_assessment_questions_to_bank(
+    pool: &PgPool,
+    from_bank_id: i64,
+    ids: &[i64],
+    to_bank_id: i64,
+) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE public.assessment_questions \
+         SET assessment_question_bank_id = $3 \
+         WHERE assessment_question_bank_id = $1 AND id = ANY($2)",
+    )
+    .bind(from_bank_id)
+    .bind(ids)
+    .bind(to_bank_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn copy_assessment_questions_to_bank(
+    pool: &PgPool,
+    from_bank_id: i64,
+    ids: &[i64],
+    to_bank_id: i64,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let sql = format!(
+        "SELECT {AQ_COLS} FROM public.assessment_questions \
+         WHERE assessment_question_bank_id = $1 AND id = ANY($2) \
+         ORDER BY name, position, created_at"
+    );
+    let rows: Vec<AssessmentQuestionRow> = sqlx::query_as(&sql)
+        .bind(from_bank_id)
+        .bind(ids)
+        .fetch_all(pool)
+        .await?;
+    let mut pos: i32 = sqlx::query_scalar::<_, Option<i32>>(
+        "SELECT MAX(position) FROM public.assessment_questions \
+         WHERE assessment_question_bank_id = $1",
+    )
+    .bind(to_bank_id)
+    .fetch_one(pool)
+    .await?
+    .unwrap_or(0);
+    for r in rows {
+        pos += 1;
+        sqlx::query(
+            "INSERT INTO public.assessment_questions \
+               (name, question_data, context_id, context_type, workflow_state, \
+                assessment_question_bank_id, deleted_at, migration_id, position, \
+                root_account_id, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $11)",
+        )
+        .bind(r.name)
+        .bind(r.question_data)
+        .bind(r.context_id)
+        .bind(r.context_type)
+        .bind(r.workflow_state.unwrap_or_else(|| "active".into()))
+        .bind(to_bank_id)
+        .bind(r.deleted_at)
+        .bind(r.migration_id)
+        .bind(pos)
+        .bind(r.root_account_id)
+        .bind(now)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn touch_assessment_question_banks(
+    pool: &PgPool,
+    bank_ids: &[i64],
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    if bank_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        "UPDATE public.assessment_question_banks SET updated_at = $2 WHERE id = ANY($1)",
+    )
+    .bind(bank_ids)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn update_assessment_question_independent(
+    pool: &PgPool,
+    aq_id: i64,
+    name: &str,
+    question_data: &str,
+    now: NaiveDateTime,
+) -> Result<AssessmentQuestionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.assessment_questions \
+         SET name = $2, question_data = $3, workflow_state = 'independently_edited', updated_at = $4 \
+         WHERE id = $1 \
+         RETURNING {AQ_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(aq_id)
+        .bind(name)
+        .bind(question_data)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}
+
+pub async fn insert_assessment_question_version(
+    pool: &PgPool,
+    aq_id: i64,
+    yaml: &str,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    let next_num: i32 = sqlx::query_scalar::<_, Option<i32>>(
+        "SELECT MAX(number) FROM public.versions \
+         WHERE versionable_type = 'AssessmentQuestion' AND versionable_id = $1",
+    )
+    .bind(aq_id)
+    .fetch_one(pool)
+    .await?
+    .unwrap_or(0)
+        + 1;
+    sqlx::query(
+        "INSERT INTO public.versions (versionable_id, versionable_type, number, yaml, created_at) \
+         VALUES ($1, 'AssessmentQuestion', $2, $3, $4)",
+    )
+    .bind(aq_id)
+    .bind(next_num)
+    .bind(yaml)
+    .bind(now)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn soft_delete_assessment_question(
+    pool: &PgPool,
+    aq_id: i64,
+    now: NaiveDateTime,
+) -> Result<AssessmentQuestionRow, sqlx::Error> {
+    let sql = format!(
+        "UPDATE public.assessment_questions \
+         SET workflow_state = 'deleted', deleted_at = $2, updated_at = $2 \
+         WHERE id = $1 \
+         RETURNING {AQ_COLS}"
+    );
+    sqlx::query_as(&sql)
+        .bind(aq_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+}

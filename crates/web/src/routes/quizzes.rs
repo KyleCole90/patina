@@ -11,6 +11,7 @@ mod groups_questions_api;
 mod history_page;
 mod index_page;
 mod overrides_api;
+mod question_banks;
 mod questions_crud;
 pub mod quizzes_api;
 mod show_page;
@@ -375,6 +376,89 @@ pub fn routes() -> Router<AppState> {
             "/courses/{course_id}/quizzes/{quiz_id}/submissions/{id}/record_answer",
             ported(
                 post(web_mutations::record_answer_post).get(web_mutations::record_answer_get),
+            ),
+        )
+        // Question Banks & Assessment Questions
+        .route(
+            "/courses/{course_id}/question_banks",
+            ported(
+                get(question_banks::course_banks_index)
+                    .post(question_banks::course_banks_create),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/question_banks",
+            ported(
+                get(question_banks::account_banks_index)
+                    .post(question_banks::account_banks_create),
+            ),
+        )
+        .route(
+            "/users/{user_id}/question_banks",
+            ported(get(question_banks::user_banks_index)),
+        )
+        .route(
+            "/courses/{course_id}/question_banks/{question_bank_id}",
+            ported(
+                put(question_banks::course_bank_put)
+                    .delete(question_banks::course_bank_delete)
+                    .post(question_banks::course_bank_post_item),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/question_banks/{question_bank_id}",
+            ported(
+                put(question_banks::account_bank_put)
+                    .delete(question_banks::account_bank_delete)
+                    .post(question_banks::account_bank_post_item),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/question_banks/{question_bank_id}/questions",
+            ported(get(question_banks::course_bank_questions)),
+        )
+        .route(
+            "/accounts/{account_id}/question_banks/{question_bank_id}/questions",
+            ported(get(question_banks::account_bank_questions)),
+        )
+        .route(
+            "/courses/{course_id}/question_banks/{question_bank_id}/bookmark",
+            ported(post(question_banks::course_bank_bookmark)),
+        )
+        .route(
+            "/accounts/{account_id}/question_banks/{question_bank_id}/bookmark",
+            ported(post(question_banks::account_bank_bookmark)),
+        )
+        .route(
+            "/courses/{course_id}/question_banks/{question_bank_id}/move_questions",
+            ported(post(question_banks::course_bank_move_questions)),
+        )
+        .route(
+            "/accounts/{account_id}/question_banks/{question_bank_id}/move_questions",
+            ported(post(question_banks::account_bank_move_questions)),
+        )
+        .route(
+            "/courses/{course_id}/question_banks/{question_bank_id}/assessment_questions",
+            ported(post(question_banks::course_aq_create)),
+        )
+        .route(
+            "/accounts/{account_id}/question_banks/{question_bank_id}/assessment_questions",
+            ported(post(question_banks::account_aq_create)),
+        )
+        .route(
+            "/courses/{course_id}/question_banks/{question_bank_id}/assessment_questions/{id}",
+            ported(
+                put(question_banks::course_aq_put)
+                    .delete(question_banks::course_aq_delete)
+                    .post(question_banks::course_aq_post_item),
+            ),
+        )
+        .route(
+            "/accounts/{account_id}/question_banks/{question_bank_id}/assessment_questions/{id}",
+            ported(
+                put(question_banks::account_aq_put)
+                    .delete(question_banks::account_aq_delete)
+                    .post(question_banks::account_aq_post_item),
             ),
         )
 }

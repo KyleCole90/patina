@@ -834,6 +834,196 @@ if probs or ra_qa[0] != 200:
 else:
     passed += 1
 
+
+# 8. Question Banks & Assessment Questions CRUD + Cross-Course Bookmark IDOR test
+qb_r, qb_u = fx["twin_rails"], fx["twin_rust"]
+for label, who, path_r, path_u, accept, want in [
+    ("qb_course_index_json_teacher", tp,
+     f"/courses/{qb_r['course_id']}/question_banks", f"/courses/{qb_u['course_id']}/question_banks",
+     "application/json", (200,)),
+    ("qb_course_index_json_student1_refused", s1p,
+     f"/courses/{qb_r['course_id']}/question_banks", f"/courses/{qb_u['course_id']}/question_banks",
+     "application/json", (401, 403)),
+    ("qb_course_index_json_outsider_refused", op,
+     f"/courses/{qb_r['course_id']}/question_banks", f"/courses/{qb_u['course_id']}/question_banks",
+     "application/json", (401, 403)),
+    ("qb_course_index_html_teacher", tp,
+     f"/courses/{qb_r['course_id']}/question_banks", f"/courses/{qb_u['course_id']}/question_banks",
+     "text/html", (200,)),
+]:
+    ra = send(rails, "GET", path_r, pseudonym=who, accept=accept)
+    rb = send(rust, "GET", path_u, pseudonym=who, accept=accept)
+    probs = compare_resp(label, ra, rb, html=(accept == "text/html"), strip_ids=True, html_markers=([b"Course Question Banks", b"edit_bank_form"] if accept == "text/html" else None))
+    if ra[0] not in want:
+        probs.append(f"rails status {ra[0]}, expected in {want}")
+    if probs:
+        failed.append((label, probs))
+    else:
+        passed += 1
+
+# Create bank JSON (teacher) + refused student1
+bank_payload = {"assessment_question_bank": {"title": "Parity Bank A"}}
+ra_bc_ref = send(rails, "POST", f"/courses/{qb_r['course_id']}/question_banks", pseudonym=s1p, json_body=bank_payload)
+rb_bc_ref = send(rust, "POST", f"/courses/{qb_u['course_id']}/question_banks", pseudonym=s1p, json_body=bank_payload)
+probs = compare_resp("qb_create_student1_refused", ra_bc_ref, rb_bc_ref, strip_ids=True)
+if probs or ra_bc_ref[0] not in (401, 403):
+    failed.append(("qb_create_student1_refused", probs or [f"status={ra_bc_ref[0]}"]))
+else:
+    passed += 1
+
+ra_bc = send(rails, "POST", f"/courses/{qb_r['course_id']}/question_banks", pseudonym=tp, json_body=bank_payload)
+rb_bc = send(rust, "POST", f"/courses/{qb_u['course_id']}/question_banks", pseudonym=tp, json_body=bank_payload)
+probs = compare_resp("qb_create_teacher", ra_bc, rb_bc, strip_ids=True)
+if probs or ra_bc[0] != 200:
+    failed.append(("qb_create_teacher", probs or [f"status={ra_bc[0]}"]))
+else:
+    passed += 1
+
+if ra_bc[0] == 200 and rb_bc[0] == 200:
+    bid_r = json.loads(ra_bc[2])["assessment_question_bank"]["id"]
+    bid_u = json.loads(rb_bc[2])["assessment_question_bank"]["id"]
+
+    # Update bank title
+    ra_bu = send(rails, "PUT", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}", pseudonym=tp, json_body={"assessment_question_bank": {"title": "Parity Bank A Renamed"}})
+    rb_bu = send(rust, "PUT", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}", pseudonym=tp, json_body={"assessment_question_bank": {"title": "Parity Bank A Renamed"}})
+    probs = compare_resp("qb_update_teacher", ra_bu, rb_bu, strip_ids=True)
+    if probs or ra_bu[0] != 200:
+        failed.append(("qb_update_teacher", probs or [f"status={ra_bu[0]}"]))
+    else:
+        passed += 1
+
+    # SEC: Outsider MUST be refused bookmarking teacher's bank (even via outsider's or another URL context!)
+    ra_bm_ref = send(rails, "POST", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}/bookmark", pseudonym=op, json_body={})
+    rb_bm_ref = send(rust, "POST", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}/bookmark", pseudonym=op, json_body={})
+    probs = compare_resp("SEC qb_bookmark_outsider_refused", ra_bm_ref, rb_bm_ref, strip_ids=True)
+    if probs or ra_bm_ref[0] not in (401, 403):
+        failed.append(("SEC qb_bookmark_outsider_refused", probs or [f"status={ra_bm_ref[0]}"]))
+    else:
+        passed += 1
+
+    # Unbookmark + re-bookmark by teacher
+    ra_ubm = send(rails, "POST", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}/bookmark?unbookmark=1", pseudonym=tp, json_body={})
+    rb_ubm = send(rust, "POST", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}/bookmark?unbookmark=1", pseudonym=tp, json_body={})
+    probs = compare_resp("qb_unbookmark_teacher", ra_ubm, rb_ubm)
+    if probs or ra_ubm[0] != 200:
+        failed.append(("qb_unbookmark_teacher", probs or [f"status={ra_ubm[0]}"]))
+    else:
+        passed += 1
+
+    ra_bm = send(rails, "POST", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}/bookmark", pseudonym=tp, json_body={})
+    rb_bm = send(rust, "POST", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}/bookmark", pseudonym=tp, json_body={})
+    probs = compare_resp("qb_bookmark_teacher", ra_bm, rb_bm, strip_ids=True)
+    if probs or ra_bm[0] != 200:
+        failed.append(("qb_bookmark_teacher", probs or [f"status={ra_bm[0]}"]))
+    else:
+        passed += 1
+
+    # Create assessment question in bank
+    aq_payload = {
+        "question": {
+            "question_name": "Bank AQ 1",
+            "question_text": "<p>Bank question body</p>",
+            "question_type": "short_answer_question",
+            "points_possible": 2,
+            "answers": [{"answer_text": "Yes", "answer_weight": 100}],
+        }
+    }
+    ra_aqc = send(rails, "POST", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}/assessment_questions", pseudonym=tp, json_body=aq_payload)
+    rb_aqc = send(rust, "POST", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}/assessment_questions", pseudonym=tp, json_body=aq_payload)
+    probs = compare_resp("qb_aq_create_teacher", ra_aqc, rb_aqc, strip_ids=True)
+    if probs or ra_aqc[0] != 200:
+        failed.append(("qb_aq_create_teacher", probs or [f"status={ra_aqc[0]}"]))
+    else:
+        passed += 1
+
+    # List bank questions
+    ra_ql = send(rails, "GET", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}/questions", pseudonym=tp)
+    rb_ql = send(rust, "GET", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}/questions", pseudonym=tp)
+    probs = compare_resp("qb_questions_list_teacher", ra_ql, rb_ql, strip_ids=True)
+    if probs or ra_ql[0] != 200:
+        failed.append(("qb_questions_list_teacher", probs or [f"status={ra_ql[0]}"]))
+    else:
+        passed += 1
+
+    if ra_aqc[0] == 200 and rb_aqc[0] == 200:
+        aqid_r = json.loads(ra_aqc[2])["id"]
+        aqid_u = json.loads(rb_aqc[2])["id"]
+        aq_upd = {
+            "question": {
+                "question_name": "Bank AQ 1 Edited",
+                "question_text": "<p>Updated bank body</p>",
+                "question_type": "short_answer_question",
+                "points_possible": 4,
+                "answers": [{"answer_text": "Yep", "answer_weight": 100}],
+            }
+        }
+        ra_aqu = send(rails, "PUT", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}/assessment_questions/{aqid_r}", pseudonym=tp, json_body=aq_upd)
+        rb_aqu = send(rust, "PUT", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}/assessment_questions/{aqid_u}", pseudonym=tp, json_body=aq_upd)
+        probs = compare_resp("qb_aq_update_teacher", ra_aqu, rb_aqu, strip_ids=True)
+        if probs or ra_aqu[0] != 200:
+            failed.append(("qb_aq_update_teacher", probs or [f"status={ra_aqu[0]}"]))
+        else:
+            passed += 1
+
+        # Copy + move question to a second bank
+        ra_b2 = send(rails, "POST", f"/courses/{qb_r['course_id']}/question_banks", pseudonym=tp, json_body={"assessment_question_bank": {"title": "Parity Bank B"}})
+        rb_b2 = send(rust, "POST", f"/courses/{qb_u['course_id']}/question_banks", pseudonym=tp, json_body={"assessment_question_bank": {"title": "Parity Bank B"}})
+        if ra_b2[0] == 200 and rb_b2[0] == 200:
+            bid2_r = json.loads(ra_b2[2])["assessment_question_bank"]["id"]
+            bid2_u = json.loads(rb_b2[2])["assessment_question_bank"]["id"]
+            ra_mv = send(rails, "POST", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}/move_questions", pseudonym=tp, json_body={"assessment_question_bank_id": bid2_r, "questions": {str(aqid_r): "1"}})
+            rb_mv = send(rust, "POST", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}/move_questions", pseudonym=tp, json_body={"assessment_question_bank_id": bid2_u, "questions": {str(aqid_u): "1"}})
+            probs = compare_resp("qb_copy_question_teacher", ra_mv, rb_mv)
+            if probs or ra_mv[0] != 200:
+                failed.append(("qb_copy_question_teacher", probs or [f"status={ra_mv[0]}"]))
+            else:
+                passed += 1
+
+            # Verify destination bank now has 1 question
+            ra_ql2 = send(rails, "GET", f"/courses/{qb_r['course_id']}/question_banks/{bid2_r}/questions", pseudonym=tp)
+            rb_ql2 = send(rust, "GET", f"/courses/{qb_u['course_id']}/question_banks/{bid2_u}/questions", pseudonym=tp)
+            probs = compare_resp("qb_questions_dest_after_copy", ra_ql2, rb_ql2, strip_ids=True)
+            if probs or ra_ql2[0] != 200:
+                failed.append(("qb_questions_dest_after_copy", probs or [f"status={ra_ql2[0]}"]))
+            else:
+                passed += 1
+
+            # User bookmarked banks JSON parity (teacher) + refused other user
+            tid = fx["teacher_id"]
+            ra_ub = send(rails, "GET", f"/users/{tid}/question_banks", pseudonym=tp)
+            rb_ub = send(rust, "GET", f"/users/{tid}/question_banks", pseudonym=tp)
+            probs = compare_resp("qb_user_index_json_teacher", ra_ub, rb_ub, strip_ids=True)
+            if probs or ra_ub[0] != 200:
+                failed.append(("qb_user_index_json_teacher", probs or [f"status={ra_ub[0]}"]))
+            else:
+                passed += 1
+
+            ra_ub_ref = send(rails, "GET", f"/users/{tid}/question_banks", pseudonym=s1p)
+            rb_ub_ref = send(rust, "GET", f"/users/{tid}/question_banks", pseudonym=s1p)
+            probs = compare_resp("qb_user_index_json_other_user_refused", ra_ub_ref, rb_ub_ref, strip_ids=True)
+            if probs or ra_ub_ref[0] not in (401, 403):
+                failed.append(("qb_user_index_json_other_user_refused", probs or [f"status={ra_ub_ref[0]}"]))
+            else:
+                passed += 1
+
+        # Destroy assessment question
+        ra_aqd = send(rails, "DELETE", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}/assessment_questions/{aqid_r}", pseudonym=tp)
+        rb_aqd = send(rust, "DELETE", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}/assessment_questions/{aqid_u}", pseudonym=tp)
+        probs = compare_resp("qb_aq_delete_teacher", ra_aqd, rb_aqd, strip_ids=True)
+        if probs or ra_aqd[0] != 200:
+            failed.append(("qb_aq_delete_teacher", probs or [f"status={ra_aqd[0]}"]))
+        else:
+            passed += 1
+
+    # Destroy bank
+    ra_bd = send(rails, "DELETE", f"/courses/{qb_r['course_id']}/question_banks/{bid_r}", pseudonym=tp)
+    rb_bd = send(rust, "DELETE", f"/courses/{qb_u['course_id']}/question_banks/{bid_u}", pseudonym=tp)
+    probs = compare_resp("qb_delete_teacher", ra_bd, rb_bd, strip_ids=True)
+    if probs or ra_bd[0] != 200:
+        failed.append(("qb_delete_teacher", probs or [f"status={ra_bd[0]}"]))
+    else:
+        passed += 1
+
 total = passed + len(failed)
 print(f"quizzes http_diff: {passed}/{total} identical")
 if failed:
