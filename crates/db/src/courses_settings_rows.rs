@@ -286,3 +286,95 @@ pub async fn unpublishable(pool: &PgPool, course_id: i64) -> Result<bool, sqlx::
     .fetch_one(pool)
     .await
 }
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct AlertRow {
+    pub id: i64,
+    pub recipients: String,
+    pub repetition: Option<i32>,
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct AlertCriterionRow {
+    pub id: i64,
+    pub alert_id: i64,
+    pub criterion_type: Option<String>,
+    pub threshold: Option<f64>,
+}
+
+pub async fn course_alerts(
+    pool: &PgPool,
+    course_id: i64,
+) -> Result<(Vec<AlertRow>, Vec<AlertCriterionRow>), sqlx::Error> {
+    let alerts: Vec<AlertRow> = sqlx::query_as(
+        "SELECT id, recipients, repetition FROM public.alerts
+         WHERE context_type = 'Course' AND context_id = $1
+         ORDER BY id ASC",
+    )
+    .bind(course_id)
+    .fetch_all(pool)
+    .await?;
+    if alerts.is_empty() {
+        return Ok((alerts, vec![]));
+    }
+    let ids: Vec<i64> = alerts.iter().map(|a| a.id).collect();
+    let criteria: Vec<AlertCriterionRow> = sqlx::query_as(
+        "SELECT id, alert_id, criterion_type, threshold FROM public.alert_criteria
+         WHERE alert_id = ANY($1)
+         ORDER BY id ASC",
+    )
+    .bind(&ids)
+    .fetch_all(pool)
+    .await?;
+    Ok((alerts, criteria))
+}
+
+/// `Course#export_warnings`: (course_has_inactive_gs, any_active_assignment_has_inactive_gs).
+pub async fn course_export_warning_flags(
+    pool: &PgPool,
+    course_id: i64,
+    grading_standard_id: Option<i64>,
+) -> Result<(bool, bool), sqlx::Error> {
+    let course_inactive = if let Some(gs_id) = grading_standard_id {
+        sqlx::query_scalar(
+            "SELECT EXISTS(
+                SELECT 1 FROM public.grading_standards
+                WHERE id = $1 AND workflow_state <> 'active'
+            )",
+        )
+        .bind(gs_id)
+        .fetch_one(pool)
+        .await?
+    } else {
+        false
+    };
+    let asg_inactive: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.assignments a
+            JOIN public.grading_standards gs ON gs.id = a.grading_standard_id
+            WHERE a.context_type = 'Course' AND a.context_id = $1
+              AND a.workflow_state <> 'deleted'
+              AND gs.workflow_state <> 'active'
+        )",
+    )
+    .bind(course_id)
+    .fetch_one(pool)
+    .await?;
+    Ok((course_inactive, asg_inactive))
+}
+
+/// `Account#manually_created_courses_account` lookup (existing row only).
+pub async fn manually_created_courses_account_id(
+    pool: &PgPool,
+    root_account_id: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM public.accounts
+         WHERE root_account_id = $1 AND workflow_state <> 'deleted'
+           AND settings LIKE '%manually_created_courses_account: true%'
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(root_account_id)
+    .fetch_optional(pool)
+    .await
+}
