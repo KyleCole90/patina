@@ -565,10 +565,8 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
         ));
     }
 
-    // Async batch -> fall back so Rails enqueues Delayed::Job for ConversationBatch#deliver
-    if (batch_private_messages || batch_group_messages) && params.get("mode") == Some("async") {
-        return Err(Fallback("async conversation batch delayed job"));
-    }
+    let is_async_batch =
+        (batch_private_messages || batch_group_messages) && params.get("mode") == Some("async");
 
     // Validate forwarded_message_ids
     let (forwarded_ids_str, fwd_has_att, fwd_has_media) =
@@ -647,10 +645,38 @@ pub async fn create(call: Call, lang: Option<String>) -> Outcome {
             context_id,
             subject.as_deref(),
             batch_group_messages,
-            "sending",
+            if is_async_batch { "created" } else { "sending" },
             now,
         )
         .await?;
+
+        if is_async_batch {
+            let default_shard = canvas_db::default_shard_id(pool).await?;
+            let job = canvas_jobs::ruby::RubyJob::PerformableMethod(
+                canvas_jobs::ruby::PerformableMethod::on_record(
+                    "ConversationBatch",
+                    batch.id,
+                    "deliver",
+                )
+                .kwarg("update_progress", canvas_jobs::ruby::RubyValue::Bool(true)),
+            );
+            let opts = canvas_jobs::ruby::RubyOptions {
+                shard_id: canvas_jobs::ruby::shard_id_from_default(default_shard),
+                ..canvas_jobs::ruby::RubyOptions::default()
+            };
+            let mut conn = pool.acquire().await?;
+            canvas_jobs::ruby::enqueue(&mut conn, &job, &opts, now)
+                .await
+                .map_err(|_| Fallback("enqueue conversation_batch deliver"))?;
+            let mut resp = call.enc.render(StatusCode::ACCEPTED, json!([]));
+            if let Ok(hv) = HeaderValue::from_str(&batch.id.to_string()) {
+                resp.headers_mut().insert(
+                    header::HeaderName::from_static("x-conversation-batch-id"),
+                    hv,
+                );
+            }
+            return Ok(resp);
+        }
 
         let mut cp_ids: Vec<i64> = Vec::with_capacity(recipients.len());
         let mut created_msg_ids: Vec<String> = Vec::with_capacity(recipients.len());
