@@ -247,7 +247,7 @@ async fn course_tabs_action(
         return Err(Fallback("course_subject_tabs"));
     }
 
-    let (can_read, tabs) = match compute_course_tabs(&call, &course).await? {
+    let (can_read, tabs) = match compute_course_tabs(&call, &course, true).await? {
         Some(v) => v,
         None => return Ok(call.error(ApiError::NotFound)),
     };
@@ -302,7 +302,7 @@ async fn update_course_tab_action(
         return Ok(unauthorized(&call));
     }
 
-    let Some((_can_read, tabs)) = compute_course_tabs(&call, &course).await? else {
+    let Some((_can_read, tabs)) = compute_course_tabs(&call, &course, false).await? else {
         return Ok(call.error(ApiError::NotFound));
     };
 
@@ -605,6 +605,7 @@ async fn group_tabs_action(
 async fn compute_course_tabs(
     call: &Call,
     course: &cdb::CourseFull,
+    allow_k5: bool,
 ) -> Result<Option<(bool, Vec<Tab>)>, Fallback> {
     let pool = call.ctx.app.db.default_pool();
     if course.horizon_course || course.homeroom_course {
@@ -638,7 +639,8 @@ async fn compute_course_tabs(
     if chain.iter().any(|a| Settings::parse(a.settings.as_deref()).truthy("horizon_account")) {
         return Err(Fallback("horizon account"));
     }
-    if resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0 {
+    let k5_subject = resolve_inherited_bool(&chain, "enable_as_k5_account", false)?.0;
+    if k5_subject && !allow_k5 {
         return Err(Fallback("canvas for elementary tabs"));
     }
 
@@ -697,7 +699,11 @@ async fn compute_course_tabs(
         tools,
     };
     let can = |r: &str| rights.get(r).copied().unwrap_or(false);
-    let tabs = nav::course_tabs(&cf, &can);
+    let tabs = if k5_subject {
+        nav::elementary_course_nav_tabs(&cf, &can)
+    } else {
+        nav::course_tabs(&cf, &can)
+    };
     Ok(Some((true, tabs)))
 }
 

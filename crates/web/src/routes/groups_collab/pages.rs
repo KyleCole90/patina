@@ -44,7 +44,7 @@ async fn course_groups_page(req: Req, raw_course: String) -> Result<Response, Fa
         return Err(Fallback("groups HTML with query filters"));
     }
 
-    let shell = Shell::load(&req).await?;
+    let shell = Shell::load_k5(&req).await?;
     let extra = &[
         "read_roster",
         "read_as_admin",
@@ -54,7 +54,7 @@ async fn course_groups_page(req: Req, raw_course: String) -> Result<Response, Fa
         "view_group_pages",
         "participate_as_student",
     ];
-    let ctx = CourseShell::load(&req, &shell, course_id, extra).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, extra).await?;
     if !ctx.can("read_roster") {
         return Err(Fallback("groups HTML unauthorized"));
     }
@@ -93,8 +93,21 @@ async fn course_groups_page(req: Req, raw_course: String) -> Result<Response, Fa
     ];
 
     let title = format!("Course Groups: {course_name}");
+    let k5_nick = if ctx.elementary_subject() {
+        let friendly = canvas_policy::facts::Settings::parse(course.settings.as_deref())
+            .str("alt_name")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match friendly {
+            Some(f) => Some(f),
+            None => canvas_db::courses_rows::course_nickname_for_user(pool, me, course_id).await?,
+        }
+    } else {
+        None
+    };
+    let display_name = k5_nick.clone().unwrap_or_else(|| course_name.clone());
 
-    let page_spec = if can_manage_any {
+    let mut page_spec = if can_manage_any {
         let categories =
             gdb::list_context_group_categories_for_html(pool, "Course", course_id, Some(false))
                 .await?;
@@ -128,15 +141,19 @@ async fn course_groups_page(req: Req, raw_course: String) -> Result<Response, Fa
         env.insert("student_section_count".into(), json!(student_section_count));
         env.insert("self_signup_deadline_enabled".into(), json!(deadline_flag));
 
-        ctx.page(Page {
-            title: Some(title),
-            js_bundles: vec!["manage_groups"],
-            env,
-            crumbs,
-            active_tab: Some("people"),
-            instui_topnav: true,
-            ..Page::default()
-        })
+        ctx.page_with_k5_mode(
+            &shell,
+            Page {
+                title: Some(title),
+                js_bundles: vec!["manage_groups"],
+                env,
+                crumbs,
+                active_tab: Some("people"),
+                instui_topnav: true,
+                ..Page::default()
+            },
+            display_name,
+        )
     } else {
         // `context_groups.html.erb` for Course (always renders React/Backbone `js_bundle :groups`)
         let allow_student_groups = course.allow_student_organized_groups.unwrap_or(false)
@@ -149,16 +166,23 @@ async fn course_groups_page(req: Req, raw_course: String) -> Result<Response, Fa
         env.insert("CAN_VIEW_PAGES".into(), json!(ctx.can("view_group_pages")));
         let _ = me;
 
-        ctx.page(Page {
-            title: Some(title),
-            js_bundles: vec!["groups"],
-            env,
-            crumbs,
-            active_tab: Some("people"),
-            instui_topnav: true,
-            ..Page::default()
-        })
+        ctx.page_with_k5_mode(
+            &shell,
+            Page {
+                title: Some(title),
+                js_bundles: vec!["groups"],
+                env,
+                crumbs,
+                active_tab: Some("people"),
+                instui_topnav: true,
+                ..Page::default()
+            },
+            display_name,
+        )
     };
+    if let (Some(nick), Some(first)) = (k5_nick, page_spec.crumbs.first_mut()) {
+        first.name = nick;
+    }
 
     page::render(&req, &shell, page_spec).await
 }

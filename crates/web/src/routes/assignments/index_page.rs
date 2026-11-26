@@ -71,8 +71,8 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
         return Err(Fallback("assignments#index format suffix"));
     }
     let course_id = parse_id(&raw_course, "course_id")?;
-    let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, course_id, EXTRA_RIGHTS).await?;
+    let shell = Shell::load_k5(&req).await?;
+    let ctx = CourseShell::load_k5(&req, &shell, course_id, EXTRA_RIGHTS).await?;
     if !ctx.can("read") {
         return Err(Fallback("assignments#index unauthorized HTML"));
     }
@@ -405,25 +405,46 @@ async fn assignments_index_inner(req: Req, raw_course: String) -> Result<Respons
         && !ctx.tab_hidden(page::nav::TAB_ASSIGNMENTS))
     .then(|| format!("/courses/{course_id}/student_view/1"));
 
-    let page = ctx.page(Page {
-        title: Some(title),
-        js_bundles: vec!["assignment_index"],
-        css_bundles: vec!["new_assignments"],
-        env,
-        body_classes: vec!["with_item_groups"],
-        keyboard_navigation: Some("true".into()),
-        crumbs: vec![Crumb::link(
-            "Assignments",
-            format!("{}/courses/{course_id}/assignments", shell.base_url),
-        )],
-        active_tab: Some("assignments"),
-        context_in_env: true,
-        content: "<div id=\"hidden\"></div>\n".into(),
-        prefetches,
-        padless: true,
-        student_view_button,
-        ..Page::default()
-    });
+    let k5_nick = if ctx.elementary_subject() {
+        let friendly = Settings::parse(course_env.settings.as_deref())
+            .str("alt_name")
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match friendly {
+            Some(f) => Some(f),
+            None => canvas_db::courses_rows::course_nickname_for_user(pool, me, course_id).await?,
+        }
+    } else {
+        None
+    };
+    let display_name = k5_nick.clone().unwrap_or_else(|| course_name.to_string());
+
+    let mut page = ctx.page_with_k5_mode(
+        &shell,
+        Page {
+            title: Some(title),
+            js_bundles: vec!["assignment_index"],
+            css_bundles: vec!["new_assignments"],
+            env,
+            body_classes: vec!["with_item_groups"],
+            keyboard_navigation: Some("true".into()),
+            crumbs: vec![Crumb::link(
+                "Assignments",
+                format!("{}/courses/{course_id}/assignments", shell.base_url),
+            )],
+            active_tab: Some("assignments"),
+            context_in_env: true,
+            content: "<div id=\"hidden\"></div>\n".into(),
+            prefetches,
+            padless: true,
+            student_view_button,
+            ..Page::default()
+        },
+        display_name,
+    );
+    if let (Some(nick), Some(first)) = (k5_nick, page.crumbs.first_mut()) {
+        first.name = nick;
+    }
     page::render(&req, &shell, page).await
 }
 
