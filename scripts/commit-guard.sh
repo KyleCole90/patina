@@ -3,17 +3,30 @@
 # build on their own. It checks HEAD plus exactly what is being committed, in
 # a throwaway worktree, so code that only compiles with someone's uncommitted
 # files can't land and break every other worker's build (wave 3 had three).
-# Called from .git/hooks/pre-commit; a no-op when no Rust file is staged.
+#   commit-guard.sh               hook mode: HEAD plus the staged diff
+#   commit-guard.sh --commit SHA  check an unpublished commit object
+#                                 (commit-paths.sh, which holds no lock)
+# Called from .git/hooks/pre-commit; a no-op when no Rust file changes.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
-git diff --cached --name-only | grep -qE '^rust/(crates/|Cargo\.toml)' || exit 0
-patch=$(mktemp /scratch/wt/guard-patch.XXXXXX)
+if [[ ${1:-} == --commit ]]; then
+  sha=$2
+  git diff --name-only "$sha^" "$sha" | grep -qE '^rust/(crates/|Cargo\.toml)' || exit 0
+else
+  sha=
+  git diff --cached --name-only | grep -qE '^rust/(crates/|Cargo\.toml)' || exit 0
+  patch=$(mktemp /scratch/wt/guard-patch.XXXXXX)
+  git diff --cached --binary >"$patch"
+fi
 wt=$(mktemp -d /scratch/wt/guard.XXXXXX)
-trap 'rm -f "$patch"; unset GIT_INDEX_FILE; git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
-git diff --cached --binary >"$patch"
+trap 'rm -f "${patch:-}"; unset GIT_INDEX_FILE; git worktree remove --force "$wt" >/dev/null 2>&1; rm -rf "$wt"' EXIT
 unset GIT_INDEX_FILE
-git worktree add -q --detach "$wt" HEAD
-git -C "$wt" apply --index "$patch"
+if [[ -n $sha ]]; then
+  git worktree add -q --detach "$wt" "$sha"
+else
+  git worktree add -q --detach "$wt" HEAD
+  git -C "$wt" apply --index "$patch"
+fi
 cd "$wt/rust"
 # one shared target dir: cargo's lock queues concurrent guards instead of
 # rebuilding the workspace once per worker
