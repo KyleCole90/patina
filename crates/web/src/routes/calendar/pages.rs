@@ -1015,18 +1015,132 @@ async fn appointment_group_edit_page(req: Req, raw_id: String) -> Result<Respons
     page::render(&req, &shell, page).await
 }
 
-pub async fn calendar_event_new_html(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("calendar_events#new rce_js_env HTML"))
-    })
-    .await
+pub async fn calendar_event_new_html(
+    State(app): State<AppState>,
+    Path(path): Path<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| calendar_event_form_page(req, path, false)).await
 }
 
-pub async fn calendar_event_edit_html(State(app): State<AppState>, req: Request) -> Response {
-    page::serve(app, req, |_| async {
-        Err(Fallback("calendar_events#edit rce_js_env HTML"))
-    })
-    .await
+pub async fn calendar_event_edit_html(
+    State(app): State<AppState>,
+    Path(path): Path<HashMap<String, String>>,
+    req: Request,
+) -> Response {
+    page::serve(app, req, move |req| calendar_event_form_page(req, path, true)).await
+}
+
+/// `calendar_events#new` and `#edit` (both render `new.html.erb`) for a
+/// course context. Other contexts, conferences, `return_to` and
+/// unauthorized users go to Rails.
+async fn calendar_event_form_page(
+    req: Req,
+    path: HashMap<String, String>,
+    edit: bool,
+) -> Result<Response, Fallback> {
+    let raw_course = path
+        .get("course_id")
+        .ok_or(Fallback("calendar_events form non-course context"))?;
+    let cid = parse_id(raw_course)?;
+    let event_id = match path.get("id") {
+        Some(raw) if edit => Some(parse_id(raw)?),
+        _ => None,
+    };
+    if req.params.has("return_to") || req.params.has("web_conference") {
+        return Err(Fallback("calendar_events form return_to or web_conference"));
+    }
+    let shell = Shell::load(&req).await?;
+    let pool = req.ctx.app.db.default_pool();
+    // add_conference_types_to_js_env: no conference plugin or LTI
+    // conference tool means an empty conference_types list.
+    if !shell.tools.is_empty() || cdb::any_enabled_web_conference_plugin(pool).await? {
+        return Err(Fallback("calendar_events form conference types"));
+    }
+    let ctx = page::CourseShell::load(
+        &req,
+        &shell,
+        cid,
+        &["manage_calendar", "manage_files_add", "manage_files_edit", "read_as_admin"],
+    )
+    .await?;
+    let title = match event_id {
+        None => {
+            // authorized_action(@event, :create): context :manage_calendar
+            if !ctx.can("manage_calendar") {
+                return Err(Fallback("calendar_events#new not authorized"));
+            }
+            req.params.get("title").map(str::to_string)
+        }
+        Some(id) => {
+            let ev = cdb::calendar_event_by_id(pool, id)
+                .await?
+                .ok_or(Fallback("calendar event not found"))?;
+            // :update_content on a plain course event: not locked or
+            // deleted, and the event's context :manage_calendar.
+            if ev.context_type != "Course"
+                || ev.context_id != cid
+                || ev.workflow_state != "active"
+                || ev.parent_calendar_event_id.is_some()
+                || !ctx.can("manage_calendar")
+            {
+                return Err(Fallback("calendar_events#edit event or rights"));
+            }
+            ev.title
+        }
+    };
+    let account_chain = canvas_db::page_env_store::account_chain_settings(pool, ctx.course.account_id).await?;
+    let mut env = Map::new();
+    page::rce::insert_rce_js_env(
+        &mut env,
+        &page::rce::RceInputs {
+            pool,
+            test_mode: req.ctx.app.test_mode,
+            domain: &shell.host,
+            has_user: true,
+            context: page::rce::RceContext::Course {
+                account_id: ctx.course.account_id,
+                can_upload_files: ctx.can("manage_files_add"),
+                can_edit_files: ctx.can("manage_files_edit"),
+                read_as_admin: ctx.can("read_as_admin"),
+                files_tab_enabled: ctx.tab_enabled(page::nav::TAB_FILES),
+            },
+            account_chain: Some(&account_chain),
+        },
+    )
+    .await?;
+    env.insert("conferences".into(), json!({ "conference_types": [] }));
+    let base = &shell.base_url;
+    env.insert(
+        "CALENDAR_EVENT".into(),
+        json!({
+            "id": event_id,
+            "context_code": format!("course_{cid}"),
+            "return_to_url": format!("{base}/calendar?include_contexts=course_{cid}"),
+            "sections_url": format!("/api/v1/courses/{cid}/sections"),
+        }),
+    );
+    env.insert("CALENDAR".into(), json!({}));
+    env.insert("K5_ACCOUNT".into(), json!(false));
+    let mut crumbs = vec![page::nav::Crumb::link(
+        "Calendar Events",
+        format!("{base}/calendar?include_contexts=course_{cid}"),
+    )];
+    if event_id.is_none() {
+        crumbs.push(page::nav::Crumb::link(
+            "New Calendar Event",
+            format!("/courses/{cid}/calendar_events/new"),
+        ));
+    }
+    let page = ctx.page(Page {
+        title: Some(title.unwrap_or_else(|| "New Calendar Event".into())),
+        js_bundles: vec!["edit_calendar_event"],
+        css_bundles: vec!["tinymce", "edit_calendar_event_full"],
+        env,
+        crumbs,
+        ..Page::default()
+    });
+    page::render(&req, &shell, page).await
 }
 
 pub async fn calendar_event_show_html(State(app): State<AppState>, req: Request) -> Response {
