@@ -1596,9 +1596,9 @@ async fn course_settings_page(req: Req, raw_id: String) -> Result<Response, Fall
     }
     content.push_str("</div>\n      </div>\n");
 
-    // File Storage
-    let quota_bytes = course.storage_quota.unwrap_or(524_288_000);
-    let quota_mb = quota_bytes / 1_048_576;
+    // File Storage (`Course#storage_quota_mb` uses `1.decimal_megabytes = 1_000_000`)
+    let quota_bytes = course.storage_quota.unwrap_or(500_000_000);
+    let quota_mb = quota_bytes / 1_000_000;
     content.push_str("      <div class=\"form-row\">\n        <div class=\"form-label\"><label for=\"course_storage_quota_mb\">File Storage:</label></div>\n        <div>");
     if can_manage && can_manage_storage_quotas {
         let _ = write!(content, "<input style=\"width: 50px;\" title=\"megabytes\" value=\"{quota_mb}\" type=\"text\" name=\"course[storage_quota_mb]\" id=\"course_storage_quota_mb\" />");
