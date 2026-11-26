@@ -49,7 +49,8 @@ def make_user(name)
 end
 
 teacher = make_user("teacher")
-[course_default, course_term, course_sub, course_lti].each do |c|
+course_deleted = Course.create!(account: root, name: "Gone 505", course_code: "G505", workflow_state: "available")
+[course_default, course_term, course_sub, course_lti, course_deleted].each do |c|
   c.enroll_teacher(teacher, enrollment_state: "active")
 end
 
@@ -109,6 +110,13 @@ course_lti.context_external_tools.create!(
 
 fake_student = course_default.student_view_student
 
+course_deleted.destroy
+other_root = Account.create!(name: "Other Root")
+course_other = Course.create!(account: other_root, name: "Other 606", course_code: "O606", workflow_state: "available")
+course_other.wiki_pages.create!(title: "Page1", workflow_state: "active")
+course_other.enroll_teacher(teacher, enrollment_state: "active")
+course_other.enroll_student(student_groups, enrollment_state: "active")
+
 admin_token = admin.access_tokens.create!(purpose: "parity").full_token
 student_token = student_groups.access_tokens.create!(purpose: "parity").full_token
 
@@ -124,6 +132,8 @@ puts JSON.generate(
   course_term: course_term.id,
   course_sub: course_sub.id,
   course_lti: course_lti.id,
+  course_deleted: course_deleted.id,
+  course_other: course_other.id,
   teacher_p: teacher.pseudonym.id,
   admin_p: admin.pseudonym.id,
   sub_admin_p: sub_admin.pseudonym.id,

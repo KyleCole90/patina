@@ -214,7 +214,7 @@ async fn front_page_inner(req: Req, raw_course: String) -> Result<Response, Fall
 
     // Front page exists: render wiki_pages/show HTML
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     guard_blueprint(pool, cid).await?;
     guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
     guard_show_flags(&fenv, &shell, &course, false).await?;
@@ -328,7 +328,7 @@ async fn course_index_inner(
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
@@ -513,7 +513,7 @@ async fn course_show_inner(
 
     // Canonical HTML render
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     guard_blueprint(pool, cid).await?;
     guard_page_unported(pool, &ctx, cid, shell.user.id, &pg).await?;
     let is_student = ctx.can("participate_as_student");
@@ -668,7 +668,7 @@ async fn course_edit_inner(
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(mut course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
@@ -926,7 +926,7 @@ async fn course_revisions_inner(
 ) -> Result<Response, Fallback> {
     let cid = parse_id(&raw_course)?;
     let shell = Shell::load(&req).await?;
-    let ctx = CourseShell::load(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
+    let ctx = CourseShell::load_any_root(&req, &shell, cid, WIKI_HTML_EXTRA_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
     let Some(course) = db::find_course(pool, cid).await? else {
         return Err(Fallback("course not found"));
@@ -1242,10 +1242,10 @@ async fn guard_show_flags(
     course: &CourseRow,
     is_student: bool,
 ) -> Result<(), Fallback> {
-    if flag_on(fenv, ContextRef::Account(shell.root.id), "outcome_alignment_non_scoring_content").await? {
+    if flag_on(fenv, ContextRef::Account(course.root_account_id), "outcome_alignment_non_scoring_content").await? {
         return Err(Fallback("outcome_alignment_non_scoring_content"));
     }
-    if flag_on(fenv, ContextRef::Account(shell.root.id), "immersive_reader_wiki_pages").await?
+    if flag_on(fenv, ContextRef::Account(course.root_account_id), "immersive_reader_wiki_pages").await?
         || flag_on(fenv, ContextRef::User(shell.user.id), "user_immersive_reader_wiki_pages").await?
     {
         return Err(Fallback("immersive_reader_wiki_pages"));
