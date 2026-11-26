@@ -1,0 +1,427 @@
+//! `POST /courses/:course_id/modules/:context_module_id/items`
+//! (`ContextModulesController#add_item`, which calls `ContextModule#add_item`).
+//!
+//! Ported item types: pages, files, assignments (not quiz/discussion/page
+//! backed), classic quizzes, external URLs and text headers. Discussions
+//! (stream item callbacks), external tools (LTI lookups) and anything that
+//! triggers `SubmissionLifecycleManager` or course pace syncs fall back.
+
+use canvas_db::modules_rows::{self as mdb, NewModuleTag};
+use canvas_policy::enrollment_facts::GroupScope;
+use canvas_policy::ids::{CourseId, UserId};
+use canvas_serializers::assignment::AssignmentView;
+use canvas_serializers::context_module::{ModuleItemArgs, ModuleNeed, ModuleRows, ModuleView};
+use canvas_serializers::View;
+use serde_json::{Map, Value, json};
+
+use super::html_fragments::{
+    item_assignment, item_can_manage_assign_to, item_cyoe_able, item_duplicate_able, item_graded,
+    item_publish_at, item_publishable, item_publishable_id, item_unpublishable, load_fragment_data,
+};
+use super::web_actions::content_tag_as_json;
+use super::{
+    ModPerm, Outcome, check_english, course_has_course_paces_setting, encryption_key, find_course,
+    jwt_encryption_key, map_unported, parse_id, require_web_user, wants_json, web_json,
+    web_status_json, web_unauthorized,
+};
+use crate::api::{ApiError, Call, Fallback};
+
+/// `String#underscore` for the item type names the add-item dialogs send.
+fn underscore(s: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = s.replace("::", "/").chars().collect();
+    for (i, c) in chars.iter().enumerate() {
+        if c.is_ascii_uppercase() {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            if prev.is_some_and(|p| p.is_ascii_lowercase() || p.is_ascii_digit()) {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(if *c == '-' { '_' } else { *c });
+        }
+    }
+    out
+}
+
+/// Ruby `String#to_i`.
+fn ruby_to_i(s: &str) -> i64 {
+    let t = s.trim_start();
+    let (sign, rest) = match t.strip_prefix('-') {
+        Some(r) => (-1, r),
+        None => (1, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i64>().map(|n| n * sign).unwrap_or(0)
+}
+
+/// ActiveModel boolean cast (`""` and absent are nil).
+fn cast_bool(v: Option<&str>) -> Option<bool> {
+    match v {
+        None | Some("") => None,
+        Some("0" | "f" | "F" | "false" | "FALSE" | "off" | "OFF") => Some(false),
+        Some(_) => Some(true),
+    }
+}
+
+/// `validates_as_url` (`CanvasHttp.validate_url`) for URLs it stores unchanged.
+fn plain_http_url(u: &str) -> bool {
+    let rest = u
+        .strip_prefix("http://")
+        .or_else(|| u.strip_prefix("https://"));
+    let Some(rest) = rest else { return false };
+    let host_end = rest.find(['/', '?', '#', ':']).unwrap_or(rest.len());
+    let host = &rest[..host_end];
+    !host.is_empty()
+        && host.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+        && u.chars().all(|c| c.is_ascii_graphic() && !"<>\"{}|\\^`".contains(c))
+}
+
+pub(crate) async fn add_item_action(
+    call: Call,
+    raw_course: String,
+    raw_module: String,
+    lang: Option<String>,
+    accept: Option<String>,
+) -> Outcome {
+    require_web_user(&call)?;
+    let course = match find_course(&call, &raw_course).await? {
+        Ok(c) => c,
+        Err(res) => return Ok(res),
+    };
+    check_english(&call, lang.as_deref(), Some(&course)).await?;
+    let module_id = parse_id(&raw_module, "non-numeric module id")?;
+    let pool = call.ctx.app.db.default_pool();
+    let me = call.ctx.login.as_ref().map(|l| l.user.id);
+    let Some(cm) = mdb::context_modules_by_ids(pool, &[module_id])
+        .await?
+        .into_iter()
+        .find(|m| m.context_id == course.id && m.context_type == "Course" && !m.deleted())
+    else {
+        return Ok(call.error(ApiError::NotFound));
+    };
+    let scope = GroupScope {
+        users: me.into_iter().map(UserId).collect(),
+        courses: vec![CourseId(course.id)],
+        ..Default::default()
+    };
+    let mut perm = ModPerm::load(&call, scope, None, &[cm.id], &[]).await?;
+    let allowed = perm
+        .ask(|p| {
+            let c = &p.facts.courses[&CourseId(course.id)];
+            me.is_some()
+                && (p.grants(c, me.map(UserId), "manage_course_content_add")
+                    || p.grants(c, me.map(UserId), "manage_course_content_edit"))
+        })
+        .await?;
+    if !allowed {
+        return web_unauthorized(&call, wants_json(accept.as_deref()));
+    }
+    let me = me.ok_or(Fallback("add_item without user"))?;
+    if course_has_course_paces_setting(&course) {
+        return Err(Fallback("context_modules#add_item with course_paces"));
+    }
+    if call.params.has("item[iframe]") || call.params.has("item[iframe][width]") {
+        return Err(Fallback("context_modules#add_item launch dimensions"));
+    }
+
+    let p = |k: &str| call.params.get(&format!("item[{k}]"));
+    let kind = p("type").map(underscore);
+    let kind = match kind.as_deref() {
+        Some("page") => "wiki_page".to_string(),
+        Some("file") => "attachment".to_string(),
+        Some("discussion") => "discussion_topic".to_string(),
+        Some("sub_header") => "context_module_sub_header".to_string(),
+        Some(k) => k.to_string(),
+        None => String::new(),
+    };
+
+    // The quiz `content_details` serializer is not ported; it would fail after the write.
+    if kind == "quiz" {
+        return Err(Fallback("add_item quiz content_details"));
+    }
+    // Content lookup (`item` in Rails); a missing one renders the 400 below.
+    let asset = match kind.as_str() {
+        "wiki_page" | "attachment" | "assignment" | "quiz" => match p("id") {
+            None | Some("new") | Some("") => None,
+            Some(raw) if raw.bytes().all(|b| b.is_ascii_digit()) => {
+                let id: i64 = raw.parse().map_err(|_| Fallback("add_item id overflow"))?;
+                mdb::add_item_asset(pool, course.id, &kind, id).await?
+            }
+            Some(_) => return Err(Fallback("add_item non-numeric item id")),
+        },
+        "external_url" | "context_module_sub_header" => None,
+        "discussion_topic" => return Err(Fallback("add_item discussion stream items")),
+        "context_external_tool" | "external_tool" | "lti/message_handler" => {
+            return Err(Fallback("add_item external tool"));
+        }
+        _ => None,
+    };
+    let tableless = matches!(kind.as_str(), "external_url" | "context_module_sub_header");
+    if !tableless && asset.is_none() {
+        return Ok(web_status_json(
+            &call,
+            axum::http::StatusCode::BAD_REQUEST,
+            json!({"error": "Could not find item to tag"}),
+        ));
+    }
+    if let Some(a) = &asset {
+        if kind == "assignment"
+            && a.submission_types.as_deref().is_some_and(|s| {
+                s.contains("online_quiz") || s.contains("discussion_topic") || s.contains("wiki_page")
+            })
+        {
+            return Err(Fallback("add_item assignment submittable_object"));
+        }
+        if a.workflow_state == "deleted" {
+            return Err(Fallback("add_item deleted content"));
+        }
+        if matches!(kind.as_str(), "assignment" | "quiz")
+            && mdb::module_has_active_overrides(pool, cm.id).await?
+        {
+            return Err(Fallback("add_item SubmissionLifecycleManager recompute"));
+        }
+    }
+
+    let (content_type, table) = match kind.as_str() {
+        "wiki_page" => ("WikiPage", "wiki_pages"),
+        "attachment" => ("Attachment", "attachments"),
+        "assignment" => ("Assignment", "assignments"),
+        "quiz" => ("Quizzes::Quiz", "quizzes"),
+        "external_url" => ("ExternalUrl", ""),
+        _ => ("ContextModuleSubHeader", ""),
+    };
+    let workflow_state = match (&asset, kind.as_str()) {
+        (None, _) => "unpublished",
+        (Some(a), "assignment") => if a.workflow_state == "published" { "active" } else { "unpublished" },
+        (Some(a), "quiz") => if a.workflow_state == "available" { "active" } else { "unpublished" },
+        (Some(a), _) => if a.workflow_state == "active" { "active" } else { "unpublished" },
+    };
+    let title = match p("title") {
+        Some(t) => t.to_string(),
+        None => asset
+            .as_ref()
+            .and_then(|a| a.title.clone())
+            .unwrap_or_else(|| "No title".to_string()),
+    };
+    let indent = match p("indent") {
+        None => Some(0),
+        Some("") => None,
+        Some(s) => Some(i32::try_from(ruby_to_i(s)).map_err(|_| Fallback("add_item indent range"))?),
+    };
+    let (url, new_tab) = if kind == "external_url" {
+        let url = match p("url") {
+            None => None,
+            Some(u) if plain_http_url(u) => Some(u),
+            Some(_) => return Err(Fallback("add_item url normalization or validation")),
+        };
+        let new_tab = cast_bool(p("new_tab"));
+        // `update_module_link_default_tab` writes a user preference.
+        let prefs = mdb::user_preferences_raw(pool, me).await?;
+        if new_tab == Some(true)
+            || prefs.is_some_and(|y| y.contains("module_links_default_new_tab"))
+        {
+            return Err(Fallback("add_item module_links_default_new_tab preference"));
+        }
+        (url, new_tab)
+    } else {
+        (None, None)
+    };
+
+    let requested = p("position").map(ruby_to_i).filter(|n| *n > 0);
+    let position = match requested {
+        Some(n) => {
+            let used = mdb::module_tag_positions(pool, cm.id).await?;
+            let mut target = i32::try_from(n).map_err(|_| Fallback("add_item position range"))?;
+            while used.contains(&target) {
+                target += 1;
+            }
+            target
+        }
+        None => mdb::max_tag_position(pool, cm.id).await? + 1,
+    };
+
+    let now = call.ctx.clock.now_naive();
+    let tag_id = mdb::insert_module_tag(
+        pool,
+        &NewModuleTag {
+            course_id: course.id,
+            root_account_id: course.root_account_id,
+            module_id: cm.id,
+            content_id: asset.as_ref().map_or(0, |a| a.id),
+            content_type,
+            title: &title,
+            url,
+            new_tab,
+            position,
+            indent,
+            workflow_state,
+        },
+        now,
+    )
+    .await?;
+    if let Some(a) = &asset {
+        mdb::mark_could_be_locked(pool, table, &[a.id]).await?;
+    }
+    mdb::touch_context_modules(pool, &[cm.id], now).await?;
+    mdb::touch_course(pool, course.id, now).await?;
+
+    // Past this point the row exists: a fallback would make Rails add it again.
+    match render_added(&call, &course, &cm, &mut perm, tag_id, me, now).await {
+        Ok(res) => Ok(res),
+        Err(Fallback(reason)) => {
+            tracing::error!(reason, tag_id, "add_item render failed after write");
+            Ok(call.error(ApiError::Status(axum::http::StatusCode::INTERNAL_SERVER_ERROR)))
+        }
+    }
+}
+
+async fn render_added(
+    call: &Call,
+    course: &mdb::CourseRow,
+    cm: &mdb::ContextModuleRow,
+    perm: &mut ModPerm<'_>,
+    tag_id: i64,
+    me: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<axum::response::Response, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let tag = mdb::content_tags_by_ids(pool, &[tag_id])
+        .await?
+        .into_iter()
+        .next()
+        .ok_or(Fallback("add_item tag reload"))?;
+    let all_mods = mdb::course_modules(pool, course.id, true).await?;
+    let data = load_fragment_data(
+        pool,
+        perm,
+        course,
+        Some(me),
+        false,
+        true,
+        false,
+        false,
+        false,
+        std::slice::from_ref(&tag),
+        &all_mods,
+    )
+    .await?;
+
+    let details = content_details_json(call, course, cm, &tag, me, now).await?;
+    let asg = item_assignment(&tag, &data);
+    let publish_at = item_publish_at(Some(&tag), &data);
+    let can_manage_assign_to = match tag.content_type_str() {
+        "ExternalUrl" | "ContextModuleSubHeader" => Value::Null,
+        _ => Value::Bool(item_can_manage_assign_to(&tag, &data)),
+    };
+    let quiz_lti = tag.content_type_str() == "Assignment" && asg.is_some_and(|a| a.quiz_lti);
+    let mut body = content_tag_as_json(&tag, quiz_lti)?;
+    let inner = body["content_tag"].as_object_mut().ok_or(Fallback("tag json"))?;
+    let extra = json!({
+        "publishable": item_publishable(Some(&tag), &data),
+        "published": tag.active(),
+        "publishable_id": publishable_id_json(&tag, &data),
+        "unpublishable": item_unpublishable(Some(&tag), &data),
+        "publish_at": if publish_at.is_empty() { Value::Null } else { Value::String(publish_at) },
+        "graded": item_graded(&tag, &data),
+        "content_details": details,
+        "assignment_id": asg.map(|a| a.id),
+        "is_checkpointed": asg.map(|a| a.has_sub_assignments),
+        "is_cyoe_able": item_cyoe_able(&tag, &data),
+        "is_duplicate_able": item_duplicate_able(&tag, &data),
+        "can_manage_assign_to": can_manage_assign_to,
+    });
+    if let Value::Object(m) = extra {
+        inner.extend(m);
+    }
+    Ok(web_json(call, body))
+}
+
+/// `module_item_publishable_id`: page url, content id, or the tag id (integers stay integers).
+fn publishable_id_json(tag: &mdb::ContentTagRow, data: &super::html_fragments::FragmentData) -> Value {
+    let s = item_publishable_id(Some(tag), data);
+    match tag.content_type_str() {
+        "WikiPage" => Value::String(s),
+        _ => s.parse::<i64>().map(Value::from).unwrap_or(Value::String(s)),
+    }
+}
+
+/// `Api::V1::ContextModule#content_details(tag, current_user)` via the module item serializer.
+async fn content_details_json(
+    call: &Call,
+    course: &mdb::CourseRow,
+    cm: &mdb::ContextModuleRow,
+    tag: &mdb::ContentTagRow,
+    me: i64,
+    now: chrono::NaiveDateTime,
+) -> Result<Value, Fallback> {
+    let pool = call.ctx.app.db.default_pool();
+    let domain_root = call.ctx.domain_root_account.id;
+    let need = ModuleNeed {
+        course_id: course.id,
+        modules: vec![cm.id],
+        tags: vec![tag.id],
+        viewer: Some(me),
+        include_content_details: true,
+        include_estimated_durations: false,
+        load_module_tags: false,
+        include_unpublished_tags: true,
+        filter_da: false,
+        da_user_ids: vec![],
+    };
+    let mrows = ModuleRows::load(pool, &need, domain_root, now).await?;
+    let (mut gscope, cw_scope) = match &mrows.assignment_rows {
+        Some(ar) => ar.policy_scopes(Some(me), domain_root),
+        None => (GroupScope::default(), Default::default()),
+    };
+    gscope.users.push(UserId(me));
+    gscope.courses.push(CourseId(course.id));
+    let mut ser_perm = ModPerm::load(
+        call,
+        gscope,
+        mrows.assignment_rows.as_ref().map(|_| &cw_scope),
+        &[cm.id],
+        &[tag.id],
+    )
+    .await?;
+    let enc_key = encryption_key(call)?;
+    let jwt_key = jwt_encryption_key()?;
+    let origin = call.origin.clone();
+    let includes = vec!["content_details".to_string()];
+    let obj: Result<Map<String, Value>, Fallback> = ser_perm
+        .ask(|p| {
+            let base_view = mrows.assignment_rows.as_ref().map(|ar| View {
+                p,
+                rows: &ar.base,
+                viewer: Some(me),
+                domain_root,
+                origin: &origin,
+            });
+            let av = mrows.assignment_rows.as_ref().zip(base_view.as_ref()).map(|(ar, v)| {
+                AssignmentView { view: v, rows: ar, encryption_key: enc_key, jwt_key }
+            });
+            let mv = ModuleView {
+                p,
+                rows: &mrows,
+                assignment_view: av,
+                viewer: Some(me),
+                domain_root,
+                origin: &origin,
+                now,
+            };
+            mv.module_item_json(&ModuleItemArgs {
+                tag_id: tag.id,
+                module_id: Some(cm.id),
+                progression: None,
+                includes: &includes,
+                can_view_published: Some(true),
+                can_have_estimated_time: false,
+                frame_external_urls: false,
+                only: None,
+                for_admin: false,
+            })
+            .map_err(map_unported)
+        })
+        .await?;
+    Ok(obj?.remove("content_details").unwrap_or_else(|| json!({})))
+}

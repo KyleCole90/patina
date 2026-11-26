@@ -5,6 +5,7 @@
 //! - `module_assignment_overrides` (`/api/v1/courses/:course_id/modules/:context_module_id/assignment_overrides*`)
 //! - `conditional_release/rules` & `conditional_release/stats` (`/api/v1/courses/:course_id/mastery_paths/*`)
 
+mod add_item;
 mod api_items;
 mod api_modules;
 mod assignment_info;

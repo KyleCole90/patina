@@ -3835,3 +3835,112 @@ pub async fn concluded_enrollment_user(
     .await?;
     Ok(hit.is_some())
 }
+
+/// Content looked up by `ContextModule#add_item` for one item type.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct AddItemAsset {
+    pub id: i64,
+    pub title: Option<String>,
+    pub workflow_state: String,
+    pub submission_types: Option<String>,
+}
+
+/// `context.<assoc>.<scope>.where(id:).first` as `ContextModule#add_item` does it.
+/// `kind` is the underscored item type.
+pub async fn add_item_asset(
+    pool: &PgPool,
+    course_id: i64,
+    kind: &str,
+    id: i64,
+) -> Result<Option<AddItemAsset>, sqlx::Error> {
+    let sql = match kind {
+        "wiki_page" => {
+            "SELECT id, title, workflow_state, NULL::text AS submission_types FROM public.wiki_pages \
+             WHERE context_type = 'Course' AND context_id = $1 AND id = $2 ORDER BY id LIMIT 1"
+        }
+        "attachment" => {
+            "SELECT id, display_name AS title, \
+                    CASE WHEN locked THEN 'unpublished' ELSE 'active' END AS workflow_state, \
+                    NULL::text AS submission_types FROM public.attachments \
+             WHERE context_type = 'Course' AND context_id = $1 AND file_state <> 'deleted' \
+               AND id = $2 ORDER BY id LIMIT 1"
+        }
+        "assignment" => {
+            "SELECT id, title, workflow_state, submission_types FROM public.assignments \
+             WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
+               AND id = $2 ORDER BY id LIMIT 1"
+        }
+        "quiz" => {
+            "SELECT id, title, workflow_state, NULL::text AS submission_types FROM public.quizzes \
+             WHERE context_type = 'Course' AND context_id = $1 AND workflow_state <> 'deleted' \
+               AND id = $2 ORDER BY id LIMIT 1"
+        }
+        _ => return Ok(None),
+    };
+    sqlx::query_as(sql).bind(course_id).bind(id).fetch_optional(pool).await
+}
+
+/// `content_tags.not_deleted.pluck(:position)` for one module.
+pub async fn module_tag_positions(pool: &PgPool, module_id: i64) -> Result<Vec<i32>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT position FROM public.content_tags \
+         WHERE context_module_id = $1 AND workflow_state <> 'deleted' AND position IS NOT NULL",
+    )
+    .bind(module_id)
+    .fetch_all(pool)
+    .await
+}
+
+/// New module item row, as `ContextModule#add_item` saves it.
+pub struct NewModuleTag<'a> {
+    pub course_id: i64,
+    pub root_account_id: i64,
+    pub module_id: i64,
+    pub content_id: i64,
+    pub content_type: &'a str,
+    pub title: &'a str,
+    pub url: Option<&'a str>,
+    pub new_tab: Option<bool>,
+    pub position: i32,
+    pub indent: Option<i32>,
+    pub workflow_state: &'a str,
+}
+
+pub async fn insert_module_tag(
+    pool: &PgPool,
+    t: &NewModuleTag<'_>,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "INSERT INTO public.content_tags \
+           (content_id, content_type, context_id, context_type, title, url, created_at, updated_at, \
+            comments, tag_type, context_module_id, position, indent, context_code, workflow_state, \
+            new_tab, root_account_id) \
+         VALUES ($1, $2, $3, 'Course', $4, $5, $6, $6, '', 'context_module', $7, $8, $9, \
+                 'course_' || $3::text, $10, $11, $12) RETURNING id",
+    )
+    .bind(t.content_id)
+    .bind(t.content_type)
+    .bind(t.course_id)
+    .bind(t.title)
+    .bind(t.url)
+    .bind(now)
+    .bind(t.module_id)
+    .bind(t.position)
+    .bind(t.indent)
+    .bind(t.workflow_state)
+    .bind(t.new_tab)
+    .bind(t.root_account_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Raw `users.preferences` YAML.
+pub async fn user_preferences_raw(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    let raw: Option<Option<String>> =
+        sqlx::query_scalar("SELECT preferences FROM public.users WHERE id = $1")
+            .bind(user_id)
+            .fetch_optional(pool)
+            .await?;
+    Ok(raw.flatten())
+}

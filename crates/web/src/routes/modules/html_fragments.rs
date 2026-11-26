@@ -414,7 +414,7 @@ pub(super) async fn load_fragment_data(
     })
 }
 
-fn item_assignment<'a>(tag: &ContentTagRow, data: &'a FragmentData) -> Option<&'a AssignmentBasicMeta> {
+pub(super) fn item_assignment<'a>(tag: &ContentTagRow, data: &'a FragmentData) -> Option<&'a AssignmentBasicMeta> {
     let cid = tag.content_id?;
     match tag.content_type_str() {
         "Assignment" => data.assignments.get(&cid),
@@ -437,7 +437,7 @@ fn item_assignment<'a>(tag: &ContentTagRow, data: &'a FragmentData) -> Option<&'
     }
 }
 
-fn item_graded(tag: &ContentTagRow, data: &FragmentData) -> bool {
+pub(super) fn item_graded(tag: &ContentTagRow, data: &FragmentData) -> bool {
     match tag.content_type_str() {
         "Assignment" => true,
         "WikiPage" => false,
@@ -537,7 +537,7 @@ fn item_assignment_can_duplicate(tag: &ContentTagRow, data: &FragmentData) -> Op
     }
 }
 
-fn item_duplicate_able(tag: &ContentTagRow, data: &FragmentData) -> bool {
+pub(super) fn item_duplicate_able(tag: &ContentTagRow, data: &FragmentData) -> bool {
     match item_content_type_class(tag, data, false) {
         "assignment" => item_assignment_can_duplicate(tag, data).unwrap_or(false),
         "discussion_topic" | "wiki_page" => true,
@@ -586,7 +586,7 @@ fn item_show_assign_to(tag: &ContentTagRow, data: &FragmentData) -> bool {
     }
 }
 
-fn item_can_manage_assign_to(tag: &ContentTagRow, data: &FragmentData) -> bool {
+pub(super) fn item_can_manage_assign_to(tag: &ContentTagRow, data: &FragmentData) -> bool {
     match tag.content_type_str() {
         "WikiPage" => data.can_manage_wiki_assign_to,
         "Quizzes::Quiz" | "Quiz" => data.can_manage_assignments_edit,
@@ -603,7 +603,7 @@ fn item_can_manage_assign_to(tag: &ContentTagRow, data: &FragmentData) -> bool {
     }
 }
 
-fn item_publishable_id(tag: Option<&ContentTagRow>, data: &FragmentData) -> String {
+pub(super) fn item_publishable_id(tag: Option<&ContentTagRow>, data: &FragmentData) -> String {
     let Some(t) = tag else {
         return String::new();
     };
@@ -620,7 +620,7 @@ fn item_publishable_id(tag: Option<&ContentTagRow>, data: &FragmentData) -> Stri
     }
 }
 
-fn item_publishable(tag: Option<&ContentTagRow>, data: &FragmentData) -> bool {
+pub(super) fn item_publishable(tag: Option<&ContentTagRow>, data: &FragmentData) -> bool {
     let Some(t) = tag else { return true };
     match t.content_type_str() {
         "Assignment" => t
@@ -631,7 +631,7 @@ fn item_publishable(tag: Option<&ContentTagRow>, data: &FragmentData) -> bool {
     }
 }
 
-fn item_unpublishable(tag: Option<&ContentTagRow>, data: &FragmentData) -> bool {
+pub(super) fn item_unpublishable(tag: Option<&ContentTagRow>, data: &FragmentData) -> bool {
     let Some(t) = tag else { return true };
     let Some(cid) = t.content_id else { return true };
     match t.content_type_str() {
@@ -683,7 +683,7 @@ fn item_unpublishable(tag: Option<&ContentTagRow>, data: &FragmentData) -> bool 
     }
 }
 
-fn item_publish_at(tag: Option<&ContentTagRow>, data: &FragmentData) -> String {
+pub(super) fn item_publish_at(tag: Option<&ContentTagRow>, data: &FragmentData) -> String {
     let Some(t) = tag else {
         return String::new();
     };
@@ -699,7 +699,7 @@ fn item_publish_at(tag: Option<&ContentTagRow>, data: &FragmentData) -> String {
     String::new()
 }
 
-fn item_cyoe_able(tag: &ContentTagRow, data: &FragmentData) -> bool {
+pub(super) fn item_cyoe_able(tag: &ContentTagRow, data: &FragmentData) -> bool {
     let graded = item_graded(tag, data);
     if !graded {
         return false;

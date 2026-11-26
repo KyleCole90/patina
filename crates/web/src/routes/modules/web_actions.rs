@@ -196,11 +196,13 @@ pub(super) async fn destroy_module_action(
 
 pub(crate) async fn add_item(
     State(app): State<AppState>,
-    Path((_course, _module_id)): Path<(String, String)>,
+    Path((course, module_id)): Path<(String, String)>,
     req: Request,
 ) -> Response {
-    api::serve_json(app, req, |_call| async {
-        Err(Fallback("context_modules#add_item web write"))
+    let lang = accept_language(&req);
+    let accept = accept_header(&req);
+    api::serve_json(app, req, move |call| {
+        super::add_item::add_item_action(call, course, module_id, lang, accept)
     })
     .await
 }
