@@ -235,7 +235,8 @@ pub(crate) fn opt_time(t: Option<NaiveDateTime>) -> Value {
 }
 
 /// Parse `formatted_planner_date` in the given `CalTz`.
-/// Supports `YYYY-MM-DD` and ISO 8601 `YYYY-MM-DDTHH:MM:SS(.sss)?(Z|+HH:MM|-HH:MM)`.
+/// Supports `YYYY-MM-DD`, ISO 8601 `YYYY-MM-DDTHH:MM:SS(.sss)?(Z|+HH:MM|-HH:MM|-HH)`,
+/// space-separated `YYYY-MM-DD HH:MM:SS`, and JS `Date#toString()` (`Tue Dec 08 2026 23:59:00 GMT+0000 (...)`).
 pub(crate) fn parse_planner_date_in_tz(
     field: &str,
     raw: Option<&str>,
@@ -243,7 +244,7 @@ pub(crate) fn parse_planner_date_in_tz(
     end_of_day: bool,
     tz: &crate::routes::calendar::tz::CalTz,
 ) -> Result<Option<NaiveDateTime>, String> {
-    let Some(val) = raw.filter(|s| !s.trim().is_empty()) else {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(default);
     };
     if val.len() == 10 && val.as_bytes()[4] == b'-' && val.as_bytes()[7] == b'-' {
@@ -258,6 +259,29 @@ pub(crate) fn parse_planner_date_in_tz(
     }
     if let Some(dt) = tz.parse_iso8601(val) {
         return Ok(Some(dt));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(val, "%Y-%m-%d %H:%M:%S") {
+        return Ok(Some(tz.local_to_utc(ndt)));
+    }
+    if let Ok(ndt) = NaiveDateTime::parse_from_str(val, "%Y-%m-%d %H:%M:%S UTC") {
+        return Ok(Some(ndt));
+    }
+    // 2-digit offset like `2017-07-22T00:00:00-05`
+    if val.len() >= 22 {
+        let tail = &val[val.len() - 3..];
+        if (tail.starts_with('+') || tail.starts_with('-'))
+            && tail[1..].bytes().all(|b| b.is_ascii_digit())
+        {
+            let expanded = format!("{val}:00");
+            if let Some(dt) = tz.parse_iso8601(&expanded) {
+                return Ok(Some(dt));
+            }
+        }
+    }
+    // JS Date.prototype.toString(): "Tue Dec 08 2026 23:59:00 GMT+0000 (Coordinated Universal Time)"
+    let js_core = val.split_once(" (").map_or(val, |(head, _)| head).trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_str(js_core, "%a %b %d %Y %H:%M:%S GMT%z") {
+        return Ok(Some(dt.with_timezone(&chrono::Utc).naive_utc()));
     }
     Err(format!("Invalid date or datetime for {field}"))
 }
