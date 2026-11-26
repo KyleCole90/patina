@@ -14,6 +14,7 @@ mod data_endpoints;
 mod grade_summary;
 mod history_api;
 mod pages;
+mod rubrics;
 mod settings_and_filters;
 mod uploads;
 
@@ -158,6 +159,10 @@ pub fn routes() -> Router<AppState> {
             ported(post(settings_and_filters::save_assignment_order)),
         )
         // Gradebook JSON data endpoints (846 + 145 + 96 + 28 + 6 = 1,121 reqs)
+        .route(
+            "/courses/{course_id}/grading_rubrics",
+            ported(get(rubrics::grading_rubrics)),
+        )
         .route(
             "/courses/{course_id}/gradebook/user_ids",
             ported(get(data_endpoints::user_ids)),
