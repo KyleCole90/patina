@@ -5,6 +5,7 @@ mod css;
 mod dom;
 mod rules;
 pub mod fix;
+pub mod user_content;
 pub mod sanitize;
 
 use std::collections::HashSet;
