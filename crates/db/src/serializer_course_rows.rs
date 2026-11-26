@@ -163,6 +163,25 @@ pub async fn blueprints(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<i64>, s
     .await
 }
 
+/// `(course_id, use_default_restrictions_by_type, default_restrictions,
+/// default_restrictions_by_type)` of each course's
+/// `MasterTemplate.full_template_for(course)` (`active.for_full_course.first`).
+pub async fn full_master_templates(
+    pool: &PgPool,
+    course_ids: &[i64],
+) -> Result<Vec<(i64, bool, Option<String>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT DISTINCT ON (course_id) course_id, use_default_restrictions_by_type,
+                default_restrictions, default_restrictions_by_type
+         FROM public.master_courses_master_templates
+         WHERE course_id = ANY($1) AND workflow_state = 'active' AND full_course = TRUE
+         ORDER BY course_id, id",
+    )
+    .bind(course_ids)
+    .fetch_all(pool)
+    .await
+}
+
 /// `(course_id, section_id)` for every section, deleted ones included
 /// (`course.course_sections`).
 pub async fn course_sections(pool: &PgPool, course_ids: &[i64]) -> Result<Vec<(i64, i64)>, sqlx::Error> {

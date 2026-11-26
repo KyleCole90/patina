@@ -384,10 +384,27 @@ impl View<'_> {
         if has_i("concluded") {
             json.insert("concluded".into(), self.course_concluded(id).into());
         }
-        if self.rows.blueprints.contains(&id) {
-            return Err(Unported("blueprint course"));
+        // `apply_master_course_settings`
+        let is_mc = self.rows.blueprints.contains(&id);
+        json.insert("blueprint".into(), is_mc.into());
+        if is_mc {
+            match self.rows.blueprint_templates.get(&id) {
+                Some((true, _, by_type)) => {
+                    json.insert(
+                        "blueprint_restrictions_by_object_type".into(),
+                        restrictions_by_type_for_api(by_type.as_deref())?,
+                    );
+                }
+                Some((false, defaults, _)) => {
+                    let v = crate::assignment::yaml_hash_to_json_value(defaults.as_deref())
+                        .map_err(|_| Unported("blueprint default_restrictions"))?;
+                    json.insert("blueprint_restrictions".into(), v);
+                }
+                None => {
+                    json.insert("blueprint_restrictions".into(), Value::Null);
+                }
+            }
         }
-        json.insert("blueprint".into(), false.into());
         json.insert("template".into(), c.template.into());
         if c.template && has_i("templated_accounts") {
             let list = self.rows.templated_accounts.get(&id).into_iter().flatten();
@@ -739,4 +756,28 @@ impl View<'_> {
         }
         Ok(m)
     }
+}
+
+/// `MasterTemplate#default_restrictions_by_type_for_api`: class name keys
+/// become `table_name.singularize`.
+fn restrictions_by_type_for_api(raw: Option<&str>) -> Result<Value, Unported> {
+    let Value::Object(m) = crate::assignment::yaml_hash_to_json_value(raw)
+        .map_err(|_| Unported("blueprint default_restrictions_by_type"))?
+    else {
+        return Err(Unported("blueprint default_restrictions_by_type"));
+    };
+    let mut out = serde_json::Map::new();
+    for (class, v) in m {
+        let key = match class.as_str() {
+            "Assignment" => "assignment",
+            "Attachment" => "attachment",
+            "DiscussionTopic" => "discussion_topic",
+            "Quizzes::Quiz" => "quiz",
+            "WikiPage" => "wiki_page",
+            "CoursePace" => "course_pace",
+            _ => return Err(Unported("blueprint restriction type")),
+        };
+        out.insert(key.into(), v);
+    }
+    Ok(Value::Object(out))
 }

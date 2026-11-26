@@ -100,6 +100,9 @@ pub struct Rows {
     pub student_counts: HashMap<i64, i64>,
     pub templated_accounts: HashMap<i64, Vec<(i64, Option<String>)>>,
     pub blueprints: HashSet<i64>,
+    /// Course -> its full blueprint template's `(use_default_restrictions_by_type,
+    /// default_restrictions, default_restrictions_by_type)`.
+    pub blueprint_templates: HashMap<i64, (bool, Option<String>, Option<String>)>,
     /// Course -> every section id, deleted ones included.
     pub course_sections: HashMap<i64, Vec<i64>>,
     /// Courses with an active course-level grading period group.
@@ -177,6 +180,12 @@ impl Rows {
                 rows.templated_accounts.entry(course).or_default().push((id, name));
             }
             rows.blueprints = cdb::blueprints(pool, &course_json).await?.into_iter().collect();
+            if !rows.blueprints.is_empty() {
+                let ids: Vec<i64> = rows.blueprints.iter().copied().collect();
+                for (course, by_type, defaults, defaults_by_type) in cdb::full_master_templates(pool, &ids).await? {
+                    rows.blueprint_templates.insert(course, (by_type, defaults, defaults_by_type));
+                }
+            }
             rows.grading_period_courses =
                 cdb::courses_with_grading_period_groups(pool, &course_json).await?.into_iter().collect();
         }
