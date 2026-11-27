@@ -367,7 +367,7 @@ pub async fn insert_tutorial_js_env(
 }
 
 /// `User#show_new_user_tutorial?` (`app/models/user.rb:1967`).
-async fn user_show_new_user_tutorial(
+pub(crate) async fn user_show_new_user_tutorial(
     pool: &PgPool,
     fenv: &FlagEnv<'_>,
     user_id: i64,

@@ -3495,7 +3495,7 @@ async fn course_files_html_inner(
         "manage_files_add",
         "manage_files_edit",
         "manage_files_delete",
-        "manage_content",
+        "manage",
     ];
     let ctx = CourseShell::load(&req, &shell, cid, extra).await?;
     let authorized = (ctx.can("read_files")
@@ -3607,7 +3607,7 @@ async fn course_files_html_inner(
         domain_root_account_id: Some(shell.root.id),
         local: req.ctx.app.test_mode,
     };
-    insert_tutorial_js_env(&mut js_env, pool, &fenv, &shell, true, ctx.can("manage_content"))
+    insert_tutorial_js_env(&mut js_env, pool, &fenv, &shell, true, ctx.can("manage"))
         .await?;
 
     // log_asset_access(["files", @context], "files", "other")

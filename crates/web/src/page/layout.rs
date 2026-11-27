@@ -64,7 +64,7 @@ fn svgs(help_icon: &str) -> Tpl {
 }
 
 /// Root flags that change the layout in ways the port doesn't render.
-const UNPORTED_ROOT_FLAGS: &[&str] = &["new_user_tutorial"];
+const UNPORTED_ROOT_FLAGS: &[&str] = &[];
 
 /// The `widget_dashboard_overridable` and
 /// `current_user_has_teacher_enrollment` keys `ApplicationController#js_env`
@@ -157,6 +157,18 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     };
     let key = req.ctx.app.encryption_keys.first().ok_or(Fallback("no encryption key"))?;
     let top_nav = shell.flag(Owner::Root, "top_navigation_placement");
+    let tutorials_enabled = if !page.borderless_lti && shell.flag(Owner::Root, "new_user_tutorial") {
+        let fenv = canvas_flags::Env {
+            pool,
+            registry: &req.ctx.app.flags,
+            site_admin_id: Some(shell.site_admin),
+            domain_root_account_id: Some(shell.root.id),
+            local: req.ctx.app.test_mode,
+        };
+        super::env_helpers::user_show_new_user_tutorial(pool, &fenv, shell.user.id).await?
+    } else {
+        false
+    };
     let tours = shell.flag(Owner::Root, "product_tours");
     let hc = shell.flag(Owner::User, "high_contrast");
     let variant = shell.css_variant(false);
@@ -272,7 +284,13 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
         .filter(|p| !entries.contains(p) && !preloads.contains(p))
         .collect();
     let mut css = vec![];
-    for b in page.css_bundles.iter().copied().chain(blueprint.map(|_| "blueprint_courses")) {
+    for b in page
+        .css_bundles
+        .iter()
+        .copied()
+        .chain(tutorials_enabled.then_some("new_user_tutorials"))
+        .chain(blueprint.map(|_| "blueprint_courses"))
+    {
         css.push(a.css_url(b, &variant).map_err(Fallback)?);
     }
     if !css.is_empty() && std::env::var("DISABLE_CSS_TRANSITIONS").as_deref().unwrap_or("1") == "1" && req.ctx.app.test_mode {
@@ -321,7 +339,9 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     } else {
         body.push("primary-nav-expanded".into());
     }
-    if shell.flag(Owner::Root, "full_width_everywhere") {
+    if shell.flag(Owner::Root, "full_width_everywhere")
+        || shell.flag(Owner::Root, "new_user_tutorial")
+    {
         body.push("full-width".into());
     }
     if let Some(asset) = &page.context_asset {
@@ -392,6 +412,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 prefetches => Tpl::from_safe_string(page.prefetches),
                 body_class => body.join(" "),
                 top_nav,
+                tutorials_enabled,
                 instui_topnav,
                 crumbs,
                 k5_subject_id => page.k5_subject_header.as_ref().map(|(id, _)| *id),
