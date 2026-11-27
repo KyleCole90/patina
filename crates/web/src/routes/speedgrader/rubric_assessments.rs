@@ -6,7 +6,10 @@ use std::collections::HashMap;
 use axum::extract::{Path, Request, State};
 use axum::response::Response;
 use canvas_core::yaml::{self, RubyValue};
+use canvas_db::grade_calculator::ruby_round;
 use canvas_db::speedgrader_rows as db;
+use canvas_db::submissions_grading::{self, GradeStudentOpts};
+use canvas_db::submissions_rows as sdb;
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, CourseId, UserId};
 use serde_json::{Map, Value, json};
@@ -130,34 +133,50 @@ async fn create_action(
         .is_some_and(value_to_boolean);
 
     // Check `user_can_assess_for?` BEFORE writes
-    let can_manage_grades = perm
-        .ask(|p| course_grants(p, course.id, me, "manage_grades"))
+    let (can_manage_grades, is_account_admin) = perm
+        .ask(|p| {
+            let mg = course_grants(p, course.id, me, "manage_grades");
+            let adm = p
+                .facts
+                .courses
+                .get(&CourseId(course.id))
+                .is_some_and(|c| super::common::course_account_membership_allows(p, c, UserId(me), None));
+            (mg, adm)
+        })
         .await?;
     let can_assess = if can_manage_grades {
         true
     } else {
         let incomplete_assessors =
             db::incomplete_assessment_request_assessor_ids(pool, assoc.id, target_user_id).await?;
-        incomplete_assessors.contains(&me)
+        if incomplete_assessors.contains(&me) {
+            true
+        } else if assessment_type == "self_assessment"
+            && assignment.rubric_self_assessment_enabled.unwrap_or(false)
+            && me == target_user_id
+        {
+            !db::has_self_assessment_for_user(pool, assoc.id, me).await?
+        } else {
+            false
+        }
     };
     if !can_assess {
         return Ok(unauthorized(&call));
     }
 
-    // Peer review assessments update assessment_requests & may trigger PeerReview::SubmissionCreatorService
-    if assessment_type != "grading" && assessment_type != "provisional_grade" {
-        return Err(Fallback("rubric_assessments#create peer_review or self_assessment"));
+    if !matches!(
+        assessment_type,
+        "grading" | "provisional_grade" | "peer_review" | "self_assessment"
+    ) {
+        return Err(Fallback("rubric_assessments#create unknown assessment_type"));
     }
 
     // Parse rubric criteria from `rubrics.data` YAML
     let criteria = parse_rubric_criteria(rubric.data.as_deref())?;
-    if criteria.iter().any(|c| c.learning_outcome_id.is_some()) {
-        return Err(Fallback("rubric_assessments#create learning_outcome_results"));
-    }
 
     let outcome_extra_credit = perm.course_flag(course.id, "outcome_extra_credit").await?;
-    let (ratings_ruby, ratings_json, score, replace_ratings, wants_save_comment) =
-        build_ratings(&criteria, ra_params, outcome_extra_credit);
+    let (ratings_ruby, ratings_json, score, replace_ratings, wants_save_comment, assessed_ratings) =
+        build_ratings(&criteria, ra_params, outcome_extra_credit, assessment_type);
     if wants_save_comment {
         return Err(Fallback("rubric_assessments#create save_comment"));
     }
@@ -168,18 +187,137 @@ async fn create_action(
         return Err(Fallback("rubric_assessments#create creates submission"));
     };
 
-    // If non-provisional + `use_for_grading` + score changed, `RubricAssessment#update_artifact`
-    // calls `assignment.grade_student` -> `GradeCalculator`. Hand that write to Rails until GradeCalculator lands.
+    let now = call.ctx.clock.now_naive();
     let use_for_grading = assoc.use_for_grading.unwrap_or(false);
-    if !provisional && use_for_grading && !assignment.has_sub_assignments.unwrap_or(false) {
-        let score_changed = submission.score != score;
-        if score_changed {
+    let unique_per_asset = assoc.purpose.as_deref() == Some("grading") && assessment_type == "grading";
+
+    // Pre-write checks for non-provisional submission assessments so we never mutate before a Fallback.
+    let pre_existing_ra = if !provisional {
+        db::find_rubric_assessment_by_key(
+            pool,
+            assoc.id,
+            submission.id,
+            "Submission",
+            assessment_type,
+            if unique_per_asset { None } else { Some(me) },
+        )
+        .await?
+    } else {
+        None
+    };
+
+    let pre_final_score = if replace_ratings {
+        score
+    } else {
+        pre_existing_ra.as_ref().and_then(|r| r.score)
+    };
+    let rounded_final_score = pre_final_score.map(|s| ruby_round(s, 4));
+
+    let will_grade_submission = !provisional
+        && use_for_grading
+        && !assignment.has_sub_assignments.unwrap_or(false)
+        && can_manage_grades
+        && submission.score != rounded_final_score;
+
+    if will_grade_submission {
+        if graded_anonymously {
+            return Err(Fallback("rubric_assessments#create use_for_grading graded_anonymously"));
+        }
+        if !db::can_grade_submission_in_rust(
+            pool,
+            course.id,
+            assignment.id,
+            &submission,
+            is_account_admin,
+            now,
+        )
+        .await?
+        {
             return Err(Fallback("rubric_assessments#create use_for_grading score recalculation"));
         }
     }
 
+    // Pre-check assessment_requests that will be completed on save (e.g. peer reviews)
+    let pending_ars = if !provisional {
+        db::assessment_requests_for_completion(
+            pool,
+            (assoc.workflow_state == "active").then_some(assoc.id),
+            pre_existing_ra.as_ref().map(|r| r.id),
+            me,
+            submission.id,
+            "Submission",
+        )
+        .await?
+    } else {
+        vec![]
+    };
+    if pending_ars
+        .iter()
+        .any(|ar| ar.peer_review_sub_assignment_id.is_some())
+    {
+        return Err(Fallback("rubric_assessments#create peer_review_sub_assignment"));
+    }
+
+    // Pre-check learning_outcome_results side effects (only for non-provisional grading assessments)
+    let aligned_outcome_ids: Vec<i64> = if replace_ratings {
+        unique_i64s(assessed_ratings.iter().filter_map(|r| r.learning_outcome_id))
+    } else {
+        pre_existing_ra
+            .as_ref()
+            .and_then(|r| r.data.as_deref())
+            .map(extract_outcome_ids_from_yaml)
+            .unwrap_or_default()
+    };
+    let should_track_outcomes = !aligned_outcome_ids.is_empty()
+        && !provisional
+        && assessment_type != "peer_review"
+        && assessment_type != "self_assessment";
+
+    let mut outcome_alignments: Vec<db::OutcomeAlignmentRow> = vec![];
+    let mut existing_lors_by_tag: HashMap<i64, db::ExistingLorRow> = HashMap::new();
+    let mut outcomes_by_id: HashMap<i64, db::LearningOutcomeScoringRow> = HashMap::new();
+    if should_track_outcomes && assoc.workflow_state == "active" {
+        if perm.site_admin_flag("outcomes_rollup_propagation").await? {
+            return Err(Fallback("rubric_assessments#create outcomes_rollup_propagation"));
+        }
+        if perm
+            .account_flag(course.root_account_id, "account_level_mastery_scales")
+            .await?
+            && db::has_active_outcome_proficiency(pool, course.id, course.root_account_id).await?
+        {
+            return Err(Fallback("rubric_assessments#create account_level_mastery_scales"));
+        }
+        outcome_alignments =
+            db::assignment_outcome_alignments(pool, assignment.id, &aligned_outcome_ids).await?;
+        let new_attempt = submission.attempt.unwrap_or(1);
+        for al in &outcome_alignments {
+            if let Some(existing) =
+                db::find_rubric_outcome_result(pool, al.id, assoc.id, target_user_id).await?
+            {
+                if existing.attempt.is_some_and(|a| new_attempt < a) {
+                    return Err(Fallback("rubric_assessments#create historical outcome version"));
+                }
+                existing_lors_by_tag.insert(al.id, existing);
+            } else if db::has_conflicting_assignment_lor(
+                pool,
+                assignment.id,
+                al.learning_outcome_id,
+                target_user_id,
+                assoc.id,
+            )
+            .await?
+            {
+                return Err(Fallback("rubric_assessments#create conflicting outcome result"));
+            }
+        }
+        if !outcome_alignments.is_empty() {
+            let oids = unique_i64s(outcome_alignments.iter().map(|a| a.learning_outcome_id));
+            outcomes_by_id =
+                map_by_id(db::learning_outcomes_scoring_by_ids(pool, &oids).await?, |o| o.id);
+        }
+    }
+
     // If provisional & moderated: check grader slot availability (if full, hand to Rails for exact error payload)
-    let now = call.ctx.clock.now_naive();
     if provisional && assignment.moderated_grading {
         let mod_graders = db::moderation_graders_for_assignment(pool, assignment.id).await?;
         let existing_mg = mod_graders.iter().find(|mg| mg.user_id == me);
@@ -237,7 +375,7 @@ async fn create_action(
                     None,
                     None,
                     None,
-                    Some(graded_anonymously),
+                    None,
                     now,
                 )
                 .await?;
@@ -254,16 +392,19 @@ async fn create_action(
     };
 
     // Upsert `rubric_assessments`
-    let unique_per_asset = assoc.purpose.as_deref() == Some("grading") && assessment_type == "grading";
-    let existing_ra = db::find_rubric_assessment_by_key(
-        pool,
-        assoc.id,
-        artifact_id,
-        artifact_type,
-        assessment_type,
-        if unique_per_asset { None } else { Some(me) },
-    )
-    .await?;
+    let existing_ra = if !provisional {
+        pre_existing_ra
+    } else {
+        db::find_rubric_assessment_by_key(
+            pool,
+            assoc.id,
+            artifact_id,
+            artifact_type,
+            assessment_type,
+            if unique_per_asset { None } else { Some(me) },
+        )
+        .await?
+    };
 
     let data_yaml = if replace_ratings {
         Some(yaml::encode_ruby(&RubyValue::Array(ratings_ruby)))
@@ -275,6 +416,7 @@ async fn create_action(
     } else {
         existing_ra.as_ref().and_then(|r| r.score)
     };
+    let final_score_rounded = final_score.map(|s| ruby_round(s, 4));
     let hide_points = assoc.hide_points.unwrap_or(false);
     let root_account_id = assoc.root_account_id.unwrap_or(course.root_account_id);
 
@@ -313,17 +455,81 @@ async fn create_action(
         }
     };
 
-    // Update provisional grade score if `use_for_grading` on provisional assessment
+    // `before_save :mark_unread_assessments`
+    if !provisional && replace_ratings {
+        let any_comments_or_points = assessed_ratings.iter().any(|r| {
+            r.points.is_some()
+                || r.comments
+                    .as_deref()
+                    .is_some_and(|c| !c.trim().is_empty())
+        });
+        if any_comments_or_points {
+            let post_manually = db::assignment_post_manually(pool, course.id, assignment.id).await?;
+            let content_posted = if post_manually {
+                submission.posted_at.is_some()
+            } else {
+                true
+            };
+            sdb::participate_submission(
+                pool,
+                submission.id,
+                course.id,
+                target_user_id,
+                root_account_id,
+                "rubric",
+                "unread",
+                content_posted,
+                now,
+            )
+            .await?;
+        }
+    }
+
+    // `after_save :update_assessment_requests`
+    for ar in &pending_ars {
+        db::complete_assessment_request(
+            pool,
+            ar.id,
+            saved_ra.id,
+            me,
+            ar.workflow_state == "assigned",
+            now,
+        )
+        .await?;
+    }
+
+    // `after_save :update_artifact`
     if let Some(ref mut pg) = pg_opt {
-        if use_for_grading && pg.score != final_score {
-            if assignment.grading_type.as_deref() != Some("points") {
-                return Err(Fallback("rubric_assessments#create non-points score_to_grade"));
-            }
-            let inferred_grade = final_score.map(format_points_grade);
+        if use_for_grading && pg.score != final_score_rounded {
+            let inferred_grade = if let Some(sc) = final_score_rounded {
+                let gtype = assignment.grading_type.as_deref().unwrap_or("points");
+                if gtype == "points" {
+                    Some(format_points_grade(sc))
+                } else if let (Some(g_asg), Some(g_course)) = (
+                    submissions_grading::load_grading_assignment(pool, assignment.id).await?,
+                    submissions_grading::load_grading_course(pool, course.id).await?,
+                ) {
+                    let gs = submissions_grading::resolve_grading_standard_or_default(
+                        pool, &g_asg, &g_course, now,
+                    )
+                    .await?;
+                    Some(submissions_grading::score_to_grade(
+                        sc,
+                        None,
+                        g_asg.points_possible,
+                        g_asg.grading_type_str(),
+                        &gs,
+                    ))
+                } else {
+                    Some(format_points_grade(sc))
+                }
+            } else {
+                None
+            };
             *pg = db::update_provisional_grade_score(
                 pool,
                 pg.id,
-                final_score,
+                final_score_rounded,
                 inferred_grade.as_deref(),
                 Some(now),
                 now,
@@ -332,8 +538,131 @@ async fn create_action(
             db::delete_non_permanent_moderation_ignores(pool, assignment.id).await?;
         }
         db::touch_submissions(pool, &[submission.id], now).await?;
+    } else if will_grade_submission {
+        let post_manually = db::assignment_post_manually(pool, course.id, assignment.id).await?;
+        let discussion_checkpoints_enabled = perm
+            .account_flag(course.root_account_id, "discussion_checkpoints")
+            .await?;
+        let opts = GradeStudentOpts {
+            grader_id: me,
+            score: final_score_rounded,
+            post_manually,
+            discussion_checkpoints_enabled,
+            grader_is_account_admin: is_account_admin,
+            request_id: "MISSING",
+            ..GradeStudentOpts::default()
+        };
+        let graded_sub_ids = submissions_grading::grade_student(
+            pool,
+            assignment.id,
+            target_user_id,
+            &opts,
+            now,
+        )
+        .await
+        .map_err(|e| match e {
+            submissions_grading::GradeError::Db(err) => {
+                tracing::warn!(%err, "rubric_assessments#create grade_student db error");
+                Fallback("database error")
+            }
+            submissions_grading::GradeError::Fallback(reason) => Fallback(reason),
+            _ => Fallback("rubric_assessments#create grade_student error"),
+        })?;
+        // Match `RubricAssessment#update_artifact`: passes `graded_anonymously: @graded_anonymously_set`
+        // (nil when false/unset), so `Submission#graded_anonymously=` stores NULL instead of resetting to false.
+        db::clear_submissions_graded_anonymously(pool, &graded_sub_ids).await?;
     } else {
         db::touch_submissions(pool, &[submission.id], now).await?;
+    }
+
+    // `after_save :track_outcomes`
+    if should_track_outcomes && !outcome_alignments.is_empty() {
+        let target_users = db::full_users_by_ids(pool, &[target_user_id]).await?;
+        let (target_name, target_uuid) = target_users
+            .first()
+            .map(|u| (u.name.as_deref().unwrap_or(""), u.uuid.as_deref()))
+            .unwrap_or(("", None));
+        let assoc_title = assoc.title.as_deref().unwrap_or("");
+        let lor_title = truncate_text(&format!("{target_name}, {assoc_title}"), 250);
+        let attempt = submission.attempt.unwrap_or(1);
+
+        // Ratings to inspect for outcome alignment updates (matches Rails `(data || []).each`)
+        let ratings_for_outcomes: Vec<(String, Option<i64>, Option<f64>)> = if replace_ratings {
+            assessed_ratings
+                .iter()
+                .map(|r| (r.criterion_id.clone(), r.learning_outcome_id, r.points))
+                .collect()
+        } else {
+            extract_ratings_from_yaml(saved_ra.data.as_deref())
+        };
+
+        for (_, lo_id_opt, _) in &ratings_for_outcomes {
+            let Some(lo_id) = lo_id_opt else { continue };
+            for al in &outcome_alignments {
+                if al.learning_outcome_id != *lo_id {
+                    continue;
+                }
+                let crit = criteria
+                    .iter()
+                    .find(|c| c.learning_outcome_id == Some(al.learning_outcome_id));
+                let (possible, score_val, mastery) = if let Some(c) = crit {
+                    let crit_score = ratings_for_outcomes
+                        .iter()
+                        .find(|(cid, _, _)| cid == &c.id)
+                        .and_then(|(_, _, pts)| *pts);
+                    let threshold = c.mastery_points.unwrap_or(c.points);
+                    let m = crit_score.map(|s| s >= threshold);
+                    (Some(c.points), crit_score, m)
+                } else {
+                    (None, None, None)
+                };
+                let (o_pp, o_mp) = outcomes_by_id
+                    .get(&al.learning_outcome_id)
+                    .map(|o| parse_outcome_scoring(o.data.as_deref()))
+                    .unwrap_or((None, None));
+                let percent = calculate_outcome_percent(
+                    score_val,
+                    possible,
+                    al.mastery_score,
+                    o_pp,
+                    o_mp,
+                );
+                let existing_id = existing_lors_by_tag.get(&al.id).map(|e| e.id);
+                let saved_lor_id = db::upsert_rubric_outcome_result(
+                    pool,
+                    existing_id,
+                    &db::RubricOutcomeResultInput {
+                        content_tag_id: al.id,
+                        learning_outcome_id: al.learning_outcome_id,
+                        user_id: target_user_id,
+                        user_uuid: target_uuid,
+                        title: &lor_title,
+                        context_id: al.context_id,
+                        context_type: &al.context_type,
+                        association_id: assoc.id,
+                        artifact_id: saved_ra.id,
+                        score: score_val,
+                        possible,
+                        percent,
+                        mastery,
+                        attempt,
+                        submitted_at: submission.submitted_at,
+                        assessed_at: now,
+                        hide_points,
+                        hidden: assoc.hide_outcome_results.unwrap_or(false),
+                        root_account_id,
+                        now,
+                    },
+                )
+                .await?;
+                existing_lors_by_tag
+                    .entry(al.id)
+                    .or_insert(db::ExistingLorRow {
+                        id: saved_lor_id,
+                        attempt: Some(attempt),
+                    });
+            }
+        }
     }
 
     // Reload submission after touch & build response matching `RubricAssessmentsController#update`
@@ -470,6 +799,15 @@ struct Criterion {
     ratings: Vec<CriterionRating>,
 }
 
+fn json_truthy_bool(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "t" | "yes"),
+        Value::Number(n) => n.as_i64() == Some(1),
+        _ => false,
+    }
+}
+
 fn parse_rubric_criteria(raw: Option<&str>) -> Result<Vec<Criterion>, Fallback> {
     let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
         return Ok(vec![]);
@@ -490,13 +828,11 @@ fn parse_rubric_criteria(raw: Option<&str>) -> Result<Vec<Criterion>, Fallback> 
         let learning_outcome_id = m.get("learning_outcome_id").and_then(Value::as_i64);
         let ignore_for_scoring = m
             .get("ignore_for_scoring")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .is_some_and(json_truthy_bool);
         let mastery_points = m.get("mastery_points").and_then(Value::as_f64);
         let criterion_use_range = m
             .get("criterion_use_range")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+            .is_some_and(json_truthy_bool);
         let mut ratings = Vec::new();
         if let Some(rarr) = m.get("ratings").and_then(Value::as_array) {
             for r in rarr {
@@ -539,13 +875,22 @@ fn param_str(p: Option<&Param>) -> Option<&str> {
     }
 }
 
+struct AssessedRating {
+    criterion_id: String,
+    learning_outcome_id: Option<i64>,
+    points: Option<f64>,
+    comments: Option<String>,
+}
+
 fn build_ratings(
     criteria: &[Criterion],
     ra_params: &indexmap::IndexMap<String, Param>,
     outcome_extra_credit: bool,
-) -> (Vec<RubyValue>, Vec<Value>, Option<f64>, bool, bool) {
+    assessment_type: &str,
+) -> (Vec<RubyValue>, Vec<Value>, Option<f64>, bool, bool, Vec<AssessedRating>) {
     let mut ratings_ruby = Vec::new();
     let mut ratings_json = Vec::new();
+    let mut assessed = Vec::new();
     let mut total_score: Option<f64> = None;
     let mut replace_ratings = false;
     let mut wants_save_comment = false;
@@ -556,9 +901,6 @@ fn build_ratings(
             continue;
         };
         replace_ratings = true;
-        if param_str(data.get("save_comment")) == Some("1") {
-            wants_save_comment = true;
-        }
         let points_str = param_str(data.get("points"));
         let has_score = points_str.is_some();
         let points = points_str.map(|s| {
@@ -582,6 +924,12 @@ fn build_ratings(
             Some(Param::Str(s)) => Some(s.clone()),
             _ => None,
         };
+        if param_str(data.get("save_comment")) == Some("1")
+            && assessment_type != "peer_review"
+            && comments.as_deref().is_some_and(|c| !c.trim().is_empty())
+        {
+            wants_save_comment = true;
+        }
 
         let pts_f = points.unwrap_or(0.0);
         for (idx, r) in crit.ratings.iter().enumerate() {
@@ -659,11 +1007,138 @@ fn build_ratings(
             jmap.insert("comments_html".into(), json!(html));
         }
 
+        assessed.push(AssessedRating {
+            criterion_id: crit.id.clone(),
+            learning_outcome_id: crit.learning_outcome_id,
+            points,
+            comments,
+        });
         ratings_ruby.push(RubyValue::Hash(rhash));
         ratings_json.push(Value::Object(jmap));
     }
 
-    (ratings_ruby, ratings_json, total_score, replace_ratings, wants_save_comment)
+    (
+        ratings_ruby,
+        ratings_json,
+        total_score,
+        replace_ratings,
+        wants_save_comment,
+        assessed,
+    )
+}
+
+fn extract_ratings_from_yaml(raw: Option<&str>) -> Vec<(String, Option<i64>, Option<f64>)> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return vec![];
+    };
+    let Ok(parsed) = yaml::decode(s) else {
+        return vec![];
+    };
+    let val = yaml_to_json(&parsed);
+    let Some(arr) = val.as_array() else {
+        return vec![];
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let m = item.as_object()?;
+            let cid = m
+                .get("criterion_id")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_string)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .unwrap_or_default();
+            let lo_id = m.get("learning_outcome_id").and_then(Value::as_i64);
+            let pts = m.get("points").and_then(Value::as_f64);
+            Some((cid, lo_id, pts))
+        })
+        .collect()
+}
+
+fn extract_outcome_ids_from_yaml(raw: &str) -> Vec<i64> {
+    unique_i64s(
+        extract_ratings_from_yaml(Some(raw))
+            .into_iter()
+            .filter_map(|(_, lo_id, _)| lo_id),
+    )
+}
+
+fn parse_outcome_scoring(raw: Option<&str>) -> (Option<f64>, Option<f64>) {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return (None, None);
+    };
+    let Ok(parsed) = yaml::decode(s) else {
+        return (None, None);
+    };
+    let val = yaml_to_json(&parsed);
+    let rc = val.get("rubric_criterion").and_then(Value::as_object);
+    let Some(rc) = rc else {
+        return (None, None);
+    };
+    let pp = rc
+        .get("points_possible")
+        .or_else(|| rc.get("points"))
+        .and_then(Value::as_f64);
+    let mp = rc.get("mastery_points").and_then(Value::as_f64);
+    (pp, mp)
+}
+
+fn calculate_outcome_percent(
+    score: Option<f64>,
+    possible: Option<f64>,
+    alignment_mastery: Option<f64>,
+    outcome_points_possible: Option<f64>,
+    outcome_mastery_points: Option<f64>,
+) -> Option<f64> {
+    let sc = score?;
+    let parent_mastery = match (outcome_mastery_points, outcome_points_possible) {
+        (Some(mp), Some(pp)) if mp > 0.0 && pp > 0.0 => Some(mp / pp),
+        _ => None,
+    };
+    let scale_data = match (parent_mastery, alignment_mastery) {
+        (Some(pm), Some(am)) if pm > 0.0 && am > 0.0 => Some((pm / am, am)),
+        _ => None,
+    };
+    let pct = if let (Some((scale_percent, align_m)), Some(poss)) = (scale_data, possible) {
+        if (scale_percent - 1.0).abs() > f64::EPSILON {
+            let scale_points = (poss / scale_percent) - poss;
+            let scale_cutoff = poss - (poss * align_m);
+            let percent_to_scale = (sc + scale_cutoff) - poss;
+            let raw = if percent_to_scale > 0.0 && scale_cutoff > 0.0 {
+                let adj = (percent_to_scale / scale_cutoff) * scale_points;
+                ((sc + adj) / poss) * scale_percent
+            } else {
+                (sc / poss) * scale_percent
+            };
+            Some(ruby_round(raw, 4))
+        } else if poss > 0.0 {
+            Some(sc / poss)
+        } else if let Some(mp) = outcome_mastery_points.filter(|&m| m > 0.0) {
+            Some(sc / mp)
+        } else {
+            None
+        }
+    } else if let Some(poss) = possible.filter(|&p| p > 0.0) {
+        Some(sc / poss)
+    } else if let Some(mp) = outcome_mastery_points.filter(|&m| m > 0.0) {
+        Some(sc / mp)
+    } else {
+        None
+    };
+    pct.filter(|p| p.is_finite())
+}
+
+fn truncate_text(s: &str, max_length: usize) -> String {
+    if s.chars().count() <= max_length {
+        return s.to_string();
+    }
+    if max_length <= 3 {
+        return s.chars().take(max_length).collect();
+    }
+    let mut out: String = s.chars().take(max_length - 3).collect();
+    out.push_str("...");
+    out
 }
 
 fn escape_html_basic(s: &str) -> String {

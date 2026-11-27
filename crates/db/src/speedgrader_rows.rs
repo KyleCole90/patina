@@ -1596,12 +1596,463 @@ pub async fn incomplete_assessment_request_assessor_ids(
         "SELECT assessor_id
          FROM public.assessment_requests
          WHERE rubric_association_id = $1 AND user_id = $2
-           AND workflow_state NOT IN ('completed', 'deleted')",
+           AND workflow_state = 'assigned'",
     )
     .bind(rubric_association_id)
     .bind(assessee_id)
     .fetch_all(pool)
     .await
+}
+
+pub async fn has_self_assessment_for_user(
+    pool: &PgPool,
+    rubric_association_id: i64,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.rubric_assessments
+             WHERE rubric_association_id = $1
+               AND assessment_type = 'self_assessment'
+               AND user_id = $2
+         )",
+    )
+    .bind(rubric_association_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct AssessmentRequestCompletionRow {
+    pub id: i64,
+    pub workflow_state: String,
+    pub assessor_id: i64,
+    pub peer_review_sub_assignment_id: Option<i64>,
+}
+
+pub async fn assessment_requests_for_completion(
+    pool: &PgPool,
+    rubric_association_id: Option<i64>,
+    existing_ra_id: Option<i64>,
+    assessor_id: i64,
+    asset_id: i64,
+    asset_type: &str,
+) -> Result<Vec<AssessmentRequestCompletionRow>, sqlx::Error> {
+    sqlx::query_as::<_, AssessmentRequestCompletionRow>(
+        "SELECT DISTINCT id, workflow_state, assessor_id, peer_review_sub_assignment_id
+         FROM public.assessment_requests
+         WHERE ($1::bigint IS NOT NULL AND rubric_assessment_id = $1)
+            OR ($2::bigint IS NOT NULL AND rubric_association_id = $2
+                AND assessor_id = $3 AND asset_id = $4 AND asset_type = $5)
+         ORDER BY id ASC",
+    )
+    .bind(existing_ra_id)
+    .bind(rubric_association_id)
+    .bind(assessor_id)
+    .bind(asset_id)
+    .bind(asset_type)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn complete_assessment_request(
+    pool: &PgPool,
+    ar_id: i64,
+    rubric_assessment_id: i64,
+    assessor_id: i64,
+    was_assigned: bool,
+    now: NaiveDateTime,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE public.assessment_requests
+         SET rubric_assessment_id = $1,
+             assessor_id = $2,
+             workflow_state = 'completed',
+             updated_at = $3
+         WHERE id = $4",
+    )
+    .bind(rubric_assessment_id)
+    .bind(assessor_id)
+    .bind(now)
+    .bind(ar_id)
+    .execute(pool)
+    .await?;
+
+    sqlx::query(
+        "DELETE FROM public.ignores
+         WHERE asset_type = 'AssessmentRequest' AND asset_id = $1 AND user_id = $2",
+    )
+    .bind(ar_id)
+    .bind(assessor_id)
+    .execute(pool)
+    .await?;
+
+    if was_assigned {
+        sqlx::query(
+            "UPDATE public.planner_overrides
+             SET marked_complete = true, updated_at = $1
+             WHERE plannable_type = 'AssessmentRequest'
+               AND plannable_id = $2
+               AND user_id = $3",
+        )
+        .bind(now)
+        .bind(ar_id)
+        .bind(assessor_id)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct OutcomeAlignmentRow {
+    pub id: i64,
+    pub learning_outcome_id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub mastery_score: Option<f64>,
+}
+
+pub async fn assignment_outcome_alignments(
+    pool: &PgPool,
+    assignment_id: i64,
+    outcome_ids: &[i64],
+) -> Result<Vec<OutcomeAlignmentRow>, sqlx::Error> {
+    if outcome_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as::<_, OutcomeAlignmentRow>(
+        "SELECT id, learning_outcome_id, context_id, context_type, mastery_score
+         FROM public.content_tags
+         WHERE content_type = 'Assignment'
+           AND content_id = $1
+           AND tag_type = 'learning_outcome'
+           AND workflow_state <> 'deleted'
+           AND learning_outcome_id = ANY($2)
+         ORDER BY id ASC",
+    )
+    .bind(assignment_id)
+    .bind(outcome_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct LearningOutcomeScoringRow {
+    pub id: i64,
+    pub data: Option<String>,
+}
+
+pub async fn learning_outcomes_scoring_by_ids(
+    pool: &PgPool,
+    outcome_ids: &[i64],
+) -> Result<Vec<LearningOutcomeScoringRow>, sqlx::Error> {
+    if outcome_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as::<_, LearningOutcomeScoringRow>(
+        "SELECT id, data
+         FROM public.learning_outcomes
+         WHERE id = ANY($1)",
+    )
+    .bind(outcome_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ExistingLorRow {
+    pub id: i64,
+    pub attempt: Option<i32>,
+}
+
+pub async fn find_rubric_outcome_result(
+    pool: &PgPool,
+    content_tag_id: i64,
+    rubric_association_id: i64,
+    user_id: i64,
+) -> Result<Option<ExistingLorRow>, sqlx::Error> {
+    sqlx::query_as::<_, ExistingLorRow>(
+        "SELECT id, attempt
+         FROM public.learning_outcome_results
+         WHERE content_tag_id = $1
+           AND association_type = 'RubricAssociation'
+           AND association_id = $2
+           AND user_id = $3
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(content_tag_id)
+    .bind(rubric_association_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn has_conflicting_assignment_lor(
+    pool: &PgPool,
+    assignment_id: i64,
+    learning_outcome_id: i64,
+    user_id: i64,
+    rubric_association_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(
+             SELECT 1
+             FROM public.learning_outcome_results lor
+             INNER JOIN public.content_tags ct ON ct.id = lor.content_tag_id
+             WHERE lor.learning_outcome_id = $1
+               AND lor.user_id = $2
+               AND lor.workflow_state <> 'deleted'
+               AND lor.associated_asset_type IS NULL
+               AND lor.associated_asset_id IS NULL
+               AND ct.content_type = 'Assignment'
+               AND ct.content_id = $3
+               AND (lor.association_type IS DISTINCT FROM 'RubricAssociation'
+                    OR lor.association_id IS DISTINCT FROM $4)
+         )",
+    )
+    .bind(learning_outcome_id)
+    .bind(user_id)
+    .bind(assignment_id)
+    .bind(rubric_association_id)
+    .fetch_one(pool)
+    .await
+}
+
+pub struct RubricOutcomeResultInput<'a> {
+    pub content_tag_id: i64,
+    pub learning_outcome_id: i64,
+    pub user_id: i64,
+    pub user_uuid: Option<&'a str>,
+    pub title: &'a str,
+    pub context_id: i64,
+    pub context_type: &'a str,
+    pub association_id: i64,
+    pub artifact_id: i64,
+    pub score: Option<f64>,
+    pub possible: Option<f64>,
+    pub percent: Option<f64>,
+    pub mastery: Option<bool>,
+    pub attempt: i32,
+    pub submitted_at: Option<NaiveDateTime>,
+    pub assessed_at: NaiveDateTime,
+    pub hide_points: bool,
+    pub hidden: bool,
+    pub root_account_id: i64,
+    pub now: NaiveDateTime,
+}
+
+pub async fn upsert_rubric_outcome_result(
+    pool: &PgPool,
+    existing_id: Option<i64>,
+    r: &RubricOutcomeResultInput<'_>,
+) -> Result<i64, sqlx::Error> {
+    let context_code = format!("{}_{}", r.context_type.to_lowercase(), r.context_id);
+    if let Some(id) = existing_id {
+        sqlx::query(
+            "UPDATE public.learning_outcome_results
+             SET workflow_state = 'active',
+                 learning_outcome_id = $2,
+                 user_uuid = COALESCE($3, user_uuid),
+                 title = $4,
+                 context_type = $5,
+                 context_id = $6,
+                 context_code = $7,
+                 artifact_type = 'RubricAssessment',
+                 artifact_id = $8,
+                 score = $9,
+                 possible = $10,
+                 percent = $11,
+                 mastery = $12,
+                 original_score = COALESCE(original_score, $9),
+                 original_possible = COALESCE(original_possible, $10),
+                 original_mastery = COALESCE(original_mastery, $12),
+                 attempt = $13,
+                 submitted_at = $14,
+                 assessed_at = $15,
+                 hide_points = $16,
+                 hidden = $17,
+                 root_account_id = COALESCE(root_account_id, $18),
+                 updated_at = $19
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(r.learning_outcome_id)
+        .bind(r.user_uuid)
+        .bind(r.title)
+        .bind(r.context_type)
+        .bind(r.context_id)
+        .bind(&context_code)
+        .bind(r.artifact_id)
+        .bind(r.score)
+        .bind(r.possible)
+        .bind(r.percent)
+        .bind(r.mastery)
+        .bind(r.attempt)
+        .bind(r.submitted_at)
+        .bind(r.assessed_at)
+        .bind(r.hide_points)
+        .bind(r.hidden)
+        .bind(r.root_account_id)
+        .bind(r.now)
+        .execute(pool)
+        .await?;
+        Ok(id)
+    } else {
+        sqlx::query_scalar::<_, i64>(
+            "INSERT INTO public.learning_outcome_results (
+                 content_tag_id, learning_outcome_id, user_id, user_uuid, title,
+                 context_type, context_id, context_code,
+                 association_type, association_id,
+                 artifact_type, artifact_id,
+                 score, possible, percent, mastery,
+                 original_score, original_possible, original_mastery,
+                 attempt, submitted_at, assessed_at,
+                 hide_points, hidden, root_account_id, workflow_state,
+                 created_at, updated_at
+             ) VALUES (
+                 $1, $2, $3, $4, $5,
+                 $6, $7, $8,
+                 'RubricAssociation', $9,
+                 'RubricAssessment', $10,
+                 $11, $12, $13, $14,
+                 $11, $12, $14,
+                 $15, $16, $17,
+                 $18, $19, $20, 'active',
+                 $21, $21
+             )
+             RETURNING id",
+        )
+        .bind(r.content_tag_id)
+        .bind(r.learning_outcome_id)
+        .bind(r.user_id)
+        .bind(r.user_uuid)
+        .bind(r.title)
+        .bind(r.context_type)
+        .bind(r.context_id)
+        .bind(&context_code)
+        .bind(r.association_id)
+        .bind(r.artifact_id)
+        .bind(r.score)
+        .bind(r.possible)
+        .bind(r.percent)
+        .bind(r.mastery)
+        .bind(r.attempt)
+        .bind(r.submitted_at)
+        .bind(r.assessed_at)
+        .bind(r.hide_points)
+        .bind(r.hidden)
+        .bind(r.root_account_id)
+        .bind(r.now)
+        .fetch_one(pool)
+        .await
+    }
+}
+
+pub async fn clear_submissions_graded_anonymously(
+    pool: &PgPool,
+    submission_ids: &[i64],
+) -> Result<(), sqlx::Error> {
+    if submission_ids.is_empty() {
+        return Ok(());
+    }
+    sqlx::query("UPDATE public.submissions SET graded_anonymously = NULL WHERE id = ANY($1)")
+        .bind(submission_ids)
+        .execute(pool)
+        .await?;
+    // Match `SimplyVersioned` updating the latest version in-place when grading
+    // without explicit versioning (first grade) and reflecting `graded_anonymously: nil`.
+    for &sub_id in submission_ids {
+        if let Some(full) = crate::submissions_grading::load_submission_by_id(pool, sub_id).await? {
+            let yaml_body = full.to_version_yaml();
+            sqlx::query(
+                "UPDATE public.versions
+                 SET yaml = $2
+                 WHERE id = (
+                     SELECT id FROM public.versions
+                     WHERE versionable_type = 'Submission' AND versionable_id = $1
+                     ORDER BY number DESC, id DESC
+                     LIMIT 1
+                 )",
+            )
+            .bind(sub_id)
+            .bind(&yaml_body)
+            .execute(pool)
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+pub async fn can_grade_submission_in_rust(
+    pool: &PgPool,
+    course_id: i64,
+    assignment_id: i64,
+    submission: &SgSubmission,
+    grader_is_account_admin: bool,
+    now: NaiveDateTime,
+) -> Result<bool, sqlx::Error> {
+    if submission.quiz_submission_id.is_some() || submission.workflow_state == "deleted" {
+        return Ok(false);
+    }
+    if any_notifications_exist(pool).await? {
+        return Ok(false);
+    }
+    let audit_part = crate::auditors::partition("auditor_grade_change_records", now);
+    let mut conn = pool.acquire().await?;
+    let has_part = crate::auditors::partition_exists(&mut conn, &audit_part).await?;
+    drop(conn);
+    if !has_part {
+        return Ok(false);
+    }
+    if !crate::submissions_grading::is_admin_visible_student(pool, course_id, submission.user_id)
+        .await?
+    {
+        return Ok(false);
+    }
+    if !grader_is_account_admin
+        && crate::submissions_grading::grading_period_is_closed(
+            pool,
+            submission.grading_period_id,
+            now,
+        )
+        .await?
+    {
+        return Ok(false);
+    }
+    let blocked: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+             SELECT 1 FROM public.conditional_release_rules
+             WHERE trigger_assignment_id = $1 AND deleted_at IS NULL
+         ) OR EXISTS(
+             SELECT 1 FROM public.content_tags ct
+             INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id
+             WHERE ct.content_type = 'Assignment' AND ct.content_id = $1
+               AND ct.tag_type = 'context_module' AND ct.workflow_state <> 'deleted'
+               AND cm.workflow_state <> 'deleted'
+               AND cm.completion_requirements IS NOT NULL
+               AND cm.completion_requirements <> ''
+               AND cm.completion_requirements <> E'--- []\\n'
+         ) OR EXISTS(
+             SELECT 1 FROM public.lti_line_items
+             WHERE assignment_id = $1 AND workflow_state <> 'deleted'
+         ) OR EXISTS(
+             SELECT 1 FROM public.lti_results
+             WHERE submission_id = $2 AND workflow_state <> 'deleted'
+         ) OR EXISTS(
+             SELECT 1 FROM public.observer_alert_thresholds
+             WHERE user_id = $3 AND workflow_state = 'active'
+               AND alert_type IN ('assignment_grade_high', 'assignment_grade_low')
+         )",
+    )
+    .bind(assignment_id)
+    .bind(submission.id)
+    .bind(submission.user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(!blocked)
 }
 
 // ============================================================================
@@ -1749,7 +2200,7 @@ pub async fn versions_for_submissions(
         "SELECT id, versionable_id, versionable_type, number, yaml, created_at
          FROM public.versions
          WHERE versionable_type = 'Submission' AND versionable_id = ANY($1)
-         ORDER BY created_at ASC, id ASC",
+         ORDER BY number ASC, id ASC",
     )
     .bind(submission_ids)
     .fetch_all(pool)
@@ -2138,7 +2589,7 @@ pub async fn has_complex_grade_side_effects(
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(
              SELECT 1 FROM public.conditional_release_rules
-             WHERE trigger_assignment_id = $1 AND workflow_state = 'active'
+             WHERE trigger_assignment_id = $1 AND deleted_at IS NULL
          ) OR EXISTS(
              SELECT 1 FROM public.lti_line_items
              WHERE assignment_id = $1 AND workflow_state <> 'deleted'
