@@ -3788,7 +3788,7 @@ async fn child_groups_conn_json(
     Ok(Value::Object(conn))
 }
 
-async fn authorize_outcome_group_read(
+pub(super) async fn authorize_outcome_group_read(
     req: &GqlRequest,
     group: &LearningOutcomeGroupRow,
 ) -> Result<bool, Fallback> {
