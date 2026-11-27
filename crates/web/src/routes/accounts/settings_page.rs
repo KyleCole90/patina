@@ -432,9 +432,6 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
 
     // Guard complex sub-sections only when non-empty / active
     let extras = edb::account_settings_extras(pool, account_id, root_id).await?;
-    if extras.has_alerts {
-        return Err(Fallback("accounts#settings non-empty alerts"));
-    }
     if extras.has_ext_keys {
         return Err(Fallback("accounts#settings external_integration_keys"));
     }
@@ -539,13 +536,18 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     // `sa_manage` controls the Impact settings fieldset rendered below.
 
     // Load announcements (if > 10, fall back for will_paginate)
-    let announcements = edb::account_settings_announcements(pool, account_id, 11).await?;
+    let announcements = edb::account_settings_announcements_full(pool, account_id, 11).await?;
     if announcements.len() > 10 {
         return Err(Fallback("accounts#settings >10 announcements"));
     }
-    if !announcements.is_empty() {
-        // Announcements list renders `user_content`, datetime_string, and edit forms
-        return Err(Fallback("accounts#settings non-empty announcements"));
+    let ann_ids: Vec<i64> = announcements.iter().map(|a| a.id).collect();
+    let ann_role_rows = edb::load_notification_roles(pool, &ann_ids).await?;
+    let mut ann_roles_by_id: HashMap<i64, Vec<edb::NotificationRoleRow>> = HashMap::new();
+    for r in ann_role_rows {
+        ann_roles_by_id
+            .entry(r.account_notification_id)
+            .or_default()
+            .push(r);
     }
 
     // Roles: built-in + custom for this account chain
@@ -619,12 +621,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
     // Terms of Service (when root && manage_site_settings)
     let tos_row = if is_root && ctx.can("manage_site_settings") {
         match canvas_db::auth_rows::find_terms_of_service(pool, account_id).await? {
-            Some(t) => {
-                if t.terms_type == "custom" {
-                    return Err(Fallback("accounts#settings custom terms_of_service"));
-                }
-                Some(t)
-            }
+            Some(t) => Some(t),
             None => {
                 adb::create_default_terms_of_service(pool, account_id, false, now).await?;
                 canvas_db::auth_rows::find_terms_of_service(pool, account_id).await?
@@ -736,9 +733,28 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         _ => Value::Null,
     };
     env.insert("EMOJI_DENY_LIST".into(), emoji_deny);
+    let alerts_data: Vec<Value> = if extras.has_alerts {
+        let alert_rows = edb::list_alerts_for_context(pool, "Account", account_id).await?;
+        let alert_ids: Vec<i64> = alert_rows.iter().map(|a| a.id).collect();
+        let all_criteria = edb::load_alert_criteria(pool, &alert_ids).await?;
+        let mut crit_by_alert: HashMap<i64, Vec<edb::AlertCriterionRow>> = HashMap::new();
+        for c in all_criteria {
+            if let Some(aid) = c.alert_id {
+                crit_by_alert.entry(aid).or_default().push(c);
+            }
+        }
+        let mut out_alerts = Vec::with_capacity(alert_rows.len());
+        for a in &alert_rows {
+            let crits = crit_by_alert.get(&a.id).map(Vec::as_slice).unwrap_or(&[]);
+            out_alerts.push(super::alerts::alert_as_json(a, crits, &account_roles)?);
+        }
+        out_alerts
+    } else {
+        Vec::new()
+    };
     env.insert(
         "ALERTS".into(),
-        json!({ "data": [], "account_roles": account_roles_json }),
+        json!({ "data": alerts_data, "account_roles": account_roles_json }),
     );
     if nav_menu_ff {
         env.insert("NAV_MENU_LINKS".into(), json!([]));
@@ -1222,7 +1238,7 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
                     &mut out,
                     "account[settings][include_students_in_global_survey]",
                     "account_settings_include_students_in_global_survey",
-                    ybool(yget(acct_settings, "include_students_in_global_survey"), true),
+                    ybool(yget(acct_settings, "include_students_in_global_survey"), false),
                     false,
                     "",
                 );
@@ -2167,8 +2183,12 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
             out.push_str("      </fieldset>\n");
         } else {
             if can_manage_site && primary_settings_root {
-                let tok = ystr(yget(acct_settings, "sis_app_token")).unwrap_or("");
-                let url = ystr(yget(acct_settings, "sis_app_url")).unwrap_or("");
+                let tok_attr = ystr(yget(acct_settings, "sis_app_token"))
+                    .map(|v| format!(r#"value="{}" "#, html_esc(v)))
+                    .unwrap_or_default();
+                let url_attr = ystr(yget(acct_settings, "sis_app_url"))
+                    .map(|v| format!(r#"value="{}" "#, html_esc(v)))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     out,
                     r#"      <fieldset id="add_sis_app_token">
@@ -2176,12 +2196,10 @@ async fn settings_page(req: Req, account_raw: String) -> Result<Response, Fallba
         <legend>SIS Agent Token Authentication</legend>
         <p style="font-size: 0.9em;">This will allow you to authenticate Canvas for posting grades to SIS</p>
         <table class="formtable">
-          <tr><td><label for="account_settings_sis_app_token">SIS Agent Token:</label></td><td><input value="{}" type="text" name="account[settings][sis_app_token]" id="account_settings_sis_app_token" /></td></tr>
-          <tr><td><label for="account_settings_sis_app_url">SIS App URL:</label></td><td><input value="{}" type="text" name="account[settings][sis_app_url]" id="account_settings_sis_app_url" /></td></tr>
+          <tr><td><label for="account_settings_sis_app_token">SIS Agent Token:</label></td><td><input {tok_attr}type="text" name="account[settings][sis_app_token]" id="account_settings_sis_app_token" /></td></tr>
+          <tr><td><label for="account_settings_sis_app_url">SIS App URL:</label></td><td><input {url_attr}type="text" name="account[settings][sis_app_url]" id="account_settings_sis_app_url" /></td></tr>
         </table>
       </fieldset>"#,
-                    html_esc(tok),
-                    html_esc(url)
                 );
             }
             if fe(acct_target.clone(), "post_grades").await? {
@@ -2718,7 +2736,25 @@ acknowledge that you have read and agreed to the
 </form>"#,
         );
     }
-    out.push_str("    <ul class=\"announcements_list unstyled_list\">\n      \n    </ul>\n  </div>\n");
+    out.push_str("    <ul class=\"announcements_list unstyled_list\">\n      \n");
+    for ann in &announcements {
+        let ann_roles = ann_roles_by_id.get(&ann.id).map(Vec::as_slice).unwrap_or(&[]);
+        render_announcement_item(
+            &mut out,
+            ann,
+            ann_roles,
+            account_id,
+            account.name.as_deref().unwrap_or(""),
+            is_root,
+            &base_url,
+            &csrf_input,
+            can_manage_alerts,
+            &course_roles,
+            &account_roles,
+            now,
+        )?;
+    }
+    out.push_str("    </ul>\n  </div>\n");
 
     // ---- Remaining tabs ----
     if can_read_reports {
@@ -2771,4 +2807,427 @@ acknowledge that you have read and agreed to the
         ..Page::default()
     });
     page::render(&req, &shell, page).await
+}
+fn present_time_utc(dt: chrono::NaiveDateTime) -> String {
+    use chrono::Timelike;
+    let (is_pm, hour12) = dt.hour12();
+    let ampm = if is_pm { "pm" } else { "am" };
+    if dt.minute() == 0 {
+        format!("{hour12}{ampm}")
+    } else {
+        format!("{hour12}:{:02}{ampm}", dt.minute())
+    }
+}
+
+fn datetime_string_utc(dt: chrono::NaiveDateTime, now: chrono::NaiveDateTime) -> String {
+    use chrono::Datelike;
+    let d = dt.date();
+    let date_s = if d.year() == now.date().year() {
+        dt.format("%b %-d").to_string()
+    } else {
+        dt.format("%b %-d, %Y").to_string()
+    };
+    format!("{date_s} at {}", present_time_utc(dt))
+}
+
+fn announcement_message_safe(msg: &str) -> Result<&str, Fallback> {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("/files")
+        || lower.contains("/courses/")
+        || lower.contains("media_attachments_iframe")
+        || lower.contains("$canvas")
+        || lower.contains("verifier=")
+        || lower.contains("instructure_inline_media_comment")
+        || lower.contains("equation_image")
+        || lower.contains("youtube")
+        || lower.contains("youtu.be")
+        || lower.contains("<a ")
+        || lower.contains("<img")
+        || lower.contains("<iframe")
+        || msg.contains('\r')
+        || msg.contains('\u{a0}')
+    {
+        return Err(Fallback("accounts#settings announcement user_content rewrite"));
+    }
+    Ok(msg)
+}
+
+fn notification_icon_type(icon: Option<&str>) -> &str {
+    match icon {
+        Some("help") => "warning",
+        Some("people" | "file" | "group") => "information",
+        Some("calendar_icon") => "calendar",
+        Some(s) if !s.is_empty() => s,
+        _ => "warning",
+    }
+}
+
+fn notification_icon_classname(icon: Option<&str>) -> &'static str {
+    match notification_icon_type(icon) {
+        "information" => "icon-info",
+        "calendar" => "icon-calendar-month",
+        "question" => "icon-question",
+        _ => "icon-warning",
+    }
+}
+
+fn notification_container_classname(icon: Option<&str>) -> &'static str {
+    match notification_icon_type(icon) {
+        "error" => "danger",
+        "question" | "calendar" | "information" => "info",
+        _ => "alert",
+    }
+}
+
+fn accessible_message_icon_text(icon_type: &str) -> &'static str {
+    match icon_type {
+        "information" => "information",
+        "error" => "error",
+        "question" => "question",
+        "calendar" => "calendar",
+        "announcement" => "announcement",
+        "invitation" => "invitation",
+        _ => "warning",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_announcement_item(
+    out: &mut String,
+    ann: &edb::AccountSettingsAnnouncementRow,
+    ann_roles: &[edb::NotificationRoleRow],
+    account_id: i64,
+    account_name: &str,
+    is_root: bool,
+    _base_url: &str,
+    csrf_input: &str,
+    can_manage_alerts: bool,
+    course_roles: &[rdb::RoleRow],
+    account_roles: &[rdb::RoleRow],
+    now: chrono::NaiveDateTime,
+) -> Result<(), Fallback> {
+    let raw_msg = ann.message.as_deref().unwrap_or("");
+    let safe_msg = announcement_message_safe(raw_msg)?;
+    let subj = ann.subject.as_deref().unwrap_or("");
+    let subj_esc = html_esc(subj);
+    let icon_type = notification_icon_type(ann.icon.as_deref());
+    let container_cls = notification_container_classname(ann.icon.as_deref());
+    let icon_cls = notification_icon_classname(ann.icon.as_deref());
+    let sr_icon = accessible_message_icon_text(icon_type);
+    let aid = ann.id;
+    let roles_msg = if is_root {
+        "(If none are selected, show to everyone in the entire account)"
+    } else {
+        "(If none are selected, show to everyone in the entire sub-account)"
+    };
+
+    let _ = write!(
+        out,
+        r#"        <li class="announcements_list_item">
+          <div class="ic-notification ic-notification--admin-created ic-notification--{container_cls}">
+            <div class="ic-notification__icon" role="presentation">
+              <i class="{icon_cls}"></i>
+              <span class="screenreader-only">
+                {sr_icon}
+              </span>
+            </div>
+            <div class="notification_account_content">
+              <div class="ic-notification__content">
+                <div class="ic-notification__message">
+                  <h2 class="ic-notification__title notification_subject">
+                    {subj_esc}
+                  </h2>
+                  <span class="notification_message">
+                    {safe_msg}
+                  </span>
+"#,
+    );
+    if can_manage_alerts {
+        let del_url = html_esc(&format!("/accounts/{account_id}/account_notifications/{aid}"));
+        let _ = write!(
+            out,
+            r#"                    <div class="ic-notification__admin-actions">
+                      <button
+                        type="button"
+                        id="notification_copy_{aid}"
+                        title="Copy announcement {subj_esc}"
+                        class="Button Button--icon-action element_toggler copy_notification_toggle_focus"
+                        data-copy-toggle-id="{aid}"
+                      >
+                        <span class="screenreader-only">Copy announcement {subj_esc}</span>
+                        <i class="icon-copy"></i>
+                      </button>
+                      <button
+                        type="button"
+                        id="notification_edit_{aid}"
+                        title="Edit announcement {subj_esc}"
+                        class="Button Button--icon-action element_toggler edit_notification_toggle_focus"
+                        aria-controls="edit_notification_form_{aid}"
+                        data-edit-toggle-id="{aid}"
+                      >
+                        <span class="screenreader-only">Edit announcement {subj_esc}</span>
+                        <i class="icon-edit"></i>
+                      </button>
+                      <button
+                        type="button"
+                        data-url="{del_url}"
+                        class="Button Button--icon-action delete_notification_link"
+                        title="Delete announcement {subj_esc}"
+                      >
+                        <span class="screenreader-only">Delete announcement {subj_esc}</span>
+                        <i class="icon-trash"></i>
+                      </button>
+                    </div>
+"#,
+        );
+    }
+    let start_s = datetime_string_utc(ann.start_at, now);
+    let end_s = datetime_string_utc(ann.end_at, now);
+    let author_html = if let Some(uid) = ann.user_id {
+        let base_name = ann
+            .author_short_name
+            .as_deref()
+            .or(ann.author_name.as_deref())
+            .unwrap_or("");
+        let display = match ann.author_pronouns.as_deref().filter(|p| !p.is_empty()) {
+            Some(p) => format!("{base_name} ({p})"),
+            None => base_name.to_string(),
+        };
+        format!(r#"<a href="/users/{uid}">{}</a>"#, html_esc(&display))
+    } else {
+        String::new()
+    };
+    let _ = write!(
+        out,
+        r#"                </div>
+              </div>
+              <span class="notification_account_content_text">
+                  This is an announcement from <b>{acct_name}</b>
+              </span>
+            </div>
+
+          </div>
+          <div class="announcement-details">
+            <div class="announcement-details-post-info">
+              <div class="announcement-details-post-info__datetime">
+                from {start_s} to {end_s}
+              </div>
+              <div class="announcement-details-post-info__sender">
+                {author_html}
+              </div>
+            </div>
+"#,
+        acct_name = html_esc(account_name),
+    );
+    if let Some(ref svc) = ann.required_account_service {
+        let svc_name = match svc.as_str() {
+            "account_survey_notifications" => "Account Surveys",
+            _ => "",
+        };
+        let _ = writeln!(out, "              <div>\n                {svc_name}\n              </div>");
+    }
+    if !ann_roles.is_empty() {
+        let _ = write!(
+            out,
+            "              <div class=\"announcement-details-roles\">\n                Send only to the following types of users:\n                {roles_msg}\n                <ul>\n"
+        );
+        for r in ann_roles {
+            for rt in course_roles.iter().filter(|rt| Some(rt.id) == r.role_id) {
+                let _ = writeln!(out, "                      <li>{}</li>", html_esc(&role_label(rt)));
+            }
+            if r.role_id.is_none() {
+                out.push_str("                      <li>Unenrolled users</li>\n");
+            }
+            for rt in account_roles.iter().filter(|rt| Some(rt.id) == r.role_id) {
+                let _ = writeln!(out, "                      <li>{}</li>", html_esc(&role_label(rt)));
+            }
+        }
+        out.push_str("                </ul>\n              </div>\n");
+    }
+    if let Some(m) = ann.months_in_display_cycle {
+        let _ = writeln!(
+            out,
+            "              <div>\n                Sent to 1 / {m} users each month\n              </div>"
+        );
+    }
+
+    if can_manage_alerts {
+        let role_ids: Vec<Option<i64>> = ann_roles.iter().map(|r| r.role_id).collect();
+        let cur_icon = ann.icon.as_deref().unwrap_or("");
+        let _ = write!(
+            out,
+            r#"<form id="edit_notification_form_{aid}" class="edit_notification_form hidden_form" role="region" action="/accounts/{account_id}/account_notifications/{aid}" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="put" autocomplete="off" />{csrf_input}
+
+  <div class="grid-row">
+
+    <div class="col-xs-12 col-lg-6">
+      <div class="ic-Form-control">
+        <label for="account_notification_subject_{aid}" class="ic-Label">
+          Title
+        </label>
+        <input value="{subj_esc}" class="ic-Input" id="account_notification_subject_{aid}" type="text" name="account_notification[subject]" />
+      </div>
+    </div>
+
+    <div class="col-xs-12 col-lg-6">
+      <div class="ic-Form-control">
+        <label for="account_notification_icon_{aid}" class="ic-Label">
+          Announcement type
+        </label>
+        <select id="account_notification_icon_{aid}" class="ic-Input" name="account_notification[icon]">
+"#,
+        );
+        for &(val, lbl) in &[
+            ("information", "information"),
+            ("error", "error"),
+            ("warning", "warning"),
+            ("question", "question"),
+            ("calendar", "calendar"),
+        ] {
+            let sel = if cur_icon == val { r#" selected="selected""# } else { "" };
+            let _ = writeln!(out, r#"<option class="{val}"{sel} value="{val}">{lbl}</option>"#);
+        }
+        let _ = write!(
+            out,
+            r#"        </select>
+      </div>
+    </div>
+
+  </div>
+
+  <div class="ic-Form-control">
+    <label for="account_notification_message_{aid}" class="ic-Label">
+      Message
+    </label>
+    <textarea id="account_notification_message_{aid}" class="alert_message edit_notification_form" name="account_notification[message]">
+{msg_esc}</textarea>
+  </div>
+
+  <div class="ic-Form-control">
+    <div class="ic-Label">
+      Show to
+      {roles_msg}
+    </div>
+    <div class="grid-row">
+      <div class="col-xs-12 col-lg-4">
+        <i id="course-roles-label">Course roles</i>
+        <div class="ic-Checkbox-group" role="group" aria-labelledby="course-roles-label">
+"#,
+            msg_esc = html_esc(raw_msg),
+        );
+        let edit_role_cbx = |out: &mut String, rid_str: &str, checked: bool, lbl: &str, sr: &str| {
+            let chk = if checked { r#" checked="checked""# } else { "" };
+            let _ = writeln!(
+                out,
+                r#"            <div class="ic-Form-control ic-Form-control--checkbox">
+              <input type="checkbox" name="account_notification_roles[]" id="account_notification_role_{rid_str}_cbx_{aid}" value="{rid_str}" class="account_notification_role_cbx"{chk} />
+              <label class="ic-Label" for="account_notification_role_{rid_str}_cbx_{aid}">
+                {lbl}
+                <span class="screenreader-only">
+                  {sr}
+                </span>
+              </label>
+            </div>"#
+            );
+        };
+        for r in course_roles {
+            let lbl = html_esc(&role_label(r));
+            let sr = format!("Send this announcement to users with the course role of {lbl}");
+            edit_role_cbx(out, &r.id.to_string(), role_ids.contains(&Some(r.id)), &lbl, &sr);
+        }
+        if is_root {
+            edit_role_cbx(
+                out,
+                "NilEnrollment",
+                role_ids.contains(&None),
+                "Unenrolled users",
+                "Send this announcement to unenrolled users",
+            );
+        }
+        out.push_str(
+            r#"        </div>
+      </div>
+      <div class="col-xs-12 col-lg-4">
+        <i id="account-roles-label">Account roles</i>
+        <div class="ic-Checkbox-group" role="group" aria-labelledby="account-roles-label">
+"#,
+        );
+        for r in account_roles {
+            let lbl = html_esc(&role_label(r));
+            let sr = format!("Send this announcement to users with the account role of {lbl}");
+            edit_role_cbx(out, &r.id.to_string(), role_ids.contains(&Some(r.id)), &lbl, &sr);
+        }
+        let start_iso = ann.start_at.format("%Y-%m-%dT%H:%M:%SZ");
+        let end_iso = ann.end_at.format("%Y-%m-%dT%H:%M:%SZ");
+        let start_past = ann.start_at.date() < now.date();
+        let end_past = ann.end_at.date() < now.date();
+        let start_input = if start_past {
+            format!(
+                r#"<input value="{start_s}" id="account_notification_start_at_{aid}" class="datetime_field" aria-describedby="announcement_starts_at_hint" data-initial-value="{start_iso}" title="YYYY-MM-DD hh:mm" readonly="readonly" type="text" name="account_notification[start_at]" />"#
+            )
+        } else {
+            format!(
+                r#"<input value="{start_s}" id="account_notification_start_at_{aid}" class="datetime_field" aria-describedby="announcement_starts_at_hint" data-initial-value="{start_iso}" data-tooltip="" title="YYYY-MM-DD hh:mm" type="text" name="account_notification[start_at]" />"#
+            )
+        };
+        let end_input = if end_past {
+            format!(
+                r#"<input value="{end_s}" id="account_notification_end_at_{aid}" class="datetime_field" aria-describedby="announcement_ends_at_hint" data-initial-value="{end_iso}" title="YYYY-MM-DD hh:mm" readonly="readonly" type="text" name="account_notification[end_at]" />"#
+            )
+        } else {
+            format!(
+                r#"<input value="{end_s}" id="account_notification_end_at_{aid}" class="datetime_field" aria-describedby="announcement_ends_at_hint" data-initial-value="{end_iso}" data-tooltip="" title="YYYY-MM-DD hh:mm" type="text" name="account_notification[end_at]" />"#
+            )
+        };
+        let send_checked = ann.send_message && ann.messages_sent_at.is_none();
+        let send_chk_attr = if send_checked { r#" checked="checked""# } else { "" };
+        let send_label = if ann.messages_sent_at.is_some() {
+            "Re-send notification directly to users when announcement starts"
+        } else {
+            "Send notification directly to users when announcement starts"
+        };
+        let _ = write!(
+            out,
+            r#"        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="grid-row">
+    <div class="col-xs-12 col-lg-6">
+      <div class="ic-Form-control">
+        <label class="ic-Label" for="account_notification_start_at_{aid}">
+          Announcement starts at
+        </label>
+        <span id="announcement_starts_at_hint">Format Like YYYY-MM-DD hh:mm</span>
+        {start_input}
+      </div>
+    </div>
+    <div class="col-xs-12 col-lg-6">
+      <div class="ic-Form-control">
+        <label class="ic-Label" for="account_notification_end_at_{aid}">
+          Announcement ends at
+        </label>
+        <span id="announcement_ends_at_hint">Format Like YYYY-MM-DD hh:mm</span>
+        {end_input}
+      </div>
+    </div>
+  </div>
+
+    <div class="ic-Form-control ic-Form-control--checkbox">
+      <input name="account_notification[send_message]" type="hidden" value="0" autocomplete="off" /><input id="account_notification_send_message_{aid}" type="checkbox" value="1"{send_chk_attr} name="account_notification[send_message]" />
+      <label class="ic-Label" for="account_notification_send_message_{aid}">{send_label}</label>
+    </div>
+
+  <div class="ic-Form-actions">
+    <button name="button" type="submit" class="element_toggler btn button-secondary edit_cancel_focus" aria-controls="edit_notification_form_{aid}" data-cancel-focus-id="{aid}">Cancel</button>
+    <button name="button" type="submit" class="btn btn-primary">Save Changes</button>
+  </div>
+</form>
+"#,
+        );
+    }
+
+    out.push_str("          </div>\n        </li>\n");
+    Ok(())
 }

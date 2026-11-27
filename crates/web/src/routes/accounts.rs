@@ -10,6 +10,7 @@
 
 mod accounts_api;
 mod admins;
+mod alerts;
 mod courses_api;
 mod csp;
 mod notifications;
@@ -335,6 +336,57 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/accounts/{account_id}/calendar_settings",
             ported(get(pages::account_calendar_settings)),
+        )
+        // ---- AlertsController (`accounts` & `courses`) ----
+        .route(
+            "/accounts/{account_id}/alerts",
+            ported(post(alerts::account_create)),
+        )
+        .route(
+            "/accounts/{account_id}/alerts.json",
+            ported(post(alerts::account_create)),
+        )
+        .route(
+            "/accounts/{account_id}/alerts/{id}",
+            ported(
+                put(alerts::account_update)
+                    .patch(alerts::account_update)
+                    .delete(alerts::account_destroy),
+            ),
+        )
+        .route(
+            "/courses/{course_id}/alerts",
+            ported(post(alerts::course_create)),
+        )
+        .route(
+            "/courses/{course_id}/alerts.json",
+            ported(post(alerts::course_create)),
+        )
+        .route(
+            "/courses/{course_id}/alerts/{id}",
+            ported(
+                put(alerts::course_update)
+                    .patch(alerts::course_update)
+                    .delete(alerts::course_destroy),
+            ),
+        )
+        // ---- Web AccountNotificationsController ----
+        .route(
+            "/accounts/{account_id}/account_notifications",
+            ported(post(notifications::web_create)),
+        )
+        .route(
+            "/accounts/{account_id}/account_notifications.json",
+            ported(post(notifications::web_create)),
+        )
+        .route(
+            "/accounts/{account_id}/account_notifications/{id}",
+            ported(
+                post(notifications::web_post_member)
+                    .put(notifications::web_update)
+                    .patch(notifications::web_update)
+                    .delete(notifications::web_destroy),
+            ),
         )
 }
 

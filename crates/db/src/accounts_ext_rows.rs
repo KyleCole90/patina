@@ -1299,3 +1299,231 @@ pub async fn has_non_canvas_auth_provider(
     .fetch_one(pool)
     .await?)
 }
+// ---------------------------------------------------------------------------
+// Alerts & Alert Criteria (`AlertsController` + `accounts#settings`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AlertRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub context_type: String,
+    pub recipients: String,
+    pub repetition: Option<i32>,
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AlertCriterionRow {
+    pub id: i64,
+    pub alert_id: Option<i64>,
+    pub criterion_type: Option<String>,
+    pub threshold: Option<f64>,
+}
+
+pub async fn list_alerts_for_context(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Vec<AlertRow>, DbError> {
+    Ok(sqlx::query_as::<_, AlertRow>(
+        "SELECT id, context_id, context_type, recipients, repetition \
+         FROM public.alerts \
+         WHERE context_type = $1 AND context_id = $2 \
+         ORDER BY id ASC",
+    )
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn load_alert_criteria(
+    pool: &PgPool,
+    alert_ids: &[i64],
+) -> Result<Vec<AlertCriterionRow>, DbError> {
+    if alert_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    Ok(sqlx::query_as::<_, AlertCriterionRow>(
+        "SELECT id, alert_id, criterion_type, threshold \
+         FROM public.alert_criteria \
+         WHERE alert_id = ANY($1) \
+         ORDER BY id ASC",
+    )
+    .bind(alert_ids)
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn find_alert_in_context(
+    pool: &PgPool,
+    id: i64,
+    context_type: &str,
+    context_id: i64,
+) -> Result<Option<AlertRow>, DbError> {
+    Ok(sqlx::query_as::<_, AlertRow>(
+        "SELECT id, context_id, context_type, recipients, repetition \
+         FROM public.alerts \
+         WHERE id = $1 AND context_type = $2 AND context_id = $3",
+    )
+    .bind(id)
+    .bind(context_type)
+    .bind(context_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn insert_alert(
+    pool: &PgPool,
+    context_type: &str,
+    context_id: i64,
+    recipients_yaml: &str,
+    repetition: Option<i32>,
+    criteria: &[(String, f64)],
+    now: NaiveDateTime,
+) -> Result<(AlertRow, Vec<AlertCriterionRow>), DbError> {
+    let mut tx = pool.begin().await?;
+    let alert = sqlx::query_as::<_, AlertRow>(
+        "INSERT INTO public.alerts (context_id, context_type, recipients, repetition, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $5) \
+         RETURNING id, context_id, context_type, recipients, repetition",
+    )
+    .bind(context_id)
+    .bind(context_type)
+    .bind(recipients_yaml)
+    .bind(repetition)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let mut out_criteria = Vec::with_capacity(criteria.len());
+    for (ctype, thresh) in criteria {
+        let row = sqlx::query_as::<_, AlertCriterionRow>(
+            "INSERT INTO public.alert_criteria (alert_id, criterion_type, threshold) \
+             VALUES ($1, $2, $3) \
+             RETURNING id, alert_id, criterion_type, threshold",
+        )
+        .bind(alert.id)
+        .bind(ctype)
+        .bind(*thresh)
+        .fetch_one(&mut *tx)
+        .await?;
+        out_criteria.push(row);
+    }
+
+    tx.commit().await?;
+    Ok((alert, out_criteria))
+}
+
+pub async fn update_alert(
+    pool: &PgPool,
+    id: i64,
+    recipients_yaml: &str,
+    repetition: Option<i32>,
+    criteria: Option<&[(String, f64)]>,
+    now: NaiveDateTime,
+) -> Result<(AlertRow, Vec<AlertCriterionRow>), DbError> {
+    let mut tx = pool.begin().await?;
+    let alert = sqlx::query_as::<_, AlertRow>(
+        "UPDATE public.alerts \
+         SET recipients = $2, repetition = $3, updated_at = $4 \
+         WHERE id = $1 \
+         RETURNING id, context_id, context_type, recipients, repetition",
+    )
+    .bind(id)
+    .bind(recipients_yaml)
+    .bind(repetition)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    let out_criteria = if let Some(list) = criteria {
+        sqlx::query("DELETE FROM public.alert_criteria WHERE alert_id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        let mut rows = Vec::with_capacity(list.len());
+        for (ctype, thresh) in list {
+            let row = sqlx::query_as::<_, AlertCriterionRow>(
+                "INSERT INTO public.alert_criteria (alert_id, criterion_type, threshold) \
+                 VALUES ($1, $2, $3) \
+                 RETURNING id, alert_id, criterion_type, threshold",
+            )
+            .bind(id)
+            .bind(ctype)
+            .bind(*thresh)
+            .fetch_one(&mut *tx)
+            .await?;
+            rows.push(row);
+        }
+        rows
+    } else {
+        sqlx::query_as::<_, AlertCriterionRow>(
+            "SELECT id, alert_id, criterion_type, threshold \
+             FROM public.alert_criteria WHERE alert_id = $1 ORDER BY id ASC",
+        )
+        .bind(id)
+        .fetch_all(&mut *tx)
+        .await?
+    };
+
+    tx.commit().await?;
+    Ok((alert, out_criteria))
+}
+
+pub async fn delete_alert(pool: &PgPool, id: i64) -> Result<(), DbError> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM public.alert_criteria WHERE alert_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM public.alerts WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct AccountSettingsAnnouncementRow {
+    pub id: i64,
+    pub subject: Option<String>,
+    pub icon: Option<String>,
+    pub message: Option<String>,
+    pub user_id: Option<i64>,
+    pub start_at: NaiveDateTime,
+    pub end_at: NaiveDateTime,
+    pub required_account_service: Option<String>,
+    pub months_in_display_cycle: Option<i32>,
+    pub domain_specific: bool,
+    pub send_message: bool,
+    pub messages_sent_at: Option<NaiveDateTime>,
+    pub author_short_name: Option<String>,
+    pub author_name: Option<String>,
+    pub author_pronouns: Option<String>,
+}
+
+pub async fn account_settings_announcements_full(
+    pool: &PgPool,
+    account_id: i64,
+    limit: i64,
+) -> Result<Vec<AccountSettingsAnnouncementRow>, DbError> {
+    Ok(sqlx::query_as::<_, AccountSettingsAnnouncementRow>(
+        "SELECT an.id, an.subject, an.icon, an.message, an.user_id, \
+                an.start_at, an.end_at, an.required_account_service, \
+                an.months_in_display_cycle, an.domain_specific, \
+                an.send_message, an.messages_sent_at, \
+                u.short_name AS author_short_name, u.name AS author_name, \
+                u.pronouns AS author_pronouns \
+         FROM public.account_notifications an \
+         LEFT JOIN public.users u ON u.id = an.user_id \
+         WHERE an.account_id = $1 AND an.workflow_state <> 'deleted' \
+         ORDER BY an.created_at DESC \
+         LIMIT $2",
+    )
+    .bind(account_id)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?)
+}

@@ -5,13 +5,15 @@
 use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Request, State};
-use axum::http::StatusCode;
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::Response;
 use canvas_core::id::GlobalId;
 use canvas_core::yaml::{self, Value as YVal};
 use canvas_db::accounts_ext_rows::{self as edb, AccountNotificationRow, NotificationRoleRow};
 use canvas_db::accounts_roles_rows as rdb;
 use canvas_db::accounts_rows::{self as adb, AccountRow};
+use canvas_jobs::queue::OnConflict;
+use canvas_jobs::ruby::{self as rjob, PerformableMethod, RubyJob, RubyOptions};
 use canvas_policy::enrollment_facts::GroupScope;
 use canvas_policy::ids::{AccountId, UserId};
 use chrono::{DateTime, Datelike, Duration, NaiveDateTime, Utc};
@@ -71,7 +73,7 @@ pub async fn create(
     req: Request,
 ) -> Response {
     let al = accept_language(&req);
-    api::serve_json(app, req, move |call| create_inner(call, account_id, al)).await
+    api::serve_json(app, req, move |call| create_inner(call, account_id, al, None, true)).await
 }
 
 pub async fn update(
@@ -80,7 +82,65 @@ pub async fn update(
     req: Request,
 ) -> Response {
     let al = accept_language(&req);
-    api::serve_json(app, req, move |call| update_inner(call, account_id, id, al)).await
+    api::serve_json(app, req, move |call| update_inner(call, account_id, id, al, None)).await
+}
+
+pub async fn web_create(
+    State(app): State<AppState>,
+    Path(account_id): Path<String>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    let headers = req.headers().clone();
+    let path_json = req.uri().path().ends_with(".json");
+    api::serve_json(app, req, move |call| {
+        create_inner(call, account_id, al, Some(headers), path_json)
+    })
+    .await
+}
+
+pub async fn web_update(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| {
+        update_inner(call, account_id, id, al, Some(headers))
+    })
+    .await
+}
+
+pub async fn web_destroy(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| {
+        web_destroy_inner(call, account_id, id, al, headers)
+    })
+    .await
+}
+
+pub async fn web_post_member(
+    State(app): State<AppState>,
+    Path((account_id, id)): Path<(String, String)>,
+    req: Request,
+) -> Response {
+    let al = accept_language(&req);
+    let headers = req.headers().clone();
+    api::serve_json(app, req, move |call| async move {
+        let method = call.params.get("_method").map(str::to_ascii_lowercase);
+        match method.as_deref() {
+            Some("put" | "patch") => update_inner(call, account_id, id, al, Some(headers)).await,
+            Some("delete") => web_destroy_inner(call, account_id, id, al, headers).await,
+            _ => Err(Fallback("POST /accounts/:id/account_notifications/:id non-override")),
+        }
+    })
+    .await
 }
 
 pub async fn user_close_notification(
@@ -216,17 +276,37 @@ async fn show_inner(
     Ok(call.json(Value::Object(notification_json(&target, &roles, false))))
 }
 
-async fn create_inner(call: Call, account_id: String, al: Option<String>) -> Outcome {
+async fn create_inner(
+    call: Call,
+    account_id: String,
+    al: Option<String>,
+    web_headers: Option<HeaderMap>,
+    path_json: bool,
+) -> Outcome {
     english(&call, al.as_deref()).await?;
+    let is_api = web_headers.is_none();
+    let is_json = is_api
+        || path_json
+        || web_headers
+            .as_ref()
+            .is_some_and(|h| wants_json(h, &account_id, &call));
 
     let account = match resolve_account(&call, &account_id).await? {
         Ok(a) => a,
-        Err(r) => return Ok(r),
+        Err(r) => {
+            if is_json {
+                return Ok(r);
+            }
+            return Err(Fallback("account_notifications#create not found HTML"));
+        }
     };
     english_account(&call, account.id).await?;
 
     if let Some(r) = require_user(&call)? {
-        return Ok(r);
+        if is_json {
+            return Ok(r);
+        }
+        return Err(Fallback("account_notifications#create unauth HTML"));
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let scope = GroupScope {
@@ -239,7 +319,10 @@ async fn create_inner(call: Call, account_id: String, al: Option<String>) -> Out
         .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_alerts"))
         .await?
     {
-        return Ok(unauthorized(&call));
+        if is_json {
+            return Ok(unauthorized(&call));
+        }
+        return Err(Fallback("account_notifications#create unauthorized HTML"));
     }
 
     let Some(Param::Hash(an_map)) = call.params.value("account_notification") else {
@@ -247,18 +330,17 @@ async fn create_inner(call: Call, account_id: String, al: Option<String>) -> Out
     };
 
     let subject = an_map.get("subject").and_then(Param::text).unwrap_or("").to_string();
-    let message = an_map.get("message").and_then(Param::text).unwrap_or("").to_string();
-    if message_needs_html_processing(&message) {
-        return Err(Fallback("account_notification html sanitization"));
-    }
+    let raw_message = an_map.get("message").and_then(Param::text).unwrap_or("");
+    let message = sanitize_notification_message(raw_message)?;
     let icon = an_map
         .get("icon")
         .and_then(Param::text)
         .filter(|s| !s.is_empty())
         .unwrap_or("warning")
         .to_string();
-    let start_at = parse_datetime_opt(an_map.get("start_at").and_then(Param::text))?;
-    let end_at = parse_datetime_opt(an_map.get("end_at").and_then(Param::text))?;
+    let now = call.ctx.clock.now_naive();
+    let start_at = parse_datetime_opt(an_map.get("start_at").and_then(Param::text), now)?;
+    let end_at = parse_datetime_opt(an_map.get("end_at").and_then(Param::text), now)?;
     let required_account_service = an_map
         .get("required_account_service")
         .and_then(Param::text)
@@ -282,20 +364,25 @@ async fn create_inner(call: Call, account_id: String, al: Option<String>) -> Out
         &mut errors,
     );
     if !errors.is_empty() {
+        if !is_json {
+            let target = format!("{}/accounts/{}/settings#tab-announcements", call.origin, account.id);
+            return Ok(redirect_with_flash(
+                &call,
+                web_headers.as_ref().unwrap(),
+                &target,
+                "error",
+                "Announcement creation failed",
+            ));
+        }
         return Ok(status_json(&call, StatusCode::BAD_REQUEST, json!({ "errors": Value::Object(errors) })));
     }
     let start_at = start_at.unwrap();
     let end_at = end_at.unwrap();
 
     let pool = call.ctx.app.db.default_pool();
-    let now = call.ctx.clock.now_naive();
-    if send_message {
-        return Err(Fallback("account_notification send_message broadcast job"));
-    }
-    if start_at > now {
-        return Err(Fallback("future account_notification delayed create_alert job"));
-    }
-    if edb::has_observer_alert_thresholds_for_announcement(pool, account.id).await? {
+    if start_at <= now
+        && edb::has_observer_alert_thresholds_for_announcement(pool, account.id).await?
+    {
         return Err(Fallback("account_notification observer alerts"));
     }
 
@@ -322,6 +409,21 @@ async fn create_inner(call: Call, account_id: String, al: Option<String>) -> Out
     )
     .await?;
 
+    enqueue_notification_jobs(pool, created.id, start_at, send_message, None, now).await?;
+
+    if !is_json {
+        let target = format!("{}/accounts/{}/settings#tab-announcements", call.origin, account.id);
+        return Ok(redirect_with_flash(
+            &call,
+            web_headers.as_ref().unwrap(),
+            &target,
+            "notice",
+            "Announcement successfully created",
+        ));
+    }
+    if !is_api {
+        return Ok(call.json(ar_notification_json(&created)));
+    }
     let roles = edb::load_notification_roles(pool, &[created.id]).await?;
     Ok(call.json(Value::Object(notification_json(&created, &roles, false))))
 }
@@ -331,17 +433,31 @@ async fn update_inner(
     account_id: String,
     id_raw: String,
     al: Option<String>,
+    web_headers: Option<HeaderMap>,
 ) -> Outcome {
     english(&call, al.as_deref()).await?;
+    let is_api = web_headers.is_none();
+    let is_json = is_api
+        || web_headers
+            .as_ref()
+            .is_some_and(|h| wants_json(h, &id_raw, &call));
 
     let account = match resolve_account(&call, &account_id).await? {
         Ok(a) => a,
-        Err(r) => return Ok(r),
+        Err(r) => {
+            if is_json {
+                return Ok(r);
+            }
+            return Err(Fallback("account_notifications#update not found HTML"));
+        }
     };
     english_account(&call, account.id).await?;
 
     if let Some(r) = require_user(&call)? {
-        return Ok(r);
+        if is_json {
+            return Ok(r);
+        }
+        return Err(Fallback("account_notifications#update unauth HTML"));
     }
     let me = call.ctx.login.as_ref().unwrap().user.id;
     let scope = GroupScope {
@@ -354,32 +470,36 @@ async fn update_inner(
         .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_alerts"))
         .await?
     {
-        return Ok(unauthorized(&call));
+        if is_json {
+            return Ok(unauthorized(&call));
+        }
+        return Err(Fallback("account_notifications#update unauthorized HTML"));
     }
 
     let Some(nid) = GlobalId::parse(strip_json(&id_raw)).map(|g| g.0) else {
-        return Ok(call.error(ApiError::NotFound));
+        if is_json {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        return Err(Fallback("account_notifications#update invalid id HTML"));
     };
     let pool = call.ctx.app.db.default_pool();
     let Some(existing) = edb::find_account_notification(pool, account.id, nid).await? else {
-        return Ok(call.error(ApiError::NotFound));
+        if is_json {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        return Err(Fallback("account_notifications#update missing HTML"));
     };
     let Some(Param::Hash(an_map)) = call.params.value("account_notification") else {
         return Err(Fallback("missing account_notification param"));
     };
 
+    let now = call.ctx.clock.now_naive();
     let subject = match an_map.get("subject") {
         Some(p) => p.text().unwrap_or("").to_string(),
         None => existing.subject.clone().unwrap_or_default(),
     };
     let message = match an_map.get("message") {
-        Some(p) => {
-            let m = p.text().unwrap_or("").to_string();
-            if message_needs_html_processing(&m) {
-                return Err(Fallback("account_notification html sanitization"));
-            }
-            m
-        }
+        Some(p) => sanitize_notification_message(p.text().unwrap_or(""))?,
         None => existing.message.clone().unwrap_or_default(),
     };
     let icon = match an_map.get("icon") {
@@ -387,11 +507,11 @@ async fn update_inner(
         None => existing.icon.clone().unwrap_or_else(|| "warning".into()),
     };
     let start_at = match an_map.get("start_at") {
-        Some(p) => parse_datetime_opt(p.text())?,
+        Some(p) => parse_datetime_opt(p.text(), now)?,
         None => Some(existing.start_at),
     };
     let end_at = match an_map.get("end_at") {
-        Some(p) => parse_datetime_opt(p.text())?,
+        Some(p) => parse_datetime_opt(p.text(), now)?,
         None => Some(existing.end_at),
     };
     let required_account_service = match an_map.get("required_account_service") {
@@ -430,19 +550,24 @@ async fn update_inner(
         &mut errors,
     );
     if !errors.is_empty() {
+        if !is_json {
+            let target = format!("{}/accounts/{}/settings#tab-announcements", call.origin, account.id);
+            return Ok(redirect_with_flash(
+                &call,
+                web_headers.as_ref().unwrap(),
+                &target,
+                "error",
+                "Announcement update failed",
+            ));
+        }
         return Ok(status_json(&call, StatusCode::BAD_REQUEST, json!({ "errors": Value::Object(errors) })));
     }
     let start_at = start_at.unwrap();
     let end_at = end_at.unwrap();
 
-    let now = call.ctx.clock.now_naive();
-    if send_message && messages_sent_at.is_none() {
-        return Err(Fallback("account_notification send_message broadcast job"));
-    }
-    if start_at > now {
-        return Err(Fallback("future account_notification delayed create_alert job"));
-    }
-    if edb::has_observer_alert_thresholds_for_announcement(pool, account.id).await? {
+    if start_at <= now
+        && edb::has_observer_alert_thresholds_for_announcement(pool, account.id).await?
+    {
         return Err(Fallback("account_notification observer alerts"));
     }
 
@@ -485,8 +610,91 @@ async fn update_inner(
     )
     .await?;
 
+    enqueue_notification_jobs(pool, updated.id, start_at, send_message, messages_sent_at, now).await?;
+
+    if !is_json {
+        let target = format!("{}/accounts/{}/settings#tab-announcements", call.origin, account.id);
+        return Ok(redirect_with_flash(
+            &call,
+            web_headers.as_ref().unwrap(),
+            &target,
+            "notice",
+            "Announcement successfully updated",
+        ));
+    }
     let roles = edb::load_notification_roles(pool, &[updated.id]).await?;
     Ok(call.json(Value::Object(notification_json(&updated, &roles, false))))
+}
+
+async fn web_destroy_inner(
+    call: Call,
+    account_id: String,
+    id_raw: String,
+    al: Option<String>,
+    headers: HeaderMap,
+) -> Outcome {
+    english(&call, al.as_deref()).await?;
+    let is_json = wants_json(&headers, &id_raw, &call);
+    let account = match resolve_account(&call, &account_id).await? {
+        Ok(a) => a,
+        Err(r) => {
+            if is_json {
+                return Ok(r);
+            }
+            return Err(Fallback("account_notifications#destroy not found HTML"));
+        }
+    };
+    english_account(&call, account.id).await?;
+    if let Some(r) = require_user(&call)? {
+        if is_json {
+            return Ok(r);
+        }
+        return Err(Fallback("account_notifications#destroy unauth HTML"));
+    }
+    let me = call.ctx.login.as_ref().unwrap().user.id;
+    let scope = GroupScope {
+        users: vec![UserId(me)],
+        accounts: vec![AccountId(account.id), AccountId(account.resolved_root_account_id())],
+        ..Default::default()
+    };
+    let mut perm = Perm::load(&call, &scope).await?;
+    if !perm
+        .ask(|p| p.grants(p.account(AccountId(account.id)), Some(UserId(me)), "manage_alerts"))
+        .await?
+    {
+        if is_json {
+            return Ok(unauthorized(&call));
+        }
+        return Err(Fallback("account_notifications#destroy unauthorized HTML"));
+    }
+    let Some(nid) = GlobalId::parse(strip_json(&id_raw)).map(|g| g.0) else {
+        if is_json {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        return Err(Fallback("account_notifications#destroy invalid id HTML"));
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let Some(mut notif) = edb::find_active_notification(pool, nid).await? else {
+        if is_json {
+            return Ok(call.error(ApiError::NotFound));
+        }
+        return Err(Fallback("account_notifications#destroy missing HTML"));
+    };
+    let now = call.ctx.clock.now_naive();
+    edb::soft_delete_notification(pool, notif.id, notif.account_id, now).await?;
+    notif.workflow_state = "deleted".into();
+    notif.updated_at = Some(now);
+    if !is_json {
+        let target = format!("{}/accounts/{}/settings#tab-announcements", call.origin, account.id);
+        return Ok(redirect_with_flash(
+            &call,
+            &headers,
+            &target,
+            "message",
+            "Announcement successfully deleted",
+        ));
+    }
+    Ok(call.json(ar_notification_json(&notif)))
 }
 
 async fn user_close_inner(
@@ -560,22 +768,203 @@ fn check_user_param(call: &Call, raw: &str, me: i64) -> Result<Option<Response>,
     Ok(None)
 }
 
-fn message_needs_html_processing(msg: &str) -> bool {
-    msg.contains('<') || msg.contains('&')
+fn wants_json(headers: &HeaderMap, raw_tail: &str, call: &Call) -> bool {
+    if raw_tail.ends_with(".json") || call.params.get("format") == Some("json") {
+        return true;
+    }
+    let Some(accept) = headers.get(header::ACCEPT).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let mut best_json: Option<f32> = None;
+    let mut best_html: Option<f32> = None;
+    for part in accept.split(',') {
+        let mut pieces = part.split(';').map(str::trim);
+        let mime = pieces.next().unwrap_or("").to_ascii_lowercase();
+        let mut q = 1.0_f32;
+        for param in pieces {
+            if let Some(qv) = param.strip_prefix("q=") {
+                if let Ok(parsed) = qv.trim().parse::<f32>() {
+                    q = parsed;
+                }
+            }
+        }
+        if mime == "application/json" || mime == "text/json" {
+            best_json = Some(best_json.map_or(q, |prev| prev.max(q)));
+        } else if mime == "text/html" || mime == "application/xhtml+xml" {
+            best_html = Some(best_html.map_or(q, |prev| prev.max(q)));
+        }
+    }
+    match (best_json, best_html) {
+        (Some(jq), Some(hq)) => jq > hq,
+        (Some(jq), None) => jq > 0.0,
+        _ => false,
+    }
 }
 
-fn parse_datetime_opt(raw: Option<&str>) -> Result<Option<NaiveDateTime>, Fallback> {
+fn redirect_with_flash(
+    call: &Call,
+    headers: &HeaderMap,
+    target: &str,
+    flash_key: &str,
+    flash_msg: &str,
+) -> Response {
+    let mut res = crate::redirect::found(target);
+    if let Some(cookie_key) = call.ctx.app.cookie_key.as_ref() {
+        let now_ts = call.ctx.clock.now().timestamp();
+        let mut sess = crate::routes::auth::session_cookie::SessionHash::from_headers(
+            cookie_key, headers, now_ts,
+        );
+        let flash = crate::routes::auth::session_cookie::marshal_hash(vec![
+            (
+                "discard",
+                crate::routes::auth::session_cookie::SessionVal::Array(Vec::new()),
+            ),
+            (
+                "flashes",
+                crate::routes::auth::session_cookie::marshal_hash(vec![(
+                    flash_key,
+                    crate::routes::auth::session_cookie::SessionVal::Str(
+                        flash_msg.as_bytes().to_vec(),
+                        canvas_core::marshal::Encoding::Utf8,
+                    ),
+                )]),
+            ),
+        ]);
+        sess.set("flash", flash);
+        let sess_cookie = sess.to_set_cookie(cookie_key, now_ts);
+        res.headers_mut().append(header::SET_COOKIE, sess_cookie);
+    }
+    res
+}
+
+fn sanitize_notification_message(msg: &str) -> Result<String, Fallback> {
+    if !msg.contains('<') && !msg.contains('&') {
+        return Ok(msg.to_string());
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("/files")
+        || lower.contains("/courses/")
+        || lower.contains("/users/")
+        || lower.contains("/accounts/")
+        || lower.contains("media_attachments_iframe")
+        || lower.contains("instructure_inline_media")
+        || lower.contains("equation_image")
+        || lower.contains("$canvas")
+        || lower.contains("data-api-endpoint")
+        || lower.contains("href=")
+        || lower.contains("src=")
+        || lower.contains("youtube")
+        || lower.contains("youtu.be")
+    {
+        return Err(Fallback("account_notification html link rewrite"));
+    }
+    canvas_a11y::sanitize::clean_canvas(msg)
+        .map_err(|_| Fallback("account_notification html sanitization unsupported"))
+}
+
+async fn enqueue_notification_jobs(
+    pool: &canvas_db::PgPool,
+    notif_id: i64,
+    start_at: NaiveDateTime,
+    send_message: bool,
+    messages_sent_at: Option<NaiveDateTime>,
+    now: NaiveDateTime,
+) -> Result<(), Fallback> {
+    let need_alert_job = start_at > now;
+    let need_broadcast_job = send_message && messages_sent_at.is_none();
+    if !need_alert_job && !need_broadcast_job {
+        return Ok(());
+    }
+    let default_shard = canvas_db::default_shard_id(pool).await?;
+    let global_id = if default_shard == 0 {
+        notif_id
+    } else {
+        default_shard * 10_000_000_000_000 + notif_id
+    };
+    let mut conn = pool.acquire().await.map_err(|_| Fallback("db acquire"))?;
+    if need_alert_job {
+        let pm = PerformableMethod::on_record("AccountNotification", notif_id, "create_alert");
+        let opts = RubyOptions {
+            run_at: Some(start_at),
+            singleton: Some(format!("create_notification_alert:{global_id}")),
+            on_conflict: Some(OnConflict::Overwrite),
+            shard_id: rjob::shard_id_from_default(default_shard),
+            ..Default::default()
+        };
+        rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
+            .await
+            .map_err(|_| Fallback("enqueue AccountNotification#create_alert"))?;
+    }
+    if need_broadcast_job {
+        let pm =
+            PerformableMethod::on_record("AccountNotification", notif_id, "broadcast_messages");
+        let opts = RubyOptions {
+            run_at: Some(start_at),
+            singleton: Some(format!("account_notification_broadcast_messages:{global_id}")),
+            on_conflict: Some(OnConflict::Overwrite),
+            shard_id: rjob::shard_id_from_default(default_shard),
+            ..Default::default()
+        };
+        rjob::enqueue(&mut conn, &RubyJob::PerformableMethod(pm), &opts, now)
+            .await
+            .map_err(|_| Fallback("enqueue AccountNotification#broadcast_messages"))?;
+    }
+    Ok(())
+}
+
+fn ar_notification_json(n: &AccountNotificationRow) -> Value {
+    json!({
+        "account_notification": {
+            "id": n.id,
+            "subject": n.subject,
+            "icon": n.icon,
+            "message": n.message,
+            "account_id": n.account_id,
+            "user_id": n.user_id,
+            "start_at": format_iso8601(n.start_at),
+            "end_at": format_iso8601(n.end_at),
+            "created_at": n.created_at.map(format_iso8601),
+            "updated_at": n.updated_at.map(format_iso8601),
+            "required_account_service": n.required_account_service,
+            "months_in_display_cycle": n.months_in_display_cycle,
+            "domain_specific": n.domain_specific,
+            "send_message": n.send_message,
+            "messages_sent_at": n.messages_sent_at.map(format_iso8601),
+            "workflow_state": n.workflow_state,
+        }
+    })
+}
+
+fn parse_datetime_opt(
+    raw: Option<&str>,
+    now: NaiveDateTime,
+) -> Result<Option<NaiveDateTime>, Fallback> {
     let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
     if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
         return Ok(Some(dt.with_timezone(&Utc).naive_utc()));
     }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
-        return Ok(Some(dt));
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%Y-%m-%dT%H:%M",
+        "%b %d, %Y at %I:%M%P",
+        "%b %d, %Y at %I%P",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Ok(Some(dt));
+        }
     }
-    if let Ok(dt) = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S") {
-        return Ok(Some(dt));
+    // Same-year Canvas picker format without year: "Nov 27 at 12:00am" or "Nov 27 at 12am"
+    if let Some((date_part, time_part)) = s.split_once(" at ") {
+        let with_year = format!("{date_part}, {} at {time_part}", now.year());
+        for fmt in ["%b %d, %Y at %I:%M%P", "%b %d, %Y at %I%P"] {
+            if let Ok(dt) = NaiveDateTime::parse_from_str(&with_year, fmt) {
+                return Ok(Some(dt));
+            }
+        }
     }
     if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
         return Ok(Some(d.and_hms_opt(0, 0, 0).unwrap()));
