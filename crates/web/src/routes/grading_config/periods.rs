@@ -135,7 +135,7 @@ pub async fn course_show(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     }
     // `GradingPeriod.for(@context).find_by(id:)`, else a routing 404
     let Some(p) = for_course(pool, course).await?.into_iter().find(|p| p.id == id) else {
-        return Err(Fallback("grading period routing 404"));
+        return super::context::routing_not_found(call);
     };
     let mut perms = Perms::load(call, ctx).await?;
     let g = group(pool, p.grading_period_group_id).await?;

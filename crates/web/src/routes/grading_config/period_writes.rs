@@ -354,7 +354,7 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
     };
     let pool = call.ctx.app.db.default_pool();
     let Some((p, g)) = find_own_period(pool, ctx, raw_id).await? else {
-        return Err(Fallback("grading period routing 404"));
+        return super::context::routing_not_found(call);
     };
     let mut perms = Perms::load(call, ctx).await?;
     let rights = group_rights(&mut perms, &g).await?;
@@ -423,7 +423,7 @@ pub async fn period_update(call: &Call, ctx: &Context, raw_id: &str) -> Outcome 
 pub async fn period_destroy(call: &Call, ctx: &Context, raw_id: &str) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let Some((p, g)) = find_own_period(pool, ctx, raw_id).await? else {
-        return Err(Fallback("grading period routing 404"));
+        return super::context::routing_not_found(call);
     };
     let mut perms = Perms::load(call, ctx).await?;
     let rights = group_rights(&mut perms, &g).await?;
