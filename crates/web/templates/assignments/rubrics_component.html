@@ -1,6 +1,7 @@
 {% if can_update %}<a href="/courses/{{ course_id }}/rubrics" id="add_rubric_url" style="display: none;"></a>{% endif %}
 
   <div id="rubrics" class="mathjax_ignore" style="margin-bottom: 10px;">
+    {% if active_rubric_html %}{{ active_rubric_html|safe }}{% endif %}
     <div style="display: none;" id="rubric_parameters">
       <input type="hidden" name="rubric_association[association_type]" value="Assignment"/>
       <input type="hidden" name="rubric_association[association_id]" value="{{ assignment_id }}"/>
@@ -543,6 +544,6 @@
 
   {% if show_external_tools_div %}<div id="assignment_external_tools"></div>{% endif %}
     {% if can_update %}<div style="text-align: center; font-size: 1.2em; margin-top: 10px; display: none;">
-      <a href="/courses/{{ course_id }}/rubrics" class="add_rubric_link rubric" style="">Assign Rubric</a>
+      <a href="/courses/{{ course_id }}/rubrics" class="add_rubric_link rubric" style="{% if has_active_rubric %}display: none;{% endif %}">Assign Rubric</a>
     </div>{% endif %}
 {% if has_module_tags %}<div id="sequence_footer" data-course-id="{{ course_id }}" data-asset-id="{{ assignment_id }}" data-asset-type="Assignment"></div>{% endif %}

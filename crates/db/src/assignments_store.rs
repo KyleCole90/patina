@@ -4615,3 +4615,268 @@ pub async fn course_name_by_id(pool: &PgPool, course_id: i64) -> Result<Option<S
         .await
         .map(Option::flatten)
 }
+
+// ---------------------------------------------------------------------------
+// Target 3: Rubric show + rubric partial helpers
+// ---------------------------------------------------------------------------
+
+/// Matches `Rubric.active.unassessed.where(id: rubric_id).exists?`.
+pub async fn rubric_is_unassessed(pool: &PgPool, rubric_id: i64) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.rubrics r \
+           LEFT JOIN public.rubric_associations ra \
+             ON r.id = ra.rubric_id AND ra.purpose = 'grading' AND ra.workflow_state = 'active' \
+           LEFT JOIN public.rubric_assessments ras \
+             ON ra.id = ras.rubric_association_id \
+           WHERE r.id = $1 AND r.workflow_state <> 'deleted' AND ras.id IS NULL \
+         )",
+    )
+    .bind(rubric_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// `RubricAssociation.active.where(rubric_id: rubric_id).count`.
+pub async fn rubric_active_association_count(pool: &PgPool, rubric_id: i64) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.rubric_associations \
+         WHERE rubric_id = $1 AND workflow_state = 'active'",
+    )
+    .bind(rubric_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `rubric.rubric_associations.for_grading.count`.
+pub async fn rubric_for_grading_association_count(
+    pool: &PgPool,
+    rubric_id: i64,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM public.rubric_associations \
+         WHERE rubric_id = $1 AND workflow_state = 'active' AND purpose = 'grading'",
+    )
+    .bind(rubric_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// Whether a rubric association has any `self_assessment` rubric assessments.
+pub async fn rubric_association_has_self_assessment(
+    pool: &PgPool,
+    rubric_association_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.rubric_assessments \
+           WHERE rubric_association_id = $1 AND assessment_type = 'self_assessment' \
+         )",
+    )
+    .bind(rubric_association_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// `assignment.submissions.active.minimum(:cached_due_date)`.
+pub async fn assignment_earliest_submission_due_date(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<Option<NaiveDateTime>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT MIN(cached_due_date) FROM public.submissions \
+         WHERE assignment_id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(assignment_id)
+    .fetch_one(pool)
+    .await
+}
+
+/// `assignment.rubric_self_assessment_enabled`.
+pub async fn assignment_rubric_self_assessment_enabled(
+    pool: &PgPool,
+    assignment_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let val: Option<bool> = sqlx::query_scalar(
+        "SELECT rubric_self_assessment_enabled FROM public.assignments WHERE id = $1",
+    )
+    .bind(assignment_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(val.unwrap_or(false))
+}
+
+/// Whether any learning outcomes in `outcome_ids` have friendly descriptions.
+pub async fn rubric_has_outcome_friendly_descriptions(
+    pool: &PgPool,
+    outcome_ids: &[i64],
+) -> Result<bool, sqlx::Error> {
+    if outcome_ids.is_empty() {
+        return Ok(false);
+    }
+    let (exists,): (bool,) = sqlx::query_as(
+        "SELECT EXISTS( \
+           SELECT 1 FROM public.outcome_friendly_descriptions \
+           WHERE learning_outcome_id = ANY($1) AND workflow_state <> 'deleted' \
+         )",
+    )
+    .bind(outcome_ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(exists)
+}
+
+/// `rubric.learning_outcome_ids_from_results`.
+pub async fn rubric_learning_outcome_ids_from_results(
+    pool: &PgPool,
+    rubric_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT DISTINCT lor.learning_outcome_id \
+         FROM public.learning_outcome_results lor \
+         INNER JOIN public.rubric_assessments ras ON ras.id = lor.associated_asset_id \
+           AND lor.associated_asset_type = 'RubricAssessment' \
+         WHERE ras.rubric_id = $1 AND lor.learning_outcome_id IS NOT NULL",
+    )
+    .bind(rubric_id)
+    .fetch_all(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Target 4: Module override metadata helpers for `assignments#edit`
+// ---------------------------------------------------------------------------
+
+pub async fn override_student_ids_for_overrides(
+    pool: &PgPool,
+    override_ids: &[i64],
+) -> Result<Vec<(i64, i64)>, sqlx::Error> {
+    if override_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT assignment_override_id, user_id \
+         FROM public.assignment_override_students \
+         WHERE assignment_override_id = ANY($1) AND workflow_state = 'active' \
+         ORDER BY id",
+    )
+    .bind(override_ids)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct GroupOverrideRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub group_category_id: Option<i64>,
+    pub non_collaborative: bool,
+}
+
+pub async fn group_override_rows_by_ids(
+    pool: &PgPool,
+    group_ids: &[i64],
+) -> Result<Vec<GroupOverrideRow>, sqlx::Error> {
+    if group_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "SELECT id, name, group_category_id, COALESCE(non_collaborative, false) AS non_collaborative \
+         FROM public.groups WHERE id = ANY($1)",
+    )
+    .bind(group_ids)
+    .fetch_all(pool)
+    .await
+}
+
+// ---------------------------------------------------------------------------
+// Target 5: A2 student peer_review + module_item helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, FromRow)]
+pub struct A2SubmissionRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub submission_type: Option<String>,
+    pub workflow_state: String,
+}
+
+pub async fn find_a2_submission_by_user(
+    pool: &PgPool,
+    assignment_id: i64,
+    user_id: i64,
+) -> Result<Option<A2SubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, submission_type, workflow_state \
+         FROM public.submissions \
+         WHERE assignment_id = $1 AND user_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn find_a2_submission_by_anonymous_id(
+    pool: &PgPool,
+    assignment_id: i64,
+    anonymous_id: &str,
+) -> Result<Option<A2SubmissionRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, user_id, submission_type, workflow_state \
+         FROM public.submissions \
+         WHERE assignment_id = $1 AND anonymous_id = $2 AND workflow_state <> 'deleted' \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(assignment_id)
+    .bind(anonymous_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn user_name_by_id(pool: &PgPool, user_id: i64) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM public.users WHERE id = $1")
+        .bind(user_id)
+        .fetch_optional(pool)
+        .await
+        .map(Option::flatten)
+}
+
+pub async fn module_item_completion_info(
+    pool: &PgPool,
+    course_id: i64,
+    module_item_id: i64,
+) -> Result<Option<(i64, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT cm.id, cm.completion_requirements \
+         FROM public.content_tags ct \
+         INNER JOIN public.context_modules cm ON cm.id = ct.context_module_id \
+         WHERE ct.id = $1 AND cm.context_id = $2 AND cm.context_type = 'Course' \
+           AND ct.workflow_state <> 'deleted' AND cm.workflow_state <> 'deleted' \
+         LIMIT 1",
+    )
+    .bind(module_item_id)
+    .bind(course_id)
+    .fetch_optional(pool)
+    .await
+}
+
+pub async fn module_progression_requirements_met(
+    pool: &PgPool,
+    context_module_id: i64,
+    user_id: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT requirements_met FROM public.context_module_progressions \
+         WHERE context_module_id = $1 AND user_id = $2 \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(context_module_id)
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+    .map(Option::flatten)
+}

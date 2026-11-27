@@ -1,0 +1,142 @@
+
+<div class="rubric_dialog mathjax_ignore" id="rubric_dialog" style="display: none;">
+  <h2 class="pull-left">Find a Rubric</h2>
+  <a style="float: right;"
+     role="button"
+     href="/courses/{{ course_id }}/rubrics">
+    Manage Rubrics
+  </a>
+  <a href="/courses/{{ course_id }}/grading_rubrics" class="grading_rubrics_url" style="display: none;">&nbsp;</a>
+  <div class="clear"></div>
+  <div class="loading_message" style="margin: 10px; text-align: center;">
+  </div>
+  <table class="rubrics_dialog_rubrics_holder side_tabs_table" style="display: none;">
+    <tr>
+      <td class="left far_left">
+        <ul class="rubrics_dialog_contexts_select unstyled_list side_tabs">
+          <li class="rubrics_dialog_context_select blank" style="display: none;">
+            <a href="#">
+              <span class="name">&nbsp;</span>
+              <span class="context_code" style="display: none;">&nbsp;</span>
+            </a>
+            <div class="rubrics" style="font-size: 0.8em; color: #aaa;">&nbsp;</div>
+          </li>
+        </ul>
+      </td>
+      <td class="left">
+        <div class="rubrics_loading_message" style="display: none; padding: 0 5px;">
+        </div>
+        <ul class="rubrics_dialog_rubrics_select unstyled_list side_tabs">
+          <li class="rubrics_dialog_rubric_select blank" style="display: none;">
+            <a href="#" role="button">
+              <span class="title">&nbsp;</span>
+              <span class="id" style="display: none;">&nbsp;</span>
+            </a>
+            <div class="rubrics" style="font-size: 0.8em; color: #aaa;">
+              <span class="criterion_count">&nbsp;</span> criteria<br/>
+              <span class="points_possible">&nbsp;</span> points possible
+            </div>
+          </li>
+        </ul>
+      </td>
+      <td class="right">
+        <div class="side_tabs_content rubrics_dialog_rubrics">
+          <div style="margin-bottom: 10px; display: none;" class="rubrics_dialog_rubric blank">
+            <div style="margin-bottom: 10px;" class="rubrics_dialog_rubric_brief side_tabs_content_with_room_for_button">
+              <span class="id" style="display: none;">&nbsp;</span>
+              <div>
+                <div class="pull-left">
+                  <a href="#" class="select_rubric_link"><b class="title">&nbsp;</b></a>
+                  <span class="display_name" style="padding-left: 10px; font-size: 0.8em; color: #888;">
+                    &nbsp;
+                  </span>
+                </div>
+                <div class="clear"></div>
+              </div>
+              <div style="margin-left: 5px;" class="details">
+                
+<div class="rubric_container rubric rubric_summary " id="default_rubric_summary" style="">
+  <div class="screenreader-only"><h3>Rubric</h3></div>
+  <div class="rubric_title" style="display: none;">
+    <span class="title">Title</span>
+    <span class="id" style="display: none;">&nbsp;</span>
+  </div>
+<table class="rubric_table">
+<caption>
+  <div class="screenreader-only">
+    <span class="title">Title</span>
+  </div>
+</caption>
+<thead>
+  <tr>
+    <th>Criteria</th>
+    <th>Assessment</th>
+  </tr>
+</thead>
+<tbody>
+    
+<tr id="criterion_blank" class="criterion blank criterion_blank  ">
+  <td class="criterion_description">
+    <span class="description_title">Description of criterion</span>
+    <span class="learning_outcome_id" style="display: none;">&nbsp;</span>
+    <span class="criterion_id" style="display: none;"></span>
+    <div class="long_description_holder editing empty">
+      <a href="#" class="long_description_link">view longer description</a>
+      <textarea aria-label="Long Description" class="long_description" style="display: none;"></textarea>
+    </div>
+  </td>
+  <td class="points_form">
+      <div class="ratings">
+        <div class="rating_holder"><span id="rating_blank" class="rating edge_rating">Full Marks</span></div>
+        <div class="rating_holder"><span id="rating_blank_2" class="rating edge_rating">No Marks</span></div>
+      </div>
+      <div class="rating description" style="display: none;"></div>
+      <a
+        href="#"
+        class="rating_comments_dialog_link"
+        title="Click to see full comments"
+        style="margin-top: 5px;"
+      ><span class="rating rating_custom"></span></a>
+      <div class="displaying">
+        <span class="nobr x_out_of_x">
+            <span class="criterion_points" style="display: none;">5</span>/
+            <span class="criterion_points_possible">5</span> pts
+        </span>
+      </div>
+      <div class="ignoring">
+        <span class="x_out_of_x"> -- </span>
+      </div>
+  </td>
+</tr>
+
+  <tr class="summary" style="">
+    <td colspan="2" style="padding-right: 10px; text-align: right;">
+      Total Points:
+      <span class='rubric_total' style='display: none;'>5</span> out of <span class='points_possible'>5</span>
+    </td>
+  </tr>
+</tbody>
+</table>
+</div>
+<div class="button-container" style="display: none;">
+  <button class="toggle_full_rubric edit btn">Edit Assessment</button>
+</div>
+
+              </div>
+              <div class="clear"></div>
+            </div>
+            <button type="button" class="btn select_rubric_link">Use This Rubric</button>
+          </div>
+        </div>
+      </td>
+    </tr>
+  </table>
+  <div style="margin-top: 5px; text-align: right; display: none;"><a href="#" class="cancel_find_rubric_link">Cancel</a></div>
+  <div style="display: none;">
+    <a href="/courses/{{ course_id }}/assignments/{{ assignment_id }}" style="display: none;" class="update_rubric_url">&nbsp;</a>
+    <a href="/courses/{{ course_id }}/rubric_associations" class="select_rubric_url">&nbsp;</a>
+    <span class="rubric_association_type">Assignment</span>
+    <span class="rubric_association_id">{{ assignment_id }}</span>
+    <span class="rubric_association_purpose">grading</span>
+  </div>
+</div>

@@ -1,0 +1,300 @@
+  
+  <div
+    class="rubric_container rubric  "
+    id="default_rubric"
+    style="display: none;"
+  >
+    <div class="screenreader-only rubric-screenreader-title">
+      <h2>
+        Rubric
+      </h2>
+    </div>
+    <div class="rubric_title">
+      <div class="editing" style="text-align: left">
+        <label class="rubric-title-label">
+          Title:
+          <input id="rubric-title" type="text" class="no-margin-bottom" name="title"
+                value="Some Rubric"
+                style="width: 200px;" maxlength="255" />
+        </label>
+        <a href="{{ base_url }}/search/rubrics?q=" style="display: none;" aria-hidden="true">
+          <img alt="" src="{{ find_png }}" /> Find Rubric
+        </a>
+        <div class="editing">
+          <i class="icon-warning icon-Solid title_error_message"
+            aria-hidden="true"
+            style="color: #AE1B1F; padding: 5px 0 5px 35px; vertical-align: middle; font-weight: normal;
+                    display: none; align-items: center; gap: 5px; font-size: 14px;">
+            Please include a title
+          </i>
+        </div>
+      </div>
+
+      <div class="editing">
+        <a href="{{ base_url }}/search/rubrics?q="
+           class="find_rubric_link icon-search"
+           role="button"
+           style="" title="Find Existing Rubric">
+          Find a Rubric
+        </a>
+      </div>
+
+      <div class="displaying">
+        <span class="title" tabindex="-1">Title</span>
+      </div>
+      <div class="has-assessments-warning" style="display: none;">
+        You&#39;ve already rated students with this rubric.  Any major changes could affect their assessment results.
+      </div>
+
+      <div style="{% if not can_update %}display: none;{% endif %}" class="links displaying pull-right" >
+        <a
+          href="/courses/{{ course_id }}/rubrics/%7B%7B%20id%20%7D%7D"
+          class=" edit_rubric_link no-print no-hover"
+          style=""
+          title="Edit Rubric"
+          aria-label="Edit Rubric"
+          role="button"
+        ><i class="icon-edit standalone-icon"></i></a>
+        <a
+          href="{{ base_url }}/search/rubrics?q="
+          class="find_rubric_link no-print no-hover"
+          style=""
+          title="Find Another Rubric"
+          aria-label="Find Another Rubric"
+          role="button"
+        ><i class="icon-search standalone-icon"></i></a>
+          <a
+            href="/courses/{{ course_id }}/rubric_associations/%7B%7B%20rubric_association_id%20%7D%7D"
+            class="delete_rubric_link no-print no-hover"
+            style=""
+            title="Delete Rubric"
+            aria-label="Delete Rubric"
+            role="button"
+          ><i class="icon-trash standalone-icon"></i></a>
+        <div style="display: none;">
+          <div class="use_for_grading">&nbsp;</div>
+          <div class="free_form_criterion_comments">&nbsp;</div>
+          <div class="hide_score_total">&nbsp;</div>
+          <div class="hide_outcome_results">&nbsp;</div>
+          <div class="hide_points">&nbsp;</div>
+          <div class="rubric_association_id">&nbsp;</div>
+            <div class="user_id">&nbsp;</div>
+          <div class="assessment_type"></div>
+          <a href="/courses/{{ course_id }}/rubric_associations/%7B%7B%20rubric_association_id%20%7D%7D/assessments/%7B%7B%20assessment_id%20%7D%7D" rel="nofollow" class="edit_assessment_link">&nbsp;</a>
+          <a href="/courses/{{ course_id }}/rubrics/%7B%7B%20rubric_id%20%7D%7D" class="edit_rubric_url">&nbsp;</a>
+            <a href="/courses/{{ course_id }}/rubric_associations/%7B%7B%20association_id%20%7D%7D" class="delete_rubric_url">&nbsp;</a>
+        </div>
+      </div>
+      <div style="font-size: 0.8em; display: none"class="links displaying locked">
+        <span style="{% if can_update %}display: none;{% endif %}">Can&#39;t change a rubric once you&#39;ve started using it.</span>
+          <a href="/courses/{{ course_id }}/rubric_associations/%7B%7B%20association_id%20%7D%7D" class="delete_rubric_url" style="display: none;">&nbsp;</a>
+      </div>
+    </div>
+
+    <table class="rubric_table">
+      <caption>
+        <div class="screenreader-only">
+          <span class="title">Title</span>
+        </div>
+      </caption>
+      <thead>
+        <tr>
+          <th scope="col">Criteria</th>
+          <th scope="col">Ratings</th>
+          <th scope="col" class="toggle_for_hide_points ">
+            Pts
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+        
+<tr id="criterion_blank" class="criterion blank  " style="display: none;">
+  <td class="criterion_description hover-container pad-box-micro"
+      aria-label="description of criterion">
+    <div class="criterion_description_container">
+      <div class="description_content">
+        <span class="outcome_sr_content" aria-hidden="true">
+          <i class="learning_outcome_flag icon-outcomes" aria-hidden="true"></i>
+          <span class="screenreader-only">This criterion is linked to a Learning Outcome</span>
+        </span>
+        <span role="text">
+          <span class="description description_title">Description of criterion</span>
+          <span class="learning_outcome_id" style="display: none;"></span>
+          <span class="criterion_id" style="display: none;"></span>
+            <div class="long_description small_description"></div>
+          <div role="text" class="threshold toggle_for_hide_points ">
+            threshold:
+            <span class="mastery_points">5</span> pts
+          </div>
+        </span>
+        <div class="hide_when_learning_outcome hidden">
+          <div class="criterion_use_range_div editing toggle_for_hide_points ">
+            <label class="criterion_range_label" aria-label="Range">
+              <input type="checkbox" class="criterion_use_range" />
+              <span aria-hidden="true">
+                Range
+              </span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="links editing">
+          <a href="#" class="edit_criterion_link" role="button"><i class="icon-edit standalone-icon"></i><span class="screenreader-only">Edit criterion description</span></a>
+          <a href="#" class="delete_criterion_link" role="button"><i class="icon-trash standalone-icon"></i><span class="screenreader-only">Delete criterion row</span></a>
+      </div>
+    </div>
+  </td>
+  <td style="padding: 0;" aria-label="criterion ratings">
+      <div class="ratings" style="">
+          <div class="rating edge_rating
+                
+                "
+          >
+            <div class="container">
+              <div class="rating-main">
+                <span role="text" class="rating-content-wrapper">
+                  <span class="nobr toggle_for_hide_points ">
+                    <span class="points">5</span>
+                    <span class="range_rating" style="display: none;">to ><span class="min_points">0</span></span> pts
+                  </span>
+                  <span class="description rating_description_value">Full Marks</span>
+                  <span class="rating_long_description small_description"></span>
+                </span>
+                <span class="rating_id" style="display: none;">blank</span>
+                  <div class="editing links">
+                    <a href="#" class="edit_rating_link" role="button" aria-label="Edit rating">
+                      <i class="icon-edit standalone-icon" aria-hidden="true"></i>
+                    </a>
+                    <a href="#" class="delete_rating_link" role="button" aria-label="Delete rating" aria-hidden=true >
+                      <i class="icon-trash standalone-icon" aria-hidden="true"></i>
+                    </a>
+                  </div>
+              </div>
+                <div class="editing links add_rating_link">
+                  <a href="#" class="add_rating_link_after" aria-label="Add rating" role="button"><i class="icon-add icon-Solid"></i></a>
+                </div>
+            </div>
+          </div>
+          <div class="rating edge_rating
+                infinitesimal
+                "
+          >
+            <div class="container">
+              <div class="rating-main">
+                <span role="text" class="rating-content-wrapper">
+                  <span class="nobr toggle_for_hide_points ">
+                    <span class="points">0</span>
+                    <span class="range_rating" style="display: none;">to ><span class="min_points">0</span></span> pts
+                  </span>
+                  <span class="description rating_description_value">No Marks</span>
+                  <span class="rating_long_description small_description"></span>
+                </span>
+                <span class="rating_id" style="display: none;">blank_2</span>
+                  <div class="editing links">
+                    <a href="#" class="edit_rating_link" role="button" aria-label="Edit rating">
+                      <i class="icon-edit standalone-icon" aria-hidden="true"></i>
+                    </a>
+                    <a href="#" class="delete_rating_link" role="button" aria-label="Delete rating" aria-hidden=true >
+                      <i class="icon-trash standalone-icon" aria-hidden="true"></i>
+                    </a>
+                  </div>
+              </div>
+            </div>
+          </div>
+      </div>
+      <div style="display: none; font-size: 0.8em; margin: 5px;" class="custom_ratings">
+        This area will be used by the assessor to leave comments related to this criterion.
+      </div>
+  </td>
+  <td class="nobr points_form toggle_for_hide_points "
+      aria-label="criterion points">
+    <div class="editing" style="white-space: normal">
+      <span style="white-space: nowrap; font-size: 0.8em">
+          
+            <input
+              type="text"
+              aria-label="Points"
+              value="5"
+              class="criterion_points span1 no-margin-bottom"
+            />
+           pts
+      </span><br />
+    </div>
+    <div class="displaying" role="text">
+      <span style="white-space: nowrap;">
+        <span class="criterion_rating_points_holder" style="display: none;">
+          <span class="criterion_rating_points">&nbsp;</span> /
+        </span>
+        <span class="display_criterion_points">5</span> pts<br />
+      </span>
+    </div>
+    <div class="ignoring">
+      <span> -- </span>
+    </div>
+    <div class="criterion_comments">
+        <a href="#" class="no-hover criterion_comments_link" title="Additional Comments">
+          <img alt="Additional Comments" src="{{ rubric_comment_png }}" />
+        </a>
+        <div class="custom_rating" style="display: none;"></div>
+    </div>
+  </td>
+</tr>
+
+      </tbody>
+    </table>
+
+    <div class="rubric-footer" aria-label="Rubric criteria configuration">
+      <div class="editing pull-left">
+        <span id="add_criterion_holder" class="criterion_link"></span>
+      </div>
+      <div class="total_points_holder toggle_for_hide_points "
+        style="">
+        <span role="text">Total Points:
+            <span class="rubric_total">
+              5
+            </span>
+ <span class="assessing">out of 5</span>        </span>
+      </div>
+    </div>
+  </div>
+  <div id="edit_rubric" style="display: none;">
+    <form id="edit_rubric_form" class="edit-rubric-form no-margin-bottom" aria-label="Rubric configuration">
+      <div class="rubric_custom_ratings" style="">
+        <label>
+          <input type="checkbox" id="rubric_custom_rating" class="rubric_custom_rating" />
+          I&#39;ll write free-form comments when assessing students
+        </label>
+      </div>
+        {% if non_scoring_rubrics %}<div class="hide_points" style="">
+          <label>
+            <input type="checkbox" id="hide_points" name="hide_points" class="hide_points_checkbox" />
+            Remove points from rubric
+          </label>
+        </div>
+        <div class="hide_outcome_results" style="">
+          <label>
+            <input type="checkbox" id="hide_outcome_results" class="hide_outcome_results_checkbox" />
+            Don&#39;t post Outcomes results to Learning Mastery Gradebook
+          </label>
+        </div>{% endif %}
+        {% if show_grading %}<div class="rubric_grading" style="">
+          <label>
+            <input type="checkbox" id="grading_rubric" class="grading_rubric_checkbox" />
+            Use this rubric for assignment grading
+          </label>
+        </div>{% endif %}
+      <div class="totalling_rubric" style="">
+        <label>
+          <input type="checkbox" id="totalling_rubric" class="totalling_rubric_checkbox" />
+          Hide score total for assessment results
+        </label>
+      </div>
+      <div class="ic-Action-header ic-Action-header--half-margin">
+        <div class="ic-Action-header__Primary">
+          <button type="button" class="Button cancel_button">Cancel</button>
+          <button type="submit" class="Button Button--primary save_button">Create Rubric</button>
+        </div>
+      </div>
+    </form>
+  </div>

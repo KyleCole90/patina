@@ -169,5 +169,6 @@
     <span class="due_time_string">{{ due_time_string }}</span>
   </div>
 </div>
+<!--Show partial rubrics ERB if enhanced_rubrics_assignments is not enabled or in Student View-->
 {% if not enhanced_rubrics %}{{ legacy_rubrics_html|safe }}{% if show_rubric_self_assessment %}<div id="enhanced-rubric-self-assessment-edit"></div>{% endif %}{% endif %}
 {% if enhanced_rubrics and has_module_tags %}<div id="sequence_footer" data-course-id="{{ course_id }}" data-asset-id="{{ assignment_id }}" data-asset-type="Assignment"></div>{% endif %}

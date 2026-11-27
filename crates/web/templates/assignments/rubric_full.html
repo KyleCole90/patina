@@ -1,0 +1,461 @@
+  <div
+    class="rubric_container rubric {% if assessing %}assessing{% endif %} {% if use_for_grading %}for_grading{% endif %}"
+    id="rubric_{{ rubric_id }}"
+    style=""
+  >
+    <div class="screenreader-only rubric-screenreader-title">
+      <h2>
+        Rubric
+      </h2>
+    </div>
+    <div class="rubric_title">
+      <div class="editing" style="text-align: left">
+        <label class="rubric-title-label">
+          Title:
+          <input id="rubric-title" type="text" class="no-margin-bottom" name="title"
+                value="{{ rubric_title }}"
+                style="width: 200px;" maxlength="255" />
+        </label>
+        <a href="{{ base_url }}/search/rubrics?q=" style="display: none;" aria-hidden="true">
+          <img alt="" src="{{ find_png }}" /> Find Rubric
+        </a>
+        <div class="editing">
+          <i class="icon-warning icon-Solid title_error_message"
+            aria-hidden="true"
+            style="color: #AE1B1F; padding: 5px 0 5px 35px; vertical-align: middle; font-weight: normal;
+                    display: none; align-items: center; gap: 5px; font-size: 14px;">
+            Please include a title
+          </i>
+        </div>
+{%- if assessments_count == 1 %}
+          <div class="editing" style="font-size: 0.8em;">Keep in mind that 1 student has already been assessed using this rubric.  Changing it will affect their evaluation.</div>
+{%- elif assessments_count > 1 %}
+          <div class="editing" style="font-size: 0.8em;">Keep in mind that {{ assessments_count }} students have already been assessed using this rubric.  Changing it will affect their evaluations.</div>
+{%- endif %}
+      </div>
+
+      <div class="editing">
+        <a href="{{ base_url }}/search/rubrics?q="
+           class="find_rubric_link icon-search"
+           role="button"
+           style="{% if not can_update_association %}display: none;{% endif %}" title="Find Existing Rubric">
+          Find a Rubric
+        </a>
+      </div>
+
+      <div class="displaying">
+        <span class="title" tabindex="-1">{{ rubric_title }}</span>
+      </div>
+      <div class="has-assessments-warning" style="{% if not (edit_view and has_assessments) %}display: none;{% endif %}">
+        You&#39;ve already rated students with this rubric.  Any major changes could affect their assessment results.
+      </div>
+
+      <div style="{% if not (editable and edit_view) %}display: none;{% endif %}" class="links displaying pull-right" >
+        <a
+          href="/courses/{{ course_id }}/rubrics/{{ rubric_id }}?rubric_association_id={{ association_id }}"
+          class="{% if not can_update_rubric %}copy_edit{% endif %} edit_rubric_link no-print no-hover"
+          style="{% if not can_update_association %}display: none;{% endif %}"
+          title="Edit Rubric"
+          aria-label="Edit Rubric"
+          role="button"
+        ><i class="icon-edit standalone-icon"></i></a>
+        <a
+          href="{{ base_url }}/search/rubrics?q="
+          class="find_rubric_link no-print no-hover"
+          style="{% if not can_update_association %}display: none;{% endif %}"
+          title="Find Another Rubric"
+          aria-label="Find Another Rubric"
+          role="button"
+        ><i class="icon-search standalone-icon"></i></a>
+          <a
+            href="/courses/{{ course_id }}/rubric_associations/{{ association_id }}"
+            class="delete_rubric_link no-print no-hover"
+            style="{% if not can_delete_association %}display: none;{% endif %}"
+            title="Delete Rubric"
+            aria-label="Delete Rubric"
+            role="button"
+          ><i class="icon-trash standalone-icon"></i></a>
+        <div style="display: none;">
+          <div class="use_for_grading">{% if use_for_grading %}true{% else %}&nbsp;{% endif %}</div>
+          <div class="free_form_criterion_comments">{% if free_form %}true{% else %}&nbsp;{% endif %}</div>
+          <div class="hide_score_total">{% if rubric_hide_score_total %}true{% else %}&nbsp;{% endif %}</div>
+          <div class="hide_outcome_results">{% if hide_outcome_results %}true{% else %}&nbsp;{% endif %}</div>
+          <div class="hide_points">{% if hide_points %}true{% else %}&nbsp;{% endif %}</div>
+          <div class="rubric_association_id">{{ association_id }}</div>
+{%- if anonymize_student %}
+            <div class="anonymous_id">&nbsp;</div>
+{%- else %}
+            <div class="user_id">&nbsp;</div>
+{%- endif %}
+          <div class="assessment_type"></div>
+          <a href="/courses/{{ course_id }}/rubric_associations/{{ association_id }}/assessments/%7B%7B%20assessment_id%20%7D%7D" rel="nofollow" class="edit_assessment_link">&nbsp;</a>
+          <a href="/courses/{{ course_id }}/rubrics/%7B%7B%20rubric_id%20%7D%7D" class="edit_rubric_url">&nbsp;</a>
+            <a href="/courses/{{ course_id }}/rubric_associations/%7B%7B%20association_id%20%7D%7D" class="delete_rubric_url">&nbsp;</a>
+        </div>
+      </div>
+      <div style="font-size: 0.8em; display: none"class="links displaying locked">
+        <span style="{% if editable %}display: none;{% endif %}">Can&#39;t change a rubric once you&#39;ve started using it.</span>
+          <a href="/courses/{{ course_id }}/rubric_associations/%7B%7B%20association_id%20%7D%7D" class="delete_rubric_url" style="display: none;">&nbsp;</a>
+      </div>
+    </div>
+
+    <table class="rubric_table">
+      <caption>
+        <div class="screenreader-only">
+          <span class="title">{{ rubric_title }}</span>
+        </div>
+      </caption>
+      <thead>
+        <tr>
+          <th scope="col">Criteria</th>
+          <th scope="col">Ratings</th>
+          <th scope="col" class="toggle_for_hide_points {% if hide_points %}hidden{% endif %}">
+            Pts
+          </th>
+        </tr>
+      </thead>
+      <tbody>
+{%- for c in criteria %}
+<tr id="criterion_{{ c.id }}" class="criterion  {% if c.ignore_for_scoring %}ignore_criterion_for_scoring{% endif %} {% if c.learning_outcome_id %}learning_outcome_criterion{% endif %}" style="">
+  <td class="criterion_description hover-container pad-box-micro"
+      aria-label="description of criterion">
+    <div class="criterion_description_container">
+      <div class="description_content">
+        <span class="outcome_sr_content" aria-hidden="{% if c.learning_outcome_id %}false{% else %}true{% endif %}">
+          <i class="learning_outcome_flag icon-outcomes" aria-hidden="true"></i>
+          <span class="screenreader-only">This criterion is linked to a Learning Outcome</span>
+        </span>
+        <span role="text">
+          <span class="description description_title">{{ c.description }}</span>
+          <span class="learning_outcome_id" style="display: none;">{{ c.learning_outcome_id_str }}</span>
+          <span class="criterion_id" style="display: none;">{{ c.id }}</span>
+{%- if not assessing %}
+            <div class="long_description small_description">{{ c.long_description|safe }}</div>
+{%- endif %}
+          <div role="text" class="threshold toggle_for_hide_points {% if hide_points %}hidden{% endif %}">
+            threshold:
+            <span class="mastery_points">{{ c.mastery_points_str }}</span> pts
+          </div>
+        </span>
+        <div class="hide_when_learning_outcome {% if c.range_visible %}{% else %}hidden{% endif %}">
+          <div class="criterion_use_range_div editing toggle_for_hide_points {% if assoc_hide_points %}hidden{% endif %}">
+            <label class="criterion_range_label" aria-label="Range">
+              <input type="checkbox" class="criterion_use_range" {% if c.use_range_checked %}checked{% endif %}/>
+              <span aria-hidden="true">
+                Range
+              </span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="links editing">
+{%- if not c.learning_outcome_id %}
+          <a href="#" class="edit_criterion_link" role="button"><i class="icon-edit standalone-icon"></i><span class="screenreader-only">Edit criterion description</span></a>
+{%- endif %}
+{%- if c.should_show_delete %}
+          <a href="#" class="delete_criterion_link" role="button"><i class="icon-trash standalone-icon"></i><span class="screenreader-only">Delete criterion row</span></a>
+{%- endif %}
+      </div>
+    </div>
+  </td>
+  <td style="padding: 0;" aria-label="criterion ratings">
+{%- if not edit_view and free_form %}
+      <div class="custom_ratings_entry assessing">
+        <div style="margin-left: 5px; margin-top: 2px; {% if not c.has_saved_comments %}display: none;{% endif %}" class="saved_custom_rating_holder">
+          <select class="saved_custom_rating">
+            <option value="">[ Select ]</option>
+{%- for sc in c.saved_comments %}
+              <option value="{{ sc.full }}" class="comment">{{ sc.short }}</option>
+{%- endfor %}
+          </select>
+        </div>
+        <textarea style="margin: 5px; min-width: 100px; height: 35px;" class="custom_rating_field"></textarea>
+        <div>
+          <input type="checkbox" id="save_criterion_message_{{ c.id }}" class="save_custom_rating" value="1"/>
+          <label for="save_criterion_message_{{ c.id }}">Save this comment for reuse</label>
+        </div>
+      </div>
+      <div class="displaying custom_rating_comments not_assessing" style="font-size: 0.8em; padding: 0px 5px;">
+      </div>
+{%- else %}
+      <div class="ratings" style="{% if free_form %}display: none;{% endif %}">
+{%- for r in c.ratings %}
+          <div class="rating {% if r.edge %}edge_rating{% endif %}
+                {% if r.infinitesimal %}infinitesimal{% endif %}
+                "
+          >
+            <div class="container">
+              <div class="rating-main">
+                <span role="text" class="rating-content-wrapper">
+                  <span class="nobr toggle_for_hide_points {% if hide_points %}hidden{% endif %}">
+                    <span class="points">{{ r.points_rounded }}</span>
+                    <span class="range_rating" style="{% if not r.use_range %}display: none;{% endif %}">to ><span class="min_points">{{ r.min_points }}</span></span> pts
+                  </span>
+                  <span class="description rating_description_value">{{ r.description }}</span>
+                  <span class="rating_long_description small_description">{{ r.long_description }}</span>
+                </span>
+                <span class="rating_id" style="display: none;">{{ r.id }}</span>
+{%- if not c.learning_outcome_id %}
+                  <div class="editing links">
+                    <a href="#" class="edit_rating_link" role="button" aria-label="Edit rating">
+                      <i class="icon-edit standalone-icon" aria-hidden="true"></i>
+                    </a>
+                    <a href="#" class="delete_rating_link" role="button" aria-label="Delete rating" {% if r.edge %}aria-hidden=true{% endif %} >
+                      <i class="icon-trash standalone-icon" aria-hidden="true"></i>
+                    </a>
+                  </div>
+{%- endif %}
+              </div>
+{%- if not c.learning_outcome_id and not r.last %}
+                <div class="editing links add_rating_link">
+                  <a href="#" class="add_rating_link_after" aria-label="Add rating" role="button"><i class="icon-add icon-Solid"></i></a>
+                </div>
+{%- endif %}
+            </div>
+          </div>
+{%- endfor %}
+      </div>
+      <div style="{% if not free_form %}display: none;{% endif %} font-size: 0.8em; margin: 5px;" class="custom_ratings">
+        This area will be used by the assessor to leave comments related to this criterion.
+      </div>
+{%- endif %}
+  </td>
+  <td class="nobr points_form toggle_for_hide_points {% if hide_points %}hidden{% endif %}"
+      aria-label="criterion points">
+    <div class="editing" style="white-space: normal">
+      <span style="white-space: nowrap; font-size: 0.8em">
+{%- if assessing %}
+            <input
+              type="text"
+              aria-label="Points"
+              value=""
+              class="criterion_points span1 no-margin-bottom"
+            />
+           / {{ c.points_str }} pts
+{%- else %}
+            <input
+              type="text"
+              aria-label="Points"
+              value="{{ c.points_rounded }}"
+              class="criterion_points span1 no-margin-bottom"
+            />
+           pts
+{%- endif %}
+      </span><br />
+    </div>
+    <div class="displaying" role="text">
+      <span style="white-space: nowrap;">
+        <span class="criterion_rating_points_holder" style="display: none;">
+          <span class="criterion_rating_points">&nbsp;</span> /
+        </span>
+        <span class="display_criterion_points">{{ c.points_rounded }}</span> pts<br />
+      </span>
+    </div>
+    <div class="ignoring">
+      <span> -- </span>
+    </div>
+    <div class="criterion_comments">
+{%- if not free_form %}
+        <a href="#" class="no-hover criterion_comments_link" title="Additional Comments">
+          <img alt="Additional Comments" src="{{ rubric_comment_png }}" />
+        </a>
+        <div class="custom_rating" style="display: none;"></div>
+{%- endif %}
+    </div>
+  </td>
+</tr>
+{%- endfor %}
+<tr id="criterion_blank" class="criterion blank  " style="display: none;">
+  <td class="criterion_description hover-container pad-box-micro"
+      aria-label="description of criterion">
+    <div class="criterion_description_container">
+      <div class="description_content">
+        <span class="outcome_sr_content" aria-hidden="true">
+          <i class="learning_outcome_flag icon-outcomes" aria-hidden="true"></i>
+          <span class="screenreader-only">This criterion is linked to a Learning Outcome</span>
+        </span>
+        <span role="text">
+          <span class="description description_title">Description of criterion</span>
+          <span class="learning_outcome_id" style="display: none;"></span>
+          <span class="criterion_id" style="display: none;"></span>
+            <div class="long_description small_description"></div>
+          <div role="text" class="threshold toggle_for_hide_points ">
+            threshold:
+            <span class="mastery_points">5</span> pts
+          </div>
+        </span>
+        <div class="hide_when_learning_outcome {% if range_rating_enabled %}{% else %}hidden{% endif %}">
+          <div class="criterion_use_range_div editing toggle_for_hide_points ">
+            <label class="criterion_range_label" aria-label="Range">
+              <input type="checkbox" class="criterion_use_range" />
+              <span aria-hidden="true">
+                Range
+              </span>
+            </label>
+          </div>
+        </div>
+      </div>
+
+      <div class="links editing">
+          <a href="#" class="edit_criterion_link" role="button"><i class="icon-edit standalone-icon"></i><span class="screenreader-only">Edit criterion description</span></a>
+          <a href="#" class="delete_criterion_link" role="button"><i class="icon-trash standalone-icon"></i><span class="screenreader-only">Delete criterion row</span></a>
+      </div>
+    </div>
+  </td>
+  <td style="padding: 0;" aria-label="criterion ratings">
+      <div class="ratings" style="">
+          <div class="rating edge_rating
+                
+                "
+          >
+            <div class="container">
+              <div class="rating-main">
+                <span role="text" class="rating-content-wrapper">
+                  <span class="nobr toggle_for_hide_points ">
+                    <span class="points">5</span>
+                    <span class="range_rating" style="display: none;">to ><span class="min_points">0</span></span> pts
+                  </span>
+                  <span class="description rating_description_value">Full Marks</span>
+                  <span class="rating_long_description small_description"></span>
+                </span>
+                <span class="rating_id" style="display: none;">blank</span>
+                  <div class="editing links">
+                    <a href="#" class="edit_rating_link" role="button" aria-label="Edit rating">
+                      <i class="icon-edit standalone-icon" aria-hidden="true"></i>
+                    </a>
+                    <a href="#" class="delete_rating_link" role="button" aria-label="Delete rating" aria-hidden=true >
+                      <i class="icon-trash standalone-icon" aria-hidden="true"></i>
+                    </a>
+                  </div>
+              </div>
+                <div class="editing links add_rating_link">
+                  <a href="#" class="add_rating_link_after" aria-label="Add rating" role="button"><i class="icon-add icon-Solid"></i></a>
+                </div>
+            </div>
+          </div>
+          <div class="rating edge_rating
+                infinitesimal
+                "
+          >
+            <div class="container">
+              <div class="rating-main">
+                <span role="text" class="rating-content-wrapper">
+                  <span class="nobr toggle_for_hide_points ">
+                    <span class="points">0</span>
+                    <span class="range_rating" style="display: none;">to ><span class="min_points">0</span></span> pts
+                  </span>
+                  <span class="description rating_description_value">No Marks</span>
+                  <span class="rating_long_description small_description"></span>
+                </span>
+                <span class="rating_id" style="display: none;">blank_2</span>
+                  <div class="editing links">
+                    <a href="#" class="edit_rating_link" role="button" aria-label="Edit rating">
+                      <i class="icon-edit standalone-icon" aria-hidden="true"></i>
+                    </a>
+                    <a href="#" class="delete_rating_link" role="button" aria-label="Delete rating" aria-hidden=true >
+                      <i class="icon-trash standalone-icon" aria-hidden="true"></i>
+                    </a>
+                  </div>
+              </div>
+            </div>
+          </div>
+      </div>
+      <div style="display: none; font-size: 0.8em; margin: 5px;" class="custom_ratings">
+        This area will be used by the assessor to leave comments related to this criterion.
+      </div>
+  </td>
+  <td class="nobr points_form toggle_for_hide_points "
+      aria-label="criterion points">
+    <div class="editing" style="white-space: normal">
+      <span style="white-space: nowrap; font-size: 0.8em">
+            <input
+              type="text"
+              aria-label="Points"
+              value="5"
+              class="criterion_points span1 no-margin-bottom"
+            />
+           pts
+      </span><br />
+    </div>
+    <div class="displaying" role="text">
+      <span style="white-space: nowrap;">
+        <span class="criterion_rating_points_holder" style="display: none;">
+          <span class="criterion_rating_points">&nbsp;</span> /
+        </span>
+        <span class="display_criterion_points">5</span> pts<br />
+      </span>
+    </div>
+    <div class="ignoring">
+      <span> -- </span>
+    </div>
+    <div class="criterion_comments">
+        <a href="#" class="no-hover criterion_comments_link" title="Additional Comments">
+          <img alt="Additional Comments" src="{{ rubric_comment_png }}" />
+        </a>
+        <div class="custom_rating" style="display: none;"></div>
+    </div>
+  </td>
+</tr>
+      </tbody>
+    </table>
+
+    <div class="rubric-footer" aria-label="Rubric criteria configuration">
+      <div class="editing pull-left">
+        <span id="add_criterion_holder" class="criterion_link"></span>
+      </div>
+      <div class="total_points_holder toggle_for_hide_points {% if hide_points %}hidden{% endif %}"
+        style="{% if assoc_hide_score_total %}display: none;{% endif %}">
+        <span role="text">Total Points:
+            <span class="rubric_total">
+              {{ points_possible_rounded }}
+            </span>
+             <span class="assessing">out of {{ points_possible_rounded }}</span>
+        </span>
+      </div>
+    </div>
+  </div>
+  <div id="edit_rubric" style="display: none;">
+    <form id="edit_rubric_form" class="edit-rubric-form no-margin-bottom" aria-label="Rubric configuration">
+      <div class="rubric_custom_ratings" style="">
+        <label>
+          <input type="checkbox" id="rubric_custom_rating" class="rubric_custom_rating" {% if free_form %}checked{% endif %}/>
+          I&#39;ll write free-form comments when assessing students
+        </label>
+      </div>
+{%- if non_scoring_rubrics %}
+        <div class="hide_points" style="">
+          <label>
+            <input type="checkbox" id="hide_points" name="hide_points" class="hide_points_checkbox" {% if assoc_hide_points %}checked{% endif %}/>
+            Remove points from rubric
+          </label>
+        </div>
+        <div class="hide_outcome_results" style="">
+          <label>
+            <input type="checkbox" id="hide_outcome_results" class="hide_outcome_results_checkbox" {% if hide_outcome_results %}checked{% endif %}/>
+            Don&#39;t post Outcomes results to Learning Mastery Gradebook
+          </label>
+        </div>
+{%- endif %}
+{%- if show_grading_checkbox %}
+        <div class="rubric_grading" style="">
+          <label>
+            <input type="checkbox" id="grading_rubric" class="grading_rubric_checkbox" {% if use_for_grading %}checked{% endif %}/>
+            Use this rubric for assignment grading
+          </label>
+        </div>
+{%- endif %}
+      <div class="totalling_rubric" style="">
+        <label>
+          <input type="checkbox" id="totalling_rubric" class="totalling_rubric_checkbox" {% if assoc_hide_score_total %}checked{% endif %}/>
+          Hide score total for assessment results
+        </label>
+      </div>
+      <div class="ic-Action-header ic-Action-header--half-margin">
+        <div class="ic-Action-header__Primary">
+          <button type="button" class="Button cancel_button">Cancel</button>
+          <button type="submit" class="Button Button--primary save_button">Create Rubric</button>
+        </div>
+      </div>
+    </form>
+  </div>

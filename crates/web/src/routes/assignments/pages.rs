@@ -69,6 +69,7 @@ const SHOW_RIGHTS: &[&'static str] = &[
     "manage_grading_schemes",
     "set_grading_scheme",
     "manage_outcomes",
+    "manage_rubrics",
     "manage_groups_add",
     "manage_groups_manage",
     "direct_share",
@@ -161,6 +162,31 @@ fn templates() -> &'static Environment<'static> {
             include_str!("../../../templates/assignments/rubrics_component.html"),
         )
         .expect("rubrics_component.html template");
+        e.add_template(
+            "rubric_full.html",
+            include_str!("../../../templates/assignments/rubric_full.html"),
+        )
+        .expect("rubric_full.html template");
+        e.add_template(
+            "assignment_rubric_dialog.html",
+            include_str!("../../../templates/assignments/assignment_rubric_dialog.html"),
+        )
+        .expect("assignment_rubric_dialog.html template");
+        e.add_template(
+            "rubric_dialog.html",
+            include_str!("../../../templates/assignments/rubric_dialog.html"),
+        )
+        .expect("rubric_dialog.html template");
+        e.add_template(
+            "rubric_criterion_dialog.html",
+            include_str!("../../../templates/assignments/rubric_criterion_dialog.html"),
+        )
+        .expect("rubric_criterion_dialog.html template");
+        e.add_template(
+            "rubric_empty.html",
+            include_str!("../../../templates/assignments/rubric_empty.html"),
+        )
+        .expect("rubric_empty.html template");
         e
     })
 }
@@ -937,6 +963,7 @@ fn format_override_date_cell(
 fn ruby_round_if_whole_attr(pts: Option<f64>) -> String {
     match pts {
         None => String::new(),
+        Some(v) if (v - v.round()).abs() < 1e-9 => format!("{v:.1}"),
         Some(v) => format!("{v}"),
     }
 }
@@ -1167,12 +1194,6 @@ async fn show_assignment_inner(
         if store::user_is_active_observer(pool, course_id, me).await? {
             return Err(Fallback("assignments#show a2 observer"));
         }
-        if req.params.has("reviewee_id")
-            || req.params.has("anonymous_asset_id")
-            || req.params.has("module_item_id")
-        {
-            return Err(Fallback("assignments#show a2 peer_review or module_item"));
-        }
         if index_meta.grading_standard_id.is_some()
             || store::account_chain_has_default_grading_standard(pool, &account_ids).await?
         {
@@ -1188,6 +1209,62 @@ async fn show_assignment_inner(
         if !store::user_has_active_student_enrollment(pool, course_id, me).await? {
             return Err(Fallback("assignments#show a2 non-student enrollment"));
         }
+
+        let reviewee_id_param = req.params.get("reviewee_id").filter(|s| !s.is_empty());
+        let anon_asset_param = req.params.get("anonymous_asset_id").filter(|s| !s.is_empty());
+        let peer_review_mode_param = reviewee_id_param.is_some() || anon_asset_param.is_some();
+
+        let current_a2_sub = store::find_a2_submission_by_user(pool, asg_id, me).await?;
+        let target_a2_sub = if let (Some(rid_s), false) = (reviewee_id_param, a_row.anonymous_peer_reviews) {
+            if let Ok(rid) = rid_s.parse::<i64>() {
+                store::find_a2_submission_by_user(pool, asg_id, rid).await?
+            } else {
+                None
+            }
+        } else if let Some(aid_s) = anon_asset_param {
+            store::find_a2_submission_by_anonymous_id(pool, asg_id, aid_s).await?
+        } else {
+            current_a2_sub.clone()
+        };
+
+        let non_digital = matches!(
+            a_row.submission_types.as_deref(),
+            Some("none" | "on_paper" | "not_graded")
+        );
+        let is_submitted = |s: &store::A2SubmissionRow| non_digital || s.submission_type.is_some();
+        let peer_review_available = target_a2_sub.as_ref().is_some_and(is_submitted)
+            && current_a2_sub.as_ref().is_some_and(is_submitted);
+        let peer_review_mode_enabled = target_a2_sub.is_some() && peer_review_mode_param;
+
+        let mod_item_ctx: Option<Value> = if let Some(mid_s) = req.params.get("module_item_id").filter(|s| !s.is_empty()) {
+            let mid = mid_s
+                .parse::<i64>()
+                .map_err(|_| Fallback("assignments#show a2 non-numeric module_item_id"))?;
+            if mid != 0 {
+                if let Some((cm_id, cr_yaml)) = store::module_item_completion_info(pool, course_id, mid).await? {
+                    let has_must_mark_done = cr_yaml
+                        .as_deref()
+                        .map(|raw| yaml_list_has_item_type(raw, mid, "must_mark_done"))
+                        .unwrap_or(false);
+                    if has_must_mark_done && ctx.can("participate_as_student") {
+                        let met_yaml = store::module_progression_requirements_met(pool, cm_id, me).await?;
+                        let done = met_yaml
+                            .as_deref()
+                            .map(|raw| yaml_list_has_item_type(raw, mid, "must_mark_done"))
+                            .unwrap_or(false);
+                        Some(json!({ "done": done, "id": mid, "module_id": cm_id }))
+                    } else {
+                        None
+                    }
+                } else {
+                    return Err(Fallback("assignments#show a2 missing module_item"));
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // Log asset access just like Rails `log_asset_access(@assignment, "assignments", @assignment.assignment_group)`
         let ag_code = a_row
@@ -1226,15 +1303,20 @@ async fn show_assignment_inner(
         let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id)
             .await?;
         let course_pacing = course_setting_bool(course_env.settings.as_deref(), "enable_course_paces");
-        let graphql_sub_id = user_sub
+        let graphql_sub_id = target_a2_sub
             .as_ref()
             .map(|s| Value::String(B64_STD.encode(format!("Submission-{}", s.id))))
             .unwrap_or(Value::Null);
-        let peer_display_name = if user_sub.is_some() {
-            if a_row.anonymous_peer_reviews {
-                Value::String("Anonymous student".into())
-            } else {
+        let peer_display_name = if a_row.anonymous_peer_reviews {
+            Value::String("Anonymous student".into())
+        } else if let Some(ref s) = target_a2_sub {
+            if s.user_id == me {
                 Value::String(shell.user.name.clone().unwrap_or_default())
+            } else {
+                match store::user_name_by_id(pool, s.user_id).await? {
+                    Some(n) => Value::String(n),
+                    None => Value::Null,
+                }
             }
         } else {
             Value::Null
@@ -1290,8 +1372,8 @@ async fn show_assignment_inner(
         .await?;
 
         env.insert("a2_student_view".into(), json!(true));
-        env.insert("peer_review_mode_enabled".into(), json!(false));
-        env.insert("peer_review_available".into(), json!(false));
+        env.insert("peer_review_mode_enabled".into(), json!(peer_review_mode_enabled));
+        env.insert("peer_review_available".into(), json!(peer_review_available));
         env.insert("peer_display_name".into(), peer_display_name);
         env.insert("originality_reports_for_a2_enabled".into(), json!(orig_reports));
         env.insert("restrict_quantitative_data".into(), json!(rqd));
@@ -1304,7 +1386,29 @@ async fn show_assignment_inner(
             "peer_review_allocation_and_grading".into(),
             json!(pr_alloc && has_pr_sub),
         );
+        if peer_review_mode_param {
+            let rev_sub_id = current_a2_sub
+                .as_ref()
+                .map(|s| Value::String(B64_STD.encode(format!("Submission-{}", s.id))))
+                .unwrap_or(Value::Null);
+            env.insert(
+                "reviewee_id".into(),
+                if a_row.anonymous_peer_reviews {
+                    Value::Null
+                } else {
+                    reviewee_id_param.map_or(Value::Null, |s| Value::String(s.to_string()))
+                },
+            );
+            env.insert(
+                "anonymous_asset_id".into(),
+                anon_asset_param.map_or(Value::Null, |s| Value::String(s.to_string())),
+            );
+            env.insert("REVIEWER_SUBMISSION_ID".into(), rev_sub_id);
+        }
         env.insert("belongs_to_unpublished_module".into(), json!(false));
+        if let Some(cmi) = mod_item_ctx {
+            env.insert("CONTEXT_MODULE_ITEM".into(), cmi);
+        }
         env.insert("ASSIGNMENT_ID".into(), Value::String(raw_asg));
         env.insert("CONFETTI_ENABLED".into(), json!(confetti));
         env.insert("EMOJIS_ENABLED".into(), json!(emojis));
@@ -1612,7 +1716,9 @@ async fn show_assignment_inner(
     }
 
     // --- Branch C: Classic Teacher View ---
-    let has_active_rubric = store::assignment_has_active_rubric_association(pool, asg_id).await?;
+    let active_rubric =
+        super::rubric_views::load_active_rubric(pool, &ctx, course_id, asg_id).await?;
+    let has_active_rubric = active_rubric.is_some();
     let enh_rubrics_site = fenv
         .feature_enabled(&site_admin_target, "enhanced_rubrics_assignments")
         .await?;
@@ -1620,12 +1726,6 @@ async fn show_assignment_inner(
         .feature_enabled(&course_target, "enhanced_rubrics")
         .await?;
     let enhanced_rubrics = enh_rubrics_site && enh_rubrics_course;
-    if has_active_rubric {
-        return Err(Fallback("assignments#show active rubric association"));
-    }
-    if !enhanced_rubrics && !can_update {
-        return Err(Fallback("assignments#show legacy rubric read-only"));
-    }
     if fenv
         .feature_enabled(&root_target, "account_level_mastery_scales")
         .await?
@@ -1785,18 +1885,17 @@ async fn show_assignment_inner(
                 .await?;
         let ai_rubrics = enh_rubrics_course
             && fenv.feature_enabled(&root_target, "ai_rubrics").await?;
-        env.insert("ASSIGNMENT_POINTS".into(), json!(a_row.points_possible));
-        env.insert("assigned_rubric".into(), Value::Null);
-        env.insert("rubric_association".into(), Value::Null);
-        env.insert("rubric_self_assessment_enabled".into(), json!(false));
-        env.insert("can_update_rubric_self_assessment".into(), json!(false));
-        env.insert("ACCOUNT_LEVEL_MASTERY_SCALES".into(), json!(false));
-        env.insert("ai_rubrics_enabled".into(), json!(ai_rubrics));
-        env.insert(
-            "rubric_self_assessment_ff_enabled".into(),
-            json!(rubric_self_assess),
-        );
-    } else {
+        super::rubric_views::insert_enhanced_rubrics_env(
+            &mut env,
+            pool,
+            a_row,
+            active_rubric.as_ref(),
+            now,
+            ai_rubrics,
+            rubric_self_assess,
+        )
+        .await?;
+    } else if can_update {
         env.insert(
             "context_rubric_associations_url".into(),
             Value::String(format!("/courses/{course_id}/rubric_associations")),
@@ -2039,11 +2138,36 @@ async fn show_assignment_inner(
     let non_scoring_rubrics = fenv
         .feature_enabled(&root_target, "non_scoring_rubrics")
         .await?;
+    let range_rating_enabled = fenv
+        .feature_enabled(&root_target, "rubric_criterion_range")
+        .await?;
     let show_grading = !matches!(
         a_row.submission_types.as_deref(),
         Some("online_quiz" | "not_graded")
     );
     let legacy_rubrics_html = if !enhanced_rubrics {
+        let active_rubric_html = if let Some(ref ar) = active_rubric {
+            super::rubric_views::render_active_rubric_html(
+                pool,
+                templates(),
+                ar,
+                &super::rubric_views::RenderRubricOpts {
+                    course_id,
+                    base_url: &shell.base_url,
+                    find_png: &find_png,
+                    rubric_comment_png: &rubric_comment_png,
+                    editable: can_update,
+                    edit_view: ar.can_update_assoc,
+                    restrict_quantitative_data: false,
+                    non_scoring_rubrics,
+                    range_rating_enabled,
+                    show_grading_checkbox: show_grading,
+                },
+            )
+            .await?
+        } else {
+            String::new()
+        };
         templates()
             .get_template("rubrics_component.html")
             .map_err(|_| Fallback("rubrics_component template"))?
@@ -2058,6 +2182,8 @@ async fn show_assignment_inner(
                 non_scoring_rubrics => non_scoring_rubrics,
                 show_grading => show_grading,
                 show_external_tools_div => true,
+                active_rubric_html => &active_rubric_html,
+                has_active_rubric => has_active_rubric,
             })
             .map_err(|_| Fallback("rubrics_component render"))?
     } else {
@@ -2093,7 +2219,7 @@ async fn show_assignment_inner(
             override_rows => ov_rows,
             enhanced_rubrics => enhanced_rubrics,
             show_rubric_section => can_update,
-            has_active_rubric => false,
+            has_active_rubric => has_active_rubric,
             show_peer_review_widget => show_peer_review_widget,
             due_timestamp => due_timestamp,
             due_date_string => &due_date_string,
@@ -2125,10 +2251,15 @@ async fn show_assignment_inner(
 
     let (js_bundles, css_bundles) = if enhanced_rubrics {
         (vec!["assignment_show"], vec!["assignments"])
-    } else {
+    } else if can_update {
         (
             vec!["assignment_show", "edit_rubric"],
             vec!["assignments", "learning_outcomes", "side_tabs_table"],
+        )
+    } else {
+        (
+            vec!["assignment_show", "edit_rubric"],
+            vec!["assignments", "learning_outcomes"],
         )
     };
 
@@ -2355,10 +2486,9 @@ async fn show_classic_student_view(
         return Err(Fallback("assignments#show locked"));
     }
 
-    let has_active_rubric = store::assignment_has_active_rubric_association(pool, asg_id).await?;
-    if has_active_rubric {
-        return Err(Fallback("assignments#show active rubric association"));
-    }
+    let active_rubric =
+        super::rubric_views::load_active_rubric(pool, &ctx, course_id, asg_id).await?;
+    let has_active_rubric = active_rubric.is_some();
     if fenv
         .feature_enabled(root_target, "account_level_mastery_scales")
         .await?
@@ -2673,17 +2803,16 @@ async fn show_classic_student_view(
                 .await?;
         let ai_rubrics = enh_rubrics_course
             && fenv.feature_enabled(root_target, "ai_rubrics").await?;
-        env.insert("ASSIGNMENT_POINTS".into(), json!(a_row.points_possible));
-        env.insert("assigned_rubric".into(), Value::Null);
-        env.insert("rubric_association".into(), Value::Null);
-        env.insert("rubric_self_assessment_enabled".into(), json!(false));
-        env.insert("can_update_rubric_self_assessment".into(), json!(false));
-        env.insert("ACCOUNT_LEVEL_MASTERY_SCALES".into(), json!(false));
-        env.insert("ai_rubrics_enabled".into(), json!(ai_rubrics));
-        env.insert(
-            "rubric_self_assessment_ff_enabled".into(),
-            json!(rubric_self_assess),
-        );
+        super::rubric_views::insert_enhanced_rubrics_env(
+            &mut env,
+            pool,
+            a_row,
+            active_rubric.as_ref(),
+            now,
+            ai_rubrics,
+            rubric_self_assess,
+        )
+        .await?;
     }
     if can_update {
         env.insert(
@@ -2887,7 +3016,33 @@ async fn show_classic_student_view(
     let non_scoring_rubrics = fenv
         .feature_enabled(root_target, "non_scoring_rubrics")
         .await?;
+    let range_rating_enabled = fenv
+        .feature_enabled(root_target, "rubric_criterion_range")
+        .await?;
     let show_grading = !matches!(st_raw, "online_quiz" | "not_graded");
+
+    let active_rubric_html = if let Some(ref ar) = active_rubric {
+        super::rubric_views::render_active_rubric_html(
+            pool,
+            templates(),
+            ar,
+            &super::rubric_views::RenderRubricOpts {
+                course_id,
+                base_url: &shell.base_url,
+                find_png: &find_png,
+                rubric_comment_png: &rubric_comment_png,
+                editable: can_update,
+                edit_view: ar.can_update_assoc,
+                restrict_quantitative_data: rqd,
+                non_scoring_rubrics,
+                range_rating_enabled,
+                show_grading_checkbox: show_grading,
+            },
+        )
+        .await?
+    } else {
+        String::new()
+    };
 
     let legacy_rubrics_html = templates()
         .get_template("rubrics_component.html")
@@ -2903,6 +3058,8 @@ async fn show_classic_student_view(
             non_scoring_rubrics => non_scoring_rubrics,
             show_grading => show_grading,
             show_external_tools_div => !show_external_tools_before_results,
+            active_rubric_html => &active_rubric_html,
+            has_active_rubric => has_active_rubric,
         })
         .map_err(|_| Fallback("rubrics_component render"))?;
 
@@ -3318,18 +3475,35 @@ async fn render_classic_edit_or_new(
     let me = shell.user.id;
     let now = req.ctx.clock.now_naive();
 
-    // Query params that pre-populate `@assignment` fields on `#new`/`#edit`
-    if req.params.has("title")
-        || req.params.has("name")
-        || req.params.has("due_at")
-        || req.params.has("points_possible")
-        || req.params.has("submission_types")
-        || req.params.has("assignment_group_id")
-        || req.params.has("suppress_assignment")
-        || req.params.has("post_to_sis")
-        || req.params.has("quiz_lti")
-    {
-        return Err(Fallback("assignments#edit/new query prefill params"));
+    // `quiz_lti` param needs New Quizzes LTI setup on Rails
+    if req.params.has("quiz_lti") {
+        return Err(Fallback("assignments#edit/new quiz_lti param"));
+    }
+    if asg_id.is_none() {
+        if let Some(st) = req.params.get("submission_types") {
+            if st == "discussion_topic" {
+                let mut qs: Vec<String> = Vec::new();
+                for k in ["title", "due_at", "points_possible", "assignment_group_id", "return_to"] {
+                    if let Some(v) = req.params.get(k) {
+                        let enc: String =
+                            form_urlencoded::byte_serialize(v.as_bytes()).collect();
+                        qs.push(format!("{k}={enc}"));
+                    }
+                }
+                let mut loc = format!(
+                    "{}/courses/{course_id}/discussion_topics/new",
+                    shell.base_url
+                );
+                if !qs.is_empty() {
+                    loc.push('?');
+                    loc.push_str(&qs.join("&"));
+                }
+                return Ok(crate::redirect::found(&loc));
+            }
+            if st == "wiki_page" {
+                return Err(Fallback("assignments#new wiki_page prefill redirect"));
+            }
+        }
     }
 
     let course_env = penv::course_env(pool, course_id)
@@ -3546,25 +3720,62 @@ async fn render_classic_edit_or_new(
     // Build `ASSIGNMENT_OVERRIDES` (with `include_names: true`)
     let overrides_json: Vec<Value> = if let Some(aid) = asg_id {
         let mod_ids = store::assignment_context_module_ids(pool, aid).await?;
-        if !mod_ids.is_empty()
-            && store::active_overrides_for_object_with_modules(pool, "assignment_id", aid, &mod_ids)
+        let active_ovs_owned: Vec<adb::AssignmentOverride> = if !mod_ids.is_empty() {
+            store::active_overrides_for_object_with_modules(pool, "assignment_id", aid, &mod_ids)
                 .await?
+        } else {
+            rows.overrides
                 .iter()
-                .any(|o| o.context_module_id.is_some())
-        {
-            return Err(Fallback("assignments#edit module overrides"));
-        }
-        let active_ovs: Vec<&adb::AssignmentOverride> = rows
-            .overrides
-            .iter()
-            .filter(|o| o.assignment_id == Some(aid) && o.workflow_state == "active")
-            .collect();
-        if active_ovs.is_empty() {
+                .filter(|o| o.assignment_id == Some(aid) && o.workflow_state == "active")
+                .cloned()
+                .collect()
+        };
+        if active_ovs_owned.is_empty() {
             vec![]
         } else {
             if store::user_has_limited_section_visibility(pool, course_id, me).await? {
                 return Err(Fallback("assignments#edit overrides limited section visibility"));
             }
+            let ov_mod_ids: Vec<i64> = active_ovs_owned
+                .iter()
+                .filter_map(|o| o.context_module_id)
+                .collect();
+            let mod_names: HashMap<i64, String> =
+                store::context_module_names_by_ids(pool, &ov_mod_ids)
+                    .await?
+                    .into_iter()
+                    .filter_map(|(id, name)| name.map(|n| (id, n)))
+                    .collect();
+            let missing_adhoc_ids: Vec<i64> = active_ovs_owned
+                .iter()
+                .filter(|o| {
+                    o.set_type.as_deref() == Some("ADHOC")
+                        && !rows.override_students.contains_key(&o.id)
+                })
+                .map(|o| o.id)
+                .collect();
+            let mut extra_override_students: HashMap<i64, Vec<i64>> = HashMap::new();
+            for (oid, uid) in
+                store::override_student_ids_for_overrides(pool, &missing_adhoc_ids).await?
+            {
+                extra_override_students.entry(oid).or_default().push(uid);
+            }
+            let missing_group_ids: Vec<i64> = active_ovs_owned
+                .iter()
+                .filter(|o| o.set_type.as_deref() == Some("Group"))
+                .filter_map(|o| o.set_id)
+                .filter(|gid| !rows.groups.contains_key(gid))
+                .collect();
+            let extra_groups: HashMap<i64, store::GroupOverrideRow> =
+                store::group_override_rows_by_ids(pool, &missing_group_ids)
+                    .await?
+                    .into_iter()
+                    .map(|g| (g.id, g))
+                    .collect();
+            if extra_groups.values().any(|g| g.non_collaborative) {
+                return Err(Fallback("assignments#edit module non_collaborative group override"));
+            }
+
             let pr_alloc_on = fenv
                 .feature_enabled(&course_target, "peer_review_allocation_and_grading")
                 .await?;
@@ -3589,12 +3800,17 @@ async fn render_classic_edit_or_new(
                 } else {
                     None
                 };
+            let active_ovs_refs: Vec<&adb::AssignmentOverride> =
+                active_ovs_owned.iter().collect();
             build_edit_overrides_json(
                 pool,
                 &rows,
-                &active_ovs,
+                &active_ovs_refs,
                 &readable_non_collab_groups,
                 pr_child_ovs.as_ref(),
+                &mod_names,
+                &extra_override_students,
+                &extra_groups,
             )
             .await?
         }
@@ -3777,7 +3993,63 @@ async fn render_classic_edit_or_new(
             Value::Object(m)
         }
     };
-    let _ = &mut asg_val;
+    if let Value::Object(ref mut m) = asg_val {
+        if let Some(t) = req.params.get("title").or_else(|| req.params.get("name")) {
+            m.insert("name".into(), Value::String(t.to_string()));
+        }
+        if let Some(raw_due) = req.params.get("due_at") {
+            if raw_due.trim().is_empty() {
+                m.insert("due_at".into(), Value::Null);
+            } else {
+                let dt = parse_prefill_datetime(raw_due)
+                    .ok_or(Fallback("assignments#edit/new complex due_at prefill"))?;
+                m.insert(
+                    "due_at".into(),
+                    Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
+                );
+            }
+        }
+        if let Some(raw_pts) = req.params.get("points_possible") {
+            if raw_pts.trim().is_empty() {
+                m.insert("points_possible".into(), Value::Null);
+            } else {
+                let pts: f64 = raw_pts
+                    .trim()
+                    .parse()
+                    .map_err(|_| Fallback("assignments#edit/new non-numeric points_possible"))?;
+                m.insert("points_possible".into(), json!(pts));
+            }
+        }
+        if let Some(raw_st) = req.params.get("submission_types") {
+            if asg_id.is_some()
+                && matches!(raw_st, "online_quiz" | "discussion_topic" | "wiki_page")
+            {
+                return Err(Fallback("assignments#edit submission_types prefill redirect"));
+            }
+            let list: Vec<Value> = raw_st
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| Value::String(s.to_string()))
+                .collect();
+            m.insert("submission_types".into(), Value::Array(list));
+        }
+        if let Some(raw_ag) = req.params.get("assignment_group_id") {
+            if let Ok(gid) = raw_ag.trim().parse::<i64>() {
+                m.insert("assignment_group_id".into(), json!(gid));
+            } else if !raw_ag.trim().is_empty() {
+                return Err(Fallback("assignments#edit/new invalid assignment_group_id"));
+            }
+        }
+        if root_settings.truthy("suppress_assignments") && req.params.has("suppress_assignment") {
+            let b = req.params.boolean("suppress_assignment");
+            m.insert("suppress_assignment".into(), json!(b));
+        }
+        if req.params.has("post_to_sis") {
+            let b = req.params.boolean("post_to_sis");
+            m.insert("post_to_sis".into(), json!(b));
+        }
+    }
 
     let cancel_to = match asg_id {
         Some(aid) => format!("{}/courses/{course_id}/assignments/{aid}", shell.base_url),
@@ -4094,6 +4366,9 @@ async fn build_edit_overrides_json(
     overrides: &[&adb::AssignmentOverride],
     readable_non_collab_groups: &std::collections::HashSet<i64>,
     pr_child_ovs: Option<&HashMap<i64, adb::AssignmentOverride>>,
+    mod_names: &HashMap<i64, String>,
+    extra_override_students: &HashMap<i64, Vec<i64>>,
+    extra_groups: &HashMap<i64, store::GroupOverrideRow>,
 ) -> Result<Vec<Value>, Fallback> {
     let fmt_time = |dt: Option<NaiveDateTime>| -> Value {
         match dt {
@@ -4104,7 +4379,11 @@ async fn build_edit_overrides_json(
     let mut all_sids: Vec<i64> = Vec::new();
     for o in overrides {
         if o.set_type.as_deref() == Some("ADHOC") {
-            if let Some(sids) = rows.override_students.get(&o.id) {
+            if let Some(sids) = rows
+                .override_students
+                .get(&o.id)
+                .or_else(|| extra_override_students.get(&o.id))
+            {
                 all_sids.extend(sids.iter().copied());
             }
         }
@@ -4118,13 +4397,13 @@ async fn build_edit_overrides_json(
 
     let mut out = Vec::with_capacity(overrides.len());
     for o in overrides {
-        if o.context_module_id.is_some() {
-            return Err(Fallback("assignments#edit module override"));
-        }
         let mut m = Map::new();
         m.insert("id".into(), json!(o.id));
         if let Some(aid) = o.assignment_id {
             m.insert("assignment_id".into(), json!(aid));
+        }
+        if let Some(cmid) = o.context_module_id {
+            m.insert("context_module_id".into(), json!(cmid));
         }
         m.insert("title".into(), json!(o.title));
         m.insert("unassign_item".into(), json!(o.unassign_item));
@@ -4143,9 +4422,19 @@ async fn build_edit_overrides_json(
         if o.lock_at_overridden {
             m.insert("lock_at".into(), fmt_time(o.lock_at));
         }
+        if let Some(cmid) = o.context_module_id {
+            if let Some(cname) = mod_names.get(&cmid) {
+                m.insert("context_module_name".into(), Value::String(cname.clone()));
+            }
+        }
         match o.set_type.as_deref() {
             Some("ADHOC") => {
-                let sids = rows.override_students.get(&o.id).cloned().unwrap_or_default();
+                let sids = rows
+                    .override_students
+                    .get(&o.id)
+                    .or_else(|| extra_override_students.get(&o.id))
+                    .cloned()
+                    .unwrap_or_default();
                 let students: Vec<Value> = sids
                     .iter()
                     .map(|uid| {
@@ -4167,18 +4456,25 @@ async fn build_edit_overrides_json(
             }
             Some("Group") => {
                 let gid = o.set_id.ok_or(Fallback("edit override missing group id"))?;
-                let g = rows
-                    .groups
-                    .get(&gid)
-                    .ok_or(Fallback("edit override group not loaded"))?;
-                m.insert("group_id".into(), json!(gid));
-                m.insert("non_collaborative".into(), json!(g.non_collaborative));
-                m.insert("group_category_id".into(), json!(g.group_category_id));
-                if let Some(ref name) = g.name {
-                    m.insert("title".into(), Value::String(name.clone()));
-                }
-                if g.non_collaborative && !readable_non_collab_groups.contains(&gid) {
-                    m.remove("title");
+                if let Some(g) = rows.groups.get(&gid) {
+                    m.insert("group_id".into(), json!(gid));
+                    m.insert("non_collaborative".into(), json!(g.non_collaborative));
+                    m.insert("group_category_id".into(), json!(g.group_category_id));
+                    if let Some(ref name) = g.name {
+                        m.insert("title".into(), Value::String(name.clone()));
+                    }
+                    if g.non_collaborative && !readable_non_collab_groups.contains(&gid) {
+                        m.remove("title");
+                    }
+                } else if let Some(g) = extra_groups.get(&gid) {
+                    m.insert("group_id".into(), json!(gid));
+                    m.insert("non_collaborative".into(), json!(g.non_collaborative));
+                    m.insert("group_category_id".into(), json!(g.group_category_id));
+                    if let Some(ref name) = g.name {
+                        m.insert("title".into(), Value::String(name.clone()));
+                    }
+                } else {
+                    return Err(Fallback("edit override group not loaded"));
                 }
             }
             Some("Course") => {
@@ -4480,6 +4776,65 @@ fn mini_calendar_weeks(today: chrono::NaiveDate) -> Vec<Vec<Value>> {
     weeks
 }
 
+fn yaml_list_has_item_type(raw: &str, item_id: i64, req_type: &str) -> bool {
+    let Ok(doc) = canvas_core::yaml::decode(raw) else {
+        return false;
+    };
+    let canvas_core::yaml::Value::Array(items) = doc else {
+        return false;
+    };
+    for item in items {
+        let entries = match item {
+            canvas_core::yaml::Value::Hash(e)
+            | canvas_core::yaml::Value::HashWithIndifferentAccess(e) => e,
+            _ => continue,
+        };
+        let mut id_match = false;
+        let mut type_match = false;
+        for (k, v) in entries {
+            let ks = match k {
+                canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) => s,
+                _ => continue,
+            };
+            if ks == "id" {
+                if matches!(v, canvas_core::yaml::Value::Int(n) if n == item_id) {
+                    id_match = true;
+                }
+            } else if ks == "type" {
+                if matches!(v, canvas_core::yaml::Value::Str(s) | canvas_core::yaml::Value::Symbol(s) if s == req_type) {
+                    type_match = true;
+                }
+            }
+        }
+        if id_match && type_match {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_prefill_datetime(raw: &str) -> Option<NaiveDateTime> {
+    let s = raw.trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Some(dt.naive_utc());
+    }
+    for fmt in [
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M:%S UTC",
+        "%Y-%m-%dT%H:%M",
+        "%Y-%m-%d %H:%M",
+    ] {
+        if let Ok(dt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(dt);
+        }
+    }
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return d.and_hms_opt(0, 0, 0);
+    }
+    None
+}
+
 async fn rubric_inner(
     req: Req,
     raw_course: String,
@@ -4491,17 +4846,109 @@ async fn rubric_inner(
     let course_id = parse_id(&raw_course, "course_id")?;
     let asg_id = parse_id(&raw_asg, "assignment_id")?;
     let shell = Shell::load(&req).await?;
-    let _ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
+    let ctx = CourseShell::load(&req, &shell, course_id, SHOW_RIGHTS).await?;
     let pool = req.ctx.app.db.default_pool();
-    if store::find_active_assignment_id(pool, course_id, asg_id)
-        .await?
-        .is_none()
-    {
+    let Some(asg_page) = store::find_assignment_for_page(pool, course_id, asg_id).await? else {
+        return Err(Fallback("assignments HTML 404 error page"));
+    };
+    if asg_page.workflow_state == "deleted" {
         return Err(Fallback("assignments HTML 404 error page"));
     }
     let can_read = assignment_perm(&req, &shell, course_id, asg_id, "read").await?;
     if !can_read {
         return Err(Fallback("assignments#rubric unauthorized HTML"));
     }
-    Err(Fallback("assignments#rubric html partial"))
+    let can_update = assignment_perm(&req, &shell, course_id, asg_id, "update").await?;
+
+    let course_env = penv::course_env(pool, course_id)
+        .await?
+        .ok_or(Fallback("assignments#rubric course row"))?;
+    let fenv = flag_env(&req, &shell);
+    let root_target = Target::load(&fenv, ContextRef::Account(course_env.root_account_id))
+        .await?
+        .ok_or(Fallback("assignments#rubric root flag target"))?;
+    let non_scoring_rubrics = fenv
+        .feature_enabled(&root_target, "non_scoring_rubrics")
+        .await?;
+    let range_rating_enabled = fenv
+        .feature_enabled(&root_target, "rubric_criterion_range")
+        .await?;
+    let rqd = store::course_restrict_quantitative_data(pool, course_id, course_env.account_id)
+        .await?;
+
+    let active_rubric =
+        super::rubric_views::load_active_rubric(pool, &ctx, course_id, asg_id).await?;
+    let has_active_rubric = active_rubric.is_some();
+
+    let asset_manifest = assets::get().map_err(Fallback)?;
+    let find_png = asset_manifest
+        .url_for("images/find.png")
+        .unwrap_or_else(|| "/images/find.png".into());
+    let rubric_comment_png = asset_manifest
+        .url_for("images/rubric_comment.png")
+        .unwrap_or_else(|| "/images/rubric_comment.png".into());
+    let rubric_png = asset_manifest
+        .url_for("images/rubric.png")
+        .unwrap_or_else(|| "/images/rubric.png".into());
+
+    let show_grading = !matches!(
+        asg_page.submission_types.as_deref(),
+        Some("online_quiz" | "not_graded")
+    );
+    let active_rubric_html = if let Some(ref ar) = active_rubric {
+        super::rubric_views::render_active_rubric_html(
+            pool,
+            templates(),
+            ar,
+            &super::rubric_views::RenderRubricOpts {
+                course_id,
+                base_url: &shell.base_url,
+                find_png: &find_png,
+                rubric_comment_png: &rubric_comment_png,
+                editable: can_update,
+                edit_view: true,
+                restrict_quantitative_data: rqd,
+                non_scoring_rubrics,
+                range_rating_enabled,
+                show_grading_checkbox: show_grading,
+            },
+        )
+        .await?
+    } else {
+        String::new()
+    };
+
+    let root_og = root_outcome_group_json_for_course(
+        &req,
+        course_id,
+        course_env.name.as_deref(),
+        course_env.root_account_id,
+        ctx.can("manage_outcomes"),
+    )
+    .await?;
+
+    let asg_points_possible = adb::assignments(pool, &[asg_id])
+        .await?
+        .into_iter()
+        .next()
+        .and_then(|a| a.points_possible);
+
+    super::rubric_views::render_rubric_dialog_response(
+        templates(),
+        super::rubric_views::PartialDialogParams {
+            course_id,
+            assignment_id: asg_id,
+            base_url: &shell.base_url,
+            find_png: &find_png,
+            rubric_comment_png: &rubric_comment_png,
+            rubric_png: &rubric_png,
+            points_possible: asg_points_possible,
+            can_update,
+            non_scoring_rubrics,
+            show_grading,
+            active_rubric_html,
+            has_active_rubric,
+            root_outcome_group_json: root_og.to_string(),
+        },
+    )
 }
