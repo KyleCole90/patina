@@ -191,9 +191,13 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
 
     // Check unported dashboard state: global announcements, pending invitations, conferences,
     // athena_learning_agent_button, or custom colors / high contrast.
-    if unported::account_notifications(pool).await? {
-        return Err(Fallback("dashboard announcements"));
-    }
+    let root_row = canvas_db::accounts_rows::find_account(pool, req.ctx.domain_root_account.id)
+        .await?
+        .ok_or(Fallback("root account row"))?;
+    let announcements =
+        crate::routes::accounts::notifications_for_user_and_account(&req.ctx, me, &root_row, false)
+            .await?;
+    let announcements_html = render_announcements(pool, &req.host, me, &announcements).await?;
     let pseud_id = req.ctx.login.as_ref().and_then(|l| l.pseudonym.as_ref().map(|p| p.id));
     let facts = db::dashboard_html_facts(pool, me, pseud_id).await?;
     if facts.has_pending_invitations || facts.has_active_conferences {
@@ -593,7 +597,7 @@ async fn user_dashboard_action(req: Req, cookie_hdr: Option<String>) -> Outcome 
 
     content.push_str("<div id=\"dashboard\" class=\"ic-dashboard-app\">\n");
     content.push_str(&format!("  <h1 class=\"screenreader-only\">{title}</h1>\n"));
-    content.push_str("  <div id='announcementWrapper'>\n</div>\n");
+    content.push_str(&format!("  <div id='announcementWrapper'>\n{announcements_html}</div>\n"));
 
     // users/_welcome
     if !facts.has_active_enrollment {
@@ -1418,6 +1422,79 @@ fn subtract_months_utc(dt: chrono::NaiveDateTime, months: u32) -> chrono::NaiveD
 fn url_escape_iso(dt: chrono::NaiveDateTime) -> String {
     let iso = dt.format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
     iso.replace(':', "%3A")
+}
+
+/// `shared/_account_notification` for each of `@announcements` on the dashboard.
+async fn render_announcements(
+    pool: &canvas_db::PgPool,
+    host_with_port: &str,
+    me: i64,
+    list: &[canvas_db::accounts_ext_rows::AccountNotificationRow],
+) -> Result<String, Fallback> {
+    let site_admin = canvas_db::accounts::special(pool, "site_admin").await?.map(|a| a.id);
+    let mut out = String::new();
+    for n in list {
+        // `notification_icon_type`, `notification_icon_classname`, `notification_container_classname`
+        let icon_type = match n.icon.as_deref() {
+            Some("help") => "warning",
+            Some("people" | "file" | "group") => "information",
+            Some("calendar_icon") => "calendar",
+            Some(other) => other,
+            None => "warning",
+        };
+        let icon_class = match icon_type {
+            "information" => "icon-info".to_string(),
+            "calendar" => "icon-calendar-month".to_string(),
+            "question" => "icon-question".to_string(),
+            _ => "icon-warning".to_string(),
+        };
+        let container = match icon_type {
+            "error" => "danger",
+            "question" | "calendar" | "information" => "info",
+            _ => "alert",
+        };
+        let icon_text = match icon_type {
+            "information" | "error" | "question" | "calendar" | "announcement" | "invitation" => icon_type,
+            _ => "warning",
+        };
+        let message = match n.message.as_deref() {
+            None => String::new(),
+            Some(m) => {
+                // `AttachmentLocationTagger.tag_url` rewrites file links
+                if m.contains("files/") || m.contains("media_attachments_iframe/") {
+                    return Err(Fallback("dashboard announcement with file links"));
+                }
+                let mut m = m.to_string();
+                for (open, close) in [("{{", "}}"), ("{{", "%7D%7D"), ("%7B%7B", "}}"), ("%7B%7B", "%7D%7D")] {
+                    m = m.replace(&format!("{open}ACCOUNT_DOMAIN{close}"), host_with_port);
+                }
+                for (open, close) in [("{{", "}}"), ("{{", "%7D%7D"), ("%7B%7B", "}}"), ("%7B%7B", "%7D%7D")] {
+                    m = m.replace(&format!("{open}CANVAS_USER_ID{close}"), &me.to_string());
+                }
+                m
+            }
+        };
+        let from = if Some(n.account_id) == site_admin {
+            "This is an announcement from <b>Canvas Administration</b>".to_string()
+        } else {
+            let name = canvas_db::accounts_rows::find_account(pool, n.account_id)
+                .await?
+                .and_then(|a| a.name)
+                .unwrap_or_default();
+            format!("This is an announcement from <b>{}</b>", erb_escape(&name))
+        };
+        out.push_str(&format!(
+            "<div class=\"ic-notification ic-notification--admin-created ic-notification--{container} account_notification\">\n  <div class=\"ic-notification__icon\" role=\"presentation\">\n    <i class=\"{icon_class}\"></i>\n    <span class=\"screenreader-only\">\n      {icon_text}\n    </span>\n  </div>\n\n<div class=\"notification_account_content\">\n  <div class=\"ic-notification__content\">\n    <div class=\"ic-notification__message\">\n      <h2 class=\"ic-notification__title\">\n        {}\n      </h2>\n      <span class=\"notification_message\">\n      {message}\n      </span>\n    </div>\n    <div class=\"ic-notification__actions\">\n      <a href=\"#\" class=\"Button Button--icon-action\" onClick='showGlobalAlert()' data-url=\"/dashboard/account_notifications/{}\" data-remove=\".ic-notification\" title=\"close\" role=\"button\">\n        <i class=\"icon-x\"></i>\n        <span class=\"screenreader-only\">close</span>\n      </a>\n    </div>\n    <script>\n      function showGlobalAlert() {{\n        const event = new Event('globalAlertShouldRender')\n        document.dispatchEvent(event)\n      }}\n    </script>\n  </div>\n  <span class=\"notification_account_content_text\">\n    {from}\n  </span>\n</div>\n\n</div>\n",
+            erb_escape(n.subject.as_deref().unwrap_or("")),
+            n.id,
+        ));
+    }
+    Ok(out)
+}
+
+/// `ERB::Util.html_escape`.
+fn erb_escape(s: &str) -> String {
+    html_escape_attr(s).replace('\'', "&#39;")
 }
 
 fn html_escape_attr(s: &str) -> String {
