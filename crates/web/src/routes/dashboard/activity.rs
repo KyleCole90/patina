@@ -1052,16 +1052,22 @@ async fn checkpoint_enabled_courses(
 // ============================================================================
 
 pub async fn todo_items(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, todo_items_action).await
+    // `accepts_jsonapi?`, which `quiz_json` reads
+    let jsonapi = req
+        .headers()
+        .get(axum::http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.contains("application/vnd.api+json"));
+    api::serve(app, req, move |call| todo_items_action(call, jsonapi)).await
 }
 
-async fn todo_items_action(call: Call) -> Outcome {
+async fn todo_items_action(call: Call, jsonapi: bool) -> Outcome {
     let me = match require_user(&call).await? {
         Ok(id) => id,
         Err(res) => return Ok(res),
     };
     let base_url = format!("{}/api/v1/users/self/todo", call.origin);
-    render_todo_items(&call, me, None, &base_url, true).await
+    render_todo_items_with(&call, me, None, &base_url, true, Some(jsonapi)).await
 }
 
 pub(crate) async fn render_todo_items(
@@ -1070,6 +1076,19 @@ pub(crate) async fn render_todo_items(
     fixed_course_id: Option<i64>,
     base_url: &str,
     include_checkpoints: bool,
+) -> Outcome {
+    render_todo_items_with(call, me, fixed_course_id, base_url, include_checkpoints, None).await
+}
+
+/// [`render_todo_items`] knowing whether the request `accepts_jsonapi?`
+/// (`None`: unknown, so ungraded quizzes stay with Rails).
+async fn render_todo_items_with(
+    call: &Call,
+    me: i64,
+    fixed_course_id: Option<i64>,
+    base_url: &str,
+    include_checkpoints: bool,
+    jsonapi: Option<bool>,
 ) -> Outcome {
     let pool = call.ctx.app.db.default_pool();
     let domain_root = call.ctx.domain_root_account.id;
@@ -1134,19 +1153,14 @@ pub(crate) async fn render_todo_items(
     };
     let cp_set: HashSet<i64> = cp_cids.iter().copied().collect();
 
-    if include_ungraded_quizzes {
-        let q_count = db::ungraded_quizzes_needing_submitting_count(
-            pool,
-            me,
-            &student_cids,
-            now,
-            now + Duration::days(7),
-            now,
-        )
-        .await?;
-        if q_count > 0 {
-            return Err(Fallback("todo_items ungraded_quizzes quiz_json"));
-        }
+    let quizzes = if include_ungraded_quizzes {
+        db::ungraded_quizzes_needing_submitting(pool, me, &student_cids, now, now + Duration::days(7), now)
+            .await?
+    } else {
+        vec![]
+    };
+    if !quizzes.is_empty() && jsonapi != Some(false) {
+        return Err(Fallback("todo_items ungraded_quizzes quiz_json"));
     }
 
     let due_after = now - Duration::days(28);
@@ -1238,7 +1252,7 @@ pub(crate) async fn render_todo_items(
         )
     };
 
-    if merged.is_empty() {
+    if merged.is_empty() && quizzes.is_empty() {
         return Ok(api::with_link(call.json(json!([])), &build_single_page_link()));
     }
 
@@ -1286,7 +1300,7 @@ pub(crate) async fn render_todo_items(
 
     merged.sort_by_key(|(_, r)| (r.due_at.or(r.created_at), r.id));
 
-    if merged.len() > per_page {
+    if merged.len() + quizzes.len() > per_page {
         return Err(Fallback("todo_items multi-page bookmark"));
     }
 
@@ -1364,7 +1378,115 @@ pub(crate) async fn render_todo_items(
         })
         .await??;
 
+    // `BookmarkedCollection.merge` of the assignment collections and the quizzes one,
+    // all on `Plannable::Bookmarker` `[due_at || created_at, id]`.
+    let mut keyed: Vec<((Option<NaiveDateTime>, i64), Value)> = merged
+        .iter()
+        .map(|(_, r)| (r.due_at.or(r.created_at), r.id))
+        .zip(rendered)
+        .collect();
+    for q in &quizzes {
+        let key = (q.due_at.or(Some(q.created_at)), q.id);
+        if keyed.iter().any(|(k, _)| *k == key) {
+            return Err(Fallback("todo_items quiz and assignment with one bookmark"));
+        }
+        keyed.push((key, ungraded_quiz_todo_json(call, me, q).await?));
+    }
+    keyed.sort_by(|a, b| a.0.cmp(&b.0));
+    let rendered: Vec<Value> = keyed.into_iter().map(|(_, v)| v).collect();
+
     Ok(api::with_link(call.json(Value::Array(rendered)), &build_single_page_link()))
+}
+
+/// `todo_item_json(quiz, user, session, "submitting")` for an ungraded quiz.
+async fn ungraded_quiz_todo_json(
+    call: &Call,
+    me: i64,
+    q: &db::UngradedQuizTodoRow,
+) -> Result<Value, Fallback> {
+    use canvas_db::quizzes_store::{self as qdb, QuizOverrideRow};
+    use crate::routes::quizzes::common::{
+        QuizJsonOpts, eval_course_perms, eval_quiz_rights, load_course_perm, load_observer_context,
+        quiz_visible_to_user, serialize_quiz_json,
+    };
+    let pool = call.ctx.app.db.default_pool();
+    let course = canvas_db::serializer_rows::courses(pool, &[q.context_id])
+        .await?
+        .pop()
+        .ok_or(Fallback("todo quiz course row"))?;
+    let quiz = qdb::find_course_quiz(pool, course.id, q.id)
+        .await?
+        .ok_or(Fallback("todo quiz row"))?;
+    let mut perm = load_course_perm(call, course.id, &[]).await?;
+    let mut cp = eval_course_perms(&mut perm, &course, Some(me)).await?;
+    load_observer_context(pool, course.id, Some(me), &mut cp).await?;
+    let aids: Vec<i64> = quiz.assignment_id.into_iter().collect();
+    let all_ovs = qdb::active_overrides_for_quizzes(pool, &[quiz.id], &aids).await?;
+    let ov_ids: Vec<i64> = all_ovs.iter().map(|o| o.id).collect();
+    let ov_students = qdb::override_student_ids(pool, &ov_ids).await?;
+    let q_ovs: Vec<&QuizOverrideRow> = all_ovs.iter().collect();
+    let student_secs = qdb::user_student_section_ids(pool, course.id, me).await?;
+    let visible = quiz_visible_to_user(&quiz, &cp, Some(me), &q_ovs, &ov_students, &student_secs)?;
+    let has_gp = qdb::course_has_grading_periods(pool, course.id).await?;
+    let now = call.ctx.clock.now_naive();
+    let rights = eval_quiz_rights(pool, &course, &quiz, &cp, Some(me), visible, has_gp, now).await?;
+    if qdb::course_has_master_course(pool, course.id).await? {
+        return Err(Fallback("todo quiz master course"));
+    }
+    let active_sections_count = qdb::course_active_section_count(pool, course.id).await?;
+    let asg_meta_map = qdb::quiz_assignments_meta(pool, &aids).await?;
+    let am = quiz.assignment_id.and_then(|aid| asg_meta_map.get(&aid));
+    let has_subs = qdb::quiz_has_student_submissions(pool, quiz.id).await?;
+    let asg_subs = qdb::assignment_ids_with_submissions(pool, &aids).await?;
+    let can_unpub = !has_subs && quiz.assignment_id.is_none_or(|aid| !asg_subs.contains(&aid));
+    let ver = qdb::version_number(pool, "Quizzes::Quiz", quiz.id).await?;
+    let mod_ids = qdb::quiz_ids_in_modules(pool, course.id, &[quiz.id]).await?;
+    let in_paced = qdb::course_enable_paces(pool, course.id).await?;
+    let quiz_json = serialize_quiz_json(
+        call,
+        pool,
+        &course,
+        &quiz,
+        am,
+        &cp,
+        &rights,
+        &q_ovs,
+        &ov_students,
+        &student_secs,
+        active_sections_count,
+        ver,
+        can_unpub,
+        mod_ids.contains(&quiz.id),
+        in_paced,
+        &QuizJsonOpts::default(),
+    )
+    .await?;
+    let (name, short_name) = canvas_db::calendar_feed_rows::course_names(pool, &[course.id])
+        .await?
+        .pop()
+        .map(|(_, n, c)| (n, c))
+        .unwrap_or_default();
+    let asset = format!("quizzes:quiz_{}", quiz.id);
+    let mut m = Map::new();
+    m.insert("context_type".into(), json!("Course"));
+    m.insert("course_id".into(), json!(course.id));
+    m.insert("context_name".into(), json!(name));
+    m.insert("context_short_name".into(), json!(short_name));
+    m.insert("type".into(), json!("submitting"));
+    m.insert(
+        "ignore".into(),
+        json!(format!("{}/api/v1/users/self/todo/{asset}/submitting?permanent=0", call.origin)),
+    );
+    m.insert(
+        "ignore_permanently".into(),
+        json!(format!("{}/api/v1/users/self/todo/{asset}/submitting?permanent=1", call.origin)),
+    );
+    m.insert("quiz".into(), quiz_json);
+    m.insert(
+        "html_url".into(),
+        json!(format!("{}/courses/{}/quizzes/{}", call.origin, course.id, quiz.id)),
+    );
+    Ok(Value::Object(m))
 }
 
 pub async fn todo_item_count(State(app): State<AppState>, req: Request) -> Response {

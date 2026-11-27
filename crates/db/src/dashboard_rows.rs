@@ -4957,3 +4957,80 @@ pub async fn has_active_peer_review_sub_assignments(
     .fetch_one(pool)
     .await
 }
+
+/// One quiz of `User#ungraded_quizzes(needing_submitting: true, scope_only: true)`.
+#[derive(Clone, Debug, sqlx::FromRow)]
+pub struct UngradedQuizTodoRow {
+    pub id: i64,
+    pub context_id: i64,
+    pub due_at: Option<NaiveDateTime>,
+    pub created_at: NaiveDateTime,
+}
+
+/// `Quizzes::Quiz.not_ignored_by(user, "viewing").for_course(course_ids).available.not_locked
+/// .ungraded_due_between_for_user(due_after, due_before, user).need_submitting_info(user, 15)
+/// .reorder(:due_at, :id)`.
+pub async fn ungraded_quizzes_needing_submitting(
+    pool: &PgPool,
+    user_id: i64,
+    course_ids: &[i64],
+    due_after: NaiveDateTime,
+    due_before: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<Vec<UngradedQuizTodoRow>, sqlx::Error> {
+    if course_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_as(
+        "WITH overrides AS (
+           SELECT DISTINCT ON (o.quiz_id, o.user_id) *
+           FROM (
+             SELECT ao.quiz_id, aos.user_id, ao.due_at, ao.due_at_overridden, 1 AS priority
+             FROM public.assignment_overrides ao
+             INNER JOIN public.assignment_override_students aos
+               ON ao.id = aos.assignment_override_id AND ao.set_type = 'ADHOC'
+             WHERE aos.user_id = $1 AND ao.workflow_state = 'active' AND aos.workflow_state <> 'deleted'
+             UNION
+             SELECT ao.quiz_id, e.user_id, ao.due_at, ao.due_at_overridden, 1 AS priority
+             FROM public.assignment_overrides ao
+             INNER JOIN public.enrollments e ON e.course_section_id = ao.set_id AND ao.set_type = 'CourseSection'
+             WHERE e.user_id = $1 AND e.workflow_state NOT IN ('rejected', 'deleted', 'inactive')
+               AND ao.workflow_state = 'active'
+             UNION
+             SELECT q.id, e.user_id, q.due_at, FALSE AS due_at_overridden, 2 AS priority
+             FROM public.quizzes q
+             INNER JOIN public.enrollments e ON e.course_id = q.context_id
+             WHERE e.workflow_state NOT IN ('rejected', 'deleted', 'inactive')
+               AND e.type IN ('StudentEnrollment', 'StudentViewEnrollment')
+               AND e.user_id = $1 AND q.assignment_id IS NULL AND NOT q.only_visible_to_overrides
+           ) o
+           ORDER BY o.user_id ASC, o.quiz_id ASC, priority ASC, o.due_at_overridden DESC, o.due_at DESC NULLS FIRST
+         )
+         SELECT quizzes.id, quizzes.context_id, quizzes.due_at, quizzes.created_at
+         FROM (
+           SELECT CASE WHEN overrides.due_at_overridden THEN overrides.due_at ELSE q.due_at END AS user_due_date, q.*
+           FROM public.quizzes q INNER JOIN overrides ON overrides.quiz_id = q.id
+         ) AS quizzes
+         WHERE NOT EXISTS (
+             SELECT 1 FROM public.ignores
+             WHERE asset_type = 'Quizzes::Quiz' AND user_id = $1 AND purpose = 'viewing'
+               AND asset_id = quizzes.id)
+           AND quizzes.context_type = 'Course' AND quizzes.context_id = ANY($2)
+           AND quizzes.workflow_state = 'available'
+           AND (quizzes.unlock_at IS NULL OR quizzes.unlock_at < $5)
+           AND (quizzes.lock_at IS NULL OR quizzes.lock_at > $5)
+           AND quizzes.user_due_date BETWEEN $3 AND $4
+           AND quizzes.assignment_id IS NULL
+           AND (SELECT COUNT(id) FROM public.quiz_submissions
+                WHERE quiz_id = quizzes.id AND workflow_state = 'complete' AND user_id = $1) = 0
+         ORDER BY quizzes.due_at, quizzes.id
+         LIMIT 15",
+    )
+    .bind(user_id)
+    .bind(course_ids)
+    .bind(due_after)
+    .bind(due_before)
+    .bind(now)
+    .fetch_all(pool)
+    .await
+}
