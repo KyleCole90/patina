@@ -86,4 +86,5 @@ pub async fn ping(pool: &PgPool) -> Result<(), sqlx::Error> {
 }
 pub mod blueprint_ui;
 pub mod graphql_w12_outcomes;
+pub mod graphql_w12_writes;
 pub mod graphql_reads;
