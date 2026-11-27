@@ -93,10 +93,6 @@ pub async fn masquerade_post(
     .await
 }
 
-pub async fn profile_show_self(State(app): State<AppState>, req: Request) -> Response {
-    api::serve(app, req, move |call| profile_show_action(call, None)).await
-}
-
 pub async fn profile_show_about(
     State(app): State<AppState>,
     Path(id): Path<String>,

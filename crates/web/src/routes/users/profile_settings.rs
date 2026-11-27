@@ -1,0 +1,1937 @@
+//! `ProfileController#settings` HTML page (`GET /profile/settings`)
+//! and `ProfileController#show` delegation (`GET /profile` when `!enable_profiles`).
+//!
+//! Matches `app/controllers/profile_controller.rb#settings`,
+//! `app/views/profile/profile.html.erb`, `_ways_to_contact.html.erb`,
+//! `_access_token.html.erb`, `_email_select.html.erb`, `_sms_select.html.erb`,
+//! and `app/views/shared/_locale_warning.html.erb`.
+
+use std::fmt::Write as _;
+
+use axum::extract::{Request, State};
+use axum::response::Response;
+use canvas_core::yaml::{self, Value as Yaml};
+use canvas_db::users_rows as db;
+use canvas_flags::{Env as FlagEnv, EvalError, Target};
+use canvas_policy::Policy;
+use canvas_policy::enrollment_facts::load_groups;
+use canvas_policy::facts::Settings;
+use canvas_policy::ids::{AccountId, UserId};
+use canvas_serializers::{Need, Rows, Unported, View};
+use serde_json::{Map, Value, json};
+
+use crate::AppState;
+use crate::api::Fallback;
+use crate::page::{self, Crumb, Page, Req, Shell, assets, nav};
+use crate::policy_flags::PolicyFlags;
+use crate::routes::accounts::settings_data::{CROWDSOURCED_LOCALES, LOCALES, TIME_ZONES};
+
+pub async fn settings(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, settings_page).await
+}
+
+pub async fn profile_show_self(State(app): State<AppState>, req: Request) -> Response {
+    page::serve(app, req, profile_show_self_page).await
+}
+
+async fn profile_show_self_page(req: Req) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    if shell.root_settings.truthy("enable_profiles") {
+        return Err(Fallback("profile#show HTML page"));
+    }
+    settings_page_with_shell(req, shell).await
+}
+
+fn html_esc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+fn service_enabled(allowed_services: Option<&str>, svc: &str) -> bool {
+    let default_on = matches!(svc, "google_drive" | "google_docs_previews" | "diigo");
+    let Some(raw) = allowed_services.filter(|s| !s.trim().is_empty()) else {
+        return default_on;
+    };
+    let parts: Vec<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() {
+        return default_on;
+    }
+    if svc == "none" {
+        return parts.iter().any(|&p| p == "none");
+    }
+    if parts.iter().any(|&p| p == "none") {
+        return false;
+    }
+    let hardcoded = !parts[0].starts_with('+') && !parts[0].starts_with('-');
+    if hardcoded {
+        parts.contains(&svc)
+    } else {
+        let plus = format!("+{svc}");
+        let minus = format!("-{svc}");
+        let mut on = default_on;
+        for p in parts {
+            if p == plus {
+                on = true;
+            } else if p == minus {
+                on = false;
+            }
+        }
+        on
+    }
+}
+
+fn parse_yaml_hash(raw: Option<&str>) -> Vec<(Yaml, Yaml)> {
+    let Some(s) = raw.filter(|s| !s.trim().is_empty()) else {
+        return Vec::new();
+    };
+    match yaml::decode(s) {
+        Ok(Yaml::Hash(e)) | Ok(Yaml::HashWithIndifferentAccess(e)) => e,
+        _ => Vec::new(),
+    }
+}
+
+fn yget<'a>(entries: &'a [(Yaml, Yaml)], key: &str) -> Option<&'a Yaml> {
+    entries.iter().find_map(|(k, v)| match k {
+        Yaml::Symbol(s) | Yaml::Str(s) if s == key => Some(v),
+        _ => None,
+    })
+}
+
+fn format_yaml_time_json(t: &yaml::Time) -> String {
+    if t.utc {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+            t.year, t.month, t.day, t.hour, t.min, t.sec
+        )
+    } else {
+        let sign = if t.utc_offset < 0 { '-' } else { '+' };
+        let abs = t.utc_offset.unsigned_abs();
+        let oh = abs / 3600;
+        let om = (abs % 3600) / 60;
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{sign}{oh:02}:{om:02}",
+            t.year, t.month, t.day, t.hour, t.min, t.sec
+        )
+    }
+}
+
+fn yaml_to_json_simple(v: &Yaml) -> Result<Value, Fallback> {
+    Ok(match v {
+        Yaml::Nil => Value::Null,
+        Yaml::Bool(b) => Value::Bool(*b),
+        Yaml::Int(n) => (*n).into(),
+        Yaml::Float(f) => serde_json::Number::from_f64(*f)
+            .map(Value::Number)
+            .unwrap_or(Value::Null),
+        Yaml::Str(s) | Yaml::Symbol(s) => Value::String(s.clone()),
+        Yaml::Binary(b) => Value::String(String::from_utf8_lossy(b).into_owned()),
+        Yaml::Date(d) => Value::String(format!("{:04}-{:02}-{:02}", d.year, d.month, d.day)),
+        Yaml::Time(t) | Yaml::DateTime(t) => Value::String(format_yaml_time_json(t)),
+        Yaml::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(yaml_to_json_simple(item)?);
+            }
+            Value::Array(out)
+        }
+        Yaml::Hash(entries) | Yaml::HashWithIndifferentAccess(entries) => {
+            let mut m = Map::new();
+            for (k, val) in entries {
+                let ks = match k {
+                    Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+                    Yaml::Int(n) => n.to_string(),
+                    _ => return Err(Fallback("profile#settings non-string yaml key")),
+                };
+                m.insert(ks, yaml_to_json_simple(val)?);
+            }
+            Value::Object(m)
+        }
+        Yaml::Object { class, ivars } if class == "ActiveSupport::TimeWithZone" => {
+            if let Some(Yaml::Time(t) | Yaml::DateTime(t)) = yget(ivars, "utc").or_else(|| yget(ivars, "time")) {
+                Value::String(format_yaml_time_json(t))
+            } else {
+                return Err(Fallback("profile#settings unsupported yaml value"));
+            }
+        }
+        Yaml::Object { class, ivars } if class == "Set" => {
+            if let Some(Yaml::Hash(entries)) = yget(ivars, "hash") {
+                let mut out = Vec::with_capacity(entries.len());
+                for (k, _) in entries {
+                    out.push(yaml_to_json_simple(k)?);
+                }
+                Value::Array(out)
+            } else {
+                Value::Array(Vec::new())
+            }
+        }
+        _ => return Err(Fallback("profile#settings unsupported yaml value")),
+    })
+}
+
+/// `Account#password_policy`: `PasswordPolicy.default_policy.merge(settings[:password_policy] || {})`
+fn account_password_policy_entries(settings_yaml: Option<&str>) -> Result<Vec<(String, Value)>, Fallback> {
+    let entries = parse_yaml_hash(settings_yaml);
+    let mut out: Vec<(String, Value)> = vec![
+        ("minimum_character_length".into(), json!("8")),
+        ("maximum_login_attempts".into(), json!("10")),
+    ];
+    if let Some(Yaml::Hash(pp) | Yaml::HashWithIndifferentAccess(pp)) = yget(&entries, "password_policy") {
+        for (k, v) in pp {
+            let ks = match k {
+                Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+                _ => continue,
+            };
+            let jv = yaml_to_json_simple(v)?;
+            if let Some(slot) = out.iter_mut().find(|(ek, _)| ek == &ks) {
+                slot.1 = jv;
+            } else {
+                out.push((ks, jv));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn password_policy_json(entries: &[(String, Value)]) -> Value {
+    let mut m = Map::new();
+    for (k, v) in entries {
+        m.insert(k.clone(), v.clone());
+    }
+    Value::Object(m)
+}
+
+fn tz_to_iana(tz: &str) -> Result<&str, Fallback> {
+    match tz {
+        "UTC" | "Etc/UTC" => Ok("Etc/UTC"),
+        "Mountain Time (US & Canada)" | "America/Denver" => Ok("America/Denver"),
+        "Pacific Time (US & Canada)" | "America/Los_Angeles" => Ok("America/Los_Angeles"),
+        "Central Time (US & Canada)" | "America/Chicago" => Ok("America/Chicago"),
+        "Eastern Time (US & Canada)" | "America/New_York" => Ok("America/New_York"),
+        "Arizona" | "America/Phoenix" => Ok("America/Phoenix"),
+        "Alaska" | "America/Juneau" => Ok("America/Juneau"),
+        "Hawaii" | "Pacific/Honolulu" => Ok("Pacific/Honolulu"),
+        "London" | "Europe/London" => Ok("Europe/London"),
+        _ => Err(Fallback("profile#settings non-standard timezone")),
+    }
+}
+
+fn translate_pronoun(p: &str) -> String {
+    match p {
+        "she_her" => "She/Her".into(),
+        "he_him" => "He/Him".into(),
+        "they_them" => "They/Them".into(),
+        other => other.to_string(),
+    }
+}
+
+fn url_encode_query_val(s: &str) -> String {
+    form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}
+
+pub(crate) async fn settings_page(req: Req) -> Result<Response, Fallback> {
+    let shell = Shell::load(&req).await?;
+    settings_page_with_shell(req, shell).await
+}
+
+async fn settings_page_with_shell(req: Req, shell: Shell) -> Result<Response, Fallback> {
+    if shell.fake_student() {
+        return Err(Fallback("student view user"));
+    }
+
+    // Only serve English default locale
+    if shell.user.locale.is_some() || shell.root.default_locale.is_some() {
+        return Err(Fallback("profile#settings non-default locale"));
+    }
+    if req
+        .accept_language
+        .as_deref()
+        .is_some_and(|al| !al.is_empty() && !al.to_ascii_lowercase().starts_with("en"))
+    {
+        return Err(Fallback("profile#settings non-english accept-language"));
+    }
+
+    // Guard bouncing channel dismissal side-effect
+    if shell.prefs.truthy("show_bouncing_channel_message") {
+        return Err(Fallback("profile#settings dismiss bouncing channel message"));
+    }
+
+    // Guard K5 account
+    if shell.root_settings.truthy("enable_as_k5_account") {
+        return Err(Fallback("profile#settings k5 account"));
+    }
+
+    let pool = req.ctx.app.db.default_pool();
+    let me = shell.user.id;
+    let root_id = shell.root.id;
+    let now = req.ctx.clock.now_naive();
+
+    let Some(user) = db::find_user_for_profile_settings(pool, me).await? else {
+        return Err(Fallback("profile#settings user missing"));
+    };
+    let has_otp = user.otp_secret_key_enc.is_some();
+
+    // Load channels, active pseudonyms, services, and visible access tokens
+    let channels = db::list_unretired_channels_full(pool, me).await?;
+    let pseudonyms = db::list_active_pseudonyms_for_settings(pool, me).await?;
+    // `User#mfa_settings(pseudonym_hint: @current_pseudonym)`:
+    // 0 = disabled, 1 = optional, 2 = required
+    let mut mfa_level: u8 = 0;
+    for p in &pseudonyms {
+        if Settings::parse(p.auth_settings.as_deref()).truthy("mfa_required") {
+            mfa_level = 2;
+            break;
+        }
+        let p_settings = Settings::parse(p.account_settings.as_deref());
+        match p_settings.word("mfa_settings").unwrap_or("disabled") {
+            "required" => {
+                mfa_level = 2;
+                break;
+            }
+            "optional" => mfa_level = mfa_level.max(1),
+            "required_for_admins" => {
+                if p.account_id == root_id || p.account_id == shell.site_admin {
+                    let is_acct_admin = shell.facts.account_users.iter().any(|au| {
+                        au.user == UserId(me)
+                            && au.active
+                            && (au.account == AccountId(p.account_id)
+                                || shell
+                                    .facts
+                                    .accounts
+                                    .get(&au.account)
+                                    .and_then(|a| a.root)
+                                    == Some(AccountId(p.account_id)))
+                    });
+                    mfa_level = mfa_level.max(if is_acct_admin { 2 } else { 1 });
+                } else {
+                    return Err(Fallback("profile#settings cross-account mfa required_for_admins"));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let user_services = db::list_user_services(pool, me, None, false).await?;
+    if !user_services.is_empty() {
+        return Err(Fallback("profile#settings non-empty user_services"));
+    }
+
+    let visible_tokens = db::list_visible_access_tokens(pool, me).await?;
+    if !visible_tokens.is_empty() {
+        // Access tokens format `datetime_string` + policy checks per token
+        return Err(Fallback("profile#settings non-empty access_tokens"));
+    }
+
+    let is_registered = user.workflow_state == "registered";
+    let real_user_id = req
+        .ctx
+        .login
+        .as_ref()
+        .and_then(|l| l.real.as_ref().map(|r| r.user.id));
+    let logged_in_user_id = real_user_id.unwrap_or(me);
+
+    // Load serializer Rows + Policy for exact permission & PROFILE JSON parity
+    let need = Need {
+        users: vec![me],
+        viewer: Some(me),
+        ..Need::default()
+    };
+    let rows = Rows::load(pool, &need, root_id).await?;
+    let mut pscope = rows.policy_scope(Some(me), root_id);
+    if !pscope.accounts.contains(&AccountId(shell.site_admin)) {
+        pscope.accounts.push(AccountId(shell.site_admin));
+    }
+    for p in &pseudonyms {
+        if !pscope.accounts.contains(&AccountId(p.account_id)) {
+            pscope.accounts.push(AccountId(p.account_id));
+        }
+    }
+    if logged_in_user_id != me && !pscope.users.contains(&UserId(logged_in_user_id)) {
+        pscope.users.push(UserId(logged_in_user_id));
+    }
+    let facts = load_groups(pool, &pscope).await?;
+    let fenv = FlagEnv {
+        pool,
+        registry: &req.ctx.app.flags,
+        site_admin_id: Some(shell.site_admin),
+        domain_root_account_id: Some(root_id),
+        local: req.ctx.app.test_mode,
+    };
+    let mut pflags = PolicyFlags::new(&req.ctx.app.flags);
+
+    let root_target = Target::account(&fenv, root_id)
+        .await
+        .map_err(|_| Fallback("profile#settings root flag target"))?;
+    let user_acct_id = pseudonyms
+        .first()
+        .map(|p| p.account_id)
+        .unwrap_or(facts.default_account.0);
+    let user_acct_target = Target::account(&fenv, user_acct_id)
+        .await
+        .map_err(|_| Fallback("profile#settings user acct flag target"))?;
+
+    let fe = |t: Target, flag: &'static str| {
+        let env_ref = &fenv;
+        async move {
+            env_ref.feature_enabled(&t, flag).await.map_err(|e| match e {
+                EvalError::Unported(w) => Fallback(w),
+                EvalError::Db(_) => Fallback("database error"),
+            })
+        }
+    };
+    let fa = |t: Target, flag: &'static str| {
+        let env_ref = &fenv;
+        async move {
+            env_ref.feature_allowed(&t, flag).await.map_err(|e| match e {
+                EvalError::Unported(w) => Fallback(w),
+                EvalError::Db(_) => Fallback("database error"),
+            })
+        }
+    };
+
+    let slack_ff = fe(user_acct_target.clone(), "slack_notifications").await?;
+    let new_user_tutorial_ff = fe(root_target.clone(), "new_user_tutorial").await?;
+    let epub_export_allowed = fa(root_target.clone(), "epub_export").await?;
+    let self_service_merge_ff = fe(root_target.clone(), "self_service_user_merge").await?;
+    let inbox_opt_out_ff = fe(root_target.clone(), "allow_opt_out_of_inbox").await?;
+    let google_drive_ff = fe(root_target.clone(), "google_drive").await?;
+    let diigo_ff = fe(root_target.clone(), "diigo").await?;
+
+    // Permissions via Policy
+    let (
+        can_read_sis,
+        can_read_email,
+        can_manage_courses_admin,
+        can_gen_pairing_code,
+        can_manage_user_details,
+        can_manage_user_details_real,
+        sa_can_read,
+        sa_can_self_token,
+        can_create_tokens_admin,
+        pseudonym_can_delete,
+    ) = pflags
+        .settle(&fenv, |flags| {
+            let p = Policy::new(&facts, flags, now);
+            let u = &p.facts.users[&UserId(me)];
+            let r = p.account(AccountId(root_id));
+            let sa = p.account(AccountId(shell.site_admin));
+            let read_sis = p.grants(u, Some(UserId(me)), "read_sis")
+                || p.grants(r, Some(UserId(me)), "read_sis");
+            let read_email = p.grants(u, Some(UserId(me)), "read_email_addresses");
+            let manage_courses = p.grants(r, Some(UserId(me)), "manage_courses_admin");
+            let pairing = p.grants(u, Some(UserId(me)), "generate_observer_pairing_code");
+            let manage_details = p.grants(u, Some(UserId(me)), "manage_user_details");
+            let manage_details_real = real_user_id
+                .is_some_and(|ru| p.grants(u, Some(UserId(ru)), "manage_user_details"));
+            let sa_read = p.grants(sa, Some(UserId(logged_in_user_id)), "read");
+            let sa_self_tok = p.grants(
+                sa,
+                Some(UserId(logged_in_user_id)),
+                "site_admin_self_token_create",
+            );
+            // `self.user.check_accounts_right?(logged_in_user, :create_access_tokens)`
+            let acc_create_tok = p.grants(r, Some(UserId(logged_in_user_id)), "create_access_tokens");
+            let p_del: Vec<bool> = pseudonyms
+                .iter()
+                .map(|ps| {
+                    let pa = p.account(AccountId(ps.account_id));
+                    let can_upd = p.grants(pa, Some(UserId(me)), "manage_user_logins")
+                        && p.grants(u, Some(UserId(me)), "read");
+                    if ps.sis_user_id.is_some() {
+                        can_upd && p.grants(pa, Some(UserId(me)), "manage_sis")
+                    } else {
+                        can_upd
+                    }
+                })
+                .collect();
+            (
+                read_sis,
+                read_email,
+                manage_courses,
+                pairing,
+                manage_details,
+                manage_details_real,
+                sa_read,
+                sa_self_tok,
+                acc_create_tok,
+                p_del,
+            )
+        })
+        .await
+        .map_err(|e| match e {
+            EvalError::Unported(w) => Fallback(w),
+            EvalError::Db(_) => Fallback("database error"),
+        })?;
+
+    // `AccessToken` create/update permission for `logged_in_user` on `@current_user`'s temp_record
+    let can_manage_own_tokens = !(sa_can_read && !sa_can_self_token);
+    let limit_pat = shell.root_settings.truthy("limit_personal_access_tokens");
+    let restrict_pat_students = shell
+        .root_settings
+        .truthy("restrict_personal_access_tokens_from_students");
+    let user_only_student_or_obs = if restrict_pat_students {
+        db::user_only_student_or_observer_in_root(pool, me, root_id).await?
+    } else {
+        false
+    };
+    let allow_token_creation = if logged_in_user_id == me {
+        if !can_manage_own_tokens {
+            false
+        } else if (!limit_pat && !user_only_student_or_obs) || can_create_tokens_admin {
+            true
+        } else {
+            false
+        }
+    } else {
+        can_create_tokens_admin
+    };
+    let can_update_tokens = allow_token_creation;
+
+    // `User#details_editable_by_user`
+    let acct_settings_list: Vec<Settings> = pseudonyms
+        .iter()
+        .map(|p| Settings::parse(p.account_settings.as_deref()))
+        .collect();
+    let check_perm = |f: &dyn Fn(&Settings) -> bool| -> bool {
+        if acct_settings_list.is_empty() {
+            true
+        } else {
+            acct_settings_list.iter().any(f)
+        }
+    };
+    let can_edit_name = check_perm(&|s| s.not_false("users_can_edit_name"));
+    let can_edit_profile = check_perm(&|s| s.not_false("users_can_edit_profile"));
+    let can_edit_bio = check_perm(&|s| s.not_false("users_can_edit_bio") && s.not_false("users_can_edit_profile"));
+    let can_edit_title = check_perm(&|s| s.not_false("users_can_edit_title") && s.not_false("users_can_edit_profile"));
+    let can_edit_profile_links =
+        check_perm(&|s| s.not_false("users_can_edit_profile_links") && s.not_false("users_can_edit_profile"));
+    let can_edit_channels = check_perm(&|s| s.not_false("users_can_edit_comm_channels"));
+    let can_edit_avatar = can_edit_profile && user.avatar_state.as_deref() != Some("locked");
+
+    // Build `ENV.PROFILE` (`profile_data(@user.profile, @current_user, session, [])`)
+    let origin = req.base_url();
+    let (mut profile_json, pseudo_unique_id, pseudo_sis_id, pseudo_integration_id) = pflags
+        .settle(&fenv, |flags| {
+            let p = Policy::new(&facts, flags, now);
+            let view = View {
+                p: &p,
+                rows: &rows,
+                viewer: Some(me),
+                domain_root: root_id,
+                origin: &origin,
+            };
+            let mut full = view.user_json_in_account(me, root_id, &[], &[])?;
+            let u = view.user(me);
+            let user_account = view
+                .rows
+                .pseudonyms
+                .get(&u.id)
+                .and_then(|l| l.iter().find(|ps| ps.workflow_state != "deleted"))
+                .map_or(view.p.facts.default_account.0, |ps| ps.account_id);
+            let user_avatars_on = service_enabled(
+                view.rows
+                    .accounts
+                    .get(&user_account)
+                    .and_then(|a| a.row.allowed_services.as_deref()),
+                "avatars",
+            );
+            if user_avatars_on {
+                if u.avatar_image_url.is_some()
+                    && matches!(
+                        u.avatar_image_source.as_deref(),
+                        Some("attachment" | "external" | "gravatar")
+                    )
+                {
+                    return Err(Unported("profile#settings custom avatar url"));
+                }
+                let fallback_av = format!("{}/images/messages/avatar-50.png", view.origin);
+                let av = u
+                    .avatar_image_url
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .map(|url| {
+                        if url.starts_with("http://") || url.starts_with("https://") {
+                            url
+                        } else {
+                            format!("{}{url}", view.origin)
+                        }
+                    })
+                    .unwrap_or(fallback_av);
+                full.insert("avatar_url".into(), Value::String(av));
+            }
+            let mut sliced = Map::new();
+            for k in [
+                "id",
+                "name",
+                "short_name",
+                "sortable_name",
+                "sis_user_id",
+                "sis_login_id",
+                "login_id",
+                "avatar_url",
+                "integration_id",
+                "pronouns",
+            ] {
+                if let Some(v) = full.get(k) {
+                    // Defense-in-depth: never emit sis_user_id without read_sis
+                    if k == "sis_user_id" && !can_read_sis {
+                        continue;
+                    }
+                    sliced.insert(k.to_string(), v.clone());
+                }
+            }
+            let active_ps = rows
+                .pseudonyms
+                .get(&me)
+                .and_then(|list| list.iter().find(|ps| ps.workflow_state != "deleted"));
+            Ok::<_, Unported>((
+                sliced,
+                active_ps.map(|ps| ps.unique_id.clone()),
+                active_ps.and_then(|ps| ps.sis_user_id.clone()),
+                active_ps.and_then(|ps| ps.integration_id.clone()),
+            ))
+        })
+        .await
+        .map_err(|e| match e {
+            EvalError::Unported(w) => Fallback(w),
+            EvalError::Db(_) => Fallback("database error"),
+        })?
+        .map_err(|u| Fallback(u.0))?;
+
+    let profile_row = db::find_user_profile(pool, me).await?;
+    profile_json.insert(
+        "title".into(),
+        profile_row
+            .as_ref()
+            .and_then(|p| p.title.clone())
+            .map_or(Value::Null, Value::String),
+    );
+    profile_json.insert(
+        "bio".into(),
+        profile_row
+            .as_ref()
+            .and_then(|p| p.bio.clone())
+            .map_or(Value::Null, Value::String),
+    );
+    profile_json.insert(
+        "pronunciation".into(),
+        profile_row
+            .as_ref()
+            .and_then(|p| p.pronunciation.clone())
+            .map_or(Value::Null, Value::String),
+    );
+    if can_read_email {
+        profile_json.insert(
+            "primary_email".into(),
+            rows.emails
+                .get(&me)
+                .cloned()
+                .map_or(Value::Null, Value::String),
+        );
+    }
+    if !profile_json.contains_key("login_id") || profile_json["login_id"].is_null() {
+        profile_json.insert(
+            "login_id".into(),
+            pseudo_unique_id.map_or(Value::Null, Value::String),
+        );
+    }
+    if can_read_sis && (!profile_json.contains_key("sis_user_id") || profile_json["sis_user_id"].is_null()) {
+        profile_json.insert(
+            "sis_user_id".into(),
+            pseudo_sis_id.map_or(Value::Null, Value::String),
+        );
+    }
+    if !profile_json.contains_key("integration_id") || profile_json["integration_id"].is_null() {
+        profile_json.insert(
+            "integration_id".into(),
+            pseudo_integration_id.map_or(Value::Null, Value::String),
+        );
+    }
+    let root_tz = db::account_tz_and_settings(pool, root_id)
+        .await?
+        .and_then(|(tz, _)| tz);
+    let raw_tz = user
+        .time_zone
+        .as_deref()
+        .or(root_tz.as_deref())
+        .unwrap_or("UTC");
+    profile_json.insert("time_zone".into(), Value::String(tz_to_iana(raw_tz)?.to_string()));
+    profile_json.insert("locale".into(), Value::Null);
+    profile_json.insert("effective_locale".into(), Value::String("en".into()));
+    let feed_code = user
+        .uuid
+        .as_deref()
+        .map(|u| format!("user_{u}"))
+        .ok_or(Fallback("profile#settings user without uuid"))?;
+    profile_json.insert(
+        "calendar".into(),
+        json!({ "ics": format!("{origin}/feeds/calendars/{feed_code}.ics") }),
+    );
+    if let Some(lti) = user.lti_context_id.as_deref().filter(|s| !s.is_empty()) {
+        profile_json.insert("lti_user_id".into(), Value::String(lti.to_string()));
+    }
+    profile_json.insert("k5_user".into(), Value::Bool(false));
+    profile_json.insert("use_classic_font_in_k5".into(), Value::Bool(false));
+    // `profile_data` additions
+    profile_json.insert("can_edit_name".into(), Value::Bool(can_edit_name));
+    profile_json.insert("can_edit_bio".into(), Value::Bool(can_edit_bio));
+    profile_json.insert("can_edit_title".into(), Value::Bool(can_edit_title));
+    profile_json.insert("can_edit_profile_links".into(), Value::Bool(can_edit_profile_links));
+    profile_json.insert("can_edit".into(), Value::Bool(can_edit_profile));
+    profile_json.insert("can_edit_channels".into(), Value::Bool(can_edit_channels));
+    profile_json.insert("can_edit_avatar".into(), Value::Bool(can_edit_avatar));
+    profile_json.insert("known_user".into(), known_user_json(pool, me).await?);
+    profile_json.insert("common_contexts".into(), json!([]));
+
+    // Split channels
+    let email_channels: Vec<&db::ProfileChannelRow> = channels
+        .iter()
+        .filter(|c| c.path_type == "email")
+        .collect();
+    let sms_channels: Vec<&db::ProfileChannelRow> = channels
+        .iter()
+        .filter(|c| c.path_type == "sms")
+        .collect();
+    let other_channels: Vec<&db::ProfileChannelRow> = channels
+        .iter()
+        .filter(|c| c.path_type != "email")
+        .collect();
+    let default_email = email_channels.first().copied();
+
+    // Password pseudonyms: `@pseudonyms.reject(&:managed_password?)`
+    let mut password_pseudonyms: Vec<&db::ProfilePseudonymRow> = Vec::new();
+    for p in &pseudonyms {
+        let managed = if let Some(ref at) = p.auth_type {
+            at != "canvas"
+        } else {
+            p.sis_user_id.is_some() && p.account_has_non_canvas_auth
+        };
+        if !managed {
+            password_pseudonyms.push(p);
+        }
+    }
+
+    // Folder id (`@user.profile_pics_folder.id`)
+    let folder_id = db::get_or_create_profile_pics_folder(pool, me, root_id, now).await?;
+
+    // Password policies
+    let root_policy_entries = account_password_policy_entries(shell.root.settings.as_deref())?;
+    let mut password_policies_map = Map::new();
+    for p in &password_pseudonyms {
+        let pe = account_password_policy_entries(p.account_settings.as_deref())?;
+        password_policies_map.insert(p.id.to_string(), password_policy_json(&pe));
+    }
+
+    // Additional ENV flags
+    let is_default_account = root_id == facts.default_account.0;
+    let user_is_only_student = db::user_has_only_student_enrollments(pool, me, root_id).await?;
+    let show_tutorial_ff = if new_user_tutorial_ff {
+        db::user_has_participating_instructor_courses(pool, me).await?
+    } else {
+        false
+    };
+    let mut register_cc_tabs = vec!["email"];
+    if slack_ff {
+        register_cc_tabs.push("slack");
+    }
+    let google_drive_oauth_url = format!(
+        "{origin}/oauth?return_to={}&service=google_drive",
+        url_encode_query_val(&format!("{origin}/profile/settings"))
+    );
+
+    let mut env = Map::new();
+    env.insert(
+        "enable_gravatar".into(),
+        Value::Bool(shell.root_settings.not_false("enable_gravatar")),
+    );
+    env.insert("register_cc_tabs".into(), json!(register_cc_tabs));
+    env.insert("is_default_account".into(), Value::Bool(is_default_account));
+    env.insert("google_drive_oauth_url".into(), Value::String(google_drive_oauth_url));
+    env.insert("user_is_only_student".into(), Value::Bool(user_is_only_student));
+    env.insert("PERMISSIONS".into(), json!({ "can_update_tokens": can_update_tokens }));
+    env.insert("NEW_USER_TUTORIALS_ENABLED_AT_ACCOUNT".into(), Value::Bool(show_tutorial_ff));
+    env.insert("CONTEXT_BASE_URL".into(), Value::String(format!("/users/{me}")));
+    env.insert("folder_id".into(), json!(folder_id));
+    env.insert("PASSWORD_POLICY".into(), password_policy_json(&root_policy_entries));
+    env.insert("PASSWORD_POLICIES".into(), Value::Object(password_policies_map));
+    env.insert("PROFILE".into(), Value::Object(profile_json));
+    env.insert("crowdsourced_locales".into(), json!(CROWDSOURCED_LOCALES));
+
+    // Image assets
+    let asset_manifest = assets::get().map_err(Fallback)?;
+    let delete_img = asset_manifest
+        .url_for("images/delete.png")
+        .ok_or(Fallback("delete.png asset"))?;
+    let delete_circle_img = asset_manifest
+        .url_for("images/delete_circle.png")
+        .ok_or(Fallback("delete_circle.png asset"))?;
+    let gdrive_img = asset_manifest
+        .url_for("images/google_drive_icon.png")
+        .ok_or(Fallback("google_drive_icon.png asset"))?;
+    let diigo_img = asset_manifest
+        .url_for("images/diigo_icon.png")
+        .ok_or(Fallback("diigo_icon.png asset"))?;
+
+    // ---- Right side ----
+    let right_side = if is_registered {
+        let mut rs = String::with_capacity(4096);
+        let edit_inst_email = shell.root_settings.not_false("edit_institution_email");
+        let single_cls = if email_channels.len() <= 1 { "single" } else { "" };
+        let _ = write!(
+            rs,
+            r#"<h2>Ways to Contact</h2>
+<div>
+  <table class="{single_cls} channel_list email_channels ic-Table ic-Table--condensed">
+    <thead>
+      <tr>
+        <th>Email Addresses</th>
+        <th><span class="screenreader-only">Set Email as Default</span></th>
+        <th><span class="screenreader-only">Email Actions</span></th>
+      </tr>
+    </thead>
+"#
+        );
+        for c in &email_channels {
+            let is_default = default_email.is_some_and(|d| d.id == c.id);
+            let is_unconfirmed = c.workflow_state == "unconfirmed";
+            let is_bouncing = c.bounce_count > 0 && c.bounce_count >= 5;
+            let pid_str = c.pseudonym_id.map(|id| id.to_string()).unwrap_or_default();
+            let row_pid_str = pseudonyms
+                .iter()
+                .find(|p| p.unique_id.eq_ignore_ascii_case(&c.path))
+                .map(|p| p.id.to_string())
+                .unwrap_or_default();
+            let path_esc = html_esc(&c.path);
+            let _ = write!(
+                rs,
+                r#"    <tr class="channel {} {} pseudonym_{row_pid_str}" id="channel_{}">
+      <th scope="row">
+"#,
+                if is_default { "default" } else { "" },
+                if is_unconfirmed { "unconfirmed" } else { "" },
+                c.id,
+            );
+            if is_unconfirmed {
+                let _ = writeln!(
+                    rs,
+                    r##"          <a href="#" class="path email_channel contact_channel_path ellipsis" title="{path_esc}">{path_esc}</a>"##
+                );
+            } else {
+                let _ = writeln!(
+                    rs,
+                    r#"          <p class="path email_channel contact_channel_path ellipsis">{path_esc}</p>"#
+                );
+            }
+            let _ = write!(
+                rs,
+                r#"      </th>
+      <td class="email_meta">
+        <a href="{origin}/profile" class="default_link no-hover" aria-label="Set default email address" >
+          <i class="icon-star standalone-icon" alt="Set email address as default" aria-hidden="true" title="Set email address as default"></i>
+"#,
+                origin = html_esc(&origin),
+            );
+            if is_default {
+                rs.push_str(r#"            <span class="screenreader-only default_label">This is the default email address</span>"#);
+            } else {
+                rs.push_str(r#"            <span class="screenreader-only">Set as default email address</span>"#);
+            }
+            rs.push('\n');
+            if is_unconfirmed {
+                rs.push_str(
+                    r#"            <span class="screenreader-only">This email address is unconfirmed</span>
+            <i class="icon-warning standalone-icon" alt="" aria-hidden="true"></i>
+"#,
+                );
+            }
+            rs.push_str(
+                r#"        </a>
+        <span class="screenreader-only unconfirmed_text">This email address is unconfirmed</span>
+      </td>
+      <td class="email_actions">
+        <span class="hidden_for_single">
+"#,
+            );
+            if is_unconfirmed && (can_manage_user_details || can_manage_user_details_real) {
+                if let Some(ref code) = c.confirmation_code {
+                    let _ = writeln!(
+                        rs,
+                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover" aria-label="Confirm Email Address"><i class="icon-check standalone-icon" alt="Confirm Email Address" title="Confirm Email Address"></i></a>"#,
+                        html_esc(&origin),
+                        html_esc(code),
+                    );
+                }
+            }
+            if can_edit_channels {
+                let is_imported = c.pseudonym_id.is_some()
+                    && pseudonyms
+                        .iter()
+                        .any(|p| p.id == c.pseudonym_id.unwrap() && p.sis_batch_id.is_some());
+                if edit_inst_email || !is_imported {
+                    let _ = writeln!(
+                        rs,
+                        r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover" aria-label="Remove email address" ><i class="icon-trash standalone-icon" alt="Remove email address" title="Remove email address"></i></a>"#,
+                        html_esc(&origin),
+                        c.id,
+                    );
+                }
+                rs.push_str(
+                    r#"            <span class="screenreader-only cant_delete_default_text">You cannot remove your default email address</span>
+"#,
+                );
+            }
+            if c.workflow_state == "active" && self_service_merge_ff && c.has_merge_candidates {
+                if let Some(ref code) = c.confirmation_code {
+                    let _ = writeln!(
+                        rs,
+                        r#"            <a href="{}/register/{}" class="merge_users_link no-hover" aria-label="Another user has the same email address.  Click here to combine user accounts."><i class="icon-group-new standalone-icon" alt="Another user has the same email address.  Click here to combine user accounts." title="Another user has the same email address.  Click here to combine user accounts."></i></a>"#,
+                        html_esc(&origin),
+                        html_esc(code),
+                    );
+                }
+            }
+            let _ = write!(
+                rs,
+                r#"          <span class="pseudonym_id" style="display: none;">{pid_str}</span>
+          <span class="channel_id" style="display: none;">{}</span>
+          <span class="user_id" style="display: none;">{}</span>
+        </span>
+"#,
+                c.id, c.user_id,
+            );
+            if is_bouncing {
+                rs.push_str(
+                    r#"          <span class="bouncing-channel" data-tooltip="left" title="Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas." aria-label="Canvas was unable to send email to this address. Please ensure the address is correct to continue receiving email from Canvas.">
+            <i class="text text-warning icon-warning"></i>
+          </span>
+"#,
+                );
+            }
+            if c.bounce_count > 0 && (can_manage_user_details || can_manage_user_details_real) {
+                let _ = writeln!(
+                    rs,
+                    r#"          <a href="{}/api/v1/users/{}/communication_channels/{}/reset_bounce_count" class="reset_bounce_count_link no-hover" aria-label="Reset this email address&#39;s bounce count"> <i class="icon-refresh standalone-icon" alt="Reset this email address&#39;s bounce count" title="Reset this email address&#39;s bounce count"></i></a>"#,
+                    html_esc(&origin),
+                    c.user_id,
+                    c.id,
+                );
+            }
+            rs.push_str("      </td>\n    </tr>\n");
+        }
+        // Blank email template row
+        let _ = write!(
+            rs,
+            r##"  <tr class="channel blank unconfirmed" style="display: none;">
+    <th scope="row">
+      <a href="#" class="path email_channel contact_channel_path ellipsis" title="">&nbsp;</a>
+    </th>
+    <td class="email_meta">
+      <a href="{origin}/about/{me}" class="default_link no-hover"><i class="icon-star standalone-icon" title="Default email address"></i></a>
+      <span class="screenreader-only unconfirmed_text">This email address is unconfirmed</span>
+    </td>
+    <td class="email_actions hidden_for_single">
+"##,
+            origin = html_esc(&origin),
+        );
+        if can_edit_channels {
+            let _ = writeln!(
+                rs,
+                r#"        <a href="{}/communication_channels/%7B%7B%20channel_id%20%7D%7D" class="delete_channel_link no-hover" aria-label="Remove email address"><i class="icon-trash standalone-icon" alt="Remove email address" title="Remove email address"></i></a>"#,
+                html_esc(&origin),
+            );
+        }
+        rs.push_str(
+            r#"      <span class="pseudonym_id" style="display: none;">&nbsp;</span>
+      <span class="channel_id" style="display: none;">&nbsp;</span>
+      <span class="user_id" style="display: none;">&nbsp;</span>
+    </td>
+  </tr>
+"#,
+        );
+        if can_edit_channels {
+            rs.push_str(
+                r##"    <tr>
+      <td colspan="3" style="text-align: center;">
+        <a href="#" class="add_email_link icon-add" title="Add Email Address" aria-label="Add Email Address">Email Address</a>
+      </td>
+    </tr>
+"##,
+            );
+        }
+        rs.push_str(
+            r#"</table>
+<div class="content-box-mini">
+  <table class="channel_list other_channels ic-Table ic-Table--condensed">
+    <thead>
+      <tr>
+        <th>Other Contacts</th>
+        <th colspan='2'>Type</th>
+      </tr>
+    </thead>
+    <tbody>
+"#,
+        );
+        for c in &other_channels {
+            let is_unconfirmed = c.workflow_state == "unconfirmed";
+            let pid_str = c.pseudonym_id.map(|id| id.to_string()).unwrap_or_default();
+            let desc = if c.path_type == "push" {
+                "For All Devices"
+            } else {
+                c.path.as_str()
+            };
+            let _ = write!(
+                rs,
+                r#"      <tr class="channel {} pseudonym_{pid_str}" id="channel_{}">
+        <td>
+"#,
+                if is_unconfirmed { "unconfirmed" } else { "" },
+                c.id,
+            );
+            if c.path_type == "push" || (c.path_type == "sms" && !is_unconfirmed) {
+                let _ = writeln!(
+                    rs,
+                    r#"            <div class="path contact_channel_path ellipsis">{}</div>"#,
+                    html_esc(desc),
+                );
+            } else {
+                let _ = writeln!(
+                    rs,
+                    r##"            <a href="#" class="path contact_channel_path ellipsis">{}</a>"##,
+                    html_esc(desc),
+                );
+            }
+            let _ = write!(
+                rs,
+                r#"        </td>
+        <td>{}</td>
+        <td style="padding: 0; text-align: center;">
+"#,
+                html_esc(&c.path_type),
+            );
+            if is_unconfirmed && (can_manage_user_details || can_manage_user_details_real) {
+                if let Some(ref code) = c.confirmation_code {
+                    let _ = writeln!(
+                        rs,
+                        r#"              <a href="{}/register/{}" class="confirm_channel_link no-hover"><i class="icon-check standalone-icon" aria-hidden="true" title="Confirm contact method"></i><span class="screenreader-only">Confirm contact method</span></a>"#,
+                        html_esc(&origin),
+                        html_esc(code),
+                    );
+                }
+            }
+            if can_edit_channels && user.otp_communication_channel_id != Some(c.id) {
+                let _ = writeln!(
+                    rs,
+                    r#"              <a href="{}/communication_channels/{}" class="delete_channel_link no-hover"><i class="icon-trash standalone-icon" title="Remove contact method" aria-hidden="true"></i><span class="screenreader-only">Remove contact method</span></a>"#,
+                    html_esc(&origin),
+                    c.id,
+                );
+            }
+            let _ = write!(
+                rs,
+                r#"          <span class="pseudonym_id" style="display: none;">{pid_str}</span>
+          <span class="channel_id" style="display: none;">{}</span>
+          <span class="user_id" style="display: none;">{}</span>
+        </td>
+      </tr>
+"#,
+                c.id, c.user_id,
+            );
+        }
+        rs.push_str(
+            r##"    <tr class="channel blank unconfirmed" style="display: none;">
+      <td><a href="#" class="path">&nbsp;</a></td>
+      <td><span id="communication_text_type">sms</span></td>
+      <td style="padding: 0; text-align: center;">
+"##,
+        );
+        if can_edit_channels {
+            let _ = writeln!(
+                rs,
+                r#"          <a href="{}/communication_channels/%7B%7B%20channel_id%20%7D%7D" class="delete_channel_link no-hover"><i class="icon-trash standalone-icon"></i></a>"#,
+                html_esc(&origin),
+            );
+        }
+        rs.push_str(
+            r#"        <span class="pseudonym_id" style="display: none;">&nbsp;</span>
+        <span class="channel_id" style="display: none;">&nbsp;</span>
+        <span class="user_id" style="display: none;">&nbsp;</span>
+      </td>
+    </tr>
+    </tbody>
+"#,
+        );
+        if can_edit_channels {
+            rs.push_str(
+                r##"      <tfoot>
+        <tr>
+          <td colspan="3" style="text-align: center;">
+            <a href="#" class="add_contact_link icon-add" title="Add Contact Method" aria-label="Add Contact Method">Contact Method</a>
+          </td>
+        </tr>
+      </tfoot>
+"##,
+            );
+        }
+        rs.push_str(
+            r#"  </table>
+</div>
+</div>
+<div id="register_communication_mount_point"></div>
+<div id="confirm_email_address_mount_point"></div>
+<div id="confirm_communication_channel_mount_point"></div>
+<div style="display: none;" id="select_templates">
+  <select class="email_select contact_select" name="channel_id">
+"#,
+        );
+        if email_channels.is_empty() {
+            rs.push_str("    <option value=\"\">[Select Email]</option>\n");
+        }
+        for c in &email_channels {
+            let _ = writeln!(
+                rs,
+                r#"    <option class="channel_option_{}" value="{}" >{}</option>"#,
+                c.id,
+                c.id,
+                html_esc(&c.path),
+            );
+        }
+        rs.push_str(
+            r#"  <option value="new">New Email Address</option>
+</select>
+  <select class="sms_select contact_select" name="channel_id">
+"#,
+        );
+        if sms_channels.is_empty() {
+            rs.push_str("      <option value=\"\" class=\"blank_option\">[Select Cell]</option>\n");
+        }
+        for c in &sms_channels {
+            let _ = writeln!(
+                rs,
+                r#"      <option value="{}" class="channel_option_{}" >{}</option>"#,
+                c.id,
+                c.id,
+                html_esc(&c.path),
+            );
+        }
+        rs.push_str(
+            r##"    <option value="new">New Cell Number</option>
+  </select>
+</div>
+  <div>
+    <hr />
+    <a href="#" class="edit_settings_link btn button-sidebar-wide"><i class="icon-edit" aria-hidden="true"></i> Edit Settings</a>
+"##,
+        );
+        if mfa_level > 0 {
+            let mfa_label = if has_otp {
+                "Reconfigure Multi-Factor Authentication"
+            } else {
+                "Set Up Multi-Factor Authentication"
+            };
+            let _ = writeln!(
+                rs,
+                r#"      <a href="/login/otp" class="btn button-sidebar-wide"><i class="icon-lock" aria-hidden="true"></i> {mfa_label}</a>"#
+            );
+        }
+        if mfa_level == 1 && has_otp {
+            rs.push_str(
+                r#"      <a href="/users/self/mfa" class="btn button-sidebar-wide" id="disable_mfa_link"><i class="icon-unlock" aria-hidden="true"></i> Disable Multi-Factor Authentication</a>"#,
+            );
+            rs.push('\n');
+        }
+        if mfa_level > 0 && has_otp {
+            rs.push_str(
+                r#"        <a href="/users/self/otps" class="btn button-sidebar-wide" id="otp_backup_codes_link" target="_blank"><i class="icon-lock" aria-hidden="true"></i> Multi-Factor Authentication Backup Codes</a>"#,
+            );
+            rs.push('\n');
+        }
+        rs.push_str(
+            r#"    <a href="/dashboard/data_exports" class="btn button-sidebar-wide"><i class="icon-download" aria-hidden="true"></i> Download Submissions</a>
+"#,
+        );
+        // Pairing code button
+        let has_student = db::user_has_student_enrollment(pool, me).await?;
+        let self_reg = db::account_has_self_registration(pool, root_id).await?;
+        if has_student && self_reg && can_gen_pairing_code {
+            rs.push_str("      <div id=\"pairing-code\"></div>\n");
+        }
+        // ePub export button
+        let offline_export = shell.root_settings.truthy("enable_offline_web_export");
+        if epub_export_allowed && !offline_export {
+            rs.push_str(
+                r#"        <a class="btn button-sidebar-wide" href="/epub_exports">
+          <i class="icon-download" aria-hidden="true"></i> Download Course Content
+</a>"#,
+            );
+        }
+        rs.push_str("  </div>\n");
+        Some(rs)
+    } else {
+        Some(String::new())
+    };
+
+    // ---- Main content ----
+    let mut out = String::with_capacity(8192);
+    let short_name = shell.user.short_name();
+    let full_name = user.name.as_deref().unwrap_or("");
+    let sortable_name = user.sortable_name.as_deref().unwrap_or("");
+
+    if service_enabled(shell.root.allowed_services.as_deref(), "avatars") {
+        let av_url = &shell.avatar_url;
+        if can_edit_avatar {
+            let av_state = match user.avatar_state.as_deref() {
+                Some(s @ ("none" | "submitted" | "approved" | "locked" | "reported" | "re_reported")) => s,
+                _ => "none",
+            };
+            let _ = write!(
+                out,
+                r##"    <a class="fs-exclude avatar profile_pic_link {av_state}" style="background-image: url({av_url})" href="#"><span class="screenreader-only">Click to change profile picture for {sn}</span><i class="icon-edit"></i></a>
+    <div id="avatar-modal-mount"></div>
+"##,
+                av_state = html_esc(av_state),
+                av_url = html_esc(av_url),
+                sn = html_esc(short_name),
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                r#"    <span class="fs-exclude avatar profile_pic" style="background-image: url({})"><span class="screenreader-only">{}</span></span>"#,
+                html_esc(av_url),
+                html_esc(short_name),
+            );
+        }
+    }
+
+    // Genitive in English: always `#{name}'s`
+    let _ = writeln!(
+        out,
+        r#"<h1 style="padding-top: 0.3em;">{}&#39;s Settings</h1>"#,
+        html_esc(short_name),
+    );
+    out.push_str("<div class=\"clear\"></div>\n");
+
+    let mut csrf_pad = [0u8; canvas_core::csrf::TOKEN_LEN];
+    let _ = getrandom::fill(&mut csrf_pad);
+    let csrf_input = if req.ctx.csrf.protect {
+        format!(
+            r#"<input type="hidden" name="authenticity_token" value="{}" autocomplete="off" />"#,
+            html_esc(&canvas_core::csrf::mask(&req.ctx.csrf.token, csrf_pad)),
+        )
+    } else {
+        String::new()
+    };
+
+    let _ = write!(
+        out,
+        r#"<form class="form-inline" id="update_profile_form" style="margin-bottom: 20px;" action="/profile" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" /><input type="hidden" name="_method" value="patch" autocomplete="off" />{csrf_input}
+<table class="profile_table">
+  <tr>
+    <th scope="row"><label for="user_name">Full Name:</label></th>
+    <td><span {name_id}class="full_name {name_cls}">{fn_esc}</span>
+{name_input}      <span id="hints_name" class="edit_or_show_data data_description"><br/>This name will be used for grading.</span>
+  </tr>
+  <tr>
+    <th scope="row"><label for="user_short_name">Display Name:</label></th>
+    <td><span {sn_id}class="short_name {name_cls}">{sn_esc}</span>
+{sn_input}      <span id="hints_short_name" class="edit_or_show_data data_description"><br/>People will see this name in discussions, messages and comments.</span>
+    </td>
+  </tr>
+  <tr>
+    <th scope="row"><label for="user_sortable_name">Sortable Name:</label></th>
+    <td><span {sort_id}class="sortable_name {name_cls}">{sort_esc}</span>
+{sort_input}      <span id="hints_sortable_name" class="edit_or_show_data data_description"><br/>This name appears in sorted lists.</span>
+    </td>
+  </tr>
+"#,
+        name_id = if can_edit_name { "" } else { r#"id="name" "# },
+        sn_id = if can_edit_name { "" } else { r#"id="short_name" "# },
+        sort_id = if can_edit_name { "" } else { r#"id="sortable_name" "# },
+        name_cls = if can_edit_name { "display_data" } else { "edit_or_show_data" },
+        fn_esc = html_esc(full_name),
+        sn_esc = html_esc(short_name),
+        sort_esc = html_esc(sortable_name),
+        name_input = if can_edit_name {
+            format!(
+                r#"      <input class="edit_data" maxlength="255" size="30" aria-describedby="hints_name" type="text" value="{}" name="user[name]" id="user_name" />
+"#,
+                html_esc(full_name)
+            )
+        } else {
+            String::new()
+        },
+        sn_input = if can_edit_name {
+            format!(
+                r#"      <input class="edit_data" maxlength="255" size="30" aria-describedby="hints_short_name" type="text" value="{}" name="user[short_name]" id="user_short_name" />
+"#,
+                html_esc(short_name)
+            )
+        } else {
+            String::new()
+        },
+        sort_input = if can_edit_name {
+            format!(
+                r#"      <input class="edit_data" maxlength="255" size="30" aria-describedby="hints_sortable_name" type="text" value="{}" name="user[sortable_name]" id="user_sortable_name" />
+"#,
+                html_esc(sortable_name)
+            )
+        } else {
+            String::new()
+        },
+    );
+
+    // Pronouns row
+    let can_add_pronouns = shell.root_settings.truthy("can_add_pronouns");
+    let can_change_pronouns = shell.root_settings.not_false("can_change_pronouns");
+    if user.pronouns.is_some() || can_add_pronouns {
+        let can_edit_this_pronoun = if can_manage_courses_admin {
+            can_add_pronouns
+        } else {
+            can_change_pronouns
+        };
+        let cur_p_disp = user.pronouns.as_deref().unwrap_or("None");
+        let _ = write!(
+            out,
+            r#"    <tr>
+      <th scope="row"><label for="user_pronouns">Pronouns:</label></th>
+      <td>
+        <span id="pronouns" class="{}">{}</span>
+"#,
+            if can_edit_this_pronoun { "display_data" } else { "edit_or_show_data" },
+            html_esc(cur_p_disp),
+        );
+        if can_edit_this_pronoun {
+            out.push_str(
+                r#"            <span class="edit_data">
+              <select name="user[pronouns]" id="user_pronouns"><option value="">None</option>
+"#,
+            );
+            let mut opts: Vec<String> = Vec::new();
+            if can_add_pronouns {
+                let root_yaml = parse_yaml_hash(shell.root.settings.as_deref());
+                if let Some(Yaml::Array(arr)) = yget(&root_yaml, "pronouns") {
+                    for item in arr {
+                        if let Some(s) = item.as_str() {
+                            let tr = translate_pronoun(s);
+                            if !opts.contains(&tr) {
+                                opts.push(tr);
+                            }
+                        }
+                    }
+                } else {
+                    for def in ["She/Her", "He/Him", "They/Them"] {
+                        opts.push(def.to_string());
+                    }
+                }
+            }
+            if let Some(ref up) = user.pronouns {
+                if !up.is_empty() && !opts.contains(up) {
+                    opts.push(up.clone());
+                }
+            }
+            for opt in opts {
+                let sel = if user.pronouns.as_deref() == Some(opt.as_str()) {
+                    r#" selected="selected""#
+                } else {
+                    ""
+                };
+                let esc = html_esc(&opt);
+                let _ = writeln!(out, r#"<option{sel} value="{esc}">{esc}</option>"#);
+            }
+            out.push_str("</select>\n            </span>\n");
+        }
+        out.push_str(
+            r#"        <span class="edit_or_show_data data_description">
+          <br/>
+          This pronoun will appear after your name when enabled
+        </span>
+      </td>
+    </tr>
+"#,
+        );
+    }
+
+    // Default Email row (only if > 1 active email channel)
+    let active_emails: Vec<&db::ProfileChannelRow> = email_channels
+        .iter()
+        .copied()
+        .filter(|c| c.workflow_state == "active")
+        .collect();
+    if active_emails.len() > 1 {
+        let def_path = default_email.map(|c| c.path.as_str()).unwrap_or("");
+        let _ = write!(
+            out,
+            r#"    <tr>
+      <th scope="row"><label for="default_email_id">Default Email:</label></th>
+      <td>
+        <span class="default_email unique_id display_data">{}</span>
+        <select id="default_email_id" name="default_email_id" class="default_email edit_data">
+"#,
+            html_esc(def_path),
+        );
+        for cc in &active_emails {
+            let sel = if default_email.is_some_and(|d| d.id == cc.id) {
+                "selected"
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                r#"            <option value="{}" {sel} >{}</option>"#,
+                cc.id,
+                html_esc(&cc.path),
+            );
+        }
+        out.push_str("        </select>\n      </td>\n    </tr>\n");
+    }
+
+    // Language row
+    let no_language = "System Default (English (United States))";
+    let _ = write!(
+        out,
+        r#"  <tr>
+    <th scope="row"><label for="user_locale">Language:</label></th>
+    <td>
+      <span class="locale display_data">{no_language}</span>
+      <span class="edit_data"><select class="locale" aria-describedby="hints_language" name="user[locale]" id="user_locale"><option value="">{no_language}</option>
+"#
+    );
+    for &(code, label) in LOCALES {
+        let _ = writeln!(out, r#"<option value="{code}">{}</option>"#, html_esc(label));
+    }
+    out.push_str(
+        r#"</select>
+      <i style="display: none;" class="locale-warning icon-warning" data-tooltip='{"tooltipClass":"popover", "position":"right"}'
+   data-html-tooltip-title="<div class='popover-title'>Crowdsourced Language</div><div class='popover-content'><p>
+    The language you have selected was translated via crowdsourcing.
+    Instructure has not reviewed or verified the accuracy of the translation, and accepts no responsibility for your use of this language setting. Please use at your own discretion.</p></div>">
+</i>
+      <span id="hints_language" class="data_description"><br/>This will override any browser or account settings.</span>
+      </span>
+    </td>
+  </tr>
+"#,
+    );
+
+    // Time Zone row
+    let tz_display = user.time_zone.as_deref().unwrap_or("None");
+    let tz_selected = user
+        .time_zone
+        .as_deref()
+        .or(root_tz.as_deref())
+        .unwrap_or("UTC");
+    let _ = write!(
+        out,
+        r#"  <tr>
+    <th scope="row"><label for="user_time_zone">Time Zone:</label></th>
+    <td>
+      <span class="time_zone display_data">
+          {}
+      </span>
+      <span class="edit_data"><select name="user[time_zone]" id="user_time_zone">"#,
+        html_esc(tz_display),
+    );
+    let mut tz_matched_first = false;
+    for &(val, label, is_sep) in TIME_ZONES {
+        if is_sep {
+            let _ = writeln!(out, r#"<option value="" disabled="disabled">{label}</option>"#);
+        } else {
+            let sel = if !tz_matched_first && val == tz_selected {
+                tz_matched_first = true;
+                r#" selected="selected""#
+            } else {
+                ""
+            };
+            let _ = writeln!(out, r#"<option{sel} value="{}">{}</option>"#, html_esc(val), html_esc(label));
+        }
+    }
+    out.push_str("</select></span>\n    </td>\n  </tr>\n");
+
+    // Subscribe to emails row (default account only)
+    if is_default_account {
+        let checked = if user.subscribe_to_emails.unwrap_or(false) {
+            r#" checked="checked""#
+        } else {
+            ""
+        };
+        let _ = write!(
+            out,
+            r#"    <tr>
+      <td colspan="2">
+        <div class="edit_data">
+          <label for="user_subscribe_to_emails" class="checkbox">
+            <input name="user[subscribe_to_emails]" type="hidden" value="0" autocomplete="off" /><input type="checkbox" value="1"{checked} name="user[subscribe_to_emails]" id="user_subscribe_to_emails" />
+            I want to receive information, news and tips from Instructure
+          </label>
+        </div>
+      </td>
+    </tr>
+"#
+        );
+    }
+
+    // Password change rows
+    if !password_pseudonyms.is_empty() {
+        out.push_str(
+            r#"  <tr class="edit_data_row select_change_password_row" style="display: none;">
+    <th scope="row">Password:</th>
+    <td><label for="change_password_checkbox" class="checkbox"><input type="checkbox" id="change_password_checkbox" name="pseudonym[change_password]" value="1"/>Change Password</label></td>
+  </tr>
+"#,
+        );
+        for (k, v) in &root_policy_entries {
+            match k.as_str() {
+                "minimum_character_length" => {
+                    let vs = match v {
+                        Value::String(s) => s.clone(),
+                        Value::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    let _ = write!(
+                        out,
+                        r#"        <tr class="change_password_row" style="display: none;">
+          <td colspan="2">
+            Must be at least {} Characters in length
+          </td>
+        </tr>
+"#,
+                        html_esc(&vs),
+                    );
+                }
+                "require_number_characters" => {
+                    out.push_str(
+                        r#"        <tr class="change_password_row" style="display: none;">
+          <td colspan="2">
+            Must contain a number character (ie: 0...9).
+          </td>
+        </tr>
+"#,
+                    );
+                }
+                "require_symbol_characters" => {
+                    out.push_str(
+                        r#"        <tr class="change_password_row" style="display: none;">
+          <td colspan="2">
+            Must contain a symbol character (ie: ! @ # $ %).
+          </td>
+        </tr>
+"#,
+                    );
+                }
+                _ => {}
+            }
+        }
+        out.push_str(
+            r#"    <tr class="change_password_row" style="display: none;">
+      <td colspan="2">
+        Must not use words or sequences of characters common in passwords (ie: password, 12345, etc...)
+      </td>
+    </tr>
+"#,
+        );
+    }
+
+    out.push_str(
+        r#"  <tr class="change_password_row" style="display: none;">
+    <th class="nobr" scope="row"><label for="profile_pseudonym_id">Password For:</label></th>
+    <td>
+      <select name="pseudonym[password_id]" id="profile_pseudonym_id">
+"#,
+    );
+    for p in &password_pseudonyms {
+        let _ = writeln!(
+            out,
+            r#"          <option value="{}">{}</option>"#,
+            p.id,
+            html_esc(&p.unique_id),
+        );
+    }
+    out.push_str(
+        r##"      </select>
+    </td>
+  </tr>
+  <tr class="change_password_row" style="display: none;">
+    <th scope="row"><label for="old_password">Old Password:</label></th>
+    <td><input type="password" style="width: 150px;" id="old_password" name="pseudonym[old_password]"/></td>
+  </tr>
+  <tr class="change_password_row" style="display: none;">
+    <th scope="row"><label for="pseudonym_password">New Password:</label></th>
+    <td><input value="" style="width: 150px;" type="password" name="pseudonym[password]" id="pseudonym_password" /></td>
+  </tr>
+  <tr class="change_password_row" style="display: none;">
+    <th scope="row"><label for="pseudonym_password_confirmation">Confirm Password:</label></th>
+    <td><input value="" style="width: 150px;" type="password" name="pseudonym[password_confirmation]" id="pseudonym_password_confirmation" /></td>
+  </tr>
+  <tr class="edit_data_row more_options_link_row" style="display: none;">
+    <th scope="row" colspan="2"><a href="#" class="more_options_link" style="display: none;">more options</a></th>
+  </tr>
+
+  <tr class="edit_data_row" style="display: none;">
+    <td colspan="2">
+      <div class="form-actions">
+        <button type="button" class="btn cancel_button">Cancel</button>
+        <button type="submit" class="btn btn-primary">Update Settings</button>
+      </div>
+    </td>
+  </tr>
+</table>
+</form>
+"##,
+    );
+
+    let deferred_js_bundles = vec!["profile"];
+    let mut js_bundles = vec!["locale"];
+    let css_bundles = if is_registered {
+        vec!["ways_to_contact", "profile_edit", "pairing_code", "locale"]
+    } else {
+        vec!["profile_edit", "pairing_code", "locale"]
+    };
+
+    let login_host = if !shell.default_host.contains(':') {
+        if let Some((_, port)) = req.host.rsplit_once(':') {
+            format!("{}:{port}", shell.default_host)
+        } else {
+            shell.default_host.clone()
+        }
+    } else {
+        shell.default_host.clone()
+    };
+
+    if is_registered {
+        // Ways to Log In
+        let login_hide = if pseudonyms.len() > 1 { "" } else { "display: none; " };
+        let _ = write!(
+            out,
+            r#"<div style="{login_hide}margin-bottom: 20px;">
+<h2>Ways to Log In</h2>
+<table class="summary pseudonym_list">
+  <thead>
+    <tr>
+      <th scope="col">Organization</th>
+      <th scope="col">Login</th>
+    </tr>
+  </thead>
+"#
+        );
+        for (p, &can_del_p) in pseudonyms.iter().zip(pseudonym_can_delete.iter()) {
+            let del_style = if can_del_p { "" } else { "display: none;" };
+            let _ = write!(
+                out,
+                r#"  <tr id="pseudonym_{}" class="pseudonym">
+    <td>{}</td>
+    <td>
+      <div style="display: flex; flex-direction: row; justify-content: space-between;">
+        <a style="margin-right: 6px" href="http://{}/login" class="not_external">{}</a>
+        <a class="delete_pseudonym_link no-hover" href="{}/profile/pseudonyms/{}" style="{del_style}" title="Remove account from this profile"><img alt="Remove account from this profile" src="{delete_img}" /></a>
+      </div>
+    </td>
+  </tr>
+"#,
+                p.id,
+                html_esc(p.account_name.as_deref().unwrap_or("")),
+                html_esc(&login_host),
+                html_esc(&p.unique_id),
+                html_esc(&origin),
+                p.id,
+            );
+        }
+        out.push_str(
+            r##"</table>
+<div style="text-align: center; display: none;">
+  <a href="#" class="add">Add Account</a>
+</div>
+</div>
+"##,
+        );
+
+        if inbox_opt_out_ff {
+            let dis_checked = if shell.prefs.truthy("disabled_inbox") {
+                "checked"
+            } else {
+                ""
+            };
+            let _ = write!(
+                out,
+                r#"<h2>Conversations Inbox Opt-out</h2>
+<p>
+  <label for="disable_inbox"><input type="checkbox" id="disable_inbox" {dis_checked}/>
+  Disable the Conversation&#39;s Inbox unread messages badge and send all conversation messages and notifications via email, ASAP.</label>
+</p>
+"#
+            );
+        }
+
+        if !service_enabled(shell.root.allowed_services.as_deref(), "none") {
+            let show_svc_checked = if user.show_user_services.unwrap_or(false) {
+                "checked"
+            } else {
+                ""
+            };
+            let gd_on = google_drive_ff && service_enabled(shell.root.allowed_services.as_deref(), "google_drive");
+            let diigo_on = diigo_ff && service_enabled(shell.root.allowed_services.as_deref(), "diigo");
+            let _ = write!(
+                out,
+                r##"<a name="registered_web_services"></a>
+<h2>Web Services</h2>
+<p>Canvas can make your life a lot easier by tying itself in with the web tools
+you already use.  Click any of the services in &quot;Other Services&quot; to see what we mean.</p>
+<p>
+<input type="checkbox" id="show_user_services" {show_svc_checked}/> <label for="show_user_services">Let fellow course/group members see which services I&#39;ve linked to my profile</label>
+</p>
+<table role="presentation" style="width: 100%;"><tr>
+  <td class="services-cell">
+    <div>
+      <h3>Registered Services</h3>
+      <div style="margin-left: 20px; margin-bottom: 20px;">
+      <ul id="registered_services" class="unstyled_list">
+        <li id="service_blank" class="service clearfix" style="display: none;">
+          <a href="{origin}/profile/user_services/%7B%7B%20id%20%7D%7D" class="delete_service_link no-hover" style="float: right;" title="Unregister Service"><img alt="Unregister Service" src="{delete_circle_img}" /></a>
+          <span class="service">&nbsp;</span>
+        </li>
+      </ul>
+      No Registered Services
+      </div>
+    </div>
+  </td>
+  <td class="services-cell">
+    <h3>Other Services</h3>
+    <div style="margin-left: 20px;">
+    Click any service below to register:
+    <ul id="unregistered_services" class="unstyled_list">
+      <li id="unregistered_service_google_drive" class="service" style="{gd_hide}">
+        <a href="#" class="btn btn-small"><img alt="" src="{gdrive_img}" /> Google Drive</a>
+      </li>
+      <li id="unregistered_service_diigo" class="service" style="{diigo_hide}">
+        <a href="#" class="btn btn-small"><img alt="" src="{diigo_img}" /> Diigo</a>
+      </li>
+    </ul>
+    <div id="register_service_mount_point"></div>
+    </div>
+  </td>
+</tr></table>
+"##,
+                origin = html_esc(&origin),
+                gd_hide = if gd_on { "" } else { "display: none;" },
+                diigo_hide = if diigo_on { "" } else { "display: none;" },
+            );
+        }
+
+        // Approved Integrations
+        let disable_attr = if allow_token_creation { "" } else { "disabled" };
+        let _ = write!(
+            out,
+            r##"<h2>Approved Integrations:</h2>
+<div style="margin-left: 20px;">
+    <div id="no_approved_integrations">Third-party applications can request permission to access
+the Canvas site on your behalf.  As you begin authorizing
+applications you will see them listed here.</div>
+  <div id="access_tokens_holder" style="display: none;">
+    These are the third-party applications you have authorized
+to access the Canvas site on your behalf:
+
+    <table id="access_tokens" class="summary" style="margin-top: 10px;">
+      <thead>
+        <tr>
+          <th scope="col">App</th>
+          <th scope="col">Status</th>
+          <th scope="col">Purpose</th>
+          <th scope="col">Dates</th>
+          <th scope="col">Details</th>
+          <th scope="col">Remove</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr class="access_token blank" style="display: none;">
+  <td class="app_name">No App</td>
+  <td class="workflow_state">
+    
+  </td>
+  <td class="purpose">&nbsp;</td>
+  <td class="dates">
+    <table class="subtable" role="presentation">
+      <tr>
+        <td>Expires:</td>
+        <td class="expires nobr">never</td>
+      </tr><tr>
+        <td class="nobr">Last Used:</td>
+        <td class="used nobr">--</td>
+      </tr>
+    </table>
+  </td>
+  <td>
+    <a href="#" aria-label=" Details" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" class="show_token_link">details</a>
+  </td>
+  <td class="links">
+      <a href="#" aria-label="Delete  Token" class="delete_key_link" rel="{origin}/api/v1/users/self/tokens/%7B%7B%20id%20%7D%7D" title="Delete this Token"><i class="icon-trash" role="presentation"></i></a>
+  </td>
+</tr>
+      </tbody>
+    </table>
+  </div>
+  <div style="margin-top: 10px;">
+    <a href="#" class="btn btn-primary add_access_token_link" {disable_attr} >
+      <i class="icon-plus" aria-hidden="true"></i> New Access Token
+    </a>
+"##,
+            origin = html_esc(&origin),
+        );
+        if !allow_token_creation {
+            out.push_str(
+                r#"      <a class="icon-info"
+          tabindex="0"
+          data-tooltip='{"tooltipClass":"popover popover-padded", "position":"right"}'
+          title="Your Canvas administrators have chosen to limit your ability to generate your own access token. Please reach out to your Canvas administrators to have them generate an access token on your behalf.">
+          <span class="screenreader-only">Why can&#39;t I create an access token?</span>
+      </a>
+"#,
+            );
+        }
+        let _ = write!(
+            out,
+            r##"  </div>
+  <div id='access_token_details_mount_point'></div>
+  <div id='new_access_token_mount_point'></div>
+</div>
+
+<h2 aria-hidden=true>Feature Options</h2>
+<div class="feature-flag-wrapper">
+  <!-- this is populated by FeatureFlagAdminView -->
+</div>
+
+<div id="profile_pic_dialog" style="display: none;">
+  <a href="{origin}/profile/profile_pictures" class="profile_pics_url" style="display: none;">&nbsp;</a>
+  Select the image you&#39;d like to use as your profile pic, or upload a new image:
+  <div class="profile_pic_list" style="background: #eee; padding: 5px; -moz-border-radius: 5px; margin: 5px 10px;">
+    <h3 style="padding-left: 10px; padding-top: 10px;">Loading Images...</h3>
+    <div class="clear"></div>
+  </div>
+  <a href="#" class="add_pic_link add">Upload a new Image</a>
+  <form id="add_pic_form" style="display: none;" enctype="multipart/form-data" action="/users/{me}/files.json" accept-charset="UTF-8" method="post"><input name="utf8" type="hidden" value="&#x2713;" autocomplete="off" />{csrf_input}
+    <input type="hidden" name="format" value="text" />
+    <input type="file" name="attachment[uploaded_data]" id="attachment_uploaded_data" />
+    <button type="submit" class="btn btn-small">Add File</button>
+</form>  <div class="form-actions">
+    <button type="button" class="btn cancel_button button-secondary">Cancel</button>
+    <button type="button" class="btn select_button btn-primary">Select Image</button>
+  </div>
+</div>
+"##,
+            origin = html_esc(&origin),
+        );
+    } else {
+        // Unregistered user alert
+        js_bundles.push("confirm_email");
+        let email_str = default_email.map(|c| c.path.as_str()).unwrap_or("");
+        let cc_id = default_email.map(|c| c.id).ok_or(Fallback("profile#settings unreg without cc"))?;
+        let _ = write!(
+            out,
+            r#"  <p class="alert alert-info">
+    Before you can edit your profile, you need to verify your email address ({email}) by clicking the link in the email we sent you.
+If you don&#39;t see it, <a href="/confirmations/{me}/re_send/{cc_id}" class="re_send_confirmation_link">click to re-send the email</a>, and make sure to check your spam box.
+
+  </p>
+"#,
+            email = html_esc(email_str),
+        );
+    }
+
+    let page = Page {
+        title: Some("\n  User Settings\n".into()),
+        deferred_js_bundles,
+        js_bundles,
+        css_bundles,
+        env,
+        crumbs: vec![
+            Crumb::link(short_name.to_string(), "/profile"),
+            Crumb::text("Settings"),
+        ],
+        tabs: Some(nav::profile_tabs(&shell)),
+        active_tab: Some("profile_settings"),
+        context_asset: Some(format!("user_{me}")),
+        context_in_env: true,
+        instui_topnav: true,
+        content: out,
+        right_side,
+        ..Page::default()
+    };
+    page::render(&req, &shell, page).await
+}
+
+fn fmt_dt(t: Option<chrono::NaiveDateTime>) -> Value {
+    t.map_or(Value::Null, |dt| {
+        Value::String(dt.format("%Y-%m-%dT%H:%M:%SZ").to_string())
+    })
+}
+
+async fn known_user_json(pool: &canvas_db::PgPool, user_id: i64) -> Result<Value, Fallback> {
+    let row = db::find_known_user_row(pool, user_id).await?;
+    let prefs_val = match row.preferences.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(s) => match yaml::decode(s) {
+            Ok(v) => yaml_to_json_simple(&v)?,
+            Err(_) => json!({}),
+        },
+        None => json!({}),
+    };
+    let stuck: Vec<String> = row
+        .stuck_sis_fields
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(json!({
+        "user": {
+            "id": row.id,
+            "name": row.name,
+            "sortable_name": row.sortable_name,
+            "workflow_state": row.workflow_state,
+            "time_zone": row.time_zone,
+            "created_at": fmt_dt(Some(row.created_at)),
+            "updated_at": fmt_dt(Some(row.updated_at)),
+            "avatar_image_url": row.avatar_image_url,
+            "avatar_image_source": row.avatar_image_source,
+            "avatar_image_updated_at": fmt_dt(row.avatar_image_updated_at),
+            "school_name": row.school_name,
+            "school_position": row.school_position,
+            "short_name": row.short_name,
+            "deleted_at": fmt_dt(row.deleted_at),
+            "show_user_services": row.show_user_services,
+            "reminder_time_for_due_dates": row.reminder_time_for_due_dates,
+            "reminder_time_for_grading": row.reminder_time_for_grading,
+            "storage_quota": row.storage_quota,
+            "visible_inbox_types": row.visible_inbox_types,
+            "subscribe_to_emails": row.subscribe_to_emails,
+            "preferences": prefs_val,
+            "avatar_state": row.avatar_state.as_deref().unwrap_or("none"),
+            "locale": row.locale,
+            "browser_locale": row.browser_locale,
+            "unread_conversations_count": row.unread_conversations_count,
+            "stuck_sis_fields": stuck,
+            "public": row.public,
+            "initial_enrollment_type": row.initial_enrollment_type,
+            "crocodoc_id": row.crocodoc_id,
+            "last_logged_out": fmt_dt(row.last_logged_out),
+            "lti_context_id": row.lti_context_id,
+            "turnitin_id": row.turnitin_id,
+            "lti_id": row.lti_id,
+            "pronouns": row.pronouns,
+            "root_account_ids": row.root_account_ids,
+            "merged_into_user_id": row.merged_into_user_id,
+            "instructure_identity_id": row.instructure_identity_id,
+        }
+    }))
+}

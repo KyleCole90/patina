@@ -2649,3 +2649,380 @@ pub async fn user_has_splitable_merge_data(
     .fetch_one(pool)
     .await
 }
+
+// ============================================================================
+// Profile Settings Page (`GET /profile/settings`)
+// ============================================================================
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ProfileSettingsUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub short_name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub workflow_state: String,
+    pub uuid: Option<String>,
+    pub lti_context_id: Option<String>,
+    pub time_zone: Option<String>,
+    pub pronouns: Option<String>,
+    pub avatar_state: Option<String>,
+    pub subscribe_to_emails: Option<bool>,
+    pub show_user_services: Option<bool>,
+    pub otp_secret_key_enc: Option<String>,
+    pub otp_communication_channel_id: Option<i64>,
+}
+
+pub async fn find_user_for_profile_settings(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Option<ProfileSettingsUserRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, short_name, sortable_name, workflow_state, uuid, lti_context_id,
+                time_zone, pronouns, avatar_state, subscribe_to_emails, show_user_services,
+                otp_secret_key_enc, otp_communication_channel_id
+         FROM public.users
+         WHERE id = $1 AND workflow_state <> 'deleted'",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ProfileChannelRow {
+    pub id: i64,
+    pub user_id: i64,
+    pub path: String,
+    pub path_type: String,
+    pub workflow_state: String,
+    pub bounce_count: i32,
+    pub pseudonym_id: Option<i64>,
+    pub confirmation_code: Option<String>,
+    pub has_merge_candidates: bool,
+}
+
+pub async fn list_unretired_channels_full(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<ProfileChannelRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT cc.id, cc.user_id, cc.path, cc.path_type, cc.workflow_state,
+                COALESCE(cc.bounce_count, 0) AS bounce_count,
+                cc.pseudonym_id, cc.confirmation_code,
+                (cc.path_type <> 'push' AND cc.workflow_state = 'active' AND EXISTS(
+                    SELECT 1 FROM public.communication_channels cc2
+                    INNER JOIN public.pseudonyms p2
+                      ON p2.user_id = cc2.user_id AND p2.workflow_state = 'active'
+                    WHERE cc2.path_type = cc.path_type
+                      AND LOWER(cc2.path) = LOWER(cc.path)
+                      AND cc2.workflow_state = 'active'
+                      AND cc2.user_id <> cc.user_id
+                )) AS has_merge_candidates
+         FROM public.communication_channels cc
+         WHERE cc.user_id = $1 AND cc.workflow_state <> 'retired'
+         ORDER BY cc.position ASC, cc.id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct ProfilePseudonymRow {
+    pub id: i64,
+    pub account_id: i64,
+    pub unique_id: String,
+    pub sis_user_id: Option<String>,
+    pub sis_batch_id: Option<i64>,
+    pub account_name: Option<String>,
+    pub account_settings: Option<String>,
+    pub auth_type: Option<String>,
+    pub auth_settings: Option<String>,
+    pub account_has_non_canvas_auth: bool,
+}
+
+pub async fn list_active_pseudonyms_for_settings(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<ProfilePseudonymRow>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.id, p.account_id, p.unique_id, p.sis_user_id, p.sis_batch_id,
+                a.name AS account_name, a.settings AS account_settings,
+                ap.auth_type, ap.settings::text AS auth_settings,
+                EXISTS(
+                    SELECT 1 FROM public.authentication_providers ap2
+                    WHERE ap2.account_id = p.account_id
+                      AND ap2.workflow_state = 'active'
+                      AND ap2.auth_type <> 'canvas'
+                ) AS account_has_non_canvas_auth
+         FROM public.pseudonyms p
+         INNER JOIN public.accounts a ON a.id = p.account_id
+         LEFT JOIN public.authentication_providers ap ON ap.id = p.authentication_provider_id
+         WHERE p.user_id = $1 AND p.workflow_state = 'active'
+         ORDER BY p.position ASC, p.id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn list_visible_access_tokens(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<Vec<i64>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT t.id
+         FROM public.access_tokens t
+         LEFT JOIN public.developer_keys dk ON dk.id = t.developer_key_id
+         WHERE t.user_id = $1
+           AND t.workflow_state IN ('active', 'pending')
+           AND COALESCE(dk.internal_service, false) = false
+         ORDER BY t.id ASC",
+    )
+    .bind(user_id)
+    .fetch_all(pool)
+    .await
+}
+
+pub async fn user_only_student_or_observer_in_root(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let has_other_role: bool = sqlx::query_scalar(
+        "SELECT (
+            EXISTS(
+                SELECT 1 FROM public.account_users au
+                INNER JOIN public.accounts a ON a.id = au.account_id
+                WHERE au.user_id = $1
+                  AND au.workflow_state = 'active'
+                  AND (a.id = $2 OR a.root_account_id = $2)
+            )
+            OR EXISTS(
+                SELECT 1 FROM public.enrollments e
+                WHERE e.user_id = $1
+                  AND e.root_account_id = $2
+                  AND e.workflow_state NOT IN ('deleted', 'rejected', 'inactive')
+                  AND e.type NOT IN ('StudentEnrollment', 'ObserverEnrollment', 'StudentViewEnrollment')
+            )
+         )",
+    )
+    .bind(user_id)
+    .bind(root_account_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(!has_other_role)
+}
+
+pub async fn get_or_create_profile_pics_folder(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+    now: NaiveDateTime,
+) -> Result<i64, sqlx::Error> {
+    if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.folders
+         WHERE context_type = 'User'
+           AND context_id = $1
+           AND name = 'profile pictures'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        return Ok(id);
+    }
+
+    let root_folder_id: i64 = if let Some(id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM public.folders
+         WHERE context_type = 'User'
+           AND context_id = $1
+           AND parent_folder_id IS NULL
+           AND name = 'my files'
+           AND workflow_state <> 'deleted'
+         ORDER BY id ASC
+         LIMIT 1",
+    )
+    .bind(user_id)
+    .fetch_optional(pool)
+    .await?
+    {
+        id
+    } else {
+        match sqlx::query_scalar::<_, i64>(
+            "INSERT INTO public.folders (
+                name, full_name, context_id, context_type, parent_folder_id,
+                workflow_state, root_account_id, created_at, updated_at
+             ) VALUES ('my files', 'my files', $1, 'User', NULL, 'visible', $2, $3, $3)
+             RETURNING id",
+        )
+        .bind(user_id)
+        .bind(root_account_id)
+        .bind(now)
+        .fetch_one(pool)
+        .await
+        {
+            Ok(id) => id,
+            Err(_) => {
+                sqlx::query_scalar(
+                    "SELECT id FROM public.folders
+                     WHERE context_type = 'User'
+                       AND context_id = $1
+                       AND parent_folder_id IS NULL
+                       AND workflow_state <> 'deleted'
+                     ORDER BY id ASC
+                     LIMIT 1",
+                )
+                .bind(user_id)
+                .fetch_one(pool)
+                .await?
+            }
+        }
+    };
+
+    sqlx::query_scalar(
+        "INSERT INTO public.folders (
+            name, full_name, context_id, context_type, parent_folder_id,
+            workflow_state, root_account_id, created_at, updated_at
+         ) VALUES (
+            'profile pictures', 'my files/profile pictures', $1, 'User', $2,
+            'visible', $3, $4, $4
+         )
+         RETURNING id",
+    )
+    .bind(user_id)
+    .bind(root_folder_id)
+    .bind(root_account_id)
+    .bind(now)
+    .fetch_one(pool)
+    .await
+}
+
+pub async fn user_has_only_student_enrollments(
+    pool: &PgPool,
+    user_id: i64,
+    root_account_id: i64,
+) -> Result<bool, sqlx::Error> {
+    let is_admin: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.account_users
+            WHERE account_id = $1 AND user_id = $2
+         )",
+    )
+    .bind(root_account_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    if is_admin {
+        return Ok(false);
+    }
+    let has_active: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.enrollments
+            WHERE user_id = $1 AND workflow_state = 'active'
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    if !has_active {
+        return Ok(false);
+    }
+    let has_non_student: bool = sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.enrollments
+            WHERE user_id = $1
+              AND workflow_state = 'active'
+              AND type <> 'StudentEnrollment'
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(!has_non_student)
+}
+
+pub async fn user_has_participating_instructor_courses(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(
+            SELECT 1 FROM public.enrollments e
+            INNER JOIN public.courses c ON c.id = e.course_id
+            WHERE e.user_id = $1
+              AND e.type IN ('TeacherEnrollment', 'TaEnrollment')
+              AND e.workflow_state = 'active'
+              AND c.workflow_state IN ('available', 'claimed', 'created')
+         )",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}
+
+#[derive(Clone, Debug, FromRow)]
+pub struct KnownUserRow {
+    pub id: i64,
+    pub name: Option<String>,
+    pub sortable_name: Option<String>,
+    pub workflow_state: String,
+    pub time_zone: Option<String>,
+    pub created_at: NaiveDateTime,
+    pub updated_at: NaiveDateTime,
+    pub avatar_image_url: Option<String>,
+    pub avatar_image_source: Option<String>,
+    pub avatar_image_updated_at: Option<NaiveDateTime>,
+    pub school_name: Option<String>,
+    pub school_position: Option<String>,
+    pub short_name: Option<String>,
+    pub deleted_at: Option<NaiveDateTime>,
+    pub show_user_services: Option<bool>,
+    pub reminder_time_for_due_dates: Option<i32>,
+    pub reminder_time_for_grading: Option<i32>,
+    pub storage_quota: Option<i64>,
+    pub visible_inbox_types: Option<String>,
+    pub subscribe_to_emails: Option<bool>,
+    pub preferences: Option<String>,
+    pub avatar_state: Option<String>,
+    pub locale: Option<String>,
+    pub browser_locale: Option<String>,
+    pub unread_conversations_count: Option<i32>,
+    pub stuck_sis_fields: Option<String>,
+    pub public: Option<bool>,
+    pub initial_enrollment_type: Option<String>,
+    pub crocodoc_id: Option<i32>,
+    pub last_logged_out: Option<NaiveDateTime>,
+    pub lti_context_id: Option<String>,
+    pub turnitin_id: Option<i64>,
+    pub lti_id: Option<String>,
+    pub pronouns: Option<String>,
+    pub root_account_ids: Vec<i64>,
+    pub merged_into_user_id: Option<i64>,
+    pub instructure_identity_id: Option<String>,
+}
+
+pub async fn find_known_user_row(
+    pool: &PgPool,
+    user_id: i64,
+) -> Result<KnownUserRow, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT id, name, sortable_name, workflow_state, time_zone, created_at, updated_at,
+                avatar_image_url, avatar_image_source, avatar_image_updated_at,
+                school_name, school_position, short_name, deleted_at, show_user_services,
+                reminder_time_for_due_dates, reminder_time_for_grading, storage_quota,
+                visible_inbox_types, subscribe_to_emails, preferences, avatar_state,
+                locale, browser_locale, unread_conversations_count, stuck_sis_fields,
+                public, initial_enrollment_type, crocodoc_id, last_logged_out,
+                lti_context_id, turnitin_id, lti_id, pronouns, root_account_ids,
+                merged_into_user_id, instructure_identity_id
+         FROM public.users
+         WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+}

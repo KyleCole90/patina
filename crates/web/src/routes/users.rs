@@ -16,6 +16,7 @@ mod observers;
 mod pages;
 mod prefs;
 mod profile_api;
+mod profile_settings;
 
 use axum::Router;
 use axum::response::Response;
@@ -231,8 +232,9 @@ pub fn routes() -> Router<AppState> {
         .route("/register_from_website", ported(get(pages::register_from_website)))
         .route(
             "/profile",
-            ported(get(extra_actions::profile_show_self).put(profile_api::profile_update)),
+            ported(get(profile_settings::profile_show_self).put(profile_api::profile_update)),
         )
+        .route("/profile/settings", ported(get(profile_settings::settings)))
         .route("/about/{id}", ported(get(extra_actions::profile_show_about)))
         .route("/users", ported(post(extra_actions::web_users_create)))
         .route(
