@@ -837,7 +837,7 @@ async fn batch_retrieve_action(call: Call, raw_course: String, lang: Option<Stri
     Ok(call.json(Value::Array(body)))
 }
 
-struct ParsedOverrideInput {
+pub(super) struct ParsedOverrideInput {
     set_type: String,
     set_id: Option<i64>,
     title: String,
@@ -1709,14 +1709,94 @@ async fn batch_edit_action(
 // ---------------------------------------------------------------------------
 
 pub(super) struct PreparedOverrideSync {
-    to_delete: Vec<i64>,
-    to_update: Vec<(i64, adb::AssignmentOverride, ParsedOverrideInput)>,
-    to_create: Vec<ParsedOverrideInput>,
+    pub(super) to_delete: Vec<i64>,
+    pub(super) to_update: Vec<(i64, adb::AssignmentOverride, ParsedOverrideInput)>,
+    pub(super) to_create: Vec<ParsedOverrideInput>,
+}
+
+pub(super) struct PlannedParentOverride {
+    pub(super) set_type: String,
+    pub(super) set_id: Option<i64>,
+    pub(super) student_ids: Vec<i64>,
+    pub(super) due_at: Option<NaiveDateTime>,
+    pub(super) unlock_at: Option<NaiveDateTime>,
+    pub(super) lock_at: Option<NaiveDateTime>,
 }
 
 impl PreparedOverrideSync {
     pub(super) fn affected_count(&self) -> usize {
         self.to_delete.len() + self.to_update.len() + self.to_create.len()
+    }
+
+    pub(super) async fn planned_parent_overrides(
+        &self,
+        pool: &canvas_db::PgPool,
+    ) -> Result<Vec<PlannedParentOverride>, Fallback> {
+        let mut out = Vec::with_capacity(self.to_update.len() + self.to_create.len());
+        for (_, ex, parsed) in &self.to_update {
+            let st = ex.set_type.as_deref().unwrap_or(&parsed.set_type).to_string();
+            let sids = if st == "ADHOC" {
+                let mut list = match &parsed.student_ids {
+                    Some(v) => v.clone(),
+                    None => adb::override_students(pool, &[ex.id])
+                        .await?
+                        .into_iter()
+                        .map(|r| r.user_id)
+                        .collect(),
+                };
+                list.sort();
+                list.dedup();
+                list
+            } else {
+                vec![]
+            };
+            out.push(PlannedParentOverride {
+                set_type: st,
+                set_id: ex.set_id.or(parsed.set_id),
+                student_ids: sids,
+                due_at: if parsed.due_at_overridden {
+                    parsed.due_at.map(fancy_midnight)
+                } else {
+                    None
+                },
+                unlock_at: if parsed.unlock_at_overridden {
+                    parsed.unlock_at
+                } else {
+                    None
+                },
+                lock_at: if parsed.lock_at_overridden {
+                    parsed.lock_at.map(fancy_midnight)
+                } else {
+                    None
+                },
+            });
+        }
+        for parsed in &self.to_create {
+            let mut sids = parsed.student_ids.clone().unwrap_or_default();
+            sids.sort();
+            sids.dedup();
+            out.push(PlannedParentOverride {
+                set_type: parsed.set_type.clone(),
+                set_id: parsed.set_id,
+                student_ids: sids,
+                due_at: if parsed.due_at_overridden {
+                    parsed.due_at.map(fancy_midnight)
+                } else {
+                    None
+                },
+                unlock_at: if parsed.unlock_at_overridden {
+                    parsed.unlock_at
+                } else {
+                    None
+                },
+                lock_at: if parsed.lock_at_overridden {
+                    parsed.lock_at.map(fancy_midnight)
+                } else {
+                    None
+                },
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -1729,6 +1809,38 @@ pub(super) async fn prepare_sync_object_overrides(
     existing: Vec<adb::AssignmentOverride>,
     effective_group_category_id: Option<i64>,
     allow_due_at: bool,
+    raw_param: Option<&Param>,
+    perm: &mut CwPerm<'_>,
+    me: i64,
+    base_due: Option<NaiveDateTime>,
+    base_unlock: Option<NaiveDateTime>,
+    base_lock: Option<NaiveDateTime>,
+) -> Result<PreparedOverrideSync, Fallback> {
+    prepare_sync_object_overrides_inner(
+        pool,
+        course_id,
+        existing,
+        effective_group_category_id,
+        allow_due_at,
+        false,
+        raw_param,
+        perm,
+        me,
+        base_due,
+        base_unlock,
+        base_lock,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare_sync_object_overrides_inner(
+    pool: &canvas_db::PgPool,
+    course_id: i64,
+    existing: Vec<adb::AssignmentOverride>,
+    effective_group_category_id: Option<i64>,
+    allow_due_at: bool,
+    allow_peer_review_children: bool,
     raw_param: Option<&Param>,
     perm: &mut CwPerm<'_>,
     me: i64,
@@ -1778,7 +1890,12 @@ pub(super) async fn prepare_sync_object_overrides(
             // only destroys direct overrides, never module overrides.
             continue;
         }
-        if store::override_has_children(pool, ov.id).await? {
+        let has_blocking_children = if allow_peer_review_children {
+            store::override_has_non_peer_review_children(pool, ov.id).await?
+        } else {
+            store::override_has_children(pool, ov.id).await?
+        };
+        if has_blocking_children {
             return Err(Fallback("sync_overrides override has children"));
         }
         if keep_ids.contains(&ov.id) {
@@ -1924,7 +2041,7 @@ pub(super) async fn apply_sync_object_overrides(
     }
 
     for &del_id in &plan.to_delete {
-        store::destroy_object_override(pool, del_id, now).await?;
+        store::destroy_override_and_peer_review_children(pool, del_id, now).await?;
     }
 
     for (ov_id, ex, parsed) in &plan.to_update {
@@ -2004,10 +2121,13 @@ pub(super) async fn apply_sync_object_overrides(
 }
 
 /// Read-only validation and planning for `assignment_overrides` batch sync on an Assignment.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn prepare_sync_assignment_overrides(
     pool: &canvas_db::PgPool,
     course_id: i64,
     asg: &store::AssignmentWriteMeta,
+    effective_group_category_id: Option<i64>,
+    allow_peer_review_children: bool,
     raw_param: Option<&Param>,
     perm: &mut CwPerm<'_>,
     me: i64,
@@ -2016,12 +2136,13 @@ pub(super) async fn prepare_sync_assignment_overrides(
     base_lock: Option<NaiveDateTime>,
 ) -> Result<PreparedOverrideSync, Fallback> {
     let existing = store::all_active_overrides_for_assignment(pool, asg.id).await?;
-    prepare_sync_object_overrides(
+    prepare_sync_object_overrides_inner(
         pool,
         course_id,
         existing,
-        asg.group_category_id,
+        effective_group_category_id,
         true,
+        allow_peer_review_children,
         raw_param,
         perm,
         me,

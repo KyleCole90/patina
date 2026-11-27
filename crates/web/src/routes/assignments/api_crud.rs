@@ -556,19 +556,7 @@ fn check_complex_assignment_params(
             }
         }
     }
-    // `assignment[peer_review]` is only used in Rails when `peer_reviews` is enabled
-    // (or when destroying an existing `peer_review_sub_assignment`). The EditView UI
-    // sends `{ points_possible, grading_type }` even when `peer_reviews` is false.
-    if let Some(v) = ap.get("peer_review") {
-        let effective_peer_reviews = ap
-            .get("peer_reviews")
-            .map(param_to_bool)
-            .unwrap_or_else(|| existing.is_some_and(|e| e.peer_reviews));
-        let existing_peer_reviews = existing.is_some_and(|e| e.peer_reviews);
-        if !matches!(v, Param::Null) && (effective_peer_reviews || existing_peer_reviews) {
-            return Err(Fallback("assignment complex param"));
-        }
-    }
+    // `assignment[peer_review]` is parsed and validated by `peer_review_crud` in create/update.
     const FALSE_OR_BLANK_KEYS: &[&str] = &[
         "moderated_grading",
         "anonymous_grading",
@@ -780,12 +768,33 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
 
     let peer_reviews = ap.get("peer_reviews").is_some_and(param_to_bool);
     let automatic_peer_reviews = ap.get("automatic_peer_reviews").is_some_and(param_to_bool);
-    if peer_reviews && (peer_review_flag || automatic_peer_reviews) {
-        return Err(Fallback("assignment create peer review sub-assignment or auto job"));
+    if peer_reviews && automatic_peer_reviews {
+        return Err(Fallback("assignment create peer review auto job"));
     }
-    if ap.get("group_category_id").is_some_and(|v| !is_blank_param(v)) {
-        return Err(Fallback("assignment create group_category"));
-    }
+    let parsed_pr_params = if peer_reviews && peer_review_flag {
+        Some(super::peer_review_crud::parse_peer_review_params(
+            ap.get("peer_review"),
+        )?)
+    } else {
+        None
+    };
+
+    let group_category_id: Option<i64> = match ap.get("group_category_id") {
+        None | Some(Param::Null) => None,
+        Some(p) => match p.text() {
+            None | Some("") => None,
+            Some(s) => match s.trim().parse::<i64>() {
+                Ok(gid) if gid > 0 => {
+                    if store::course_group_category_exists(pool, course.id, gid).await? {
+                        Some(gid)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
+        },
+    };
 
     // Validate dates (ISO 8601).
     let parse_opt_date = |key: &str| -> Result<Option<chrono::NaiveDateTime>, Fallback> {
@@ -941,6 +950,19 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     let time_zone_edited = due_at.map(|_| "UTC");
     let description = ap.get("description").and_then(Param::text);
 
+    let peer_review_count = ap.get("peer_review_count").and_then(param_to_i32).unwrap_or(0);
+    let peer_reviews_due_at = parse_opt_date("peer_reviews_assign_at")?;
+    let intra_group_peer_reviews = ap.get("intra_group_peer_reviews").is_some_and(param_to_bool);
+    let anonymous_peer_reviews = ap.get("anonymous_peer_reviews").is_some_and(param_to_bool);
+    let pr_sub_req = ap.get("peer_review_submission_required").map(|v| match v {
+        Param::Null => true,
+        _ => param_to_bool(v),
+    });
+    let pr_across_sec = ap.get("peer_review_across_sections").map(|v| match v {
+        Param::Null => false,
+        _ => param_to_bool(v),
+    });
+
     // Validate & plan `assignment_overrides` BEFORE inserting the assignment.
     let ov_plan = if let Some(ov_param) = ap.get("assignment_overrides") {
         if is_empty_collection_param(ov_param) {
@@ -971,11 +993,14 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
                 post_to_sis,
                 peer_reviews,
                 automatic_peer_reviews,
-                peer_review_count: Some(ap.get("peer_review_count").and_then(param_to_i32).unwrap_or(0)),
-                peer_reviews_due_at: parse_opt_date("peer_reviews_assign_at")?,
-                intra_group_peer_reviews: ap.get("intra_group_peer_reviews").is_some_and(param_to_bool),
-                anonymous_peer_reviews: ap.get("anonymous_peer_reviews").is_some_and(param_to_bool),
-                group_category_id: None,
+                peer_review_count: Some(peer_review_count),
+                peer_reviews_due_at,
+                peer_reviews_assigned: false,
+                intra_group_peer_reviews,
+                anonymous_peer_reviews,
+                peer_review_submission_required: pr_sub_req.unwrap_or(true),
+                peer_review_across_sections: pr_across_sec.unwrap_or(true),
+                group_category_id,
                 grade_group_students_individually: ap.get("grade_group_students_individually").is_some_and(param_to_bool),
                 moderated_grading: false,
                 anonymous_grading: false,
@@ -1002,6 +1027,8 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
                     pool,
                     course.id,
                     &synthetic,
+                    group_category_id,
+                    peer_review_flag,
                     Some(ov_param),
                     &mut perm,
                     uid,
@@ -1012,6 +1039,34 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
                 .await?,
             )
         }
+    } else {
+        None
+    };
+
+    // Validate & plan `PeerReviewSubAssignment` + `peer_review_overrides` BEFORE any DB write.
+    let pr_plan = if let Some(ref pr_parsed) = parsed_pr_params {
+        let parent_ovs_after = match ov_plan {
+            Some(ref p) => p.planned_parent_overrides(pool).await?,
+            None => vec![],
+        };
+        Some(
+            super::peer_review_crud::plan_peer_review_sync(
+                pool,
+                &super::peer_review_crud::ParentSnapshotForPr {
+                    course_id: course.id,
+                    account_id: course.account_id,
+                    submission_types: &submission_types_str,
+                    group_category_id,
+                    due_at,
+                    unlock_at,
+                    lock_at,
+                },
+                None,
+                pr_parsed,
+                &parent_ovs_after,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -1041,11 +1096,11 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
             post_to_sis,
             peer_reviews,
             automatic_peer_reviews,
-            peer_review_count: ap.get("peer_review_count").and_then(param_to_i32).unwrap_or(0),
-            peer_reviews_due_at: parse_opt_date("peer_reviews_assign_at")?,
-            intra_group_peer_reviews: ap.get("intra_group_peer_reviews").is_some_and(param_to_bool),
-            anonymous_peer_reviews: ap.get("anonymous_peer_reviews").is_some_and(param_to_bool),
-            group_category_id: None,
+            peer_review_count,
+            peer_reviews_due_at,
+            intra_group_peer_reviews,
+            anonymous_peer_reviews,
+            group_category_id,
             grade_group_students_individually: ap
                 .get("grade_group_students_individually")
                 .is_some_and(param_to_bool),
@@ -1063,14 +1118,6 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
     )
     .await?;
 
-    let pr_sub_req = ap.get("peer_review_submission_required").map(|v| match v {
-        Param::Null => true,
-        _ => param_to_bool(v),
-    });
-    let pr_across_sec = ap.get("peer_review_across_sections").map(|v| match v {
-        Param::Null => false,
-        _ => param_to_bool(v),
-    });
     store::update_assignment_peer_review_flags(pool, new_id, pr_sub_req, pr_across_sec).await?;
 
     if let Some(ref plan) = ov_plan {
@@ -1086,11 +1133,42 @@ async fn create_action(call: Call, raw_course: String, lang: Option<String>) -> 
         .await?;
     }
 
+    let mut slm_ids = vec![new_id];
+    if let Some(ref pr_p) = pr_plan {
+        let applied = super::peer_review_crud::apply_peer_review_sync(
+            pool,
+            &super::peer_review_crud::ParentRowForPrSync {
+                id: new_id,
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                assignment_group_id: Some(group_id),
+                title,
+                description,
+                workflow_state,
+                omit_from_final_grade,
+                peer_reviews,
+                automatic_peer_reviews,
+                peer_review_count: Some(peer_review_count),
+                peer_reviews_due_at,
+                peer_reviews_assigned: false,
+                intra_group_peer_reviews,
+                anonymous_peer_reviews,
+                peer_review_submission_required: pr_sub_req.unwrap_or(true),
+                peer_review_across_sections: pr_across_sec.unwrap_or(true),
+                group_category_id,
+            },
+            pr_p,
+            now,
+        )
+        .await?;
+        slm_ids.push(applied.pr_sub_id);
+    }
+
     if has_students {
         super::enqueue_slm_recompute(
             pool,
             course.id,
-            vec![new_id],
+            slm_ids,
             false,
             me,
             "rust:assignments_api#create",
@@ -1196,15 +1274,13 @@ async fn update_action(
         || existing.anonymous_grading
         || existing.has_sub_assignments
         || existing.annotatable_attachment_id.is_some()
-        || existing.group_category_id.is_some()
-        || existing.peer_reviews
     {
         return Err(Fallback("assignment update complex existing assignment"));
     }
     if store::is_master_course_child_content(pool, "Assignment", asg_id).await? {
         return Err(Fallback("assignment update master course child"));
     }
-    if store::assignment_has_submittables_or_tags(pool, asg_id).await? {
+    if store::assignment_has_non_peer_review_submittables_or_tags(pool, asg_id).await? {
         return Err(Fallback("assignment update linked submittable or module tag"));
     }
     if store::course_has_grading_periods(pool, course.id, cmeta.enrollment_term_id).await? {
@@ -1261,11 +1337,38 @@ async fn update_action(
     };
     if ap.get("grading_standard_id").is_some_and(|v| !is_blank_param(v))
         || (ap.contains_key("grading_standard_id") && existing.grading_standard_id.is_some())
-        || ap.get("group_category_id").is_some_and(|v| !is_blank_param(v))
-        || (ap.contains_key("group_category_id") && existing.group_category_id.is_some())
     {
         return Err(Fallback("assignment update grading_standard or group_category"));
     }
+
+    let new_group_category_id: Option<i64> = if ap.contains_key("group_category_id") {
+        let parsed_gc = match ap.get("group_category_id") {
+            None | Some(Param::Null) => None,
+            Some(p) => match p.text() {
+                None | Some("") => None,
+                Some(s) => match s.trim().parse::<i64>() {
+                    Ok(gid) if gid > 0 => {
+                        if store::course_group_category_exists(pool, course.id, gid).await? {
+                            Some(gid)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                },
+            },
+        };
+        if parsed_gc != existing.group_category_id && has_subs {
+            return Err(Fallback("assignment update grading_standard or group_category"));
+        }
+        parsed_gc
+    } else {
+        existing.group_category_id
+    };
+    let new_grade_group_indiv = ap
+        .get("grade_group_students_individually")
+        .map(param_to_bool)
+        .unwrap_or(existing.grade_group_students_individually);
 
     let new_sub_types: String = if let Some(st) = parsed_sub_types {
         if !st.iter().all(|s| SIMPLE_SUBMISSION_TYPES.contains(&s.as_str())) {
@@ -1332,6 +1435,8 @@ async fn update_action(
                 pool,
                 course.id,
                 &existing,
+                new_group_category_id,
+                peer_review_flag,
                 ap.get("assignment_overrides"),
                 &mut perm,
                 uid,
@@ -1408,10 +1513,154 @@ async fn update_action(
         return Err(Fallback("assignment update graded submissions score recomputation"));
     }
 
-    let new_peer_reviews = ap.get("peer_reviews").map(param_to_bool).unwrap_or(existing.peer_reviews);
-    if new_peer_reviews {
-        return Err(Fallback("assignment update enabling peer_reviews"));
+    let new_peer_reviews = ap
+        .get("peer_reviews")
+        .map(param_to_bool)
+        .unwrap_or(existing.peer_reviews);
+    let new_automatic_peer_reviews = ap
+        .get("automatic_peer_reviews")
+        .map(param_to_bool)
+        .unwrap_or(existing.automatic_peer_reviews);
+    let new_peer_review_count = if let Some(p) = ap.get("peer_review_count") {
+        match p {
+            Param::Null => Some(0),
+            _ => Some(param_to_i32(p).unwrap_or(0)),
+        }
+    } else {
+        existing.peer_review_count
+    };
+    let new_peer_reviews_due_at =
+        parse_opt_date_update("peer_reviews_assign_at", existing.peer_reviews_due_at)?;
+    let new_intra_group_peer_reviews = ap
+        .get("intra_group_peer_reviews")
+        .map(param_to_bool)
+        .unwrap_or(existing.intra_group_peer_reviews);
+    let new_anonymous_peer_reviews = ap
+        .get("anonymous_peer_reviews")
+        .map(param_to_bool)
+        .unwrap_or(existing.anonymous_peer_reviews);
+    let pr_sub_req = ap.get("peer_review_submission_required").map(|v| match v {
+        Param::Null => true,
+        _ => param_to_bool(v),
+    });
+    let pr_across_sec = ap.get("peer_review_across_sections").map(|v| match v {
+        Param::Null => false,
+        _ => param_to_bool(v),
+    });
+    let eff_pr_sub_req = pr_sub_req.unwrap_or(existing.peer_review_submission_required);
+    let eff_pr_across_sec = pr_across_sec.unwrap_or(existing.peer_review_across_sections);
+
+    if new_peer_reviews
+        && new_automatic_peer_reviews
+        && (!existing.peer_reviews
+            || !existing.automatic_peer_reviews
+            || new_peer_reviews_due_at != existing.peer_reviews_due_at)
+    {
+        return Err(Fallback("assignment update peer review auto job"));
     }
+
+    let existing_pr_sub = store::find_peer_review_sub_full(pool, asg_id).await?;
+    let mut pr_has_completed_cached: Option<bool> = None;
+    let check_pr_completed = |cached: Option<bool>| async move {
+        if let Some(v) = cached {
+            Ok(v)
+        } else {
+            store::assignment_has_completed_peer_review_submissions(pool, asg_id).await
+        }
+    };
+
+    if existing.peer_reviews && !new_peer_reviews && existing_pr_sub.is_some() {
+        if !peer_review_flag {
+            return Err(Fallback("assignment update disabling peer_reviews legacy"));
+        }
+        let completed = check_pr_completed(pr_has_completed_cached).await?;
+        pr_has_completed_cached = Some(completed);
+        if completed {
+            return Err(Fallback("assignment update disabling peer_reviews with submissions"));
+        }
+    }
+    if new_peer_reviews
+        && existing_pr_sub.is_some()
+        && new_peer_review_count != existing.peer_review_count
+    {
+        let completed = check_pr_completed(pr_has_completed_cached).await?;
+        pr_has_completed_cached = Some(completed);
+        if completed {
+            return Err(Fallback("assignment update peer_review_count with submissions"));
+        }
+    }
+
+    let pr_plan = if new_peer_reviews && peer_review_flag && (existing_pr_sub.is_some() || !existing.peer_reviews) {
+        let parsed_pr = super::peer_review_crud::parse_peer_review_params(ap.get("peer_review"))?;
+        if let Some(ref ex_sub) = existing_pr_sub {
+            if let super::peer_review_crud::FieldUpdate::Set(new_pr_pts) = parsed_pr.points_possible {
+                if new_pr_pts != ex_sub.points_possible {
+                    let completed = check_pr_completed(pr_has_completed_cached).await?;
+                    if completed {
+                        return Err(Fallback("assignment update peer_review points with submissions"));
+                    }
+                }
+            }
+        }
+        let parent_ovs_after = if let Some(ref p) = ov_plan {
+            p.planned_parent_overrides(pool).await?
+        } else {
+            let cur_ovs = store::all_active_overrides_for_assignment(pool, asg_id).await?;
+            let adhoc_ids: Vec<i64> = cur_ovs
+                .iter()
+                .filter(|o| o.set_type.as_deref() == Some("ADHOC"))
+                .map(|o| o.id)
+                .collect();
+            let mut sids_map: HashMap<i64, Vec<i64>> = HashMap::new();
+            if !adhoc_ids.is_empty() {
+                for row in adb::override_students(pool, &adhoc_ids).await? {
+                    sids_map
+                        .entry(row.assignment_override_id)
+                        .or_default()
+                        .push(row.user_id);
+                }
+                for list in sids_map.values_mut() {
+                    list.sort();
+                    list.dedup();
+                }
+            }
+            cur_ovs
+                .into_iter()
+                .map(|o| {
+                    let st = o.set_type.clone().unwrap_or_default();
+                    let student_ids = sids_map.remove(&o.id).unwrap_or_default();
+                    super::overrides::PlannedParentOverride {
+                        set_type: st,
+                        set_id: o.set_id,
+                        student_ids,
+                        due_at: if o.due_at_overridden { o.due_at } else { None },
+                        unlock_at: if o.unlock_at_overridden { o.unlock_at } else { None },
+                        lock_at: if o.lock_at_overridden { o.lock_at } else { None },
+                    }
+                })
+                .collect()
+        };
+        Some(
+            super::peer_review_crud::plan_peer_review_sync(
+                pool,
+                &super::peer_review_crud::ParentSnapshotForPr {
+                    course_id: course.id,
+                    account_id: course.account_id,
+                    submission_types: &new_sub_types,
+                    group_category_id: new_group_category_id,
+                    due_at: new_due,
+                    unlock_at: new_unlock,
+                    lock_at: new_lock,
+                },
+                existing_pr_sub.clone(),
+                &parsed_pr,
+                &parent_ovs_after,
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
 
     let new_omit = ap.get("omit_from_final_grade").map(param_to_bool).unwrap_or(existing.omit_from_final_grade);
     let new_hide = ap.get("hide_in_gradebook").map(param_to_bool).unwrap_or(existing.hide_in_gradebook);
@@ -1505,14 +1754,14 @@ async fn update_action(
             omit_from_final_grade: new_omit,
             hide_in_gradebook: new_hide,
             post_to_sis: new_post_to_sis,
-            peer_reviews: false,
-            automatic_peer_reviews: existing.automatic_peer_reviews,
-            peer_review_count: existing.peer_review_count,
-            peer_reviews_due_at: existing.peer_reviews_due_at,
-            intra_group_peer_reviews: existing.intra_group_peer_reviews,
-            anonymous_peer_reviews: existing.anonymous_peer_reviews,
-            group_category_id: existing.group_category_id,
-            grade_group_students_individually: existing.grade_group_students_individually,
+            peer_reviews: new_peer_reviews,
+            automatic_peer_reviews: new_automatic_peer_reviews,
+            peer_review_count: new_peer_review_count,
+            peer_reviews_due_at: new_peer_reviews_due_at,
+            intra_group_peer_reviews: new_intra_group_peer_reviews,
+            anonymous_peer_reviews: new_anonymous_peer_reviews,
+            group_category_id: new_group_category_id,
+            grade_group_students_individually: new_grade_group_indiv,
             allowed_attempts: effective_allowed_attempts,
             allowed_extensions: new_allowed_extensions.as_deref(),
             important_dates: new_important_dates,
@@ -1525,15 +1774,11 @@ async fn update_action(
     )
     .await?;
 
-    let pr_sub_req = ap.get("peer_review_submission_required").map(|v| match v {
-        Param::Null => true,
-        _ => param_to_bool(v),
-    });
-    let pr_across_sec = ap.get("peer_review_across_sections").map(|v| match v {
-        Param::Null => false,
-        _ => param_to_bool(v),
-    });
     store::update_assignment_peer_review_flags(pool, asg_id, pr_sub_req, pr_across_sec).await?;
+
+    if new_anonymous_peer_reviews != existing.anonymous_peer_reviews {
+        store::touch_assessment_requests_for_assignment(pool, asg_id, now).await?;
+    }
 
     if let Some(ref plan) = ov_plan {
         super::overrides::apply_sync_assignment_overrides(
@@ -1546,6 +1791,46 @@ async fn update_action(
             now,
         )
         .await?;
+    }
+
+    let mut pr_slm_id: Option<i64> = None;
+    if existing.peer_reviews && !new_peer_reviews {
+        store::soft_delete_allocation_rules(pool, asg_id).await?;
+        if peer_review_flag {
+            if let Some(ref ex_sub) = existing_pr_sub {
+                store::soft_delete_peer_review_sub_assignment(pool, ex_sub.id, now).await?;
+            }
+        }
+    } else if let Some(ref pr_p) = pr_plan {
+        let applied = super::peer_review_crud::apply_peer_review_sync(
+            pool,
+            &super::peer_review_crud::ParentRowForPrSync {
+                id: asg_id,
+                course_id: course.id,
+                root_account_id: course.root_account_id,
+                assignment_group_id: new_group_id,
+                title: &new_title,
+                description: new_description.as_deref(),
+                workflow_state: &new_workflow_state,
+                omit_from_final_grade: new_omit,
+                peer_reviews: new_peer_reviews,
+                automatic_peer_reviews: new_automatic_peer_reviews,
+                peer_review_count: new_peer_review_count,
+                peer_reviews_due_at: new_peer_reviews_due_at,
+                peer_reviews_assigned: existing.peer_reviews_assigned,
+                intra_group_peer_reviews: new_intra_group_peer_reviews,
+                anonymous_peer_reviews: new_anonymous_peer_reviews,
+                peer_review_submission_required: eff_pr_sub_req,
+                peer_review_across_sections: eff_pr_across_sec,
+                group_category_id: new_group_category_id,
+            },
+            pr_p,
+            now,
+        )
+        .await?;
+        if applied.should_recompute {
+            pr_slm_id = Some(applied.pr_sub_id);
+        }
     }
 
     if needs_slm {
@@ -1566,6 +1851,20 @@ async fn update_action(
         .await?;
         if grade_affecting && has_students {
             super::enqueue_course_score_recompute(pool, course.id, now).await?;
+        }
+    }
+    if let Some(sub_id) = pr_slm_id {
+        if has_students {
+            super::enqueue_slm_recompute(
+                pool,
+                course.id,
+                vec![sub_id],
+                true,
+                me,
+                "rust:assignments_api#update_pr_sub",
+                now,
+            )
+            .await?;
         }
     }
 

@@ -3462,7 +3462,13 @@ async fn render_classic_edit_or_new(
     let enc_key = page_encryption_key(req)?.to_string();
     let jwt_key = jwt_encryption_key()?;
 
-    let (groups_json, existing_asg_json, available_moderators, can_manage_rubrics) = pflags
+    let (
+        groups_json,
+        existing_asg_json,
+        available_moderators,
+        can_manage_rubrics,
+        readable_non_collab_groups,
+    ) = pflags
         .settle(&fenv, |features| {
             let p = Policy::new(&facts, features, now);
             let v = View {
@@ -3522,7 +3528,18 @@ async fn render_classic_edit_or_new(
                 // `temp_record.grants_right?(user, :update)` -> course `manage_assignments_edit`
                 p.grants(c_fact, Some(UserId(me)), "manage_assignments_edit")
             };
-            Ok::<_, Unported>((gjson, asg_json, mods, can_rubrics))
+            let mut readable_nc: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            for (&gid, g) in &rows.groups {
+                if g.non_collaborative {
+                    let Some(pg) = p.facts.group_facts.groups.get(&gid) else {
+                        return Err(Unported("assignments#edit non_collaborative group not in policy"));
+                    };
+                    if p.grants(pg, Some(UserId(me)), "read") {
+                        readable_nc.insert(gid);
+                    }
+                }
+            }
+            Ok::<_, Unported>((gjson, asg_json, mods, can_rubrics, readable_nc))
         })
         .await??;
 
@@ -3551,11 +3568,35 @@ async fn render_classic_edit_or_new(
             let pr_alloc_on = fenv
                 .feature_enabled(&course_target, "peer_review_allocation_and_grading")
                 .await?;
-            let has_pr_sub = store::peer_review_sub_for_parent(pool, aid).await?.is_some();
-            if pr_alloc_on && has_pr_sub {
-                return Err(Fallback("assignments#edit peer_review child override dates"));
-            }
-            build_edit_overrides_json(pool, &rows, &active_ovs).await?
+            let asg_peer_reviews = rows
+                .assignments
+                .get(&aid)
+                .is_some_and(|a| a.peer_reviews);
+            let pr_child_ovs: Option<HashMap<i64, adb::AssignmentOverride>> =
+                if pr_alloc_on && asg_peer_reviews {
+                    if let Some(pr_sub) = store::peer_review_sub_for_parent(pool, aid).await? {
+                        let children =
+                            store::peer_review_child_overrides_for_sub(pool, pr_sub.id).await?;
+                        Some(
+                            children
+                                .into_iter()
+                                .filter_map(|c| c.parent_override_id.map(|pid| (pid, c)))
+                                .collect(),
+                        )
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            build_edit_overrides_json(
+                pool,
+                &rows,
+                &active_ovs,
+                &readable_non_collab_groups,
+                pr_child_ovs.as_ref(),
+            )
+            .await?
         }
     } else {
         vec![]
@@ -4051,6 +4092,8 @@ async fn build_edit_overrides_json(
     pool: &canvas_db::PgPool,
     rows: &AssignmentRows,
     overrides: &[&adb::AssignmentOverride],
+    readable_non_collab_groups: &std::collections::HashSet<i64>,
+    pr_child_ovs: Option<&HashMap<i64, adb::AssignmentOverride>>,
 ) -> Result<Vec<Value>, Fallback> {
     let fmt_time = |dt: Option<NaiveDateTime>| -> Value {
         match dt {
@@ -4128,14 +4171,14 @@ async fn build_edit_overrides_json(
                     .groups
                     .get(&gid)
                     .ok_or(Fallback("edit override group not loaded"))?;
-                if g.non_collaborative {
-                    return Err(Fallback("assignments#edit non_collaborative group override"));
-                }
                 m.insert("group_id".into(), json!(gid));
-                m.insert("non_collaborative".into(), json!(false));
+                m.insert("non_collaborative".into(), json!(g.non_collaborative));
                 m.insert("group_category_id".into(), json!(g.group_category_id));
                 if let Some(ref name) = g.name {
                     m.insert("title".into(), Value::String(name.clone()));
+                }
+                if g.non_collaborative && !readable_non_collab_groups.contains(&gid) {
+                    m.remove("title");
                 }
             }
             Some("Course") => {
@@ -4147,6 +4190,18 @@ async fn build_edit_overrides_json(
                 m.insert("noop_id".into(), json!(nid));
             }
             _ => return Err(Fallback("assignments#edit unknown override set_type")),
+        }
+        if let Some(pr_map) = pr_child_ovs {
+            let pr_val = match pr_map.get(&o.id) {
+                Some(child) => json!({
+                    "id": child.id,
+                    "due_at": fmt_time(child.due_at),
+                    "unlock_at": fmt_time(child.unlock_at),
+                    "lock_at": fmt_time(child.lock_at),
+                }),
+                None => Value::Null,
+            };
+            m.insert("peer_review_dates".into(), pr_val);
         }
         out.push(Value::Object(m));
     }

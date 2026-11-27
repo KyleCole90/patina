@@ -1289,6 +1289,8 @@ async fn update_assignment_inner(
                 pool,
                 course.id,
                 &existing,
+                existing.group_category_id,
+                false,
                 call.params.value("assignment_overrides"),
                 &mut perm,
                 uid,
