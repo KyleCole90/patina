@@ -363,6 +363,48 @@ impl<'a> Policy<'a> {
         !self.topic_locked_for(dt, user, false)
     }
 
+    /// Effective `(unlock_at, lock_at)` (UTC `NaiveDateTime`) for `user` on `dt`,
+    /// applying active assignment/topic overrides.
+    pub fn topic_overridden_dates(
+        &self,
+        dt: &DiscussionTopic,
+        user: Option<UserId>,
+    ) -> (Option<chrono::NaiveDateTime>, Option<chrono::NaiveDateTime>) {
+        if let Some(aid) = dt.assignment_id {
+            let a = self.cw_assignment(aid);
+            let c = self.course(a.course_id);
+            let (u_at, l_at, _) = self.overridden_dates(
+                OverrideTarget::Assignment(a.id),
+                c,
+                user,
+                a.unlock_at,
+                a.lock_at,
+                a.due_at,
+                a.only_visible_to_overrides,
+                a.group_category_id,
+            );
+            (u_at, l_at)
+        } else {
+            match dt.context {
+                TopicContext::Course(cid) => {
+                    let c = self.course(cid);
+                    let (u_at, l_at, _) = self.overridden_dates(
+                        OverrideTarget::DiscussionTopic(dt.id),
+                        c,
+                        user,
+                        dt.unlock_at,
+                        dt.lock_at,
+                        None,
+                        dt.only_visible_to_overrides,
+                        dt.group_category_id,
+                    );
+                    (u_at.or(dt.delayed_post_at), l_at)
+                }
+                _ => (dt.unlock_at.or(dt.delayed_post_at), dt.lock_at),
+            }
+        }
+    }
+
     /// `DiscussionTopic#low_level_locked_for?(user, check_policies:)`
     pub(crate) fn topic_locked_for(
         &self,
