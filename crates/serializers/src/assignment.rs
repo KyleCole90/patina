@@ -50,6 +50,11 @@ pub struct AssignmentRows {
     pub submissions: HashMap<i64, adb::Submission>,
     pub submission_versions: HashMap<i64, i32>,
     pub submissions_with_originality_reports: HashSet<i64>,
+    /// `quiz_submission_id` -> `Submission#quiz_submission_version` (missing: no such row).
+    pub quiz_submission_version: HashMap<i64, Result<Option<i32>, String>>,
+    /// Assignments with an `assignment_configuration_tool_lookups` row, loaded when a
+    /// submission has `turnitin_data`.
+    pub assignments_with_tool_lookups: HashSet<i64>,
     pub overrides: Vec<adb::AssignmentOverride>,
     /// `override_id` -> active student user_ids.
     pub override_students: HashMap<i64, Vec<i64>>,
@@ -481,6 +486,19 @@ impl AssignmentRows {
             .await?
             .into_iter()
             .collect();
+        let qs_ids = uniq(subs.iter().filter_map(|s| s.quiz_submission_id));
+        r.quiz_submission_version =
+            canvas_db::submissions_rows::quiz_submission_finished_versions(pool, &qs_ids).await?;
+        let tii_asg_ids = uniq(
+            subs.iter()
+                .filter(|s| s.turnitin_data.as_deref().is_some_and(|t| !t.trim().is_empty()))
+                .map(|s| s.assignment_id),
+        );
+        r.assignments_with_tool_lookups =
+            canvas_db::submissions_rows::assignment_ids_with_tool_lookups(pool, &tii_asg_ids)
+                .await?
+                .into_iter()
+                .collect();
         let sub_user_ids = uniq(
             subs.iter()
                 .map(|s| s.user_id)

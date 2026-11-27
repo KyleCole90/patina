@@ -3457,3 +3457,216 @@ pub async fn create_submission_zip_attachment(
         .await
 }
 
+
+/// Rails renders a BigDecimal as a string where `yaml_to_simple` makes a float; callers keep
+/// those values out of the port.
+fn no_bigdecimal(v: &Yaml) -> bool {
+    match v {
+        Yaml::BigDecimal(_) => false,
+        Yaml::Array(items) => items.iter().all(no_bigdecimal),
+        Yaml::Hash(p) | Yaml::HashWithIndifferentAccess(p) => p.iter().all(|(_, v)| no_bigdecimal(v)),
+        _ => true,
+    }
+}
+
+/// A `Quizzes::QuizSubmission` rebuilt from one `versions.yaml` row (simply_versioned's
+/// `Version#model`), holding the attributes `quiz_submission_attempt_json` reads.
+#[derive(Clone, Debug)]
+pub struct QuizSubVersionModel {
+    pub number: i32,
+    pub id: Option<i64>,
+    pub user_id: Option<i64>,
+    pub submission_id: Option<i64>,
+    pub score: Option<f64>,
+    pub attempt: Option<i64>,
+    pub workflow_state: Option<String>,
+    pub extra_attempts: Option<i64>,
+    pub finished_at: Option<NaiveDateTime>,
+    pub end_at: Option<NaiveDateTime>,
+    pub submission_data: SimpleVal,
+}
+
+fn parse_quiz_sub_version(number: i32, raw: &str) -> Result<QuizSubVersionModel, String> {
+    let val = yaml::decode(raw).map_err(|e| e.to_string())?;
+    let pairs = yaml_pairs(&val).ok_or("quiz submission version is not a map")?;
+    let get = |k: &str| pairs.iter().find(|(key, _)| yaml_key(key) == Some(k)).map(|(_, v)| v);
+    let strict_i64 = |k: &str| -> Result<Option<i64>, String> {
+        match get(k) {
+            None | Some(Yaml::Nil) => Ok(None),
+            Some(Yaml::Int(n)) => Ok(Some(*n)),
+            Some(_) => Err(format!("unexpected {k}")),
+        }
+    };
+    let strict_time = |k: &str| -> Result<Option<NaiveDateTime>, String> {
+        match get(k) {
+            None | Some(Yaml::Nil) => Ok(None),
+            Some(v) => yaml_opt_datetime(v).map(Some).ok_or(format!("unexpected {k}")),
+        }
+    };
+    let score = match get("score") {
+        None | Some(Yaml::Nil) => None,
+        Some(Yaml::Int(n)) => Some(*n as f64),
+        Some(Yaml::Float(f)) => Some(*f),
+        Some(_) => return Err("unexpected score".into()),
+    };
+    let workflow_state = match get("workflow_state") {
+        None | Some(Yaml::Nil) => None,
+        Some(Yaml::Str(s)) => Some(s.clone()),
+        Some(_) => return Err("unexpected workflow_state".into()),
+    };
+    let submission_data = match get("submission_data") {
+        None => SimpleVal::Null,
+        Some(v) if no_bigdecimal(v) => yaml_to_simple(v)?,
+        Some(_) => return Err("BigDecimal in submission_data".into()),
+    };
+    Ok(QuizSubVersionModel {
+        number,
+        id: strict_i64("id")?,
+        user_id: strict_i64("user_id")?,
+        submission_id: strict_i64("submission_id")?,
+        score,
+        attempt: strict_i64("attempt")?,
+        workflow_state,
+        extra_attempts: strict_i64("extra_attempts")?,
+        finished_at: strict_time("finished_at")?,
+        end_at: strict_time("end_at")?,
+        submission_data,
+    })
+}
+
+/// `quiz_submission.versions` (newest first) for each existing quiz submission id, parsed.
+/// A quiz submission row that no longer exists has no entry; a version row whose YAML can't
+/// be modelled yields `Err`.
+pub async fn quiz_submission_version_models(
+    pool: &PgPool,
+    quiz_submission_ids: &[i64],
+) -> Result<HashMap<i64, Result<Vec<QuizSubVersionModel>, String>>, sqlx::Error> {
+    if quiz_submission_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i64, Option<i32>, Option<String>)> = sqlx::query_as(
+        "SELECT qs.id, v.number, v.yaml
+         FROM public.quiz_submissions qs
+         LEFT JOIN public.versions v
+           ON v.versionable_type = 'Quizzes::QuizSubmission' AND v.versionable_id = qs.id
+         WHERE qs.id = ANY($1)
+         ORDER BY qs.id, v.number DESC, v.id DESC",
+    )
+    .bind(quiz_submission_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut out: HashMap<i64, Result<Vec<QuizSubVersionModel>, String>> = HashMap::new();
+    for (qs_id, number, raw) in rows {
+        let entry = out.entry(qs_id).or_insert_with(|| Ok(Vec::new()));
+        let Some(number) = number else { continue };
+        let parsed = match raw.as_deref() {
+            Some(raw) => parse_quiz_sub_version(number, raw),
+            None => Err("version without yaml".into()),
+        };
+        match (entry.as_mut(), parsed) {
+            (Ok(list), Ok(m)) => list.push(m),
+            (Ok(_), Err(e)) => *entry = Err(e),
+            (Err(_), _) => {}
+        }
+    }
+    Ok(out)
+}
+
+/// `submissions.turnitin_data` as `Submission#originality_data` reads it when the submission
+/// has no originality reports: `turnitin_data.except(:webhook_info, :provider,
+/// :last_processed_attempt)`, each entry flagged when Rails adds `view_report_url` to it.
+#[derive(Clone, Debug, Default)]
+pub struct LegacyTurnitinData {
+    /// `turnitin_data[:provider].to_s == "vericite"`
+    pub provider_vericite: bool,
+    /// `(asset_key, value, needs view_report_url)` in stored order.
+    pub entries: Vec<(String, SimpleVal, bool)>,
+}
+
+pub fn parse_legacy_turnitin_data(raw: Option<&str>) -> Result<LegacyTurnitinData, String> {
+    let mut out = LegacyTurnitinData::default();
+    let Some(raw) = raw.filter(|r| !r.trim().is_empty()) else {
+        return Ok(out);
+    };
+    let val = yaml::decode(raw).map_err(|e| e.to_string())?;
+    let (pairs, indifferent) = match &val {
+        Yaml::Nil => return Ok(out),
+        Yaml::Hash(p) => (p.as_slice(), false),
+        Yaml::HashWithIndifferentAccess(p) => (p.as_slice(), true),
+        _ => return Err("turnitin_data is not a hash".into()),
+    };
+    // A plain Hash only drops symbol keys in `except(:sym)`; HashWithIndifferentAccess drops both.
+    let is_sym = |k: &Yaml, name: &str| match k {
+        Yaml::Symbol(s) => s == name,
+        Yaml::Str(s) => indifferent && s == name,
+        _ => false,
+    };
+    let mut seen = std::collections::HashSet::new();
+    for (k, v) in pairs {
+        if is_sym(k, "provider") {
+            out.provider_vericite = matches!(v, Yaml::Str(s) | Yaml::Symbol(s) if s == "vericite");
+        }
+        if ["webhook_info", "provider", "last_processed_attempt"].iter().any(|n| is_sym(k, n)) {
+            continue;
+        }
+        let key = match k {
+            Yaml::Str(s) | Yaml::Symbol(s) => s.clone(),
+            Yaml::Int(n) => n.to_string(),
+            _ => return Err("unexpected turnitin_data key".into()),
+        };
+        if !seen.insert(key.clone()) {
+            return Err("duplicate turnitin_data key".into());
+        }
+        // `merged_data[asset_key].is_a?(Hash) && !merged_data[asset_key].key?(:view_report_url)`
+        let needs_url = match v {
+            Yaml::Hash(p) => !p.iter().any(|(k, _)| matches!(k, Yaml::Symbol(s) if s == "view_report_url")),
+            Yaml::HashWithIndifferentAccess(p) => !p.iter().any(|(k, _)| yaml_key(k) == Some("view_report_url")),
+            _ => false,
+        };
+        if let Yaml::Hash(p) | Yaml::HashWithIndifferentAccess(p) = v {
+            let mut inner = std::collections::HashSet::new();
+            if !p.iter().all(|(k, _)| yaml_key(k).is_some_and(|k| inner.insert(k.to_string()))) {
+                return Err("duplicate or odd turnitin_data entry key".into());
+            }
+        }
+        if !no_bigdecimal(v) {
+            return Err("BigDecimal in turnitin_data".into());
+        }
+        out.entries.push((key, yaml_to_simple(v)?, needs_url));
+    }
+    Ok(out)
+}
+
+/// Assignment ids with any `assignment_configuration_tool_lookups` row (`cpf_migrated?` and
+/// the vericite checks read them).
+pub async fn assignment_ids_with_tool_lookups(
+    pool: &PgPool,
+    assignment_ids: &[i64],
+) -> Result<Vec<i64>, sqlx::Error> {
+    if assignment_ids.is_empty() {
+        return Ok(vec![]);
+    }
+    sqlx::query_scalar(
+        "SELECT DISTINCT assignment_id FROM public.assignment_configuration_tool_lookups
+         WHERE assignment_id = ANY($1)",
+    )
+    .bind(assignment_ids)
+    .fetch_all(pool)
+    .await
+}
+
+/// `Submission#quiz_submission_version` per existing quiz submission id: the newest version
+/// whose model has `finished_at`, else `None`.
+pub async fn quiz_submission_finished_versions(
+    pool: &PgPool,
+    quiz_submission_ids: &[i64],
+) -> Result<HashMap<i64, Result<Option<i32>, String>>, sqlx::Error> {
+    Ok(quiz_submission_version_models(pool, quiz_submission_ids)
+        .await?
+        .into_iter()
+        .map(|(id, models)| {
+            let v = models.map(|ms| ms.iter().find(|m| m.finished_at.is_some()).map(|m| m.number));
+            (id, v)
+        })
+        .collect())
+}
