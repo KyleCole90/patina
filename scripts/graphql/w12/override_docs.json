@@ -1,0 +1,3 @@
+{
+ "SetOverrideScore": "mutation SetOverrideScore($input: SetOverrideScoreInput!) {\n  setOverrideScore(input: $input) {\n    grades {\n      customGradeStatusId\n      overrideScore\n      __typename\n    }\n    __typename\n  }\n}"
+}

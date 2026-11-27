@@ -1,0 +1,4 @@
+{
+ "DeleteUserInboxLabel": "mutation DeleteUserInboxLabel($names: [String!]!) {\n  deleteUserInboxLabel(input: {names: $names}) {\n    errors {\n      message\n      __typename\n    }\n    inboxLabels\n    __typename\n  }\n}",
+ "CreateUserInboxLabel": "mutation CreateUserInboxLabel($names: [String!]!) {\n  createUserInboxLabel(input: {names: $names}) {\n    errors {\n      message\n      __typename\n    }\n    inboxLabels\n    __typename\n  }\n}"
+}
