@@ -252,30 +252,37 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
     let mut js_env = Value::Object(js_env);
     env::stringify_ids(&mut js_env);
 
-    // bundles: the action's, then the layout's
-    let mut bundles: Vec<&str> = vec![];
-    for b in page
-        .js_bundles
+    // bundles: the action's (deferred first, then normal), then the layout's
+    let mut bundles: Vec<(&str, &str)> = vec![];
+    for (b, container) in page
+        .deferred_js_bundles
         .iter()
         .copied()
-        .chain((!page.no_headers).then_some("navigation_header"))
-        .chain((top_nav && !page.borderless_lti).then_some("top_navigation_tools"))
-        .chain(blueprint.map(|bp| if bp.is_master { "blueprint_course_master" } else { "blueprint_course_child" }))
+        .map(|b| (b, "window.deferredBundles"))
+        .chain(page.js_bundles.iter().copied().map(|b| (b, "window.bundles")))
+        .chain((!page.no_headers).then_some(("navigation_header", "window.bundles")))
+        .chain((top_nav && !page.borderless_lti).then_some(("top_navigation_tools", "window.bundles")))
+        .chain(blueprint.map(|bp| {
+            (
+                if bp.is_master { "blueprint_course_master" } else { "blueprint_course_child" },
+                "window.bundles",
+            )
+        }))
     {
-        if !bundles.contains(&b) {
-            bundles.push(b);
+        if !bundles.iter().any(|(name, _)| *name == b) {
+            bundles.push((b, container));
         }
     }
     let entries = a.entries();
     let preloads: Vec<String> = bundles
         .iter()
-        .flat_map(|b| a.scripts_for(b))
+        .flat_map(|(b, _)| a.scripts_for(b))
         .filter(|p| !entries.contains(p))
         .collect();
     // `_new_nav_header` adds nav_tourpoints after the head's
     // include_js_bundles ran, so `_foot`'s second call emits it.
     let foot_bundles: Vec<&str> =
-        (tours && !page.no_headers && !page.borderless_lti && !bundles.contains(&"nav_tourpoints"))
+        (tours && !page.no_headers && !page.borderless_lti && !bundles.iter().any(|(b, _)| *b == "nav_tourpoints"))
             .then_some("nav_tourpoints")
             .into_iter()
             .collect();
@@ -407,7 +414,7 @@ pub async fn render(req: &Req, shell: &Shell, mut page: Page) -> Result<Response
                 head_scripts,
                 entries,
                 preloads,
-                bundles => bundles.iter().map(|b| context! { name => b, container => "window.bundles" }).collect::<Vec<_>>(),
+                bundles => bundles.iter().map(|(b, c)| context! { name => b, container => c }).collect::<Vec<_>>(),
                 foot_bundles,
                 foot_preloads,
                 prefetches => Tpl::from_safe_string(page.prefetches),
